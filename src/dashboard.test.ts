@@ -2457,9 +2457,11 @@ function createPanelHarness(
     formData?: any;
     manualTimers?: boolean;
     hasDialog?: () => boolean;
+    icons?: string[];
   } = {},
 ) {
   const elements = new Map<string, any>();
+  for (const id of opts.icons ?? []) elements.set(id, { id });
   let idReads = 0;
   let listRebuilds = 0;
   let metricsRebuilds = 0;
@@ -4240,32 +4242,217 @@ test("global limits renders unlimited review quota without a warning meter and d
   expect(overLimit.meters[0].max).toBe(12);
 });
 
-test("project activity flags paused, missing, stale and failed snapshots before reporting progress", () => {
+test("project activity preserves Loop metrics, paused batches, and N/A labels", () => {
   const at = Date.now();
-  for (const [progress, message] of [
-    [undefined, "Sin sincronizar"],
-    [{ at: at - 370000 }, "Sin actualizar"],
-    [{ at, failed: true }, "Error de Stitch"],
-    [{ at }, "En pausa"],
+  for (const [progress, message, symbol, isPaused] of [
+    [undefined, "Sin sincronizar", "#i-clock", false],
+    [{ failed: true }, "Error de Stitch", "#i-warning", false],
+    [undefined, "En pausa", "#i-pause", true],
   ] as const) {
     const h = createPanelHarness(
       sampleSnapshot({
         loopRepos: [repo],
-        stopped: message === "En pausa" ? [repo] : [],
+        stopped: isPaused ? [repo] : [],
         loopCapacity: {
           active: 0,
           limit: 5,
-          projects: { [repo]: progress && { ...progress, goals: 1, optimal: 1 } },
+          projects: { [repo]: progress },
+        },
+        sync: [{ repo, state: "error", error: "GitHub no disponible" }],
+      }),
+      { icons: ["i-clock", "i-warning", "i-pause"] },
+    );
+    const board = h.elements.get("project-board");
+    const loops = collectNodes(board, (n) => n.className === "board-loops")[0];
+    expect(collectText(loops)).toContain(message);
+    expect(collectText(loops)).toContain("Ver Loops");
+    expect(collectText(loops)).not.toContain("Óptimos");
+    expect(collectNodes(loops, (n) => n.getAttribute?.("class") === "goal-ring")).toHaveLength(0);
+    expect(collectNodes(loops, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(symbol);
+    expect(collectText(board)).toContain(isPaused ? "Ver pausas" : "Error de GitHub");
+  }
+  for (const [progress, message, isPaused, expectAge] of [
+    [{ at: at - 370000, goals: 3, optimal: 1, blocked: 1 }, "Sin actualizar", false, true],
+    [{ at, failed: true, goals: 3, optimal: 1, blocked: 1 }, "Error de Stitch", false, false],
+    [
+      { at: at - 370000, failed: true, goals: 3, optimal: 1, blocked: 1, active: 1 },
+      "Error de Stitch",
+      false,
+      true,
+    ],
+    [{ at, goals: 3, optimal: 1, blocked: 1 }, "En pausa", true, false],
+    [{ at: at - 370000, goals: 3, optimal: 1, blocked: 1, active: 1 }, "En pausa", true, true],
+  ] as const) {
+    const base = sampleSnapshot();
+    const h = createPanelHarness(
+      sampleSnapshot({
+        loopRepos: [repo],
+        stopped: isPaused ? [repo] : [],
+        quota: {
+          ...base.quota,
+          ranges: {
+            limit: [1, 100],
+            busySeconds: [5, 300],
+            idleSeconds: [10, 600],
+            singleMinutes: [0, 1440],
+            batchSize: [1, 10],
+            parallelBatches: [1, 8],
+            loopLimit: [1, 20],
+            loopCredit: [1, 100],
+          },
+        },
+        loopCapacity: {
+          active: 0,
+          limit: 5,
+          projects: { [repo]: progress },
         },
         sync: [{ repo, state: "error", error: "GitHub no disponible" }],
       }),
     );
     const board = h.elements.get("project-board");
     const loops = collectNodes(board, (n) => n.className === "board-loops")[0];
+    expect(collectText(loops)).toContain("Óptimos 1/3");
     expect(collectText(loops)).toContain(message);
-    expect(collectText(board)).not.toContain("Óptimos");
-    expect(collectText(board)).toContain(message === "En pausa" ? "Ver pausas" : "Error de GitHub");
+    expect(collectText(loops)).toContain("1 bloqueado");
+    expect(loops.getAttribute("aria-label")).toContain("Óptimos 1/3");
+    expect(loops.getAttribute("aria-label")).toContain(message);
+    expect(collectNodes(loops, (n) => n.getAttribute?.("class") === "goal-ring")).toHaveLength(1);
+    const warningNode = collectNodes(loops, (n) => n.className === "board-warning")[0];
+    expect(collectText(warningNode)).toContain(message);
+    if (expectAge) {
+      expect(collectText(warningNode)).toContain("hace 6 min");
+      expect(loops.getAttribute("aria-label")).toContain("hace 6 min");
+    } else {
+      expect(collectText(warningNode)).not.toContain("hace ");
+      expect(loops.getAttribute("aria-label")).not.toContain("hace ");
+    }
+    if (isPaused) {
+      const work = collectNodes(board, (n) => n.className === "board-work")[0];
+      expect(collectText(work)).toContain("Ver pausas");
+      work.click();
+      expect(h.elements.get("detail").open).toBeTrue();
+      const pauseTab = collectNodes(
+        h.elements.get("detail-content"),
+        (n) => n.id === "service-tab-pause",
+      )[0];
+      expect(pauseTab.getAttribute("aria-selected")).toBe("true");
+    }
   }
+  const sample = sampleSnapshot();
+  const pausedBatchHarness = createPanelHarness(
+    {
+      ...sample,
+      stopped: [repo],
+      currentBatches: [],
+      turnBatches: { "batch-1": sample._allBatches[0] },
+      turns: [
+        {
+          repo,
+          status: "active",
+          batchId: "batch-1",
+          eligible: 0,
+          reason: "El proyecto está en pausa.",
+        },
+      ],
+    },
+    { icons: ["i-pause", "i-pulse", "i-clock"] },
+  );
+  const pausedBoard = pausedBatchHarness.elements.get("project-board");
+  const pausedWork = collectNodes(pausedBoard, (n) => n.className === "board-work")[0];
+  expect(collectText(pausedWork)).toContain("En pausa");
+  expect(collectText(pausedWork)).toContain("1 PR → #201");
+  expect(collectText(pausedWork)).not.toContain("Ver pausas");
+  expect(collectText(pausedWork)).not.toContain("El proyecto está en pausa.");
+  expect(pausedWork.getAttribute("aria-label")).toContain("En pausa");
+  expect(pausedWork.getAttribute("aria-label")).toContain("1 PR → #201");
+  expect(pausedWork.getAttribute("aria-label")).not.toContain("El proyecto está en pausa.");
+  expect(collectNodes(pausedWork, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(
+    "#i-pause",
+  );
+  pausedWork.click();
+  expect(pausedBatchHarness.elements.get("detail").open).toBeTrue();
+  const batchDetailTitle = collectNodes(
+    pausedBatchHarness.elements.get("detail-content"),
+    (n) => n.id === "detail-title",
+  )[0];
+  expect(collectText(batchDetailTitle)).toContain("Lote batch-1");
+
+  const pausedSourcesHarness = createPanelHarness(
+    {
+      ...sample,
+      stopped: ["*"],
+      currentBatches: [],
+      turnBatches: {
+        "batch-2": {
+          ...sample._allBatches[0],
+          id: "batch-2",
+          state: "awaiting",
+          pr: undefined,
+        },
+      },
+      turns: [
+        {
+          repo,
+          status: "blocked",
+          batchId: "batch-2",
+          eligible: 0,
+          reason: "El worker está en pausa.",
+        },
+      ],
+    },
+    { icons: ["i-pause", "i-pulse", "i-clock"] },
+  );
+  const pausedSourcesBoard = pausedSourcesHarness.elements.get("project-board");
+  const pausedSourcesWork = collectNodes(
+    pausedSourcesBoard,
+    (n) => n.className === "board-work",
+  )[0];
+  expect(collectText(pausedSourcesWork)).toContain("En pausa");
+  expect(collectText(pausedSourcesWork)).toContain("Sonnet · 1 PR");
+  expect(collectText(pausedSourcesWork)).not.toContain("El worker está en pausa.");
+  expect(pausedSourcesWork.getAttribute("aria-label")).toContain("En pausa");
+  expect(pausedSourcesWork.getAttribute("aria-label")).toContain("Sonnet · 1 PR");
+  expect(pausedSourcesWork.getAttribute("aria-label")).not.toContain("El worker está en pausa.");
+  expect(collectNodes(pausedSourcesWork, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(
+    "#i-pause",
+  );
+
+  const idleRepo = "bookmark-save";
+  const idleHarness = createPanelHarness(
+    sampleSnapshot({
+      repos: [idleRepo],
+      prRepos: [idleRepo],
+      publish: [],
+      loopRepos: [],
+      rows: [],
+      batches: [],
+      postMerge: {},
+      deployments: {},
+      stamps: [{ repo: idleRepo, stamp: new Date(at).toISOString() }],
+    }),
+  );
+  const idleBoard = idleHarness.elements.get("project-board");
+  const naCells = collectNodes(idleBoard, (n) =>
+    String(n.className || "")
+      .split(" ")
+      .includes("board-na"),
+  );
+  expect(naCells).toHaveLength(4);
+  for (const [cell, area, text, hasLoops] of [
+    [naCells[0], "Loops", "Sin Loops", true],
+    [naCells[1], "Revisión y CI", "Sin actividad", false],
+    [naCells[2], "Post-merge", "Sin datos", false],
+    [naCells[3], "Última publicación", "Sin releases", false],
+  ] as const) {
+    const classes = String(cell.className || "").split(" ");
+    expect(classes).toContain("board-copy");
+    expect(classes).toContain("board-na");
+    expect(classes.includes("board-loops")).toBe(hasLoops);
+    const areaNode = collectNodes(cell, (n) => n.className === "board-area")[0];
+    expect(collectText(areaNode)).toBe(area);
+    expect(collectText(cell)).toContain(text);
+  }
+
   const empty = createPanelHarness(
     sampleSnapshot({ prRepos: [], repos: [], stamps: [], rows: [], batches: [] }),
   );
@@ -7216,6 +7403,675 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   expect(allText(get("loop-groups"))).not.toContain(importedRepo);
 });
 
+test("Gestionar apps clears removed repo loop filter while preserving picks from remaining repos", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let removed = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          removed = true;
+          return Response.json({ result: "removed", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: removed ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Fix remaining repo issue",
+                  problem: "Remaining problem",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            ...(removed
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [
+                      {
+                        key: `${importedRepo}:s2`,
+                        title: "Fix imported repo issue",
+                        problem: "Imported problem",
+                        goals: ["g2"],
+                        insights: ["i2"],
+                        risk: "LOW",
+                        scope: "SMALL",
+                        advice: { verdict: "suggest", reason: "Listo" },
+                      },
+                    ],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? {
+              ...baseSnapshot,
+              csrf: "next-csrf",
+              loopRepos: [repo],
+              prRepos: [repo],
+            }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  // Pick a pending task from the unaffected repo before filtering to the imported repo's loop.
+  const firstCheckbox = get("loop-list").querySelectorAll("input")[0];
+  expect(firstCheckbox).toBeDefined();
+  firstCheckbox.checked = true;
+  firstCheckbox.onchange();
+  expect(allText(get("loop-selection"))).toContain("Iniciar selección (1)");
+
+  // Select the imported repo's loop in the sidebar.
+  const importedLoopBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find(
+      (b: { dataset?: { focusKey?: string } }) =>
+        b.dataset?.focusKey === `loop-group:${importedRepo}/g2`,
+    );
+  expect(importedLoopBtn).toBeDefined();
+  importedLoopBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+
+  // Open Gestionar apps and remove the imported repo while the pick is still active.
+  await get("loop-import").onclick();
+  const removeBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeBtn).toBeDefined();
+  removeBtn.onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  // Orphaned loop filter clears to Todos los loops, unaffected pick stays intact, and items render.
+  const allLoopsBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === "loop-group:all");
+  expect(allLoopsBtn?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Remaining problem");
+  expect(allText(get("loop-selection"))).toContain("Iniciar selección (1)");
+  expect(get("loop-list").querySelectorAll("input")[0].checked).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("App quitada del panel.");
+});
+
+test("Loops display reconciles stale loop filter when loaded board no longer contains it", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+  };
+  let goalRemoved = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: goalRemoved ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Keep visible item",
+                  problem: "Visible remaining item",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            ...(goalRemoved
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        goalRemoved ? { ...baseSnapshot, loopRepos: [repo], prRepos: [repo] } : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  // Filter to importedRepo/g2, then simulate server removing that repo/goal before refresh.
+  const importedLoopBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find(
+      (b: { dataset?: { focusKey?: string } }) =>
+        b.dataset?.focusKey === `loop-group:${importedRepo}/g2`,
+    );
+  expect(importedLoopBtn).toBeDefined();
+  importedLoopBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+
+  goalRemoved = true;
+  await h.api.refresh();
+
+  const allLoopsBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === "loop-group:all");
+  expect(allLoopsBtn?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Visible remaining item");
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+  );
+});
+
+test("Loops display preserves active loop filter while project is unsynced (at: 0) and reconciles once synced without it", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+  };
+  let phase: "synced" | "restarting" | "recovered" | "goal-missing" = "synced";
+  let revision = 1;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops") {
+        const importedProject =
+          phase === "restarting"
+            ? {
+                repo: importedRepo,
+                at: 0,
+                ready: false,
+                tasks: [],
+                goals: [],
+                solutions: [],
+              }
+            : phase === "goal-missing"
+              ? {
+                  repo: importedRepo,
+                  at: Date.now(),
+                  ready: true,
+                  tasks: [],
+                  goals: [{ id: "g3", title: "Goal 3" }],
+                  solutions: [],
+                }
+              : {
+                  repo: importedRepo,
+                  at: Date.now(),
+                  ready: true,
+                  tasks: [],
+                  goals: [{ id: "g2", title: "Goal 2" }],
+                  solutions: [
+                    {
+                      key: `${importedRepo}:s2`,
+                      title: "Fix imported repo issue",
+                      problem: "Imported problem",
+                      goals: ["g2"],
+                      insights: ["i2"],
+                      risk: "LOW",
+                      scope: "SMALL",
+                      advice: { verdict: "suggest", reason: "Listo" },
+                    },
+                  ],
+                };
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Fix remaining repo issue",
+                  problem: "Remaining problem",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            importedProject,
+          ],
+        });
+      }
+      return Response.json(baseSnapshot);
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+  const loopBtn = (focusKey: string) =>
+    get("loop-groups")
+      .querySelectorAll("button")
+      .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === focusKey);
+
+  // 1. Filter to importedRepo/g2 while synced.
+  get("notice").hidden = true;
+  const initialBtn = loopBtn(`loop-group:${importedRepo}/g2`);
+  expect(initialBtn).toBeDefined();
+  initialBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+  expect(allText(get("loop-list"))).toContain("Imported problem");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 2. Worker restarts: importedRepo arrives with at: 0 and no goals.
+  // The active filter must be preserved without showing a stale-filter notice.
+  phase = "restarting";
+  revision = 2;
+  await h.api.refresh();
+  expect(get("notice").hidden).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("");
+  expect(loopBtn("loop-group:all")?.getAttribute("aria-pressed")).toBe("false");
+  expect(allText(get("loop-list"))).toContain("Sincronizando los proyectos…");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 3. Project finishes syncing with the loop again: filter recovers automatically with no notice.
+  phase = "recovered";
+  revision = 3;
+  await h.api.refresh();
+  expect(get("notice").hidden).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("");
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+  expect(loopBtn(`loop-group:${importedRepo}/g2`)?.getAttribute("aria-pressed")).toBe("true");
+  expect(allText(get("loop-list"))).toContain("Imported problem");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 4. Project has a valid sync (at > 0) that no longer includes g2: filter clears with notice.
+  phase = "goal-missing";
+  revision = 4;
+  await h.api.refresh();
+  expect(loopBtn("loop-group:all")?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Remaining problem");
+  expect(get("notice").hidden).toBeFalse();
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+  );
+});
+
+test("Gestionar apps collapses confirming row, keeps list locked, and focuses Volver a consultar on HTTP 400 and 409", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  for (const status of [400, 409]) {
+    const h = createPanelHarness(baseSnapshot, {
+      hash: "#loops",
+      manualTimers: true,
+      fetchImpl: async (url, options) => {
+        if (url === "/dashboard/loops/apps") {
+          if (options?.method === "POST") {
+            return Response.json({ error: "stale" }, { status });
+          }
+          return Response.json({
+            apps: [
+              { repo: importedRepo, branch: "develop", status: "added" },
+              { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+              { repo, branch: "main", status: "configured" },
+            ],
+          });
+        }
+        if (url === "/dashboard/loops") {
+          return Response.json({
+            active: 0,
+            limit: 5,
+            revision: 1,
+            projects: [
+              {
+                repo,
+                at: Date.now(),
+                ready: true,
+                tasks: [],
+                goals: [{ id: "g1", title: "Goal 1" }],
+                solutions: [],
+              },
+            ],
+          });
+        }
+        return Response.json(baseSnapshot);
+      },
+    });
+    await h.api.refresh();
+    const get = (id: string) => h.elements.get(id);
+    const dialog = () => get("detail-content");
+    const allText = (node: unknown): string => {
+      if (typeof node === "string") return node;
+      if (!node || typeof node !== "object") return "";
+      const el = node as { textContent?: string; children?: unknown[] };
+      return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+    };
+
+    await get("loop-import").onclick();
+    const removeBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Quitar");
+    expect(removeBtn).toBeDefined();
+    const row = removeBtn._parent;
+    removeBtn.onclick();
+    expect(row.classList.contains("is-confirming")).toBeTrue();
+
+    const confirmBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Confirmar");
+    expect(confirmBtn).toBeDefined();
+    await confirmBtn.onclick();
+
+    // Confirm bar collapses, label resets, alert displays, stale list controls remain disabled, and focus moves to Volver a consultar.
+    expect(get("detail").open).toBeTrue();
+    expect(confirmBtn.textContent).toBe("Confirmar");
+    expect(row.classList.contains("is-confirming")).toBeFalse();
+    expect(removeBtn.hidden).toBeFalse();
+    expect(removeBtn.disabled).toBeTrue();
+    expect(allText(dialog())).not.toContain("Quitando…");
+    expect(allText(dialog())).not.toContain("¿Quitar del panel? No modifica Stitch.");
+    expect(allText(dialog())).toContain("Cambió el catálogo. Volvé a consultar las apps.");
+
+    const checkbox = dialog().querySelectorAll("input")[0];
+    expect(checkbox?.disabled).toBeTrue();
+
+    const retryBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Volver a consultar");
+    const closeBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: { textContent?: string }) => b.textContent === "Cerrar");
+    expect(retryBtn?.hidden).toBeFalse();
+    expect(retryBtn?.disabled).toBeFalse();
+    expect(closeBtn?.disabled).toBeFalse();
+    expect(h.document.activeElement).toBe(retryBtn);
+  }
+});
+
+test("Gestionar apps collapses confirming row, unlocks controls, focuses Quitar, and allows retry after network error", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let attempts = 0;
+  let removed = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          attempts++;
+          if (attempts === 1) throw new TypeError("network failure");
+          removed = true;
+          return Response.json({ result: "removed", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: removed ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+            ...(removed
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? { ...baseSnapshot, csrf: "next-csrf", loopRepos: [repo], prRepos: [repo] }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  await get("loop-import").onclick();
+  const removeBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeBtn).toBeDefined();
+  const row = removeBtn._parent;
+  removeBtn.onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  // Confirm bar collapses, label resets, list controls unlock, alert shows, and focus restores to Quitar.
+  expect(attempts).toBe(1);
+  expect(get("detail").open).toBeTrue();
+  expect(confirmBtn.textContent).toBe("Confirmar");
+  expect(row.classList.contains("is-confirming")).toBeFalse();
+  expect(removeBtn.hidden).toBeFalse();
+  expect(removeBtn.disabled).toBeFalse();
+  const availableCheckbox = dialog().querySelectorAll("input")[0];
+  expect(availableCheckbox?.disabled).toBeFalse();
+  const importBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim().startsWith("Importar"));
+  const retryBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Volver a consultar");
+  expect(importBtn).toBeDefined();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeTrue();
+  expect(retryBtn?.hidden).toBeFalse();
+  expect(retryBtn?.disabled).toBeFalse();
+  expect(retryBtn?.className).toBe("btn");
+  expect(allText(dialog())).not.toContain("Quitando…");
+  expect(allText(dialog())).toContain(
+    "No se pudo quitar la app. Consultá el catálogo antes de reintentar.",
+  );
+  expect(h.document.activeElement).toBe(removeBtn);
+
+  // Marking an available app enables the visible Importar button (and unchecking disables it again).
+  availableCheckbox.checked = true;
+  availableCheckbox.onchange();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeFalse();
+  expect(importBtn.textContent).toBe("Importar (1)");
+  availableCheckbox.checked = false;
+  availableCheckbox.onchange();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeTrue();
+  expect(importBtn.textContent).toBe("Importar");
+
+  // Retrying removal directly from Quitar succeeds without reloading the page.
+  removeBtn.onclick();
+  const retryConfirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(retryConfirmBtn).toBeDefined();
+  await retryConfirmBtn.onclick();
+
+  expect(attempts).toBe(2);
+  expect(get("detail").open).toBeFalse();
+  expect(allText(get("loop-groups"))).not.toContain(importedRepo);
+
+  // Marking an available app after a removal network error also allows submitting Importar directly.
+  let importedBody = "";
+  const hImport = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          const body = String(options.body ?? "");
+          if (body.includes("action=remove")) throw new TypeError("network failure");
+          importedBody = body;
+          return Response.json({ result: "added", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            { repo: importedRepo, branch: "develop", status: "added" },
+            { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+          ],
+        });
+      }
+      return Response.json(baseSnapshot);
+    },
+  });
+  await hImport.api.refresh();
+  const getImport = (id: string) => hImport.elements.get(id);
+  const importDialog = () => getImport("detail-content");
+  await getImport("loop-import").onclick();
+  const removeBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  removeBtn2.onclick();
+  const confirmBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  await confirmBtn2.onclick();
+  const checkbox2 = importDialog().querySelectorAll("input")[0];
+  const importBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim().startsWith("Importar"));
+  checkbox2.checked = true;
+  checkbox2.onchange();
+  expect(importBtn2.hidden).toBeFalse();
+  expect(importBtn2.disabled).toBeFalse();
+  await importBtn2.onclick();
+  expect(importedBody).toContain("confirm=import%3A1");
+  expect(importedBody).toContain("pick=k-second");
+  expect(getImport("detail").open).toBeFalse();
+});
+
 test("Gestionar apps shows import impact warning only when available apps exist", async () => {
   const warning =
     "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
@@ -7291,6 +8147,165 @@ test("Gestionar apps shows import impact warning only when available apps exist"
     .querySelectorAll("button")
     .find((b: unknown) => allText(b).trim() === "Importar");
   expect(submitWithoutAvailable?.hidden).toBeTrue();
+});
+
+test("Gestionar apps renders unavailable app badges and recovers from stale catalog on remove", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let removeAttempts = 0;
+  let removed = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          const body = new URLSearchParams(options.body);
+          if (body.get("action") === "remove") {
+            removeAttempts++;
+            if (removeAttempts === 1) {
+              return new Response(JSON.stringify({ error: "stale" }), { status: 409 });
+            }
+            removed = true;
+            return Response.json({ result: "removed", csrf: "next-csrf" });
+          }
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo, branch: "main", status: "configured" },
+            { repo: "ambiguous-app", status: "ambiguous" },
+            { repo: "paused-app", status: "paused" },
+            { repo: "other-app", status: "mystery" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 0,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? {
+              ...baseSnapshot,
+              csrf: "next-csrf",
+              loopRepos: [repo],
+              prRepos: [repo],
+            }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  type NodeLike = { className?: string; textContent?: string; children?: unknown[] };
+  const findNodes = (
+    node: unknown,
+    predicate: (el: NodeLike) => boolean,
+    found: NodeLike[] = [],
+  ): NodeLike[] => {
+    if (!node || typeof node !== "object") return found;
+    const el = node as NodeLike;
+    if (predicate(el)) found.push(el);
+    for (const child of el.children ?? []) findNodes(child, predicate, found);
+    return found;
+  };
+
+  await get("loop-import").onclick();
+  const initialText = allText(dialog());
+  expect(initialText).toContain("No disponibles (3)");
+  const readonlyRows = findNodes(
+    dialog(),
+    (el) =>
+      typeof el.className === "string" && el.className.split(" ").includes("loop-app-readonly"),
+  );
+  const badgeFor = (name: string) => {
+    const row = readonlyRows.find(
+      (r) =>
+        findNodes(
+          r,
+          (el) =>
+            typeof el.className === "string" &&
+            el.className.split(" ").includes("loop-app-name") &&
+            allText(el).trim() === name,
+        ).length > 0,
+    );
+    expect(row).toBeDefined();
+    const badges = findNodes(
+      row,
+      (el) =>
+        typeof el.className === "string" && el.className.split(" ").includes("loop-app-badge"),
+    );
+    expect(badges).toHaveLength(1);
+    return allText(badges[0]).trim();
+  };
+  expect(badgeFor(repo)).toBe("Configurada en el servidor");
+  expect(badgeFor("ambiguous-app")).toBe("Más de un workspace coincide");
+  expect(badgeFor("paused-app")).toBe("Proyecto en pausa");
+  expect(badgeFor("other-app")).toBe("No disponible");
+
+  // First remove attempt returns 409 (stale catalog): dialog stays open with retry action.
+  const removeBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeBtn).toBeDefined();
+  removeBtn.onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  expect(removeAttempts).toBe(1);
+  expect(get("detail").open).toBeTrue();
+  expect(allText(dialog())).toContain("Cambió el catálogo. Volvé a consultar las apps.");
+  const retryBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Volver a consultar");
+  expect(retryBtn).toBeDefined();
+  expect(retryBtn.hidden).toBeFalse();
+
+  // Retrying reloads the catalog and allows the second remove attempt to succeed.
+  await retryBtn.onclick();
+  const retryRemoveBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(retryRemoveBtn).toBeDefined();
+  retryRemoveBtn.onclick();
+  const retryConfirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(retryConfirmBtn).toBeDefined();
+  await retryConfirmBtn.onclick();
+
+  expect(removeAttempts).toBe(2);
+  expect(get("detail").open).toBeFalse();
+  expect(get("repo").children.some((o: { value: string }) => o.value === importedRepo)).toBeFalse();
 });
 
 test("Loops sidebar and tab buttons omit aria-label so counts remain in computed names", async () => {
@@ -11095,7 +12110,10 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
 
   const h = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
   expect(h.elements.get("processing").hidden).toBeTrue();
-  expect(h.elements.get("batch-capacity").hidden).toBeFalse();
+  expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(h.elements.get("turns").hidden).toBeTrue();
+  expect(h.elements.get("wait-summary").hidden).toBeFalse();
+  expect(h.elements.get("wait-summary").textContent).toContain("1 en espera");
   expect(h.elements.get("unblock").hidden).toBeFalse();
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
 
@@ -11104,6 +12122,7 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   await new Promise((r) => setTimeout(r, 0));
   expect(h.elements.get("processing").hidden).toBeFalse();
   expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(h.elements.get("wait-summary").hidden).toBeTrue();
   const loosePills = h.elements.get("processing-options").children;
   const eligiblePill = loosePills.find((b: any) => b.dataset.status === "eligible");
   expect(eligiblePill.getAttribute("aria-pressed")).toBe("false");
@@ -19061,10 +20080,12 @@ test("showReleases attributes next scheduled project(s) and splits active retry 
     ),
   ).toHaveLength(1);
 
-  // 3. Non-retry card keeps single .policy-edit button.
+  // 3. Non-retry card keeps single .policy-edit button with aria-haspopup="dialog".
   const normalCard = cards[1];
   expect(findAll(normalCard, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
-  expect(findAll(normalCard, (el) => el.className.includes("policy-edit"))).toHaveLength(1);
+  const normalEditButtons = findAll(normalCard, (el) => el.className.includes("policy-edit"));
+  expect(normalEditButtons).toHaveLength(1);
+  expect(normalEditButtons[0].getAttribute("aria-haspopup")).toBe("dialog");
 
   // 4. Multiple projects sharing earliest nextAt render "<repo> y N más".
   h.api.getData().releaseSettings[secondRepo].nextAt = nextEarly;
@@ -19076,6 +20097,162 @@ test("showReleases attributes next scheduled project(s) and splits active retry 
   h.api.showReleases([thirdRepo]);
   expect(nextRepoEl.hidden).toBeTrue();
   expect(nextRepoEl.textContent).toBe("");
+});
+
+test("showReleases and releaseDetail suppress retry and schedule countdowns when paused per project or globally", () => {
+  const nextAt = Date.UTC(2026, 11, 24, 2, 0, 0);
+  const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+
+  const makeRelease = (r: string, extra: Record<string, unknown> = {}) => ({
+    repo: r,
+    version: "nightly-2026-12-23",
+    state: "failed",
+    start: Date.UTC(2026, 11, 23, 23, 0, 0),
+    updated: Date.UTC(2026, 11, 23, 23, 5, 0),
+    retryAt: null,
+    ...extra,
+  });
+
+  const retryRelease = makeRelease(repo, { retryAt });
+  const snap = sampleSnapshot({
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [repo, thirdRepo],
+    releases: [retryRelease, makeRelease(secondRepo, { state: "done" })],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  const h = createPanelHarness(snap, { manualTimers: true });
+  const detailContent = h.document.getElementById("detail-content");
+  const projectsEl = h.document.getElementById("projects");
+
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+  const modalTitle = () => textOf(findAll(detailContent, (el) => el.id === "detail-title")[0]);
+  const fieldValue = (label: string): string => {
+    const terms = findAll(detailContent, (el) => el.tagName === "DT");
+    const defs = findAll(detailContent, (el) => el.tagName === "DD");
+    const idx = terms.findIndex((dt) => textOf(dt) === label);
+    return idx >= 0 ? textOf(defs[idx]) : "";
+  };
+
+  // 1. Per-project pause: paused retry card and paused manual card hide countdowns and show "En pausa".
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  const [pausedRetryCard, activeCard, pausedManualCard] = projectsEl.children;
+
+  for (const card of [pausedRetryCard, pausedManualCard]) {
+    expect(findAll(card, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
+    expect(findAll(card, (el) => el.className.includes("policy-retry"))).toHaveLength(0);
+    const editBtn = findAll(card, (el) => el.className.includes("policy-edit"))[0];
+    expect(editBtn).toBeDefined();
+    expect(editBtn.disabled).toBeFalsy();
+    expect(editBtn.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(textOf(editBtn)).toBe("En pausa");
+    expect(textOf(editBtn)).not.toContain("Reintento · ");
+    expect(textOf(editBtn)).not.toContain("Próxima · ");
+  }
+
+  // Clicking .policy-edit on a paused card still opens editReleasePolicy.
+  const pausedEditBtn = findAll(pausedRetryCard, (el) => el.className.includes("policy-edit"))[0];
+  pausedEditBtn.onclick?.({ type: "click" });
+  expect(modalTitle()).toBe("Releases · " + repo);
+  expect(
+    findAll(
+      detailContent,
+      (el) =>
+        el.tagName === "FORM" && findAll(el, (c) => c.className === "release-policy").length > 0,
+    ),
+  ).toHaveLength(1);
+
+  // Unpaused project card still shows its schedule countdown.
+  const activeEditBtn = findAll(activeCard, (el) => el.className.includes("policy-edit"))[0];
+  expect(textOf(activeEditBtn)).toContain("Próxima · ");
+  expect(activeEditBtn.getAttribute("aria-haspopup")).toBe("dialog");
+
+  // 2. releaseDetail shows "En pausa" for "Próximo intento" when paused per project.
+  h.api.releaseDetail(retryRelease);
+  expect(fieldValue("Próximo intento")).toBe("En pausa");
+  expect(textOf(detailContent)).toContain(
+    "El proyecto está en pausa. Reanudalo para reintentar la release.",
+  );
+  const pausedModalRetryBtn = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el).includes("Reintentar release"),
+  )[0];
+  expect(pausedModalRetryBtn.disabled).toBeTrue();
+
+  // 3. Global pause ("*") suppresses countdowns on all project cards and in releaseDetail.
+  h.api.getData().stopped = ["*"];
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  for (const card of projectsEl.children) {
+    expect(findAll(card, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
+    const editBtn = findAll(card, (el) => el.className.includes("policy-edit"))[0];
+    expect(editBtn).toBeDefined();
+    expect(editBtn.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(textOf(editBtn)).toBe("En pausa");
+    expect(textOf(editBtn)).not.toContain("Reintento · ");
+    expect(textOf(editBtn)).not.toContain("Próxima · ");
+  }
+  h.api.releaseDetail(retryRelease);
+  expect(fieldValue("Próximo intento")).toBe("En pausa");
+
+  // 4. After resume, releaseDetail restores the retry timestamp and showReleases restores countdowns.
+  h.api.getData().stopped = [];
+  h.api.releaseDetail(retryRelease);
+  expect(fieldValue("Próximo intento")).toContain(" ART");
+  expect(fieldValue("Próximo intento")).not.toBe("En pausa");
+  const resumedModalRetryBtn = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el).includes("Reintentar release"),
+  )[0];
+  expect(resumedModalRetryBtn.disabled).toBeFalse();
+
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  expect(
+    findAll(projectsEl.children[0], (el) => el.className.includes("policy-retry")),
+  ).toHaveLength(1);
+  expect(textOf(projectsEl.children[1])).toContain("Próxima · ");
 });
 
 test("dashboardPage includes #next-release-repo in the schedule card", () => {
@@ -19866,6 +21043,251 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
     expect(collectText(button)).toContain(label);
     expect(collectText(button)).not.toContain("Pasó");
   }
+});
+
+test("Resumen hides #publication and #batch-capacity while rendering slim schedule and wait strips", () => {
+  const nextEarly = Date.UTC(2026, 11, 25, 2, 0, 0); // 23:00 ART on jue, 24 dic
+  const nextLate = Date.UTC(2026, 11, 26, 2, 0, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+  const snapshot = sampleSnapshot({
+    prRepos: [repo, secondRepo, thirdRepo],
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [thirdRepo],
+    quota: {
+      used: 2,
+      limit: 10,
+      remaining: 8,
+      paused: false,
+      parallelBatches: 4,
+      activeRepos: [repo, secondRepo],
+    },
+    turns: [
+      { repo, status: "active", eligible: 5, reason: "Lote en curso." },
+      { repo: secondRepo, status: "pc", eligible: 3, reason: "CI en la PC." },
+    ],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "22:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextLate,
+      },
+    },
+  });
+
+  for (const hash of ["", "#resumen"]) {
+    const h = createPanelHarness(snapshot, { hash, manualTimers: true });
+    expect(h.elements.get("overview").hidden).toBeFalse();
+    expect(h.elements.get("workspace").hidden).toBeFalse();
+    expect(h.elements.get("publication").hidden).toBeTrue();
+    expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+    expect(h.elements.get("turns").hidden).toBeTrue();
+
+    expect(h.elements.get("overview-schedule").hidden).toBeFalse();
+    expect(h.elements.get("overview-next-release").textContent).toContain("23:00 ART");
+    expect(h.elements.get("overview-next-release").textContent).toContain(repo + " y 1 más");
+
+    expect(h.elements.get("wait-summary").hidden).toBeFalse();
+    expect(h.elements.get("wait-summary").textContent).toContain(
+      "PRs elegibles · 5 esperan que termine otro lote · 3 esperan el CI en la PC · 2 turnos libres",
+    );
+  }
+
+  // Opening #releases shows #publication with full #next-release, #projects, and #history.
+  const rel = createPanelHarness(snapshot, { hash: "#releases", manualTimers: true });
+  expect(rel.elements.get("publication").hidden).toBeFalse();
+  expect(rel.elements.get("overview").hidden).toBeTrue();
+  expect(rel.elements.get("workspace").hidden).toBeTrue();
+  expect(rel.elements.get("next-release").textContent).toBe("23:00 ART");
+  expect(rel.elements.get("projects").children).toHaveLength(3);
+  expect(rel.elements.get("history").hidden).toBeFalse();
+});
+
+test("Próxima ventana strip renders En pausa, Sin horario, and hides outside Resumen or with no projects", () => {
+  const nextAt = Date.UTC(2026, 11, 25, 2, 0, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+  const scheduledSetting = {
+    revision: 0,
+    scheduled: true,
+    days: [1, 2, 3, 4, 5],
+    time: "23:00",
+    timeoutMinutes: 60,
+    retries: 2,
+    retryMinutes: 5,
+    nextAt,
+  };
+  const manualSetting = {
+    revision: 0,
+    scheduled: false,
+    days: [],
+    time: "23:00",
+    timeoutMinutes: 60,
+    retries: 2,
+    retryMinutes: 5,
+  };
+
+  // 1. All publishable projects paused -> "En pausa" (even when a non-publishable repo is active and paused repos have nextAt).
+  const allPaused = sampleSnapshot({
+    prRepos: [repo, secondRepo, thirdRepo],
+    publish: [repo, secondRepo],
+    stopped: [repo, secondRepo],
+    releaseSettings: {
+      [repo]: scheduledSetting,
+      [secondRepo]: scheduledSetting,
+    },
+  });
+  const pausedHarness = createPanelHarness(allPaused, { hash: "#resumen", manualTimers: true });
+  expect(pausedHarness.elements.get("overview-schedule").hidden).toBeFalse();
+  expect(pausedHarness.elements.get("overview-next-release").textContent).toBe("En pausa");
+
+  // 2. No project has a scheduled window -> "Sin horario" (including partial pause and no-publishable-repos cases).
+  for (const unscheduledSnapshot of [
+    sampleSnapshot({
+      prRepos: [repo, secondRepo],
+      publish: [repo, secondRepo],
+      stopped: [],
+      releaseSettings: {
+        [repo]: manualSetting,
+        [secondRepo]: manualSetting,
+      },
+    }),
+    sampleSnapshot({
+      prRepos: [repo, secondRepo],
+      publish: [repo, secondRepo],
+      stopped: [repo],
+      releaseSettings: {
+        [repo]: scheduledSetting,
+        [secondRepo]: manualSetting,
+      },
+    }),
+    sampleSnapshot({
+      prRepos: [repo],
+      publish: [],
+      stopped: [repo],
+      releaseSettings: {},
+    }),
+  ]) {
+    const h = createPanelHarness(unscheduledSnapshot, { hash: "#resumen", manualTimers: true });
+    expect(h.elements.get("overview-schedule").hidden).toBeFalse();
+    expect(h.elements.get("overview-next-release").textContent).toBe("Sin horario");
+  }
+
+  // 3. Hidden outside Resumen (#releases, #prs, #loops), both on direct load and after navigating away from #resumen.
+  const scheduledSnapshot = sampleSnapshot({
+    prRepos: [repo, secondRepo],
+    publish: [repo],
+    releaseSettings: { [repo]: scheduledSetting },
+  });
+  for (const hash of ["#releases", "#prs", "#loops"]) {
+    const direct = createPanelHarness(scheduledSnapshot, { hash, manualTimers: true });
+    expect(direct.elements.get("overview-schedule").hidden).toBeTrue();
+  }
+  const nav = createPanelHarness(scheduledSnapshot, { hash: "#resumen", manualTimers: true });
+  expect(nav.elements.get("overview-schedule").hidden).toBeFalse();
+  for (const hash of ["#releases", "#prs", "#loops"]) {
+    nav.location.hash = hash;
+    nav.window.onhashchange();
+    expect(nav.elements.get("overview-schedule").hidden).toBeTrue();
+  }
+
+  // 4. Hidden on Resumen when no projects are visible.
+  const emptyProjects = sampleSnapshot({
+    prRepos: [],
+    publish: [],
+    loopRepos: [],
+    releaseSettings: {},
+  });
+  const emptyHarness = createPanelHarness(emptyProjects, { hash: "#resumen", manualTimers: true });
+  expect(emptyHarness.elements.get("overview-schedule").hidden).toBeTrue();
+});
+
+test("Slim wait summary hides cleanly when data.turns has no waiting entries and dashboardPage includes new strips", () => {
+  const idleSnapshot = sampleSnapshot({
+    turns: [{ repo, status: "idle", eligible: 0 }],
+  });
+  const idleHarness = createPanelHarness(idleSnapshot, { hash: "#resumen", manualTimers: true });
+  expect(idleHarness.elements.get("wait-summary").hidden).toBeTrue();
+  expect(idleHarness.elements.get("wait-summary").textContent).toBe("");
+
+  const emptySnapshot = sampleSnapshot({ turns: [] });
+  const emptyHarness = createPanelHarness(emptySnapshot, { hash: "#resumen", manualTimers: true });
+  expect(emptyHarness.elements.get("wait-summary").hidden).toBeTrue();
+
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('id="overview-schedule"');
+  expect(html).toContain('id="overview-releases-link" href="#releases"');
+  expect(html).toContain('id="wait-summary"');
+});
+
+test("Dokploy deployment cards appear only in Releases, Resumen shows status/mode/branch in Última publicación, and README stays in sync", async () => {
+  const directRepo = "stitch-orchestrator";
+  const deployedAt = Date.UTC(2026, 11, 24, 18, 30, 0); // 15:30 ART
+  const snapshot = sampleSnapshot({
+    prRepos: [repo, directRepo],
+    publish: [repo],
+    deployments: {
+      [directRepo]: {
+        status: "done",
+        automatic: false,
+        branch: "develop",
+        at: deployedAt,
+      },
+    },
+  });
+
+  const resumen = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
+  expect(resumen.elements.get("publication").hidden).toBeTrue();
+  const boardText = collectText(resumen.elements.get("project-board"));
+  expect(boardText).toContain("Última publicación");
+  expect(boardText).toContain("Desplegado");
+  expect(boardText).toContain("Manual · develop");
+  expect(boardText).not.toContain("ART");
+
+  const releases = createPanelHarness(snapshot, { hash: "#releases", manualTimers: true });
+  expect(releases.elements.get("publication").hidden).toBeFalse();
+  const projectsText = collectText(releases.elements.get("projects"));
+  expect(projectsText).toContain(directRepo);
+  expect(projectsText).toContain("Despliegue manual");
+  expect(projectsText).toContain("develop");
+  expect(projectsText).toContain("ART");
+
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  expect(readme).not.toMatch(/En\s+\*\*Resumen\*\*\s+y\s+\*\*Releases\*\*[^\n]*tarjetas/i);
+  const deploymentLine = readme
+    .split("\n")
+    .find((line) => line.includes("tools/deployments/README.md"));
+  expect(deploymentLine).toBeDefined();
+  expect(deploymentLine).not.toMatch(/\*\*Resumen\*\*[^.;\n]*tarjetas/i);
+  expect(deploymentLine).toContain("**Última publicación**");
+  expect(deploymentLine).toMatch(/\*\*Releases\*\*[^.\n]*tarjetas/i);
+  expect(deploymentLine).toMatch(/\*\*Releases\*\*[^.\n]*hora de inicio/i);
 });
 
 test("open integration PRs render dedicated read-only detail metadata and link to originating batch", async () => {
