@@ -6393,6 +6393,23 @@ function resolveHeadlessBrowser(
   return browser;
 }
 
+function buildHeadlessBrowserArgs(url: string, userDataDir: string): string[] {
+  return [
+    "--headless",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--no-proxy-server",
+    `--user-data-dir=${userDataDir}`,
+    "--window-size=1280,620",
+    "--dump-dom",
+    url,
+  ];
+}
+
 async function runHeadlessBrowser(options: {
   browser: string;
   url?: string;
@@ -6410,21 +6427,7 @@ async function runHeadlessBrowser(options: {
   const userDataDir = mkdtempSync(join(tmpdir(), "stitch-chrome-"));
   const args = options.buildArgs
     ? options.buildArgs(userDataDir)
-    : [
-        "--headless",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-extensions",
-        "--disable-background-networking",
-        "--no-proxy-server",
-        `--user-data-dir=${userDataDir}`,
-        "--window-size=1280,620",
-        "--dump-dom",
-        options.url!,
-      ];
+    : buildHeadlessBrowserArgs(options.url!, userDataDir);
 
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -6473,7 +6476,7 @@ async function runHeadlessBrowser(options: {
   }
 }
 
-test("headless browser test runner enforces CI availability, drains stderr, cleans temp profiles, and kills timed-out processes", async () => {
+test("headless browser test runner enforces CI availability, keeps Chrome sandboxing enabled, drains stderr, cleans temp profiles, and kills timed-out processes", async () => {
   expect(() => resolveHeadlessBrowser({ CI: "true" }, () => null)).toThrow(/required in CI/i);
   expect(() => resolveHeadlessBrowser({ CI: "1" }, () => null)).toThrow(/required in CI/i);
   expect(resolveHeadlessBrowser({ CI: "" }, () => null)).toBeNull();
@@ -6482,6 +6485,13 @@ test("headless browser test runner enforces CI availability, drains stderr, clea
     "/usr/bin/google-chrome",
   );
   expect(HEADLESS_BROWSER_TEST_TIMEOUT_MS).toBeGreaterThan(HEADLESS_BROWSER_TIMEOUT_MS);
+
+  const browserArgs = buildHeadlessBrowserArgs("http://127.0.0.1:8080/", "/tmp/profile");
+  expect(browserArgs).toContain("--headless");
+  expect(browserArgs).toContain("--user-data-dir=/tmp/profile");
+  expect(browserArgs).toContain("--dump-dom");
+  expect(browserArgs).toContain("http://127.0.0.1:8080/");
+  expect(browserArgs.some((arg) => /no-sandbox|disable-[a-z-]*sandbox/i.test(arg))).toBeFalse();
 
   // Draining >128KB of stderr must not deadlock, and the isolated temp profile must be deleted.
   const heavyStderr = await runHeadlessBrowser({
