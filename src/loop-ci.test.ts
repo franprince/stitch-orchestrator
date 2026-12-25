@@ -4,6 +4,7 @@ import { dependencyCI } from "./dependency-ci";
 import { type LoopPullAPI, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
+import { createNativeCIMemo, definition } from "./native-ci";
 import type { PCRequest } from "./pc-ci";
 
 const token = process.env.GITHUB_TOKEN;
@@ -848,6 +849,132 @@ jobs:
   await expect(
     dependencyCI(nativePrecedenceApi(true), { repo, pr, head: sha, base, branch }),
   ).rejects.toThrow("second failed run jobs read failed");
+
+  // 3c. Memoized job and definition reads must not retain rejections: with two failed runs where
+  //     the first failed on a real runner and only the second run's attempt-jobs read fails,
+  //     nativeRequest discards native routing and dependencyCI must re-read the second run's jobs
+  //     and report "failed" rather than propagating the cached attempt-jobs error.
+  const attemptFailureApi = async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return {
+        total_count: 2,
+        workflows: [
+          { path: ".github/workflows/ci-0.yml", state: "active" },
+          { path: ".github/workflows/ci-1.yml", state: "active" },
+        ],
+      };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [0, 1].map((i) => ({
+          id: 260 + i,
+          run_attempt: 1,
+          path: `.github/workflows/ci-${i}.yml`,
+          event: "pull_request",
+          head_sha: sha,
+          head_branch: branch,
+          head_repository: { full_name: ownerRepo, private: true },
+          actor: { login: "franprince" },
+          status: "completed",
+          conclusion: "failure",
+          pull_requests: [{ number: pr, base: { ref: "develop", sha: base }, head: { sha } }],
+        })),
+      };
+    if (path.includes("/260/attempts/1/jobs?") || path.includes("/260/jobs?"))
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            id: 360,
+            name: "Verify 0",
+            run_id: 260,
+            run_attempt: 1,
+            head_sha: sha,
+            status: "completed",
+            conclusion: "failure",
+            runner_id: 10,
+            steps: [
+              {
+                name: "Test 0",
+                conclusion: "failure",
+                started_at: "2026-01-01T00:00:00Z",
+                completed_at: "2026-01-01T00:00:05Z",
+              },
+            ],
+          },
+        ],
+      };
+    if (path.includes("/261/attempts/1/jobs?")) throw Error("second run attempt jobs read failed");
+    if (path.includes("/261/jobs?"))
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            id: 361,
+            name: "Verify 1",
+            run_id: 261,
+            run_attempt: 1,
+            head_sha: sha,
+            status: "completed",
+            conclusion: "failure",
+            runner_id: 11,
+            steps: [
+              {
+                name: "Test 1",
+                conclusion: "failure",
+                started_at: "2026-01-01T00:00:00Z",
+                completed_at: "2026-01-01T00:00:05Z",
+              },
+            ],
+          },
+        ],
+      };
+    throw Error(`Unexpected path: ${path}`);
+  };
+  const attemptFailureGate = await dependencyCI(attemptFailureApi, {
+    repo,
+    pr,
+    head: sha,
+    base,
+    branch,
+  });
+  expect(attemptFailureGate.state).toBe("failed");
+  if (attemptFailureGate.state === "failed") {
+    expect(attemptFailureGate.failures.map((f) => f.id)).toEqual([360, 361]);
+  }
+
+  // Memoized definition reads must also evict rejections so a subsequent read retries.
+  let defCalls = 0;
+  const defRetryMemo = createNativeCIMemo();
+  const defRetryApi = async (path: string) => {
+    if (path.startsWith("contents/.github/workflows/ci-0.yml?ref=")) {
+      defCalls++;
+      if (defCalls <= 2) throw Error("transient workflow read failure");
+      return {
+        type: "file",
+        encoding: "base64",
+        sha: "0".repeat(40),
+        content: b64(workflowYaml(0, 0)),
+      };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  await expect(
+    definition(
+      defRetryApi,
+      { repo, pr, head: sha, base, branch },
+      ".github/workflows/ci-0.yml",
+      defRetryMemo,
+    ),
+  ).rejects.toThrow("transient workflow read failure");
+  const retriedSpec = await definition(
+    defRetryApi,
+    { repo, pr, head: sha, base, branch },
+    ".github/workflows/ci-0.yml",
+    defRetryMemo,
+  );
+  expect(retriedSpec?.routed).toBe(true);
+  expect(defCalls).toBe(4);
 
   // 4. trustedCI fetches base and head in parallel (1 wave) while preserving error precedence.
   const managedFile = await Bun.file(

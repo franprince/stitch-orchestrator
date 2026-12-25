@@ -54,7 +54,9 @@ export function fetchRunJobs(
   let cached = memo.runJobs.get(key);
   if (!cached) {
     cached = read();
-    cached.catch(() => {});
+    cached.catch(() => {
+      if (memo.runJobs.get(key) === cached) memo.runJobs.delete(key);
+    });
     memo.runJobs.set(key, cached);
   }
   return cached;
@@ -142,7 +144,9 @@ export function definition(
   let cached = memo.definitions.get(workflow);
   if (!cached) {
     cached = loadDefinition(api, x, workflow, memo.limit);
-    cached.catch(() => {});
+    cached.catch(() => {
+      if (memo.definitions.get(workflow) === cached) memo.definitions.delete(workflow);
+    });
     memo.definitions.set(workflow, cached);
   }
   return cached;
