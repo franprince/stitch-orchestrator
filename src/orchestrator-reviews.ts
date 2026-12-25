@@ -63,6 +63,9 @@ type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 type PreflightResult =
   { ok: true; api: API } | { ok: false; response: { result: string; retryAt?: number } };
 
+// How long one refreshed PR keeps the current develop tip to itself.
+export const refreshHold = 3600000;
+
 function feedbackBlocked(feedback: Feedback) {
   return (
     feedback.requested ||
@@ -284,14 +287,31 @@ export class OrchestratorReviews {
     }
   }
 
-  private async refresh(api: API, row: Row, base: string, current: () => boolean) {
+  private async refresh(
+    api: API,
+    row: Row,
+    base: string,
+    current: () => boolean,
+    candidates?: ReadonlySet<number>,
+  ) {
     const { num, sha } = row;
     // Do not churn through a queue of updates while GitHub syncs a new head.
+    const now = Date.now();
     if (
       this.db
         .query("SELECT 1 FROM orchestrator_refreshes WHERE requested>? LIMIT 1")
-        .get(Date.now() - 300000)
+        .get(now - 300000)
     )
+      return "refreshing";
+    // The up-to-date rule lets one PR merge per develop tip. A second head
+    // refreshed onto the same tip would need another update, review and CI.
+    // A holder that stopped being a candidate releases the tip.
+    const holders = this.db
+      .query<{ num: number }, [string, number]>(
+        "SELECT num FROM orchestrator_refreshes WHERE base=? AND requested>?",
+      )
+      .all(base, now - refreshHold);
+    if (holders.some((h) => h.num !== num && (!candidates || candidates.has(h.num))))
       return "refreshing";
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
     if (feedbackBlocked(feedback)) return "blocked";
@@ -325,7 +345,12 @@ export class OrchestratorReviews {
     }
   }
 
-  async advance(row: Row, authorized: (base?: string) => boolean, scope: Worker["loopScope"]) {
+  async advance(
+    row: Row,
+    authorized: (base?: string) => boolean,
+    scope: Worker["loopScope"],
+    candidates?: ReadonlySet<number>,
+  ) {
     const { num, sha } = row;
     let checkedBase: string | undefined;
     const current = () => !this.paused() && authorized(checkedBase);
@@ -355,7 +380,7 @@ export class OrchestratorReviews {
       return "protected";
     const allowed = scope(api, ownRepo, source.item, base, current);
     if (allowed !== "allow") return allowed === "manual" ? "sensitive" : allowed;
-    if (pr.base.sha !== base) return this.refresh(api, row, base, current);
+    if (pr.base.sha !== base) return this.refresh(api, row, base, current, candidates);
     if (action?.status === "ready") return (await this.send(num, sha, current)).result;
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
     if (feedbackBlocked(feedback)) return "blocked";

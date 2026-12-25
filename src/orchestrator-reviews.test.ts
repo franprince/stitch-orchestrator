@@ -9,7 +9,7 @@ import {
 } from "./github";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
-import { OrchestratorReviews } from "./orchestrator-reviews";
+import { OrchestratorReviews, refreshHold } from "./orchestrator-reviews";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
 
@@ -434,6 +434,35 @@ test("a stale base refreshes only a scoped Loop head once and waits for a fresh 
       });
     expect(state.writes).toEqual([]);
     expect(calls).toBe(variant === "allow" || variant === "unconfirmed" ? 1 : 0);
+  }
+});
+
+test("one refreshed PR holds a develop tip until it moves, the hold expires or the PR drops out", async () => {
+  for (const variant of ["held", "moved", "expired", "dropped"] as const) {
+    const { manual, controls, state, hooks } = automatic();
+    state.pull.base = { ref: "develop", sha: other };
+    const db = new Queue().db;
+    const reviews = new OrchestratorReviews(db, controls, manual.client);
+    let calls = 0;
+    reviews.refreshPull = async () => {
+      calls++;
+      return {};
+    };
+    const age = variant === "expired" ? refreshHold + 1 : 300001;
+    db.run("INSERT INTO orchestrator_refreshes VALUES(?,?,?,?)", [
+      num + 1,
+      other,
+      hooks.base,
+      Date.now() - age,
+    ]);
+    if (variant === "moved") hooks.base = "d".repeat(40);
+    const candidates = new Set(variant === "dropped" ? [num] : [num, num + 1]);
+    const result = await reviews.advance(linked, authorized, allowScope, candidates);
+    expect({ variant, result, calls }).toEqual(
+      variant === "held"
+        ? { variant, result: "refreshing", calls: 0 }
+        : { variant, result: "updated", calls: 1 },
+    );
   }
 });
 

@@ -96,5 +96,6 @@ Fran authorized Codex overflow for PR reviews, preserving subscriptions, avoidin
 
 29. When only `develop` advances, refresh at most one approval per project per poll. Wait for the current batch and give the first pending review up to five minutes before starting another for that base. Changes to code, requirements or findings still allow parallel review. Revalidate both commits before merging.
 30. After an inconclusive retry, wait for new evidence. A timeout alone cannot justify a repair request. Preserve operator pauses, uncertain closes and active integrations. Keep a failed CI attempt queued until its replacement is reserved atomically.
+31. For the orchestrator's own Loop PRs, update at most one stale branch per `develop` tip. Other candidates wait until `develop` advances, one hour passes or the updated PR stops being a candidate, because only one PR can merge on each tip and every extra update repeats the review and both CI workflows. A refused update releases the tip.
 
 See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how the panel reports this work.
