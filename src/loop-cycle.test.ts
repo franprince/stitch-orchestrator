@@ -1868,7 +1868,11 @@ function selectionFixture() {
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_select",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "routine-token",
   };
-  const payloads: { id: string; branch: string; context: { options: { title: string }[] } }[] = [];
+  const payloads: {
+    id: string;
+    branch: string;
+    context: { options: { title: string }[]; related: unknown[] };
+  }[] = [];
   const response = {
     session: "session_selected",
     parent: base,
@@ -1957,6 +1961,95 @@ test("Claude selects an alternative once across restarts with no direct API or w
     expect(s.events.slice(1)).toEqual(["start b"]);
     expect(s.loops.capacity().credit.used).toBe(0);
   }
+});
+
+test("selection includes the open PR behind the advice even after ten completed tasks", async () => {
+  const s = selectionFixture();
+  s.board.tasks = Array.from({ length: 12 }, (_, i) => ({
+    ...s.task,
+    id: "old" + i,
+    title: "History " + i,
+    insights: [],
+    assessment: "other" + i,
+    pr: 100 + i,
+  }));
+  s.board.tasks.push({ ...s.task, insights: [], assessment: "existing" });
+  await s.loops.tick();
+  expect(s.loops.view().projects[0].solutions[0]).toMatchObject({
+    advice: { verdict: "review", pr: 8 },
+    sharedGoalPR: true,
+  });
+  const context = s.payloads[0].context;
+  expect(context.related).toHaveLength(10);
+  expect(context.related[0]).toMatchObject({ pr: 8, title: "Calculate", openPRTitle: "Calculate" });
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+});
+
+test("Claude can decide with full Stitch slots and the verified choice waits for a free slot", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(1, 1, 0);
+  s.board.tasks = [
+    { ...s.task, state: "ACTIVE", assessment: "busy", insights: [], goals: [], pr: undefined },
+  ];
+  await s.loops.tick();
+  expect(s.payloads).toHaveLength(1);
+  const next = s.boot();
+  await next.tick();
+  expect(next.view().projects[0].solutions[0].automatic).toContain("Espera turno de Stitch");
+  expect(s.events).toHaveLength(1);
+  expect(next.capacity()).toMatchObject({ active: 1, pending: 0 });
+  s.board.tasks = [];
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+  expect(s.payloads).toHaveLength(1);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("a decision waiting for capacity cannot start after the related PR changes", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(1, 1, 0);
+  s.board.tasks = [
+    { ...s.task, insights: [], assessment: "existing" },
+    {
+      ...s.task,
+      id: "busy",
+      state: "BLOCKED",
+      goals: [],
+      insights: [],
+      assessment: "other",
+      pr: undefined,
+    },
+  ];
+  await s.loops.tick();
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.board.tasks.pop();
+  s.pr.state = "closed";
+  s.sync();
+  await s.boot().tick();
+  expect(s.payloads).toHaveLength(2);
+  expect(s.events).not.toContain("start");
+});
+
+test("untouched groups get a selection turn before a changed goal consumes another session", async () => {
+  const s = selectionFixture();
+  s.board.solutions.push({
+    ...s.board.solutions[0],
+    id: "b",
+    key: "k2",
+    title: "Second",
+    insights: ["j"],
+  });
+  await s.loops.tick();
+  expect(s.payloads).toHaveLength(1);
+  const [first, second] = s.loops.view().projects[0].solutions;
+  expect(first.automatic).toContain("En evaluación");
+  expect(second.automatic).toContain("Por evaluar");
+  s.board.goals[0].updated = "2026-12-25T20:10:23Z";
+  await s.boot().tick();
+  expect(s.payloads.map((p) => p.context.options[0].title)).toEqual(["Improve", "Second"]);
+  expect(s.events).toHaveLength(2);
 });
 
 test("a malformed, mismatched or unsafe selection never authorizes work or another fire", async () => {

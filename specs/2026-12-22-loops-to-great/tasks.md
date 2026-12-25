@@ -70,3 +70,10 @@
 - [x] 39. Verify fresh group reviews, overlap and size limits, active batches and restarts.
 - [x] 40. Verify no-PR follow-up once, restart safety, task changes, shared suggestions and Great.
   - Local checks on d10eec1 passed the frozen install, strict Biome checks, typecheck, 1,039 Bun tests and 55 dispatcher tests. Production verification follows the checked worker rollout. The separate UI rollout is independent.
+
+## Agent decisions for pending suggestions
+
+- [x] 41. Verify the agent sees the cited PR and the dashboard distinguishes its status from a block.
+- [x] 42. Verify subscription decisions under saturation, rotation, restart and the final capacity check. Run local quality gates.
+
+Local verification for 41–42 on b2cd60a passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,043 Bun tests and 55 PC CI tests. The browser tests required a local listener outside the sandbox. Verify both images after the checked release and confirm new selection receipts in production.
