@@ -23178,12 +23178,14 @@ test("overview renders skip hidden #deploys rebuilds and opening #releases rende
   expect(deploys.children[11].getAttribute("aria-label")).toContain(`${repo} v1.0.1`);
 
   // While #releases stays open, subsequent refreshes update visible history rows with current display fields.
-  currentSnapshot = {
-    ...currentSnapshot,
-    releases: currentSnapshot.releases.map((r: any) =>
+  currentSnapshot = sampleSnapshot({
+    prRepos: [repo, "spoty-stats"],
+    repos: [repo, "spoty-stats"],
+    publish: [repo, "spoty-stats"],
+    releases: initialReleases.map((r) =>
       r.repo === repo && r.version === "v1.0.12" ? { ...r, state: "failed" } : r,
     ),
-  };
+  });
   await h.api.refresh();
   expect(deploysRebuildCount).toBe(3);
   expect(deploys.children).toHaveLength(12);
