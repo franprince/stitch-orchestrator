@@ -12,7 +12,7 @@ import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
 import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
-import { loopFallback, trustedCI } from "./managed-ci";
+import { canAdoptCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
@@ -49,7 +49,7 @@ const schema = {
   additionalProperties: false,
 };
 type ReviewResult = {
-  action: "complete" | "hold" | "handoff" | "repair" | "obsolete" | "merged";
+  action: "complete" | "hold" | "handoff" | "resume" | "repair" | "obsolete" | "merged";
   note: string;
   path?: string;
   pending?: boolean;
@@ -196,7 +196,27 @@ export class LoopReview {
       t.ambiguousPR
     )
       return hold("Esperando un PR verificable a develop.");
-    const requested = this.effects.receipt(repo, "fix", subject, fingerprint(num, sha));
+    // A failure summary only selects the verification path. It cannot prove
+    // billing, authorize a runner or mark a task completed.
+    const billing =
+      t.state === "FAILED" &&
+      routine &&
+      !inactive &&
+      !priorBlock &&
+      repo !== ownRepo &&
+      !Object.hasOwn(builtins, repo) &&
+      !this.config.batches.includes(repo) &&
+      /GitHub Actions/i.test(t.outcome ?? "") &&
+      /billing|spending limit|facturaci[oó]n/i.test(t.outcome ?? "");
+    const requestKey = fingerprint(num, sha);
+    const resume = this.effects.receipt(repo, "ci-completion", subject, requestKey);
+    const requested = resume ?? this.effects.receipt(repo, "fix", subject, requestKey);
+    if (resume && resume.state !== "retry" && t.state !== "COMPLETED")
+      return hold(
+        resume.state === "sent"
+          ? "Esperando que Stitch confirme la finalización de la tarea."
+          : "Pedido de finalización sin confirmar.",
+      );
     // Stitch can finish a blocked task on the same head after reporting
     // a billing refusal. Revisit an approval, never a repair or lost send.
     const revisit =
@@ -205,7 +225,7 @@ export class LoopReview {
       routine &&
       repo !== ownRepo &&
       !this.config.batches.includes(repo) &&
-      t.state === "COMPLETED" &&
+      (t.state === "COMPLETED" || billing) &&
       t.updated > requested.created &&
       !this.db
         .query("SELECT 1 FROM loop_regressions WHERE subject=? AND sha=?")
@@ -270,8 +290,14 @@ export class LoopReview {
     // GitHub can retain an earlier base snapshot even on a clean PR. Prove
     // ancestry before reviewing the live target. Never substitute the old
     // snapshot for the base used by the diff, routine, CI or final check.
+    let addedWorkflow: string | undefined;
     const verifyBase = async () => {
       const ancestry = await api("compare/" + target + "..." + base + "?per_page=1");
+      const additions = Array.isArray(ancestry?.files)
+        ? ancestry.files.filter((file: { filename: string }) => file?.filename === managedWorkflow)
+        : [];
+      if (additions.length === 1 && additions[0].status === "added" && oid.test(additions[0].sha))
+        addedWorkflow = additions[0].sha;
       return (
         ancestry?.base_commit?.sha === target &&
         ancestry.merge_base_commit?.sha === target &&
@@ -311,6 +337,7 @@ export class LoopReview {
       feedback.summary?.state === "FINDINGS";
     const blocked =
       priorBlock ||
+      (t.state !== "COMPLETED" && !billing) ||
       row.conflict ||
       row.rejected ||
       finding ||
@@ -495,32 +522,40 @@ export class LoopReview {
     if (row.reviewDecision === "REVIEW_REQUIRED" || feedback.verdict === "uncertain")
       return hold("Esperando una revisión obligatoria.");
     if (!(await check())) return stale();
+    if (
+      billing &&
+      (pull.head.repo?.private !== true ||
+        pull.base.repo?.private !== true ||
+        pull.base.repo.full_name !== fullName(repo))
+    )
+      return hold("Falta verificar el proyecto privado.");
     const fallback = loopFallback(this.db, repo, num, item.branch!, sha, base);
     // A labeled retry on a stale PR can still target the old merge ref.
-    // Synchronize only a previously refused, managed same-repo head after
-    // approval on the live base. The new head starts review and CI afresh.
+    // Only synchronize approved managed PRs with an unstarted check or
+    // a verified workflow addition. The new head needs fresh review and CI.
     if (
       target !== base &&
       routine &&
       !Object.hasOwn(builtins, repo) &&
       item.branch!.startsWith("stitch/")
     ) {
+      const old = { repo, pr: num, head: sha, branch: item.branch!, base: target };
+      const privatePR = pull.head.repo?.private === true && pull.base.repo?.private === true;
       let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
-      // A repair can arrive after develop advances but still run on the stale
-      // PR base. Inspect that exact pair only to qualify a branch update.
-      // Never enqueue the old base or transfer its CI result to the live tip.
-      if (!previous && pull.head.repo?.private === true && pull.base.repo?.private === true) {
-        const prior = await dependencyCI(api, {
-          repo,
-          pr: num,
-          head: sha,
-          branch: item.branch!,
-          base: target,
-        });
-        if (prior.state === "waiting") previous = prior.pc;
+      let adopt = false;
+      if (privatePR && !previous) {
+        if (addedWorkflow) {
+          adopt = await canAdoptCI(api, old, base, addedWorkflow);
+          if (!adopt) return hold("Falta verificar la incorporación del workflow de CI.");
+        } else {
+          // A repair may have run on the old base. Never dispatch that pair.
+          const prior = await dependencyCI(api, old);
+          if (prior.state === "waiting") previous = prior.pc;
+        }
       }
-      if (previous && !previous.custom) {
-        if (!(await trustedCI(api, base, sha))) return hold("Falta verificar el workflow de CI.");
+      if (adopt || (previous && !previous.custom)) {
+        if (!adopt && !(await trustedCI(api, base, sha)))
+          return hold("Falta verificar el workflow de CI.");
         const latest = await check();
         if (
           latest?.mergeable !== true ||
@@ -549,9 +584,13 @@ export class LoopReview {
         );
       }
     }
-    const ci = await loopCI(api, repo, num, sha, base, item.branch!, fallback).catch(
+    if (billing && (target !== base || !(await trustedCI(api, base, sha))))
+      return hold("Falta verificar el workflow de CI.");
+    const ci = await loopCI(api, repo, num, sha, base, item.branch!, fallback, billing).catch(
       () => "blocked",
     );
+    if (billing && ci === "blocked")
+      return hold("Esperando verificación del CI de respaldo en la PC.");
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
     if (revisit && (ci !== "passed" || !fallback.previous || fallback.previous.custom))
       return hold("Esperando confirmación del respaldo de CI.");
@@ -570,6 +609,19 @@ export class LoopReview {
     }
     const p = await check();
     if (p?.mergeable !== true || p.mergeable_state !== "clean") return stale();
+    if (billing) {
+      if (ci !== "passed" || !fallback.previous || fallback.previous.custom)
+        return hold("Esperando que Stitch confirme la finalización de la tarea.");
+      return {
+        action: "resume",
+        note:
+          "El CI de respaldo pasó para el commit " +
+          sha +
+          ". Verificá el resultado y, si la tarea está resuelta, marcala como completada sin modificar la rama ni integrar el PR.",
+        verified: true,
+      };
+    }
+    if (t.state !== "COMPLETED") return hold("Esperando la finalización de la tarea.");
     const receipt = await this.effects.once(repo, "merge", key, revision, async () => {
       const response = await api(path + "/merge", "PUT", { sha, merge_method: "merge" });
       if (response?.merged !== true || !oid.test(response.sha)) throw Error("Unconfirmed merge");

@@ -16,6 +16,12 @@ El respaldo privado funciona con la plantilla verificada de Bookmark Save y las 
 
 La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cuando el repositorio los necesita. Instala las herramientas que falten dentro del runner descartable. Si un proyecto requiere otra versión o bibliotecas adicionales, la instalación queda pendiente hasta que pase su CI.
 
+### PRs de Loop anteriores a la instalación
+
+Para actualizar una rama anterior al alta, el worker exige una aprobación contra la punta vigente, un ancestro verificado y la incorporación de la plantilla conocida en `develop`. Comprueba que el archivo esté ausente en el commit revisado, que la plantilla sea el único workflow y esté activo, y que no haya ejecuciones de PR para ese commit o haya una sola rechazada sin empezar en la base anterior. La actualización queda reservada por PR, base y commit. No inicia una VM ni transfiere la aprobación al commit nuevo.
+
+Si Stitch informa que una tarea falló por facturación de GitHub Actions, la PC sigue exigiendo la anotación de GitHub para despachar. Para solicitar la finalización de la tarea, el worker exige la confirmación de la PC sobre el reemplazo y los demás checks. Un pedido de corrección ya enviado o sin confirmar no se repite. La tarea debe pasar a completada y el worker vuelve a comprobar la revisión y el CI antes de integrar.
+
 ## Workflows propios
 
 El comando de solo lectura `bun src/pc-queue.ts managed` devuelve también `fallback`, el conjunto activo de proyectos habilitados, importados y el propio orquestador. Solo una negativa de facturación comprobada en un repositorio privado admite la PC. Los repositorios públicos siguen en GitHub. Se mantienen el flujo de cuatro jobs de Asaichi, su release a main y las plantillas ya instaladas.
