@@ -19861,3 +19861,341 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
     expect(collectText(button)).not.toContain("Pasó");
   }
 });
+
+test("Dashboard.snapshot exposes Dependabot active runs (including imported apps), deferredRepos, and recent outcomes while UI renders diagnostics and Mapa de lotes indicator", () => {
+  const now = Date.now();
+  const nonBatchRepo = "spoty-stats";
+  const q = new Queue();
+  q.db.run("CREATE TABLE IF NOT EXISTS loop_imports(repo TEXT)");
+  q.db.run("INSERT INTO loop_imports VALUES ('imported-only')");
+  q.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    142,
+    "dependabot/npm_and_yarn/vite-6.3.5",
+    "1".repeat(40),
+    "2".repeat(40),
+    "review",
+    now - 120_000,
+    now - 60_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    "imported-only",
+    99,
+    "dependabot/npm_and_yarn/eslint-9.0.0",
+    "5".repeat(40),
+    "6".repeat(40),
+    "waiting",
+    now - 60_000,
+    now - 30_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    ownRepo,
+    7,
+    "dependabot/github_actions/actions/checkout-4",
+    "7".repeat(40),
+    "8".repeat(40),
+    "sync",
+    now - 45_000,
+    now - 15_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    nonBatchRepo,
+    55,
+    "dependabot/npm_and_yarn/typescript-5.9.3",
+    "9".repeat(40),
+    "a".repeat(40),
+    "review",
+    now - 50_000,
+    now - 20_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    281,
+    "dependabot/docker/alpine-3.21",
+    "3".repeat(40),
+    "4".repeat(40),
+    "blocked",
+    now - 2_400_000,
+    now - 2_100_000,
+    null,
+  ]);
+  const worker = new Worker(q);
+  const releases = new Releases(q.db);
+  const panel = new Dashboard(
+    worker,
+    releases,
+    [repo, nonBatchRepo],
+    [repo],
+    new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+    [repo],
+  );
+  const snap = panel.snapshot("csrf-dep");
+  expect(snap.dependabot.active).toHaveLength(4);
+  expect(snap.dependabot.active.map((r) => [r.repo, r.pr, r.status, r.busy])).toEqual([
+    [ownRepo, 7, "sync", false],
+    [nonBatchRepo, 55, "review", false],
+    ["imported-only", 99, "waiting", false],
+    [repo, 142, "review", true],
+  ]);
+  expect(snap.dependabot.deferredRepos).toEqual([repo]);
+  expect(snap.dependabot.recent).toHaveLength(1);
+  expect(snap.dependabot.recent[0]).toMatchObject({ repo, pr: 281, status: "blocked" });
+
+  // Render UI with dependabot payload and verify Mapa de lotes chip + Estado del servicio modal.
+  const h = createPanelHarness({
+    ...sampleSnapshot(),
+    quota: snap.quota,
+    dependabot: snap.dependabot,
+  });
+  const chip = h.elements.get("dependabot-active");
+  expect(chip.hidden).toBeFalse();
+
+  // Clicking the chip opens Estado del servicio on the Estado tab with Mantenimiento de Dependabot expanded.
+  chip.onclick();
+  expect(h.elements.get("detail").open).toBeTrue();
+  const detailText = collectText(h.elements.get("detail-content"));
+  expect(detailText).toContain("Estado del servicio");
+  expect(detailText).toContain("Mantenimiento de Dependabot");
+  expect(detailText).toContain("4 activos · 1 lote diferido");
+  expect(detailText).toContain(
+    "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+  );
+  expect(detailText).toContain("Lotes diferidos temporalmente en: " + repo + ".");
+
+  const rows = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => n.className === "dependabot-row",
+  );
+  const rowText = (targetRepo: string, pr: number) => {
+    const match = rows.find((r) => {
+      const text = collectText(r);
+      return text.includes(targetRepo) && text.includes("PR #" + pr);
+    });
+    expect(match).toBeDefined();
+    return collectText(match);
+  };
+  expect(rowText(repo, 142)).toContain("En revisión");
+  expect(rowText(repo, 142)).toContain("Difiere lotes");
+  expect(rowText("imported-only", 99)).toContain("Esperando CI");
+  expect(rowText("imported-only", 99)).not.toContain("Difiere lotes");
+  expect(rowText(ownRepo, 7)).toContain("Sincronizando");
+  expect(rowText(ownRepo, 7)).not.toContain("Difiere lotes");
+  expect(rowText(nonBatchRepo, 55)).toContain("En revisión");
+  expect(rowText(nonBatchRepo, 55)).not.toContain("Difiere lotes");
+  expect(rowText(repo, 281)).toContain("Bloqueado");
+  expect(rowText(repo, 281)).not.toContain("Difiere lotes");
+});
+
+test("README and Dependabot spec document panel labels and 3-minute hold expiry", async () => {
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  const spec = await Bun.file(
+    new URL("../specs/2026-12-23-dependabot-maintenance/spec.md", import.meta.url),
+  ).text();
+  const { panel } = setup();
+  const panelScript = uiText("panel.js");
+  const pageHtml = dashboardPage(panel.snapshot("csrf-doc"), "nonce-doc");
+
+  expect(panelScript).toContain("Mantenimiento de Dependabot");
+  expect(pageHtml).toContain("Dependabot activo");
+
+  expect(readme).toContain("Mantenimiento de Dependabot");
+  expect(readme).toContain("Dependabot activo");
+  expect(readme).toMatch(/tres minutos/i);
+
+  expect(spec).toContain("Mantenimiento de Dependabot");
+  expect(spec).toContain("Dependabot activo");
+  expect(spec).toMatch(/three minutes/i);
+});
+
+test("Loops groups multi-project stale sync notices below urgent alerts, preserves expansion across polling, and supports inline refresh", async () => {
+  const now = Date.now();
+  const sixRepos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+    "stitch-orchestrator",
+    "bookmark-save",
+  ];
+  const snapshot = sampleSnapshot({ loopRepos: sixRepos });
+  let board: any = {
+    active: 2,
+    limit: 5,
+    revision: 1,
+    automation: Object.fromEntries(sixRepos.map((r) => [r, { enabled: true, astra: true }])),
+    projects: sixRepos.map((r, i) => ({
+      repo: r,
+      paused: false,
+      ready: true,
+      at: now - (8 - Math.min(i, 1)) * 60_000,
+      githubAt: i === 1 ? now - 10 * 60_000 : now - 60_000,
+      githubStale: i === 1,
+      goals:
+        i === 0
+          ? [
+              {
+                id: "g-blk-0",
+                title: "Práctica de lectura",
+                health: 1,
+                blocked: true,
+                progress: "Stitch solicita información.",
+                progressTone: "blocked",
+              },
+            ]
+          : i === 1
+            ? [
+                {
+                  id: "g-blk-1",
+                  title: "Rendimiento",
+                  health: 1,
+                  blocked: true,
+                  progress: "Stitch solicita información.",
+                  progressTone: "blocked",
+                },
+              ]
+            : [],
+      solutions: [],
+      tasks: [],
+    })),
+  };
+
+  let resolveSync: ((res: Response) => void) | null = null;
+  let syncCalls = 0;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        syncCalls++;
+        return new Promise<Response>((resolve) => {
+          resolveSync = resolve;
+        });
+      }
+      return url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children ?? [])
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // 1. 6 stale projects + 2 blocked goals -> 2 urgent blocked rows first, then exactly 1 stale summary row.
+  const rows = get("loop-alerts").children;
+  expect(rows).toHaveLength(3);
+  expect(rows[0].className).toContain("loop-alert-blocked");
+  expect(text(rows[0])).toContain("nihongo-renshuu · Práctica de lectura");
+  expect(rows[1].className).toContain("loop-alert-blocked");
+  expect(text(rows[1])).toContain("asaichi-coffee · Rendimiento");
+  expect(rows[2].className).toContain("loop-alert-stale");
+
+  const staleRow = rows[2];
+  const details = nodes(staleRow).find((n) => n.tagName === "DETAILS");
+  expect(details).toBeTruthy();
+  expect(details.open).toBeFalse();
+  const summary = nodes(details).find((n) => n.tagName === "SUMMARY");
+  expect(text(summary)).toContain("Sincronización desactualizada en 6 proyectos");
+  expect(text(summary)).toContain("Stitch hace 8 min");
+  expect(text(summary)).toContain("GitHub hace 10 min");
+  expect(text(summary)).toContain("Ver detalle");
+
+  // Breakdown lists all 6 stale projects and their sync ages.
+  const listItems = nodes(details).filter((n) => n.tagName === "LI");
+  expect(listItems).toHaveLength(6);
+  expect(text(listItems[0])).toContain("nihongo-renshuu");
+  expect(text(listItems[0])).toContain("Stitch hace 8 min");
+  expect(text(listItems[1])).toContain("asaichi-coffee");
+  expect(text(listItems[1])).toContain("GitHub hace 10 min");
+
+  // 2. Expanding <details> persists across background polling refreshes.
+  details.open = true;
+  details.ontoggle();
+  expect(text(summary)).toContain("Ocultar detalle");
+
+  await h.api.refresh();
+  const refreshedDetails = nodes(get("loop-alerts")).find((n) => n.tagName === "DETAILS");
+  expect(refreshedDetails?.open).toBeTrue();
+
+  // 3. Clicking inline Actualizar triggers manual sync and shows disabled/busy state while in flight.
+  const refreshBtn = nodes(get("loop-alerts")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-stale-refresh",
+  );
+  expect(refreshBtn).toBeTruthy();
+  expect(refreshBtn.disabled).toBeFalse();
+  refreshBtn.click();
+  expect(syncCalls).toBe(1);
+  expect(refreshBtn.disabled).toBeTrue();
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+
+  // Resolve sync with fresh timestamps -> staleness summary row disappears.
+  board = {
+    ...board,
+    revision: 2,
+    projects: board.projects.map((p: any) => ({
+      ...p,
+      at: Date.now(),
+      githubAt: Date.now(),
+      githubStale: false,
+    })),
+  };
+  resolveSync!(Response.json({ result: "syncing", board }));
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const freshRows = get("loop-alerts").children;
+  expect(freshRows).toHaveLength(2);
+  expect(freshRows.every((r: any) => r.className.includes("loop-alert-blocked"))).toBeTrue();
+  expect(text(get("loop-alerts"))).not.toContain("Sincronización desactualizada");
+
+  // 4. Priority tiers: rate limit -> blocked goal -> hard project error -> single-project stale row.
+  board = {
+    ...board,
+    revision: 3,
+    stitchRetryAt: Date.now() + 10 * 60_000,
+    projects: [
+      {
+        ...board.projects[0],
+        error: "Token expirado",
+        githubError: "HTTP 502",
+      },
+      {
+        ...board.projects[1],
+        at: Date.now() - 9 * 60_000,
+        githubStale: false,
+        goals: [],
+      },
+    ],
+  };
+  await h.api.refresh();
+  const tiered = get("loop-alerts").children;
+  expect(tiered).toHaveLength(5);
+  expect(text(tiered[0])).toContain("Stitch limitó los pedidos");
+  expect(tiered[1].className).toContain("loop-alert-blocked");
+  expect(text(tiered[2])).toContain("nihongo-renshuu · Token expirado");
+  expect(text(tiered[3])).toContain(
+    "nihongo-renshuu · Error de sincronización de GitHub (HTTP 502)",
+  );
+  expect(tiered[4].className).toContain("loop-alert-stale-single");
+  expect(nodes(tiered[4]).find((n) => n.tagName === "DETAILS")).toBeUndefined();
+  expect(text(tiered[4])).toContain("asaichi-coffee · Stitch desactualizado (hace 9 min)");
+
+  // 5. CSS uses muted neutral surface (--inset) and muted text (--muted).
+  const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
+  expect(css).toMatch(
+    /#loop-alerts\s+\.loop-alert-stale\s*\{[^}]*background:\s*var\(--inset\);[^}]*color:\s*var\(--muted\);/s,
+  );
+});
