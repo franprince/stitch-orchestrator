@@ -9,6 +9,7 @@ import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName } from "./queue";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
+import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
 // Only explicit registry entries can authorize additional PC targets.
@@ -38,7 +39,6 @@ export function requests(
   publish: string[] = [],
   registered = enabled,
 ) {
-  const covered = new Set<string>();
   const ready = [];
   const paused = new Set(
     db
@@ -48,25 +48,50 @@ export function requests(
   );
   if (paused.has("*")) return [];
   const active = new Set(activeProjects(db, registered));
-  const rows = db.query<{ data: string }, []>("SELECT data FROM batches ORDER BY rowid DESC").all();
-  for (const row of rows) {
-    const b: Batch = JSON.parse(row.data);
-    if (!active.has(b.repo) || !enabled.includes(b.repo)) continue;
-    const ids = b.items.map((i) => b.repo + "/" + i.pr);
-    const newer = ids.some((id) => covered.has(id));
-    for (const id of ids) covered.add(id);
-    if (newer || !waitingOnPC(b) || (!Object.hasOwn(builtins, b.repo) && !b.pc.custom)) continue;
-    ready.push({
-      repo: fullName(b.repo),
-      pr: b.pr,
-      branch: b.direct?.branch ?? "claude/stitch-" + b.id,
-      base: b.base_sha,
-      head: b.head,
-      ...(b.pc.custom
-        ? { ...b.pc.custom[0], batch: true }
-        : { workflow: ".github/workflows/" + workflows[b.repo], jobs: checks[b.repo] }),
-      ...b.pc,
-    });
+  const eligibleRepos = [...active].filter((r) => enabled.includes(r));
+  if (eligibleRepos.length && hasTable(db, "batches")) {
+    const repoPlaceholders = eligibleRepos.map(() => "?").join(",");
+    const rows = db
+      .query<{ rowid: number; data: string }, string[]>(
+        `SELECT rowid, data FROM batches
+         WHERE json_extract(data, '$.repo') IN (${repoPlaceholders})
+           AND json_extract(data, '$.state') IN ('hold', 'waiting')
+           AND json_extract(data, '$.pc') IS NOT NULL
+         ORDER BY rowid DESC`,
+      )
+      .all(...eligibleRepos);
+    for (const row of rows) {
+      const b = JSON.parse(row.data) as Batch;
+      if (!waitingOnPC(b) || (!Object.hasOwn(builtins, b.repo) && !b.pc.custom)) continue;
+      const prs = b.items.map((i) => i.pr);
+      if (!prs.length) continue;
+      const prPlaceholders = prs.map(() => "?").join(",");
+      const newer = !!db
+        .query<{ 1: number }, (string | number)[]>(
+          `SELECT 1 FROM batches b
+           WHERE json_extract(b.data, '$.repo') = ?
+             AND b.rowid > ?
+             AND json_type(b.data, '$.items') = 'array'
+             AND EXISTS (
+               SELECT 1 FROM json_each(b.data, '$.items') AS j
+               WHERE j.type = 'object' AND json_extract(j.value, '$.pr') IN (${prPlaceholders})
+             )
+           LIMIT 1`,
+        )
+        .get(b.repo, row.rowid, ...prs);
+      if (newer) continue;
+      ready.push({
+        repo: fullName(b.repo),
+        pr: b.pr,
+        branch: b.direct?.branch ?? "claude/stitch-" + b.id,
+        base: b.base_sha,
+        head: b.head,
+        ...(b.pc.custom
+          ? { ...b.pc.custom[0], batch: true }
+          : { workflow: ".github/workflows/" + workflows[b.repo], jobs: checks[b.repo] }),
+        ...b.pc,
+      });
+    }
   }
   ready.reverse();
   const repo = "asaichi-coffee";
@@ -74,8 +99,7 @@ export function requests(
     const store = project === repo;
     if (paused.has(project) || (store && !registered.includes(project))) continue;
     for (const table of ["dependency_prs", "loop_pc"]) {
-      if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
-        continue;
+      if (!hasTable(db, table)) continue;
       const dependency = table === "dependency_prs";
       const condition = dependency ? "status='waiting' AND " : "";
       const rows = db
