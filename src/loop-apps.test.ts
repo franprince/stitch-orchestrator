@@ -595,36 +595,55 @@ test("removing an imported app that remains enabled in the worker preserves its 
   expect((await registry.list()).find((a) => a.repo === "second-app")?.status).toBe("available");
 });
 
-test("removeSelected deletes orphaned dependency_prs rows for removed non-enabled repos only", async () => {
-  const { registry, db } = fixture();
+test("removeSelected preserves dependency_prs records while hiding the removed app from the dashboard", async () => {
+  const { registry, panel, db } = fixture();
   const key = (await registry.list()).find((a) => a.repo === bookmark)!.key!;
   expect(await registry.importSelected([key], allow)).toBe("imported");
 
   db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
   const now = Date.now();
-  for (const [r, pr] of [
-    [bookmark, 12],
-    ["brave-video-downloader", 15],
-    [ownRepo, 21],
+  for (const [r, pr, status, updated] of [
+    [bookmark, 11, "merged", now - 60_000],
+    [bookmark, 12, "review", now],
+    ["brave-video-downloader", 15, "review", now],
+    [ownRepo, 21, "merged", now - 30_000],
   ] as const) {
     db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       r,
       pr,
-      "dependabot/npm_and_yarn/test-1",
+      `dependabot/npm_and_yarn/test-${pr}`,
       "a".repeat(40),
       "b".repeat(40),
-      "review",
-      now,
-      now,
+      status,
+      updated,
+      updated,
       null,
     ]);
   }
 
+  const before = panel.snapshot("csrf-before").dependabot;
+  expect(before.active.map((item) => [item.repo, item.pr])).toContainEqual([bookmark, 12]);
+  expect(before.recent.map((item) => [item.repo, item.pr])).toContainEqual([bookmark, 11]);
+
   expect(registry.removeSelected([bookmark], allow)).toBe("removed");
-  const remaining = db
-    .query<{ repo: string }, []>("SELECT repo FROM dependency_prs ORDER BY repo")
-    .all()
-    .map((r) => r.repo);
-  expect(remaining).toEqual(["brave-video-downloader", ownRepo]);
+
+  // All dependency_prs records (including active and historical rows for the removed app) remain in SQLite.
+  const preserved = db
+    .query<{ repo: string; pr: number; status: string }, []>(
+      "SELECT repo, pr, status FROM dependency_prs ORDER BY repo, pr",
+    )
+    .all();
+  expect(preserved).toEqual([
+    { repo: bookmark, pr: 11, status: "merged" },
+    { repo: bookmark, pr: 12, status: "review" },
+    { repo: "brave-video-downloader", pr: 15, status: "review" },
+    { repo: ownRepo, pr: 21, status: "merged" },
+  ]);
+
+  // The removed app is no longer surfaced in the dashboard Dependabot snapshot.
+  const after = panel.snapshot("csrf-after").dependabot;
+  expect(after.active.map((item) => item.repo)).toEqual(["brave-video-downloader"]);
+  expect(after.recent.map((item) => item.repo)).toEqual([ownRepo]);
+  expect(after.deferredRepos).toEqual(["brave-video-downloader"]);
 });
