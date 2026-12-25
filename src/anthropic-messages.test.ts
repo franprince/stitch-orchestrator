@@ -162,7 +162,7 @@ test("createAnthropicMessage aborts promptly when caller AbortSignal aborts", as
 
   const pending = createAnthropicMessage({
     request,
-    apiKey: "sk-ant-test",
+    apiKey: "fixture",
     model: "claude-fable-5-2",
     instructions: "Be strict",
     input: "payload",
@@ -176,4 +176,25 @@ test("createAnthropicMessage aborts promptly when caller AbortSignal aborts", as
   controller.abort();
   expect(seenSignal?.aborted).toBeTrue();
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let seenPreAborted: AbortSignal | undefined;
+  const rejectAborted = ((_url: string, init?: RequestInit) => {
+    seenPreAborted = init?.signal ?? undefined;
+    return Promise.reject(init?.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+  }) as unknown as typeof fetch;
+  await expect(
+    createAnthropicMessage({
+      request: rejectAborted,
+      apiKey: "fixture",
+      model: "claude-fable-5-2",
+      instructions: "Be strict",
+      input: "payload",
+      maxOutputTokens: 8192,
+      schema,
+      signal: preAborted.signal,
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(seenPreAborted?.aborted).toBeTrue();
 });

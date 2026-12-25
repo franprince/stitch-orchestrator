@@ -69,3 +69,10 @@ For the manual switch to the attested worker image, retain deployment reporting 
 - 38. Reuse integration ownership and conversation checks. Recheck the current task, superseded record, live conflict and source reservation before returning the exact job to ordinary planning.
 - 39. Share planner overlap and size checks with LoopCycle. Use the live configured batch size within the existing per-project and global caps. Keep sequential and isolated recovery paths at one refresh and wait for pending work from earlier polls.
 - 40. Recheck the original task, goals, etags and workspace. Use a durable one-time request for a status update in the same task. Keep explicit or uncertain decisions, stops and archived work protected.
+
+## Agent decisions for pending suggestions
+
+- 41. Use the classified GitHub rows in Loops to prepare selection context. Prioritize the cited PR and active work within the ten-item bound in LoopDecisions. Test a long history and dashboard labels.
+- 42. Use existing routine receipts to order pending consultations within each project. Separate subscription admission from Stitch task capacity in automate. Exercise saturated slots, restart, changed evidence, fairness and direct API limits.
+
+- 43. Require a verified current task, live unique suggestion owner, branch, PR and SHA. Use a separate durable clarification receipt after the publication window. Preserve all regression and CI requirements when a new revision arrives.

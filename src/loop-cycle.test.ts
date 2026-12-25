@@ -1868,7 +1868,11 @@ function selectionFixture() {
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_select",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "routine-token",
   };
-  const payloads: { id: string; branch: string; context: { options: { title: string }[] } }[] = [];
+  const payloads: {
+    id: string;
+    branch: string;
+    context: { options: { title: string }[]; related: unknown[] };
+  }[] = [];
   const response = {
     session: "session_selected",
     parent: base,
@@ -1957,6 +1961,95 @@ test("Claude selects an alternative once across restarts with no direct API or w
     expect(s.events.slice(1)).toEqual(["start b"]);
     expect(s.loops.capacity().credit.used).toBe(0);
   }
+});
+
+test("selection includes the open PR behind the advice even after ten completed tasks", async () => {
+  const s = selectionFixture();
+  s.board.tasks = Array.from({ length: 12 }, (_, i) => ({
+    ...s.task,
+    id: "old" + i,
+    title: "History " + i,
+    insights: [],
+    assessment: "other" + i,
+    pr: 100 + i,
+  }));
+  s.board.tasks.push({ ...s.task, insights: [], assessment: "existing" });
+  await s.loops.tick();
+  expect(s.loops.view().projects[0].solutions[0]).toMatchObject({
+    advice: { verdict: "review", pr: 8 },
+    sharedGoalPR: true,
+  });
+  const context = s.payloads[0].context;
+  expect(context.related).toHaveLength(10);
+  expect(context.related[0]).toMatchObject({ pr: 8, title: "Calculate", openPRTitle: "Calculate" });
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+});
+
+test("Claude can decide with full Stitch slots and the verified choice waits for a free slot", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(1, 1, 0);
+  s.board.tasks = [
+    { ...s.task, state: "ACTIVE", assessment: "busy", insights: [], goals: [], pr: undefined },
+  ];
+  await s.loops.tick();
+  expect(s.payloads).toHaveLength(1);
+  const next = s.boot();
+  await next.tick();
+  expect(next.view().projects[0].solutions[0].automatic).toContain("Espera turno de Stitch");
+  expect(s.events).toHaveLength(1);
+  expect(next.capacity()).toMatchObject({ active: 1, pending: 0 });
+  s.board.tasks = [];
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+  expect(s.payloads).toHaveLength(1);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("a decision waiting for capacity cannot start after the related PR changes", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(1, 1, 0);
+  s.board.tasks = [
+    { ...s.task, insights: [], assessment: "existing" },
+    {
+      ...s.task,
+      id: "busy",
+      state: "BLOCKED",
+      goals: [],
+      insights: [],
+      assessment: "other",
+      pr: undefined,
+    },
+  ];
+  await s.loops.tick();
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.board.tasks.pop();
+  s.pr.state = "closed";
+  s.sync();
+  await s.boot().tick();
+  expect(s.payloads).toHaveLength(2);
+  expect(s.events).not.toContain("start");
+});
+
+test("untouched groups get a selection turn before a changed goal consumes another session", async () => {
+  const s = selectionFixture();
+  s.board.solutions.push({
+    ...s.board.solutions[0],
+    id: "b",
+    key: "k2",
+    title: "Second",
+    insights: ["j"],
+  });
+  await s.loops.tick();
+  expect(s.payloads).toHaveLength(1);
+  const [first, second] = s.loops.view().projects[0].solutions;
+  expect(first.automatic).toContain("En evaluación");
+  expect(second.automatic).toContain("Por evaluar");
+  s.board.goals[0].updated = "2026-12-25T20:10:23Z";
+  await s.boot().tick();
+  expect(s.payloads.map((p) => p.context.options[0].title)).toEqual(["Improve", "Second"]);
+  expect(s.events).toHaveLength(2);
 });
 
 test("a malformed, mismatched or unsafe selection never authorizes work or another fire", async () => {
@@ -3439,5 +3532,77 @@ test("a stranded original needs both a fresh approval and a verified integration
     expect(s.events.slice(1)).toEqual(mode === "ready" || mode === "blocked" ? ["verified"] : []);
     expect(s.pr.state).toBe("open");
     expect(s.messages).toHaveLength(0);
+  }
+});
+
+test("a confirmed terminal repair response without a commit gets one clarification, never approval", async () => {
+  for (const mode of [
+    "regression",
+    "protected",
+    "unknown",
+    "lost",
+    "recent",
+    "earlier",
+    "changed",
+    "archived",
+    "pushed",
+    "other",
+    "reserved",
+    "shared",
+  ]) {
+    const s = reviewFixture();
+    s.cycle.batches = [repo];
+    const prior = Date.now() - 3600000;
+    const key = fingerprint(repo, "fix", "w/t", fingerprint(8, head));
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,?,NULL)", [
+      key,
+      repo,
+      "fix",
+      "w/t",
+      prior,
+      mode === "unknown" ? "unknown" : "sent",
+    ]);
+    s.task.updated =
+      mode === "recent" ? Date.now() : mode === "earlier" ? prior - 1 : prior + 60000;
+    s.task.outcome = "done-canary";
+    if (mode === "protected") {
+      s.task.state = "FAILED";
+      s.files[0].filename = "compose.yaml";
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.scope.status','sensitive')");
+    } else if (mode !== "other")
+      s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+        fingerprint(repo, "w", "t", "a", 8),
+        head,
+        JSON.stringify({ head, baseline: [], reason: "defect" }),
+      ]);
+    if (mode === "reserved") s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
+    if (mode === "shared")
+      s.board.tasks.push({ ...s.task, id: "other", state: "ACTIVE", pr: undefined });
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, pr: 15 });
+    if (mode === "archived") s.google.readTask = async () => ({ ...s.task, remoteArchived: true });
+    if (mode === "pushed")
+      s.google.readTask = async () => {
+        s.pr.head.sha = "b".repeat(40);
+        return s.task;
+      };
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("lost");
+      };
+    await s.loops.tick();
+    s.task.outcome = "different-canary";
+    s.task.updated++;
+    await s.boot().tick();
+    expect(s.events).toEqual(
+      mode === "lost" ? ["lost"] : ["regression", "protected"].includes(mode) ? ["fix t"] : [],
+    );
+    if (mode === "regression" || mode === "protected") {
+      expect(s.messages[0]).toContain(head);
+      expect(s.messages[0]).toContain(mode === "protected" ? "protegidos" : "regresión");
+    }
+    expect(s.messages.join("")).not.toContain("canary");
+    expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+    expect(s.pr.state).toBe("open");
   }
 });

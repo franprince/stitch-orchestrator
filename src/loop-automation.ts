@@ -32,6 +32,7 @@ export type LoopAutomation = {
   request?: typeof fetch;
 };
 
+export type SelectionTask = LoopTask & { openPRTitle?: string };
 type Option = Solution & { advice: LoopAdvice };
 type Question = {
   routine?: Selection;
@@ -86,18 +87,28 @@ function question(
   key: string,
   repo: string,
   board: Board,
-  tasks: LoopTask[],
+  tasks: SelectionTask[],
   options: Option[],
 ): Question {
   const goals = options[0].goals;
+  // A completed Stitch task can still have an open PR. Keep the one
+  // cited by the advisor in view even on a goal with a long history.
+  const cited = new Set(options.flatMap((o) => (o.advice.pr ? [o.advice.pr] : [])));
+  const priority = (t: SelectionTask) =>
+    t.pr && !t.ambiguousPR && cited.has(t.pr)
+      ? 0
+      : !terminal.has(t.state) || t.openPRTitle !== undefined
+        ? 1
+        : 2;
   const related = tasks
     .filter(
       (t) =>
         t.goals.some((g) => goals.includes(g)) &&
         (!terminal.has(t.state) || t.pr || t.state === "FAILED"),
     )
+    .sort((a, b) => priority(a) - priority(b))
     .slice(0, 10)
-    .map(({ title, state, pr }) => ({ title, state, pr }));
+    .map(({ title, state, pr, openPRTitle }) => ({ title, state, pr, openPRTitle }));
   const input = JSON.stringify({
     repo,
     goals: board.goals.filter((g) => goals.includes(g.id)).map((g) => g.title),
@@ -261,7 +272,13 @@ export class LoopDecisions {
 
   // One choice per suggestion, in the same order as the dashboard. Never offer
   // a known duplicate for starting. A dismissal still needs a model verdict.
-  plan(repo: string, board: Board, tasks: LoopTask[], options: Option[], now = Date.now()): Plan {
+  plan(
+    repo: string,
+    board: Board,
+    tasks: SelectionTask[],
+    options: Option[],
+    now = Date.now(),
+  ): Plan {
     const wait = (reason: string, retryable = false): Plan =>
       retryable
         ? { options, action: "wait", reason, retryable: true }
