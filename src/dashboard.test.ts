@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import ts from "typescript";
 import { Dashboard } from "./dashboard";
 import {
   batchDetailData,
@@ -22,6 +23,7 @@ import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } fro
 import { Releases } from "./releases";
 import { dashboardAssets, uiText } from "./ui/frame";
 import { symbols } from "./ui/icons";
+import type { DashboardSnapshot } from "./ui/snapshot";
 import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -23219,4 +23221,52 @@ test("overview renders skip hidden #deploys rebuilds and opening #releases rende
   expect(deploysRebuildCount).toBe(3);
   expect(deploys.children).toHaveLength(12);
   expect(deploys.children[0].getAttribute("aria-label")).toContain("Falló");
+});
+
+test("classic scripts read only declared dashboard snapshot fields", () => {
+  const { panel } = setup();
+  const snapshot: DashboardSnapshot = {
+    ...panel.snapshot("test"),
+    canImportLoops: true,
+    batches: [],
+    batchesTotal: 0,
+  };
+  const keys = new Set<string>();
+  function visit(node: ts.Node) {
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "data"
+    )
+      keys.add(node.name.text);
+    if (
+      ts.isElementAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "data" &&
+      ts.isStringLiteral(node.argumentExpression)
+    )
+      keys.add(node.argumentExpression.text);
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer &&
+      ts.isIdentifier(node.initializer) &&
+      node.initializer.text === "data" &&
+      ts.isObjectBindingPattern(node.name)
+    )
+      for (const field of node.name.elements)
+        keys.add((field.propertyName ?? field.name).getText());
+    ts.forEachChild(node, visit);
+  }
+  for (const file of new Bun.Glob("*.js").scanSync({ cwd: import.meta.dir + "/ui" }))
+    visit(
+      ts.createSourceFile(
+        file,
+        readFileSync(import.meta.dir + "/ui/" + file, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.JS,
+      ),
+    );
+  expect(keys.has("csrf")).toBeTrue();
+  expect([...keys].filter((key) => !Object.hasOwn(snapshot, key))).toEqual([]);
 });
