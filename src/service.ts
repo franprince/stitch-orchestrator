@@ -3,7 +3,7 @@ import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
 import { ServiceLifecycle } from "./lifecycle";
-import { ownRepo } from "./loop-api";
+import { ownRepo, WrongProject } from "./loop-api";
 import { LoopApps } from "./loop-apps";
 import { wireLoopCoordination } from "./loop-targets";
 import { Loops } from "./loops";
@@ -258,6 +258,16 @@ if (cmd === "refresh-release") {
       await sweepFeedback(worker.q.db, enabled, resolvedWorkspace, token, {
         request: fetch,
         stopped: (r) => lifecycle.isStopping || stopped(r),
+        verifyWritable: async (r, ws) => {
+          if (workspace(r)) return workspace(r) === ws;
+          if (!panel.loopApps || panel.loopApps.workspaceFor(r) !== ws) return false;
+          try {
+            return (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop";
+          } catch (err) {
+            if (err instanceof WrongProject) return false;
+            throw err;
+          }
+        },
       });
     },
   });

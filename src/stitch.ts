@@ -339,9 +339,24 @@ async function deliverContext(
   else throw Error("Stitch contexts " + status);
 }
 
+function rateLimitRetryAfterMs(err: unknown): number | undefined {
+  if (
+    !(err instanceof Error) ||
+    !("status" in err) ||
+    (err as { status?: unknown }).status !== 429
+  ) {
+    return undefined;
+  }
+  const retryAfter = (err as { retryAfterMs?: unknown }).retryAfterMs;
+  return typeof retryAfter === "number" && Number.isFinite(retryAfter)
+    ? retryAfter
+    : DEFAULT_STITCH_BACKOFF_MS;
+}
+
 type SweepFeedbackOptions = {
   request?: typeof fetch;
   stopped?: (repo: string) => boolean;
+  verifyWritable?: (repo: string, workspace: string) => Promise<boolean>;
   now?: number;
   maxAttempts?: number;
   baseBackoffMs?: number;
@@ -401,21 +416,67 @@ export async function sweepFeedback(
     group.push(buildPendingBatch(b, row.attempts));
   }
 
+  let aborted = false;
   for (const [ws, group] of byWorkspace) {
-    if (stitchBackoffUntil(db, clock()) > 0) break;
+    if (aborted || stitchBackoffUntil(db, clock()) > 0) break;
+    let writableGroup = group;
+    if (options.verifyWritable) {
+      const checked = new Map<string, boolean>();
+      writableGroup = [];
+      for (const pb of group) {
+        const repo = pb.batch.repo;
+        if (stopped(repo)) continue;
+        let allowed = checked.get(repo);
+        if (allowed === undefined) {
+          if (stitchBackoffUntil(db, clock()) > 0) {
+            aborted = true;
+            break;
+          }
+          try {
+            allowed = await options.verifyWritable(repo, ws);
+          } catch (e) {
+            const retryMs = rateLimitRetryAfterMs(e);
+            if (retryMs !== undefined) {
+              recordStitchBackoff(db, clock(), retryMs);
+              aborted = true;
+              break;
+            }
+            console.warn(
+              "Stitch feedback",
+              repo,
+              pb.batch.pr,
+              e instanceof Error ? e.message : "unknown",
+            );
+            allowed = false;
+          }
+          checked.set(repo, allowed);
+        }
+        if (allowed) writableGroup.push(pb);
+      }
+      if (aborted) break;
+      if (!writableGroup.length) continue;
+    }
     let incomplete = false;
     let truncated = false;
     try {
-      ({ truncated } = await fetchWorkspaceTasks(db, ws, token, group, request, stopped, clock));
+      ({ truncated } = await fetchWorkspaceTasks(
+        db,
+        ws,
+        token,
+        writableGroup,
+        request,
+        stopped,
+        clock,
+      ));
     } catch (e) {
       console.warn("Stitch feedback", ws, e instanceof Error ? e.message : "unknown");
       incomplete = true;
     }
-    for (const pb of group) {
+    for (const pb of writableGroup) {
       if (incomplete && pb.missing.size) continue;
       if (truncated && pb.missing.size && pb.tasks.size) continue;
       const b = pb.batch;
-      if (stopped(b.repo)) continue;
+      if (stopped(b.repo) || workspace(b.repo) !== ws) continue;
       if (!pb.tasks.size) {
         recordUnmatched(db, b.id, clock(), maxAttempts, baseBackoffMs, pb.attempts);
         continue;
@@ -428,7 +489,7 @@ export async function sweepFeedback(
           ws,
           token,
           request,
-          () => stopped(b.repo),
+          () => stopped(b.repo) || workspace(b.repo) !== ws || stitchBackoffUntil(db, clock()) > 0,
           clock,
           fixedNow,
           baseBackoffMs,

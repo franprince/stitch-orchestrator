@@ -43,9 +43,11 @@ export async function notifyPolicy(
   request: typeof fetch = fetch,
   now?: number,
   verifyWritable?: () => Promise<boolean>,
+  canSend?: () => boolean,
 ) {
   if (!workspace || !token) return "pending";
   if (stitchBackoffUntil(db, now ?? Date.now()) > 0) return "pending";
+  if (canSend && !canSend()) return "pending";
   const root = stitchWorkspaceUrl(workspace);
   db.run(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
@@ -58,6 +60,8 @@ export async function notifyPolicy(
     .get(...key);
   if (existing) return existing.state;
   if (verifyWritable && !(await verifyWritable())) return "pending";
+  if (stitchBackoffUntil(db, now ?? Date.now()) > 0) return "pending";
+  if (canSend && !canSend()) return "pending";
   if (!db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key).changes)
     return (
       db
@@ -115,6 +119,8 @@ export async function syncPolicies(options: SyncPoliciesOptions) {
         request,
         now,
         configured ? undefined : () => verifyImportedWritable(r, ws),
+        () =>
+          !stopped(r) && (configured ? configuredWorkspace(r) === ws : importedWorkspace(r) === ws),
       );
     } catch (err) {
       if (err instanceof Refused && err.status === 429) {
