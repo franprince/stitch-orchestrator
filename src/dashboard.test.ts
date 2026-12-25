@@ -11040,7 +11040,10 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
 
   const h = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
   expect(h.elements.get("processing").hidden).toBeTrue();
-  expect(h.elements.get("batch-capacity").hidden).toBeFalse();
+  expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(h.elements.get("turns").hidden).toBeTrue();
+  expect(h.elements.get("wait-summary").hidden).toBeFalse();
+  expect(h.elements.get("wait-summary").textContent).toContain("1 en espera");
   expect(h.elements.get("unblock").hidden).toBeFalse();
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
 
@@ -11049,6 +11052,7 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   await new Promise((r) => setTimeout(r, 0));
   expect(h.elements.get("processing").hidden).toBeFalse();
   expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(h.elements.get("wait-summary").hidden).toBeTrue();
   const loosePills = h.elements.get("processing-options").children;
   const eligiblePill = loosePills.find((b: any) => b.dataset.status === "eligible");
   expect(eligiblePill.getAttribute("aria-pressed")).toBe("false");
@@ -19811,4 +19815,106 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
     expect(collectText(button)).toContain(label);
     expect(collectText(button)).not.toContain("Pasó");
   }
+});
+
+test("Resumen hides #publication and #batch-capacity while rendering slim schedule and wait strips", () => {
+  const nextEarly = Date.UTC(2026, 11, 25, 2, 0, 0); // 23:00 ART on jue, 24 dic
+  const nextLate = Date.UTC(2026, 11, 26, 2, 0, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+  const snapshot = sampleSnapshot({
+    prRepos: [repo, secondRepo, thirdRepo],
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [thirdRepo],
+    quota: {
+      used: 2,
+      limit: 10,
+      remaining: 8,
+      paused: false,
+      parallelBatches: 4,
+      activeRepos: [repo, secondRepo],
+    },
+    turns: [
+      { repo, status: "active", eligible: 5, reason: "Lote en curso." },
+      { repo: secondRepo, status: "pc", eligible: 3, reason: "CI en la PC." },
+    ],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "22:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextLate,
+      },
+    },
+  });
+
+  for (const hash of ["", "#resumen"]) {
+    const h = createPanelHarness(snapshot, { hash, manualTimers: true });
+    expect(h.elements.get("overview").hidden).toBeFalse();
+    expect(h.elements.get("workspace").hidden).toBeFalse();
+    expect(h.elements.get("publication").hidden).toBeTrue();
+    expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+    expect(h.elements.get("turns").hidden).toBeTrue();
+
+    expect(h.elements.get("overview-schedule").hidden).toBeFalse();
+    expect(h.elements.get("overview-next-release").textContent).toContain("23:00 ART");
+    expect(h.elements.get("overview-next-release").textContent).toContain(repo + " y 1 más");
+
+    expect(h.elements.get("wait-summary").hidden).toBeFalse();
+    expect(h.elements.get("wait-summary").textContent).toContain(
+      "PRs elegibles · 5 esperan que termine otro lote · 3 esperan el CI en la PC · 2 turnos libres",
+    );
+  }
+
+  // Opening #releases shows #publication with full #next-release, #projects, and #history.
+  const rel = createPanelHarness(snapshot, { hash: "#releases", manualTimers: true });
+  expect(rel.elements.get("publication").hidden).toBeFalse();
+  expect(rel.elements.get("overview").hidden).toBeTrue();
+  expect(rel.elements.get("workspace").hidden).toBeTrue();
+  expect(rel.elements.get("next-release").textContent).toBe("23:00 ART");
+  expect(rel.elements.get("projects").children).toHaveLength(3);
+  expect(rel.elements.get("history").hidden).toBeFalse();
+});
+
+test("Slim wait summary hides cleanly when data.turns has no waiting entries and dashboardPage includes new strips", () => {
+  const idleSnapshot = sampleSnapshot({
+    turns: [{ repo, status: "idle", eligible: 0 }],
+  });
+  const idleHarness = createPanelHarness(idleSnapshot, { hash: "#resumen", manualTimers: true });
+  expect(idleHarness.elements.get("wait-summary").hidden).toBeTrue();
+  expect(idleHarness.elements.get("wait-summary").textContent).toBe("");
+
+  const emptySnapshot = sampleSnapshot({ turns: [] });
+  const emptyHarness = createPanelHarness(emptySnapshot, { hash: "#resumen", manualTimers: true });
+  expect(emptyHarness.elements.get("wait-summary").hidden).toBeTrue();
+
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('id="overview-schedule"');
+  expect(html).toContain('id="overview-releases-link" href="#releases"');
+  expect(html).toContain('id="wait-summary"');
 });
