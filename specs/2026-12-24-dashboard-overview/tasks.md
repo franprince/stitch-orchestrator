@@ -30,3 +30,5 @@ Validated hosted jobs in four projects and PC jobs in Asaichi and Bookmark Save 
 - [x] Synchronize in-app help copy, `README.md` (including Dokploy card placement under Releases), unit tests, and Chōwa specification records.
 
 Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`), TypeScript (`bun run typecheck`), and the full Bun test suite (`bun test`, 990 passing tests across 58 files, including unit coverage for `#resumen`/empty hash visibility, `#overview-schedule` scheduled/paused/unscheduled/hidden-outside-Resumen states, `#wait-summary` populated/empty/idle states, `#releases` continuity, and `README.md` Dokploy card placement). Checked the preview in headless Chromium at desktop (`1280x800`) and mobile (`390x844`) widths confirming zero horizontal overflow, hidden `#publication` and `#batch-capacity` on Resumen, visible slim strips, and `Ver releases` navigation to `#releases`. Local verification is distinct from production rollout, which remains a separate step after merge to `develop`.
+
+- [x] Verify rollback, concurrent recovery, note keys and browser field access with the shared schema.
