@@ -2457,9 +2457,11 @@ function createPanelHarness(
     formData?: any;
     manualTimers?: boolean;
     hasDialog?: () => boolean;
+    icons?: string[];
   } = {},
 ) {
   const elements = new Map<string, any>();
+  for (const id of opts.icons ?? []) elements.set(id, { id });
   let idReads = 0;
   let listRebuilds = 0;
   let metricsRebuilds = 0;
@@ -4240,32 +4242,217 @@ test("global limits renders unlimited review quota without a warning meter and d
   expect(overLimit.meters[0].max).toBe(12);
 });
 
-test("project activity flags paused, missing, stale and failed snapshots before reporting progress", () => {
+test("project activity preserves Loop metrics, paused batches, and N/A labels", () => {
   const at = Date.now();
-  for (const [progress, message] of [
-    [undefined, "Sin sincronizar"],
-    [{ at: at - 370000 }, "Sin actualizar"],
-    [{ at, failed: true }, "Error de Stitch"],
-    [{ at }, "En pausa"],
+  for (const [progress, message, symbol, isPaused] of [
+    [undefined, "Sin sincronizar", "#i-clock", false],
+    [{ failed: true }, "Error de Stitch", "#i-warning", false],
+    [undefined, "En pausa", "#i-pause", true],
   ] as const) {
     const h = createPanelHarness(
       sampleSnapshot({
         loopRepos: [repo],
-        stopped: message === "En pausa" ? [repo] : [],
+        stopped: isPaused ? [repo] : [],
         loopCapacity: {
           active: 0,
           limit: 5,
-          projects: { [repo]: progress && { ...progress, goals: 1, optimal: 1 } },
+          projects: { [repo]: progress },
+        },
+        sync: [{ repo, state: "error", error: "GitHub no disponible" }],
+      }),
+      { icons: ["i-clock", "i-warning", "i-pause"] },
+    );
+    const board = h.elements.get("project-board");
+    const loops = collectNodes(board, (n) => n.className === "board-loops")[0];
+    expect(collectText(loops)).toContain(message);
+    expect(collectText(loops)).toContain("Ver Loops");
+    expect(collectText(loops)).not.toContain("Óptimos");
+    expect(collectNodes(loops, (n) => n.getAttribute?.("class") === "goal-ring")).toHaveLength(0);
+    expect(collectNodes(loops, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(symbol);
+    expect(collectText(board)).toContain(isPaused ? "Ver pausas" : "Error de GitHub");
+  }
+  for (const [progress, message, isPaused, expectAge] of [
+    [{ at: at - 370000, goals: 3, optimal: 1, blocked: 1 }, "Sin actualizar", false, true],
+    [{ at, failed: true, goals: 3, optimal: 1, blocked: 1 }, "Error de Stitch", false, false],
+    [
+      { at: at - 370000, failed: true, goals: 3, optimal: 1, blocked: 1, active: 1 },
+      "Error de Stitch",
+      false,
+      true,
+    ],
+    [{ at, goals: 3, optimal: 1, blocked: 1 }, "En pausa", true, false],
+    [{ at: at - 370000, goals: 3, optimal: 1, blocked: 1, active: 1 }, "En pausa", true, true],
+  ] as const) {
+    const base = sampleSnapshot();
+    const h = createPanelHarness(
+      sampleSnapshot({
+        loopRepos: [repo],
+        stopped: isPaused ? [repo] : [],
+        quota: {
+          ...base.quota,
+          ranges: {
+            limit: [1, 100],
+            busySeconds: [5, 300],
+            idleSeconds: [10, 600],
+            singleMinutes: [0, 1440],
+            batchSize: [1, 10],
+            parallelBatches: [1, 8],
+            loopLimit: [1, 20],
+            loopCredit: [1, 100],
+          },
+        },
+        loopCapacity: {
+          active: 0,
+          limit: 5,
+          projects: { [repo]: progress },
         },
         sync: [{ repo, state: "error", error: "GitHub no disponible" }],
       }),
     );
     const board = h.elements.get("project-board");
     const loops = collectNodes(board, (n) => n.className === "board-loops")[0];
+    expect(collectText(loops)).toContain("Óptimos 1/3");
     expect(collectText(loops)).toContain(message);
-    expect(collectText(board)).not.toContain("Óptimos");
-    expect(collectText(board)).toContain(message === "En pausa" ? "Ver pausas" : "Error de GitHub");
+    expect(collectText(loops)).toContain("1 bloqueado");
+    expect(loops.getAttribute("aria-label")).toContain("Óptimos 1/3");
+    expect(loops.getAttribute("aria-label")).toContain(message);
+    expect(collectNodes(loops, (n) => n.getAttribute?.("class") === "goal-ring")).toHaveLength(1);
+    const warningNode = collectNodes(loops, (n) => n.className === "board-warning")[0];
+    expect(collectText(warningNode)).toContain(message);
+    if (expectAge) {
+      expect(collectText(warningNode)).toContain("hace 6 min");
+      expect(loops.getAttribute("aria-label")).toContain("hace 6 min");
+    } else {
+      expect(collectText(warningNode)).not.toContain("hace ");
+      expect(loops.getAttribute("aria-label")).not.toContain("hace ");
+    }
+    if (isPaused) {
+      const work = collectNodes(board, (n) => n.className === "board-work")[0];
+      expect(collectText(work)).toContain("Ver pausas");
+      work.click();
+      expect(h.elements.get("detail").open).toBeTrue();
+      const pauseTab = collectNodes(
+        h.elements.get("detail-content"),
+        (n) => n.id === "service-tab-pause",
+      )[0];
+      expect(pauseTab.getAttribute("aria-selected")).toBe("true");
+    }
   }
+  const sample = sampleSnapshot();
+  const pausedBatchHarness = createPanelHarness(
+    {
+      ...sample,
+      stopped: [repo],
+      currentBatches: [],
+      turnBatches: { "batch-1": sample._allBatches[0] },
+      turns: [
+        {
+          repo,
+          status: "active",
+          batchId: "batch-1",
+          eligible: 0,
+          reason: "El proyecto está en pausa.",
+        },
+      ],
+    },
+    { icons: ["i-pause", "i-pulse", "i-clock"] },
+  );
+  const pausedBoard = pausedBatchHarness.elements.get("project-board");
+  const pausedWork = collectNodes(pausedBoard, (n) => n.className === "board-work")[0];
+  expect(collectText(pausedWork)).toContain("En pausa");
+  expect(collectText(pausedWork)).toContain("1 PR → #201");
+  expect(collectText(pausedWork)).not.toContain("Ver pausas");
+  expect(collectText(pausedWork)).not.toContain("El proyecto está en pausa.");
+  expect(pausedWork.getAttribute("aria-label")).toContain("En pausa");
+  expect(pausedWork.getAttribute("aria-label")).toContain("1 PR → #201");
+  expect(pausedWork.getAttribute("aria-label")).not.toContain("El proyecto está en pausa.");
+  expect(collectNodes(pausedWork, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(
+    "#i-pause",
+  );
+  pausedWork.click();
+  expect(pausedBatchHarness.elements.get("detail").open).toBeTrue();
+  const batchDetailTitle = collectNodes(
+    pausedBatchHarness.elements.get("detail-content"),
+    (n) => n.id === "detail-title",
+  )[0];
+  expect(collectText(batchDetailTitle)).toContain("Lote batch-1");
+
+  const pausedSourcesHarness = createPanelHarness(
+    {
+      ...sample,
+      stopped: ["*"],
+      currentBatches: [],
+      turnBatches: {
+        "batch-2": {
+          ...sample._allBatches[0],
+          id: "batch-2",
+          state: "awaiting",
+          pr: undefined,
+        },
+      },
+      turns: [
+        {
+          repo,
+          status: "blocked",
+          batchId: "batch-2",
+          eligible: 0,
+          reason: "El worker está en pausa.",
+        },
+      ],
+    },
+    { icons: ["i-pause", "i-pulse", "i-clock"] },
+  );
+  const pausedSourcesBoard = pausedSourcesHarness.elements.get("project-board");
+  const pausedSourcesWork = collectNodes(
+    pausedSourcesBoard,
+    (n) => n.className === "board-work",
+  )[0];
+  expect(collectText(pausedSourcesWork)).toContain("En pausa");
+  expect(collectText(pausedSourcesWork)).toContain("Sonnet · 1 PR");
+  expect(collectText(pausedSourcesWork)).not.toContain("El worker está en pausa.");
+  expect(pausedSourcesWork.getAttribute("aria-label")).toContain("En pausa");
+  expect(pausedSourcesWork.getAttribute("aria-label")).toContain("Sonnet · 1 PR");
+  expect(pausedSourcesWork.getAttribute("aria-label")).not.toContain("El worker está en pausa.");
+  expect(collectNodes(pausedSourcesWork, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(
+    "#i-pause",
+  );
+
+  const idleRepo = "bookmark-save";
+  const idleHarness = createPanelHarness(
+    sampleSnapshot({
+      repos: [idleRepo],
+      prRepos: [idleRepo],
+      publish: [],
+      loopRepos: [],
+      rows: [],
+      batches: [],
+      postMerge: {},
+      deployments: {},
+      stamps: [{ repo: idleRepo, stamp: new Date(at).toISOString() }],
+    }),
+  );
+  const idleBoard = idleHarness.elements.get("project-board");
+  const naCells = collectNodes(idleBoard, (n) =>
+    String(n.className || "")
+      .split(" ")
+      .includes("board-na"),
+  );
+  expect(naCells).toHaveLength(4);
+  for (const [cell, area, text, hasLoops] of [
+    [naCells[0], "Loops", "Sin Loops", true],
+    [naCells[1], "Revisión y CI", "Sin actividad", false],
+    [naCells[2], "Post-merge", "Sin datos", false],
+    [naCells[3], "Última publicación", "Sin releases", false],
+  ] as const) {
+    const classes = String(cell.className || "").split(" ");
+    expect(classes).toContain("board-copy");
+    expect(classes).toContain("board-na");
+    expect(classes.includes("board-loops")).toBe(hasLoops);
+    const areaNode = collectNodes(cell, (n) => n.className === "board-area")[0];
+    expect(collectText(areaNode)).toBe(area);
+    expect(collectText(cell)).toContain(text);
+  }
+
   const empty = createPanelHarness(
     sampleSnapshot({ prRepos: [], repos: [], stamps: [], rows: [], batches: [] }),
   );
