@@ -115,6 +115,7 @@ import {
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
 import { astraKey, ReviewSelectors } from "./review-selector";
 import { fireRoutine, isRejected } from "./routine";
+import { activePendingSql, activeSql, ensureWorkerSchema, pendingSql } from "./schema";
 export type Batch = {
   id: string;
   repo: Repo;
@@ -251,9 +252,6 @@ type PlanNote = {
 };
 type OpenPRs = { rows: Pull[]; integrating: (ignore?: number) => boolean };
 
-const activeSql = "'awaiting','checking','merging','closing'";
-const pendingSql = "'retryQueued','requeued'";
-const activePendingSql = `${activeSql},${pendingSql}`;
 const heldSql = "'hold','recovering','waiting','observing'";
 type BatchRow = { data: string };
 function repoFilter(repos: Repo[]) {
@@ -585,25 +583,7 @@ export class Worker {
     );
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, batchCIReads(client(r)));
-    q.db.run(`
-      CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS open_integrations(repo TEXT PRIMARY KEY, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS pr_retirements(
-        repo TEXT,pr INTEGER,head TEXT,requested INTEGER,PRIMARY KEY(repo,pr,head)
-      );
-      CREATE TABLE IF NOT EXISTS pr_eligibility(repo TEXT, num INTEGER, sha TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(repo, num, sha));
-      CREATE INDEX IF NOT EXISTS idx_pr_eligibility_updated
-        ON pr_eligibility(updated);
-      CREATE INDEX IF NOT EXISTS idx_batches_repo_state
-        ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
-      CREATE INDEX IF NOT EXISTS idx_batches_started
-        ON batches(json_extract(data, '$.started'), json_extract(data, '$.repo'));
-      CREATE INDEX IF NOT EXISTS idx_batches_repo_started
-        ON batches(json_extract(data, '$.repo'), json_extract(data, '$.started') DESC);
-      CREATE INDEX IF NOT EXISTS idx_batches_active_pending
-        ON batches(json_extract(data, '$.state'), json_extract(data, '$.repo'))
-        WHERE json_extract(data, '$.state') IN (${activePendingSql});
-    `);
+    ensureWorkerSchema(q.db);
   }
   recordEligibility(
     repo: Repo,
