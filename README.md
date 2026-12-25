@@ -343,7 +343,7 @@ Cada repositorio tiene un disparador API de [Claude Code](https://code.claude.co
 
 #### Respaldo de revisiones con la suscripción de ChatGPT
 
-Cuando Claude rechaza el disparo con HTTP 429 o se llena el cupo horario, la PC puede tomar una revisión de PR o una consulta de alcance de los cuatro proyectos de lotes, `bookmark-save` y `stitch-orchestrator`. La selección, los lotes y las opiniones independientes conservan sus reglas. Si Claude ya aceptó el pedido, hay una respuesta incierta o solo faltan turnos simultáneos, el worker espera. Nunca se inicia otra revisión por una demora.
+Cuando Claude rechaza el disparo con HTTP 429 o se llena el cupo horario, la PC puede tomar una revisión de PR o una consulta de alcance de los proyectos habilitados, las apps importadas en Loops y `stitch-orchestrator`. La selección, los lotes y las opiniones independientes conservan sus reglas. Si Claude ya aceptó el pedido, hay una respuesta incierta o solo faltan turnos simultáneos, el worker espera. Nunca se inicia otra revisión por una demora.
 
 La PC consulta al worker por SSH cada 30 segundos mientras está libre. Antes de reservar el trabajo, el worker vuelve a verificar las pausas, el PR, la base, la punta y el resumen criptográfico del parche. La reserva es exclusiva. Si la PC está desconectada y nadie lo tomó, se puede reintentar con Claude. Tras la reserva se permite reenviar el mismo resultado, nunca repetir la inferencia. Una respuesta perdida o inválida queda bloqueada. Una aprobación también cubre el alcance del mismo parche. El worker verifica de nuevo la tarea y los controles habituales antes de actuar.
 

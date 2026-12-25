@@ -3,13 +3,12 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { inspectSource, writablePR } from "./candidate";
-import { claimDependency } from "./dependency-review";
+import { claimDependency, projects } from "./dependency-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, loopPullAPI } from "./github";
-import { ownRepo } from "./loop-api";
 import { type CodexOffer, routineVote, selectionReady } from "./loop-routine";
 import { prepareReview } from "./primary-review";
-import { builtins, openDatabase } from "./queue";
+import { openDatabase } from "./queue";
 import { ReviewControls } from "./quota";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
@@ -146,6 +145,18 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
     .immediate();
 }
 
+export function codexPullClient(
+  db: Database,
+  enabled: string[],
+  client: (repo: string, pr: number, sha: string) => API = loopPullAPI,
+) {
+  const allowed = projects(db, enabled);
+  return (repo: string, pr: number, sha: string) => {
+    if (!allowed.has(repo)) throw Error("Unsupported project");
+    return client(repo, pr, sha);
+  };
+}
+
 if (import.meta.main) {
   let db: Database | undefined;
   try {
@@ -154,16 +165,12 @@ if (import.meta.main) {
     });
     const cmd = process.argv[2];
     if (cmd === "claim") {
-      const job = await claimCodex(db, process.env, (repo, pr, sha) => {
-        if (!Object.hasOwn(builtins, repo) && repo !== ownRepo && repo !== "bookmark-save")
-          throw Error("Unsupported project");
-        return loopPullAPI(repo, pr, sha);
-      });
-      console.log(
-        JSON.stringify(
-          job ?? (await claimDependency(db, (process.env.ENABLED_REPOS ?? "").split(","))),
-        ),
-      );
+      const enabled = (process.env.ENABLED_REPOS ?? "")
+        .split(",")
+        .map((r) => r.trim())
+        .filter(Boolean);
+      const job = await claimCodex(db, process.env, codexPullClient(db, enabled));
+      console.log(JSON.stringify(job ?? (await claimDependency(db, enabled))));
     } else if (cmd === "complete")
       console.log(completeCodex(db, JSON.parse(await Bun.stdin.text())));
     else process.exitCode = 1;
