@@ -3,3 +3,5 @@
 3. Integrate the gate into dependency and approved Stitch PR processing. Run all project gates, inspect the PR, verify the published image, deploy the worker manually and update the idle PC service. Check the live registry, source hashes, health and queue.
 4. Reuse the active fallback registry and owner PC session. Identify merged tips and eligible workflow files, binding any generated verification ref to the repository, branch, parent commit and attempt. Preserve each original checkout target by pinning it to the merge.
 5. Verify every job and revalidate the target before publishing a distinct commit status. Test refusal, interruption, changed inputs and pauses. Install the dispatcher between jobs, verify a real merge and confirm that production did not move.
+
+Centralize core DDL and state predicates. Stamp the version inside the worker transaction. Bound overlap detection by the earliest candidate per repository and check the production query plan on Bun SQLite.

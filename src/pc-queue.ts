@@ -9,6 +9,7 @@ import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName, openDatabase } from "./queue";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
+import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
 // Only explicit registry entries can authorize additional PC targets.
@@ -32,13 +33,38 @@ function activeProjects(db: Database, enabled: string[]) {
   );
 }
 
+// Expand each relevant batch once, starting at the oldest pending request per repo.
+// A newer batch in any state supersedes all requests sharing one of its PRs.
+export function pcBatchQuery(count: number) {
+  const repos = Array(count).fill("?").join(",");
+  return `WITH candidates AS MATERIALIZED (
+    SELECT rowid AS id, json_extract(data,'$.repo') AS repo, data FROM batches
+    WHERE json_extract(data,'$.repo') IN (${repos})
+      AND json_extract(data,'$.state') IN ('hold','waiting')
+      AND json_extract(data,'$.pc') IS NOT NULL
+  ), bounds AS (
+    SELECT repo, MIN(id) AS first FROM candidates GROUP BY repo
+  ), latest AS MATERIALIZED (
+    SELECT bounds.repo, json_extract(item.value,'$.pr') AS pr, MAX(b.rowid) AS id
+    FROM bounds CROSS JOIN batches b
+    CROSS JOIN json_each(b.data,'$.items') item
+    WHERE json_extract(b.data,'$.repo')=bounds.repo AND b.rowid>=bounds.first
+      AND item.type='object'
+    GROUP BY bounds.repo, json_extract(item.value,'$.pr')
+  )
+  SELECT c.data FROM candidates c
+  CROSS JOIN json_each(c.data,'$.items') item
+  CROSS JOIN latest l ON l.repo=c.repo AND l.pr=json_extract(item.value,'$.pr')
+  GROUP BY c.id HAVING MAX(l.id)=c.id
+  ORDER BY c.id DESC`;
+}
+
 export function requests(
   db: Database,
   enabled: string[],
   publish: string[] = [],
   registered = enabled,
 ) {
-  const covered = new Set<string>();
   const ready = [];
   const paused = new Set(
     db
@@ -48,25 +74,26 @@ export function requests(
   );
   if (paused.has("*")) return [];
   const active = new Set(activeProjects(db, registered));
-  const rows = db.query<{ data: string }, []>("SELECT data FROM batches ORDER BY rowid DESC").all();
-  for (const row of rows) {
-    const b: Batch = JSON.parse(row.data);
-    if (!active.has(b.repo) || !enabled.includes(b.repo)) continue;
-    const ids = b.items.map((i) => b.repo + "/" + i.pr);
-    const newer = ids.some((id) => covered.has(id));
-    for (const id of ids) covered.add(id);
-    if (newer || !waitingOnPC(b) || (!Object.hasOwn(builtins, b.repo) && !b.pc.custom)) continue;
-    ready.push({
-      repo: fullName(b.repo),
-      pr: b.pr,
-      branch: b.direct?.branch ?? "claude/stitch-" + b.id,
-      base: b.base_sha,
-      head: b.head,
-      ...(b.pc.custom
-        ? { ...b.pc.custom[0], batch: true }
-        : { workflow: ".github/workflows/" + workflows[b.repo], jobs: checks[b.repo] }),
-      ...b.pc,
-    });
+  const eligibleRepos = [...active].filter((r) => enabled.includes(r));
+  if (eligibleRepos.length && hasTable(db, "batches")) {
+    const rows = db
+      .query<{ data: string }, string[]>(pcBatchQuery(eligibleRepos.length))
+      .all(...eligibleRepos);
+    for (const row of rows) {
+      const b = JSON.parse(row.data) as Batch;
+      if (!waitingOnPC(b) || (!Object.hasOwn(builtins, b.repo) && !b.pc.custom)) continue;
+      ready.push({
+        repo: fullName(b.repo),
+        pr: b.pr,
+        branch: b.direct?.branch ?? "claude/stitch-" + b.id,
+        base: b.base_sha,
+        head: b.head,
+        ...(b.pc.custom
+          ? { ...b.pc.custom[0], batch: true }
+          : { workflow: ".github/workflows/" + workflows[b.repo], jobs: checks[b.repo] }),
+        ...b.pc,
+      });
+    }
   }
   ready.reverse();
   const repo = "asaichi-coffee";
@@ -74,8 +101,7 @@ export function requests(
     const store = project === repo;
     if (paused.has(project) || (store && !registered.includes(project))) continue;
     for (const table of ["dependency_prs", "loop_pc"]) {
-      if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
-        continue;
+      if (!hasTable(db, table)) continue;
       const dependency = table === "dependency_prs";
       const condition = dependency ? "status='waiting' AND " : "";
       const rows = db

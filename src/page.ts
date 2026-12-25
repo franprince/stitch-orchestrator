@@ -1,7 +1,7 @@
-import type { Dashboard } from "./dashboard";
 import { antenna, avatar, rocket } from "./ui/art";
 import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
+import type { DashboardSnapshot } from "./ui/snapshot";
 
 const css =
   uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
@@ -328,11 +328,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
 </dialog>`;
 
-export function dashboardPage(
-  data: ReturnType<Dashboard["snapshot"]>,
-  nonce: string,
-  preview = false,
-) {
+export function dashboardPage(data: DashboardSnapshot, nonce: string, preview = false) {
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
   return frame(
     "Panel",
