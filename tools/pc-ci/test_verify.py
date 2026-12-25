@@ -1,5 +1,6 @@
 import ast
 import pathlib
+import re
 import sys
 import tempfile
 import unittest
@@ -202,3 +203,50 @@ class VerifyHelpers(unittest.TestCase):
         verify.check_parent(head, base, get, require)
         with self.assertRaises(ValueError):
             verify.check_parent(head, "f" * 40, get, require)
+
+    def test_readme_agent_update_guides_install_verify_before_agent(self):
+        readme = (pathlib.Path(__file__).resolve().parent / "README.md").read_text(encoding="utf-8")
+        sections = []
+        heading = None
+        lines = []
+        for line in readme.splitlines():
+            match = re.match(r"^#{2,3}\s+(.+)$", line)
+            if match:
+                if heading is not None:
+                    sections.append((heading, "\n".join(lines)))
+                heading = match.group(1).strip()
+                lines = []
+            elif heading is not None:
+                lines.append(line)
+        if heading is not None:
+            sections.append((heading, "\n".join(lines)))
+
+        guide_blocks = []
+        for title, body in sections:
+            for block in re.split(r"\n\s*\n", body):
+                if "agent.py" in block and re.search(
+                    r"\b(?:install|instalá|actualizá|reinici\w*|systemctl)\b", block, re.IGNORECASE
+                ):
+                    guide_blocks.append((title, block))
+
+        matched_titles = {title for title, _ in guide_blocks}
+        self.assertTrue(
+            {
+                "Checks después del merge",
+                "Releases de Asaichi Coffee",
+                "Verificación de producción",
+                "Instalar en Linux x86-64",
+                "Confirmación de Loops",
+            }.issubset(matched_titles),
+            f"Missing expected agent.py guide sections: {sorted(matched_titles)}",
+        )
+
+        for title, block in guide_blocks:
+            with self.subTest(section=title):
+                self.assertIn("verify.py", block)
+                self.assertLess(block.index("verify.py"), block.index("agent.py"))
+                agent_install = re.search(r"install\s+-m\s+\d+\s+[^\n`]*agent\.py", block)
+                if agent_install:
+                    verify_install = re.search(r"install\s+-m\s+600\s+[^\n`]*verify\.py", block)
+                    self.assertIsNotNone(verify_install)
+                    self.assertLess(verify_install.start(), agent_install.start())
