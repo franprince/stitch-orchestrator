@@ -3,7 +3,7 @@ import { antenna, avatar, rocket } from "./ui/art";
 import { brand, dashboardAssets, frame, gatePage } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
 
-export function loginPage(error: boolean) {
+export function loginPage(error: boolean, stylesheet = dashboardAssets.commonCss.path) {
   return gatePage(
     "Acceso",
     `<h1>Panel privado</h1>
@@ -11,16 +11,25 @@ export function loginPage(error: boolean) {
     ${error ? '<p role="alert">No se pudo verificar el acceso. Volvé a iniciar sesión con la cuenta autorizada.</p>' : ""}
     <a class="btn primary" href="/dashboard/login">Ingresar con GitHub →</a>`,
     '<a href="/">← Estado del servicio</a>',
+    false,
+    stylesheet,
   );
 }
 
-export function errorPage(title: string, heading: string, message: string) {
+export function errorPage(
+  title: string,
+  heading: string,
+  message: string,
+  stylesheet = dashboardAssets.commonCss.path,
+) {
   return gatePage(
     title,
     `<h1>${heading}</h1>
     <p role="alert">${message}</p>
     <a class="btn primary" href="/dashboard">Volver al panel →</a>`,
     '<a href="/">← Estado del servicio</a>',
+    false,
+    stylesheet,
   );
 }
 
@@ -317,6 +326,10 @@ export function dashboardPage(
   data: ReturnType<Dashboard["snapshot"]>,
   _nonce = "",
   preview = false,
+  assets: { css: string; js: string } = {
+    css: dashboardAssets.dashboardCss.path,
+    js: dashboardAssets.dashboardJs.path,
+  },
 ) {
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
   return frame(
@@ -433,7 +446,7 @@ ${help}
   </form>
 </dialog>
 <script id="dashboard-data" type="application/json">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script>
-<script src="${dashboardAssets.dashboardJs.path}" defer></script>`,
-    dashboardAssets.dashboardCss.path,
+<script src="${assets.js}" defer></script>`,
+    assets.css,
   );
 }

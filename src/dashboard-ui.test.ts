@@ -46,16 +46,22 @@ test("standalone UI uses only the worker session and matches the authenticated p
   expect(csp).toContain("style-src 'self'");
   expect(csp).toContain("script-src 'self'");
   expect(csp).not.toContain("'unsafe-inline'");
-  expect(html).toContain(`<link rel="stylesheet" href="${dashboardAssets.dashboardCss.path}">`);
-  expect(html).toContain(`<script src="${dashboardAssets.dashboardJs.path}" defer></script>`);
+  expect(html).toContain(
+    `<link rel="stylesheet" href="${dashboardAssets.dashboardCss.queryPath}">`,
+  );
+  expect(html).toContain(`<script src="${dashboardAssets.dashboardJs.queryPath}" defer></script>`);
   expect(html).toContain('name="csrf" value="' + token + '"');
   const direct = await (await panel.handle(request())).text();
-  expect(html === direct).toBeTrue();
-  const cssRes = await render(request(dashboardAssets.dashboardCss.path));
+  const normalize = (s: string) =>
+    s
+      .replace(dashboardAssets.dashboardCss.queryPath, dashboardAssets.dashboardCss.path)
+      .replace(dashboardAssets.dashboardJs.queryPath, dashboardAssets.dashboardJs.path);
+  expect(normalize(html) === direct).toBeTrue();
+  const cssRes = await render(request(dashboardAssets.dashboardCss.queryPath));
   expect(cssRes.status).toBe(200);
   expect(cssRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
   expect(cssRes.headers.get("content-type")).toContain("text/css");
-  const jsRes = await render(request(dashboardAssets.dashboardJs.path));
+  const jsRes = await render(request(dashboardAssets.dashboardJs.queryPath));
   expect(jsRes.status).toBe(200);
   expect(jsRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
   expect(jsRes.headers.get("content-type")).toContain("text/javascript");

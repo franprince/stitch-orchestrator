@@ -137,12 +137,12 @@ test("standalone stitch-ui server serves versioned assets with immutable cache h
     const html = await pageRes.text();
     expect(Buffer.byteLength(html, "utf8")).toBeLessThan(60 * 1024);
 
-    for (const [assetPath, expectedType] of [
-      [dashboardAssets.commonCss.path, "text/css; charset=utf-8"],
-      [dashboardAssets.dashboardCss.path, "text/css; charset=utf-8"],
-      [dashboardAssets.dashboardJs.path, "text/javascript; charset=utf-8"],
+    for (const [assetUrl, expectedType] of [
+      [dashboardAssets.commonCss.queryPath, "text/css; charset=utf-8"],
+      [dashboardAssets.dashboardCss.queryPath, "text/css; charset=utf-8"],
+      [dashboardAssets.dashboardJs.queryPath, "text/javascript; charset=utf-8"],
     ]) {
-      const assetRes = await fetch(new URL(assetPath, uiServer.url));
+      const assetRes = await fetch(new URL(assetUrl, uiServer.url));
       expect(assetRes.status).toBe(200);
       expect(assetRes.headers.get("content-type")).toBe(expectedType);
       expect(assetRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
@@ -150,7 +150,17 @@ test("standalone stitch-ui server serves versioned assets with immutable cache h
       expect((await assetRes.text()).length).toBeGreaterThan(0);
     }
 
-    // Unauthenticated login gate page also links versioned common CSS with strict CSP and no inline styles.
+    for (const bad of [
+      "/dashboard?asset=",
+      "/dashboard?asset=dashboard.css",
+      "/dashboard?asset=dashboard.000000000000.css",
+      "/dashboard?asset=dashboard.000000000000.js",
+    ]) {
+      const badRes = await fetch(new URL(bad, uiServer.url));
+      expect(badRes.status).toBe(404);
+    }
+
+    // Unauthenticated login gate page also links versioned common CSS via /dashboard?asset= with strict CSP and no inline styles.
     const loginRes = await fetch(new URL("/dashboard", uiServer.url));
     expect(loginRes.status).toBe(200);
     expect(loginRes.headers.get("cache-control")).toBe("private, no-store");
@@ -159,7 +169,9 @@ test("standalone stitch-ui server serves versioned assets with immutable cache h
     expect(loginCsp).toContain("script-src 'self'");
     expect(loginCsp).not.toContain("'unsafe-inline'");
     const loginHtml = await loginRes.text();
-    expect(loginHtml).toContain(`<link rel="stylesheet" href="${dashboardAssets.commonCss.path}">`);
+    expect(loginHtml).toContain(
+      `<link rel="stylesheet" href="${dashboardAssets.commonCss.queryPath}">`,
+    );
     expect(loginHtml).not.toMatch(/<style\b/i);
     expect(loginHtml).not.toMatch(/\sstyle="/i);
   } finally {
@@ -168,49 +180,134 @@ test("standalone stitch-ui server serves versioned assets with immutable cache h
   }
 });
 
-test("versioned assets linked by standalone stitch-ui resolve identically when routed to stitch-worker", async () => {
+test("standalone stitch-ui CSS and JS load with 200 under deploy/dokploy-ui.yml Traefik routing even when UI and worker hashes differ", async () => {
+  // Parse the actual Traefik routing rule from deploy/dokploy-ui.yml so this test
+  // enforces the real production routing boundary without modifying deploy config.
+  const deployYaml = readFileSync(join(import.meta.dir, "../deploy/dokploy-ui.yml"), "utf8");
+  const ruleLine = deployYaml.match(
+    /traefik\.http\.routers\.stitch-dashboard-ui\.rule:\s*>-\s*\n([\s\S]*?)\n\s+traefik\./,
+  )?.[1];
+  expect(ruleLine).toBeDefined();
+  const uiPaths = [...ruleLine!.matchAll(/Path\(`([^`]+)`\)/g)].map((m) => m[1]);
+  expect(uiPaths).toEqual(["/dashboard", "/assets/inter.woff2", "/assets/observatory.png"]);
+
+  // Build a distinct asset bundle for the worker (simulating UI and worker on different versions).
+  const workerUiDir = mkdtempSync(join(tmpdir(), "stitch-worker-assets-"));
+  cpSync(join(import.meta.dir, "ui"), workerUiDir, { recursive: true });
+  writeFileSync(
+    join(workerUiDir, "common.css"),
+    readFileSync(join(workerUiDir, "common.css"), "utf8") + "\n/* worker-version */\n",
+  );
+  writeFileSync(
+    join(workerUiDir, "panel.css"),
+    readFileSync(join(workerUiDir, "panel.css"), "utf8") + "\n/* worker-version */\n",
+  );
+  writeFileSync(
+    join(workerUiDir, "panel.js"),
+    readFileSync(join(workerUiDir, "panel.js"), "utf8") + "\n// worker-version\n",
+  );
+  const workerAssets = createDashboardAssets(workerUiDir);
+  expect(workerAssets.commonCss.path).not.toBe(dashboardAssets.commonCss.path);
+  expect(workerAssets.dashboardCss.path).not.toBe(dashboardAssets.dashboardCss.path);
+  expect(workerAssets.dashboardJs.path).not.toBe(dashboardAssets.dashboardJs.path);
+
   const { panel, cookie } = createTestPanel();
   const workerServer = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch: (req) =>
-      new URL(req.url).pathname.startsWith("/dashboard")
-        ? panel.handle(req)
-        : statusResponse(req, Date.now(), { configured: true }),
+    fetch: (req) => {
+      const path = new URL(req.url).pathname;
+      if (path.startsWith("/dashboard")) return panel.handle(req);
+      const versioned = workerAssets.byPath.get(path);
+      if (versioned) {
+        return new Response(versioned.content, {
+          headers: {
+            "Content-Type": versioned.contentType,
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+      if (path.startsWith("/assets/")) return new Response(null, { status: 404 });
+      return statusResponse(req, Date.now(), { configured: true });
+    },
   });
   const uiServer = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     fetch: dashboardUI(workerServer.url.origin),
   });
+  const traefikProxy = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req) => {
+      const url = new URL(req.url);
+      const toUi =
+        (req.method === "GET" || req.method === "HEAD") && uiPaths.includes(url.pathname);
+      const upstream = toUi ? uiServer.url : workerServer.url;
+      return fetch(new URL(url.pathname + url.search, upstream), {
+        method: req.method,
+        headers: req.headers,
+        redirect: "manual",
+      });
+    },
+  });
 
   try {
-    const pageRes = await fetch(new URL("/dashboard", uiServer.url), { headers: { cookie } });
+    // Authenticated dashboard page comes from stitch-ui.
+    const pageRes = await fetch(new URL("/dashboard", traefikProxy.url), {
+      headers: { cookie },
+    });
     expect(pageRes.status).toBe(200);
+    expect(pageRes.headers.get("x-stitch-ui")).toBe("standalone");
     const html = await pageRes.text();
-    const cssPath = html.match(/<link rel="stylesheet" href="(\/assets\/[^"]+)">/)?.[1];
-    const jsPath = html.match(/<script src="(\/assets\/[^"]+)" defer><\/script>/)?.[1];
-    expect(cssPath).toBe(dashboardAssets.dashboardCss.path);
-    expect(jsPath).toBe(dashboardAssets.dashboardJs.path);
+    const cssUrl = html.match(/<link rel="stylesheet" href="([^"]+)">/)?.[1];
+    const jsUrl = html.match(/<script src="([^"]+)" defer><\/script>/)?.[1];
+    expect(cssUrl).toBeDefined();
+    expect(jsUrl).toBeDefined();
 
-    for (const [assetPath, expectedType] of [
-      [cssPath!, "text/css; charset=utf-8"],
-      [jsPath!, "text/javascript; charset=utf-8"],
+    // Both CSS and JS linked by stitch-ui must return 200 through the Traefik rule with UI's contents.
+    const cssRes = await fetch(new URL(cssUrl!, traefikProxy.url));
+    expect(cssRes.status).toBe(200);
+    expect(cssRes.headers.get("content-type")).toBe("text/css; charset=utf-8");
+    expect(cssRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(cssRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await cssRes.text()).toBe(dashboardAssets.dashboardCss.content);
+
+    const jsRes = await fetch(new URL(jsUrl!, traefikProxy.url));
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+    expect(jsRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(jsRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await jsRes.text()).toBe(dashboardAssets.dashboardJs.content);
+
+    // Unauthenticated login gate CSS linked by stitch-ui must also return 200 through Traefik.
+    const loginRes = await fetch(new URL("/dashboard", traefikProxy.url));
+    expect(loginRes.status).toBe(200);
+    const loginCssUrl = (await loginRes.text()).match(
+      /<link rel="stylesheet" href="([^"]+)">/,
+    )?.[1];
+    expect(loginCssUrl).toBeDefined();
+    const loginCssRes = await fetch(new URL(loginCssUrl!, traefikProxy.url));
+    expect(loginCssRes.status).toBe(200);
+    expect(loginCssRes.headers.get("content-type")).toBe("text/css; charset=utf-8");
+    expect(loginCssRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(await loginCssRes.text()).toBe(dashboardAssets.commonCss.content);
+
+    // Worker preserves its own /assets/* routes through Traefik.
+    for (const [assetPath, expectedBody] of [
+      [workerAssets.dashboardCss.path, workerAssets.dashboardCss.content],
+      [workerAssets.dashboardJs.path, workerAssets.dashboardJs.content],
     ]) {
-      const [workerRes, uiRes] = await Promise.all([
-        fetch(new URL(assetPath, workerServer.url)),
-        fetch(new URL(assetPath, uiServer.url)),
-      ]);
+      const workerRes = await fetch(new URL(assetPath, traefikProxy.url));
       expect(workerRes.status).toBe(200);
-      expect(uiRes.status).toBe(200);
-      expect(workerRes.headers.get("content-type")).toBe(expectedType);
-      expect(workerRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
-      expect(workerRes.headers.get("x-content-type-options")).toBe("nosniff");
-      expect(await workerRes.text()).toBe(await uiRes.text());
+      expect(await workerRes.text()).toBe(expectedBody);
     }
   } finally {
+    traefikProxy.stop(true);
     uiServer.stop(true);
     workerServer.stop(true);
+    rmSync(workerUiDir, { recursive: true, force: true });
   }
 });
 

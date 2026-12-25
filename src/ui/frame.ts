@@ -28,7 +28,9 @@ export const uiText = (file: UiFile, dir = import.meta.dir) =>
   readFileSync(dir + "/" + file, "utf8");
 
 export type VersionedAsset = {
+  name: string;
   path: string;
+  queryPath: string;
   content: string;
   contentType: string;
 };
@@ -37,51 +39,75 @@ function assetHash(content: string) {
   return new Bun.CryptoHasher("sha256").update(content).digest("hex").slice(0, 12);
 }
 
+function versionedAsset(name: string, content: string, contentType: string): VersionedAsset {
+  return {
+    name,
+    path: `/assets/${name}`,
+    queryPath: `/dashboard?asset=${name}`,
+    content,
+    contentType,
+  };
+}
+
 export function createDashboardAssets(dir = import.meta.dir) {
   const commonContent = uiText("common.css", dir);
-  const commonCss: VersionedAsset = {
-    path: `/assets/common.${assetHash(commonContent)}.css`,
-    content: commonContent,
-    contentType: "text/css; charset=utf-8",
-  };
+  const commonCss = versionedAsset(
+    `common.${assetHash(commonContent)}.css`,
+    commonContent,
+    "text/css; charset=utf-8",
+  );
   const dashboardCssContent = dashboardCssFiles.map((file) => uiText(file, dir)).join("");
-  const dashboardCss: VersionedAsset = {
-    path: `/assets/dashboard.${assetHash(dashboardCssContent)}.css`,
-    content: dashboardCssContent,
-    contentType: "text/css; charset=utf-8",
-  };
+  const dashboardCss = versionedAsset(
+    `dashboard.${assetHash(dashboardCssContent)}.css`,
+    dashboardCssContent,
+    "text/css; charset=utf-8",
+  );
   const dashboardJsContent =
     '"use strict";\n' +
     'let data = JSON.parse(document.getElementById("dashboard-data")?.textContent || "{}");\n' +
     dashboardJsFiles.map((file) => uiText(file, dir)).join("");
-  const dashboardJs: VersionedAsset = {
-    path: `/assets/dashboard.${assetHash(dashboardJsContent)}.js`,
-    content: dashboardJsContent,
-    contentType: "text/javascript; charset=utf-8",
-  };
+  const dashboardJs = versionedAsset(
+    `dashboard.${assetHash(dashboardJsContent)}.js`,
+    dashboardJsContent,
+    "text/javascript; charset=utf-8",
+  );
   const byPath = new Map<string, VersionedAsset>([
     [commonCss.path, commonCss],
     [dashboardCss.path, dashboardCss],
     [dashboardJs.path, dashboardJs],
   ]);
-  return { commonCss, dashboardCss, dashboardJs, byPath };
+  const byName = new Map<string, VersionedAsset>([
+    [commonCss.name, commonCss],
+    [dashboardCss.name, dashboardCss],
+    [dashboardJs.name, dashboardJs],
+  ]);
+  return { commonCss, dashboardCss, dashboardJs, byPath, byName };
 }
+
+export type DashboardAssets = ReturnType<typeof createDashboardAssets>;
 
 export const dashboardAssets = createDashboardAssets();
 
 export const assetPolicy = "style-src 'self'; img-src 'self'; font-src 'self';";
 
-export function asset(path: string) {
-  const versioned = dashboardAssets.byPath.get(path);
-  if (versioned) {
-    return new Response(versioned.content, {
-      headers: {
-        "Content-Type": versioned.contentType,
-        "Cache-Control": "public, max-age=31536000, immutable",
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
-  }
+function versionedAssetResponse(versioned: VersionedAsset) {
+  return new Response(versioned.content, {
+    headers: {
+      "Content-Type": versioned.contentType,
+      "Cache-Control": "public, max-age=31536000, immutable",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+export function dashboardAsset(name: string, assets: DashboardAssets = dashboardAssets) {
+  const versioned = assets.byName.get(name);
+  if (versioned) return versionedAssetResponse(versioned);
+}
+
+export function asset(path: string, assets: DashboardAssets = dashboardAssets) {
+  const versioned = assets.byPath.get(path);
+  if (versioned) return versionedAssetResponse(versioned);
   const file =
     path === "/assets/observatory.png"
       ? "observatory.png"
@@ -119,7 +145,13 @@ ${refresh ? '<meta http-equiv="refresh" content="60">' : ""}
 </html>`;
 }
 
-export function gatePage(title: string, content: string, footer: string, refresh = false) {
+export function gatePage(
+  title: string,
+  content: string,
+  footer: string,
+  refresh = false,
+  stylesheet = dashboardAssets.commonCss.path,
+) {
   const body = `<main class="gate">
     ${brand}
     <section class="card">
@@ -128,5 +160,5 @@ export function gatePage(title: string, content: string, footer: string, refresh
     </section>
     <footer class="flex">${footer}</footer>
   </main>`;
-  return frame(title, body, dashboardAssets.commonCss.path, refresh);
+  return frame(title, body, stylesheet, refresh);
 }
