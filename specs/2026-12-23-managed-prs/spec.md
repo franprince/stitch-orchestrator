@@ -21,3 +21,12 @@ Fran requested maintenance across enabled projects and authorized deployment and
 ## Spec refinement
 
 declined
+
+## Follow-up for routine CI recovery
+
+Fran requested resilience to GitHub CI failures. Keep the existing routine session, review and repair limits, and manual retry controls.
+
+- Temporary Actions or check read failures defer the decision to another worker poll. Preserve confirmed dispatches, the review deadline and uncertain write reservations. Never infer success or a code defect from a failed read.
+- An owner-triggered interrupted source run with matching PR and head can proceed to review if the job list is complete and contains no failed job or step. It cannot satisfy the candidate CI gate.
+- For an approved original or integration PR, automatically request fresh CI at most once after a cancelled, timed-out or startup-failed run. Use the existing label workflow and revalidate the approval, reviews, branch, base, head and run. Exclude PC reservations, pending requests and pauses.
+- Require new successful checks after the retry, including after a restart or lost response. Preserve manual recovery, real test repair, and independently verified billing fallback. No deployment or remote changes in this follow-up.

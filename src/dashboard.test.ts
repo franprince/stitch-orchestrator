@@ -17,6 +17,7 @@ import { Queue } from "./queue";
 import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
+import { symbols } from "./ui/icons";
 import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -2829,6 +2830,9 @@ function createPanelHarness(
       metrics,
       display,
       displayList,
+      reviewNode,
+      batchMap,
+      modelLabel,
       paginate,
       batchDetail,
       prDetail,
@@ -4179,6 +4183,55 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
     .click();
   expect(get("repo").value).toBe(other);
   expect(h.location.hash).toBe("releases");
+});
+
+test("global limits renders unlimited review quota without a warning meter and distinguishes capped states", () => {
+  const base = sampleSnapshot();
+  const renderQuota = (quota: { limit: number; used: number; remaining: number | null }) => {
+    const h = createPanelHarness({
+      ...base,
+      quota: { ...base.quota, ...quota },
+    });
+    const limits = h.elements.get("global-limits");
+    const reviewItem = collectNodes(
+      limits,
+      (n) => n.className === "limit flex" && collectText(n).includes("Revisiones · 24 h"),
+    )[0];
+    const meters = collectNodes(reviewItem, (n) => n.tagName === "METER");
+    return { limits, reviewItem, meters };
+  };
+
+  const unlimited = renderQuota({ limit: 0, used: 12, remaining: null });
+  expect(collectText(unlimited.reviewItem)).toBe("Revisiones · 24 h12 · Sin límite");
+  expect(collectText(unlimited.limits)).not.toContain("12/0");
+  expect(unlimited.meters).toHaveLength(0);
+  expect(collectNodes(unlimited.limits, (n) => n.className === "orange")).toHaveLength(0);
+
+  const unlimitedZero = renderQuota({ limit: 0, used: 0, remaining: null });
+  expect(collectText(unlimitedZero.reviewItem)).toBe("Revisiones · 24 h0 · Sin límite");
+  expect(unlimitedZero.meters).toHaveLength(0);
+  expect(collectNodes(unlimitedZero.limits, (n) => n.className === "orange")).toHaveLength(0);
+
+  const available = renderQuota({ limit: 10, used: 9, remaining: 1 });
+  expect(collectText(available.reviewItem)).toBe("Revisiones · 24 h9/10");
+  expect(available.meters).toHaveLength(1);
+  expect(available.meters[0].className).toBe("purple");
+  expect(available.meters[0].value).toBe(9);
+  expect(available.meters[0].max).toBe(10);
+
+  const exhausted = renderQuota({ limit: 10, used: 10, remaining: 0 });
+  expect(collectText(exhausted.reviewItem)).toBe("Revisiones · 24 h10/10");
+  expect(exhausted.meters).toHaveLength(1);
+  expect(exhausted.meters[0].className).toBe("orange");
+  expect(exhausted.meters[0].value).toBe(10);
+  expect(exhausted.meters[0].max).toBe(10);
+
+  const overLimit = renderQuota({ limit: 10, used: 12, remaining: 0 });
+  expect(collectText(overLimit.reviewItem)).toBe("Revisiones · 24 h12/10");
+  expect(overLimit.meters).toHaveLength(1);
+  expect(overLimit.meters[0].className).toBe("orange");
+  expect(overLimit.meters[0].value).toBe(12);
+  expect(overLimit.meters[0].max).toBe(12);
 });
 
 test("project activity flags paused, missing, stale and failed snapshots before reporting progress", () => {
@@ -10757,6 +10810,30 @@ function collectText(node: any): string {
   if (!node || typeof node !== "object") return "";
   return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
 }
+
+test("compact and expanded maps and PR labels use the displayed reviewer's icon", () => {
+  const { api, elements } = createPanelHarness(sampleSnapshot());
+  for (const [, id] of symbols.matchAll(/<symbol id="(i-[^"]+)"/g)) elements.set(id, { id });
+  const item = (model: string, pr = 1) => ({ pr, title: "Demo", files: 1, primary: { model } });
+  const iconHref = (node: any) =>
+    collectNodes(node, (n) => n.tagName === "USE")[0]?.getAttribute("href");
+  for (const [model, expected] of [
+    ["codex", "#i-codex"],
+    ["opus", "#i-claude"],
+    ["astra", "#i-openai"],
+    ["mixed", "#i-layers"],
+  ]) {
+    const items = model === "mixed" ? [item("codex"), item("opus", 2)] : [item(model)];
+    const batch = { id: "demo", repo, state: "awaiting", cloud: true, items };
+    const [review] = collectNodes(api.batchMap(batch), (n) =>
+      n.className.startsWith("map-node review"),
+    );
+    expect(iconHref(review)).toBe(expected);
+    expect(iconHref(api.reviewNode(batch))).toBe(expected);
+  }
+  expect(iconHref(api.modelLabel(null, { codexReview: "RUNNING" }))).toBe("#i-codex");
+  expect(iconHref(api.modelLabel({ review: { model: "opus", reasons: [] } }))).toBe("#i-claude");
+});
 
 test("batchDetail opens modal for both batch object and batch ID with titled, untitled, missing-sha, and stale items", async () => {
   const now = Date.now();
@@ -19763,4 +19840,287 @@ test("release retry handoff updates #modal .dialog-body intro and restores on cl
   expect(modalLead.textContent).toBe(defaultLead);
   expect(modalSubmit.textContent).toBe("Encolar release");
   expect(modalWarning.textContent).toBe("Publicar en producción · " + repo);
+});
+
+test("post-merge data is private, project scoped and part of conditional refresh", async () => {
+  const { panel, login, send } = setup();
+  let reads = 0;
+  panel.postMerge.snapshot = (repos) => {
+    reads++;
+    expect(repos).toEqual(panel.scopes);
+    return { [repo]: { at: reads, sha: "a".repeat(40), branch: "main", runs: [], original: [] } };
+  };
+  expect((await send("/data")).status).toBe(401);
+  expect(reads).toBe(0);
+  await login();
+  const first = await send("/data");
+  const next = await send("/data", undefined, origin, {
+    "if-none-match": first.headers.get("etag")!,
+  });
+  expect(next.status).toBe(200);
+  expect((await next.json()).postMerge[repo].at).toBeGreaterThan(
+    (await first.json()).postMerge[repo].at,
+  );
+});
+
+test("post-merge detail keeps failed first attempts separate from successful PC checks", () => {
+  const run = {
+    id: 135,
+    attempt: 1,
+    state: "success",
+    name: "Checks",
+    jobs: [{ name: "Smoke", state: "success", runner: "PC" }],
+  };
+  const entry = {
+    at: Date.now(),
+    sha: "a".repeat(40),
+    branch: "main",
+    runs: [run],
+    original: [
+      {
+        ...run,
+        id: 134,
+        state: "failure",
+        jobs: [{ name: "Smoke", state: "failure", runner: null }],
+      },
+    ],
+  };
+  const h = createPanelHarness({ ...sampleSnapshot(), postMerge: { [repo]: entry } });
+  const button = collectNodes(
+    h.elements.get("project-board"),
+    (n) => n.className === "board-post-merge",
+  )[0];
+  expect(collectText(button)).toContain("PasóPC · main");
+  button.click();
+  const dialog = h.elements.get("detail-content");
+  expect(collectText(dialog)).toContain("Intento original en GitHub");
+  expect(collectText(dialog)).toContain("Sin ejecutar");
+  expect(collectNodes(dialog, (n) => n.href?.includes("/actions/runs/135/attempts/1")).length).toBe(
+    1,
+  );
+});
+
+test("post-merge labels do not infer success or a runner from queued, absent or stale evidence", () => {
+  const run = {
+    id: 7,
+    attempt: 1,
+    name: "CI",
+    state: "success",
+    jobs: [{ name: "Verify", state: "success", runner: "GitHub" }],
+  };
+  for (const [runs, stale, label] of [
+    [[], false, "Sin checks"],
+    [[{ ...run, jobs: [] }], false, "Sin confirmar"],
+    [[{ ...run, state: "pending", jobs: [] }], false, "En colaSin ejecutar"],
+    [[{ ...run, state: "cancelled", jobs: [] }], false, "CanceladoSin ejecutar"],
+    [
+      [{ ...run, jobs: [...run.jobs, { name: "Test", state: "skipped", runner: null }] }],
+      false,
+      "ParcialGitHub",
+    ],
+    [[run], true, "Sin actualizar"],
+  ] as const) {
+    const entry = {
+      at: Date.now(),
+      sha: "a".repeat(40),
+      branch: "main",
+      runs,
+      original: [],
+      stale,
+    };
+    const h = createPanelHarness({ ...sampleSnapshot(), postMerge: { [repo]: entry } });
+    const button = collectNodes(
+      h.elements.get("project-board"),
+      (n) => n.className === "board-post-merge",
+    )[0];
+    expect(collectText(button)).toContain(label);
+    expect(collectText(button)).not.toContain("Pasó");
+  }
+});
+
+test("Loops groups multi-project stale sync notices below urgent alerts, preserves expansion across polling, and supports inline refresh", async () => {
+  const now = Date.now();
+  const sixRepos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+    "stitch-orchestrator",
+    "bookmark-save",
+  ];
+  const snapshot = sampleSnapshot({ loopRepos: sixRepos });
+  let board: any = {
+    active: 2,
+    limit: 5,
+    revision: 1,
+    automation: Object.fromEntries(sixRepos.map((r) => [r, { enabled: true, astra: true }])),
+    projects: sixRepos.map((r, i) => ({
+      repo: r,
+      paused: false,
+      ready: true,
+      at: now - (8 - Math.min(i, 1)) * 60_000,
+      githubAt: i === 1 ? now - 10 * 60_000 : now - 60_000,
+      githubStale: i === 1,
+      goals:
+        i === 0
+          ? [
+              {
+                id: "g-blk-0",
+                title: "Práctica de lectura",
+                health: 1,
+                blocked: true,
+                progress: "Stitch solicita información.",
+                progressTone: "blocked",
+              },
+            ]
+          : i === 1
+            ? [
+                {
+                  id: "g-blk-1",
+                  title: "Rendimiento",
+                  health: 1,
+                  blocked: true,
+                  progress: "Stitch solicita información.",
+                  progressTone: "blocked",
+                },
+              ]
+            : [],
+      solutions: [],
+      tasks: [],
+    })),
+  };
+
+  let resolveSync: ((res: Response) => void) | null = null;
+  let syncCalls = 0;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        syncCalls++;
+        return new Promise<Response>((resolve) => {
+          resolveSync = resolve;
+        });
+      }
+      return url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children ?? [])
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // 1. 6 stale projects + 2 blocked goals -> 2 urgent blocked rows first, then exactly 1 stale summary row.
+  const rows = get("loop-alerts").children;
+  expect(rows).toHaveLength(3);
+  expect(rows[0].className).toContain("loop-alert-blocked");
+  expect(text(rows[0])).toContain("nihongo-renshuu · Práctica de lectura");
+  expect(rows[1].className).toContain("loop-alert-blocked");
+  expect(text(rows[1])).toContain("asaichi-coffee · Rendimiento");
+  expect(rows[2].className).toContain("loop-alert-stale");
+
+  const staleRow = rows[2];
+  const details = nodes(staleRow).find((n) => n.tagName === "DETAILS");
+  expect(details).toBeTruthy();
+  expect(details.open).toBeFalse();
+  const summary = nodes(details).find((n) => n.tagName === "SUMMARY");
+  expect(text(summary)).toContain("Sincronización desactualizada en 6 proyectos");
+  expect(text(summary)).toContain("Stitch hace 8 min");
+  expect(text(summary)).toContain("GitHub hace 10 min");
+  expect(text(summary)).toContain("Ver detalle");
+
+  // Breakdown lists all 6 stale projects and their sync ages.
+  const listItems = nodes(details).filter((n) => n.tagName === "LI");
+  expect(listItems).toHaveLength(6);
+  expect(text(listItems[0])).toContain("nihongo-renshuu");
+  expect(text(listItems[0])).toContain("Stitch hace 8 min");
+  expect(text(listItems[1])).toContain("asaichi-coffee");
+  expect(text(listItems[1])).toContain("GitHub hace 10 min");
+
+  // 2. Expanding <details> persists across background polling refreshes.
+  details.open = true;
+  details.ontoggle();
+  expect(text(summary)).toContain("Ocultar detalle");
+
+  await h.api.refresh();
+  const refreshedDetails = nodes(get("loop-alerts")).find((n) => n.tagName === "DETAILS");
+  expect(refreshedDetails?.open).toBeTrue();
+
+  // 3. Clicking inline Actualizar triggers manual sync and shows disabled/busy state while in flight.
+  const refreshBtn = nodes(get("loop-alerts")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-stale-refresh",
+  );
+  expect(refreshBtn).toBeTruthy();
+  expect(refreshBtn.disabled).toBeFalse();
+  refreshBtn.click();
+  expect(syncCalls).toBe(1);
+  expect(refreshBtn.disabled).toBeTrue();
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+
+  // Resolve sync with fresh timestamps -> staleness summary row disappears.
+  board = {
+    ...board,
+    revision: 2,
+    projects: board.projects.map((p: any) => ({
+      ...p,
+      at: Date.now(),
+      githubAt: Date.now(),
+      githubStale: false,
+    })),
+  };
+  resolveSync!(Response.json({ result: "syncing", board }));
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const freshRows = get("loop-alerts").children;
+  expect(freshRows).toHaveLength(2);
+  expect(freshRows.every((r: any) => r.className.includes("loop-alert-blocked"))).toBeTrue();
+  expect(text(get("loop-alerts"))).not.toContain("Sincronización desactualizada");
+
+  // 4. Priority tiers: rate limit -> blocked goal -> hard project error -> single-project stale row.
+  board = {
+    ...board,
+    revision: 3,
+    stitchRetryAt: Date.now() + 10 * 60_000,
+    projects: [
+      {
+        ...board.projects[0],
+        error: "Token expirado",
+        githubError: "HTTP 502",
+      },
+      {
+        ...board.projects[1],
+        at: Date.now() - 9 * 60_000,
+        githubStale: false,
+        goals: [],
+      },
+    ],
+  };
+  await h.api.refresh();
+  const tiered = get("loop-alerts").children;
+  expect(tiered).toHaveLength(5);
+  expect(text(tiered[0])).toContain("Stitch limitó los pedidos");
+  expect(tiered[1].className).toContain("loop-alert-blocked");
+  expect(text(tiered[2])).toContain("nihongo-renshuu · Token expirado");
+  expect(text(tiered[3])).toContain(
+    "nihongo-renshuu · Error de sincronización de GitHub (HTTP 502)",
+  );
+  expect(tiered[4].className).toContain("loop-alert-stale-single");
+  expect(nodes(tiered[4]).find((n) => n.tagName === "DETAILS")).toBeUndefined();
+  expect(text(tiered[4])).toContain("asaichi-coffee · Stitch desactualizado (hace 9 min)");
+
+  // 5. CSS uses muted neutral surface (--inset) and muted text (--muted).
+  const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
+  expect(css).toMatch(
+    /#loop-alerts\s+\.loop-alert-stale\s*\{[^}]*background:\s*var\(--inset\);[^}]*color:\s*var\(--muted\);/s,
+  );
 });

@@ -1,5 +1,5 @@
 import { changesRequested } from "./candidate";
-import { isOpenDevelopPR, latestRun, matchesRunPR } from "./ci";
+import { interruptedAttempt, interruptedCI, isOpenDevelopPR, latestRun, matchesRunPR } from "./ci";
 import { type API, isGitHubRefusal } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import { mergeTree, prepareLabel, requestCI } from "./original-pr";
@@ -11,7 +11,7 @@ import type { Batch } from "./worker";
 
 export const retryWait = "Reintento solicitado. Esperando una nueva ejecución de CI.";
 
-// The dashboard can request another run on an approved candidate. It never
+// Both retry paths require an approved candidate. Neither
 // selects a workflow, runner, Git ref or arbitrary pull request.
 export function retryable(b: Batch) {
   const m = b.message ?? "";
@@ -45,6 +45,7 @@ export async function retryRun(
   api: API,
   current: () => boolean,
   reserve: (after: number) => () => void,
+  automatic = false,
 ) {
   const branch = batchBranch(b);
   const repo = fullName(b.repo);
@@ -64,9 +65,10 @@ export async function retryRun(
     !Number.isSafeInteger(run?.id) ||
     run.id <= (b.direct?.ci?.after ?? b.retryAfter ?? 0) ||
     run.status !== "completed" ||
-    !["failure", "cancelled", "timed_out", "startup_failure"].includes(run.conclusion) ||
+    (!interruptedCI(run.conclusion) && (automatic || run.conclusion !== "failure")) ||
     run.head_repository?.full_name !== repo ||
-    !matchesRunPR(run, b.pr, b.base_sha, b.head)
+    !matchesRunPR(run, b.pr, b.base_sha, b.head) ||
+    (automatic && !(await interruptedAttempt(api, run)))
   )
     return "stale";
   const path = "pulls/" + b.pr;
@@ -88,6 +90,8 @@ export async function retryRun(
     last.run_attempt !== run.run_attempt ||
     last.conclusion !== run.conclusion ||
     last.status !== "completed" ||
+    last.head_repository?.full_name !== repo ||
+    !matchesRunPR(last, b.pr, b.base_sha, b.head) ||
     !candidate(await api(path)) ||
     (await api("branches/develop")).commit.sha !== b.base_sha ||
     !current()

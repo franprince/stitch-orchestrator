@@ -2,3 +2,8 @@
 - [x] Verify enrollment, dispatch, current check requirements and rejection cases.
 - [x] Document the dispatcher installation and prepare the rollout checks.
 - [x] Verify conditional build tool installation for Go, Rust and Make on minimal runners.
+- [x] Verify same-head recovery and preservation of repair holds.
+- [x] Verify the managed PC confirmation and fresh CI after base changes.
+- [x] Check slow runner pickup, stale acknowledgements, queue order and dispatch expiry.
+- [x] Verify stale PR recovery with fresh approval and a pinned, non-forced branch update.
+- [x] Cover unsaved refusals on repaired heads, mismatched PRs and bases, and jobs with executed steps.
