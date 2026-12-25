@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { attemptJobsPath, matchesRunPR } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { type NativeFlow, type PCRequest, refusedJobs } from "./pc-ci";
@@ -127,7 +128,7 @@ export async function nativeRequest(
           (f) =>
             r.path === f.workflow &&
             ((r.id === f.run && r.run_attempt === f.attempt) ||
-              (r.id > f.run && r.run_attempt === 1 && r.actor?.login === "franprince")),
+              (r.id > f.run && r.run_attempt === 1 && r.actor?.login === GITHUB_OWNER)),
         ),
       )
     )
@@ -205,7 +206,7 @@ export async function nativeResult(
   if (!jobs.some((j) => j?.labels?.some((v: string) => v.startsWith("stitch-pc-")))) return !saved;
   if (
     run.run_attempt !== 1 ||
-    run.actor?.login !== "franprince" ||
+    run.actor?.login !== GITHUB_OWNER ||
     run.head_repository?.private !== true ||
     (saved && saved.run >= run.id)
   )

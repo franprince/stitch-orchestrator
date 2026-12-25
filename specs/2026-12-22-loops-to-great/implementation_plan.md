@@ -74,3 +74,14 @@ For the manual switch to the attested worker image, retain deployment reporting 
 
 - 41. Use the classified GitHub rows in Loops to prepare selection context. Prioritize the cited PR and active work within the ten-item bound in LoopDecisions. Test a long history and dashboard labels.
 - 42. Use existing routine receipts to order pending consultations within each project. Separate subscription admission from Stitch task capacity in automate. Exercise saturated slots, restart, changed evidence, fairness and direct API limits.
+
+- 43. Require a verified current task, live unique suggestion owner, branch, PR and SHA. Use a separate durable clarification receipt after the publication window. Preserve all regression and CI requirements when a new revision arrives.
+
+- 44. Resolve both immutable commit trees. Restrict recovery to unchanged regular paths or one omitted concurrent modification. Check blob identity, size and encoding, isolate Git from repository config and reject mismatched hunks. Exercise both production shapes with read-only comparisons.
+
+## Worker stability
+
+- 45. Use the dependency review project set before inspection and inside the immediate Codex claim transaction. Test removal during the final GitHub read and pickup after reauthorization.
+- 46. Share connection setup in queue.ts. Track periodic tasks and detached work in ServiceLifecycle, stop the HTTP server and pollers, then drain through the last pending job. Test busy timeouts, signals, late work, cancellation and the deadline. Verify the attested worker separately after merge.
+
+47. Pass live membership and linked PR callbacks to the target selector. Bind the worker once on service startup and keep default dashboard construction compatible.
