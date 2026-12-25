@@ -11,7 +11,7 @@ import re
 
 import yaml
 
-from enroll import OWNER, WORKFLOW, branch_in_use, merge_pr, pr_current, pr_runs, prepare_repo, proposal
+from enroll import OWNER, PROJECT, WORKFLOW, branch_in_use, merge_pr, pr_current, pr_runs, prepare_repo, proposal
 
 BRANCH = "codex/custom-pc-ci"
 PATH = re.compile(r"\.github/workflows/[\w.-]+\.ya?ml", re.ASCII)

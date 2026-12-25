@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import ts from "typescript";
 import { Dashboard } from "./dashboard";
 import {
   batchDetailData,
@@ -22,6 +23,7 @@ import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } fro
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
 import { symbols } from "./ui/icons";
+import type { DashboardSnapshot } from "./ui/snapshot";
 import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -79,6 +81,35 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("Loop targets follow replacement of the batch repository list", () => {
+  const { panel } = setupWithLoops([repo]);
+  panel.configured = true;
+  panel.loops!.automaticPRs = () => new Set([101]);
+  panel.metrics.openPullRows = () => [
+    {
+      repo,
+      num: 101,
+      title: "Linked",
+      sha: "a".repeat(40),
+      base: "develop",
+      updated: "2026-12-20T00:00:00Z",
+      state: "OPEN",
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      modified: false,
+      scope: { status: "ok" },
+    },
+  ];
+  const targets = panel.worker.loopTargets!;
+  expect(targets(repo)).toHaveLength(1);
+  panel.batchRepos = [];
+  expect(targets(repo)).toEqual([]);
+  panel.batchRepos = [repo];
+  expect(targets(repo)).toHaveLength(1);
+});
+
 test("private deployment cards refresh independently and never grant release access", async () => {
   const bookmark = "bookmark-save";
   const { panel, send, login } = setupWithLoops([ownRepo, bookmark]);
@@ -16647,7 +16678,19 @@ test("pending Loop rows prioritize automation-selected alternative and pre-selec
           makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
           makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto", autoNote),
           makeSolution("n2", 2, ["i2"], "review", "No-start rank 2", "Problema eval", evalNote),
-          makeSolution("n1", 1, ["i2"], "review", "No-start rank 1", "Problema eval", evalNote),
+          {
+            ...makeSolution(
+              "n1",
+              1,
+              ["i2"],
+              "review",
+              "No-start rank 1",
+              "Problema eval",
+              evalNote,
+            ),
+            advice: { verdict: "review", reason: "Este objetivo tiene un PR abierto.", pr: 55 },
+            sharedGoalPR: true,
+          },
           makeSolution("a1", 1, ["i3"], "review", "Advice review", "Problema advice", waitNote),
           makeSolution("a2", 2, ["i3"], "suggest", "Advice suggest", "Problema advice", waitNote),
         ],
@@ -16697,6 +16740,9 @@ test("pending Loop rows prioritize automation-selected alternative and pre-selec
   expect(evalRow).toBeDefined();
   expect(text(evalRow)).toContain("No-start rank 1");
   expect(text(evalRow)).toContain(evalNote);
+  expect(text(evalRow)).toContain("Mismo objetivo");
+  expect(text(evalRow)).toContain("#55");
+  expect(text(evalRow)).not.toContain("Revisar");
 
   const evalStartBtn = nodes(evalRow).find(
     (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Iniciar Problema eval",
@@ -19855,7 +19901,7 @@ test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0
     "createModalMutation",
     "postForm",
     "displayList",
-    "githubRepo",
+    "githubBase",
     "showDetail",
     "refresh",
     "wirePrDialogTrigger",
@@ -19900,7 +19946,7 @@ test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0
       },
     }),
     () => {},
-    (repo: string) => repo,
+    (repo: string) => "https://github.com/franprince/" + repo,
     (_title: string, ...content: FakeNode[]) => {
       dialogBody.replaceChildren(...content);
       dialogBody.scrollTop = 0;
@@ -23190,4 +23236,71 @@ test("overview renders skip hidden #deploys rebuilds and opening #releases rende
   expect(deploysRebuildCount).toBe(3);
   expect(deploys.children).toHaveLength(12);
   expect(deploys.children[0].getAttribute("aria-label")).toContain("Falló");
+});
+
+test("dashboard links use the snapshot owner and repository aliases", () => {
+  const { panel } = setup();
+  const data = {
+    ...panel.snapshot("test"),
+    githubOwner: "demo-owner",
+    repoSlugs: { "old-name": "new-name" },
+  };
+  expect(dashboardPage(data, "nonce")).toContain("<strong>demo-owner</strong>");
+  const script = uiText("panel.js");
+  const links = new Function(
+    "data",
+    script.slice(script.indexOf("const githubRepo ="), script.indexOf("function externalLink")) +
+      "; return { githubBase, githubPath };",
+  )(data);
+  expect(links.githubBase("old-name")).toBe("https://github.com/demo-owner/new-name");
+  expect(links.githubPath("another")).toBe("demo-owner/another");
+  expect(() => dashboardPage({ ...data, githubOwner: "<unsafe>" }, "nonce")).toThrow();
+});
+
+test("classic scripts read only declared dashboard snapshot fields", () => {
+  const { panel } = setup();
+  const snapshot: DashboardSnapshot = {
+    ...panel.snapshot("test"),
+    canImportLoops: true,
+    batches: [],
+    batchesTotal: 0,
+  };
+  const keys = new Set<string>();
+  function visit(node: ts.Node) {
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "data"
+    )
+      keys.add(node.name.text);
+    if (
+      ts.isElementAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "data" &&
+      ts.isStringLiteral(node.argumentExpression)
+    )
+      keys.add(node.argumentExpression.text);
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer &&
+      ts.isIdentifier(node.initializer) &&
+      node.initializer.text === "data" &&
+      ts.isObjectBindingPattern(node.name)
+    )
+      for (const field of node.name.elements)
+        keys.add((field.propertyName ?? field.name).getText());
+    ts.forEachChild(node, visit);
+  }
+  for (const file of new Bun.Glob("*.js").scanSync({ cwd: import.meta.dir + "/ui" }))
+    visit(
+      ts.createSourceFile(
+        file,
+        readFileSync(import.meta.dir + "/ui/" + file, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.JS,
+      ),
+    );
+  expect(keys.has("csrf")).toBeTrue();
+  expect([...keys].filter((key) => !Object.hasOwn(snapshot, key))).toEqual([]);
 });

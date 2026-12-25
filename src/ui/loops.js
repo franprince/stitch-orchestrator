@@ -41,7 +41,7 @@ function createLoopPanel() {
   };
   function stitchGoalUrl(repo, goalId) {
     if (!goalId) return "";
-    return "https://stitch.google.com/loop/franprince/" + githubRepo(repo) + "/loops/" + goalId;
+    return "https://stitch.google.com/loop/" + githubPath(repo) + "/loops/" + goalId;
   }
   function stitchGoalLink(repo, goalId, className, label) {
     const href = stitchGoalUrl(repo, goalId);
@@ -95,14 +95,7 @@ function createLoopPanel() {
   }
   function stitchInsightUrl(repo, goalId, insightId) {
     if (!goalId || !insightId) return "";
-    return (
-      "https://stitch.google.com/loop/franprince/" +
-      githubRepo(repo) +
-      "/loops/" +
-      goalId +
-      "/insights/" +
-      insightId
-    );
+    return stitchGoalUrl(repo, goalId) + "/insights/" + insightId;
   }
   function stitchInsightLink(repo, goalId, insightId, className, label) {
     const href = stitchInsightUrl(repo, goalId, insightId);
@@ -165,7 +158,8 @@ function createLoopPanel() {
   }
   function recommendation(p, s, allowRetry = false) {
     const { verdict, reason, pr } = s.advice;
-    const [label, color, symbol] = verdicts[verdict];
+    const [label, color, symbol] =
+      s.sharedGoalPR && s.automatic ? ["Mismo objetivo", "muted", "info"] : verdicts[verdict];
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
     if (s.automatic) {
@@ -1538,7 +1532,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Revisar · Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
+        "Revisar · Un PR del mismo objetivo aporta contexto. El agente decide si iniciar, descartar o esperar. Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
       ),
       el(
         "p",

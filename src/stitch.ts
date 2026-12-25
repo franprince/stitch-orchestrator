@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { apiQuotas } from "./api-quotas";
+import { githubPrUrl } from "./config";
 import { slug } from "./queue";
 import type { Batch } from "./worker";
 
@@ -69,8 +70,7 @@ export function initFeedbackTable(db: Database) {
   initializedDbs.add(db);
 }
 
-const prLink = (repo: string, pr: number) =>
-  "https://github.com/franprince/" + repo + "/pull/" + pr;
+const prLink = (repo: string, pr: number) => githubPrUrl(repo, pr);
 
 type PendingBatch = {
   batch: Batch;

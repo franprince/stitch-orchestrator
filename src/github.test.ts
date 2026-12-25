@@ -6,6 +6,7 @@ import {
   githubCli,
   isGitHubRefusal,
   loopPullAPI,
+  orchestratorReviewAPI,
 } from "./github";
 import { ownRepo } from "./loop-api";
 
@@ -277,6 +278,106 @@ test("Loop write capability pins the artifact and forbids ref, release and unrel
   ]);
 });
 
+test("orchestratorReviewAPI and loopPullAPI share PR read rules while enforcing client boundaries", async () => {
+  process.env.GITHUB_TOKEN = "test-only";
+  const sha = "a".repeat(40);
+  const otherSha = "b".repeat(40);
+  const reviewRef = "git/matching-refs/heads/claude/review-" + "c".repeat(32);
+
+  const sharedPaths = [
+    "pulls/8",
+    "branches/develop",
+    "issues/8/comments?per_page=100",
+    "pulls/8/reviews?per_page=100",
+    "pulls/8/comments?per_page=100",
+    reviewRef,
+    "commits/" + sha,
+    "pulls/8/files?per_page=100",
+    "pulls/8/files?per_page=100&page=2",
+    "pulls/8/files?per_page=100&page=3",
+    "compare/" + sha + "..." + otherSha + "?per_page=1",
+    "actions/runs/42/jobs?per_page=100",
+    "actions/runs/42/attempts/2/jobs?per_page=100",
+  ];
+
+  const orchestratorOnlyPaths = [
+    "contents/biome.json?ref=" + sha,
+    "contents/.github/workflows/ci.yml?ref=" + sha,
+    "contents/.github/workflows/container-release.yml?ref=" + sha,
+    "actions/runs?event=pull_request&head_sha=" + otherSha + "&per_page=100",
+  ];
+
+  const loopOnlyPaths = [
+    "actions/workflows?per_page=100",
+    "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
+    "commits/" + sha + "/check-runs?per_page=100",
+    "commits/" + sha + "/statuses?per_page=100",
+    "contents/.github/workflows/deploy.yaml?ref=" + sha,
+  ];
+
+  const rejectedInBoth: Array<[string, string]> = [
+    ["pulls/9", "GET"],
+    ["issues/9/comments?per_page=100", "GET"],
+    ["pulls/9/files?per_page=100", "GET"],
+    ["pulls/8/files?per_page=100&page=1", "GET"],
+    ["pulls/8/files?per_page=100&page=4", "GET"],
+    ["actions/runs/0/jobs?per_page=100", "GET"],
+    ["pulls/8", "DELETE"],
+    ["branches/develop", "POST"],
+    ["pulls/8/files?per_page=100", "POST"],
+  ];
+
+  const orchCalls: string[] = [];
+  const orchRequest = (async (url: string, init?: RequestInit) => {
+    orchCalls.push((init?.method ?? "GET") + " " + String(url).split("stitch-orchestrator/")[1]);
+    return Response.json({});
+  }) as typeof fetch;
+
+  const loopCalls: string[] = [];
+  const loopRequest = (async (url: string, init?: RequestInit) => {
+    loopCalls.push((init?.method ?? "GET") + " " + String(url).split("imported/")[1]);
+    return Response.json({});
+  }) as typeof fetch;
+
+  const orch = orchestratorReviewAPI(8, orchRequest);
+  const loop = loopPullAPI("imported", 8, sha, loopRequest);
+
+  for (const path of sharedPaths) {
+    await orch(path);
+    await loop(path);
+  }
+  for (const path of orchestratorOnlyPaths) {
+    await orch(path);
+  }
+  for (const path of loopOnlyPaths) {
+    await loop(path);
+  }
+
+  for (const path of [
+    "actions/workflows?per_page=100",
+    "commits/" + sha + "/check-runs?per_page=100",
+    "commits/" + sha + "/statuses?per_page=100",
+    "contents/.github/workflows/deploy.yaml?ref=" + sha,
+  ]) {
+    await expect(orch(path)).rejects.toThrow("Invalid orchestrator review operation");
+  }
+
+  for (const path of [
+    "contents/biome.json?ref=" + sha,
+    "actions/runs?event=pull_request&head_sha=" + otherSha + "&per_page=100",
+  ]) {
+    await expect(loop(path)).rejects.toThrow("Invalid Loop operation");
+  }
+
+  for (const [path, method] of rejectedInBoth) {
+    await expect(orch(path, method)).rejects.toThrow("Invalid orchestrator review operation");
+    await expect(loop(path, method)).rejects.toThrow("Invalid Loop operation");
+  }
+
+  expect(orchCalls).toEqual([...sharedPaths, ...orchestratorOnlyPaths].map((p) => "GET " + p));
+  expect(loopCalls).toEqual([...sharedPaths, ...loopOnlyPaths].map((p) => "GET " + p));
+});
+
 test("job logs use a separate bounded storage request without GitHub credentials", async () => {
   process.env.GITHUB_TOKEN = "test-only";
   for (const mode of ["ok", "insecure", "unknown", "oversize"]) {
@@ -346,4 +447,43 @@ test("dependency retries can only reapply stitch-ci and read the correlated rout
     "DELETE issues/12/labels/stitch-ci ",
     'POST issues/12/labels {"labels":["stitch-ci"]}',
   ]);
+});
+
+test("Loop only follows regular reviewed blobs from a pinned PR comparison", async () => {
+  process.env.GITHUB_TOKEN = "test-only";
+  const [head, base, fork, tree, blob, other, privateFile] = "abcdef0"
+    .split("")
+    .map((x) => x.repeat(40));
+  const entries = ["src/a.ts", "src/b.ts", ".env"].map((path, i) => ({
+    path,
+    mode: "100644",
+    type: "blob",
+    sha: [blob, other, privateFile][i],
+  }));
+  const request = (async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path.includes("/compare/"))
+      return Response.json({
+        base_commit: { sha: base },
+        merge_base_commit: { sha: fork },
+        files: [{ filename: "src/a.ts" }, { filename: ".env" }],
+      });
+    if (path.endsWith("/" + fork)) return Response.json({ sha: fork, tree: { sha: tree } });
+    if (path.endsWith("/" + tree))
+      return Response.json({ sha: tree, truncated: false, tree: entries });
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  const api = loopPullAPI("imported", 8, head, request);
+  const commit = "git/commits/" + fork;
+  const index = "git/trees/" + tree + "?recursive=1";
+  await api("compare/" + base + "..." + other + "?per_page=1");
+  await expect(api(commit)).rejects.toThrow();
+  await api("compare/" + base + "..." + head + "?per_page=1");
+  await expect(api(index)).rejects.toThrow();
+  await api(commit);
+  await expect(api("git/blobs/" + blob)).rejects.toThrow();
+  await api(index);
+  expect(await api("git/blobs/" + blob)).toEqual({ ok: true });
+  for (const sha of [privateFile, other]) await expect(api("git/blobs/" + sha)).rejects.toThrow();
+  await expect(api("git/blobs/" + blob, "POST")).rejects.toThrow();
 });

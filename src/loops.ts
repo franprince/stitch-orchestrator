@@ -19,6 +19,7 @@ import {
   type LoopAutomation,
   LoopDecisions,
   type Plan,
+  type SelectionTask,
 } from "./loop-automation";
 import { loopBudget } from "./loop-budget";
 import { LoopCycle } from "./loop-cycle";
@@ -92,7 +93,7 @@ export const LOOP_SYNC_COOLDOWN_MS = 20_000;
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
-type AutomaticPlan = { repo: string; githubAt: number; plan: Plan };
+type AutomaticPlan = { repo: string; githubAt: number; plan: Plan; tasks: SelectionTask[] };
 const local = (o: Order): LoopTask => ({
   id: o.item.key,
   title: o.item.title,
@@ -113,6 +114,8 @@ export class Loops {
   private dismissalErrors = new Map<string, Map<string, DismissalError>>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
+  private stopping = false;
+  private pollTimer?: ReturnType<typeof setTimeout>;
   private lastManualSync = 0;
   private manualRevision = 0;
   private syncCycle = 0;
@@ -602,7 +605,21 @@ export class Loops {
       const githubAt = github.stamps.get(p.repo) ?? 0;
       const githubStale = !githubAt || !recentSync(githubAt, now);
       const githubError = github.errors.get(p.repo);
-      const solutions = p.solutions.map((s) => ({ ...s, advice: advise(s) }));
+      const openPRs = new Map(
+        prs
+          ?.filter((r) => r.base === "develop" && r.state === "OPEN" && !r.integrated)
+          .map((r) => [r.num, r.title]),
+      );
+      const solutions = p.solutions.map((s) => {
+        const advice = advise(s);
+        return {
+          ...s,
+          advice,
+          ...(advice.verdict === "review" &&
+            advice.pr &&
+            openPRs.has(advice.pr) && { sharedGoalPR: true }),
+        };
+      });
       const board = this.boards.get(p.repo)?.board;
       const dismissals: DismissalRecord[] =
         board && allDismissals ? (allDismissals.get(p.repo + "\0" + board.workspace) ?? []) : [];
@@ -638,6 +655,11 @@ export class Loops {
         solutions.length
       ) {
         const ready = this.automation?.ready?.(p.repo) !== false;
+        const tasks = p.tasks.map((t) =>
+          t.pr && !t.ambiguousPR && openPRs.has(t.pr)
+            ? { ...t, openPRTitle: openPRs.get(t.pr) }
+            : t,
+        );
         for (const options of Map.groupBy(solutions, (s) => s.insights.join("/")).values()) {
           const first = options[0];
           const goals = [...new Set(options.flatMap((s) => s.goals))];
@@ -675,11 +697,15 @@ export class Loops {
             for (const s of options) notes.set(s.key, message);
             continue;
           }
-          const plan = this.decisions!.plan(p.repo, board!, p.tasks, options, now);
-          if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan });
+          const plan = this.decisions!.plan(p.repo, board!, tasks, options, now);
+          if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan, tasks });
           const label = {
-            start: "Inicio automático",
-            ask: "En evaluación",
+            start:
+              inventory.active >= inventory.limit ? "Espera turno de Stitch" : "Inicio automático",
+            ask:
+              plan.action === "ask" && plan.question.routine && !plan.question.routine.poll
+                ? "Por evaluar"
+                : "En evaluación",
             discard: "Descartar",
             wait: "En espera",
           }[plan.action];
@@ -999,6 +1025,7 @@ export class Loops {
   }
 
   syncProjects(imported = false) {
+    if (this.stopping) return;
     if (this.refreshGitHub && !this.githubSyncing)
       this.githubSyncing = this.refreshGitHub()
         .catch(() => {
@@ -1293,14 +1320,27 @@ export class Loops {
     const start = cursor ? this.repos.indexOf(cursor.repo) + 1 : 0;
     const rank = (r: string) =>
       (this.repos.indexOf(r) + this.repos.length - start) % this.repos.length;
-    actions.sort((a, b) => priority(a.plan) - priority(b.plan) || rank(a.repo) - rank(b.repo));
+    // A changing goal can invalidate a consultation on every poll. Let
+    // untouched groups go first, then revisit the oldest consultation.
+    const lastAsked = (p: Plan) => (p.action === "ask" ? (p.question.routine?.lastAsked ?? 0) : 0);
+    actions.sort(
+      (a, b) =>
+        priority(a.plan) - priority(b.plan) ||
+        rank(a.repo) - rank(b.repo) ||
+        lastAsked(a.plan) - lastAsked(b.plan),
+    );
     let active = snap.active;
     let asked = false;
     const startsByRepo = new Map<string, Solution[]>();
-    for (const { repo, githubAt, plan: initial } of actions) {
+    for (const { repo, githubAt, plan: initial, tasks } of actions) {
       if (initial.action === "start" && active >= snap.limit) continue;
       const poll = initial.action === "ask" && initial.question.routine?.poll;
-      if (initial.action === "ask" && !poll && (asked || active >= snap.limit)) break;
+      if (initial.action === "ask" && !poll) {
+        if (asked) break;
+        // Routine decisions can wait for a Stitch slot. Keep metered
+        // model calls behind the existing capacity gate.
+        if (active >= snap.limit && !initial.question.routine) continue;
+      }
       const snapshot = this.boards.get(repo);
       if (!snapshot || !this.repos.includes(repo)) continue;
       const { board } = snapshot;
@@ -1378,8 +1418,7 @@ export class Loops {
         await this.decisions!.ask(repo, plan.question, current);
         evaluated = true;
         if (!current()) continue;
-        const project = snap.projects.find((p) => p.repo === repo)!;
-        plan = this.decisions!.plan(repo, board, project.tasks, plan.options);
+        plan = this.decisions!.plan(repo, board, tasks, plan.options);
       }
       try {
         if (plan.action === "wait" || plan.action === "ask" || !(await verifyGoals())) continue;
@@ -1474,6 +1513,7 @@ export class Loops {
   }
 
   tick() {
+    if (this.stopping) return this.running ?? Promise.resolve();
     if (!this.running)
       this.running = this.run().finally(() => {
         this.running = undefined;
@@ -1482,15 +1522,31 @@ export class Loops {
     return this.running;
   }
 
+  private clearPollTimer() {
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  async stop() {
+    this.stopping = true;
+    this.clearPollTimer();
+    await Promise.allSettled([this.running, this.githubSyncing]);
+  }
+
   poll() {
-    let timer: ReturnType<typeof setTimeout>;
+    if (this.stopping) return;
     let again = false;
     const cycle = async () => {
+      if (this.stopping) return;
+      this.clearPollTimer();
       try {
         await this.tick();
       } catch {
         console.warn("Stitch Loop sync failed");
       }
+      if (this.stopping) return;
       const view = this.snapshot();
       console.log(
         "Loop inventory",
@@ -1507,15 +1563,13 @@ export class Loops {
               p.solutions.length ||
               p.tasks.some((t) => t.state === "PENDING" || (t.problem && t.pr))),
         );
-      timer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
+      this.pollTimer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
       again = false;
     };
     this.wake = () => {
+      if (this.stopping) return;
       if (this.running) again = true;
-      else {
-        clearTimeout(timer);
-        void cycle();
-      }
+      else void cycle();
     };
     void cycle();
   }

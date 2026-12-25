@@ -6,6 +6,7 @@ template can be proposed. A setup receipt cannot authorize a different diff.
 
 import base64
 import json
+import os
 import pathlib
 import re
 
@@ -13,7 +14,10 @@ WORKFLOW = ".github/workflows/stitch-ci.yml"
 VERIFY = ["Stitch verify"]
 SETUP = "codex/managed-dependency-ci"
 TEMPLATE = pathlib.Path(__file__).with_name("stitch-ci.yml").read_bytes()
-OWNER = "franprince"
+OWNER = os.environ.get("GITHUB_OWNER", "").strip() or "franprince"
+if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?", OWNER):
+    raise ValueError("Invalid GITHUB_OWNER")
+PROJECT = re.compile(re.escape(OWNER) + r"/[a-z0-9][a-z0-9-]{0,99}")
 
 
 def unrelated(entry, get, base):
@@ -134,7 +138,7 @@ def green(run, job):
 
 
 def prepare_repo(repo, home, folder, get, member, require_private=False):
-    if not re.fullmatch(r"franprince/[a-z0-9][a-z0-9-]{0,99}", repo) or not member(repo):
+    if not PROJECT.fullmatch(repo) or not member(repo):
         return None
     info = get("")
     if (

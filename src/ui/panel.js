@@ -25,8 +25,12 @@ function button(c, label, click, ...content) {
   b.onclick = click;
   return b;
 }
-const githubRepo = (r) => (r === "brave-video-downloader" ? "video-downloader-plugin" : r);
-const githubBase = (r) => "https://github.com/franprince/" + githubRepo(r);
+const githubRepo = (r) => {
+  if (!data.repoSlugs) return r === "brave-video-downloader" ? "video-downloader-plugin" : r;
+  return Object.hasOwn(data.repoSlugs, r) ? data.repoSlugs[r] : r;
+};
+const githubPath = (r) => (data.githubOwner ?? "franprince") + "/" + githubRepo(r);
+const githubBase = (r) => "https://github.com/" + githubPath(r);
 function externalLink(href, ...content) {
   const a = el("a", "flex", ...content);
   a.href = href;
@@ -168,7 +172,7 @@ const stages = {
   recovering: [
     "Recuperación en cola",
     "blue",
-    "El worker volverá a revisar los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
+    "Loop puede renovar la aprobación de cada PR en cola por separado. El worker revisará los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
   ],
   observing: ["En observación", "orange", "La recuperación está pausada hasta que retomes el PR."],
   discarded: ["Descartado", "muted", "El PR se cerró en GitHub sin integrarlo."],
@@ -180,7 +184,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Opus retomará el lote cuando haya cupo.",
+    "El CI falló. Si el PR original espera aprobación de Loop, el worker puede procesar otros PRs aprobados mientras tanto.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -2585,13 +2589,12 @@ function renderBatchDetail(detail) {
         "Corrección para CI · " + item.finalSha.slice(0, 7),
         icon("external"),
       );
-      fix.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + item.finalSha;
+      fix.href = githubBase(b.repo) + "/commit/" + item.finalSha;
       info.append(fix);
     }
     if (item.failedRun) {
       const run = link(b.repo, item.pr, "Ver fallo de CI del PR de origen", icon("external"));
-      run.href =
-        "https://github.com/franprince/" + githubRepo(b.repo) + "/actions/runs/" + item.failedRun;
+      run.href = githubBase(b.repo) + "/actions/runs/" + item.failedRun;
       info.append(run);
     }
     if (item.classification)
