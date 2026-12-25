@@ -4316,7 +4316,9 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
   );
   const idleBoard = idleHarness.elements.get("project-board");
   const naCells = collectNodes(idleBoard, (n) =>
-    String(n.className || "").split(" ").includes("board-na"),
+    String(n.className || "")
+      .split(" ")
+      .includes("board-na"),
   );
   expect(naCells).toHaveLength(4);
   for (const [cell, area, text, hasLoops] of [
