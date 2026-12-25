@@ -136,7 +136,8 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
 function hasTurnWaits(turns) {
   if (!turns?.length) return false;
   for (const { status, eligible } of turns) {
-    if (eligible > 0 && ["active", "pc", "full", "waiting", "planning", "pending"].includes(status))
+    if (status === "pc") return true;
+    if (eligible > 0 && ["active", "full", "waiting", "planning", "pending"].includes(status))
       return true;
   }
   return false;
@@ -144,7 +145,8 @@ function hasTurnWaits(turns) {
 
 function waitSummaryText(turns) {
   if (!hasTurnWaits(turns)) return "";
-  const parts = [turnExplanation(turns)];
+  const explanation = turnExplanation(turns);
+  const parts = [explanation];
   if (data.quota) {
     const { parallelBatches = 0, activeRepos = [] } = data.quota;
     const free = parallelBatches - activeRepos.length;
@@ -155,6 +157,10 @@ function waitSummaryText(turns) {
           ? free + plural(free, " turno libre", " turnos libres")
           : "Sin turnos libres",
     );
+  }
+  const pc = turns.filter((turn) => turn.status === "pc").length;
+  if (pc && !explanation.includes("en CI de respaldo")) {
+    parts.push(pc + " en CI de respaldo");
   }
   return parts.join(" · ");
 }
