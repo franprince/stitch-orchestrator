@@ -1,5 +1,11 @@
 import type { Database } from "bun:sqlite";
-import { postStitchContext, stitchWorkspaceUrl } from "./stitch";
+import {
+  DEFAULT_STITCH_BACKOFF_MS,
+  postStitchContext,
+  recordStitchBackoff,
+  stitchBackoffUntil,
+  stitchWorkspaceUrl,
+} from "./stitch";
 
 function policy(repo: string) {
   return [
@@ -21,8 +27,10 @@ export async function notifyPolicy(
   workspace: string,
   token: string,
   request: typeof fetch = fetch,
+  now = Date.now(),
 ) {
   if (!workspace || !token) return "pending";
+  if (stitchBackoffUntil(db, now) > 0) return "pending";
   const root = stitchWorkspaceUrl(workspace);
   db.run(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
@@ -34,7 +42,7 @@ export async function notifyPolicy(
         .query("SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?")
         .get(...key) as { state: string }
     ).state;
-  const { state } = await postStitchContext(
+  const { state, status, retryAfterMs } = await postStitchContext(
     root,
     token,
     {
@@ -43,7 +51,11 @@ export async function notifyPolicy(
       data: policy(repo),
     },
     request,
+    now,
   );
+  if (status === 429) {
+    recordStitchBackoff(db, now, retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
+  }
   if (state === "retry")
     db.run("DELETE FROM policies WHERE repo=? AND workspace=? AND version=?", key);
   else
