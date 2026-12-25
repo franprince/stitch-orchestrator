@@ -462,48 +462,18 @@ function unblockDialog(rows) {
         : counter +
           " · Mantené esta ventana abierta. Si la cerrás se detendrán los envíos pendientes.";
     };
-    const closeMessage = el(
-      "p",
-      "",
-      "Hay envíos en curso. Si cerrás la ventana ahora, se detendrán los envíos pendientes.",
-    );
-    const closeCancel = Object.assign(el("button", "btn", "Seguir enviando"), {
-      type: "button",
+    const closeConfirm = createInlineConfirm({
+      className: "unblock-confirm",
+      message:
+        "Hay envíos en curso. Si cerrás la ventana ahora, se detendrán los envíos pendientes.",
+      cancelLabel: "Seguir enviando",
+      proceedLabel: "Detener y cerrar",
+      onProceed: () => {
+        stopRequested = true;
+        stop.disabled = true;
+        stop.textContent = "Deteniendo…";
+      },
     });
-    const closeProceed = Object.assign(el("button", "btn warn", "Detener y cerrar"), {
-      type: "button",
-    });
-    const closeConfirm = div(
-      "pause-confirm unblock-confirm",
-      closeMessage,
-      div("pause-confirm-actions flex", closeCancel, closeProceed),
-    );
-    closeConfirm.setAttribute("role", "alert");
-    closeConfirm.hidden = true;
-    let pendingCloseOrigin = null;
-    function clearCloseConfirm() {
-      pendingCloseOrigin = null;
-      closeConfirm.hidden = true;
-    }
-    function requestCloseConfirm(origin) {
-      const keptOrigin =
-        !closeConfirm.hidden &&
-        pendingCloseOrigin &&
-        (!origin ||
-          origin === closeCancel ||
-          origin === closeProceed ||
-          closeConfirm.contains?.(origin))
-          ? pendingCloseOrigin
-          : origin;
-      pendingCloseOrigin = keptOrigin || null;
-      closeConfirm.hidden = false;
-      closeCancel.focus?.();
-    }
-    closeCancel.onclick = () => {
-      const origin = pendingCloseOrigin;
-      clearCloseConfirm();
-      origin?.focus?.();
-    };
     const list = div("unblock-results");
     const proposalsSection = div("unblock-proposals");
     const states = new Map();
@@ -524,16 +494,8 @@ function unblockDialog(rows) {
       },
       "Detener",
     );
-    closeProceed.onclick = () => {
-      stopRequested = true;
-      stop.disabled = true;
-      stop.textContent = "Deteniendo…";
-      clearCloseConfirm();
-      if (typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
-      $("detail")?.close?.();
-    };
     const footer = actions(stop);
-    panel.replaceChildren(progress, closeConfirm, list, proposalsSection, footer);
+    panel.replaceChildren(progress, closeConfirm.node, list, proposalsSection, footer);
     showDetail("Resultado por PR", panel);
     const activeLabel = (task, poll) => {
       if (poll) return "Consultando estado…";
@@ -622,13 +584,7 @@ function unblockDialog(rows) {
       updateProgress();
       footer.replaceChildren(stop);
       running = true;
-      if (typeof setDetailBeforeClose === "function") {
-        setDetailBeforeClose(({ origin } = {}) => {
-          if (!running) return true;
-          requestCloseConfirm(origin);
-          return false;
-        });
-      }
+      closeConfirm.guardClose(() => running);
       const nextProposals = [];
       const settledApplyKeys = new Set();
       let outcome;
@@ -705,7 +661,7 @@ function unblockDialog(rows) {
         );
       } finally {
         running = false;
-        clearCloseConfirm();
+        closeConfirm.clear();
         if (current() && typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
       }
       if (!current()) return refresh();

@@ -1426,6 +1426,11 @@ test("execute registers close guard during active run, intercepts Escape and X w
   expect(stopAndCloseBtn.textContent).toBe("Detener y cerrar");
   expect(h.getFocused()).toBe(keepBtn);
 
+  // Repeated Escape while focus is inside the banner retains the original trigger origin
+  expect(h.attemptClose("cancel", keepBtn)).toBeFalse();
+  expect(confirmBanner.hidden).toBeFalse();
+  expect(h.getFocused()).toBe(keepBtn);
+
   // Clicking "Seguir enviando" hides banner and restores focus
   keepBtn.onclick?.();
   expect(confirmBanner.hidden).toBeTrue();

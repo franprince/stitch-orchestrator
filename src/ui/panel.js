@@ -3186,6 +3186,100 @@ function createDetachedNotifier(node, prefix) {
     if (!node.isConnected || !$("detail").open) notice(prefix + " · " + message, true);
   };
 }
+function createInlineConfirm(options = {}) {
+  const {
+    className = "",
+    message = "",
+    cancelLabel = "Cancelar",
+    proceedLabel = "Confirmar",
+    onCancel = null,
+    onProceed = null,
+  } = options;
+  const messageEl = el("p", "", message);
+  const cancel = Object.assign(el("button", "btn", cancelLabel), {
+    type: "button",
+  });
+  const proceed = Object.assign(el("button", "btn warn", proceedLabel), {
+    type: "button",
+  });
+  const node = div(
+    className ? "pause-confirm " + className : "pause-confirm",
+    messageEl,
+    div("pause-confirm-actions flex", cancel, proceed),
+  );
+  node.setAttribute("role", "alert");
+  node.hidden = true;
+  let pending = null;
+
+  function clear() {
+    pending = null;
+    node.hidden = true;
+  }
+
+  function closeDetail() {
+    if (typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
+    $("detail")?.close?.();
+  }
+
+  function show(next = {}) {
+    const incomingOrigin = next.origin;
+    const origin =
+      !node.hidden &&
+      pending?.origin &&
+      (!incomingOrigin ||
+        incomingOrigin === cancel ||
+        incomingOrigin === proceed ||
+        node.contains?.(incomingOrigin))
+        ? pending.origin
+        : incomingOrigin || null;
+    pending = { ...next, origin };
+    if (next.message !== undefined) messageEl.textContent = next.message;
+    if (next.cancelLabel !== undefined) cancel.textContent = next.cancelLabel;
+    if (next.proceedLabel !== undefined) proceed.textContent = next.proceedLabel;
+    node.hidden = false;
+    cancel.focus?.();
+  }
+
+  function guardClose(shouldGuard, onTrigger) {
+    if (typeof setDetailBeforeClose !== "function") return;
+    setDetailBeforeClose(({ origin } = {}) => {
+      if (!shouldGuard()) return true;
+      if (typeof onTrigger === "function") {
+        onTrigger(origin);
+      } else {
+        show({ origin, closeOnProceed: true });
+      }
+      return false;
+    });
+  }
+
+  cancel.onclick = () => {
+    const current = pending;
+    onCancel?.(current);
+    clear();
+    current?.origin?.focus?.();
+  };
+
+  proceed.onclick = () => {
+    const current = pending;
+    clear();
+    if (!current) return;
+    onProceed?.(current);
+    if (current.closeOnProceed) closeDetail();
+  };
+
+  return {
+    node,
+    message: messageEl,
+    cancel,
+    proceed,
+    show,
+    clear,
+    guardClose,
+    closeDetail,
+  };
+}
+globalThis.createInlineConfirm = createInlineConfirm;
 function mergeAction(r) {
   return wirePrDialogTrigger(
     button(
