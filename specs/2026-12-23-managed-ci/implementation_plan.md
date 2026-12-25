@@ -7,3 +7,5 @@
 7. Separate the PC read window from confirmation validity. Prioritize an unread confirmation only for the current project, PR and commit. Exercise slow rotations with an isolated database.
 8. Reuse the verified ancestor and Loop effects receipt to synchronize a blocked managed PR once. Exercise changed heads, conflicts, altered workflow files and replay.
 9. Use the managed CI gate to reconstruct an unstarted job on a repaired head solely for branch synchronization. Keep the existing review and fresh CI requirements.
+10. Use the existing ancestry comparison and workflow digest to identify PRs opened before CI installation. Verify run provenance separately from dispatch, then reuse the guarded branch update and receipt.
+11. Separate reported billing interruptions from defect handling, use the existing dispatcher and confirmation path, and require a completed task before merge.
