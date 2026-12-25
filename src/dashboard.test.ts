@@ -6567,14 +6567,23 @@ function findHeadlessBrowser(env: Record<string, string | undefined> = process.e
   return null;
 }
 
+function shouldRequireHeadlessBrowser(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const explicit = env.REQUIRE_HEADLESS_BROWSER?.trim().toLowerCase();
+  if (explicit === "true" || explicit === "1") return true;
+  if (explicit === "false" || explicit === "0") return false;
+  return isCIEnvironment(env) && env.RUNNER_ENVIRONMENT?.trim().toLowerCase() === "github-hosted";
+}
+
 function resolveHeadlessBrowser(
   env: Record<string, string | undefined> = process.env,
   find: (e: Record<string, string | undefined>) => string | null = findHeadlessBrowser,
 ): string | null {
   const browser = find(env);
-  if (!browser && isCIEnvironment(env)) {
+  if (!browser && shouldRequireHeadlessBrowser(env)) {
     throw new Error(
-      "Headless Chromium/Chrome is required in CI to verify desktop filter popover layout",
+      "Headless Chromium/Chrome is required on GitHub-hosted CI (or when REQUIRE_HEADLESS_BROWSER=1) to verify desktop filter popover layout",
     );
   }
   return browser;
@@ -6663,14 +6672,43 @@ async function runHeadlessBrowser(options: {
   }
 }
 
-test("headless browser test runner enforces CI availability, keeps Chrome sandboxing enabled, drains stderr, cleans temp profiles, and kills timed-out processes", async () => {
-  expect(() => resolveHeadlessBrowser({ CI: "true" }, () => null)).toThrow(/required in CI/i);
-  expect(() => resolveHeadlessBrowser({ CI: "1" }, () => null)).toThrow(/required in CI/i);
+test("headless browser test runner enforces availability on GitHub-hosted CI, allows browser-free self-hosted runners, keeps Chrome sandboxing enabled, drains stderr, cleans temp profiles, and kills timed-out processes", async () => {
+  expect(() =>
+    resolveHeadlessBrowser({ CI: "true", RUNNER_ENVIRONMENT: "github-hosted" }, () => null),
+  ).toThrow(/required on GitHub-hosted CI/i);
+  expect(() =>
+    resolveHeadlessBrowser({ CI: "1", RUNNER_ENVIRONMENT: "github-hosted" }, () => null),
+  ).toThrow(/required on GitHub-hosted CI/i);
+  expect(() => resolveHeadlessBrowser({ REQUIRE_HEADLESS_BROWSER: "1" }, () => null)).toThrow(
+    /required on GitHub-hosted CI/i,
+  );
+  expect(() => resolveHeadlessBrowser({ REQUIRE_HEADLESS_BROWSER: "true" }, () => null)).toThrow(
+    /required on GitHub-hosted CI/i,
+  );
+  expect(
+    resolveHeadlessBrowser({ CI: "true", RUNNER_ENVIRONMENT: "self-hosted" }, () => null),
+  ).toBeNull();
+  expect(resolveHeadlessBrowser({ CI: "true" }, () => null)).toBeNull();
+  expect(
+    resolveHeadlessBrowser(
+      { CI: "true", RUNNER_ENVIRONMENT: "github-hosted", REQUIRE_HEADLESS_BROWSER: "0" },
+      () => null,
+    ),
+  ).toBeNull();
   expect(resolveHeadlessBrowser({ CI: "" }, () => null)).toBeNull();
   expect(resolveHeadlessBrowser({ CI: "false" }, () => null)).toBeNull();
-  expect(resolveHeadlessBrowser({ CI: "true" }, () => "/usr/bin/google-chrome")).toBe(
-    "/usr/bin/google-chrome",
-  );
+  expect(
+    resolveHeadlessBrowser(
+      { CI: "true", RUNNER_ENVIRONMENT: "github-hosted" },
+      () => "/usr/bin/google-chrome",
+    ),
+  ).toBe("/usr/bin/google-chrome");
+  expect(
+    resolveHeadlessBrowser(
+      { CI: "true", RUNNER_ENVIRONMENT: "self-hosted" },
+      () => "/usr/bin/chromium",
+    ),
+  ).toBe("/usr/bin/chromium");
   expect(HEADLESS_BROWSER_TEST_TIMEOUT_MS).toBeGreaterThan(HEADLESS_BROWSER_TIMEOUT_MS);
 
   const browserArgs = buildHeadlessBrowserArgs("http://127.0.0.1:8080/", "/tmp/profile");
@@ -6786,7 +6824,9 @@ test(
 
     // Real browser layout check: under constrained desktop height, .filter-sheet-body scrolls
     // while .filter-sheet-footer and #reset stay pinned and visible inside #filters-sheet.
-    // In CI, a missing browser fails the test rather than silently skipping this check.
+    // On GitHub-hosted CI (where Chrome is preinstalled) or when REQUIRE_HEADLESS_BROWSER=1,
+    // a missing browser fails the test; browser-free self-hosted PC runners skip gracefully
+    // while still running the deterministic HTML and desktop CSS assertions above.
     const browser = resolveHeadlessBrowser();
     if (browser) {
       const fixtureHtml = `<!doctype html>
