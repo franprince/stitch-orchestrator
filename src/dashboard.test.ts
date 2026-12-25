@@ -22860,6 +22860,12 @@ test("Loops groups multi-project stale sync notices below urgent alerts, preserv
   expect(nodes(tiered[4]).find((n) => n.tagName === "DETAILS")).toBeUndefined();
   expect(text(tiered[4])).toContain("asaichi-coffee · Stitch desactualizado (hace 9 min)");
 
+  board = { ...board, revision: 4, claudeRetryAt: Date.now() + 120_000 };
+  await h.api.refresh();
+  expect(text(get("loop-alerts"))).toContain(
+    "Cupo de Claude agotado. Las nuevas rutinas esperan hasta",
+  );
+
   // 5. CSS uses muted neutral surface (--inset) and muted text (--muted).
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
   expect(css).toMatch(

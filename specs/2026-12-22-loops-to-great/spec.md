@@ -140,3 +140,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 46. Use a five-second SQLite busy timeout for the worker and its SSH queue commands. On SIGTERM or SIGINT stop accepting requests and scheduling polls. Drain active work, including reviews and manual refreshes, before closing SQLite. Repeated signals share the same 15-second deadline. Exit unsuccessfully on timeout.
 
 47. Evaluate Loop batch eligibility against the current repository selection on every lookup, including when the dashboard replaces the list.
+
+## Claude subscription limits
+
+48. When Claude reports the five-hour limit to the worker, defer new routine triggers across projects until reset, including after restart. Respect Retry-After and use a bounded wait when the reset is missing. Keep ordinary trigger limits scoped to the affected routine. Continue checking accepted work, preserve uncertain receipts and allow existing eligible PC handoffs. A desktop notification alone is invisible to the worker.

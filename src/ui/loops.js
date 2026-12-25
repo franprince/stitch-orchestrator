@@ -1815,10 +1815,20 @@ function createLoopPanel() {
             (credit.nextAt
               ? " Próxima consulta a partir de " + date(credit.nextAt).replace(/\.$/, "") + "."
               : "") +
-            " La selección de tareas y la revisión de PRs con rutinas de Claude usan la suscripción y pueden continuar.",
+            " La selección de tareas y la revisión de PRs con rutinas de Claude usan el cupo de la suscripción.",
         );
         globalAlerts.push(warning);
       }
+      if (board.claudeRetryAt > Date.now())
+        globalAlerts.push(
+          el(
+            "p",
+            "",
+            "Cupo de Claude agotado. Las nuevas rutinas esperan hasta " +
+              date(board.claudeRetryAt) +
+              ".",
+          ),
+        );
       if (board.stitchRetryAt > Date.now())
         globalAlerts.push(
           el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),

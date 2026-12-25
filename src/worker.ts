@@ -129,6 +129,7 @@ export type Batch = {
   primaryReviews?: PrimaryReview[];
   localDispatchPending?: boolean;
   dispatchRejected?: boolean;
+  routineWait?: { until: number; elapsed: number };
   cloud?: CloudState;
   reviewFix?: boolean;
   scopeRepair?: { finding: ScopeFinding; publishing?: string; alternative?: boolean };
@@ -1487,6 +1488,22 @@ export class Worker {
     );
   }
 
+  // Preserve the time already spent on review without changing the real
+  // start used for rolling quotas and CI evidence. Operator pauses may overlap.
+  private batchElapsed(b: Batch, now = Date.now()) {
+    if (!b.routineWait) return this.controls.elapsed(b.repo, b.started, now);
+    return b.routineWait.elapsed + this.controls.elapsed(b.repo, b.routineWait.until, now);
+  }
+  private workflowElapsed(b: Batch) {
+    return b.workflowResumedAt === undefined
+      ? this.batchElapsed(b)
+      : this.controls.elapsed(b.repo, b.workflowResumedAt);
+  }
+  private deferRoutine(b: Batch, until: number) {
+    if (!b.routineWait || until > b.routineWait.until)
+      b.routineWait = { until, elapsed: this.batchElapsed(b) };
+  }
+
   private reviewSession(b: Batch, initialSnapshot = JSON.stringify(b)) {
     const superseded = Symbol();
     let snapshot = initialSnapshot;
@@ -1501,7 +1518,7 @@ export class Worker {
     };
     const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
     const checkDeadline = () => {
-      if (this.controls.elapsed(b.repo, b.started) < 3600000) return;
+      if (this.batchElapsed(b) < 3600000) return;
       checkpoint("hold", remoteReviewTimeout);
       throw superseded;
     };
@@ -1545,6 +1562,8 @@ export class Worker {
         if (
           !(await advanceCloud(b as CloudBatch, {
             api,
+            budget: loopBudget(this.q.db),
+            deferRoutine: (until) => this.deferRoutine(b, until),
             request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
             beforeSend,
@@ -1638,7 +1657,7 @@ export class Worker {
       try {
         await mapWithConcurrency(pending, localReviewConcurrency, async (index) => {
           if (stopped()) throw Error("paused");
-          if (this.controls.elapsed(b.repo, b.started) > 3600000) throw timedOut;
+          if (this.batchElapsed(b) > 3600000) throw timedOut;
           const item = b.items[index];
           const source = fix
             ? correctedSource(b.repo, b.base_sha, item, fix)
@@ -1849,6 +1868,7 @@ export class Worker {
     )
       return;
     const { id, token } = reviewCredentials(repo, "opus", this.env);
+    if (loopBudget(this.q.db).routineRetryAt(id)) return;
     const b: Batch = {
       ...fresh,
       id: randomBytes(16).toString("hex"),
@@ -1940,7 +1960,7 @@ export class Worker {
       }),
     });
     try {
-      b.session = await fireRoutine(id, token, text, this.request);
+      b.session = await fireRoutine(loopBudget(this.q.db), id, token, text, this.request);
     } catch {
       // A lost reply can still have started a session. Never resend it blindly.
     }
@@ -1975,7 +1995,7 @@ export class Worker {
       b.items.length !== 1 ||
       !item.branch ||
       b.review?.model !== "opus" ||
-      this.controls.elapsed(b.repo, b.started) > 3600000
+      this.batchElapsed(b) > 3600000
     )
       return stop("Sesión de corrección vencida o sin confirmar.");
     const enabled = () => this.repairEnabled(b.repo, item);
@@ -2150,7 +2170,8 @@ export class Worker {
       }
     }
     try {
-      reviewCredentials(b.repo, b.review.model, this.env);
+      const { id } = reviewCredentials(b.repo, b.review.model, this.env);
+      if (loopBudget(this.q.db).routineRetryAt(id)) return;
     } catch (error) {
       for (const item of b.items)
         this.note(
@@ -2329,7 +2350,7 @@ export class Worker {
     });
     let session: string | undefined;
     try {
-      session = await fireRoutine(id, token, text, this.request);
+      session = await fireRoutine(loopBudget(this.q.db), id, token, text, this.request);
     } catch (error) {
       if (isRejected(error)) {
         console.warn("Routine dispatch rejected", b.repo, b.id, error.message);
@@ -2338,10 +2359,13 @@ export class Worker {
         if (b.primaryReviews && !b.reviewFix) {
           if (b.cloud) b.cloud.phase = "review";
         } else b.dispatchRejected = true;
+        if (error.retryAt) this.deferRoutine(b, error.retryAt);
         return this.save(
           b,
           "awaiting",
-          "Claude rechazó el envío. Se reintentará en el próximo ciclo.",
+          error.retryAt
+            ? "Cupo de Claude agotado hasta " + new Date(error.retryAt).toUTCString() + "."
+            : "Claude rechazó el envío. Se reintentará en el próximo ciclo.",
         );
       }
       if (!b.localDispatchPending) throw error;
@@ -2595,7 +2619,7 @@ export class Worker {
   private async useOriginal(b: Batch, api: API, result: any) {
     const prepared = await prepareOriginal(api, b, result);
     if (prepared === "waiting" || (typeof prepared === "object" && "waitingForBase" in prepared)) {
-      if (this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) > 7200000)
+      if (this.workflowElapsed(b) > 7200000)
         return this.save(b, "hold", "No se pudo verificar el merge de GitHub.");
       if (prepared !== "waiting") b.pendingBase = prepared.waitingForBase;
       this.save(b, "awaiting", "Esperando que GitHub actualice el merge de prueba.");
@@ -2693,6 +2717,12 @@ export class Worker {
     // A repair session has no path to integration, CI dispatch, or merge.
     if (b.scopeRepair) return this.stepScopeRepair(b, api, b.scopeRepair);
     if (b.state === "awaiting") {
+      if (
+        b.routineWait &&
+        b.routineWait.until > Date.now() &&
+        (b.dispatchRejected || (!b.session && b.primaryReviews?.length === b.items.length))
+      )
+        return;
       if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b.astra && !b.astra.proposal)
         return this.pauseResolution(b, "Envío a Astra sin confirmar. Revisar antes de repetir.");
@@ -2715,7 +2745,7 @@ export class Worker {
           code: "candidate_changed",
         });
       if (!ref) {
-        if (this.controls.elapsed(b.repo, b.started) > 3600000)
+        if (this.batchElapsed(b) > 3600000)
           this.save(b, "hold", "No result after 1h", {
             code: "result_timeout",
           });
@@ -2900,7 +2930,7 @@ export class Worker {
       p.base.sha !== b.base_sha &&
       originalSource(b, p, b.head!) &&
       (await api("branches/develop")).commit.sha === b.base_sha &&
-      this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) <= 7200000
+      this.workflowElapsed(b) <= 7200000
     )
       return;
     const inputs = await this.inputs(b, api, true, undefined, b.direct ? p : undefined);
@@ -2909,11 +2939,7 @@ export class Worker {
         code: "candidate_or_inputs_stale",
       });
     if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
-    if (
-      b.state !== "retryQueued" &&
-      b.state !== "waiting" &&
-      this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) > 7200000
-    )
+    if (b.state !== "retryQueued" && b.state !== "waiting" && this.workflowElapsed(b) > 7200000)
       return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     let verdict: ReturnType<typeof status> | "blocked" | undefined;
     let ciDetail: string | undefined;
@@ -3530,7 +3556,7 @@ export class Worker {
       const { repo, items } = b;
       if (
         this.controls.stopped(repo) ||
-        (b.message !== workflowHold && this.controls.elapsed(repo, b.started) >= 7200000) ||
+        (b.message !== workflowHold && this.batchElapsed(b) >= 7200000) ||
         hasNewerBatch(b) ||
         !this.hasSlot(repo)
       )
@@ -3729,7 +3755,8 @@ export class Worker {
           ? b.started
           : undefined;
       if (start === undefined) continue;
-      const remaining = 7200000 - this.controls.elapsed(r, start, now);
+      const remaining =
+        7200000 - (b.direct ? this.controls.elapsed(r, start, now) : this.batchElapsed(b, now));
       if (remaining > 0 && !(hasNewerBatch ? hasNewerBatch(b) : this.hasNewerBatchForPRs(b)))
         return {
           batchId: b.id,
