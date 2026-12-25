@@ -1600,8 +1600,19 @@ test("imported non-enabled apps stay in Dependabot scope, preserve dependency_pr
     base,
     head,
     "waiting",
-    now - 240_000,
-    now - 240_000,
+    now - 20_000,
+    now - 10_000,
+    null,
+  ]);
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    "no-batch-app",
+    44,
+    "dependabot/npm_and_yarn/eslint-9",
+    base,
+    head,
+    "sync",
+    now - 25_000,
+    now - 15_000,
     null,
   ]);
   for (let i = 1; i <= 12; i++) {
@@ -1618,19 +1629,23 @@ test("imported non-enabled apps stay in Dependabot scope, preserve dependency_pr
     ]);
   }
 
-  expect(projects(db, ["spoty-stats"]).has("imported-only")).toBe(true);
+  expect(projects(db, ["spoty-stats", "no-batch-app"]).has("imported-only")).toBe(true);
 
   // Restarting Dependencies must not delete existing dependency_prs rows for imported apps.
-  new Dependencies(db, ["spoty-stats"]);
+  new Dependencies(db, ["spoty-stats", "no-batch-app"]);
   expect(db.query("SELECT pr,status FROM dependency_prs WHERE repo='imported-only'").all()).toEqual(
     [{ pr: 99, status: "review" }],
   );
+  expect(
+    db.query("SELECT pr,status FROM dependency_prs WHERE repo='stitch-orchestrator'").all(),
+  ).toEqual([{ pr: 7, status: "waiting" }]);
 
-  const snap = dependencyStatus(db, ["spoty-stats"], now);
+  const snap = dependencyStatus(db, ["spoty-stats", "no-batch-app"], ["spoty-stats"], now);
   expect(snap.active.map((r) => [r.repo, r.pr, r.status, r.busy])).toEqual([
-    ["imported-only", 99, "review", true],
-    ["spoty-stats", 142, "review", true],
+    ["imported-only", 99, "review", false],
     ["stitch-orchestrator", 7, "waiting", false],
+    ["no-batch-app", 44, "sync", false],
+    ["spoty-stats", 142, "review", true],
   ]);
   expect(snap.deferredRepos).toEqual(["spoty-stats"]);
   expect(snap.recent).toHaveLength(10);

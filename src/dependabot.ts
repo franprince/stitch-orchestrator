@@ -16,6 +16,7 @@ import {
   subject,
 } from "./dependency-review";
 import { type API, dependencyAPI, GitHubError } from "./github";
+import { ownRepo } from "./loop-api";
 import { fingerprint, LoopEffects } from "./loop-effects";
 import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
@@ -52,6 +53,7 @@ const running = (s: Status) => ["sync", "review", "waiting", "diagnosing"].inclu
 export function dependencyStatus(
   db: Database,
   enabled: string[],
+  batchRepos: string[] = enabled,
   now = Date.now(),
 ): DependencyStatusSnapshot {
   try {
@@ -77,12 +79,13 @@ export function dependencyStatus(
     .all(...allowed, ...allowed);
   const cutoff = now - 3 * minute;
   const enabledSet = new Set(enabled);
+  const batchSet = new Set(batchRepos.filter((r) => r && r !== ownRepo && enabledSet.has(r)));
   const active: DependencyStatusItem[] = [];
   const recent: DependencyStatusItem[] = [];
   const deferred = new Set<string>();
   for (const row of rows) {
     if (running(row.status)) {
-      const busy = row.updated > cutoff;
+      const busy = row.updated > cutoff && batchSet.has(row.repo);
       active.push({
         repo: row.repo,
         pr: row.pr,
@@ -92,7 +95,7 @@ export function dependencyStatus(
         updated: row.updated,
         busy,
       });
-      if (busy && enabledSet.has(row.repo)) deferred.add(row.repo);
+      if (busy) deferred.add(row.repo);
     } else {
       recent.push({
         repo: row.repo,

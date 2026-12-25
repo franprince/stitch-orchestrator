@@ -975,7 +975,7 @@ export class Dashboard {
       ...this.stateVersionInfo(),
       deployments: directDeployments(this.scopes, this.deploymentSource),
       postMerge: this.postMerge.snapshot(this.scopes),
-      dependabot: dependencyStatus(this.worker.q.db, this.repos),
+      dependabot: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos),
     };
   }
   snapshot(csrf: string, state = this.snapshotState()) {

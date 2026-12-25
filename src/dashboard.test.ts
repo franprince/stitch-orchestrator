@@ -19815,6 +19815,7 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
 
 test("Dashboard.snapshot exposes Dependabot active runs (including imported apps), deferredRepos, and recent outcomes while UI renders diagnostics and Mapa de lotes indicator", () => {
   const now = Date.now();
+  const nonBatchRepo = "spoty-stats";
   const q = new Queue();
   q.db.run("CREATE TABLE IF NOT EXISTS loop_imports(repo TEXT)");
   q.db.run("INSERT INTO loop_imports VALUES ('imported-only')");
@@ -19838,8 +19839,30 @@ test("Dashboard.snapshot exposes Dependabot active runs (including imported apps
     "5".repeat(40),
     "6".repeat(40),
     "waiting",
-    now - 300_000,
-    now - 240_000,
+    now - 60_000,
+    now - 30_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    ownRepo,
+    7,
+    "dependabot/github_actions/actions/checkout-4",
+    "7".repeat(40),
+    "8".repeat(40),
+    "sync",
+    now - 45_000,
+    now - 15_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    nonBatchRepo,
+    55,
+    "dependabot/npm_and_yarn/typescript-5.9.3",
+    "9".repeat(40),
+    "a".repeat(40),
+    "review",
+    now - 50_000,
+    now - 20_000,
     null,
   ]);
   q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
@@ -19858,24 +19881,19 @@ test("Dashboard.snapshot exposes Dependabot active runs (including imported apps
   const panel = new Dashboard(
     worker,
     releases,
-    [repo],
+    [repo, nonBatchRepo],
     [repo],
     new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+    [repo],
   );
   const snap = panel.snapshot("csrf-dep");
-  expect(snap.dependabot.active).toHaveLength(2);
-  expect(snap.dependabot.active[0]).toMatchObject({
-    repo,
-    pr: 142,
-    status: "review",
-    busy: true,
-  });
-  expect(snap.dependabot.active[1]).toMatchObject({
-    repo: "imported-only",
-    pr: 99,
-    status: "waiting",
-    busy: false,
-  });
+  expect(snap.dependabot.active).toHaveLength(4);
+  expect(snap.dependabot.active.map((r) => [r.repo, r.pr, r.status, r.busy])).toEqual([
+    [ownRepo, 7, "sync", false],
+    [nonBatchRepo, 55, "review", false],
+    ["imported-only", 99, "waiting", false],
+    [repo, 142, "review", true],
+  ]);
   expect(snap.dependabot.deferredRepos).toEqual([repo]);
   expect(snap.dependabot.recent).toHaveLength(1);
   expect(snap.dependabot.recent[0]).toMatchObject({ repo, pr: 281, status: "blocked" });
@@ -19895,16 +19913,32 @@ test("Dashboard.snapshot exposes Dependabot active runs (including imported apps
   const detailText = collectText(h.elements.get("detail-content"));
   expect(detailText).toContain("Estado del servicio");
   expect(detailText).toContain("Mantenimiento de Dependabot");
-  expect(detailText).toContain("2 activos · 1 lote diferido");
+  expect(detailText).toContain("4 activos · 1 lote diferido");
   expect(detailText).toContain(
     "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
   );
-  expect(detailText).toContain("PR #142");
-  expect(detailText).toContain("En revisión");
-  expect(detailText).toContain("Difiere lotes");
-  expect(detailText).toContain("imported-only");
-  expect(detailText).toContain("PR #99");
-  expect(detailText).toContain("Esperando CI");
-  expect(detailText).toContain("PR #281");
-  expect(detailText).toContain("Bloqueado");
+  expect(detailText).toContain("Lotes diferidos temporalmente en: " + repo + ".");
+
+  const rows = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => n.className === "dependabot-row",
+  );
+  const rowText = (targetRepo: string, pr: number) => {
+    const match = rows.find((r) => {
+      const text = collectText(r);
+      return text.includes(targetRepo) && text.includes("PR #" + pr);
+    });
+    expect(match).toBeDefined();
+    return collectText(match);
+  };
+  expect(rowText(repo, 142)).toContain("En revisión");
+  expect(rowText(repo, 142)).toContain("Difiere lotes");
+  expect(rowText("imported-only", 99)).toContain("Esperando CI");
+  expect(rowText("imported-only", 99)).not.toContain("Difiere lotes");
+  expect(rowText(ownRepo, 7)).toContain("Sincronizando");
+  expect(rowText(ownRepo, 7)).not.toContain("Difiere lotes");
+  expect(rowText(nonBatchRepo, 55)).toContain("En revisión");
+  expect(rowText(nonBatchRepo, 55)).not.toContain("Difiere lotes");
+  expect(rowText(repo, 281)).toContain("Bloqueado");
+  expect(rowText(repo, 281)).not.toContain("Difiere lotes");
 });
