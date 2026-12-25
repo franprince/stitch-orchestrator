@@ -20563,7 +20563,7 @@ test("collapsed #batch-capacity surfaces PC backup CI count and explanation with
     },
     { hash: "#resumen", manualTimers: true },
   );
-  expect(solo.elements.get("batch-capacity").hidden).toBeFalse();
+  expect(solo.elements.get("batch-capacity").hidden).toBeTrue();
   expect(solo.elements.get("turn-free").textContent).toBe(
     "2 turnos libres · 1 por proyecto · 1 en CI de respaldo",
   );
@@ -20605,6 +20605,10 @@ test("collapsed #batch-capacity surfaces PC backup CI count and explanation with
     "2 turnos libres · 1 por proyecto · 1 en CI de respaldo",
   );
   expect(withSiblings.elements.get("turn-explanation").textContent).toBe(
+    "PRs elegibles · 2 esperan el CI en la PC",
+  );
+  expect(withSiblings.elements.get("wait-summary").hidden).toBeFalse();
+  expect(withSiblings.elements.get("wait-summary").textContent).toContain(
     "PRs elegibles · 2 esperan el CI en la PC",
   );
 
