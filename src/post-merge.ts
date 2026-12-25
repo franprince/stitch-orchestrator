@@ -6,7 +6,7 @@ type Branch = "develop" | "main";
 type State = "pending" | "running" | "success" | "failure" | "cancelled" | "skipped" | "unknown";
 type Job = { name: string; state: State; runner: "GitHub" | "PC" | "unknown" | null };
 type Workflow = { id: number; attempt: number; name: string; state: State; jobs: Job[] };
-export type PostMerge = {
+type PostMerge = {
   branch: Branch;
   sha: string;
   at: number;
