@@ -1,5 +1,6 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
+const depActiveBtn = $("dependabot-active");
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
   node.className = className;
@@ -2138,6 +2139,18 @@ function syncListToolbar(groups, integrated, unassigned) {
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
   const repo = $("repo").value;
+  if (depActiveBtn) {
+    const deferred = data.dependabot?.deferredRepos || [];
+    const matching = repo ? deferred.filter((r) => r === repo) : deferred;
+    const showDep = overview() && groups && matching.length > 0;
+    depActiveBtn.hidden = !showDep;
+    if (showDep) {
+      depActiveBtn.title =
+        "Dependabot activo en " +
+        matching.join(", ") +
+        ". Abrí Estado del servicio para ver el detalle.";
+    }
+  }
   modelEl.parentElement.hidden = verdictEl.parentElement.hidden = loose;
   stateEl.parentElement.hidden = $("eligibility").parentElement.hidden = integrated;
   stateEl.querySelector('[value="closed"]').hidden = loose;
@@ -4840,8 +4853,95 @@ function syncStatusList() {
     }),
   );
 }
+const dependabotStates = {
+  sync: ["Sincronizando", "blue"],
+  review: ["En revisión", "blue"],
+  waiting: ["Esperando CI", "purple"],
+  diagnosing: ["Diagnosticando", "purple"],
+  repair: ["Reparando", "orange"],
+  unresolved: ["Sin resolver", "muted"],
+  blocked: ["Bloqueado", "pink"],
+  closed: ["Cerrado", "muted"],
+  merged: ["Integrado", "green"],
+};
+function dependabotBranchLabel(branch) {
+  if (typeof branch !== "string" || !branch) return "";
+  const parts = branch
+    .replace(/^dependabot\//, "")
+    .split("/")
+    .filter(Boolean);
+  return parts.length > 1 ? parts.slice(1).join("/") : parts[0] || branch;
+}
+function dependabotSection(expand = false) {
+  const dep = data.dependabot || { active: [], recent: [], deferredRepos: [] };
+  const activeRows = Array.isArray(dep.active) ? dep.active : [];
+  const recentRows = Array.isArray(dep.recent) ? dep.recent : [];
+  const deferredRepos = Array.isArray(dep.deferredRepos) ? dep.deferredRepos : [];
+  const summaryParts = [];
+  if (activeRows.length) {
+    summaryParts.push(activeRows.length + " " + plural(activeRows.length, "activo", "activos"));
+  }
+  if (deferredRepos.length) {
+    summaryParts.push(
+      deferredRepos.length + " " + plural(deferredRepos.length, "lote diferido", "lotes diferidos"),
+    );
+  }
+  if (!summaryParts.length) {
+    summaryParts.push(
+      recentRows.length
+        ? recentRows.length + " " + plural(recentRows.length, "reciente", "recientes")
+        : "Sin actividad",
+    );
+  }
+  const renderRow = (row) => {
+    const [label, tone] = dependabotStates[row.status] || [row.status || "Desconocido", "muted"];
+    const badges = [span("dependabot-badge " + tone, label)];
+    if (row.busy) badges.push(span("dependabot-badge defer", "Difiere lotes"));
+    const branchLabel = dependabotBranchLabel(row.branch);
+    const meta = [branchLabel, row.updated ? "actualizado " + ago(row.updated) : ""]
+      .filter(Boolean)
+      .join(" · ");
+    return div(
+      "dependabot-row",
+      div(
+        "dependabot-row-head flex",
+        span("dependabot-row-title", row.repo + " · ", link(row.repo, row.pr, "PR #" + row.pr)),
+        ...badges,
+      ),
+      ...(meta ? [el("p", "dependabot-meta muted", meta)] : []),
+    );
+  };
+  const items = [...activeRows, ...recentRows].map(renderRow);
+  const content = [
+    el(
+      "p",
+      "dependabot-note muted",
+      "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+    ),
+    ...(deferredRepos.length
+      ? [
+          el(
+            "p",
+            "dependabot-defer-note",
+            "Lotes diferidos temporalmente en: " + deferredRepos.join(", ") + ".",
+          ),
+        ]
+      : []),
+    ...(items.length
+      ? [div("dependabot-list", ...items)]
+      : [el("p", "muted dependabot-empty", "No hay actividad reciente de Dependabot.")]),
+  ];
+  const group = settingsGroup("Mantenimiento de Dependabot", summaryParts.join(" · "), ...content);
+  group.className = "settings-group dependabot-group";
+  if (expand || activeRows.length) group.open = true;
+  return group;
+}
 function healthDetail(options = {}) {
-  const { feedback = null, tab = null } = options && typeof options === "object" ? options : {};
+  const {
+    feedback = null,
+    tab = null,
+    expandDependabot = false,
+  } = options && typeof options === "object" ? options : {};
   const activeTab = $("detail").open
     ? $("detail-content").querySelector('.service-tab[aria-selected="true"]')?.dataset.tab
     : null;
@@ -4885,6 +4985,7 @@ function healthDetail(options = {}) {
           ),
         ]
       : []),
+    dependabotSection(expandDependabot),
     el("h3", "", "Sincronización con GitHub"),
     ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
     syncStatusList(),
@@ -5644,6 +5745,9 @@ async function refresh({ manual = false, auto = false } = {}) {
 }
 const loopPanel = createLoopPanel();
 $("worker").onclick = () => healthDetail();
+if (depActiveBtn) {
+  depActiveBtn.onclick = () => healthDetail({ tab: "status", expandDependabot: true });
+}
 $("global-limits").onclick = () => healthDetail({ tab: "limits" });
 $("actionable-pr").onclick = () => openQueue($("repo").value, "", "actionable");
 $("integration-pr").onclick = () => openQueue($("repo").value, "", "integration");
