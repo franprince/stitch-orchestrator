@@ -4,7 +4,7 @@ import type { Row } from "./metrics";
 type Pull = Row & { integrated: boolean };
 
 export type LoopAdvice = {
-  verdict: "suggest" | "review" | "reject" | "stale" | "readonly";
+  verdict: "suggest" | "review" | "reject" | "stale";
   reason: string;
   pr?: number;
 };
@@ -116,7 +116,7 @@ export function advisorFor(
       return review("Falta la evaluación de riesgo de Stitch.");
     if (project.readOnly) {
       return {
-        verdict: "readonly",
+        verdict: "suggest",
         reason: project.baseBranch
           ? `Sin tareas ni PRs coincidentes en ${project.baseBranch}. Configurá develop como rama base en Stitch para iniciar tareas.`
           : "Sin tareas ni PRs coincidentes. Configurá develop como rama base en Stitch para iniciar tareas.",

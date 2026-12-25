@@ -18006,7 +18006,7 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
             risk: "MEDIUM",
             size: "SMALL",
             advice: {
-              verdict: "readonly",
+              verdict: "suggest",
               reason: "Sin tareas ni PRs coincidentes en main.",
             },
           },
@@ -18033,7 +18033,7 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
             risk: "LOW",
             size: "SMALL",
             advice: {
-              verdict: "readonly",
+              verdict: "suggest",
               reason: "Sin tareas ni PRs coincidentes en master.",
             },
           },
@@ -18147,7 +18147,7 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
   expect(h.document.activeElement).toBe(titleBtn);
 });
 
-test("Loops read-only suggestion combining duplicate and clean options prioritizes readonly in row, detail modal, and filter without enabling start", async () => {
+test("Loops read-only suggestion with API suggest verdict derives Solo lectura in row, ordering, detail modal, search, and filters without enabling start", async () => {
   const roRepo = "asaichi-coffee";
   const snapshot = sampleSnapshot({ loopRepos: [repo, roRepo] });
   const now = Date.now();
@@ -18208,11 +18208,11 @@ test("Loops read-only suggestion combining duplicate and clean options prioritiz
             summary: "Resumen de la opción limpia.",
             goals: ["g-ro"],
             insights: ["i-combo"],
-            updated: now - 1000,
+            updated: now + 5000,
             risk: "LOW",
             size: "SMALL",
             advice: {
-              verdict: "readonly",
+              verdict: "suggest",
               reason:
                 "Sin tareas ni PRs coincidentes en main. Configurá develop como rama base en Stitch para iniciar tareas.",
             },
@@ -18311,7 +18311,18 @@ test("Loops read-only suggestion combining duplicate and clean options prioritiz
   closeBtn.click();
   expect(get("detail").open).toBeFalse();
 
-  // Filtering by Solo lectura must show the combined suggestion and omit non-readonly rows
+  // Filtering by Sugeridas must count and show only writable suggest rows, excluding read-only suggest rows
+  const suggestFilter = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-verdict:suggest",
+  );
+  expect(suggestFilter).toBeDefined();
+  expect(text(suggestFilter)).toContain("Sugeridas");
+  expect(text(suggestFilter)).toContain("1");
+  suggestFilter.click();
+  expect(get("loop-list").children).toHaveLength(1);
+  expect(text(get("loop-list").children[0])).toContain("Consultas repetidas");
+
+  // Filtering by Solo lectura must derive from readOnly + suggest and omit writable/reject rows
   const readonlyFilter = nodes(get("loop-advisor")).find(
     (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-verdict:readonly",
   );
@@ -18325,6 +18336,17 @@ test("Loops read-only suggestion combining duplicate and clean options prioritiz
   expect(text(filteredRows[0])).toContain("Reducir latencia de inicio");
   expect(text(filteredRows[0])).toContain("Opción limpia alternativa");
   expect(nodes(filteredRows[0]).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+
+  // Searching for "solo lectura" matches the derived label on read-only suggest rows
+  const allFilter = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-verdict:all",
+  );
+  allFilter.click();
+  get("loop-search").value = "solo lectura";
+  get("loop-search").oninput();
+  const searchedRows = get("loop-list").children;
+  expect(searchedRows).toHaveLength(1);
+  expect(text(searchedRows[0])).toContain("Reducir latencia de inicio");
 });
 
 test("Loops advisorHelp, README operator guide, and Loops spec document base-branch matching, Solo lectura verdict, and Ver detalle inspection", async () => {
@@ -18355,7 +18377,7 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
             risk: "LOW",
             size: "SMALL",
             advice: {
-              verdict: "readonly",
+              verdict: "suggest",
               reason:
                 "Sin tareas ni PRs coincidentes en main. Configurá develop como rama base en Stitch para iniciar tareas.",
             },
@@ -18423,6 +18445,8 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
   expect(loopsSpec).toContain("Solo lectura");
   expect(loopsSpec).toContain("Ver detalle");
   expect(loopsSpec).toContain("Detalle de solución");
+  expect(loopsSpec).toContain("suggest");
+  expect(loopsSpec).not.toContain("(`readonly`)");
 
   for (const doc of [loopsSpec, loopsPlan, loopsTasks]) {
     expect(doc).not.toMatch(/^(<<<<<<<|=======|>>>>>>>)/m);
@@ -18436,7 +18460,7 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
   expect(loopsPlan).toMatch(/^- 36\.\s+Preserve `baseBranch`/m);
   expect(loopsPlan).toMatch(/^- 37\.\s+Replace disabled row checkboxes/m);
   expect(loopsTasks).toMatch(/^- \[x\] 36\.\s+Verify `baseBranch` preservation/m);
-  expect(loopsTasks).toMatch(/^- \[x\] 37\.\s+Verify read-only `Ver detalle`/m);
+  expect(loopsTasks).toMatch(/^- \[x\] 37\.\s+Verify read-only `Solo lectura` derivation/m);
 });
 
 test("batchSummaries exposes sanitized scopeRepair metadata and omits it for standard batches", () => {

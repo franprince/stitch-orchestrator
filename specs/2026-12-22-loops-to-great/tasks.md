@@ -67,5 +67,5 @@
 
 ## Read-only inspection and base-branch advice
 
-- [x] 36. Verify `baseBranch` preservation, base-branch PR matching, and neutral `readonly` (`Solo lectura`) advice in `src/loop-apps.test.ts` and `src/loops.test.ts`.
-- [x] 37. Verify read-only `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.
+- [x] 36. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 37. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.

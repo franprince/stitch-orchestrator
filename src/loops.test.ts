@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Dashboard } from "./dashboard";
+import { advisorFor } from "./loop-advisor";
 import {
   type Board,
   type LoopAPI,
@@ -3142,7 +3143,7 @@ test("a selection HTTP 429 cools down across restart, then rechecks and counts b
   expect(next.capacity().credit).toMatchObject({ used: 2, remaining: 46, errors: 1 });
 });
 
-test("read-only projects match PRs against their workspace baseBranch and return neutral readonly advice when clean", async () => {
+test("read-only projects match PRs against their workspace baseBranch and keep backward-compatible suggest verdict when clean", async () => {
   const { loops, source, db } = example();
   source.readOnly = true;
   source.baseBranch = "main";
@@ -3180,12 +3181,68 @@ test("read-only projects match PRs against their workspace baseBranch and return
   const project = loops.view().projects[0];
   expect(project.readOnly).toBeTrue();
   expect(project.baseBranch).toBe("main");
+  const allowedVerdicts = new Set(["suggest", "review", "reject", "stale"]);
+  for (const item of project.solutions) {
+    expect(allowedVerdicts.has(item.advice.verdict)).toBeTrue();
+  }
   const byId = new Map(project.solutions.map((s) => [s.id, s.advice]));
   expect(byId.get("open-main")).toMatchObject({ verdict: "reject", pr: 48 });
   expect(byId.get("closed-main")).toMatchObject({ verdict: "review", pr: 49 });
   expect(byId.get("high-risk")).toMatchObject({ verdict: "review" });
-  expect(byId.get("clean")?.verdict).toBe("readonly");
+  expect(byId.get("clean")?.verdict).toBe("suggest");
   expect(byId.get("clean")?.reason).toContain("main");
+  expect(byId.get("clean")?.reason).toContain("develop");
+});
+
+test("advisorFor only emits pre-existing API verdicts across read-only and writable states", () => {
+  const allowedVerdicts = new Set(["suggest", "review", "reject", "stale"]);
+  const now = Date.now();
+  const baseSolution = solution("clean");
+  const cases = [
+    advisorFor(
+      { paused: true, ready: true, at: now, tasks: [], readOnly: true },
+      [],
+      now,
+    )(baseSolution),
+    advisorFor(
+      { paused: false, ready: false, at: 0, tasks: [], readOnly: true },
+      [],
+      now,
+    )(baseSolution),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true },
+      undefined,
+      now,
+    )(baseSolution),
+    advisorFor({ paused: false, ready: true, at: now, tasks: [] }, [], now)(baseSolution),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true, baseBranch: "main" },
+      [],
+      now,
+    )(baseSolution),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true },
+      [],
+      now,
+    )(baseSolution),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true, baseBranch: "main" },
+      [],
+      now,
+    )({ ...baseSolution, risk: "HIGH" }),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true, baseBranch: "main" },
+      [],
+      now,
+    )({ ...baseSolution, risk: "" }),
+  ];
+  for (const advice of cases) {
+    expect(allowedVerdicts.has(advice.verdict)).toBeTrue();
+  }
+  expect(cases[4].verdict).toBe("suggest");
+  expect(cases[4].reason).toContain("main");
+  expect(cases[5].verdict).toBe("suggest");
+  expect(cases[5].reason).toContain("develop");
 });
 
 test("removing an app mid-sync does not skip subsequent repositories in the same cycle", async () => {

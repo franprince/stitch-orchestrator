@@ -121,8 +121,12 @@ function createLoopPanel() {
   };
   const order = Object.keys(verdicts);
   const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3, readonly: 4 };
-  const adviceOrder = (a, b) =>
-    error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
+  const adviceVerdict = (p, s) => {
+    const raw = s?.advice?.verdict;
+    return p?.readOnly && raw === "suggest" ? "readonly" : raw;
+  };
+  const adviceOrder = (pA, a, pB, b) =>
+    error ? 0 : order.indexOf(adviceVerdict(pA, a)) - order.indexOf(adviceVerdict(pB, b));
   async function retryConsultation(p, s, btn) {
     if (saving || !board) return;
     saving = true;
@@ -165,8 +169,9 @@ function createLoopPanel() {
     }
   }
   function recommendation(p, s, allowRetry = false) {
-    const { verdict, reason, pr } = s.advice;
-    const [label, color, symbol] = verdicts[verdict];
+    const { reason, pr } = s.advice;
+    const key = adviceVerdict(p, s);
+    const [label, color, symbol] = (key && verdicts[key]) || verdicts.review;
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
     if (s.automatic) {
@@ -1622,7 +1627,7 @@ function createLoopPanel() {
     const filters = div("loop-filters flex");
     filters.setAttribute("role", "group");
     filters.setAttribute("aria-label", "Filtrar por recomendación");
-    const present = new Set(items.map(({ t }) => t.advice.verdict));
+    const present = new Set(items.map(({ p, t }) => adviceVerdict(p, t)));
     for (const key of [
       "",
       ...order.filter(
@@ -1631,7 +1636,9 @@ function createLoopPanel() {
     ]) {
       const [label, color] = key ? verdicts[key] : ["Todas", "purple"];
       const name = key === "suggest" ? "Sugeridas" : label;
-      const count = key ? items.filter(({ t }) => t.advice.verdict === key).length : items.length;
+      const count = key
+        ? items.filter(({ p, t }) => adviceVerdict(p, t) === key).length
+        : items.length;
       const b = button(
         color,
         name + " (" + count + ")",
@@ -1658,7 +1665,7 @@ function createLoopPanel() {
     help.dataset.focusKey = "loop-advisor-help";
     help.dataset.focusFallback = "loop-tab:0,loop-search";
     $("loop-advisor").replaceChildren(help, filters);
-    return verdict ? items.filter(({ t }) => t.advice.verdict === verdict) : items;
+    return verdict ? items.filter(({ p, t }) => adviceVerdict(p, t) === verdict) : items;
   }
 
   function catalog(projects, counts) {
@@ -2167,7 +2174,7 @@ function createLoopPanel() {
         group.options.sort(
           (a, b) =>
             (b.automatic ? 1 : 0) - (a.automatic ? 1 : 0) ||
-            adviceOrder(a, b) ||
+            adviceOrder(group.p, a, group.p, b) ||
             (a.rank ?? 999) - (b.rank ?? 999),
         );
         group.t = group.options[0];
@@ -2238,7 +2245,7 @@ function createLoopPanel() {
                   t.pr && "#" + t.pr,
                   ...(!error && t.advice
                     ? [
-                        verdicts[t.advice.verdict]?.[0],
+                        verdicts[adviceVerdict(p, t)]?.[0],
                         t.advice.reason,
                         t.advice.pr && "#" + t.advice.pr,
                       ]
@@ -2291,7 +2298,7 @@ function createLoopPanel() {
       const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
       items.sort(
         (a, b) =>
-          (index === 0 && adviceOrder(a.t, b.t)) ||
+          (index === 0 && adviceOrder(a.p, a.t, b.p, b.t)) ||
           (b.t.updated ?? b.t.created ?? 0) - (a.t.updated ?? a.t.created ?? 0),
       );
       const history = $("loop-history");
