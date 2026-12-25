@@ -112,3 +112,11 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 ## Python regression evidence
 
 35. Treat an executable pytest exception check or an expanded literal set used by an equality assertion as candidate regression evidence. Ignore formatting, order, unrelated constants and checks present on the rejected revision. For saved reviews that predate this detector, verify the original rejected patch before admitting newly recognized evidence. Preserve fresh review, task identity, protected paths, CI and merge requirements.
+
+## Draining stalled Loop PRs
+
+36. After a multi-source review times out before integration, let each eligible unchanged source obtain its own Loop decision and return to normal planning once. Never release a sibling, repeat a timed-out head, override an operator or reuse a stale decision.
+37. When the submission itself trips the credential screen or touches a protected template, request a safe reduction from the exact linked Stitch task once. No screened content, path or value may enter a request. A concurrent change on develop alone cannot justify a repair. Keep incomplete evidence, stale tasks, operator holds and uncertain deliveries blocked.
+38. An open source stranded by a superseded integration can rejoin planning after fresh Loop approval if the old integration is still owned, untouched, conflicting and has no successor for that source. Never close or edit the integration through this path.
+39. For projects with grouped integration, renew up to one compatible group of stale approvals on the same live base per poll. This refines criterion 29 for grouped projects. Keep one refresh for individual work and preserve active batch, pending session and quota limits.
+40. For a single live suggestion owner without a PR, allow a single progress request to the original task after a day without updates or after a failure with no available review. Keep capacity reserved for active tasks. No duplicate task, repeated message, implied completion, automatic cancellation or extra model spend.
