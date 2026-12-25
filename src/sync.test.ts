@@ -201,6 +201,68 @@ describe("bounded concurrent repository sync", () => {
     expect(q.list()).toHaveLength(4);
   });
 
+  test("shares the concurrency limiter across overlapping refreshes and individual syncs", async () => {
+    const q = new Queue();
+    const pending: Array<{ repo: Repo; call: number; gate: ReturnType<typeof deferred<Pull[]>> }> =
+      [];
+    let started = 0;
+    let active = 0;
+    let peak = 0;
+
+    const syncer = createSyncer(q, {
+      concurrency: 2,
+      client: (repo) => async () => {
+        const call = ++started;
+        active++;
+        peak = Math.max(peak, active);
+        const gate = deferred<Pull[]>();
+        pending.push({ repo, call, gate });
+        try {
+          return await gate.promise;
+        } finally {
+          active--;
+        }
+      },
+    });
+
+    const refresh1 = syncer.refresh(allRepos);
+    await Bun.sleep(1);
+    expect(active).toBe(2);
+    expect(peak).toBe(2);
+
+    // Individual sync while refresh1 is saturating the limiter must wait for a slot.
+    const single = syncer.sync(allRepos[0]);
+    await Bun.sleep(1);
+    expect(active).toBe(2);
+    expect(peak).toBe(2);
+
+    // A second overlapping refresh must also share the same coordinator limiter.
+    const refresh2 = syncer.refresh(allRepos);
+    await Bun.sleep(1);
+    expect(active).toBe(2);
+    expect(peak).toBe(2);
+
+    const totalExpected = allRepos.length * 2 + 1;
+    let resolved = 0;
+    while (resolved < totalExpected) {
+      const next = pending.shift();
+      expect(next).toBeDefined();
+      next!.gate.resolve([makePull(next!.repo, next!.call, "a")]);
+      resolved++;
+      await Bun.sleep(1);
+      expect(peak).toBeLessThanOrEqual(2);
+    }
+
+    const [res1, res2, singleRes] = await Promise.all([refresh1, refresh2, single]);
+    expect(res1.ok).toBe(true);
+    expect(res2.ok).toBe(true);
+    expect(singleRes.count).toBe(1);
+    expect(started).toBe(totalExpected);
+    expect(active).toBe(0);
+    expect(peak).toBe(2);
+    expect(q.list()).toHaveLength(allRepos.length);
+  });
+
   test("isolates repo failures so other repos update and health flips unhealthy", async () => {
     const q = new Queue();
     const pollMs = 900_000;

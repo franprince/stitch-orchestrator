@@ -32,41 +32,46 @@ export function parseSyncConcurrency(raw?: string): number {
 }
 
 export function createSyncer(q: Queue, options: SyncOptions = {}) {
-  const defaultConcurrency = options.concurrency ?? DEFAULT_SYNC_CONCURRENCY;
+  const maxConcurrency = Math.max(
+    1,
+    Math.floor(options.concurrency ?? DEFAULT_SYNC_CONCURRENCY) || 1,
+  );
   const client =
     options.client ?? ((repo: Repo) => (process.env.GITHUB_TOKEN ? github(repo) : githubCli(repo)));
   const now = options.now ?? (() => Date.now());
+  const limit = createLimiter(maxConcurrency);
   const serializeWrite = createLimiter(1);
 
   async function sync(repo: Repo): Promise<{ count: number; committed: boolean }> {
-    const seq = q.beginSync(repo);
-    const startedAt = now();
-    const api = client(repo);
-    const rows = await collect(repo, (page) =>
-      api("pulls?state=open&base=" + targets[repo] + "&per_page=100&page=" + page),
-    );
-    const committed = await serializeWrite(async () => q.replace(repo, rows, startedAt, seq));
-    options.onSync?.(repo, rows.length, committed);
-    return { count: rows.length, committed };
+    return limit(async () => {
+      const seq = q.beginSync(repo);
+      const startedAt = now();
+      const api = client(repo);
+      const rows = await collect(repo, (page) =>
+        api("pulls?state=open&base=" + targets[repo] + "&per_page=100&page=" + page),
+      );
+      const committed = await serializeWrite(async () => q.replace(repo, rows, startedAt, seq));
+      options.onSync?.(repo, rows.length, committed);
+      return { count: rows.length, committed };
+    });
   }
 
-  async function refresh(
-    repos: readonly Repo[],
-    concurrency = defaultConcurrency,
-  ): Promise<RefreshResult> {
-    const limit = createLimiter(concurrency);
+  async function refresh(repos: readonly Repo[], concurrency?: number): Promise<RefreshResult> {
+    const batchLimit =
+      concurrency !== undefined && concurrency < maxConcurrency
+        ? createLimiter(concurrency)
+        : undefined;
+    const run = async (repo: Repo): Promise<SyncResult> => {
+      try {
+        const { count, committed } = await sync(repo);
+        return { repo, ok: true, count, committed };
+      } catch (error) {
+        options.onError?.(repo, error);
+        return { repo, ok: false, error };
+      }
+    };
     const results = await Promise.all(
-      repos.map((repo) =>
-        limit(async (): Promise<SyncResult> => {
-          try {
-            const { count, committed } = await sync(repo);
-            return { repo, ok: true, count, committed };
-          } catch (error) {
-            options.onError?.(repo, error);
-            return { repo, ok: false, error };
-          }
-        }),
-      ),
+      repos.map((repo) => (batchLimit ? batchLimit(() => run(repo)) : run(repo))),
     );
     return { ok: results.every((r) => r.ok), results };
   }
