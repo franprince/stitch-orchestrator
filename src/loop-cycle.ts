@@ -10,6 +10,7 @@ import {
   terminal,
 } from "./loop-api";
 import { loopBudget } from "./loop-budget";
+import { freshChecks } from "./loop-checks";
 import { delay, fingerprint, LoopEffects, reviewSlots } from "./loop-effects";
 import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
@@ -83,7 +84,10 @@ export class LoopCycle {
     return this.pending.get(repo)?.get(id) === sha;
   }
   private readonly streak;
-  constructor(db: Database, config: CycleConfig) {
+  constructor(
+    private db: Database,
+    config: CycleConfig,
+  ) {
     db.run(
       "CREATE TABLE IF NOT EXISTS loop_streaks(subject TEXT PRIMARY KEY,evidence TEXT NOT NULL,attempts INTEGER NOT NULL, execution TEXT NOT NULL)",
     );
@@ -184,7 +188,13 @@ export class LoopCycle {
         (job && rows.get(job.pr)?.sha === job.sha ? job.created : 0)
       );
     };
-    const priority = (t: LoopTask) => Number(pending.has(t.id));
+    // Give a verified PC response a chance before it expires. inspect()
+    // still checks the live base, approval and jobs before any merge.
+    const ready = freshChecks(this.db, repo);
+    const priority = (t: LoopTask) =>
+      t.pr && ready.has(t.pr) && ready.get(t.pr) === rows.get(t.pr)?.sha
+        ? 2
+        : Number(pending.has(t.id));
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;
     let direct = false;
