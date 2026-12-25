@@ -1,5 +1,6 @@
 import { apiQuotas } from "./api-quotas";
 import { jobLog } from "./dependency-log";
+import { reviewable } from "./eligibility";
 import { ownRepo } from "./loop-api";
 import { builtins, fullName, type Repo, slug, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
@@ -437,14 +438,48 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     "commits/" + sha + "/check-runs?per_page=100",
     "commits/" + sha + "/statuses?per_page=100",
   ]);
+  // Only follow immutable objects reached from the comparison for this
+  // PR. Never expose general blob reads to the scoped client.
+  const compared = new Set<string>();
+  const objects = new Set<string>();
+  const object = /^[a-f0-9]{40}$/;
   const scoped: LoopPullAPI = async (path, method = "GET") => {
     if (
       method === "GET" &&
       (sharedRead(path) ||
         reads.has(path) ||
+        objects.has(path) ||
         /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path))
-    )
-      return api(path);
+    ) {
+      const data = await api(path);
+      if (!data) return data;
+      if (
+        path === "compare/" + data.base_commit?.sha + "..." + sha + "?per_page=1" &&
+        object.test(data.merge_base_commit?.sha) &&
+        Array.isArray(data.files)
+      ) {
+        objects.add("git/commits/" + data.base_commit.sha);
+        objects.add("git/commits/" + data.merge_base_commit.sha);
+        for (const f of data.files)
+          if (typeof f.filename === "string" && reviewable(f.filename)) compared.add(f.filename);
+      } else if (path === "git/commits/" + data.sha && object.test(data.tree?.sha)) {
+        objects.add("git/trees/" + data.tree.sha + "?recursive=1");
+      } else if (
+        path === "git/trees/" + data.sha + "?recursive=1" &&
+        data.truncated === false &&
+        Array.isArray(data.tree)
+      ) {
+        for (const f of data.tree)
+          if (
+            compared.has(f.path) &&
+            f.type === "blob" &&
+            f.mode === "100644" &&
+            object.test(f.sha)
+          )
+            objects.add("git/blobs/" + f.sha);
+      }
+      return data;
+    }
     if (
       method === "PUT" &&
       path === pull + "/update-branch" &&

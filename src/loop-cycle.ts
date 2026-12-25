@@ -407,7 +407,7 @@ export class LoopCycle {
           return (
             current() &&
             sameTaskSnapshot(live, t) &&
-            (!stalled || !live.remoteArchived) &&
+            (!live.remoteArchived || t.remoteArchived === true) &&
             (!live.insights.length || live.insights.every((k) => t.insights.includes(k)))
           );
         };
@@ -570,6 +570,21 @@ export class LoopCycle {
         }
         if (result.action === "complete") {
           waiting(t, await this.finish(ctx, t, true));
+          continue;
+        }
+        if (result.action === "clarify" && row) {
+          if (stopped(t) || !eligible()) {
+            waiting(t, syncing);
+            continue;
+          }
+          const receipt = await this.effects.once(repo, "repair-followup", subject, "once", () =>
+            this.api.message(repo, board, t.id, result.note),
+          );
+          holdReview(
+            t,
+            row,
+            receipt.state === "sent" ? "Aclaración enviada. Esperando otro commit." : unknown,
+          );
           continue;
         }
         if (result.action === "repair" || result.action === "resume") {
