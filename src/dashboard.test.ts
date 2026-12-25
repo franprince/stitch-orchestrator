@@ -20066,6 +20066,15 @@ test("integration PRs are excluded from Resumen PRs abiertos, Sin lote, and Pull
   const integrationList = queryPRs(rows, [], new URLSearchParams("state=integration"));
   expect(integrationList.total).toBe(1);
   expect(integrationList.items[0].num).toBe(257);
+
+  // Verify dashboard help distinguishes source-only Abiertos counters from worker integrations
+  const { panel } = setup();
+  const helpHtml = dashboardPage(panel.snapshot("csrf-help"), "nonce-help");
+  expect(helpHtml).toContain("Integraciones abiertas");
+  expect(helpHtml).toContain("Estado del PR → Integraciones del worker");
+  expect(helpHtml).toContain(
+    "<dt>Abiertos</dt><dd>PRs de origen abiertos en GitHub y sin integrar, incluidos los borradores; excluye los PRs de integración del worker.</dd>",
+  );
 });
 
 test("selecting state=integration from Abiertos category clears category=open and renders the integration PR", async () => {
