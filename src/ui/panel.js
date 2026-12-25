@@ -2000,7 +2000,7 @@ function renderListPage(groups, result, filtered, unassigned) {
     $("integrated").setAttribute("aria-pressed", String(integrated));
   }
   $("processing").hidden = integrated || groups;
-  $("batch-capacity").hidden = !groups || !data.turns?.length;
+  renderWaitSummary(groups);
   const size = result.pageSize || (groups ? 6 : 10);
   const total = result.total;
   const pages = Math.max(1, result.pages || Math.ceil(total / size));
@@ -4033,6 +4033,7 @@ function editReleasePolicy(repo) {
 function releaseDetail(x) {
   const branchName = "release/" + (x.sourceVersion ?? x.version);
   const hasBranch = !!x.sha || !!x.pr;
+  const paused = stopped(x.repo);
   const content = [badge(releaseState(x.state, x.reason))];
   const cause = formatReleaseReason(x);
   const technicalDetail = formatReleaseTechnicalDetail(x);
@@ -4072,7 +4073,8 @@ function releaseDetail(x) {
     ]);
   if (x.refreshed) detailFields.push(["Actualizaciones", String(x.refreshed)]);
   if (x.onlyPR) detailFields.push(["Modo", "Verificar sin publicar"]);
-  if (x.retryAt) detailFields.push(["Próximo intento", date(x.retryAt) + " ART"]);
+  if (x.retryAt)
+    detailFields.push(["Próximo intento", paused ? "En pausa" : date(x.retryAt) + " ART"]);
   if (x.failures) detailFields.push(["Fallos consecutivos", String(x.failures)]);
   if (x.lastError) detailFields.push(["Último error", x.lastError]);
   if (technicalDetail) detailFields.push(["Detalle técnico", technicalDetail]);
@@ -4122,7 +4124,6 @@ function releaseDetail(x) {
       );
     } else {
       const publishEnabled = data.publish.includes(x.repo);
-      const paused = stopped(x.repo);
       const busy =
         latest &&
         ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
@@ -4266,9 +4267,7 @@ function releaseRow(repo, x, showPause = false) {
   }
   return row;
 }
-function showReleases(repos) {
-  const history = location.hash === "#releases";
-  const recent = data.releases.filter(selectedRepo);
+function nextScheduledRelease(repos) {
   const scheduled = repos
     .filter((repo) => !stopped(repo))
     .map((repo) => ({ repo, nextAt: data.releaseSettings?.[repo]?.nextAt }))
@@ -4278,6 +4277,40 @@ function showReleases(repos) {
   const nextRepos = next
     ? scheduled.filter((item) => item.nextAt === next).map((item) => item.repo)
     : [];
+  return { next, nextRepos };
+}
+function renderOverviewSchedule(repos) {
+  const strip = $("overview-schedule");
+  if (!strip) return;
+  if (!overview() || !repos.length) {
+    strip.hidden = true;
+    return;
+  }
+  const { next, nextRepos } = nextScheduledRelease(repos);
+  const publishable = repos.filter((repo) => data.publish.includes(repo));
+  let text = "Sin horario";
+  if (next) {
+    const dayLabel = new Intl.DateTimeFormat("es-AR", {
+      timeZone,
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+    }).format(new Date(next));
+    const repoSummary =
+      nextRepos.length > 1
+        ? nextRepos[0] + " y " + (nextRepos.length - 1) + " más"
+        : (nextRepos[0] ?? "");
+    text = [timeOfDay(next) + " ART", dayLabel, repoSummary].filter(Boolean).join(" · ");
+  } else if (publishable.length && publishable.every((repo) => stopped(repo))) {
+    text = "En pausa";
+  }
+  $("overview-next-release").textContent = text;
+  strip.hidden = false;
+}
+function showReleases(repos) {
+  const history = location.hash === "#releases";
+  const recent = data.releases.filter(selectedRepo);
+  const { next, nextRepos } = nextScheduledRelease(repos);
   if ($("next-release")) {
     $("next-release").textContent = next ? timeOfDay(next) + " ART" : "Sin horario";
     $("next-release-day").textContent = next
@@ -4318,7 +4351,8 @@ function showReleases(repos) {
       const row = releaseRow(repo, latest, true);
       const cfg = data.releaseSettings?.[repo];
       if (!cfg) return row;
-      if (latest?.retryAt) {
+      const paused = stopped(repo);
+      if (latest?.retryAt && !paused) {
         const retry = button(
           "policy-edit policy-retry flex",
           "Ver detalle del reintento de " + repo,
@@ -4336,7 +4370,11 @@ function showReleases(repos) {
         settings.setAttribute("aria-haspopup", "dialog");
         return div("release-project", row, div("policy-footer flex", retry, settings));
       }
-      const when = cfg.nextAt ? "Próxima · " + date(cfg.nextAt) : "Solo manual";
+      const when = paused
+        ? "En pausa"
+        : cfg.nextAt
+          ? "Próxima · " + date(cfg.nextAt)
+          : "Solo manual";
       const edit = button(
         "policy-edit flex",
         "Configurar releases de " + repo,
@@ -4345,6 +4383,7 @@ function showReleases(repos) {
         span("", when),
         icon("filters"),
       );
+      edit.setAttribute("aria-haspopup", "dialog");
       return div("release-project", row, edit);
     }),
   );
@@ -5285,7 +5324,7 @@ function display(prefetchedList, keepList = false) {
   $("metrics").hidden = section() !== "#prs";
   const repo = $("repo").value;
   const visible = repo ? [repo] : choices;
-  $("publication").hidden = section() === "#prs" || loops;
+  $("publication").hidden = !releases;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
   const publishEnabled = repo ? data.publish.includes(repo) : data.publish.length > 0;
@@ -5301,12 +5340,17 @@ function display(prefetchedList, keepList = false) {
     : "Crear release manual";
   showStatus(visible);
   if (overview()) renderProjectBoard(visible);
+  renderOverviewSchedule(visible);
   if (loops) {
     syncUrl();
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
-    if (overview() && data.turns?.length) renderTurns();
+    if (overview()) {
+      if (data.turns?.length) renderTurns();
+      $("batch-capacity").hidden = true;
+      $("turns").hidden = true;
+    }
     if (!keepList) void displayList(prefetchedList);
   } else {
     syncUrl();
