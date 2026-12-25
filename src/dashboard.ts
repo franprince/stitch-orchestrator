@@ -192,7 +192,7 @@ export class Dashboard {
     public publish: Repo[],
     public login: GitHubLogin,
     public batchRepos: Repo[] = repos,
-    options: DashboardOptions = { bindWorker: true },
+    options: DashboardOptions = {},
   ) {
     this.metrics = new Metrics(worker.q.db);
     this.resolutions = new BlockResolutions(worker, this.metrics);
@@ -212,7 +212,7 @@ export class Dashboard {
   loopTargetsDeps(): LoopTargetsDeps {
     return {
       isConfigured: () => this.configured,
-      batchRepos: this.batchRepos,
+      acceptsBatches: (repo) => this.batchRepos.includes(repo),
       automaticPRs: (repo) => this.loops?.automaticPRs(repo),
       metrics: this.metrics,
       worker: this.worker,

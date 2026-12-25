@@ -35,7 +35,7 @@ function makeDeps(overrides: Partial<LoopTargetsDeps> = {}): LoopTargetsDeps {
   const worker = new Worker(new Queue());
   return {
     isConfigured: () => true,
-    batchRepos: [repo],
+    acceptsBatches: (r) => r === repo,
     automaticPRs: () => new Set([101]),
     metrics: {
       openPullRows: () => [makeRow()],

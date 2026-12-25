@@ -11,7 +11,7 @@ import type { Worker } from "./worker";
 
 export interface LoopTargetsDeps {
   isConfigured: () => boolean;
-  batchRepos: readonly Repo[];
+  acceptsBatches: (repo: Repo) => boolean;
   automaticPRs: (repo: Repo) => Set<number> | undefined;
   metrics: Pick<Metrics, "openPullRows">;
   worker: Pick<Worker, "listForPRs" | "controls" | "requests">;
@@ -20,9 +20,10 @@ export interface LoopTargetsDeps {
 }
 
 export function createLoopTargets(deps: LoopTargetsDeps): NonNullable<Worker["loopTargets"]> {
-  const { isConfigured, batchRepos, automaticPRs, metrics, worker, conflicts, resolutions } = deps;
+  const { isConfigured, acceptsBatches, automaticPRs, metrics, worker, conflicts, resolutions } =
+    deps;
   return (repo, conflictRepair) => {
-    if (!isConfigured() || !batchRepos.includes(repo) || repo === ownRepo) return [];
+    if (!isConfigured() || !acceptsBatches(repo) || repo === ownRepo) return [];
     const linked = automaticPRs(repo);
     if (!linked?.size) return [];
     if (conflictRepair && !linked.has(conflictRepair.num)) return [];
