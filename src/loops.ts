@@ -114,6 +114,8 @@ export class Loops {
   private dismissalErrors = new Map<string, Map<string, DismissalError>>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
+  private stopping = false;
+  private pollTimer?: ReturnType<typeof setTimeout>;
   private lastManualSync = 0;
   private manualRevision = 0;
   private syncCycle = 0;
@@ -1518,15 +1520,30 @@ export class Loops {
     return this.running;
   }
 
+  async stop() {
+    this.stopping = true;
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    if (this.running) await this.running;
+  }
+
   poll() {
-    let timer: ReturnType<typeof setTimeout>;
+    if (this.stopping) return;
     let again = false;
     const cycle = async () => {
+      if (this.stopping) return;
+      if (this.pollTimer !== undefined) {
+        clearTimeout(this.pollTimer);
+        this.pollTimer = undefined;
+      }
       try {
         await this.tick();
       } catch {
         console.warn("Stitch Loop sync failed");
       }
+      if (this.stopping) return;
       const view = this.snapshot();
       console.log(
         "Loop inventory",
@@ -1543,13 +1560,17 @@ export class Loops {
               p.solutions.length ||
               p.tasks.some((t) => t.state === "PENDING" || (t.problem && t.pr))),
         );
-      timer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
+      this.pollTimer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
       again = false;
     };
     this.wake = () => {
+      if (this.stopping) return;
       if (this.running) again = true;
       else {
-        clearTimeout(timer);
+        if (this.pollTimer !== undefined) {
+          clearTimeout(this.pollTimer);
+          this.pollTimer = undefined;
+        }
         void cycle();
       }
     };
