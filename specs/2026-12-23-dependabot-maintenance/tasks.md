@@ -11,3 +11,4 @@
 - [x] Deduplicate diagnoses and retry transient jobs safely.
 - [x] Handle inconclusive Codex results through the repository Claude routine.
 - [x] Exercise recovery, rejection, rate limits, lost replies, restarts and fresh CI in isolation.
+- [x] Surface **Mantenimiento de Dependabot** in **Estado del servicio** and the **Dependabot activo** indicator in **Mapa de lotes** (three-minute hold expiry), preserve `dependency_prs` history on import removal, and document the workflow.

@@ -19991,3 +19991,24 @@ test("Dashboard.snapshot exposes Dependabot active runs (including imported apps
   expect(rowText(repo, 281)).toContain("Bloqueado");
   expect(rowText(repo, 281)).not.toContain("Difiere lotes");
 });
+
+test("README and Dependabot spec document panel labels and 3-minute hold expiry", async () => {
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  const spec = await Bun.file(
+    new URL("../specs/2026-12-23-dependabot-maintenance/spec.md", import.meta.url),
+  ).text();
+  const { panel } = setup();
+  const panelScript = uiText("panel.js");
+  const pageHtml = dashboardPage(panel.snapshot("csrf-doc"), "nonce-doc");
+
+  expect(panelScript).toContain("Mantenimiento de Dependabot");
+  expect(pageHtml).toContain("Dependabot activo");
+
+  expect(readme).toContain("Mantenimiento de Dependabot");
+  expect(readme).toContain("Dependabot activo");
+  expect(readme).toMatch(/tres minutos/i);
+
+  expect(spec).toContain("Mantenimiento de Dependabot");
+  expect(spec).toContain("Dependabot activo");
+  expect(spec).toMatch(/three minutes/i);
+});
