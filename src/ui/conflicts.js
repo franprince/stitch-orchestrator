@@ -237,8 +237,7 @@ function conflictDialog(r) {
           "Ver commit " + state.commit.slice(0, 7),
           icon("external"),
         );
-        commit.href =
-          "https://github.com/franprince/" + githubRepo(r.repo) + "/commit/" + state.commit;
+        commit.href = githubBase(r.repo) + "/commit/" + state.commit;
         panel.replaceChildren(
           heading,
           el(
