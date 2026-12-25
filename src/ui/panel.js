@@ -4407,8 +4407,9 @@ function showReleases(repos) {
   const direct = (repo) =>
     !data.publish.includes(repo) && Object.hasOwn(data.deployments ?? {}, repo);
   const onlyDirect = repos.length > 0 && repos.every(direct);
+  const hideHistory = !history || (onlyDirect && !recent.length);
   $("all-releases").hidden = history || (onlyDirect && !recent.length);
-  $("history").hidden = !history || (onlyDirect && !recent.length);
+  $("history").hidden = hideHistory;
   $("release-heading").textContent = onlyDirect
     ? "Último despliegue"
     : history
@@ -4458,11 +4459,13 @@ function showReleases(repos) {
     }),
   );
   if (!repos.length) $("projects").append(div("empty", "No hay proyectos habilitados."));
-  $("deploys").replaceChildren(
-    ...(recent.length
-      ? recent.map((x) => releaseRow(x.repo, x, false))
-      : [div("empty", "No hay releases registradas.")]),
-  );
+  if (!hideHistory) {
+    $("deploys").replaceChildren(
+      ...(recent.length
+        ? recent.map((x) => releaseRow(x.repo, x, false))
+        : [div("empty", "No hay releases registradas.")]),
+    );
+  }
 }
 function restoreReleaseTarget(requested) {
   // Setting a missing option clears the selection. A new target always needs explicit confirmation.
