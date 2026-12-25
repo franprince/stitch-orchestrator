@@ -55,6 +55,7 @@ type DisplayTask = LoopTask & {
   prStatus?: LoopPRStatus;
 };
 type Snapshot = { board: Board; at: number; error?: string };
+const verifyConcurrency = 4;
 
 // The overview needs counts, never the workspace, task text or advisor inventory.
 function loopProgress({ board, at, error }: Snapshot, active: number, pending: number) {
@@ -1382,28 +1383,41 @@ export class Loops {
       const verifyGoals = async () => {
         const google = this.automation?.cycle?.google;
         if (!google) return current();
-        for (const id of new Set(initial.options.flatMap((o) => o.goals))) {
-          if (!current()) return false;
-          const g = await google.readGoal(repo, board, id);
-          if (
-            !current() ||
-            !accepting(g) ||
-            board.goals.find((i) => i.id === id)?.updated !== g.updated
-          )
-            return false;
-        }
-        return current();
-      };
-      const verifyOptions = async (options: Plan["options"]) => {
-        for (const option of options)
-          if (!current() || !(await this.api.check(repo, board, option))) return false;
-        return current();
+        if (!current()) return false;
+        const goalIds = [...new Set(initial.options.flatMap((o) => o.goals))];
+        let ok = true;
+        await mapWithConcurrency(
+          goalIds,
+          verifyConcurrency,
+          async (id) => {
+            if (!ok || !current()) {
+              ok = false;
+              return;
+            }
+            const g = await google.readGoal(repo, board, id);
+            if (
+              !current() ||
+              !accepting(g) ||
+              board.goals.find((i) => i.id === id)?.updated !== g.updated
+            )
+              ok = false;
+          },
+          () => {
+            if (!current()) ok = false;
+            return !ok;
+          },
+        );
+        return ok && current();
       };
       let plan = initial;
       if (plan.action === "ask") {
         if (!poll) {
           try {
-            if (!(await verifyOptions(plan.options)) || !(await verifyGoals())) continue;
+            const [optionsOk, goalsOk] = await Promise.all([
+              this.verifyOptions(repo, board, plan.options, current),
+              verifyGoals(),
+            ]);
+            if (!optionsOk || !goalsOk) continue;
           } catch {
             if (this.boards.get(repo) === snapshot)
               snapshot.error = "No se pudo verificar la solución.";
@@ -1418,16 +1432,20 @@ export class Loops {
         plan = this.decisions!.plan(repo, board, tasks, plan.options);
       }
       try {
-        if (plan.action === "wait" || plan.action === "ask" || !(await verifyGoals())) continue;
+        if (plan.action === "wait" || plan.action === "ask") continue;
         if (plan.action === "discard") {
-          await this.dismiss(repo, board, plan, current);
+          await this.dismiss(repo, board, plan, current, verifyGoals);
           continue;
         }
         if (plan.action !== "start" || active >= snap.limit) continue;
         // Recheck all alternatives for a delayed decision. A rejected or
         // superseded alternative changes the question Claude answered.
         const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
-        if (!(await verifyOptions(options)) || !current()) continue;
+        const [goalsOk, optionsOk] = await Promise.all([
+          verifyGoals(),
+          this.verifyOptions(repo, board, options, current),
+        ]);
+        if (!goalsOk || !optionsOk || !current()) continue;
         const { advice: _, ...item } = plan.item;
         // Automatic work never becomes a pending manual order. Reserve only
         // after rechecking the policy, capacity and current solution.
@@ -1451,12 +1469,48 @@ export class Loops {
     }
   }
 
-  private async dismiss(repo: string, board: Board, plan: Plan, current: () => boolean) {
+  private async verifyOptions(
+    repo: string,
+    board: Board,
+    options: Plan["options"],
+    current: () => boolean,
+  ) {
+    if (!current()) return false;
+    let ok = true;
+    await mapWithConcurrency(
+      options,
+      verifyConcurrency,
+      async (option) => {
+        if (!ok || !current()) {
+          ok = false;
+          return;
+        }
+        if (!(await this.api.check(repo, board, option)) || !current()) ok = false;
+      },
+      () => {
+        if (!current()) ok = false;
+        return !ok;
+      },
+    );
+    return ok && current();
+  }
+
+  private async dismiss(
+    repo: string,
+    board: Board,
+    plan: Plan,
+    current: () => boolean,
+    verifyGoals?: () => Promise<boolean>,
+  ) {
     if (!this.api.dismiss) return;
     const first = plan.options[0];
     if (this.cycle && first.insights.some((id) => !board.etags?.get(id))) return;
     const title = first.problem || first.title;
-    for (const s of plan.options) if (!current() || !(await this.api.check(repo, board, s))) return;
+    const [goalsOk, optionsOk] = await Promise.all([
+      verifyGoals ? verifyGoals() : Promise.resolve(true),
+      this.verifyOptions(repo, board, plan.options, current),
+    ]);
+    if (!goalsOk || !optionsOk || !current()) return;
     for (const insight of first.insights) {
       if (!current()) return;
       if (

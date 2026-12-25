@@ -4018,3 +4018,293 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
     db.query = origQuery;
   }
 });
+
+test("StitchLoops.check runs workspace, assessment, insight, and task requests concurrently and throws WrongProject on workspace failure", async () => {
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const goals = [{ name: ws + "/goals/g1", title: "Goal 1", updateTime: "2026-01-01T00:00:00Z" }];
+  const insights = [
+    {
+      name: ws + "/insights/i1",
+      title: "Insight 1",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-1",
+    },
+    {
+      name: ws + "/insights/i2",
+      title: "Insight 2",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-2",
+    },
+  ];
+  const assessment = {
+    name: ws + "/assessments/a1",
+    title: "Option 1",
+    insights: [ws + "/insights/i1", ws + "/insights/i2"],
+    spec: { summary: "Summary 1" },
+    solutionSetInfo: { recommendedRank: 1 },
+    comparisonData: { axes: [{ risk: { level: "LOW" } }, { scope: { level: "SMALL" } }] },
+    updateTime: "2026-01-01T00:00:00Z",
+  };
+
+  let gateActive = false;
+  let arrived = 0;
+  let maxInFlight = 0;
+  let inFlight = 0;
+  let releaseGate!: () => void;
+  let gatePromise = Promise.resolve();
+  const resetGate = (expected: number) => {
+    arrived = 0;
+    maxInFlight = 0;
+    inFlight = 0;
+    gateActive = true;
+    gatePromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error(`StitchLoops.check serialized: only ${arrived}/${expected} arrived`)),
+        300,
+      );
+      releaseGate = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  };
+  const waitAtGate = async (expected: number) => {
+    if (!gateActive) return;
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    arrived++;
+    if (arrived === expected) releaseGate();
+    await gatePromise;
+    inFlight--;
+  };
+
+  let failVerify = false;
+  let failOthers = false;
+
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "w",
+    () => false,
+    (async (url: string) => {
+      const u = new URL(url);
+      const path = u.pathname.slice("/v2alpha/".length);
+      if (path === ws) {
+        await waitAtGate(5);
+        if (failVerify) {
+          await new Promise((r) => setTimeout(r, 15));
+          return Response.json({
+            name: ws,
+            repositories: [{ url: "franprince/" + repo, config: { baseBranch: "main" } }],
+          });
+        }
+        return Response.json(workspace);
+      }
+      if (path === ws + "/goals") return Response.json({ goals });
+      if (path === ws + "/insights") return Response.json({ insights });
+      if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
+      if (path === ws + "/assessments/a1") {
+        await waitAtGate(5);
+        if (failOthers) return new Response("err", { status: 500 });
+        return Response.json(assessment);
+      }
+      if (path === ws + "/insights/i1") {
+        await waitAtGate(5);
+        if (failOthers) return new Response("err", { status: 500 });
+        return Response.json(insights[0]);
+      }
+      if (path === ws + "/insights/i2") {
+        await waitAtGate(5);
+        return Response.json(insights[1]);
+      }
+      if (path === ws + "/tasks") {
+        await waitAtGate(5);
+        if (failOthers) return new Response("err", { status: 500 });
+        return Response.json({ tasks: [] });
+      }
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+
+  const board = await client.read(repo);
+  expect(board.solutions).toHaveLength(1);
+  const item = board.solutions[0];
+
+  // All 5 requests (workspace, assessment, 2 insights, tasks) must start concurrently.
+  resetGate(5);
+  expect(await client.check(repo, board, item)).toBeTrue();
+  expect(arrived).toBe(5);
+  expect(maxInFlight).toBe(5);
+
+  // Even when assessment/insight/tasks fail faster with HTTP 500, WrongProject from verify wins.
+  gateActive = false;
+  failVerify = true;
+  failOthers = true;
+  await expect(client.check(repo, board, item)).rejects.toThrow(WrongProject);
+});
+
+test("Loops.automate verifies multiple options and goals concurrently in a single wave across ask, dismiss, and start", async () => {
+  const createBarrier = (expected: number, label: string) => {
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error(`${label} serialized: only ${arrived}/${expected} arrived`)),
+        300,
+      );
+      release = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    return {
+      async arrive() {
+        arrived++;
+        if (arrived === expected) release();
+        await gate;
+      },
+      count: () => arrived,
+    };
+  };
+
+  const makeMultiOptionSetup = (
+    answer: { action: string; choice: number; reason: string },
+    waveSizes: number[],
+  ) => {
+    const db = new Database(":memory:");
+    const metrics = new Metrics(db);
+    db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+    const goals = [
+      { id: "g1", title: "Goal 1", updated: "2026-01-01T00:00:00Z" },
+      { id: "g2", title: "Goal 2", updated: "2026-01-01T00:00:00Z" },
+    ];
+    const options: Solution[] = [1, 2, 3].map((k) => ({
+      ...solution(`a${k}`, "i1"),
+      goals: ["g1", "g2"],
+      rank: k,
+    }));
+    const board: Board = {
+      workspace: "w",
+      goals,
+      solutions: [...options],
+      tasks: [],
+      etags: new Map([["i1", "etag-1"]]),
+    };
+
+    const waves = waveSizes.map((size, idx) => createBarrier(size, `wave-${idx + 1}`));
+    let waveIndex = 0;
+    let currentWaveCount = 0;
+    const arriveAtWave = async () => {
+      const wave = waves[waveIndex];
+      const size = waveSizes[waveIndex];
+      currentWaveCount++;
+      if (currentWaveCount === size) {
+        waveIndex++;
+        currentWaveCount = 0;
+      }
+      await wave.arrive();
+    };
+
+    const dismissed: string[] = [];
+    const started: string[] = [];
+    const google = {
+      read: async () => ({
+        ...board,
+        goals: [...board.goals],
+        solutions: [...board.solutions],
+        tasks: [...board.tasks],
+        etags: new Map(board.etags),
+      }),
+      check: async () => {
+        await arriveAtWave();
+        return true;
+      },
+      start: async (_repo: string, _board: Board, item: Solution) => {
+        started.push(item.id);
+        return task(item.id);
+      },
+      dismiss: async (_repo: string, _board: Board, insight: string) => {
+        dismissed.push(insight);
+      },
+      readGoal: async (_repo: string, _board: Board, key: string) => {
+        await arriveAtWave();
+        return goals.find((g) => g.id === key)!;
+      },
+      generation: async () => undefined,
+      generate: async () => "e",
+      assess: async () => {},
+      insight: async () => {
+        throw Error("unexpected");
+      },
+      resolve: async () => {},
+      readTask: async () => {
+        throw Error("unexpected");
+      },
+      message: async () => {
+        throw Error("unexpected");
+      },
+      archiveTask: async () => {
+        throw Error("unexpected");
+      },
+      workspaceBranch: async () => "develop",
+    };
+
+    const loops = new Loops(
+      db,
+      [repo],
+      google,
+      () => false,
+      metrics,
+      4,
+      () => [],
+      {
+        repos: [repo],
+        env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+        cycle: {
+          google,
+          env: {},
+          batches: [repo],
+          client: () => async () => {
+            throw Error("No GitHub response");
+          },
+        },
+        request: (async () =>
+          Response.json({
+            model: "gpt-6.3-astra",
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                status: "completed",
+                role: "assistant",
+                content: [{ type: "output_text", text: JSON.stringify(answer) }],
+              },
+            ],
+          })) as unknown as typeof fetch,
+      },
+    );
+
+    return { loops, waves, dismissed, started };
+  };
+
+  // Direct ask-to-discard: pre-ask wave (3 options + 2 goals = 5) and dismiss wave (3 options + 2 goals = 5).
+  const discardRun = makeMultiOptionSetup(discardVote, [5, 5]);
+  await discardRun.loops.tick();
+  expect(discardRun.waves.map((w) => w.count())).toEqual([5, 5]);
+  expect(discardRun.dismissed).toEqual(["i1"]);
+
+  // Direct ask-to-start: pre-ask wave (3 options + 2 goals = 5) and start wave (1 chosen option + 2 goals = 3).
+  const startRun = makeMultiOptionSetup(
+    { action: "start", choice: 1, reason: "Alcance acotado." },
+    [5, 3],
+  );
+  await startRun.loops.tick();
+  expect(startRun.waves.map((w) => w.count())).toEqual([5, 3]);
+  expect(startRun.started).toEqual(["a1"]);
+});
