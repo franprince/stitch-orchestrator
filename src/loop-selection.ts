@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { routineCommit } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, selectionAPI } from "./github";
-import { delay, type LoopEffects } from "./loop-effects";
+import { type LoopEffects, nextRetryAt } from "./loop-effects";
 import { routineCredentials } from "./loop-routine";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
@@ -67,7 +67,7 @@ export function selectionPlan(
   }
   if (prior?.state === "unknown")
     return { reason: "Envío a Claude sin confirmar. No se repetirá." };
-  if (prior?.state === "retry" && now < prior.created + delay(prior.attempts))
+  if (prior?.state === "retry" && now < nextRetryAt(prior))
     return { reason: "Claude rechazó el pedido. Se reintentará automáticamente." };
   if (
     input.length > 32000 ||

@@ -5,19 +5,23 @@ import { Refused } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import { ModelHTTPError } from "./openai-responses";
 import { isRejected, routineLimited } from "./routine";
+import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "./stitch";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
 export const reviewSlots = { project: 4, worker: 12 };
 const hour = 3600_000;
-type Receipt = {
+export type Receipt = {
   state: "sent" | "unknown" | "retry" | "refused";
   result: string | null;
   created: number;
   attempts: number;
+  retry_at: number;
 };
 export const delay = (attempts: number) =>
   Math.min(60, 5 * 2 ** Math.min(4, attempts - 1)) * 60_000;
+export const nextRetryAt = (receipt: Pick<Receipt, "created" | "attempts" | "retry_at">) =>
+  Math.max(receipt.created + delay(receipt.attempts), receipt.retry_at ?? 0);
 
 // Remote effects and paid verdicts use a write-ahead receipt. Only an
 // explicit refusal permits another send. Reads may prove completion after
@@ -28,19 +32,31 @@ export class LoopEffects {
     this.budget = loopBudget(db);
     db.run(`CREATE TABLE IF NOT EXISTS loop_effects(
       id TEXT PRIMARY KEY,repo TEXT NOT NULL,kind TEXT NOT NULL,subject TEXT NOT NULL,
-      created INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,result TEXT
+      created INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,result TEXT,
+      retry_at INTEGER NOT NULL DEFAULT 0
     );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created);
     CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created)`);
+    const cols = new Set(
+      db
+        .query<{ name: string }, []>("PRAGMA table_info(loop_effects)")
+        .all()
+        .map((c) => c.name),
+    );
+    if (!cols.has("retry_at")) {
+      db.run("ALTER TABLE loop_effects ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0");
+    }
   }
   receipt(repo: string, kind: string, subject: string, revision: string) {
     return this.db
-      .query<Receipt, [string]>("SELECT state,result,created,attempts FROM loop_effects WHERE id=?")
+      .query<Receipt, [string]>(
+        "SELECT state,result,created,attempts,retry_at FROM loop_effects WHERE id=?",
+      )
       .get(fingerprint(repo, kind, subject, revision));
   }
   latest(repo: string, kind: string, subject: string) {
     return this.db
       .query<Receipt, [string, string, string]>(
-        "SELECT state,result,created,attempts FROM loop_effects WHERE repo=? AND kind=? AND subject=? ORDER BY created DESC,rowid DESC LIMIT 1",
+        "SELECT state,result,created,attempts,retry_at FROM loop_effects WHERE repo=? AND kind=? AND subject=? ORDER BY created DESC,rowid DESC LIMIT 1",
       )
       .get(repo, kind, subject);
   }
@@ -158,15 +174,14 @@ export class LoopEffects {
     const id = fingerprint(repo, kind, subject, revision);
     const now = Date.now();
     const read = this.db.query<Receipt, [string]>(
-      "SELECT state,result,created,attempts FROM loop_effects WHERE id=?",
+      "SELECT state,result,created,attempts,retry_at FROM loop_effects WHERE id=?",
     );
     const prior = read.get(id);
-    if (prior && (prior.state !== "retry" || now < prior.created + delay(prior.attempts)))
-      return prior;
+    if (prior && (prior.state !== "retry" || now < nextRetryAt(prior))) return prior;
     const claim = () =>
       this.db.run(
-        `INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'unknown',NULL)
-      ON CONFLICT(id) DO UPDATE SET state='unknown',attempts=attempts+1,created=excluded.created,result=NULL
+        `INSERT INTO loop_effects(id,repo,kind,subject,created,attempts,state,result,retry_at) VALUES(?,?,?,?,?,1,'unknown',NULL,0)
+      ON CONFLICT(id) DO UPDATE SET state='unknown',attempts=attempts+1,created=excluded.created,result=NULL,retry_at=0
       WHERE state='retry' AND created=?`,
         [id, repo, kind, subject, now, prior?.created ?? -1],
       );
@@ -214,11 +229,19 @@ export class LoopEffects {
       } catch (error) {
         if (error instanceof Refused && error.status !== 429) {
           this.db.run(
-            "UPDATE loop_effects SET state='refused',result=? WHERE id=? AND state='unknown'",
+            "UPDATE loop_effects SET state='refused',result=?,retry_at=0 WHERE id=? AND state='unknown'",
             [JSON.stringify({ status: error.status ?? null }), id],
           );
+        } else if (error instanceof Refused && error.status === 429) {
+          const responseNow = Date.now();
+          const retryMs = error.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS;
+          recordStitchBackoff(this.db, responseNow, retryMs);
+          const retryAt = error.retryAfterMs !== undefined ? responseNow + error.retryAfterMs : 0;
+          this.db.run(
+            "UPDATE loop_effects SET state='retry',result=NULL,retry_at=? WHERE id=? AND state='unknown'",
+            [retryAt, id],
+          );
         } else if (
-          (error instanceof Refused && error.status === 429) ||
           isRejected(error) ||
           isGitHubRefusal(error, [405, 409]) ||
           (error instanceof ModelHTTPError && [401, 403, 429].includes(error.status))

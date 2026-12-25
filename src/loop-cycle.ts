@@ -13,7 +13,7 @@ import {
 } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import { freshChecks } from "./loop-checks";
-import { delay, fingerprint, LoopEffects, reviewSlots } from "./loop-effects";
+import { delay, fingerprint, LoopEffects, nextRetryAt, reviewSlots } from "./loop-effects";
 import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { selectionReady, usesReviewRoutine } from "./loop-routine";
@@ -290,13 +290,17 @@ export class LoopCycle {
         waiting(t, "Falta confirmar el PR a develop.");
         continue;
       }
-      if (
-        !terminal.has(t.state) &&
-        stopped(t) &&
-        this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state !== "retry"
-      ) {
-        waiting(t, "Detención solicitada sin confirmar. Se conserva el turno.");
-        continue;
+      if (!terminal.has(t.state) && stopped(t)) {
+        const stopState = this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state;
+        if (stopState !== "retry") {
+          waiting(
+            t,
+            stopState === "refused"
+              ? refused
+              : "Detención solicitada sin confirmar. Se conserva el turno.",
+          );
+          continue;
+        }
       }
       const subject = board.workspace + "/" + t.id;
       const stalled =
@@ -714,7 +718,7 @@ export class LoopCycle {
             } else if (progress !== unknown && progress !== refused) {
               progress = "Esperando soluciones de Stitch.";
             }
-            return prior.state === "retry" && Date.now() >= prior.created + delay(prior.attempts);
+            return prior.state === "retry" && Date.now() >= nextRetryAt(prior);
           });
           if (issue) {
             toAssess.push({ goal: g, issue: issue.id });
@@ -806,15 +810,22 @@ export class LoopCycle {
 
   private async stop({ repo, board }: Context, t: LoopTask, verified: () => Promise<boolean>) {
     if (!(await verified())) return syncing;
-    await this.effects.once(repo, "stop", board.workspace + "/" + t.id, "stop", () =>
-      this.api.message(
-        repo,
-        board,
-        t.id,
-        "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
-      ),
+    const receipt = await this.effects.once(
+      repo,
+      "stop",
+      board.workspace + "/" + t.id,
+      "stop",
+      () =>
+        this.api.message(
+          repo,
+          board,
+          t.id,
+          "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
+        ),
     );
-    return "Detención solicitada sin confirmar. Se conserva el turno.";
+    return receipt.state === "refused"
+      ? refused
+      : "Detención solicitada sin confirmar. Se conserva el turno.";
   }
 
   private retire(ctx: Context, t: LoopTask, verified: () => Promise<boolean>) {

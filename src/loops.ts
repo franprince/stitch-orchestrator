@@ -114,7 +114,6 @@ export class Loops {
   private boards = new Map<string, Snapshot>();
   private repoGeneration = new Map<string, number>();
   private dismissalErrors = new Map<string, Map<string, DismissalError>>();
-  private dismissalRetryAt = new Map<string, Map<string, number>>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
   private stopping = false;
@@ -1046,7 +1045,7 @@ export class Loops {
     this.repoGeneration.set(repo, (this.repoGeneration.get(repo) ?? 0) + 1);
     this.boards.delete(repo);
     this.dismissalErrors.delete(repo);
-    this.dismissalRetryAt.delete(repo);
+    this.decisions?.clearDismissalRetries(repo);
     this.db.run("UPDATE loop_orders SET state='CANCELLED' WHERE repo=? AND state='PENDING'", [
       repo,
     ]);
@@ -1055,7 +1054,7 @@ export class Loops {
   }
 
   private async sync(repo: string) {
-    if (this.stopped(repo) || !this.repos.includes(repo)) return;
+    if (this.stopped(repo) || !this.repos.includes(repo) || this.retryAt()) return;
     const generation = this.repoGeneration.get(repo) ?? 0;
     const current = () =>
       !this.stopped(repo) &&
@@ -1088,10 +1087,10 @@ export class Loops {
       const repoDismissalErrors = this.dismissalErrors.get(repo);
       if (repoDismissalErrors) {
         const activeInsights = new Set(board.solutions.flatMap((s) => s.insights));
-        const retryMap = this.dismissalRetryAt.get(repo);
         const now = Date.now();
         for (const [insight, err] of repoDismissalErrors) {
-          const coolingDown = (retryMap?.get(board.workspace + ":" + insight) ?? 0) > now;
+          const coolingDown =
+            (this.decisions?.dismissalRetryAt(board.workspace, insight) ?? 0) > now;
           if ((err.state === "RETRY" && !coolingDown) || !activeInsights.has(insight))
             repoDismissalErrors.delete(insight);
         }
@@ -1153,9 +1152,16 @@ export class Loops {
   }
 
   private async run() {
+    if (this.retryAt()) return;
     // Isolate this poll from the worker's CI and release timers.
     const cap = Math.max(1, Math.min(4, Math.floor(this.syncConcurrency) || 1));
-    await mapWithConcurrency([...this.repos], cap, (repo) => this.sync(repo));
+    await mapWithConcurrency(
+      [...this.repos],
+      cap,
+      (repo) => this.sync(repo),
+      () => Boolean(this.retryAt()),
+    );
+    if (this.retryAt()) return;
     const snap = this.snapshot();
     let active = snap.active;
     let first = true;
@@ -1484,9 +1490,7 @@ export class Loops {
     for (const s of plan.options) if (!current() || !(await this.api.check(repo, board, s))) return;
     for (const insight of first.insights) {
       if (!current()) return;
-      const retryKey = board.workspace + ":" + insight;
-      const retryUntil = this.dismissalRetryAt.get(repo)?.get(retryKey) ?? 0;
-      if (retryUntil > Date.now()) continue;
+      if ((this.decisions?.dismissalRetryAt(board.workspace, insight) ?? 0) > Date.now()) continue;
       if (
         !this.decisions!.claimDismissal(
           repo,
@@ -1502,19 +1506,13 @@ export class Loops {
         await this.api.dismiss(repo, board, insight, plan.reason);
         this.decisions!.finishDismissal(board.workspace, insight, "SENT");
         this.dismissalErrors.get(repo)?.delete(insight);
-        this.dismissalRetryAt.get(repo)?.delete(retryKey);
         board.solutions = board.solutions.filter((s) => !s.insights.includes(insight));
       } catch (err) {
         let state: DismissalError["state"];
         let message: string;
         if (err instanceof Refused && err.status === 429) {
-          this.decisions!.finishDismissal(board.workspace, insight, "RETRY");
-          let retryMap = this.dismissalRetryAt.get(repo);
-          if (!retryMap) {
-            retryMap = new Map();
-            this.dismissalRetryAt.set(repo, retryMap);
-          }
-          retryMap.set(retryKey, Date.now() + (err.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS));
+          const retryAt = Date.now() + (err.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
+          this.decisions!.finishDismissal(board.workspace, insight, "RETRY", retryAt);
           state = "RETRY";
           message = "Stitch limitó los pedidos. Se volverá a verificar el descarte.";
         } else if (err instanceof Refused) {
