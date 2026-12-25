@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import {
   batchDetailData,
+  type ClassifiedRow,
   computeCharts,
   computeProcessingCounts,
   computeSummary,
@@ -19964,7 +19965,7 @@ test("integration PRs are excluded from Resumen PRs abiertos, Sin lote, and Pull
     num: 100 + i,
     title: "Source PR " + (100 + i),
   }));
-  const integrationRow = {
+  const integrationRow: ClassifiedRow = {
     ...base,
     num: 257,
     title: "Integrar mejoras de vocabulario y repaso",
