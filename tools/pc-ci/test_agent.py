@@ -507,9 +507,6 @@ class Fallback(unittest.TestCase):
 
         self.assertLessEqual(len(ssh_calls), 2)
         self.assertTrue(all(c["snapshot"] for c in ssh_calls))
-        # Workflow blob fetched once at head and once at base in decide(), never re-fetched in process().
-        wf_reads = [p for m, p in api_paths if m == "GET" and p.startswith("/contents/")]
-        self.assertEqual(len(wf_reads), 2)
         self.assertIn(("POST", "/issues/7/labels"), api_paths)
 
     def test_legacy_worker_list_snapshot_falls_back_to_managed_and_preserves_state(self):
@@ -545,7 +542,7 @@ class Fallback(unittest.TestCase):
         saved_native = set(a.NATIVE)
         try:
             with patch.object(a, "queue", legacy_queue), patch.object(
-                a, "production_step", side_effect=lambda rel, cache=None: prod_calls.append(rel) or "waiting"
+                a, "production_step", side_effect=lambda rel: prod_calls.append(rel) or "waiting"
             ), patch.object(
                 a, "process_loop", side_effect=lambda chk: loop_calls.append(chk) or True
             ), patch.object(
@@ -579,11 +576,6 @@ class Fallback(unittest.TestCase):
             a.NATIVE.clear()
             a.NATIVE.update(saved_native)
 
-        readme = (pathlib.Path(a.__file__).resolve().parent / "README.md").read_text()
-        self.assertIn("tools/pc-ci/native.py", readme)
-        self.assertIn("tools/pc-ci/production.py", readme)
-        self.assertIn("tools/pc-ci/agent.py", readme)
-
     def test_main_refreshes_snapshot_after_production_or_loop_before_requests(self):
         from unittest.mock import patch
 
@@ -613,7 +605,7 @@ class Fallback(unittest.TestCase):
                     "requests": list(requests),
                 }
 
-            def fake_production(rel, cache=None):
+            def fake_production(rel):
                 events.append("production")
                 requests.append(arrived_req)
                 return "vm"
@@ -643,7 +635,7 @@ class Fallback(unittest.TestCase):
             ssh_calls.clear()
             requests.clear()
 
-            def failing_production(rel, cache=None):
+            def failing_production(rel):
                 events.append("production_error")
                 requests.append(arrived_req)
                 raise RuntimeError("vm timeout")
@@ -752,6 +744,249 @@ class Fallback(unittest.TestCase):
             a.MANAGED.update(saved_managed)
             a.NATIVE.clear()
             a.NATIVE.update(saved_native)
+
+    def test_main_cycle_calls_unchanged_production_and_native_without_new_parameters(self):
+        import base64
+        import inspect
+        import pathlib
+        import tempfile
+        from unittest.mock import patch
+        import native
+        import production
+
+        # Verify sensitive CI control modules retain their base signatures without new parameters.
+        self.assertEqual(
+            list(inspect.signature(production.process).parameters),
+            ["q", "home", "api", "billing", "live", "run_vm", "finish"],
+        )
+        self.assertEqual(
+            list(inspect.signature(native.decision).parameters),
+            ["q", "get", "labeled", "rejected"],
+        )
+
+        # Production release fixture (unchanged production.process -> "submitted").
+        prod_q = dict(
+            repo=production.REPO,
+            pr=353,
+            branch="release/nightly",
+            merge="a" * 40,
+            sha="b" * 40,
+            main="c" * 40,
+            version="nightly",
+        )
+        prod_repo_info = dict(full_name=production.REPO, private=True)
+        prod_pr = dict(
+            number=353,
+            state="closed",
+            merged=True,
+            merge_commit_sha="a" * 40,
+            base=dict(repo=prod_repo_info, ref="main"),
+            head=dict(repo=prod_repo_info, sha="b" * 40, ref="release/nightly"),
+        )
+        prod_main = dict(sha="a" * 40, parents=[dict(sha="c" * 40), dict(sha="b" * 40)])
+        prod_data = {
+            "/pulls/353": prod_pr,
+            "/branches/main": {"commit": prod_main},
+        }
+        prod_runs = []
+        prod_job_id = 0
+        for n, path in enumerate(production.JOBS, 1):
+            actor = {"login": "franprince"}
+            prod_runs.append(
+                dict(
+                    id=n,
+                    run_attempt=2,
+                    status="completed",
+                    conclusion="failure",
+                    actor=actor,
+                    triggering_actor=actor,
+                    head_repository=prod_repo_info,
+                    path=path,
+                    head_branch="main",
+                    head_sha="a" * 40,
+                    event="push",
+                )
+            )
+            wf_jobs = []
+            for name in production.JOBS[path]:
+                prod_job_id += 1
+                wf_jobs.append(
+                    dict(
+                        id=prod_job_id,
+                        run_id=n,
+                        run_attempt=2,
+                        head_sha="a" * 40,
+                        name=name,
+                        runner_id=0,
+                        runner_name="",
+                        labels=["ubuntu-latest"],
+                        steps=[],
+                        conclusion="failure",
+                    )
+                )
+                prod_data["/check-runs/%d/annotations" % prod_job_id] = [
+                    dict(annotation_level="failure", message=a.BILLING)
+                ]
+            prod_data["/actions/runs/%d/attempts/2/jobs?per_page=100" % n] = dict(
+                total_count=len(wf_jobs), jobs=wf_jobs
+            )
+        prod_data["/actions/runs?event=push&head_sha=" + "a" * 40 + "&per_page=100"] = dict(
+            total_count=2, workflow_runs=prod_runs
+        )
+
+        # Native custom fallback fixture (unchanged native.decision -> "label").
+        native_repo = "franprince/native-demo"
+        native_base, native_head = "1" * 40, "2" * 40
+        native_source = (
+            b"name: Unit\non:\n  pull_request:\n    branches: [develop]\n"
+            b"permissions:\n  contents: read\njobs:\n  checks:\n"
+            b"    name: Custom lint\n    runs-on: ubuntu-latest\n    steps:\n      - run: make lint\n"
+        )
+        adapted_wf = native.adapt(native_source)[0]
+        wf_path = ".github/workflows/unit.yml"
+        native_repo_info = dict(
+            full_name=native_repo,
+            private=True,
+            fork=False,
+            archived=False,
+            disabled=False,
+            default_branch="develop",
+        )
+        native_pr = dict(
+            number=16,
+            state="open",
+            draft=False,
+            merged=False,
+            mergeable=True,
+            mergeable_state="clean",
+            auto_merge=None,
+            requested_reviewers=[],
+            requested_teams=[],
+            labels=[dict(name="stitch-ci")],
+            user=dict(login=a.OWNER),
+            base=dict(ref="develop", repo=native_repo_info, sha=native_base),
+            head=dict(ref="stitch/native-check", repo=native_repo_info, sha=native_head),
+        )
+        native_run = dict(
+            id=500,
+            run_attempt=1,
+            status="completed",
+            conclusion="failure",
+            event="pull_request",
+            path=wf_path,
+            head_sha=native_head,
+            head_branch="stitch/native-check",
+            head_repository=native_repo_info,
+            pull_requests=[native_pr],
+            actor=dict(login=a.OWNER),
+        )
+        native_job = dict(
+            id=600,
+            run_id=500,
+            run_attempt=1,
+            head_sha=native_head,
+            name="Custom lint",
+            runner_id=0,
+            runner_name="",
+            labels=["ubuntu-latest"],
+            steps=[],
+            status="completed",
+            conclusion="failure",
+        )
+        native_flow = dict(
+            workflow=wf_path,
+            run=500,
+            attempt=1,
+            checkIds=[600],
+            jobs=["Custom lint"],
+        )
+        native_q = dict(
+            repo=native_repo,
+            pr=16,
+            branch="stitch/native-check",
+            base=native_base,
+            head=native_head,
+            loop=True,
+            custom=[native_flow],
+            **native_flow,
+        )
+        wf_blob = dict(
+            type="file",
+            sha="wf-blob-sha",
+            encoding="base64",
+            content=base64.b64encode(adapted_wf).decode(),
+        )
+        native_data = {
+            "": native_repo_info,
+            "/pulls/16": native_pr,
+            "/branches/develop": dict(commit=dict(sha=native_base)),
+            "/git/trees/" + native_base + "?recursive=1": dict(
+                tree=[dict(path=wf_path, type="blob", mode="100644", size=len(adapted_wf), sha="wf-blob-sha")],
+                truncated=False,
+            ),
+            "/contents/.github/workflows?ref=" + native_base: [dict(path=wf_path, type="file", sha="wf-blob-sha")],
+            "/contents/.github/workflows?ref=" + native_head: [dict(path=wf_path, type="file", sha="wf-blob-sha")],
+            "/contents/" + wf_path + "?ref=" + native_base: wf_blob,
+            "/contents/" + wf_path + "?ref=" + native_head: wf_blob,
+            "/actions/runs?event=pull_request&head_sha=" + native_head + "&per_page=100": dict(
+                total_count=1, workflow_runs=[native_run]
+            ),
+            "/actions/runs/500/attempts/1/jobs?per_page=100": dict(total_count=1, jobs=[native_job]),
+            "/check-runs/600/annotations": [dict(annotation_level="failure", message=a.BILLING)],
+            "/labels?per_page=100": [dict(name=a.LABEL)],
+        }
+
+        writes = []
+        ssh_calls = []
+
+        def fake_api(repo, path="", data=None, method="GET"):
+            if method != "GET":
+                writes.append((repo, method, path))
+                return {}
+            if repo == production.REPO:
+                if path.startswith("/git/matching-refs/"):
+                    return []
+                return prod_data[path]
+            if repo == native_repo:
+                return native_data[path]
+            raise AssertionError("unexpected repo: " + repo)
+
+        def fake_queue(managed=False, completion=None, ack=None, snapshot=False):
+            ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+            return {
+                "projects": [],
+                "fallback": [native_repo],
+                "production": prod_q,
+                "loopChecks": [],
+                "requests": [native_q],
+            }
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
+                a, "queue", fake_queue
+            ), patch.object(a, "api", fake_api), patch.object(
+                production, "prepare", return_value="d" * 40
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertIn((production.REPO, "POST", "/git/refs"), writes)
+            self.assertIn((native_repo, "POST", "/issues/16/labels"), writes)
+            snapshot_calls = [c for c in ssh_calls if c["snapshot"]]
+            self.assertEqual(len(snapshot_calls), 3)
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
 
 
 

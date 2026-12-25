@@ -49,20 +49,13 @@ async function sourceBranch(api: API, q: Request) {
   validate(runs.length === 2);
   const key: number[] = [];
   let refused = false;
-  const matched = [store, smoke].map((path) => {
+  for (const path of [store, smoke]) {
     const run = runs.find((r: { path: string }) => r.path === path);
     validate(run);
     key.push(run.id, run.run_attempt);
-    return { path, run };
-  });
-  const jobLists = await Promise.all(
-    matched.map(({ run }) =>
-      api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100"),
-    ),
-  );
-  for (let i = 0; i < matched.length; i++) {
-    const { path, run } = matched[i];
-    const jobs = jobLists[i];
+    const jobs = await api(
+      "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
+    );
     const required = path === store ? checks[repo] : [smokeName];
     validate(jobs.total_count === required.length && jobs.jobs.length === required.length);
     if (run.conclusion === "success") {
@@ -177,12 +170,7 @@ export async function complete(
   const x = r.listRecentPerRepo([repo], 1)[0];
   validate(x?.merge === merge && x.version === q.version && x.state === "failed");
   const original = JSON.stringify(x);
-  const [pr, branch, source, jobs] = await Promise.all([
-    api("pulls/" + q.pr),
-    sourceBranch(api, q),
-    api("contents/" + store + "?ref=" + head),
-    api("actions/runs/" + id + "/attempts/1/jobs?per_page=100"),
-  ]);
+  const pr = await api("pulls/" + q.pr);
   validate(
     samePull(x, pr) &&
       pr.merged === true &&
@@ -191,12 +179,8 @@ export async function complete(
       pr.base.repo.private === true &&
       pr.head.repo.private === true,
   );
-  validate(
-    approvedWorkflow(Buffer.from(source.content, "base64").toString(), branch, merge, q.main),
-  );
-  validate(jobs.total_count === names.length);
-  verifyJobs(jobs.jobs, id, head);
-  const [runs, ref] = await Promise.all([pushRuns(api, head, branch), api("branches/" + branch)]);
+  const branch = await sourceBranch(api, q);
+  const runs = await pushRuns(api, head, branch);
   const run = runs[0];
   validate(
     runs.length === 1 &&
@@ -205,11 +189,19 @@ export async function complete(
       run.path === store &&
       run.conclusion === "success",
   );
+  const ref = await api("branches/" + branch);
   validate(
     ref.commit.sha === head &&
       ref.commit.parents.length === 1 &&
       ref.commit.parents[0].sha === merge,
   );
+  const source = await api("contents/" + store + "?ref=" + head);
+  validate(
+    approvedWorkflow(Buffer.from(source.content, "base64").toString(), branch, merge, q.main),
+  );
+  const jobs = await api("actions/runs/" + id + "/attempts/1/jobs?per_page=100");
+  validate(jobs.total_count === names.length);
+  verifyJobs(jobs.jobs, id, head);
   // A hosted retry during verification invalidates the old pair of attempts.
   validate((await sourceBranch(api, q)) === branch);
   const main = (await api("branches/main")).commit;

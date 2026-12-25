@@ -4,7 +4,6 @@ Only edit known YAML nodes. Never execute, template or check out a project on th
 """
 
 import base64
-import concurrent.futures
 import copy
 import itertools
 import json
@@ -204,59 +203,29 @@ def adapt(raw):
     return text.encode(), sorted(required), sorted(ignored)
 
 
-MAX_WORKERS = 6
-
-
-def _map_concurrent(fn, items, max_workers=MAX_WORKERS):
-    items = list(items)
-    if len(items) <= 1:
-        return [fn(item) for item in items]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
-        return list(pool.map(fn, items))
-
-
-def _norm_tree_type(entry):
-    if entry["type"] == "blob":
-        return "symlink" if entry.get("mode") == "120000" else "file"
-    if entry["type"] == "tree":
-        return "dir"
-    return entry["type"]
-
-
-def _norm_contents_type(entry):
-    return "file" if entry["type"] in ("file", "blob") else entry["type"]
-
-
 def file_at(get, path, ref):
     f = get("/contents/" + path + "?ref=" + ref)
     check(f["type"] == "file" and f["encoding"] == "base64" and f["sha"])
     return f["sha"], base64.b64decode(f["content"])
 
 
-def _plan(get, base):
+def plan(get, base):
     tree = get("/git/trees/" + base + "?recursive=1")
     check(tree["truncated"] is False)
-    base_workflows = []
-    candidates = []
+    routes, changes = {}, {}
     for entry in tree["tree"]:
         path = entry["path"]
-        if path.startswith(".github/workflows/") and "/" not in path[len(".github/workflows/"):]:
-            base_workflows.append((path, _norm_tree_type(entry), entry["sha"]))
         if not path.startswith(".github/workflows/") or not path.endswith((".yml", ".yaml")):
             continue
         if path == WORKFLOW:
-            return {}, {}, {}, []
+            return {}, {}
         check(
             PATH.fullmatch(path)
             and entry["type"] == "blob"
             and entry["mode"] == "100644"
             and 0 < entry["size"] <= 128000
         )
-        candidates.append(entry)
-    fetched = _map_concurrent(lambda e: file_at(get, e["path"], base), candidates)
-    routes, changes, sources = {}, {}, {}
-    for entry, (sha, source) in zip(candidates, fetched):
-        path = entry["path"]
+        sha, source = file_at(get, path, base)
         check(sha == entry["sha"])
         result = adapt(source)
         if result:
@@ -267,15 +236,9 @@ def _plan(get, base):
                 if j.get("needs") and not j.get("strategy", {}).get("matrix")
             }
             routes[path] = (required, ignored, downstream)
-            sources[path] = source
             if source != updated:
                 changes[path] = updated
     check(len(routes) <= 12)
-    return routes, changes, sources, sorted(base_workflows)
-
-
-def plan(get, base):
-    routes, changes, _, _ = _plan(get, base)
     return routes, changes
 
 
@@ -346,95 +309,51 @@ def grouped(q, get, routes):
     return {path: sorted(rows, key=lambda r: r["id"]) for path, rows in groups.items()}
 
 
-def decision(q, get, labeled, rejected, verified=None):
+def decision(q, get, labeled, rejected):
     """One label fans out to all workflows. Validate all originals before releasing any VM."""
-    routes, changes, sources, base_workflows = _plan(get, q["base"])
+    routes, changes = plan(get, q["base"])
     check(routes and bool(changes) == bool(q.get("setup")))
-    flows = {f["workflow"]: f for f in q["custom"]}
-    check(len(flows) == len(q["custom"]) and routes.keys() == flows.keys())
-    for path, contract in routes.items():
-        check(sorted(flows[path]["jobs"]) == contract[0])
-
-    # Fetch runs, head directory listing (when not setup), and all head workflow files concurrently.
-    tasks = [("runs", None)]
-    if not q.get("setup"):
-        tasks.append(("head_dir", None))
-    for path in routes:
-        tasks.append(("head_file", path))
-
-    def run_task(task):
-        kind, path = task
-        if kind == "runs":
-            return grouped(q, get, routes)
-        if kind == "head_dir":
-            entries = get("/contents/.github/workflows?ref=" + q["head"])
-            check(isinstance(entries, list) and 0 < len(entries) < 1000)
-            return sorted((f["path"], _norm_contents_type(f), f["sha"]) for f in entries)
-        return file_at(get, path, q["head"])[1]
-
-    results = dict(zip(tasks, _map_concurrent(run_task, tasks)))
-    groups = results[("runs", None)]
     if not q.get("setup"):
         # A sibling workflow must not be able to claim this registration.
-        check(0 < len(base_workflows) < 1000 and base_workflows == results[("head_dir", None)])
+        def workflows_at(sha):
+            entries = get("/contents/.github/workflows?ref=" + sha)
+            check(isinstance(entries, list) and 0 < len(entries) < 1000)
+            return sorted((f["path"], f["type"], f["sha"]) for f in entries)
 
-    originals = {}
-    retry_tasks = []
-    for path in routes:
-        expected = changes[path] if path in changes else sources[path]
-        check(results[("head_file", path)] == expected)
-        if verified is not None:
-            verified[path] = expected
-        rows = groups[path]
-        original = next((r for r in rows if r["id"] == flows[path]["run"]), None)
-        check(original and (not q.get("setup") or original["actor"]["login"] == OWNER))
-        originals[path] = original
-        latest = rows[-1]
-        if latest != original:
-            check(labeled and latest["run_attempt"] == 1 and latest["actor"]["login"] == OWNER)
-            if latest["status"] == "completed":
-                check(latest["conclusion"] in ("failure", "success"))
-            else:
-                check(latest["status"] in ("queued", "pending", "waiting", "in_progress", "requested"))
-                retry_tasks.append(("retry_jobs", path, latest))
-
-    job_tasks = [("orig_jobs", path, originals[path]) for path in routes] + retry_tasks
-
-    def fetch_jobs(task):
-        kind, _, run = task
-        if kind == "orig_jobs":
-            return jobs_for(get, run)
-        result = get("/actions/runs/%d/jobs?per_page=100" % run["id"])
-        check(result["total_count"] == len(result["jobs"]))
-        return result["jobs"]
-
-    job_results = {(t[0], t[1]): res for t, res in zip(job_tasks, _map_concurrent(fetch_jobs, job_tasks))}
-
-    reject_checks = []
+        check(workflows_at(q["base"]) == workflows_at(q["head"]))
+    flows = {f["workflow"]: f for f in q["custom"]}
+    check(len(flows) == len(q["custom"]) and routes.keys() == flows.keys())
+    groups = grouped(q, get, routes)
+    retried = False
+    target = None
     for path, contract in routes.items():
-        original = originals[path]
-        jobs = required_jobs(original, job_results[("orig_jobs", path)], contract)
+        flow = flows[path]
+        check(sorted(flow["jobs"]) == contract[0])
+        _, candidate = file_at(get, path, q["head"])
+        expected = changes[path] if path in changes else file_at(get, path, q["base"])[1]
+        check(candidate == expected)
+        rows = groups[path]
+        original = next((r for r in rows if r["id"] == flow["run"]), None)
+        check(original and (not q.get("setup") or original["actor"]["login"] == OWNER))
+        jobs = required_jobs(original, jobs_for(get, original), contract)
         check(all(j["status"] == "completed" for j in jobs))
         # A prerequisite refused before execution can leave downstream jobs
         # skipped. All jobs remain mandatory on the retry.
         attempted = [j for j in jobs if not (j["conclusion"] == "skipped" and j["name"] in contract[2])]
-        reject_checks.append(({**q, **flows[path], "jobs": [j["name"] for j in attempted]}, original, attempted))
-
-    # Iterate workflows serially so rejected()'s internal annotation pool never nests beyond MAX_WORKERS.
-    for args in reject_checks:
-        check(rejected(args[0], args[1], args[2], get))
-
-    retried = False
-    target = None
-    for path, contract in routes.items():
-        latest = groups[path][-1]
-        if latest == originals[path]:
+        check(rejected({**q, **flow, "jobs": [j["name"] for j in attempted]}, original, attempted, get))
+        latest = rows[-1]
+        if latest == original:
             continue
         retried = True
-        if latest["status"] == "completed":
-            continue
+        check(labeled and latest["run_attempt"] == 1 and latest["actor"]["login"] == OWNER)
         label = "stitch-pc-%d" % latest["id"]
-        queued = required_jobs(latest, job_results[("retry_jobs", path)], contract, pending=True)
+        if latest["status"] == "completed":
+            check(latest["conclusion"] in ("failure", "success"))
+            continue
+        check(latest["status"] in ("queued", "pending", "waiting", "in_progress", "requested"))
+        result = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
+        check(result["total_count"] == len(result["jobs"]))
+        queued = required_jobs(latest, result["jobs"], contract, pending=True)
         check(all(j["labels"] == [label] for j in queued))
         if not target and any(j["status"] == "queued" for j in queued):
             target = label

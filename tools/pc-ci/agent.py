@@ -1,6 +1,5 @@
 """Host-side dispatcher. No checkout, shell commands from PRs, or credentials in the guest."""
 import base64
-import concurrent.futures
 import hashlib
 import json
 import os
@@ -27,15 +26,6 @@ NATIVE = set()
 BILLING = ("The job was not started because recent account payments have failed "
            "or your spending limit needs to be increased.")
 STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"}
-MAX_WORKERS = 6
-
-
-def map_concurrent(fn, items, max_workers=MAX_WORKERS):
-    items = list(items)
-    if len(items) <= 1:
-        return [fn(item) for item in items]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
-        return list(pool.map(fn, items))
 
 
 def target_base(q):
@@ -96,7 +86,7 @@ def target_base(q):
     return None
 
 
-def trusted_release(q, get, verified=None):
+def trusted_release(q, get):
     # During rollout main still has the old workflow. Require the exact
     # reviewed workflow on the pinned develop commit and the release head.
     if get("/branches/develop")["commit"]["sha"] != q["releaseDevelop"]:
@@ -104,24 +94,18 @@ def trusted_release(q, get, verified=None):
     path = "/contents/" + q["workflow"] + "?ref="
     source = get(path + q["releaseDevelop"])
     candidate = get(path + q["head"])
-    raw = base64.b64decode(source["content"])
-    ok = (source["sha"] == candidate["sha"]
-          and b"github.base_ref == 'main' && startsWith(github.head_ref, 'release/')" in raw)
-    if ok and verified is not None:
-        verified[q["workflow"]] = raw
-    return ok
+    return (source["sha"] == candidate["sha"]
+            and b"github.base_ref == 'main' && startsWith(github.head_ref, 'release/')" in
+            base64.b64decode(source["content"]))
 
 
-def trusted_dependency(q, get, verified=None):
+def trusted_dependency(q, get):
     path = "/contents/" + q["workflow"] + "?ref="
     source = get(path + q["base"])
     candidate = get(path + q["head"])
-    raw = base64.b64decode(source["content"])
-    ok = (source["sha"] == candidate["sha"]
-          and b"github.event.pull_request.user.id == 49699333" in raw)
-    if ok and verified is not None:
-        verified[q["workflow"]] = raw
-    return ok
+    return (source["sha"] == candidate["sha"]
+            and b"github.event.pull_request.user.id == 49699333" in
+            base64.b64decode(source["content"]))
 
 
 def queue(managed=False, completion=None, ack=None, snapshot=False):
@@ -194,7 +178,7 @@ def api(repo, path="", data=None, method="GET"):
     args = ["gh", "api", "--hostname", "github.com", "-X", method, "repos/" + repo + path]
     if data is not None:
         args.extend(["--input", "-"])
-    result = subprocess.run(args, input=json.dumps(data).encode() if data is not None else None,
+    result = subprocess.run(args, input=json.dumps(data).encode() if data else None,
                             capture_output=True, timeout=35, check=False)
     if result.returncode:
         # Never log response bodies or the encoded runner config.
@@ -249,16 +233,14 @@ def rejected(q, run, jobs, get):
         if (job["conclusion"] != "failure" or job["runner_id"] != 0 or job["runner_name"]
                 or job["steps"] != [] or job["labels"] not in (["ubuntu-latest"], ["ubuntu-24.04"])):
             return False
-        ids.append(job["id"])
-    if not ids or sorted(ids) != sorted(q["checkIds"]) or sorted(seen) != sorted(q["jobs"]):
-        return False
-    for notes in map_concurrent(lambda jid: get("/check-runs/%d/annotations" % jid), ids):
+        notes = get("/check-runs/%d/annotations" % job["id"])
         if len(notes) != 1 or notes[0]["annotation_level"] != "failure" or not notes[0]["message"].startswith(BILLING):
             return False
-    return True
+        ids.append(job["id"])
+    return bool(ids) and sorted(ids) == sorted(q["checkIds"]) and sorted(seen) == sorted(q["jobs"])
 
 
-def decide(q, get, verified=None):
+def decide(q, get):
     repo = q["repo"]
     base = target_base(q)
     if not base or (base == "develop" and not q.get("dependabot") and not q.get("setup") and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
@@ -274,7 +256,7 @@ def decide(q, get, verified=None):
         if any(q[k] != v for k,v in q["custom"][0].items()):
             return
         try:
-            return native.decision(q, get, LABEL in {x["name"] for x in pr["labels"]}, rejected, verified=verified)
+            return native.decision(q, get, LABEL in {x["name"] for x in pr["labels"]}, rejected)
         except (KeyError, ValueError, TypeError, IndexError):
             return
     query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
@@ -303,11 +285,9 @@ def decide(q, get, verified=None):
                 return
         elif get(path + q["base"])["sha"] != candidate["sha"]:
             return
-        if verified is not None:
-            verified[WORKFLOW] = content
-    elif q.get("dependabot") and not trusted_dependency(q, get, verified):
+    elif q.get("dependabot") and not trusted_dependency(q, get):
         return
-    if base == "main" and (original["actor"]["login"] != OWNER or not trusted_release(q, get, verified)):
+    if base == "main" and (original["actor"]["login"] != OWNER or not trusted_release(q, get)):
         return
     jobs = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (q["run"], q["attempt"]))
     if len(jobs["jobs"]) != jobs["total_count"] or not rejected(q, original, jobs["jobs"], get):
@@ -386,8 +366,7 @@ def process(q, eligible=None):
     repo = q["repo"]
     if q.get("setup") and not eligible:
         return False
-    verified = {}
-    action = decide(q, lambda path: api(repo, path), verified=verified)
+    action = decide(q, lambda path: api(repo, path))
     if not action:
         return False
     if action == "label":
@@ -395,11 +374,8 @@ def process(q, eligible=None):
         receipt = sent / ("%d-%d" % (q["run"], q["attempt"]))
         if receipt.exists():
             return False
-        raw = verified.get(q["workflow"])
-        if raw is None:
-            content = api(repo, "/contents/" + q["workflow"] + "?ref=" + (q["head"] if q.get("setup") else q.get("releaseDevelop", q["base"])))
-            raw = base64.b64decode(content["content"])
-        if b"format('stitch-pc-{0}', github.run_id)" not in raw:
+        content = api(repo, "/contents/" + q["workflow"] + "?ref=" + (q["head"] if q.get("setup") else q.get("releaseDevelop", q["base"])))
+        if b"format('stitch-pc-{0}', github.run_id)" not in base64.b64decode(content["content"]):
             return False
         labels = api(repo, "/labels?per_page=100")
         if not any(label["name"] == LABEL for label in labels):
@@ -427,11 +403,10 @@ def process(q, eligible=None):
     return True
 
 
-def production_step(q, cache=None):
+def production_step(q):
     return production.process(q, HOME, api, BILLING,
                               lambda: queue(managed=True).get("production"), run_vm,
-                              lambda request, head, run: queue(completion=(request["merge"], head, run)),
-                              cache=cache)
+                              lambda request, head, run: queue(completion=(request["merge"], head, run)))
 
 
 def postmerge_step(schedule):
@@ -575,7 +550,6 @@ def process_loop(request):
 def main():
     next_check = {}
     merged = {}
-    production_cache = {}
     while True:
         delay = 60
         try:
@@ -596,9 +570,7 @@ def main():
                 next_check["production"] = time.monotonic() + 900
                 stale = True
                 try:
-                    if release.get("merge") not in production_cache:
-                        production_cache.clear()
-                    result = production_step(release, cache=production_cache)
+                    result = production_step(release)
                     print("Asaichi production", release["pr"], result, flush=True)
                     next_check["production"] = time.monotonic() + 5
                     delay = 8
