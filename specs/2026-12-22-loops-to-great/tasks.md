@@ -55,3 +55,4 @@
 
 - [x] 29. Verify base-only refresh scheduling, restart behavior and material changes in `src/loop-cycle.test.ts`.
 - [x] 30. Verify that a second timeout waits for evidence and a failed replacement preserves the CI retry in `src/loop-cycle.test.ts` and `src/worker.test.ts`.
+- [x] 31. Verify that a refreshed PR holds its `develop` tip until the tip moves or the hold expires in `src/orchestrator-reviews.test.ts`.

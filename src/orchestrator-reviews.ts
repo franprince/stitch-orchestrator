@@ -61,6 +61,9 @@ export function loopCandidate(row: Row) {
 type AutomaticMerge = { base: string; digest: string; branch: string };
 type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 
+// How long one refreshed PR keeps the current develop tip to itself.
+export const refreshHold = 3600000;
+
 function feedbackBlocked(feedback: Feedback) {
   return (
     feedback.requested ||
@@ -271,10 +274,15 @@ export class OrchestratorReviews {
   private async refresh(api: API, row: Row, base: string, current: () => boolean) {
     const { num, sha } = row;
     // Do not churn through a queue of updates while GitHub syncs a new head.
+    // The up-to-date rule lets one PR merge per develop tip. A second head
+    // refreshed onto the same tip would need another update, review and CI.
+    const now = Date.now();
     if (
       this.db
-        .query("SELECT 1 FROM orchestrator_refreshes WHERE requested>? LIMIT 1")
-        .get(Date.now() - 300000)
+        .query(
+          "SELECT 1 FROM orchestrator_refreshes WHERE requested>? OR (base=? AND requested>?) LIMIT 1",
+        )
+        .get(now - 300000, base, now - refreshHold)
     )
       return "refreshing";
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
