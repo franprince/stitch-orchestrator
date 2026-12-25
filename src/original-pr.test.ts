@@ -1319,6 +1319,44 @@ test("stale heads, external failures, skipped jobs and new feedback prevent merg
   }
 });
 
+test("an original CI retry waiting for Loop admission leaves the next approved PR runnable", async () => {
+  const s = sandbox(true);
+  await s.step();
+  await s.step();
+  s.runs.push(s.run(11, "failure"));
+  const failed = await s.step(false);
+  expect(failed.state).toBe("retryQueued");
+  const sibling = {
+    ...s.pr,
+    number: 24,
+    created_at: "2026-01-01T00:00:00Z",
+    head: { ...s.pr.head, ref: "stitch/other", sha: sha("7") },
+  };
+  const api: API = async (path, method, data) => {
+    if (path.startsWith("pulls?state=open")) return [s.pr, sibling];
+    if (path === "pulls/24") return sibling;
+    if (path.startsWith("pulls/24/files?")) return s.api(path.replace("24", "23"));
+    if (path.startsWith("actions/runs?") && path.includes(sibling.head.sha))
+      return { workflow_runs: [] };
+    return s.api(path, method, data);
+  };
+  const worker = new ApprovedWorker(s.boot().q, () => api, fetch, {
+    NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_test",
+    NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "test",
+  });
+  const launches: number[][] = [];
+  worker.launch = async (plan) => {
+    launches.push(plan.items.map((item) => item.pr));
+  };
+  worker.loopAdmission = (_r, num) => num === 24;
+  await worker.tick([repo]);
+  expect(launches).toEqual([[24]]);
+  expect(worker.findById(failed.id)).toEqual(failed);
+  worker.loopAdmission = () => true;
+  await worker.tick([repo]);
+  expect(launches).toEqual([[24], [23]]);
+});
+
 test("a failed direct run sends the current corrected SHA to Opus and repeats CI on the same PR", async () => {
   const s = sandbox(true);
   await s.step();

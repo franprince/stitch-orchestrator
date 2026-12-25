@@ -1223,7 +1223,7 @@ export class Worker {
     return { rows, integrating };
   }
   private offset = new Map<Repo, number>();
-  async plan(r: Repo, fresh = true) {
+  async plan(r: Repo, fresh = true, excluded?: Set<number>) {
     this.q.db.run(
       `DELETE FROM pr_eligibility WHERE updated < ? AND NOT EXISTS (
       SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
@@ -1253,7 +1253,7 @@ export class Worker {
         );
       return;
     }
-    return this.fillPlan(r, api, rows);
+    return this.fillPlan(r, api, rows, undefined, excluded);
   }
 
   // Consult only the most recent attempt for the exact revision. A changed
@@ -3480,6 +3480,8 @@ export class Worker {
         items = [source.item];
         const failure = await sourceCI(api, b.repo, source.item, b.direct.branch);
         if (!failure || failure === "waiting") return;
+        if (!b.manual && this.loopAdmission?.(b.repo, b.pr!, b.head!, b.base_sha) === false)
+          return "waitingForLoop" as const;
         inputs.failures.push(failure);
       }
       await this.launch(
@@ -4127,10 +4129,20 @@ export class Worker {
     if (this.notes.delete(r)) this._planningRevision++;
     if (this.projectCIWait(r)) return this.continueScope(r, participants);
     const pending = this.findPending(r);
-    if (pending?.state === "retryQueued" && pending.pr)
-      return await this.step(pending, true, participants);
-    if (!pending) {
-      const plan = await this.nextPlan(r);
+    if (!pending || (pending.state === "retryQueued" && pending.pr)) {
+      let plan: Plan | undefined;
+      if (pending) {
+        if ((await this.step(pending, true, participants)) !== "waitingForLoop") return;
+        // A corrected original head can be a new queue entry. Reserve the
+        // entire PR until its retry is replaced, even across worker restarts.
+        if (this.requests.pending(r).length) return;
+        const reserved = this.queryByRepos([r], `json_extract(data, '$.state') IN (${pendingSql})`);
+        plan = await this.plan(
+          r,
+          false,
+          new Set(reserved.flatMap((b) => b.items.map((i) => i.pr))),
+        );
+      } else plan = await this.nextPlan(r);
       if (!plan) return;
       // A request may arrive while the ordinary planner is reading GitHub.
       if (
