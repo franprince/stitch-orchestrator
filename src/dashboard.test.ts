@@ -4265,10 +4265,17 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
     expect(collectNodes(loops, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(symbol);
     expect(collectText(board)).toContain(isPaused ? "Ver pausas" : "Error de GitHub");
   }
-  for (const [progress, message, isPaused] of [
-    [{ at: at - 370000, goals: 3, optimal: 1, blocked: 1 }, "Sin actualizar", false],
-    [{ at, failed: true, goals: 3, optimal: 1, blocked: 1 }, "Error de Stitch", false],
-    [{ at, goals: 3, optimal: 1, blocked: 1 }, "En pausa", true],
+  for (const [progress, message, isPaused, expectAge] of [
+    [{ at: at - 370000, goals: 3, optimal: 1, blocked: 1 }, "Sin actualizar", false, true],
+    [{ at, failed: true, goals: 3, optimal: 1, blocked: 1 }, "Error de Stitch", false, false],
+    [
+      { at: at - 370000, failed: true, goals: 3, optimal: 1, blocked: 1, active: 1 },
+      "Error de Stitch",
+      false,
+      true,
+    ],
+    [{ at, goals: 3, optimal: 1, blocked: 1 }, "En pausa", true, false],
+    [{ at: at - 370000, goals: 3, optimal: 1, blocked: 1, active: 1 }, "En pausa", true, true],
   ] as const) {
     const base = sampleSnapshot();
     const h = createPanelHarness(
@@ -4303,13 +4310,16 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
     expect(collectText(loops)).toContain("1 bloqueado");
     expect(loops.getAttribute("aria-label")).toContain("Óptimos 1/3");
     expect(loops.getAttribute("aria-label")).toContain(message);
-    if (message === "Sin actualizar") {
-      expect(collectText(loops)).toContain("hace 6 min");
-      expect(loops.getAttribute("aria-label")).toContain("hace 6 min");
-    }
     expect(collectNodes(loops, (n) => n.getAttribute?.("class") === "goal-ring")).toHaveLength(1);
     const warningNode = collectNodes(loops, (n) => n.className === "board-warning")[0];
     expect(collectText(warningNode)).toContain(message);
+    if (expectAge) {
+      expect(collectText(warningNode)).toContain("hace 6 min");
+      expect(loops.getAttribute("aria-label")).toContain("hace 6 min");
+    } else {
+      expect(collectText(warningNode)).not.toContain("hace ");
+      expect(loops.getAttribute("aria-label")).not.toContain("hace ");
+    }
     if (isPaused) {
       const work = collectNodes(board, (n) => n.className === "board-work")[0];
       expect(collectText(work)).toContain("Ver pausas");

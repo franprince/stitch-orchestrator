@@ -1545,7 +1545,7 @@ function boardLoops(repo) {
     );
   const { optimal, goals, blocked, errors, active, pending, readOnly } = progress;
   const label = goals ? "Óptimos " + optimal + "/" + goals : "Sin objetivos";
-  const prefix = warning ? [warning, warning === "Sin actualizar" && ago(progress.at)] : [];
+  const prefix = warning ? [warning, stale && ago(progress.at)] : [];
   const detail =
     [
       ...prefix,
