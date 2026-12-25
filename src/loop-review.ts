@@ -16,8 +16,8 @@ import { canAdoptCI, loopFallback, managedWorkflow, trustedCI } from "./managed-
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
-import { inspectionOnly } from "./review-model";
-import { fromGitHub, oid } from "./review-patch";
+import { inspectionOnly, type ReviewInput } from "./review-model";
+import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
 
 export type ReviewConfig = {
   env?: Record<string, string | undefined>;
@@ -131,12 +131,12 @@ export class LoopReview {
       recovery,
       priorRegression,
       claimRefresh,
-      retryBase,
+      admissionOnly,
     }: {
       recovery?: string;
       priorRegression?: Regression;
-      claimRefresh: () => boolean;
-      retryBase?: string;
+      claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
+      admissionOnly?: { base?: string };
     },
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
@@ -241,11 +241,10 @@ export class LoopReview {
     const path = "pulls/" + num;
     const source = await inspectSource(api, repo, num, sha);
     if (
-      !source.item &&
-      retryBase === undefined &&
+      !admissionOnly &&
       routine &&
-      source.status === "sensitive" &&
       row.scope?.status === "sensitive" &&
+      (source.item ? !!source.item.exampleBlobs : source.status === "sensitive") &&
       !inactive &&
       !row.rejected &&
       current() &&
@@ -323,13 +322,51 @@ export class LoopReview {
     if (!baseResult.value) return hold("Falta verificar el historial de develop.");
     if (proposalResult.status === "rejected") throw proposalResult.reason;
     const proposal = proposalResult.value;
+    // Never forward a screened patch, including its context. Only the
+    // submitted change can justify a request to narrow the original PR.
+    if (
+      proposal.files.some((file) => typeof file.patch === "string" && sensitivePatch(file.patch))
+    ) {
+      if (
+        !routine ||
+        admissionOnly ||
+        inactive ||
+        row.rejected ||
+        (requested && requested.state !== "retry") ||
+        feedback.requested ||
+        !current() ||
+        proposal.files.length !== item.paths.length ||
+        new Set(proposal.files.map((f) => f.filename)).size !== item.paths.length ||
+        !proposal.files.every(
+          (f) =>
+            item.paths.includes(f.filename) &&
+            !f.previous_filename &&
+            typeof f.patch === "string" &&
+            ["added", "removed", "modified"].includes(f.status),
+        ) ||
+        !(await verified()) ||
+        !current() ||
+        (await api("branches/develop")).commit.sha !== base ||
+        !current() ||
+        !valid(await api(path)) ||
+        !current()
+      )
+        return hold("Inspección protegida del cambio.");
+      return {
+        action: "repair",
+        note: "El parche contiene texto que podría incluir credenciales. Retirá los datos sensibles y usá datos de prueba sintéticos. Si el texto ya existía, aislá el cambio sin tocarlo. No muestres valores ni alteres las protecciones.",
+        revision: requestKey,
+        verified: true,
+      };
+    }
     const { evidence, sha256 } = prepareReview(proposal);
-    if (retryBase !== undefined && base !== retryBase)
+    if (admissionOnly?.base !== undefined && base !== admissionOnly.base)
       return hold("Cambió la base del reintento de CI.");
     const { context: regression, defect } = await regressionReview(
       proposal.files,
       sha,
       priorRegression,
+      (rejected) => rejectedPythonFiles(api, base, rejected),
     );
     const finding =
       feedback.verdict === "block" ||
@@ -369,7 +406,7 @@ export class LoopReview {
         item,
         base,
         purpose: "review",
-        claimRefresh,
+        claimRefresh: () => claimRefresh(base, item, !!admissionOnly || !!recovery || !!blocked),
         evidence: fingerprint(board.workspace, JSON.stringify(stable), t.assessment),
         legacyEvidence:
           task.summary === undefined
@@ -432,13 +469,13 @@ export class LoopReview {
       return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
     if (
-      retryBase !== undefined &&
+      admissionOnly &&
       (vote.verdict !== "approve" ||
         blocked ||
         repairOnly ||
         (priorRegression && !regression?.checks.length))
     )
-      return hold("El reintento de CI requiere una revisión aprobada del cambio actual.");
+      return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
       if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
         return stale();
