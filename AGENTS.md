@@ -19,6 +19,7 @@ bun --version
 ```
 
 - **Git**: `2.45` or later. `tools/git-diff.ts` passes `--no-lazy-fetch` to isolate reviewed repositories, and older releases reject it, which also fails two tests in `tools/review-local.test.ts`.
+- **Python 3**: `python3` with the standard-library `venv` module and the pinned dependencies in `tools/pc-ci/requirements.txt` (`PyYAML`). Required by `bun run test:pc-ci`.
 
 > Older Bun releases (for example `1.2.x`) do not include `Bun.YAML.parse`, which is required by `src/onboard.test.ts`.
 
@@ -37,7 +38,7 @@ bun run test:pc-ci
 - `bun install --frozen-lockfile --ignore-scripts` verifies that `bun.lock` is in sync with `package.json` and installs locked dependencies (including `typescript` required by `src/equivalence.ts`) without executing lifecycle scripts.
 - `bun run check` runs strict Biome linting, formatting, and assist checks (`biome check --error-on-warnings .`) and exits non-zero on any error or warning.
 - `bun test` runs the full test suite (`package.json` `"test"` script) and must exit with status `0`.
-- `bun run test:pc-ci` runs `python3 -B -m unittest discover -s tools/pc-ci -v` offline to verify the `tools/pc-ci` fallback dispatcher unit tests.
+- `bun run test:pc-ci` runs `python3 -B -m unittest discover -s tools/pc-ci -v` offline to verify the `tools/pc-ci` fallback dispatcher unit tests. If `PyYAML` is not already available in `python3` (or on PEP 668 systems), provision `tools/pc-ci/requirements.txt` in a temporary virtual environment without modifying the repository tree: `PC_CI_VENV="$(mktemp -d)" && python3 -m venv "$PC_CI_VENV" && "$PC_CI_VENV/bin/python" -m pip install -r tools/pc-ci/requirements.txt && PATH="$PC_CI_VENV/bin:$PATH" bun run test:pc-ci && rm -rf "$PC_CI_VENV"`.
 
 ## CI & Deployment Boundaries
 
