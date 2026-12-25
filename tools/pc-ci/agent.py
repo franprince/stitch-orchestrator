@@ -561,13 +561,12 @@ def main():
                 except Exception as exc:
                     print("Production verification deferred", type(exc).__name__, flush=True)
             for check in directory.get("loopChecks", []):
+                stale = True
                 try:
                     if process_loop(check):
                         print("Loop CI", check["repo"], check["pr"], flush=True)
                         delay = 8
-                        stale = True
                 except Exception as exc:
-                    stale = True
                     print("Loop verification deferred", type(exc).__name__, flush=True)
             if pending is None:
                 pending = queue()

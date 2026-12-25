@@ -727,24 +727,35 @@ class Fallback(unittest.TestCase):
             self.assertEqual(events, ["loop_error", ("process", 99), "postmerge"])
             self.assertEqual(len(ssh_calls), 2)
 
-            # 5. No-op Loop check does not trigger an extra snapshot read.
+            # 5. Request arrives during a no-op Loop check: snapshot is still refreshed before setup.
             events.clear()
             ssh_calls.clear()
             requests.clear()
 
+            def noop_loop(chk):
+                events.append("loop_noop")
+                requests.append(arrived_req)
+                return False
+
             with patch.object(a, "queue", loop_queue), patch.object(
-                a, "process_loop", return_value=False
+                a, "process_loop", side_effect=noop_loop
             ), patch.object(
-                a, "reconcile", return_value=None
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
             ), patch.object(
-                a.native, "reconcile", return_value=None
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
             ), patch.object(
-                a, "postmerge_step", return_value=False
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
             ), patch.object(a.time, "sleep", side_effect=StopLoop()):
                 with self.assertRaises(StopLoop):
                     a.main()
 
-            self.assertEqual(ssh_calls, [dict(managed=False, snapshot=True)])
+            self.assertEqual(events, ["loop_noop", ("process", 99), "postmerge"])
+            self.assertEqual(
+                ssh_calls,
+                [dict(managed=False, snapshot=True), dict(managed=False, snapshot=True)],
+            )
         finally:
             a.MANAGED.clear()
             a.MANAGED.update(saved_managed)
