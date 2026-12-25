@@ -1156,6 +1156,167 @@ class Fallback(unittest.TestCase):
             with self.assertRaises(TypeError):
                 a._read_snapshot()
 
+    def test_main_falls_back_to_managed_and_separate_requests_on_snapshot_failure(self):
+        import subprocess
+        from unittest.mock import patch
+
+        managed_repo = "franprince/managed-demo"
+        native_repo = "franprince/native-demo"
+        prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
+        loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
+        queued_req = dict(self.q, repo=managed_repo, pr=99, run=777)
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            # 1. Snapshot and separate requests both fail while managed responds:
+            # production and Loop must still execute, with zero request dispatches.
+            events = []
+            ssh_calls = []
+            prod_calls = []
+            loop_calls = []
+            proc_calls = []
+
+            def failing_requests_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if snapshot:
+                    events.append("snapshot_error")
+                    raise subprocess.CalledProcessError(1, ["ssh"])
+                if managed:
+                    events.append("managed")
+                    return {
+                        "projects": [managed_repo],
+                        "fallback": [managed_repo, native_repo],
+                        "production": prod_release,
+                        "loopChecks": [loop_req],
+                    }
+                events.append("requests_error")
+                raise subprocess.CalledProcessError(1, ["ssh"])
+
+            with patch.object(a, "queue", failing_requests_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: (events.append("production"), prod_calls.append(rel), "waiting")[2]
+            ), patch.object(
+                a, "process_loop", side_effect=lambda chk: (events.append("loop"), loop_calls.append(chk), True)[2]
+            ), patch.object(
+                a, "process", side_effect=lambda req: (events.append("process"), proc_calls.append(req), True)[2]
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(a.MANAGED, {managed_repo})
+            self.assertEqual(a.NATIVE, {managed_repo, native_repo})
+            self.assertEqual(prod_calls, [prod_release])
+            self.assertEqual(loop_calls, [loop_req])
+            self.assertEqual(proc_calls, [])
+            self.assertEqual(
+                events,
+                ["snapshot_error", "managed", "production", "loop", "requests_error"],
+            )
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=False),
+                ],
+            )
+
+            # 2. Snapshot fails while managed and separate requests succeed:
+            # production, Loop, and requests all run in order.
+            events.clear()
+            ssh_calls.clear()
+            prod_calls.clear()
+            loop_calls.clear()
+            proc_calls.clear()
+
+            def split_ok_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if snapshot:
+                    events.append("snapshot_error")
+                    raise subprocess.CalledProcessError(1, ["ssh"])
+                if managed:
+                    events.append("managed")
+                    return {
+                        "projects": [managed_repo],
+                        "fallback": [managed_repo, native_repo],
+                        "production": prod_release,
+                        "loopChecks": [loop_req],
+                    }
+                events.append("requests")
+                return [queued_req]
+
+            with patch.object(a, "queue", split_ok_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: (events.append("production"), prod_calls.append(rel), "waiting")[2]
+            ), patch.object(
+                a, "process_loop", side_effect=lambda chk: (events.append("loop"), loop_calls.append(chk), True)[2]
+            ), patch.object(
+                a, "process", side_effect=lambda req: (events.append("process"), proc_calls.append(req), True)[2]
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(prod_calls, [prod_release])
+            self.assertEqual(loop_calls, [loop_req])
+            self.assertEqual(proc_calls, [queued_req])
+            self.assertEqual(
+                events,
+                ["snapshot_error", "managed", "production", "loop", "requests", "process"],
+            )
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=False),
+                ],
+            )
+
+            # 3. Non-dict managed fallback response fails closed with zero dispatches.
+            events.clear()
+            prod_calls.clear()
+            loop_calls.clear()
+            proc_calls.clear()
+
+            def bad_managed_queue(managed=False, completion=None, ack=None, snapshot=False):
+                if snapshot:
+                    raise subprocess.CalledProcessError(1, ["ssh"])
+                if managed:
+                    return []
+                return [queued_req]
+
+            with patch.object(a, "queue", bad_managed_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: prod_calls.append(rel) or "waiting"
+            ), patch.object(
+                a, "process_loop", side_effect=lambda chk: loop_calls.append(chk) or True
+            ), patch.object(
+                a, "process", side_effect=lambda req: proc_calls.append(req) or True
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(prod_calls, [])
+            self.assertEqual(loop_calls, [])
+            self.assertEqual(proc_calls, [])
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+
 
 
 

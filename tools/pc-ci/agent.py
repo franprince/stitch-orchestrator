@@ -524,8 +524,7 @@ def main():
     while True:
         delay = 60
         try:
-            def refresh():
-                snap = _read_snapshot()
+            def apply_directory(snap):
                 managed_names = projects(snap)
                 MANAGED.clear()
                 MANAGED.update(managed_names)
@@ -533,7 +532,21 @@ def main():
                 NATIVE.update(projects(snap, "fallback"))
                 return snap, managed_names
 
-            directory, names = refresh()
+            def refresh():
+                snap = _read_snapshot()
+                if not isinstance(snap.get("requests"), list):
+                    raise ValueError("Invalid queue snapshot")
+                return apply_directory(snap)
+
+            pending = None
+            try:
+                directory, names = refresh()
+                pending = directory["requests"]
+            except Exception:
+                directory = queue(managed=True)
+                if not isinstance(directory, dict):
+                    raise ValueError("Invalid managed queue response")
+                directory, names = apply_directory(directory)
             release = directory.get("production")
             stale = False
             if release and next_check.get("production", 0) <= time.monotonic():
@@ -556,9 +569,17 @@ def main():
                 except Exception as exc:
                     stale = True
                     print("Loop verification deferred", type(exc).__name__, flush=True)
-            if stale:
-                directory, names = refresh()
-            for q in directory.get("requests", []):
+            if pending is None:
+                pending = queue()
+            elif stale:
+                try:
+                    directory, names = refresh()
+                    pending = directory["requests"]
+                except Exception:
+                    pending = queue()
+            if not isinstance(pending, list):
+                raise ValueError("Invalid requests queue response")
+            for q in pending:
                 try:
                     if process(q):
                         print("Processed", q["repo"], q["pr"], q["run"], flush=True)
