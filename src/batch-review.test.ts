@@ -208,20 +208,21 @@ test("consecutive cycles against unchanged repositories reuse conditional ETag 3
   expect(ifNoneMatchHeaders).toEqual([null, '"pulls-v1"']);
 });
 
-test("finished reviews matching original commit mark done automatically and release slot", async () => {
+test("Codex summary or review never closes a running Claude session or frees its concurrency slot", async () => {
   const repo: Repo = "nihongo-renshuu";
   const sha1 = "a".repeat(40);
   const sha2 = "b".repeat(40);
-  const shaWrong = "f".repeat(40);
   const pull1 = makePull(repo, 1, sha1);
   const pull2 = makePull(repo, 2, sha2);
 
   const q = new Queue();
   let pr1Summary: ReturnType<typeof makeSummary> | undefined;
+  let pr1Reviews: Array<Record<string, unknown>> = [];
 
   const api: API = async (path) => {
     if (path.startsWith("pulls?state=open")) return [pull1, pull2];
     if (path === "issues/1/comments?per_page=100") return pr1Summary ? [pr1Summary] : [];
+    if (path === "pulls/1/reviews?per_page=100") return pr1Reviews;
     return [];
   };
   const request = (async (_url: string, init?: RequestInit) => {
@@ -229,7 +230,7 @@ test("finished reviews matching original commit mark done automatically and rele
     return Response.json({ claude_code_session_id: `session_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  // Cycle 1: concurrency 1 dispatches PR #1 only.
+  // Cycle 1: concurrency 1 dispatches PR #1's Claude session only.
   const c1 = await runBatchReviewCycle({
     q,
     repos: [repo],
@@ -241,8 +242,18 @@ test("finished reviews matching original commit mark done automatically and rele
   expect(c1.dispatched.map((d) => d.num)).toEqual([1]);
   expect(q.inFlightCount()).toBe(1);
 
-  // Cycle 2: a completed review for a DIFFERENT commit SHA must NOT mark PR #1 done.
-  pr1Summary = makeSummary(shaWrong, "completed");
+  // Cycle 2: a completed Codex summary and APPROVED review matching PR #1's exact commit SHA
+  // are from a different reviewer and MUST NOT mark the running Claude session done or dispatch PR #2.
+  pr1Summary = makeSummary(sha1, "completed");
+  pr1Reviews = [
+    {
+      id: 700,
+      commit_id: sha1,
+      user: bot,
+      author_association: "NONE",
+      state: "APPROVED",
+    },
+  ];
   const c2 = await runBatchReviewCycle({
     q,
     repos: [repo],
@@ -253,9 +264,12 @@ test("finished reviews matching original commit mark done automatically and rele
   });
   expect(c2.completed).toHaveLength(0);
   expect(c2.dispatched).toHaveLength(0);
+  expect(q.inFlightCount()).toBe(1);
+  expect(q.list().find((j) => j.num === 1)?.state).toBe("running");
 
-  // Cycle 3: a completed review matching PR #1's exact commit SHA marks it done and dispatches PR #2.
-  pr1Summary = makeSummary(sha1, "completed");
+  // Manual completion (--done) releases the slot so Cycle 3 dispatches PR #2.
+  q.finish(repo, 1, sha1, "done");
+  expect(q.inFlightCount()).toBe(0);
   const c3 = await runBatchReviewCycle({
     q,
     repos: [repo],
@@ -264,7 +278,6 @@ test("finished reviews matching original commit mark done automatically and rele
     credentials: () => ({ id: "trig_test", token: "tok" }),
     request,
   });
-  expect(c3.completed).toEqual([{ repo, num: 1, sha: sha1 }]);
   expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
 });
 

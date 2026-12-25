@@ -1875,7 +1875,9 @@ export class Worker {
             env: this.env,
             beforeSend,
             stopped,
-            save: () => checkpoint("awaiting"),
+            save: () => {
+              if (b.state === "awaiting") checkpoint("awaiting");
+            },
           }))
         ) {
           if (throttledReviews(b) && this.canReplanReview(b)) checkpoint("hold", astraReviewWait);

@@ -322,21 +322,28 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
   if (b.cloud.phase !== "review") throw Error("Envío sin confirmar");
   const limit = createLimiter(inspectConcurrency);
   const api = ctx.api;
-  ctx = { ...ctx, api: (path, method, data) => limit(() => api(path, method, data)) };
+  const rawSave = ctx.save;
+  // A concurrent beforeSend can transition the batch out of awaiting (e.g. to
+  // retryQueued for a CI fix or hold on deadline). Never overwrite that state.
+  const save = () => {
+    if (b.state !== "awaiting") return;
+    rawSave();
+  };
+  ctx = { ...ctx, api: (path, method, data) => limit(() => api(path, method, data)), save };
   let sendingCount = 0;
   let ambiguousFailure = false;
   let aborted = false;
   // A restart after the outbound request but before persisting its receipt must
   // never duplicate a mention, validation or integration.
   const sendJob: SendFn = async (item, fn) => {
-    if (aborted) throw Error("Revisión interrumpida");
+    if (aborted || b.state !== "awaiting") throw Error("Revisión interrumpida");
     try {
       await ctx.beforeSend(item);
     } catch (error) {
       aborted = true;
       throw error;
     }
-    if (aborted || ctx.stopped?.()) throw Error("Revisión interrumpida");
+    if (aborted || b.state !== "awaiting" || ctx.stopped?.()) throw Error("Revisión interrumpida");
     sendingCount++;
     b.cloud.phase = "sending";
     ctx.save();

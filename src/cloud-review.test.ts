@@ -1172,6 +1172,77 @@ test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, 
   }
 });
 
+test("in-flight concurrent send finishing after queuing a CI fix does not overwrite retryQueued with awaiting", async () => {
+  const item1 = {
+    pr: 11,
+    paths: ["src/f11.ts"],
+    head_sha: "11".repeat(20),
+    lines: 2,
+  };
+  const item2 = {
+    pr: 12,
+    paths: ["src/f12.ts"],
+    head_sha: "12".repeat(20),
+    lines: 2,
+  };
+  const s = sandbox([item1, item2]);
+  const baseApi = s.api;
+  let firstSendStarted = false;
+  let onFirstSendStarted!: () => void;
+  const firstSendStartedGate = new Promise<void>((resolve) => {
+    onFirstSendStarted = resolve;
+  });
+  let releaseFirstSend!: () => void;
+  const firstSendGate = new Promise<void>((resolve) => {
+    releaseFirstSend = resolve;
+  });
+  let item2ActionsCalls = 0;
+  let secondBeforeSendQueuedFix = false;
+
+  s.worker.client =
+    () =>
+    async (p, m = "GET", body) => {
+      if (m === "POST" && p === "issues/11/comments") {
+        firstSendStarted = true;
+        onFirstSendStarted();
+        // Hold PR #11's outbound send open until PR #12's concurrent beforeSend queues the CI fix.
+        await firstSendGate;
+        return baseApi(p, m, body);
+      }
+      if (p.startsWith("actions/runs?") && p.includes(item2.head_sha)) {
+        item2ActionsCalls++;
+        // Call 1 is the batch-level beforeSend(); call 2 is item2's concurrent per-PR beforeSend().
+        if (item2ActionsCalls === 2) {
+          await firstSendStartedGate;
+          secondBeforeSendQueuedFix = true;
+          // Release PR #11's in-flight send right after beforeSend(item2) persists retryQueued.
+          setTimeout(() => releaseFirstSend(), 10);
+          return {
+            workflow_runs: [
+              {
+                id: 4321,
+                head_sha: item2.head_sha,
+                head_branch: "stitch/test",
+                path: ".github/workflows/ci.yml",
+                event: "pull_request",
+                status: "completed",
+                conclusion: "failure",
+              },
+            ],
+          };
+        }
+      }
+      return baseApi(p, m, body);
+    };
+
+  await s.start();
+  expect(firstSendStarted).toBeTrue();
+  expect(secondBeforeSendQueuedFix).toBeTrue();
+  expect(s.posts.map((p) => p.p)).toEqual(["issues/11/comments"]);
+  expect(s.current().state).toBe("retryQueued");
+  expect(s.current().message).toBe("Falló el CI de origen. Corrección con Opus en cola.");
+});
+
 test("chunked cloud reads halt remaining chunks on pause and propagate first error in batch order", async () => {
   const batchItems = Array.from({ length: 7 }, (_, idx) => {
     const pr = idx + 1;

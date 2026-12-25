@@ -102,7 +102,9 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   const syncedSet = new Set(syncedRepos);
   const jobs = q.list();
 
-  // 2. Capture one shared feedback snapshot during prefetch for active running jobs and eligible queued jobs.
+  // 2. Capture one shared feedback snapshot during prefetch for eligible queued jobs.
+  // Running jobs are Claude routine sessions whose completion cannot be inferred from Codex
+  // GitHub reviews; they keep their concurrency slot until closed manually (--done).
   const toPrefetch: Job[] = [];
   const seenKeys = new Set<string>();
   const addPrefetch = (job: Job) => {
@@ -114,10 +116,6 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
 
   for (const job of jobs) {
     if (!syncedSet.has(job.repo)) continue;
-    if (job.state === "running") {
-      addPrefetch(job);
-      continue;
-    }
     if (job.state !== "queued") continue;
     const pull = snapshot.pulls.get(pullKey(job.repo, job.num));
     if (!pull || job.active !== 1) {
@@ -149,16 +147,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
     }
   });
 
-  // 3. Reusing the shared snapshot, automatically complete commit-pinned running reviews and free their slots.
-  for (const job of jobs) {
-    if (job.state !== "running" || !syncedSet.has(job.repo)) continue;
-    const fb = snapshot.feedback.get(jobKey(job.repo, job.num, job.sha));
-    if (!fb || fb.verdict === undefined || fb.verdict === "pending") continue;
-    q.finish(job.repo, job.num, job.sha, "done");
-    completed.push({ repo: job.repo, num: job.num, sha: job.sha });
-  }
-
-  // 4. Filter eligible queued PRs from the shared snapshot without any per-PR GitHub re-fetches.
+  // 3. Filter eligible queued PRs from the shared snapshot without any per-PR GitHub re-fetches.
   const candidates: Job[] = [];
   for (const job of jobs) {
     if (job.state !== "queued" || !syncedSet.has(job.repo)) continue;
