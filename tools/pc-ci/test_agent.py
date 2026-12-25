@@ -392,21 +392,19 @@ class Fallback(unittest.TestCase):
                 return [{"name": a.LABEL}]
             return self.get(path)
 
-        snap = {"projects": [], "fallback": [], "requests": [self.q], "loopChecks": []}
         with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
             a, "api", request
-        ), patch.object(a, "queue", lambda **kw: snap):
+        ), patch.object(a, "queue", lambda: [self.q]):
             self.assertFalse(a.process(self.q))
             self.assertEqual(writes, [])
             self.assertFalse((pathlib.Path(d) / "dispatched" / "23-1").exists())
 
-        # Revoked queue eligibility in pre-write snapshot also blocks writes.
+        # Revoked queue eligibility also blocks writes.
         pr_calls = 0
         mutate_pr = False
-        empty_snap = {"projects": [], "fallback": [], "requests": [], "loopChecks": []}
         with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
             a, "api", request
-        ), patch.object(a, "queue", lambda **kw: empty_snap):
+        ), patch.object(a, "queue", lambda: []):
             self.assertFalse(a.process(self.q))
             self.assertEqual(writes, [])
 
@@ -433,7 +431,7 @@ class Fallback(unittest.TestCase):
                 a.main()
         self.assertEqual(ssh_calls, [dict(managed=False, snapshot=True)])
 
-        # 2. Active standard managed PR tick: <= 2 SSH snapshot calls, 0 duplicate workflow reads.
+        # 2. Active standard managed PR tick: 1 main() snapshot call + develop process() checks.
         repo_name = "franprince/managed-demo"
         base_sha, head_sha = "b" * 40, "a" * 40
         repo_info = {"full_name": repo_name, "private": True}
@@ -488,6 +486,8 @@ class Fallback(unittest.TestCase):
 
         def active_queue(managed=False, completion=None, ack=None, snapshot=False):
             ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+            if not managed and not snapshot:
+                return [q]
             return {
                 "projects": [repo_name],
                 "fallback": [repo_name],
@@ -505,8 +505,14 @@ class Fallback(unittest.TestCase):
             with self.assertRaises(StopLoop):
                 a.main()
 
-        self.assertLessEqual(len(ssh_calls), 2)
-        self.assertTrue(all(c["snapshot"] for c in ssh_calls))
+        self.assertEqual(
+            ssh_calls,
+            [
+                dict(managed=False, snapshot=True),
+                dict(managed=False, snapshot=False),
+                dict(managed=True, snapshot=False),
+            ],
+        )
         self.assertIn(("POST", "/issues/7/labels"), api_paths)
 
     def test_legacy_worker_list_snapshot_falls_back_to_managed_and_preserves_state(self):
@@ -953,6 +959,8 @@ class Fallback(unittest.TestCase):
 
         def fake_queue(managed=False, completion=None, ack=None, snapshot=False):
             ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+            if not managed and not snapshot:
+                return [native_q]
             return {
                 "projects": [],
                 "fallback": [native_repo],
@@ -980,12 +988,173 @@ class Fallback(unittest.TestCase):
             self.assertIn((production.REPO, "POST", "/git/refs"), writes)
             self.assertIn((native_repo, "POST", "/issues/16/labels"), writes)
             snapshot_calls = [c for c in ssh_calls if c["snapshot"]]
-            self.assertEqual(len(snapshot_calls), 3)
+            self.assertEqual(len(snapshot_calls), 2)
         finally:
             a.MANAGED.clear()
             a.MANAGED.update(saved_managed)
             a.NATIVE.clear()
             a.NATIVE.update(saved_native)
+
+    def test_process_rejects_pr_mutation_during_queue_check_with_zero_vms_and_writes(self):
+        import pathlib
+        import tempfile
+        from unittest.mock import patch
+        import enroll
+
+        for mode in ("vm", "label"):
+            for mutation in ("head_sha", "closed", "draft"):
+                with self.subTest(mode=mode, mutation=mutation):
+                    pr = dict(
+                        self.pr,
+                        head=dict(self.pr["head"]),
+                        base=dict(self.pr["base"]),
+                        labels=[dict(x) for x in self.pr["labels"]],
+                    )
+                    runs = [dict(self.run)]
+                    if mode == "vm":
+                        pr["labels"].append(dict(name=a.LABEL))
+                        runs.append(dict(self.run, id=24, status="queued", actor=dict(login=a.OWNER)))
+                    writes = []
+                    vms = []
+                    queue_checked = False
+
+                    def fake_queue(managed=False, completion=None, ack=None, snapshot=False):
+                        nonlocal queue_checked
+                        queue_checked = True
+                        if mutation == "head_sha":
+                            pr["head"] = dict(pr["head"], sha="mutated")
+                        elif mutation == "closed":
+                            pr["state"] = "closed"
+                        elif mutation == "draft":
+                            pr["draft"] = True
+                        if snapshot or managed:
+                            return {"projects": [], "fallback": [], "requests": [self.q], "loopChecks": []}
+                        return [self.q]
+
+                    def fake_api(repo, path="", data=None, method="GET"):
+                        if method != "GET":
+                            writes.append((method, path))
+                            return {}
+                        if path == "/pulls/9":
+                            return pr
+                        if path.startswith("/actions/runs?"):
+                            return dict(workflow_runs=runs, total_count=len(runs))
+                        if path.startswith("/contents/"):
+                            return {"content": a.base64.b64encode(b"format('stitch-pc-{0}', github.run_id)")}
+                        if path.startswith("/labels?"):
+                            return [{"name": a.LABEL}]
+                        return self.get(path)
+
+                    with tempfile.TemporaryDirectory() as d, patch.object(
+                        a, "HOME", pathlib.Path(d)
+                    ), patch.object(a, "queue", fake_queue), patch.object(
+                        a, "api", fake_api
+                    ), patch.object(
+                        a, "run_vm", side_effect=lambda repo, target: vms.append((repo, target))
+                    ):
+                        self.assertFalse(a.process(self.q))
+                        self.assertTrue(queue_checked)
+                        self.assertEqual(vms, [])
+                        self.assertEqual(writes, [])
+                        self.assertFalse((pathlib.Path(d) / "dispatched" / "23-1").exists())
+
+        # Also verify a hold label added to a managed PR during the queue check blocks VM and writes.
+        repo_name = "franprince/managed-hold"
+        base_sha, head_sha = "b" * 40, "a" * 40
+        repo_info = {"full_name": repo_name, "private": True}
+        saved_managed = set(a.MANAGED)
+        try:
+            a.MANAGED.add(repo_name)
+            for mode in ("vm", "label"):
+                with self.subTest(mode=mode, mutation="hold"):
+                    pr = dict(
+                        number=12, auto_merge=None, state="open", draft=False, merged=False, mergeable=True,
+                        requested_reviewers=[], requested_teams=[],
+                        head=dict(repo=repo_info, sha=head_sha, ref="stitch/feat"),
+                        base=dict(repo=repo_info, sha=base_sha, ref="develop"),
+                        labels=[dict(name="stitch-ci")],
+                    )
+                    run = dict(
+                        id=300, status="completed", conclusion="failure", head_repository=repo_info,
+                        event="pull_request", path=enroll.WORKFLOW, run_attempt=1,
+                        head_sha=head_sha, head_branch="stitch/feat", pull_requests=[pr],
+                        actor=dict(login=a.OWNER),
+                    )
+                    runs = [run]
+                    if mode == "vm":
+                        pr["labels"].append(dict(name=a.LABEL))
+                        runs.append(dict(run, id=301, status="queued", actor=dict(login=a.OWNER)))
+                    job = dict(
+                        id=400, run_id=300, name=enroll.VERIFY[0], head_sha=head_sha, run_attempt=1,
+                        conclusion="failure", runner_id=0, runner_name="", steps=[], labels=["ubuntu-24.04"],
+                    )
+                    queued_job = dict(
+                        name=enroll.VERIFY[0], run_id=301, run_attempt=1,
+                        head_sha=head_sha, status="queued", labels=["stitch-pc-301"],
+                    )
+                    q = dict(
+                        repo=repo_name, pr=12, head=head_sha, base=base_sha, branch="stitch/feat",
+                        workflow=enroll.WORKFLOW, jobs=enroll.VERIFY, run=300, attempt=1,
+                        checkIds=[400], loop=True,
+                    )
+                    wf_obj = {"sha": "wf-sha", "content": a.base64.b64encode(enroll.TEMPLATE).decode()}
+                    writes = []
+                    vms = []
+                    queue_checked = False
+
+                    def managed_queue(managed=False, completion=None, ack=None, snapshot=False):
+                        nonlocal queue_checked
+                        queue_checked = True
+                        if not any(lbl["name"] == "hold" for lbl in pr["labels"]):
+                            pr["labels"] = pr["labels"] + [dict(name="hold")]
+                        if snapshot or managed:
+                            return {"projects": [repo_name], "fallback": [], "requests": [q], "loopChecks": []}
+                        return [q]
+
+                    def managed_api(repo, path="", data=None, method="GET"):
+                        if method != "GET":
+                            writes.append((method, path))
+                            return {}
+                        if path == "":
+                            return repo_info
+                        if path == "/pulls/12":
+                            return pr
+                        if path == "/branches/develop":
+                            return {"commit": {"sha": base_sha}}
+                        if path.startswith("/actions/runs?"):
+                            return {"total_count": len(runs), "workflow_runs": runs}
+                        if path.startswith("/contents/" + enroll.WORKFLOW + "?ref="):
+                            return wf_obj
+                        if path == "/actions/runs/300/attempts/1/jobs?per_page=100":
+                            return {"total_count": 1, "jobs": [job]}
+                        if path == "/actions/runs/301/jobs?per_page=100":
+                            return {"total_count": 1, "jobs": [queued_job]}
+                        if path == "/check-runs/400/annotations":
+                            return [{"annotation_level": "failure", "message": a.BILLING}]
+                        if path == "/labels?per_page=100":
+                            return [{"name": a.LABEL}]
+                        raise AssertionError("unexpected path: " + path)
+
+                    with tempfile.TemporaryDirectory() as d, patch.object(
+                        a, "HOME", pathlib.Path(d)
+                    ), patch.object(a, "queue", managed_queue), patch.object(
+                        a, "api", managed_api
+                    ), patch.object(
+                        a, "run_vm", side_effect=lambda repo, target: vms.append((repo, target))
+                    ):
+                        self.assertFalse(a.process(q))
+                        self.assertTrue(queue_checked)
+                        self.assertEqual(vms, [])
+                        self.assertEqual(writes, [])
+                        self.assertFalse((pathlib.Path(d) / "dispatched" / "300-1").exists())
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+
+        self.assertFalse(hasattr(a, "_still_eligible"))
+        with patch.object(a, "queue", lambda: []):
+            with self.assertRaises(TypeError):
+                a._read_snapshot()
 
 
 

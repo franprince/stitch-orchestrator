@@ -136,16 +136,9 @@ def queue(managed=False, completion=None, ack=None, snapshot=False):
 
 
 def _read_snapshot():
-    try:
-        data = queue(snapshot=True)
-    except TypeError:
-        # Preserve compatibility with call sites or tests stubbing 0-arg queue().
-        data = queue()
+    data = queue(snapshot=True)
     if isinstance(data, list):
-        try:
-            managed = queue(managed=True)
-        except TypeError:
-            return {"requests": data}
+        managed = queue(managed=True)
         if not isinstance(managed, dict):
             raise ValueError("Invalid managed queue response")
         return dict(managed, requests=data)
@@ -336,69 +329,47 @@ def run_vm(repo, target):
             api(repo, "/actions/runners/%d" % runner_id, method="DELETE")
 
 
-def _still_eligible(q, eligible):
-    repo = q["repo"]
-    if eligible is not None:
-        if not eligible():
-            return False
-        if "custom" in q and not active(repo):
-            return False
-        return True
-    snap = _read_snapshot()
-    if q not in snap.get("requests", []):
-        return False
-    if "custom" in q:
-        if "fallback" in snap:
-            if repo not in NATIVE or repo not in projects(snap, "fallback"):
-                return False
-        elif not active(repo):
-            return False
-    if repo in MANAGED:
-        if "projects" in snap:
-            if repo not in projects(snap):
-                return False
-        elif not member(repo):
-            return False
-    return True
-
-
 def process(q, eligible=None):
     repo = q["repo"]
     if q.get("setup") and not eligible:
         return False
     action = decide(q, lambda path: api(repo, path))
-    if not action:
+    if action == "label" and (HOME / "dispatched" / ("%d-%d" % (q["run"], q["attempt"]))).exists():
+        return False
+    if not action or not (eligible() if eligible else q in queue()):
+        return False
+    if "custom" in q and not active(repo):
+        return False
+    if repo in MANAGED and not eligible and not member(repo):
+        return False
+    if not current(q, api(repo, "/pulls/%d" % q["pr"])):
         return False
     if action == "label":
-        sent = HOME / "dispatched"
-        receipt = sent / ("%d-%d" % (q["run"], q["attempt"]))
-        if receipt.exists():
-            return False
         content = api(repo, "/contents/" + q["workflow"] + "?ref=" + (q["head"] if q.get("setup") else q.get("releaseDevelop", q["base"])))
         if b"format('stitch-pc-{0}', github.run_id)" not in base64.b64decode(content["content"]):
             return False
-        labels = api(repo, "/labels?per_page=100")
-        if not any(label["name"] == LABEL for label in labels):
-            if not current(q, api(repo, "/pulls/%d" % q["pr"])) or not _still_eligible(q, eligible):
-                return False
-            api(repo, "/labels", {"name": LABEL, "color": "2451a4",
-                "description": "Reintento privado de CI tras bloqueo de facturación"}, "POST")
-        pr = api(repo, "/pulls/%d" % q["pr"])
-        if not current(q, pr) or not _still_eligible(q, eligible):
-            return False
         # A corrected head may retain the previous attempt's label.
         # Reserve the original run before the write, including on ambiguous replies.
+        sent = HOME / "dispatched"
         sent.mkdir(mode=0o700, exist_ok=True)
+        receipt = sent / ("%d-%d" % (q["run"], q["attempt"]))
         if receipt.exists():
             return False
+        labels = api(repo, "/labels?per_page=100")
+        if not any(label["name"] == LABEL for label in labels):
+            api(repo, "/labels", {"name": LABEL, "color": "2451a4",
+                "description": "Reintento privado de CI tras bloqueo de facturación"}, "POST")
         path = "/issues/%d/labels" % q["pr"]
+        pr = api(repo, "/pulls/%d" % q["pr"])
+        if not current(q, pr):
+            return False
+        if "custom" in q and not (eligible() if eligible else q in queue()):
+            return False
         if any(label["name"] == LABEL for label in pr["labels"]):
             api(repo, path + "/" + LABEL, method="DELETE")
         receipt.touch(exist_ok=False)
         api(repo, path, {"labels": [LABEL]}, "POST")
     else:
-        if not current(q, api(repo, "/pulls/%d" % q["pr"])) or not _still_eligible(q, eligible):
-            return False
         run_vm(repo, action)
     return True
 
