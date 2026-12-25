@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import {
   batchDetailData,
+  type ClassifiedRow,
   computeCharts,
   computeProcessingCounts,
   computeSummary,
@@ -4117,7 +4118,12 @@ test("bulk actions overlap queues while open worker integrations stay read-only"
   ];
   const snapshot = sampleSnapshot({ rows, batches: [] });
   expect(snapshot.summary[""].actionable).toBe(2);
-  expect(snapshot.summary[repo]).toMatchObject({ open: 4, integrations: 1, actionable: 1 });
+  expect(snapshot.summary[repo]).toMatchObject({
+    open: 3,
+    unassigned: 3,
+    integrations: 1,
+    actionable: 1,
+  });
   expect(snapshot.processingCounts[repo]).toMatchObject({ manual: 1, blocked: 1, eligible: 1 });
   for (const state of ["actionable", "integration"]) {
     const h = createPanelHarness(snapshot, { search: "?repo=" + repo });
@@ -20529,6 +20535,478 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
     expect(collectText(button)).toContain(label);
     expect(collectText(button)).not.toContain("Pasó");
   }
+});
+
+test("open integration PRs render dedicated read-only detail metadata and link to originating batch", async () => {
+  const sample = sampleSnapshot();
+  const baseBatch = sample._allBatches[0];
+  const batchId = "3021254abcdef0123456789abcdef012";
+  const batch = {
+    ...baseBatch,
+    id: batchId,
+    repo,
+    pr: 257,
+    state: "checking",
+    verdict: "ok",
+    review: { level: "complex", reasons: ["large-diff"] },
+    items: [252, 253, 254, 255, 256].map((pr) => ({
+      pr,
+      sha: "a".repeat(40),
+      branch: "stitch/pr-" + pr,
+      title: "PR " + pr,
+    })),
+  };
+  const integrationRow = {
+    ...sample.rows[0],
+    repo,
+    num: 257,
+    title: "Integrar mejoras de vocabulario y repaso",
+    sha: "369de2a" + "0".repeat(33),
+    base: "develop",
+    state: "OPEN",
+    draft: false,
+    modified: false,
+    reviewed: true,
+    rejected: false,
+    githubReviewed: false,
+    conflict: false,
+    integrated: false,
+    batchId,
+    originBatchId: batchId,
+    batch: undefined,
+    preliminary: undefined,
+    eligibility: undefined,
+    canMerge: false,
+    integration: true,
+    processing: {
+      status: "active",
+      reason: "El worker comprueba el CI y la integración del lote.",
+    },
+  };
+  const modifiedRow = {
+    ...integrationRow,
+    num: 258,
+    modified: true,
+    reviewed: false,
+    batchId: undefined,
+    originBatchId: batchId,
+    processing: {
+      status: "manual",
+      reason: "La integración ya no coincide con el lote registrado.",
+    },
+  };
+  const snapshot = sampleSnapshot({ rows: [integrationRow, modifiedRow], batches: [batch] });
+  let requestedBatchId = "";
+  const h = createPanelHarness(snapshot, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      if (url.startsWith("/dashboard/pr?")) {
+        const params = new URLSearchParams(url.split("?")[1]);
+        const num = Number(params.get("num"));
+        const pr = num === 258 ? modifiedRow : integrationRow;
+        return Response.json({ pr, batch, history: [] });
+      }
+      if (url.startsWith("/dashboard/batch?")) {
+        const params = new URLSearchParams(url.split("?")[1]);
+        requestedBatchId = params.get("id") ?? "";
+        return Response.json({ batch, recoveryNext: {}, itemParents: {} });
+      }
+      return Response.json({
+        items: [integrationRow, modifiedRow],
+        batches: { [batchId]: batch },
+        total: 2,
+        unmergedTotal: 2,
+        integratedTotal: 0,
+        page: 0,
+        pages: 1,
+        pageSize: 10,
+      });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Open unmodified integration PR detail
+  const moreBtns = collectNodes(
+    h.elements.get("list"),
+    (n) => n.tagName === "BUTTON" && n.className.includes("more"),
+  );
+  expect(moreBtns.length).toBe(2);
+  moreBtns[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const detailText = collectText(h.elements.get("detail-content"));
+  expect(detailText).toContain("Integración del worker · Solo lectura");
+  expect(detailText).toContain("Lote asociado");
+  expect(detailText).toContain("Lote 3021254");
+  expect(detailText).toContain("PRs incluidos");
+  expect(detailText).toContain("5 PRs (#252, #253, #254, #255, #256)");
+  expect(detailText).toContain("Criterio del lote");
+  expect(detailText).toContain("Veredicto del lote");
+  expect(detailText).toContain("Destino");
+  expect(detailText).toContain("develop");
+  expect(detailText).toContain("SHA actual");
+  expect(detailText).toContain("369de2a");
+  expect(detailText).toContain("Actualizado");
+  expect(detailText).not.toContain("Sin clasificar");
+  expect(detailText).not.toContain("Clasificación del PR");
+  expect(detailText).not.toContain("Revisor principal");
+  expect(detailText).not.toContain("Elegibilidad");
+  expect(detailText).not.toContain("Revisión de GitHub");
+
+  // Clicking the interactive Lote asociado link opens the originating batch modal
+  const batchLinkBtn = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => n.tagName === "BUTTON" && collectText(n).includes("Lote 3021254"),
+  )[0];
+  expect(batchLinkBtn).toBeDefined();
+  batchLinkBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(requestedBatchId).toBe(batchId);
+
+  // Open modified integration PR detail: shows Modificado and keeps Lote asociado + PRs incluidos
+  moreBtns[1].click();
+  await new Promise((r) => setTimeout(r, 0));
+  const modifiedDetail = collectText(h.elements.get("detail-content"));
+  expect(modifiedDetail).toContain("Integración del worker · Solo lectura");
+  expect(modifiedDetail).toContain("Lote 3021254");
+  expect(modifiedDetail).toContain("5 PRs (#252, #253, #254, #255, #256)");
+  expect(modifiedDetail).toContain("Cambios");
+  expect(modifiedDetail).toContain("Modificado");
+  expect(modifiedDetail).not.toContain("Sin clasificar");
+  expect(modifiedDetail).not.toContain("Revisor principal");
+});
+
+test("integration PRs are excluded from Resumen PRs abiertos, Sin lote, and Pull requests Abiertos KPI", async () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const sourceRows = Array.from({ length: 64 }, (_, i) => ({
+    ...base,
+    num: 100 + i,
+    title: "Source PR " + (100 + i),
+  }));
+  const integrationRow: ClassifiedRow = {
+    ...base,
+    num: 257,
+    title: "Integrar mejoras de vocabulario y repaso",
+    modified: true,
+    batchId: undefined,
+    originBatchId: "3021254abcdef0123456789abcdef012",
+    integration: true,
+    processing: {
+      status: "manual",
+      reason: "La integración ya no coincide con el lote registrado.",
+    },
+  };
+  const rows = [...sourceRows, integrationRow];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+  expect(snapshot.summary[""]).toMatchObject({
+    open: 64,
+    integrations: 1,
+    unassigned: 64,
+  });
+  expect(snapshot.charts[""].open.total).toBe(64);
+
+  // Verify Resumen pills and #loose-count
+  const h = createPanelHarness(snapshot, { hash: "#resumen" });
+  const openPill = h.elements.get("open-pr");
+  expect(openPill.children[0].children).toEqual([64]);
+  expect(openPill.children[1]).toBe(" PRs abiertos");
+  const integrationPill = h.elements.get("integration-pr");
+  expect(integrationPill.children[0].children).toEqual([1]);
+  expect(integrationPill.children[1]).toBe(" integración abierta");
+  expect(integrationPill.hidden).toBe(false);
+  expect(String(h.elements.get("loose-count").textContent)).toBe("64");
+
+  // Verify #prs Abiertos KPI card displays 64
+  h.location.hash = "#prs";
+  await h.window.onhashchange();
+  await new Promise((r) => setTimeout(r, 0));
+  const openCard = collectNodes(
+    h.elements.get("metrics"),
+    (n) => n.tagName === "BUTTON" && collectText(n).includes("Abiertos"),
+  )[0];
+  expect(openCard).toBeDefined();
+  expect(openCard.getAttribute("aria-label")).toBe("Abiertos · 64");
+
+  // Verify state=open, state=draft, loose=1, category=open exclude the integration PR while state=integration includes it
+  expect(queryPRs(rows, [], new URLSearchParams("loose=1")).total).toBe(64);
+  expect(queryPRs(rows, [], new URLSearchParams("state=open")).total).toBe(64);
+  expect(queryPRs(rows, [], new URLSearchParams("state=draft")).total).toBe(0);
+  expect(queryPRs(rows, [], new URLSearchParams("category=open")).total).toBe(64);
+  const integrationList = queryPRs(rows, [], new URLSearchParams("state=integration"));
+  expect(integrationList.total).toBe(1);
+  expect(integrationList.items[0].num).toBe(257);
+
+  // Verify dashboard help distinguishes source-only Abiertos counters from worker integrations
+  const { panel } = setup();
+  const helpHtml = dashboardPage(panel.snapshot("csrf-help"), "nonce-help");
+  expect(helpHtml).toContain("Integraciones abiertas");
+  expect(helpHtml).toContain("Estado del PR → Integraciones del worker");
+  expect(helpHtml).toContain(
+    "<dt>Abiertos</dt><dd>PRs de origen abiertos en GitHub y sin integrar, incluidos los borradores; excluye los PRs de integración del worker.</dd>",
+  );
+});
+
+test("selecting state=integration from Abiertos category clears category=open and renders the integration PR", async () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const sourceRow: ClassifiedRow = {
+    ...base,
+    num: 101,
+    title: "Source PR 101",
+  };
+  const integrationRow: ClassifiedRow = {
+    ...base,
+    num: 257,
+    title: "Integrar mejoras de vocabulario y repaso",
+    batchId: undefined,
+    originBatchId: "3021254abcdef0123456789abcdef012",
+    integration: true,
+    processing: {
+      status: "active",
+      reason: "El worker comprueba el CI y la integración del lote.",
+    },
+  };
+  const rows = [sourceRow, integrationRow];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+  const requestedUrls: string[] = [];
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      const params = new URLSearchParams(url.split("?")[1] ?? "");
+      return Response.json(queryPRs(rows, [], params));
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Activate the Abiertos category KPI card
+  const openCard = collectNodes(
+    h.elements.get("metrics"),
+    (n) => n.tagName === "BUTTON" && n.dataset?.filter === "open",
+  )[0];
+  expect(openCard).toBeDefined();
+  openCard.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(openCard.getAttribute("aria-pressed")).toBe("true");
+  expect(collectText(h.elements.get("list"))).toContain("Source PR 101");
+  expect(collectText(h.elements.get("list"))).not.toContain("#257");
+
+  // Select "Integraciones del worker" (state=integration) while Abiertos is active
+  requestedUrls.length = 0;
+  const stateSelect = h.elements.get("state");
+  stateSelect.value = "integration";
+  stateSelect.onchange();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(requestedUrls.length).toBeGreaterThan(0);
+  const lastParams = new URLSearchParams(requestedUrls.at(-1)!.split("?")[1] ?? "");
+  expect(lastParams.get("state")).toBe("integration");
+  expect(lastParams.get("category")).toBeNull();
+  expect(openCard.getAttribute("aria-pressed")).toBe("false");
+  expect(collectText(h.elements.get("list"))).toContain("#257");
+  expect(collectText(h.elements.get("list"))).toContain("Integrar mejoras de vocabulario y repaso");
+});
+
+test("hydrating from URL with category=open and state=integration drops category=open and renders the integration PR", async () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const sourceRow: ClassifiedRow = {
+    ...base,
+    num: 101,
+    title: "Source PR 101",
+  };
+  const integrationRow: ClassifiedRow = {
+    ...base,
+    num: 257,
+    title: "Integrar mejoras de vocabulario y repaso",
+    batchId: undefined,
+    originBatchId: "3021254abcdef0123456789abcdef012",
+    integration: true,
+    processing: {
+      status: "active",
+      reason: "El worker comprueba el CI y la integración del lote.",
+    },
+  };
+  const rows = [sourceRow, integrationRow];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+  const requestedUrls: string[] = [];
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#prs",
+    search: "?category=open&state=integration",
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      const params = new URLSearchParams(url.split("?")[1] ?? "");
+      return Response.json(queryPRs(rows, [], params));
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(requestedUrls.length).toBeGreaterThan(0);
+  const lastParams = new URLSearchParams(requestedUrls.at(-1)!.split("?")[1] ?? "");
+  expect(lastParams.get("state")).toBe("integration");
+  expect(lastParams.get("category")).toBeNull();
+
+  const openCard = collectNodes(
+    h.elements.get("metrics"),
+    (n) => n.tagName === "BUTTON" && n.dataset?.filter === "open",
+  )[0];
+  expect(openCard?.getAttribute("aria-pressed")).toBe("false");
+  expect(collectText(h.elements.get("list"))).toContain("#257");
+  expect(collectText(h.elements.get("list"))).toContain("Integrar mejoras de vocabulario y repaso");
+  const syncedParams = new URLSearchParams(h.location.search);
+  expect(syncedParams.get("state")).toBe("integration");
+  expect(syncedParams.get("category")).toBeNull();
+});
+
+test("Dashboard.snapshot exposes Dependabot active runs (including imported apps), deferredRepos, and recent outcomes while UI renders diagnostics and Mapa de lotes indicator", () => {
+  const now = Date.now();
+  const nonBatchRepo = "spoty-stats";
+  const q = new Queue();
+  q.db.run("CREATE TABLE IF NOT EXISTS loop_imports(repo TEXT)");
+  q.db.run("INSERT INTO loop_imports VALUES ('imported-only')");
+  q.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    142,
+    "dependabot/npm_and_yarn/vite-6.3.5",
+    "1".repeat(40),
+    "2".repeat(40),
+    "review",
+    now - 120_000,
+    now - 60_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    "imported-only",
+    99,
+    "dependabot/npm_and_yarn/eslint-9.0.0",
+    "5".repeat(40),
+    "6".repeat(40),
+    "waiting",
+    now - 60_000,
+    now - 30_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    ownRepo,
+    7,
+    "dependabot/github_actions/actions/checkout-4",
+    "7".repeat(40),
+    "8".repeat(40),
+    "sync",
+    now - 45_000,
+    now - 15_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    nonBatchRepo,
+    55,
+    "dependabot/npm_and_yarn/typescript-5.9.3",
+    "9".repeat(40),
+    "a".repeat(40),
+    "review",
+    now - 50_000,
+    now - 20_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    281,
+    "dependabot/docker/alpine-3.21",
+    "3".repeat(40),
+    "4".repeat(40),
+    "blocked",
+    now - 2_400_000,
+    now - 2_100_000,
+    null,
+  ]);
+  const worker = new Worker(q);
+  const releases = new Releases(q.db);
+  const panel = new Dashboard(
+    worker,
+    releases,
+    [repo, nonBatchRepo],
+    [repo],
+    new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+    [repo],
+  );
+  const snap = panel.snapshot("csrf-dep");
+  expect(snap.dependabot.active).toHaveLength(4);
+  expect(snap.dependabot.active.map((r) => [r.repo, r.pr, r.status, r.busy])).toEqual([
+    [ownRepo, 7, "sync", false],
+    [nonBatchRepo, 55, "review", false],
+    ["imported-only", 99, "waiting", false],
+    [repo, 142, "review", true],
+  ]);
+  expect(snap.dependabot.deferredRepos).toEqual([repo]);
+  expect(snap.dependabot.recent).toHaveLength(1);
+  expect(snap.dependabot.recent[0]).toMatchObject({ repo, pr: 281, status: "blocked" });
+
+  // Render UI with dependabot payload and verify Mapa de lotes chip + Estado del servicio modal.
+  const h = createPanelHarness({
+    ...sampleSnapshot(),
+    quota: snap.quota,
+    dependabot: snap.dependabot,
+  });
+  const chip = h.elements.get("dependabot-active");
+  expect(chip.hidden).toBeFalse();
+
+  // Clicking the chip opens Estado del servicio on the Estado tab with Mantenimiento de Dependabot expanded.
+  chip.onclick();
+  expect(h.elements.get("detail").open).toBeTrue();
+  const detailText = collectText(h.elements.get("detail-content"));
+  expect(detailText).toContain("Estado del servicio");
+  expect(detailText).toContain("Mantenimiento de Dependabot");
+  expect(detailText).toContain("4 activos · 1 lote diferido");
+  expect(detailText).toContain(
+    "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+  );
+  expect(detailText).toContain("Lotes diferidos temporalmente en: " + repo + ".");
+
+  const rows = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => n.className === "dependabot-row",
+  );
+  const rowText = (targetRepo: string, pr: number) => {
+    const match = rows.find((r) => {
+      const text = collectText(r);
+      return text.includes(targetRepo) && text.includes("PR #" + pr);
+    });
+    expect(match).toBeDefined();
+    return collectText(match);
+  };
+  expect(rowText(repo, 142)).toContain("En revisión");
+  expect(rowText(repo, 142)).toContain("Difiere lotes");
+  expect(rowText("imported-only", 99)).toContain("Esperando CI");
+  expect(rowText("imported-only", 99)).not.toContain("Difiere lotes");
+  expect(rowText(ownRepo, 7)).toContain("Sincronizando");
+  expect(rowText(ownRepo, 7)).not.toContain("Difiere lotes");
+  expect(rowText(nonBatchRepo, 55)).toContain("En revisión");
+  expect(rowText(nonBatchRepo, 55)).not.toContain("Difiere lotes");
+  expect(rowText(repo, 281)).toContain("Bloqueado");
+  expect(rowText(repo, 281)).not.toContain("Difiere lotes");
+});
+
+test("README and Dependabot spec document panel labels and 3-minute hold expiry", async () => {
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  const spec = await Bun.file(
+    new URL("../specs/2026-12-23-dependabot-maintenance/spec.md", import.meta.url),
+  ).text();
+  const { panel } = setup();
+  const panelScript = uiText("panel.js");
+  const pageHtml = dashboardPage(panel.snapshot("csrf-doc"), "nonce-doc");
+
+  expect(panelScript).toContain("Mantenimiento de Dependabot");
+  expect(pageHtml).toContain("Dependabot activo");
+
+  expect(readme).toContain("Mantenimiento de Dependabot");
+  expect(readme).toContain("Dependabot activo");
+  expect(readme).toMatch(/tres minutos/i);
+
+  expect(spec).toContain("Mantenimiento de Dependabot");
+  expect(spec).toContain("Dependabot activo");
+  expect(spec).toMatch(/three minutes/i);
 });
 
 test("Loops groups multi-project stale sync notices below urgent alerts, preserves expansion across polling, and supports inline refresh", async () => {

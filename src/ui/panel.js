@@ -1,5 +1,6 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
+const depActiveBtn = $("dependabot-active");
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
   node.className = className;
@@ -1074,7 +1075,7 @@ function canShowReviewAction(r) {
   );
 }
 function prRow(r) {
-  const b = byBatch.get(r.batchId);
+  const b = byBatch.get(r.batchId || r.originBatchId);
   const title = link(r.repo, r.num, r.title);
   title.title = r.title;
   const info = div("pr-info", title, span("", r.repo + " · #" + r.num + " → " + r.base));
@@ -1417,7 +1418,8 @@ function reconcileCategory() {
   const state = $("state").value;
   const review = $("review").value;
   if (
-    (category === "open" && (state === "closed" || state === "merged")) ||
+    (category === "open" &&
+      (state === "closed" || state === "merged" || state === "integration")) ||
     ((category === "reviewed" || category === "rejected") && review === "pending")
   ) {
     category = "";
@@ -2138,6 +2140,18 @@ function syncListToolbar(groups, integrated, unassigned) {
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
   const repo = $("repo").value;
+  if (depActiveBtn) {
+    const deferred = data.dependabot?.deferredRepos || [];
+    const matching = repo ? deferred.filter((r) => r === repo) : deferred;
+    const showDep = overview() && groups && matching.length > 0;
+    depActiveBtn.hidden = !showDep;
+    if (showDep) {
+      depActiveBtn.title =
+        "Dependabot activo en " +
+        matching.join(", ") +
+        ". Abrí Estado del servicio para ver el detalle.";
+    }
+  }
   modelEl.parentElement.hidden = verdictEl.parentElement.hidden = loose;
   stateEl.parentElement.hidden = $("eligibility").parentElement.hidden = integrated;
   stateEl.querySelector('[value="closed"]').hidden = loose;
@@ -3482,6 +3496,41 @@ function retryScopeAction(r) {
   btn.dataset.focusKey = "retry-scope:" + r.repo + "#" + r.num;
   return div("scope-retry", btn, feedback);
 }
+function integrationPRFields(r, batch) {
+  const batchId = batch?.id || r.batchId || r.originBatchId;
+  let batchButton = null;
+  if (batchId) {
+    batchButton = button(
+      "text-link",
+      "Ver lote " + batchId.slice(0, 7),
+      () => void batchDetail(batch || batchId),
+      icon("layers"),
+      "Lote " + batchId.slice(0, 7),
+      icon("arrow"),
+    );
+    batchButton.setAttribute("aria-haspopup", "dialog");
+  }
+  const included = batch?.items?.length
+    ? batch.items.length +
+      " " +
+      plural(batch.items.length, "PR", "PRs") +
+      " (" +
+      batch.items.map((x) => "#" + x.pr).join(", ") +
+      ")"
+    : "";
+  return fields(
+    ["Estado", badge(prState(r))],
+    ["Tipo", "Integración del worker · Solo lectura"],
+    ...(batchButton ? [["Lote asociado", batchButton]] : []),
+    ...(included ? [["PRs incluidos", included]] : []),
+    ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
+    ...(batch && !outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
+    ...(r.modified ? [["Cambios", badge(["Modificado", "orange"])]] : []),
+    ["Destino", r.base],
+    ["SHA actual", r.sha.slice(0, 7)],
+    ["Actualizado", date(r.updated)],
+  );
+}
 function renderPRDetail(detail) {
   const r = detail.pr;
   const batch = detail.batch;
@@ -3495,48 +3544,51 @@ function renderPRDetail(detail) {
   const content = [
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
-    fields(
-      ["Estado", badge(prState(r))],
-      ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
-      ...(kind
-        ? [
-            [
-              "Elegibilidad",
-              badge(
-                providerErrorOnly
-                  ? ["Error de Astra", "pink"]
-                  : r.eligibility.status === "excluded"
-                    ? ["Revisión manual", "orange"]
-                    : ["Esperando lote", "blue"],
-              ),
-            ],
-          ]
-        : []),
-      [r.preliminary ? "Clasificación preliminar" : "Clasificación del PR", classification(item)],
-      ...(detailInfo ? [["Criterio del PR", selection(detailInfo)]] : []),
-      ["Revisor principal", modelLabel(batch, item)],
-      ...(item?.primary
-        ? [
-            [
-              batch?.cloud ? "Revisión en la nube" : "Revisión por CLI",
-              cliDescription(item.primary),
-            ],
-          ]
-        : []),
-      ...(r.codexReview ? [["Codex en GitHub", codexStates[r.codexReview]]] : []),
-      ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
-      ...(!outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
-      ...(r.integration
-        ? [["Tipo", "Integración del worker · Solo lectura"]]
-        : [["Revisión de GitHub", githubReview(r)]]),
-      ...(r.modified ? [["Cambios", "Modificado"]] : []),
-      ["Destino", r.base],
-      ["SHA actual", r.sha.slice(0, 7)],
-      ["Actualizado", date(r.updated)],
-    ),
+    r.integration
+      ? integrationPRFields(r, batch)
+      : fields(
+          ["Estado", badge(prState(r))],
+          ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
+          ...(kind
+            ? [
+                [
+                  "Elegibilidad",
+                  badge(
+                    providerErrorOnly
+                      ? ["Error de Astra", "pink"]
+                      : r.eligibility.status === "excluded"
+                        ? ["Revisión manual", "orange"]
+                        : ["Esperando lote", "blue"],
+                  ),
+                ],
+              ]
+            : []),
+          [
+            r.preliminary ? "Clasificación preliminar" : "Clasificación del PR",
+            classification(item),
+          ],
+          ...(detailInfo ? [["Criterio del PR", selection(detailInfo)]] : []),
+          ["Revisor principal", modelLabel(batch, item)],
+          ...(item?.primary
+            ? [
+                [
+                  batch?.cloud ? "Revisión en la nube" : "Revisión por CLI",
+                  cliDescription(item.primary),
+                ],
+              ]
+            : []),
+          ...(r.codexReview ? [["Codex en GitHub", codexStates[r.codexReview]]] : []),
+          ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
+          ...(!outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
+          ["Revisión de GitHub", githubReview(r)],
+          ...(r.modified ? [["Cambios", "Modificado"]] : []),
+          ["Destino", r.base],
+          ["SHA actual", r.sha.slice(0, 7)],
+          ["Actualizado", date(r.updated)],
+        ),
   ];
   const decision = detail.scopeDecision;
-  if (decision) {
+  if (decision && !r.integration) {
     const label =
       decision.verdict === "allow"
         ? "Admite revisión"
@@ -3570,10 +3622,10 @@ function renderPRDetail(detail) {
     (decision?.verdict === "error" ||
       (r.eligibility?.status === "excluded" && r.eligibility.reasons.includes("astra-error")));
   if (canRetryScope && !r.integration) content.push(retryScopeAction(r));
-  if (r.conflictFix) content.push(conflictAction(r));
-  if (r.resolution) content.push(resolutionAction(r));
-  if (canShowReviewAction(r)) content.push(reviewAction(r));
-  if (outsideWorker(r.repo)) {
+  if (!r.integration && r.conflictFix) content.push(conflictAction(r));
+  if (!r.integration && r.resolution) content.push(resolutionAction(r));
+  if (!r.integration && canShowReviewAction(r)) content.push(reviewAction(r));
+  if (!r.integration && outsideWorker(r.repo)) {
     if (r.reviewAction?.previous)
       content.push(
         el("p", "", "La solicitud anterior corresponde a otro commit. ", previousRequest(r)),
@@ -3671,7 +3723,12 @@ async function prDetail(r) {
     "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
     renderPRDetail,
     () => {
-      if (r.sha) renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+      if (r.sha)
+        renderPRDetail({
+          pr: r,
+          batch: byBatch.get(r.batchId || r.originBatchId),
+          history: [],
+        });
       else
         showDetail(
           r.repo + " #" + r.num,
@@ -4808,8 +4865,95 @@ function syncStatusList() {
     }),
   );
 }
+const dependabotStates = {
+  sync: ["Sincronizando", "blue"],
+  review: ["En revisión", "blue"],
+  waiting: ["Esperando CI", "purple"],
+  diagnosing: ["Diagnosticando", "purple"],
+  repair: ["Reparando", "orange"],
+  unresolved: ["Sin resolver", "muted"],
+  blocked: ["Bloqueado", "pink"],
+  closed: ["Cerrado", "muted"],
+  merged: ["Integrado", "green"],
+};
+function dependabotBranchLabel(branch) {
+  if (typeof branch !== "string" || !branch) return "";
+  const parts = branch
+    .replace(/^dependabot\//, "")
+    .split("/")
+    .filter(Boolean);
+  return parts.length > 1 ? parts.slice(1).join("/") : parts[0] || branch;
+}
+function dependabotSection(expand = false) {
+  const dep = data.dependabot || { active: [], recent: [], deferredRepos: [] };
+  const activeRows = Array.isArray(dep.active) ? dep.active : [];
+  const recentRows = Array.isArray(dep.recent) ? dep.recent : [];
+  const deferredRepos = Array.isArray(dep.deferredRepos) ? dep.deferredRepos : [];
+  const summaryParts = [];
+  if (activeRows.length) {
+    summaryParts.push(activeRows.length + " " + plural(activeRows.length, "activo", "activos"));
+  }
+  if (deferredRepos.length) {
+    summaryParts.push(
+      deferredRepos.length + " " + plural(deferredRepos.length, "lote diferido", "lotes diferidos"),
+    );
+  }
+  if (!summaryParts.length) {
+    summaryParts.push(
+      recentRows.length
+        ? recentRows.length + " " + plural(recentRows.length, "reciente", "recientes")
+        : "Sin actividad",
+    );
+  }
+  const renderRow = (row) => {
+    const [label, tone] = dependabotStates[row.status] || [row.status || "Desconocido", "muted"];
+    const badges = [span("dependabot-badge " + tone, label)];
+    if (row.busy) badges.push(span("dependabot-badge defer", "Difiere lotes"));
+    const branchLabel = dependabotBranchLabel(row.branch);
+    const meta = [branchLabel, row.updated ? "actualizado " + ago(row.updated) : ""]
+      .filter(Boolean)
+      .join(" · ");
+    return div(
+      "dependabot-row",
+      div(
+        "dependabot-row-head flex",
+        span("dependabot-row-title", row.repo + " · ", link(row.repo, row.pr, "PR #" + row.pr)),
+        ...badges,
+      ),
+      ...(meta ? [el("p", "dependabot-meta muted", meta)] : []),
+    );
+  };
+  const items = [...activeRows, ...recentRows].map(renderRow);
+  const content = [
+    el(
+      "p",
+      "dependabot-note muted",
+      "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+    ),
+    ...(deferredRepos.length
+      ? [
+          el(
+            "p",
+            "dependabot-defer-note",
+            "Lotes diferidos temporalmente en: " + deferredRepos.join(", ") + ".",
+          ),
+        ]
+      : []),
+    ...(items.length
+      ? [div("dependabot-list", ...items)]
+      : [el("p", "muted dependabot-empty", "No hay actividad reciente de Dependabot.")]),
+  ];
+  const group = settingsGroup("Mantenimiento de Dependabot", summaryParts.join(" · "), ...content);
+  group.className = "settings-group dependabot-group";
+  if (expand || activeRows.length) group.open = true;
+  return group;
+}
 function healthDetail(options = {}) {
-  const { feedback = null, tab = null } = options && typeof options === "object" ? options : {};
+  const {
+    feedback = null,
+    tab = null,
+    expandDependabot = false,
+  } = options && typeof options === "object" ? options : {};
   const activeTab = $("detail").open
     ? $("detail-content").querySelector('.service-tab[aria-selected="true"]')?.dataset.tab
     : null;
@@ -4853,6 +4997,7 @@ function healthDetail(options = {}) {
           ),
         ]
       : []),
+    dependabotSection(expandDependabot),
     el("h3", "", "Sincronización con GitHub"),
     ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
     syncStatusList(),
@@ -5605,6 +5750,9 @@ async function refresh({ manual = false, auto = false } = {}) {
 }
 const loopPanel = createLoopPanel();
 $("worker").onclick = () => healthDetail();
+if (depActiveBtn) {
+  depActiveBtn.onclick = () => healthDetail({ tab: "status", expandDependabot: true });
+}
 $("global-limits").onclick = () => healthDetail({ tab: "limits" });
 $("actionable-pr").onclick = () => openQueue($("repo").value, "", "actionable");
 $("integration-pr").onclick = () => openQueue($("repo").value, "", "integration");

@@ -547,6 +547,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     publish: ["nihongo-renshuu"],
     releaseSettings: releases.policies.view(["nihongo-renshuu"]),
     releases: baselineReleases,
+    dependabot: { active: [], recent: [], deferredRepos: [] },
     apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
     csrf: "csrf-token",
