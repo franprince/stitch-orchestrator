@@ -2576,6 +2576,130 @@ dialog .settings-note {
 .api-reading > span {
   font-size: 12px;
 }
+.dependabot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--orange) 10%, var(--inset));
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease,
+    background-color 0.15s ease;
+}
+.dependabot-chip:hover,
+.dependabot-chip:focus-visible {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--orange) 45%, var(--border));
+  background: color-mix(in srgb, var(--orange) 16%, var(--inset));
+}
+.dependabot-chip .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--orange);
+  flex: none;
+}
+.dependabot-group {
+  margin-top: 14px;
+}
+.dependabot-note {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.dependabot-defer-note {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--orange);
+}
+.dependabot-list {
+  display: grid;
+  gap: 8px;
+}
+.dependabot-row {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--inset);
+  border: 1px solid var(--border);
+}
+.dependabot-row-head {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dependabot-row-title {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.dependabot-row-title a {
+  color: inherit;
+  text-decoration: none;
+}
+.dependabot-row-title a:hover {
+  color: var(--purple);
+  text-decoration: underline;
+}
+.dependabot-meta {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+.dependabot-empty {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+.dependabot-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.4;
+  border: 1px solid transparent;
+}
+.dependabot-badge.blue {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(96, 165, 250, 0.24);
+}
+.dependabot-badge.purple {
+  color: var(--purple);
+  background: color-mix(in srgb, var(--purple) 14%, transparent);
+  border-color: color-mix(in srgb, var(--purple) 26%, transparent);
+}
+.dependabot-badge.defer,
+.dependabot-badge.orange {
+  color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 14%, transparent);
+  border-color: color-mix(in srgb, var(--orange) 26%, transparent);
+}
+.dependabot-badge.pink {
+  color: var(--pink);
+  background: color-mix(in srgb, var(--pink) 14%, transparent);
+  border-color: color-mix(in srgb, var(--pink) 26%, transparent);
+}
+.dependabot-badge.green {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  border-color: color-mix(in srgb, var(--green) 26%, transparent);
+}
+.dependabot-badge.muted {
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border);
+}
 .review-controls .settings-group .setting-value {
   width: 84px;
 }
