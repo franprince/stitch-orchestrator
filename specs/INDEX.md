@@ -12,4 +12,4 @@
 | 2026-12-24 | [Custom CI](2026-12-24-custom-ci/spec.md)                           | Done   | Recover billing refusals for private PRs and post-merge checks across managed projects.     |
 | 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Show post-merge check results and runners alongside current work and operator actions.      |
 | 2026-12-24 | [Independent dashboard](2026-12-24-independent-dashboard/spec.md)   | Done   | Automate verified dashboard-only releases with rollback and keep the worker manual.         |
-| 2026-12-24 | [Bounded repo sync](2026-12-24-bounded-concurrent-sync/spec.md)     | Done   | Bound CLI repository sync concurrency with failure isolation and persistent write ordering. |
+| 2026-12-24 | [Bounded repo sync](2026-12-24-bounded-concurrent-sync/spec.md)     | Done   | Bound CLI repository sync concurrency with failure isolation and in-memory write ordering.  |

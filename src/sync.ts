@@ -7,7 +7,6 @@ export const DEFAULT_SYNC_CONCURRENCY = 4;
 export type SyncOptions = {
   concurrency?: number;
   client?: (repo: Repo) => API;
-  now?: () => number;
   onSync?: (repo: Repo, count: number, committed: boolean) => void;
   onError?: (repo: Repo, error: unknown) => void;
 };
@@ -38,19 +37,25 @@ export function createSyncer(q: Queue, options: SyncOptions = {}) {
   );
   const client =
     options.client ?? ((repo: Repo) => (process.env.GITHUB_TOKEN ? github(repo) : githubCli(repo)));
-  const now = options.now ?? (() => Date.now());
   const limit = createLimiter(maxConcurrency);
   const serializeWrite = createLimiter(1);
+  const nextSeq = new Map<Repo, number>();
+  const committedSeq = new Map<Repo, number>();
 
   async function sync(repo: Repo): Promise<{ count: number; committed: boolean }> {
     return limit(async () => {
-      const seq = q.beginSync(repo);
-      const startedAt = now();
+      const seq = (nextSeq.get(repo) ?? 0) + 1;
+      nextSeq.set(repo, seq);
       const api = client(repo);
       const rows = await collect(repo, (page) =>
         api("pulls?state=open&base=" + targets[repo] + "&per_page=100&page=" + page),
       );
-      const committed = await serializeWrite(async () => q.replace(repo, rows, startedAt, seq));
+      const committed = await serializeWrite(async () => {
+        if ((committedSeq.get(repo) ?? 0) >= seq) return false;
+        q.replace(repo, rows);
+        committedSeq.set(repo, seq);
+        return true;
+      });
       options.onSync?.(repo, rows.length, committed);
       return { count: rows.length, committed };
     });

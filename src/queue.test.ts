@@ -398,8 +398,8 @@ test("replace only updates active rows for the synced repo when historical inact
   const beforeUpdate = totalChanges();
   q.replace(repo, [activeA, activeC]);
   const afterUpdate = totalChanges();
-  // 2 previously active rows deactivated + 2 upserted rows + 1 syncs row + 1 sync_order row = 6.
-  expect(afterUpdate - beforeUpdate).toBe(2 + 2 + 1 + 1);
+  // 2 previously active rows deactivated + 2 upserted rows + 1 syncs row = 5.
+  expect(afterUpdate - beforeUpdate).toBe(2 + 2 + 1);
   expect(q.list().map((j) => `${j.repo}#${j.num}`)).toEqual([
     "spoty-stats#20001",
     `${repo}#10001`,
@@ -409,8 +409,8 @@ test("replace only updates active rows for the synced repo when historical inact
   const beforeClear = totalChanges();
   q.replace(repo, []);
   const afterClear = totalChanges();
-  // 2 previously active rows deactivated + 0 upserted rows + 1 syncs row + 1 sync_order row = 4.
-  expect(afterClear - beforeClear).toBe(2 + 0 + 1 + 1);
+  // 2 previously active rows deactivated + 0 upserted rows + 1 syncs row = 3.
+  expect(afterClear - beforeClear).toBe(2 + 0 + 1);
   expect(q.list().map((j) => `${j.repo}#${j.num}`)).toEqual(["spoty-stats#20001"]);
 });
 
