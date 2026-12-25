@@ -9,6 +9,8 @@ export interface PlanNote {
 
 type StoredPlanNote = PlanNote & { at: number };
 
+const sourceKey = (num: number, sha: string) => num + ":" + sha;
+
 export class PlanningNotes {
   private notes = new Map<Repo, Map<string, StoredPlanNote>>();
   private planning = new Set<Repo>();
@@ -48,7 +50,7 @@ export class PlanningNotes {
       notes = new Map();
       this.notes.set(repo, notes);
     }
-    notes.set(source ? source.num + ":" + source.sha : "*", {
+    notes.set(source ? sourceKey(source.num, source.sha) : "*", {
       ...note,
       at: Date.now(),
     });
@@ -58,7 +60,7 @@ export class PlanningNotes {
   get(source: ReviewRequest | Repo): PlanNote | undefined {
     const project = typeof source === "string";
     const notes = this.notes.get(project ? source : source.repo);
-    const key = project ? "*" : source.num + ":" + source.sha;
+    const key = project ? "*" : sourceKey(source.num, source.sha);
     const note = notes?.get(key) ?? notes?.get("*");
     if (!note || Date.now() - note.at > 5 * 60_000 || (note.until && Date.now() >= note.until))
       return;
@@ -73,7 +75,8 @@ export class PlanningNotes {
     return Boolean(this.notes.get(repo)?.has("*"));
   }
 
-  deleteKey(repo: Repo, key: string) {
+  deleteSource(repo: Repo, num: number, sha: string) {
+    const key = sourceKey(num, sha);
     if (this.notes.get(repo)?.delete(key)) {
       this._revision++;
       return true;

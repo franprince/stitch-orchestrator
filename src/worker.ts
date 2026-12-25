@@ -27,12 +27,7 @@ import {
   maxBatchLines,
   maxBatchSize,
 } from "./batch-limits";
-import {
-  activePendingSql,
-  BatchStore,
-  type NewerBatchLookup,
-  newerBatchLookup,
-} from "./batch-store";
+import { BatchStore, type NewerBatchLookup, newerBatchLookup } from "./batch-store";
 import {
   changesRequested,
   eligible,
@@ -122,6 +117,7 @@ import {
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
 import { astraKey, ReviewSelectors } from "./review-selector";
 import { fireRoutine, isRejected } from "./routine";
+import { ensureWorkerSchema } from "./schema";
 export type Batch = {
   id: string;
   repo: Repo;
@@ -412,7 +408,7 @@ export class Worker {
       source: "worker",
       reason: "astra-pending",
     });
-    this.planNotes.deleteKey(repo, pr + ":" + head);
+    this.planNotes.deleteSource(repo, pr, head);
     return true;
   }
   protected scope(
@@ -524,25 +520,7 @@ export class Worker {
     );
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, batchCIReads(client(r)));
-    q.db.run(`
-      CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS open_integrations(repo TEXT PRIMARY KEY, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS pr_retirements(
-        repo TEXT,pr INTEGER,head TEXT,requested INTEGER,PRIMARY KEY(repo,pr,head)
-      );
-      CREATE TABLE IF NOT EXISTS pr_eligibility(repo TEXT, num INTEGER, sha TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(repo, num, sha));
-      CREATE INDEX IF NOT EXISTS idx_pr_eligibility_updated
-        ON pr_eligibility(updated);
-      CREATE INDEX IF NOT EXISTS idx_batches_repo_state
-        ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
-      CREATE INDEX IF NOT EXISTS idx_batches_started
-        ON batches(json_extract(data, '$.started'), json_extract(data, '$.repo'));
-      CREATE INDEX IF NOT EXISTS idx_batches_repo_started
-        ON batches(json_extract(data, '$.repo'), json_extract(data, '$.started') DESC);
-      CREATE INDEX IF NOT EXISTS idx_batches_active_pending
-        ON batches(json_extract(data, '$.state'), json_extract(data, '$.repo'))
-        WHERE json_extract(data, '$.state') IN (${activePendingSql});
-    `);
+    ensureWorkerSchema(q.db);
   }
   recordEligibility(
     repo: Repo,
@@ -607,21 +585,7 @@ export class Worker {
     b.message = msg;
     if (reason) b.reason = reason;
     else delete b.reason;
-    this.q.db.transaction(() => {
-      this.q.db.run(
-        "INSERT INTO batches VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
-        [b.id, JSON.stringify(b)],
-      );
-      for (const i of b.items)
-        this.q.db.run("UPDATE jobs SET state=?,session=? WHERE repo=? AND num=? AND sha IN (?,?)", [
-          state,
-          b.session || null,
-          b.repo,
-          i.pr,
-          i.head_sha,
-          b.direct ? b.head! : null,
-        ]);
-    })();
+    this.store.save(b);
     console.log(b.repo, b.id, state, b.pr || "", msg);
   }
   // Only update the historical record. Saving old job states here would
@@ -630,12 +594,7 @@ export class Worker {
     const original = JSON.stringify(b);
     const state = recoveryState(rows);
     const next = { ...b, state, recovery: rows, recoveryChecked: checked };
-    const result = this.q.db.run("UPDATE batches SET data=? WHERE id=? AND data=?", [
-      JSON.stringify(next),
-      b.id,
-      original,
-    ]);
-    if (!result.changes) throw Error("Recovery already claimed");
+    this.store.replaceIfCurrent(b.id, original, next);
     if (JSON.stringify(b.recovery) !== JSON.stringify(rows))
       console.log(
         "Recovery",
@@ -938,10 +897,6 @@ export class Worker {
     const replaced = this.supersededPRs(r);
     // Drafts created outside the worker are not integration attempts. Keep
     // reserving every published integration and any draft tied to a real batch.
-    const tracked = this.q.db.query(
-      `SELECT 1 FROM batches WHERE json_extract(data,'$.repo')=?
-       AND (id=? OR json_extract(data,'$.pr')=?) LIMIT 1`,
-    );
     const integrations: number[] = [];
     const rows = await collect(r, async (n) => {
       const page = await api("pulls?state=open&base=develop&per_page=100&page=" + n);
@@ -950,7 +905,7 @@ export class Worker {
           p.head.repo?.full_name === name(r) &&
           p.head.ref.startsWith("claude/stitch-") &&
           (p.draft !== true ||
-            tracked.get(r, p.head.ref.slice("claude/stitch-".length), p.number)) &&
+            this.store.tracksIntegration(r, p.head.ref.slice("claude/stitch-".length), p.number)) &&
           !replaced.has(p.number)
         )
           integrations.push(p.number);
@@ -969,21 +924,8 @@ export class Worker {
   }
   private offset = new Map<Repo, number>();
   async plan(r: Repo, fresh = true, excluded?: Set<number>) {
-    this.q.db.run(
-      `DELETE FROM pr_eligibility WHERE updated < ? AND NOT EXISTS (
-      SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
-      AND j.sha=pr_eligibility.sha AND j.active=1 AND j.state='queued'
-      AND json_extract(pr_eligibility.data,'$.reason') IN ('astra-pending','astra-backoff','scope-repair')
-    )`,
-      [Date.now() - 5 * 60_000],
-    );
-    if (fresh) {
-      this.planNotes.clear(r);
-      this.q.db.run(
-        "DELETE FROM pr_eligibility WHERE repo=? AND json_extract(data, '$.status') != 'excluded' AND json_extract(data,'$.reason') IS NOT 'scope-repair'",
-        [r],
-      );
-    }
+    this.store.pruneEligibility(r, fresh);
+    if (fresh) this.planNotes.clear(r);
     const api = this.client(r);
     const { rows, integrating } = await this.openPRs(r, api);
     this.q.replace(r, rows);
@@ -1336,15 +1278,7 @@ export class Worker {
     // The queue records priority, never permission. A busy project can have
     // accumulated corrections over several CI polls or a worker restart.
     if (!requests.length) {
-      const queued = this.q.db
-        .query<{ num: number; sha: string }, [string]>(
-          `SELECT j.num,j.sha FROM jobs j JOIN pr_eligibility e
-         ON j.repo=e.repo AND j.num=e.num AND j.sha=e.sha
-         WHERE j.repo=? AND j.active=1 AND j.draft=0 AND j.state='queued'
-           AND json_extract(e.data,'$.reason')='scope-repair'
-         ORDER BY e.updated,j.num LIMIT 1`,
-        )
-        .get(r);
+      const queued = this.store.queuedRepair(r);
       if (queued) {
         const api = this.client(r);
         const { rows, integrating } = await this.openPRs(r, api);
@@ -1358,10 +1292,7 @@ export class Worker {
         }
         // Refresh against the new head, base, or automation setting through
         // normal planning. Never promote the rejected source on a failed retry.
-        this.q.db.run(
-          "DELETE FROM pr_eligibility WHERE repo=? AND num=? AND sha=? AND json_extract(data,'$.reason')='scope-repair'",
-          [r, queued.num, queued.sha],
-        );
+        this.store.clearRepair(r, queued.num, queued.sha);
       }
     }
     // These candidates are derived from fresh Loop evidence. Do not persist
@@ -1561,10 +1492,7 @@ export class Worker {
     const checkpoint = (state: string, message = "", reason?: BatchReason) => {
       this.q.db
         .transaction(() => {
-          const row = this.q.db
-            .query<{ data: string }, [string]>("SELECT data FROM batches WHERE id=?")
-            .get(b.id);
-          if (row?.data !== snapshot) throw superseded;
+          if (this.store.snapshot(b.id) !== snapshot) throw superseded;
           this.save(b, state, message, reason);
           snapshot = JSON.stringify(b);
         })
@@ -3814,19 +3742,7 @@ export class Worker {
   // Drain one already queued evaluation while a batch owns the project. A
   // scope result never schedules a second batch or authorizes a merge here.
   private async continueScope(repo: Repo, participants: Repo[]) {
-    const deferred = this.q.db
-      .query<{ num: number; sha: string }, [string, number]>(
-        `SELECT j.num,j.sha FROM jobs j LEFT JOIN pr_eligibility e
-      ON e.repo=j.repo AND e.num=j.num AND e.sha=j.sha
-      WHERE j.repo=? AND j.active=1 AND j.draft=0 AND j.state='queued' AND
-      (json_extract(e.data,'$.reason') IN ('astra-pending','astra-backoff')
-       OR ((e.num IS NULL OR (e.updated<? AND
-          (json_extract(e.data,'$.reasons[0]')='astra-manual' OR json_extract(e.data,'$.reason')='scope-repair'))) AND EXISTS (
-         SELECT 1 FROM astra_scope_details d JOIN astra_scope s ON s.id=d.id
-         WHERE d.repo=j.repo AND d.num=j.num AND d.head=j.sha AND s.verdict='manual'
-       ))) ORDER BY e.updated,j.created,j.num LIMIT 15`,
-      )
-      .all(repo, Date.now() - 120000);
+    const deferred = this.store.deferredScopes(repo);
     if (!deferred.length || !this.budget(participants).order.includes(repo)) return;
     const reserved = reservations(this.findHeld([repo]), repo);
     const next = deferred.find(
@@ -3859,10 +3775,10 @@ export class Worker {
           source: "worker",
           reason: "scope-repair",
         });
-        this.planNotes.deleteKey(repo, num + ":" + sha);
+        this.planNotes.deleteSource(repo, num, sha);
       } else if (this.admitted(api, repo, item, base)) {
         this.recordEligibility(repo, num, sha, { status: "eligible", source: "worker" });
-        this.planNotes.deleteKey(repo, num + ":" + sha);
+        this.planNotes.deleteSource(repo, num, sha);
       }
     } catch {
       console.warn("Scope check deferred", repo, num);

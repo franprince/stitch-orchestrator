@@ -1,20 +1,18 @@
 import type { Database } from "bun:sqlite";
 import type { EligibilityStatus } from "./eligibility";
 import type { Repo } from "./queue";
+import { activePendingSql, activeSql, pendingSql } from "./schema";
 import type { Batch } from "./worker";
 
-export const activeSql = "'awaiting','checking','merging','closing'";
-export const pendingSql = "'retryQueued','requeued'";
-export const activePendingSql = `${activeSql},${pendingSql}`;
-export const heldSql = "'hold','recovering','waiting','observing'";
+const heldSql = "'hold','recovering','waiting','observing'";
 
-export interface BatchRow {
+interface BatchRow {
   data: string;
 }
 
 export type NewerBatchLookup = (b: Batch) => boolean;
 
-export function repoFilter(repos: Repo[]) {
+function repoFilter(repos: Repo[]) {
   const unique = [...new Set(repos)];
   if (!unique.length) return undefined;
   const qs = unique.map(() => "?").join(",");
@@ -24,13 +22,13 @@ export function repoFilter(repos: Repo[]) {
   };
 }
 
-export function parseBatch(row: BatchRow): Batch;
-export function parseBatch(row: BatchRow | null | undefined): Batch | undefined;
-export function parseBatch(row: BatchRow | null | undefined): Batch | undefined {
+function parseBatch(row: BatchRow): Batch;
+function parseBatch(row: BatchRow | null | undefined): Batch | undefined;
+function parseBatch(row: BatchRow | null | undefined): Batch | undefined {
   return row ? (JSON.parse(row.data) as Batch) : undefined;
 }
 
-export function parseBatches(rows: BatchRow[]): Batch[] {
+function parseBatches(rows: BatchRow[]): Batch[] {
   return rows.map((row) => parseBatch(row));
 }
 
@@ -108,7 +106,7 @@ export class BatchStore {
     );
   }
 
-  queryByRepos(repos: Repo[], extraWhere = "") {
+  private queryByRepos(repos: Repo[], extraWhere = "") {
     const filter = repoFilter(repos);
     if (!filter) return [];
     const where = extraWhere ? `${filter.clause} AND ${extraWhere}` : filter.clause;
@@ -175,6 +173,10 @@ export class BatchStore {
         )
         .all(),
     );
+  }
+
+  snapshot(id: string) {
+    return this.db.query<BatchRow, [string]>("SELECT data FROM batches WHERE id=?").get(id)?.data;
   }
 
   findById(id: string) {
@@ -309,9 +311,98 @@ export class BatchStore {
       .query<{ ok: number }, string[]>(
         `SELECT 1 AS ok FROM batches
          WHERE ${filter.clause}
-           AND json_extract(data, '$.state') IN ('retryQueued','requeued','recovering')
+           AND json_extract(data, '$.state') IN (${pendingSql},'recovering')
          LIMIT 1`,
       )
       .get(...filter.repos);
+  }
+
+  save(b: Batch) {
+    const state = b.state;
+    this.db.transaction(() => {
+      this.db.run(
+        "INSERT INTO batches VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+        [b.id, JSON.stringify(b)],
+      );
+      for (const i of b.items)
+        this.db.run("UPDATE jobs SET state=?,session=? WHERE repo=? AND num=? AND sha IN (?,?)", [
+          state,
+          b.session || null,
+          b.repo,
+          i.pr,
+          i.head_sha,
+          b.direct ? b.head! : null,
+        ]);
+    })();
+  }
+
+  replaceIfCurrent(id: string, original: string, next: Batch) {
+    const result = this.db.run("UPDATE batches SET data=? WHERE id=? AND data=?", [
+      JSON.stringify(next),
+      id,
+      original,
+    ]);
+    if (!result.changes) throw Error("Recovery already claimed");
+  }
+
+  tracksIntegration(repo: Repo, id: string, pr: number) {
+    const tracked = this.db.query(
+      `SELECT 1 FROM batches WHERE json_extract(data,'$.repo')=?
+       AND (id=? OR json_extract(data,'$.pr')=?) LIMIT 1`,
+    );
+
+    return !!tracked.get(repo, id, pr);
+  }
+
+  pruneEligibility(r: Repo, fresh: boolean) {
+    this.db.run(
+      `DELETE FROM pr_eligibility WHERE updated < ? AND NOT EXISTS (
+      SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
+      AND j.sha=pr_eligibility.sha AND j.active=1 AND j.state='queued'
+      AND json_extract(pr_eligibility.data,'$.reason') IN ('astra-pending','astra-backoff','scope-repair')
+    )`,
+      [Date.now() - 5 * 60_000],
+    );
+    if (fresh) {
+      this.db.run(
+        "DELETE FROM pr_eligibility WHERE repo=? AND json_extract(data, '$.status') != 'excluded' AND json_extract(data,'$.reason') IS NOT 'scope-repair'",
+        [r],
+      );
+    }
+  }
+
+  queuedRepair(r: Repo) {
+    return this.db
+      .query<{ num: number; sha: string }, [string]>(
+        `SELECT j.num,j.sha FROM jobs j JOIN pr_eligibility e
+         ON j.repo=e.repo AND j.num=e.num AND j.sha=e.sha
+         WHERE j.repo=? AND j.active=1 AND j.draft=0 AND j.state='queued'
+           AND json_extract(e.data,'$.reason')='scope-repair'
+         ORDER BY e.updated,j.num LIMIT 1`,
+      )
+      .get(r);
+  }
+
+  clearRepair(r: Repo, num: number, sha: string) {
+    this.db.run(
+      "DELETE FROM pr_eligibility WHERE repo=? AND num=? AND sha=? AND json_extract(data,'$.reason')='scope-repair'",
+      [r, num, sha],
+    );
+  }
+
+  deferredScopes(repo: Repo) {
+    return this.db
+      .query<{ num: number; sha: string }, [string, number]>(
+        `SELECT j.num,j.sha FROM jobs j LEFT JOIN pr_eligibility e
+      ON e.repo=j.repo AND e.num=j.num AND e.sha=j.sha
+      WHERE j.repo=? AND j.active=1 AND j.draft=0 AND j.state='queued' AND
+      (json_extract(e.data,'$.reason') IN ('astra-pending','astra-backoff')
+       OR ((e.num IS NULL OR (e.updated<? AND
+          (json_extract(e.data,'$.reasons[0]')='astra-manual' OR json_extract(e.data,'$.reason')='scope-repair'))) AND EXISTS (
+         SELECT 1 FROM astra_scope_details d JOIN astra_scope s ON s.id=d.id
+         WHERE d.repo=j.repo AND d.num=j.num AND d.head=j.sha AND s.verdict='manual'
+       ))) ORDER BY e.updated,j.created,j.num LIMIT 15`,
+      )
+      .all(repo, Date.now() - 120000);
   }
 }

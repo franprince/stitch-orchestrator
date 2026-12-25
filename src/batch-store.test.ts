@@ -95,9 +95,31 @@ test("PlanningNotes tracks revision, project fallback, expiry, deletion, and pla
   expect(notes.get({ repo, num: 5, sha: sha1 })?.reason).toBe("PR wait");
   expect(notes.nextExpiry(Date.now())).not.toBeNull();
 
-  expect(notes.deleteKey(repo, `5:${sha1}`)).toBe(true);
-  expect(notes.deleteKey(repo, `5:${sha1}`)).toBe(false);
+  expect(notes.deleteSource(repo, 5, sha1)).toBe(true);
+  expect(notes.deleteSource(repo, 5, sha1)).toBe(false);
   expect(notes.clear(repo)).toBe(true);
   expect(notes.clear(repo)).toBe(false);
   expect(notes.hasAny(repo)).toBe(false);
+});
+
+test("failed job updates roll back batch writes and stale recovery cannot win", () => {
+  const q = new Queue();
+  new Worker(q);
+  const store = new BatchStore(q.db);
+  const batch = makeBatch("atomic", 7, "waiting");
+  q.db.run("INSERT INTO jobs(repo,num,sha) VALUES(?,?,?)", [repo, 7, sha1]);
+  q.db.run(
+    "CREATE TRIGGER reject_job BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT, 'job rejected'); END",
+  );
+  expect(() => store.save(batch)).toThrow("job rejected");
+  expect(store.findById(batch.id)).toBeUndefined();
+  q.db.run("DROP TRIGGER reject_job");
+  store.save(batch);
+  const original = JSON.stringify(batch);
+  store.replaceIfCurrent(batch.id, original, { ...batch, state: "observing" });
+  expect(() => store.replaceIfCurrent(batch.id, original, batch)).toThrow(
+    "Recovery already claimed",
+  );
+  expect(store.findById(batch.id)?.state).toBe("observing");
+  expect(q.db.query("SELECT state FROM jobs").get()).toEqual({ state: "waiting" });
 });
