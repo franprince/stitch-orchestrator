@@ -6269,7 +6269,48 @@ test("mobile filter bottom sheet markup, styles, and Loop search parity controls
   expect(css).toContain("#filters[open] .popover");
 });
 
-test("desktop filter popover renders group headings, two-column PR grid, and pinned footer styles", async () => {
+function stripMaxWidthMediaBlocks(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const match = /@media\s*\([^)]*max-width\s*:/g;
+    match.lastIndex = i;
+    const found = match.exec(css);
+    if (!found) {
+      out += css.slice(i);
+      break;
+    }
+    out += css.slice(i, found.index);
+    const openBrace = css.indexOf("{", found.index);
+    if (openBrace === -1) break;
+    let depth = 1;
+    let j = openBrace + 1;
+    while (j < css.length && depth > 0) {
+      if (css[j] === "{") depth++;
+      else if (css[j] === "}") depth--;
+      j++;
+    }
+    i = j;
+  }
+  return out;
+}
+
+function findHeadlessBrowser(): string | null {
+  for (const bin of [
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+  ]) {
+    const resolved = bin.startsWith("/") ? (Bun.file(bin).size > 0 ? bin : null) : Bun.which(bin);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+test("desktop filter popover renders group headings, two-column PR grid, and pinned footer under constrained height", async () => {
   const { send, login } = setup();
   await login();
   const html = await (await send("")).text();
@@ -6279,6 +6320,17 @@ test("desktop filter popover renders group headings, two-column PR grid, and pin
   expect(html).toContain(
     '<div id="review-filters">\n            <h3 class="filter-group-title">Revisión</h3>',
   );
+
+  const filtersMatch = html.match(/<details\b[^>]*\bid="filters"[^>]*>[\s\S]*?<\/details>/);
+  expect(filtersMatch).not.toBeNull();
+  const filtersHtml = filtersMatch![0];
+  const bodyStart = filtersHtml.indexOf('<div class="filter-sheet-body">');
+  const footerStart = filtersHtml.indexOf('<div class="filter-sheet-footer">');
+  expect(bodyStart).toBeGreaterThan(-1);
+  expect(footerStart).toBeGreaterThan(bodyStart);
+  const bodyHtml = filtersHtml.slice(bodyStart, footerStart);
+  const footerHtml = filtersHtml.slice(footerStart);
+
   for (const id of [
     "stage",
     "state",
@@ -6288,16 +6340,166 @@ test("desktop filter popover renders group headings, two-column PR grid, and pin
     "level",
     "model",
     "verdict",
-    "reset",
   ]) {
-    expect(html).toContain(`id="${id}"`);
+    expect(bodyHtml).toContain(`id="${id}"`);
   }
+  expect(bodyHtml).not.toContain('id="reset"');
+  expect(footerHtml).toContain('id="reset"');
+  expect(footerHtml).toContain('id="filters-apply"');
+
   const css = uiText("panel.css");
-  expect(css).toContain("#filters .popover:has(#pr-filter:not([hidden]))");
-  expect(css).toContain("grid-template-columns: repeat(2, minmax(0, 1fr))");
-  expect(css).toContain(".filter-group-title");
-  expect(css).toContain("scrollbar-width: thin;");
-  expect(css).toContain("border-top: 1px solid var(--border);");
+  // Strip @media (max-width: ...) blocks so mobile bottom-sheet rules cannot satisfy desktop checks.
+  const desktopCss = stripMaxWidthMediaBlocks(css);
+
+  const popoverRule = desktopCss.match(/(?:^|\n)#filters \.popover\s*\{([^}]*)\}/);
+  expect(popoverRule).not.toBeNull();
+  expect(popoverRule?.[1]).toMatch(/display:\s*flex;/);
+  expect(popoverRule?.[1]).toMatch(/flex-direction:\s*column;/);
+  expect(popoverRule?.[1]).toMatch(/max-height:\s*[^;]+;/);
+  expect(popoverRule?.[1]).toMatch(/overflow:\s*hidden;/);
+  expect(popoverRule?.[1]).not.toMatch(/overflow-y:\s*(?:auto|scroll);/);
+
+  const bodyRule = desktopCss.match(/(?:^|\n)\.filter-sheet-body\s*\{([^}]*)\}/);
+  expect(bodyRule).not.toBeNull();
+  expect(bodyRule?.[1]).toMatch(/flex:\s*1\s+1\s+auto;/);
+  expect(bodyRule?.[1]).toMatch(/min-height:\s*0;/);
+  expect(bodyRule?.[1]).toMatch(/overflow-y:\s*auto;/);
+  expect(bodyRule?.[1]).toMatch(/scrollbar-width:\s*thin;/);
+
+  const footerRule = desktopCss.match(/(?:^|\n)\.filter-sheet-footer\s*\{([^}]*)\}/);
+  expect(footerRule).not.toBeNull();
+  expect(footerRule?.[1]).toMatch(/flex:\s*(?:none|0\s+0\s+auto);/);
+  expect(footerRule?.[1]).toMatch(/border-top:\s*1px solid var\(--border\);/);
+  expect(footerRule?.[1]).toMatch(/background:\s*var\(--panel\);/);
+
+  expect(desktopCss).toContain("#filters .popover:has(#pr-filter:not([hidden]))");
+  expect(desktopCss).toContain("grid-template-columns: repeat(2, minmax(0, 1fr))");
+  expect(desktopCss).toContain(".filter-group-title");
+
+  // Real browser layout check: under constrained desktop height, .filter-sheet-body scrolls
+  // while .filter-sheet-footer and #reset stay pinned and visible inside #filters-sheet.
+  const browser = findHeadlessBrowser();
+  if (browser) {
+    const fixtureHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>${css}</style>
+</head>
+<body>
+  <div class="tools" style="position: relative; padding: 24px;">
+    ${filtersHtml}
+  </div>
+  <pre id="layout-report"></pre>
+  <script>
+    const details = document.getElementById("filters");
+    details.open = true;
+    const batch = document.getElementById("batch-filter");
+    if (batch) batch.hidden = true;
+    const pr = document.getElementById("pr-filter");
+    if (pr) pr.hidden = false;
+    const sheet = document.getElementById("filters-sheet");
+    sheet.style.maxHeight = "200px";
+    const body = sheet.querySelector(".filter-sheet-body");
+    const footer = sheet.querySelector(".filter-sheet-footer");
+    const reset = document.getElementById("reset");
+    const rect = (el) => {
+      const r = el.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const sheetBefore = rect(sheet);
+    const bodyBefore = rect(body);
+    const footerBefore = rect(footer);
+    const resetBefore = rect(reset);
+    const sheetStyle = getComputedStyle(sheet);
+    const bodyStyle = getComputedStyle(body);
+    const sheetMetrics = {
+      overflowY: sheetStyle.overflowY,
+      scrollHeight: sheet.scrollHeight,
+      clientHeight: sheet.clientHeight,
+    };
+    const bodyMetricsBefore = {
+      overflowY: bodyStyle.overflowY,
+      scrollHeight: body.scrollHeight,
+      clientHeight: body.clientHeight,
+      scrollTop: body.scrollTop,
+    };
+    body.scrollTop = body.scrollHeight;
+    const bodyScrollTopAfter = body.scrollTop;
+    const footerAfter = rect(footer);
+    const resetAfter = rect(reset);
+    document.getElementById("layout-report").textContent = JSON.stringify({
+      sheetBefore,
+      bodyBefore,
+      footerBefore,
+      resetBefore,
+      sheetMetrics,
+      bodyMetricsBefore,
+      bodyScrollTopAfter,
+      footerAfter,
+      resetAfter,
+    });
+  </script>
+</body>
+</html>`;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return new Response(fixtureHtml, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      },
+    });
+    try {
+      const proc = Bun.spawn(
+        [
+          browser,
+          "--headless",
+          "--no-sandbox",
+          "--disable-gpu",
+          "--no-proxy-server",
+          "--window-size=1280,620",
+          "--dump-dom",
+          `http://127.0.0.1:${server.port}/`,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+      expect(exitCode).toBe(0);
+      const reportMatch = stdout.match(/<pre id="layout-report">([\s\S]*?)<\/pre>/);
+      expect(reportMatch).not.toBeNull();
+      const report = JSON.parse(reportMatch![1].replaceAll("&quot;", '"'));
+
+      // Outer popover stays non-scrolling; body absorbs vertical overflow and scrolls.
+      expect(report.sheetMetrics.overflowY).toBe("hidden");
+      expect(report.sheetMetrics.scrollHeight).toBeLessThanOrEqual(
+        report.sheetMetrics.clientHeight + 1,
+      );
+      expect(report.bodyMetricsBefore.overflowY).toBe("auto");
+      expect(report.bodyMetricsBefore.scrollHeight).toBeGreaterThan(
+        report.bodyMetricsBefore.clientHeight,
+      );
+      expect(report.bodyScrollTopAfter).toBeGreaterThan(0);
+
+      // Footer and #reset remain visible inside #filters-sheet and stay pinned while body scrolls.
+      expect(report.footerBefore.height).toBeGreaterThan(0);
+      expect(report.resetBefore.height).toBeGreaterThan(0);
+      expect(report.bodyBefore.bottom).toBeLessThanOrEqual(report.footerBefore.top + 1);
+      expect(report.footerBefore.top).toBeGreaterThanOrEqual(report.sheetBefore.top - 1);
+      expect(report.footerBefore.bottom).toBeLessThanOrEqual(report.sheetBefore.bottom + 1);
+      expect(report.resetBefore.top).toBeGreaterThanOrEqual(report.sheetBefore.top - 1);
+      expect(report.resetBefore.bottom).toBeLessThanOrEqual(report.sheetBefore.bottom + 1);
+      expect(Math.abs(report.footerAfter.top - report.footerBefore.top)).toBeLessThanOrEqual(1);
+      expect(Math.abs(report.footerAfter.bottom - report.footerBefore.bottom)).toBeLessThanOrEqual(
+        1,
+      );
+      expect(Math.abs(report.resetAfter.top - report.resetBefore.top)).toBeLessThanOrEqual(1);
+      expect(Math.abs(report.resetAfter.bottom - report.resetBefore.bottom)).toBeLessThanOrEqual(1);
+    } finally {
+      server.stop(true);
+    }
+  }
 });
 
 test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
