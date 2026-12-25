@@ -97,9 +97,13 @@ Fran authorized Codex overflow for PR reviews, preserving subscriptions, avoidin
 29. When only `develop` advances, refresh at most one approval per project per poll. Wait for the current batch and give the first pending review up to five minutes before starting another for that base. Changes to code, requirements or findings still allow parallel review. Revalidate both commits before merging.
 30. After an inconclusive retry, wait for new evidence. A timeout alone cannot justify a repair request. Preserve operator pauses, uncertain closes and active integrations. Keep a failed CI attempt queued until its replacement is reserved atomically.
 
+See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how the panel reports this work.
+
+## Independent suggestions on busy goals
+
+31. An open PR or an active task must not prevent Stitch from preparing proposals for a separate suggestion on the same eligible goal. Request at most one per goal per poll. Respect existing task reservations, pauses, model availability, freshness and delivery receipts. Keep task progress visible and require the entire goal to drain before another generation.
+
 ## Read-only inspection and base-branch advice
 
-31. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links, and emit the neutral `Solo lectura` (`readonly`) verdict instead of `Sugerida` when no conflict or high risk applies.
-32. Keep task starts and automatic dispatch blocked for read-only projects until Stitch confirms `develop`, while unlocking pending solution inspection from suggestion titles and **Ver detalle** via the read-only **Detalle de solución** modal (with alternative switching, risk/scope badges, advisor note, Stitch links and a single **Cerrar** button), marking read-only projects in the sidebar and capacity summary, and consolidating read-only banners into a single alert.
-
-See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how the panel reports this work.
+32. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links, and emit the neutral `Solo lectura` (`readonly`) verdict instead of `Sugerida` when no conflict or high risk applies.
+33. Keep task starts and automatic dispatch blocked for read-only projects until Stitch confirms `develop`, while unlocking pending solution inspection from suggestion titles and **Ver detalle** via the read-only **Detalle de solución** modal (with alternative switching, risk/scope badges, advisor note, Stitch links and a single **Cerrar** button), marking read-only projects in the sidebar and capacity summary, and consolidating read-only banners into a single alert.
