@@ -17,7 +17,7 @@ import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
-import { fromGitHub, oid } from "./review-patch";
+import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
 
 export type ReviewConfig = {
   env?: Record<string, string | undefined>;
@@ -330,6 +330,7 @@ export class LoopReview {
       proposal.files,
       sha,
       priorRegression,
+      (rejected) => rejectedPythonFiles(api, base, rejected),
     );
     const finding =
       feedback.verdict === "block" ||
