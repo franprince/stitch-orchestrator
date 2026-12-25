@@ -16,6 +16,7 @@ import {
   subject,
 } from "./dependency-review";
 import { type API, dependencyAPI, GitHubError } from "./github";
+import { ownRepo } from "./loop-api";
 import { fingerprint, LoopEffects } from "./loop-effects";
 import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
@@ -32,8 +33,84 @@ type Status =
   | "closed"
   | "merged";
 type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
+export type DependencyStatusItem = {
+  repo: string;
+  pr: number;
+  branch: string;
+  status: Status;
+  started: number;
+  updated: number;
+  busy?: boolean;
+};
+export type DependencyStatusSnapshot = {
+  active: DependencyStatusItem[];
+  recent: DependencyStatusItem[];
+  deferredRepos: string[];
+};
 const minute = 60000;
 const running = (s: Status) => ["sync", "review", "waiting", "diagnosing"].includes(s);
+
+export function dependencyStatus(
+  db: Database,
+  enabled: string[],
+  batchRepos: string[] = enabled,
+  now = Date.now(),
+): DependencyStatusSnapshot {
+  try {
+    if (!db.query("SELECT 1 FROM dependency_prs LIMIT 1").get()) {
+      return { active: [], recent: [], deferredRepos: [] };
+    }
+  } catch {
+    return { active: [], recent: [], deferredRepos: [] };
+  }
+  const allowed = [...projects(db, enabled)];
+  const placeholders = allowed.map(() => "?").join(",");
+  const rows = db
+    .query<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated">, string[]>(
+      `SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+       WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
+       UNION ALL
+       SELECT repo,pr,branch,status,started,updated FROM (
+         SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+         WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing')
+         ORDER BY updated DESC LIMIT 10
+       )`,
+    )
+    .all(...allowed, ...allowed);
+  const cutoff = now - 3 * minute;
+  const enabledSet = new Set(enabled);
+  const batchSet = new Set(batchRepos.filter((r) => r && r !== ownRepo && enabledSet.has(r)));
+  const active: DependencyStatusItem[] = [];
+  const recent: DependencyStatusItem[] = [];
+  const deferred = new Set<string>();
+  for (const row of rows) {
+    if (running(row.status)) {
+      const busy = row.updated > cutoff && batchSet.has(row.repo);
+      active.push({
+        repo: row.repo,
+        pr: row.pr,
+        branch: row.branch,
+        status: row.status,
+        started: row.started,
+        updated: row.updated,
+        busy,
+      });
+      if (busy) deferred.add(row.repo);
+    } else {
+      recent.push({
+        repo: row.repo,
+        pr: row.pr,
+        branch: row.branch,
+        status: row.status,
+        started: row.started,
+        updated: row.updated,
+      });
+    }
+  }
+  active.sort((a, b) => b.updated - a.updated);
+  recent.sort((a, b) => b.updated - a.updated);
+  return { active, recent, deferredRepos: [...deferred] };
+}
 
 export class Dependencies {
   private effects: LoopEffects;
