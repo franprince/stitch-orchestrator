@@ -307,7 +307,7 @@ class Native(unittest.TestCase):
     def test_six_workflow_twelve_job_call_counts_no_duplicate_base_reads(self):
         # Regression test: W=6 workflows, J=12 failed jobs (2 per workflow).
         # Assert 0 redundant base workflow reads, 0 /contents/.github/workflows?ref=base reads,
-        # 0 duplicate workflow reads in process(), <= 1 SSH snapshot in process(), and 0 gh api forks.
+        # 0 duplicate workflow reads in process(), and <= 1 SSH snapshot in process().
         multi_job_source = native.adapt(
             SOURCE.replace(
                 b"  publish:",

@@ -2,16 +2,13 @@
 import base64
 import concurrent.futures
 import hashlib
-import http.client
 import json
 import os
 import pathlib
 import re
 import secrets
-import ssl
 import subprocess
 import tempfile
-import threading
 import time
 from urllib.parse import urlencode
 
@@ -31,11 +28,6 @@ BILLING = ("The job was not started because recent account payments have failed 
            "or your spending limit needs to be increased.")
 STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"}
 MAX_WORKERS = 6
-
-_TOKEN = None
-_TOKEN_LOCK = threading.Lock()
-_HTTP_LOCAL = threading.local()
-_SSL_CONTEXT = ssl.create_default_context()
 
 
 def map_concurrent(fn, items, max_workers=MAX_WORKERS):
@@ -220,104 +212,18 @@ def active(repo):
     return repo in NATIVE and repo in projects(key="fallback")
 
 
-def _fetch_token():
-    result = subprocess.run(
-        ["gh", "auth", "token", "--hostname", "github.com"],
-        capture_output=True, text=True, timeout=15, check=False,
-    )
-    token = (result.stdout or "").strip()
-    if result.returncode or not token:
-        raise RuntimeError("GitHub token unavailable")
-    return token
-
-
-def _get_token(failed=None):
-    global _TOKEN
-    with _TOKEN_LOCK:
-        if _TOKEN is None or (failed is not None and _TOKEN == failed):
-            _TOKEN = _fetch_token()
-        return _TOKEN
-
-
-def _make_connection():
-    return http.client.HTTPSConnection("api.github.com", timeout=35, context=_SSL_CONTEXT)
-
-
-def _get_connection():
-    conn = getattr(_HTTP_LOCAL, "conn", None)
-    if conn is not None:
-        return conn, True
-    conn = _make_connection()
-    _HTTP_LOCAL.conn = conn
-    return conn, False
-
-
-def _close_connection():
-    conn = getattr(_HTTP_LOCAL, "conn", None)
-    if conn is not None:
-        _HTTP_LOCAL.conn = None
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-
 def api(repo, path="", data=None, method="GET"):
     if repo not in REPOS and repo not in MANAGED and repo not in NATIVE:
         raise ValueError("Outside configured projects")
-    redacted = "GitHub request failed: " + method + " " + path.split("?")[0]
-    url = "/repos/" + repo + path
-    body = json.dumps(data).encode("utf-8") if data is not None else None
-    refreshed = False
-    reconnected = False
-    try:
-        token = _get_token()
-    except RuntimeError:
-        raise RuntimeError(redacted) from None
-    while True:
-        headers = {
-            "Authorization": "Bearer " + token,
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "stitch-pc-ci",
-            "Connection": "keep-alive",
-        }
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        conn, reused = _get_connection()
-        try:
-            conn.request(method, url, body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read()
-        except (http.client.RemoteDisconnected, http.client.BadStatusLine,
-                BrokenPipeError, ConnectionResetError):
-            _close_connection()
-            if method == "GET" and reused and not reconnected:
-                reconnected = True
-                continue
-            # Never log response bodies, tokens, or the encoded runner config.
-            raise RuntimeError(redacted) from None
-        except (http.client.HTTPException, OSError):
-            _close_connection()
-            raise RuntimeError(redacted) from None
-        if getattr(resp, "will_close", False):
-            _close_connection()
-        if resp.status == 401 and not refreshed:
-            refreshed = True
-            try:
-                token = _get_token(failed=token)
-            except RuntimeError:
-                raise RuntimeError(redacted) from None
-            continue
-        if 200 <= resp.status < 300:
-            try:
-                return json.loads(raw) if raw else None
-            except ValueError:
-                raise RuntimeError(redacted) from None
-        if resp.status >= 500:
-            _close_connection()
+    args = ["gh", "api", "--hostname", "github.com", "-X", method, "repos/" + repo + path]
+    if data is not None:
+        args.extend(["--input", "-"])
+    result = subprocess.run(args, input=json.dumps(data).encode() if data is not None else None,
+                            capture_output=True, timeout=35, check=False)
+    if result.returncode:
         # Never log response bodies or the encoded runner config.
-        raise RuntimeError(redacted)
+        raise RuntimeError("GitHub request failed: " + method + " " + path.split("?")[0])
+    return json.loads(result.stdout) if result.stdout else None
 
 
 def same_run(q, run):
