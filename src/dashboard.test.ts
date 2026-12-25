@@ -19949,6 +19949,105 @@ test("Resumen hides #publication and #batch-capacity while rendering slim schedu
   expect(rel.elements.get("history").hidden).toBeFalse();
 });
 
+test("Próxima ventana strip renders En pausa, Sin horario, and hides outside Resumen or with no projects", () => {
+  const nextAt = Date.UTC(2026, 11, 25, 2, 0, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+  const scheduledSetting = {
+    revision: 0,
+    scheduled: true,
+    days: [1, 2, 3, 4, 5],
+    time: "23:00",
+    timeoutMinutes: 60,
+    retries: 2,
+    retryMinutes: 5,
+    nextAt,
+  };
+  const manualSetting = {
+    revision: 0,
+    scheduled: false,
+    days: [],
+    time: "23:00",
+    timeoutMinutes: 60,
+    retries: 2,
+    retryMinutes: 5,
+  };
+
+  // 1. All publishable projects paused -> "En pausa" (even when a non-publishable repo is active and paused repos have nextAt).
+  const allPaused = sampleSnapshot({
+    prRepos: [repo, secondRepo, thirdRepo],
+    publish: [repo, secondRepo],
+    stopped: [repo, secondRepo],
+    releaseSettings: {
+      [repo]: scheduledSetting,
+      [secondRepo]: scheduledSetting,
+    },
+  });
+  const pausedHarness = createPanelHarness(allPaused, { hash: "#resumen", manualTimers: true });
+  expect(pausedHarness.elements.get("overview-schedule").hidden).toBeFalse();
+  expect(pausedHarness.elements.get("overview-next-release").textContent).toBe("En pausa");
+
+  // 2. No project has a scheduled window -> "Sin horario" (including partial pause and no-publishable-repos cases).
+  for (const unscheduledSnapshot of [
+    sampleSnapshot({
+      prRepos: [repo, secondRepo],
+      publish: [repo, secondRepo],
+      stopped: [],
+      releaseSettings: {
+        [repo]: manualSetting,
+        [secondRepo]: manualSetting,
+      },
+    }),
+    sampleSnapshot({
+      prRepos: [repo, secondRepo],
+      publish: [repo, secondRepo],
+      stopped: [repo],
+      releaseSettings: {
+        [repo]: scheduledSetting,
+        [secondRepo]: manualSetting,
+      },
+    }),
+    sampleSnapshot({
+      prRepos: [repo],
+      publish: [],
+      stopped: [repo],
+      releaseSettings: {},
+    }),
+  ]) {
+    const h = createPanelHarness(unscheduledSnapshot, { hash: "#resumen", manualTimers: true });
+    expect(h.elements.get("overview-schedule").hidden).toBeFalse();
+    expect(h.elements.get("overview-next-release").textContent).toBe("Sin horario");
+  }
+
+  // 3. Hidden outside Resumen (#releases, #prs, #loops), both on direct load and after navigating away from #resumen.
+  const scheduledSnapshot = sampleSnapshot({
+    prRepos: [repo, secondRepo],
+    publish: [repo],
+    releaseSettings: { [repo]: scheduledSetting },
+  });
+  for (const hash of ["#releases", "#prs", "#loops"]) {
+    const direct = createPanelHarness(scheduledSnapshot, { hash, manualTimers: true });
+    expect(direct.elements.get("overview-schedule").hidden).toBeTrue();
+  }
+  const nav = createPanelHarness(scheduledSnapshot, { hash: "#resumen", manualTimers: true });
+  expect(nav.elements.get("overview-schedule").hidden).toBeFalse();
+  for (const hash of ["#releases", "#prs", "#loops"]) {
+    nav.location.hash = hash;
+    nav.window.onhashchange();
+    expect(nav.elements.get("overview-schedule").hidden).toBeTrue();
+  }
+
+  // 4. Hidden on Resumen when no projects are visible.
+  const emptyProjects = sampleSnapshot({
+    prRepos: [],
+    publish: [],
+    loopRepos: [],
+    releaseSettings: {},
+  });
+  const emptyHarness = createPanelHarness(emptyProjects, { hash: "#resumen", manualTimers: true });
+  expect(emptyHarness.elements.get("overview-schedule").hidden).toBeTrue();
+});
+
 test("Slim wait summary hides cleanly when data.turns has no waiting entries and dashboardPage includes new strips", () => {
   const idleSnapshot = sampleSnapshot({
     turns: [{ repo, status: "idle", eligible: 0 }],

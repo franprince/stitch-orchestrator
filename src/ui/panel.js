@@ -5272,10 +5272,8 @@ function display(prefetchedList, keepList = false) {
       : "Releases no habilitadas"
     : "Crear release manual";
   showStatus(visible);
-  if (overview()) {
-    renderProjectBoard(visible);
-    renderOverviewSchedule(visible);
-  }
+  if (overview()) renderProjectBoard(visible);
+  renderOverviewSchedule(visible);
   if (loops) {
     syncUrl();
     loopPanel.display();
