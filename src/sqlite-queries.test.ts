@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import ts from "typescript";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
 import { Dashboard } from "./dashboard";
@@ -2801,6 +2802,10 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
 
   let result: ReturnType<typeof requests>;
   try {
+    const typedProbe: { ok: number } | null = q.db
+      .query<{ ok: number }, [number]>("SELECT ? AS ok")
+      .get(1);
+    expect(typedProbe?.ok).toBe(1);
     result = requests(
       q.db,
       ["asaichi-coffee", "nihongo-renshuu"],
@@ -2908,18 +2913,287 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
   q.db.close();
 });
 
+test("pc-queue requests() skips superseding query when idle and includes custom PC batches for imported repos", () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const importedRepo = "imported-app";
+  const now = Date.now();
+
+  q.db.run("INSERT OR REPLACE INTO review_controls VALUES(1,?)", [
+    JSON.stringify({ paused: false, caps: {} }),
+  ]);
+  q.db.run(
+    "CREATE TABLE IF NOT EXISTS projects(repo TEXT PRIMARY KEY, owner TEXT, base TEXT, imported INTEGER)",
+  );
+  q.db.run("INSERT OR REPLACE INTO projects VALUES(?,?,?,?)", [
+    importedRepo,
+    "franprince",
+    "develop",
+    now,
+  ]);
+
+  q.db.transaction(() => {
+    const insBatch = q.db.prepare("INSERT INTO batches VALUES(?,?)");
+    for (let i = 0; i < 500; i++) {
+      const repo = repos[i % repos.length];
+      insBatch.run(
+        `idle-hist-${i}`,
+        JSON.stringify({
+          id: `idle-hist-${i}`,
+          repo,
+          base_sha: "b".repeat(40),
+          head: "c".repeat(40),
+          items: [{ pr: 1000 + i, head_sha: "c".repeat(40), paths: ["src/a.ts"] }],
+          attempt: 1,
+          started: now - (600 - i) * 1000,
+          state: "done",
+          pr: 2000 + i,
+        }),
+      );
+    }
+  })();
+
+  const executed: { sql: string; params: SQLQueryBindings[] }[] = [];
+  const origQuery = q.db.query.bind(q.db);
+  q.db.query = new Proxy(origQuery, {
+    apply(target, ctx, args: Parameters<typeof origQuery>) {
+      const [sql] = args;
+      const stmt = target.apply(ctx, args);
+      const origAll = stmt.all.bind(stmt);
+      stmt.all = new Proxy(origAll, {
+        apply(allTarget, allCtx, allArgs: SQLQueryBindings[]) {
+          executed.push({ sql, params: allArgs });
+          return Reflect.apply(allTarget, allCtx, allArgs);
+        },
+      });
+      return stmt;
+    },
+  });
+
+  let idleResult: ReturnType<typeof requests>;
+  try {
+    idleResult = requests(
+      q.db,
+      ["asaichi-coffee", importedRepo],
+      [],
+      ["asaichi-coffee", importedRepo],
+    );
+  } finally {
+    q.db.query = origQuery;
+  }
+
+  expect(idleResult).toEqual([]);
+  const idleBatchQueries = executed.filter((e) => /\bFROM\s+batches\b/i.test(e.sql));
+  expect(idleBatchQueries).toHaveLength(1);
+  const idlePlan = explain(q.db, idleBatchQueries[0].sql, ...idleBatchQueries[0].params).join(
+    " | ",
+  );
+  expect(idlePlan).toContain("SEARCH batches USING INDEX idx_batches_repo_state");
+  expect(idlePlan).not.toMatch(/\bSCAN batches\b/);
+
+  // Non-builtin batch without pc.custom is ignored; non-builtin batch with pc.custom is returned.
+  worker.save(
+    {
+      id: "imported-no-custom",
+      repo: importedRepo,
+      base_sha: "1".repeat(40),
+      head: "2".repeat(40),
+      items: [{ pr: 31, head_sha: "2".repeat(40), paths: ["src/x.ts"] }],
+      attempt: 1,
+      started: now,
+      state: "waiting",
+      message: pcWait,
+      reviewVerdict: "ok",
+      session: "sess-imported-no-custom",
+      pr: 31,
+      pc: { run: 310, attempt: 1, checkIds: [31] },
+    },
+    "waiting",
+    pcWait,
+  );
+  worker.save(
+    {
+      id: "imported-custom",
+      repo: importedRepo,
+      base_sha: "1".repeat(40),
+      head: "2".repeat(40),
+      items: [{ pr: 32, head_sha: "2".repeat(40), paths: ["src/x.ts"] }],
+      attempt: 1,
+      started: now,
+      state: "waiting",
+      message: pcWait,
+      reviewVerdict: "ok",
+      session: "sess-imported-custom",
+      pr: 32,
+      pc: {
+        run: 320,
+        attempt: 1,
+        checkIds: [32],
+        custom: [
+          {
+            workflow: ".github/workflows/ci.yml",
+            jobs: ["test"],
+            run: 320,
+            attempt: 1,
+            checkIds: [32],
+          },
+        ],
+      },
+    },
+    "waiting",
+    pcWait,
+  );
+
+  const customResult = requests(
+    q.db,
+    ["asaichi-coffee", importedRepo],
+    [],
+    ["asaichi-coffee", importedRepo],
+  );
+  expect(customResult).toMatchObject([
+    {
+      repo: "franprince/imported-app",
+      pr: 32,
+      run: 320,
+      workflow: ".github/workflows/ci.yml",
+      jobs: ["test"],
+      batch: true,
+    },
+  ]);
+  q.db.close();
+});
+
+function findLooseTypeBypasses(sourceText: string, fileName: string, onlyPcQueueTests: boolean) {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const violations: string[] = [];
+  let proxyQueryAssignments = 0;
+  let finallyQueryRestorations = 0;
+
+  const isInsideFinally = (node: ts.Node): boolean => {
+    let cur: ts.Node | undefined = node.parent;
+    while (cur) {
+      if (ts.isTryStatement(cur) && cur.finallyBlock) {
+        if (node.pos >= cur.finallyBlock.pos && node.end <= cur.finallyBlock.end) return true;
+      }
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  const hasTypeAssertion = (node: ts.Node): boolean => {
+    if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) return true;
+    let found = false;
+    ts.forEachChild(node, (child) => {
+      if (hasTypeAssertion(child)) found = true;
+    });
+    return found;
+  };
+
+  const visit = (node: ts.Node) => {
+    if (node.kind === ts.SyntaxKind.AnyKeyword) {
+      const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+      violations.push(`${fileName}:${line + 1} uses explicit any`);
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(node.left) &&
+      node.left.name.text === "query"
+    ) {
+      const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+      if (hasTypeAssertion(node.left.expression)) {
+        violations.push(`${fileName}:${line + 1} casts receiver before assigning .query`);
+      }
+      if (
+        ts.isNewExpression(node.right) &&
+        ts.isIdentifier(node.right.expression) &&
+        node.right.expression.text === "Proxy"
+      ) {
+        proxyQueryAssignments++;
+      } else if (ts.isIdentifier(node.right) && isInsideFinally(node)) {
+        finallyQueryRestorations++;
+      } else {
+        violations.push(
+          `${fileName}:${line + 1} assigns .query without a type-preserving Proxy or finally restoration`,
+        );
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  const checkDirectives = (text: string, baseOffset: number) => {
+    const directiveRe = /@ts-(?:ignore|nocheck|expect-error)\b/g;
+    for (const match of text.matchAll(directiveRe)) {
+      const { line } = sf.getLineAndCharacterOfPosition(baseOffset + (match.index ?? 0));
+      violations.push(`${fileName}:${line + 1} uses ${match[0]}`);
+    }
+  };
+
+  if (!onlyPcQueueTests) {
+    checkDirectives(sourceText, 0);
+    visit(sf);
+    return { violations, matchedTests: 0, proxyQueryAssignments, finallyQueryRestorations };
+  }
+
+  let matchedTests = 0;
+  for (const stmt of sf.statements) {
+    if (
+      ts.isExpressionStatement(stmt) &&
+      ts.isCallExpression(stmt.expression) &&
+      ts.isIdentifier(stmt.expression.expression) &&
+      stmt.expression.expression.text === "test" &&
+      stmt.expression.arguments.length >= 2 &&
+      ts.isStringLiteral(stmt.expression.arguments[0]) &&
+      stmt.expression.arguments[0].text.startsWith("pc-queue requests()") &&
+      !stmt.expression.arguments[0].text.includes("preserves Database.query typing")
+    ) {
+      matchedTests++;
+      const blockText = sourceText.slice(stmt.getStart(sf), stmt.getEnd());
+      checkDirectives(blockText, stmt.getStart(sf));
+      visit(stmt);
+    }
+  }
+  return { violations, matchedTests, proxyQueryAssignments, finallyQueryRestorations };
+}
+
 test("pc-queue requests() test preserves Database.query typing without loose any casts", () => {
-  const source = readFileSync(join(import.meta.dir, "sqlite-queries.test.ts"), "utf8");
-  const startMarker =
-    'test("pc-queue requests() and fallback tables use indexes without temp B-trees and preserve superseding semantics"';
-  const endMarker =
-    'test("pc-queue requests() test preserves Database.query typing without loose any casts"';
-  const start = source.indexOf(startMarker);
-  const end = source.indexOf(endMarker);
-  expect(start).toBeGreaterThan(-1);
-  expect(end).toBeGreaterThan(start);
-  const block = source.slice(start, end);
-  expect(block).not.toMatch(/\bas\s+any\b/);
-  expect(block).not.toMatch(/:\s*any\b/);
-  expect(block).not.toMatch(/@ts-(?:ignore|nocheck)/);
+  const testPath = join(import.meta.dir, "sqlite-queries.test.ts");
+  const testResult = findLooseTypeBypasses(
+    readFileSync(testPath, "utf8"),
+    "src/sqlite-queries.test.ts",
+    true,
+  );
+  expect(testResult.matchedTests).toBeGreaterThanOrEqual(2);
+  expect(testResult.proxyQueryAssignments).toBeGreaterThanOrEqual(2);
+  expect(testResult.finallyQueryRestorations).toBeGreaterThanOrEqual(2);
+  expect(testResult.violations).toEqual([]);
+
+  const prodPath = join(import.meta.dir, "pc-queue.ts");
+  const prodResult = findLooseTypeBypasses(
+    readFileSync(prodPath, "utf8"),
+    "src/pc-queue.ts",
+    false,
+  );
+  expect(prodResult.violations).toEqual([]);
+
+  // Self-check: verify the AST validator catches the original regression patterns
+  // (loose `as any` / `as unknown` receiver casts, non-Proxy `.query` override, and missing `finally`).
+  const regressionFixture = [
+    'test("pc-queue requests() regression fixture", () => {',
+    "  const executed: { sql: string; params: any[] }[] = [];",
+    "  (q.db as any).query = (sql: string) => origQuery(sql);",
+    "  (q.db as unknown as { query: unknown }).query = origQuery;",
+    "});",
+  ].join("\n");
+  const fixtureResult = findLooseTypeBypasses(regressionFixture, "fixture.ts", true);
+  expect(fixtureResult.matchedTests).toBe(1);
+  expect(fixtureResult.violations.some((v) => v.includes("uses explicit any"))).toBe(true);
+  expect(
+    fixtureResult.violations.some((v) => v.includes("casts receiver before assigning .query")),
+  ).toBe(true);
+  expect(
+    fixtureResult.violations.some((v) =>
+      v.includes("assigns .query without a type-preserving Proxy or finally restoration"),
+    ),
+  ).toBe(true);
 });
