@@ -125,3 +125,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 
 41. Give the selection agent the linked open PR and active work ahead of older history, even on goals with more than ten prior tasks. A shared goal alone calls for comparison. Keep duplicate, risk and freshness checks. Show the distinction between related work, queued selection, a live consultation and an approved start waiting for Stitch capacity.
 42. Keep subscription selection moving when Stitch task slots are occupied. Within a project, give untouched groups a turn before revisiting changed evidence. Keep one new selection per poll, project rotation, hourly limits and direct API spending controls. Recheck current evidence and available slots before starting any task.
+
+## Repair responses without a commit
+
+43. For a confirmed repair request and a newer terminal response on the same unchanged PR head, allow one separate clarification per task if an exact regression requirement or protected-file finding remains. Give publication 15 minutes. Never accept a summary as proof, disclose the patch, replay an uncertain write or authorize a merge or closure through this path.

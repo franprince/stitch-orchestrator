@@ -77,3 +77,7 @@
 - [x] 42. Verify subscription decisions under saturation, rotation, restart and the final capacity check. Run local quality gates.
 
 Local verification for 41–42 on b2cd60a passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,043 Bun tests and 55 PC CI tests. The browser tests required a local listener outside the sandbox. Verify both images after the checked release and confirm new selection receipts in production.
+
+- [x] 43. Verify exact no-change follow-up, lost delivery, stale snapshots, unrelated updates, protected scope and no additional approval.
+
+Local verification for 43 on c80f5e1 passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,044 Bun tests and 55 PC CI tests. Check the separate follow-up receipt after deploying the verified worker.
