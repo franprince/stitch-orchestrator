@@ -48,6 +48,7 @@ bun run test:pc-ci
 ## TypeScript and Packaging Constraints
 
 - Keep `strict: true` and `noEmit: true` in `tsconfig.json`. Do not silence compiler errors with `@ts-ignore`, `@ts-nocheck`, or loose `any` casts.
+- `tsconfig.json` enables `incremental` and stores its build info in `node_modules/.cache/tsc/tsconfig.tsbuildinfo`, which Git ignores along with the rest of `node_modules`. A repeated `bun run typecheck` reuses it and rechecks only the files affected by your edits. A fresh install or a CI runner has no cache and runs the full check. Delete that file if you ever suspect a stale result.
 - Keep `typescript` in `dependencies` (not `devDependencies`). `Dockerfile` installs production dependencies with `bun install --frozen-lockfile --production --ignore-scripts`, and `src/equivalence.ts` imports `typescript` at runtime.
 - Keep `@types/bun` in `devDependencies` so production Docker images remain minimal.
 - `tsconfig.json` is scoped to `src/**/*.ts`, `preview.ts`, and `tools/**/*.ts`; browser JavaScript files (`src/ui/batch-map.js` and `src/ui/panel.js`) are intentionally excluded.
