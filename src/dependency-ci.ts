@@ -7,17 +7,14 @@ import {
   unrelatedWorkflow,
   workflows,
 } from "./ci-config";
-import { mapWithConcurrency } from "./concurrency";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
 import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
-import { createNativeCIMemo, definition, nativeRequest, nativeResult, pushOnly } from "./native-ci";
+import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { builtins, fullName } from "./queue";
-
-const ciReadConcurrency = 8;
 
 export type FailedJob = {
   workflow: string;
@@ -45,7 +42,6 @@ export async function dependencyCI(
   floor: RetryCursor[] = [],
 ): Promise<Gate> {
   const { repo, pr, head, base, branch } = x;
-  const memo = createNativeCIMemo(ciReadConcurrency);
   const required = new Map<string, readonly string[]>();
   if (repo === ownRepo) {
     for (const [path, name] of orchestratorJobs) required.set(".github/workflows/" + path, [name]);
@@ -105,30 +101,15 @@ export async function dependencyCI(
       catalog.total_count !== catalog.workflows.length
     )
       return blocked;
-    const missingFlows: string[] = [];
-    for (const flow of catalog.workflows) {
-      if (custom && latest.has(flow.path) && flow.state && flow.state !== "active") break;
-      if (!latest.has(flow.path) && flow.path !== "dynamic/dependabot/dependabot-updates")
-        missingFlows.push(flow.path);
-    }
-    const unrelatedResults = await mapWithConcurrency(missingFlows, ciReadConcurrency, (flowPath) =>
-      Promise.resolve()
-        .then(() => memo.limit(() => unrelatedWorkflow(api, flowPath, base)))
-        .then(
-          (value) => ({ ok: true as const, value }),
-          (error) => ({ ok: false as const, error }),
-        ),
-    );
     let matched = false;
-    let missingIdx = 0;
     for (const flow of catalog.workflows) {
       if (custom && latest.has(flow.path) && flow.state && flow.state !== "active") return blocked;
       if (latest.has(flow.path)) matched = true;
-      else if (flow.path !== "dynamic/dependabot/dependabot-updates") {
-        const settled = unrelatedResults[missingIdx++];
-        if (!settled.ok) throw settled.error;
-        if (!settled.value) return blocked;
-      }
+      else if (
+        flow.path !== "dynamic/dependabot/dependabot-updates" &&
+        !(await unrelatedWorkflow(api, flow.path, base))
+      )
+        return blocked;
     }
     if (!matched) return blocked;
     if (managed) {
@@ -147,97 +128,11 @@ export async function dependencyCI(
   }
   if (custom) {
     const current = runs.workflow_runs.filter((r: any) => latest.get(r.path) === r.id);
-    const pc = await nativeRequest(api, x, current, required, previous, memo);
+    const pc = await nativeRequest(api, x, current, required, previous);
     if (pc) return { state: "waiting", pc };
   }
-  const latestRuns: any[] = [];
-  const fetchRuns: Array<{ run: any; shared: boolean; store: boolean }> = [];
   for (const r of runs.workflow_runs) {
     if (latest.get(r.path) !== r.id) continue;
-    latestRuns.push(r);
-    if (
-      !matchesRunPR(r, pr, base, head) ||
-      !Number.isSafeInteger(r.run_attempt) ||
-      r.run_attempt < 1
-    )
-      break;
-    const shared = managed && r.path === managedWorkflow;
-    const store =
-      (shared || repo === "asaichi-coffee") &&
-      required.has(r.path) &&
-      r.head_repository.private === true;
-    if (
-      ["queued", "in_progress", "waiting", "pending", "requested"].includes(r.status) ||
-      r.status !== "completed" ||
-      !["success", "failure"].includes(r.conclusion)
-    )
-      break;
-    fetchRuns.push({ run: r, shared, store });
-  }
-  const jobResults = await mapWithConcurrency(fetchRuns, ciReadConcurrency, ({ run, store }) => {
-    const jobsPath =
-      store && run.conclusion === "failure"
-        ? "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100"
-        : runJobsPath(run.id);
-    return Promise.resolve()
-      .then(() => memo.limit(() => api(jobsPath)))
-      .then(
-        (value) => ({ ok: true as const, value }),
-        (error) => ({ ok: false as const, error }),
-      );
-  });
-  if (custom && fetchRuns.length) {
-    const defWorkflows = new Set<string>();
-    for (let i = 0; i < fetchRuns.length; i++) {
-      const settled = jobResults[i];
-      if (!settled.ok) break;
-      const { run: r } = fetchRuns[i];
-      const result = settled.value;
-      if (
-        !Array.isArray(result?.jobs) ||
-        !result.total_count ||
-        result.total_count !== result.jobs.length
-      )
-        break;
-      const saved = previous?.custom?.find((f) => f.workflow === r.path);
-      const hasPC = result.jobs.some((j: any) =>
-        j?.labels?.some((v: string) => v.startsWith("stitch-pc-")),
-      );
-      if (!hasPC && saved) break;
-      if (
-        hasPC &&
-        (r.run_attempt !== 1 ||
-          r.actor?.login !== "franprince" ||
-          r.head_repository?.private !== true ||
-          (saved && saved.run >= r.id))
-      )
-        break;
-      if (
-        hasPC ||
-        (repo !== ownRepo &&
-          result.jobs.some(
-            (j: any) =>
-              j?.conclusion === "skipped" &&
-              j.status === "completed" &&
-              j.head_sha === head &&
-              j.run_id === r.id &&
-              j.run_attempt === r.run_attempt &&
-              !required.get(r.path)?.includes(j.name),
-          ))
-      )
-        defWorkflows.add(r.path);
-    }
-    if (defWorkflows.size) {
-      await mapWithConcurrency([...defWorkflows], ciReadConcurrency, (workflow) =>
-        definition(api, x, workflow, memo).then(
-          () => undefined,
-          () => undefined,
-        ),
-      );
-    }
-  }
-  for (let i = 0; i < latestRuns.length; i++) {
-    const r = latestRuns[i];
     if (
       !matchesRunPR(r, pr, base, head) ||
       !Number.isSafeInteger(r.run_attempt) ||
@@ -257,14 +152,17 @@ export async function dependencyCI(
     }
     if (r.status !== "completed") return blocked;
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
-    const settled = jobResults[i];
-    if (!settled.ok) throw settled.error;
-    const result = settled.value;
+    let result: any;
     if (store && r.conclusion === "failure") {
+      result = await api(
+        "actions/runs/" + r.id + "/attempts/" + r.run_attempt + "/jobs?per_page=100",
+      );
       const pc = result
         ? await unstarted(api, repo, head, r, required.get(r.path), result)
         : undefined;
       if (pc) return { state: "waiting", pc };
+    } else {
+      result = await api(runJobsPath(r.id));
     }
     if (
       !Array.isArray(result?.jobs) ||
@@ -274,7 +172,7 @@ export async function dependencyCI(
       return blocked;
     const names: string[] = [];
     let failed = false;
-    if (custom && !(await nativeResult(api, x, r, result.jobs, previous, memo))) return blocked;
+    if (custom && !(await nativeResult(api, x, r, result.jobs, previous))) return blocked;
     for (const j of result.jobs) {
       if (
         repo === ownRepo &&
@@ -296,7 +194,7 @@ export async function dependencyCI(
         j.run_id === r.id &&
         j.run_attempt === r.run_attempt &&
         !required.get(r.path)?.includes(j.name) &&
-        (await pushOnly(api, x, r.path, j.name, memo))
+        (await pushOnly(api, x, r.path, j.name))
       )
         continue;
       if (

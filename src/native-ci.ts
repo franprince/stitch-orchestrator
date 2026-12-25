@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { matchesRunPR } from "./ci-config";
-import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { type NativeFlow, type PCRequest, refusedJobs } from "./pc-ci";
@@ -14,38 +13,11 @@ const selectors = new Set([
 ]);
 const path = /^\.github\/workflows\/[\w.-]+\.ya?ml$/;
 const pending = new Set(["pending", "queued", "waiting", "in_progress", "requested"]);
-const ciReadConcurrency = 8;
 
-export type WorkflowDefinition = {
-  routed: boolean;
-  names: string[];
-  ignored: Set<string>;
-  dependent: Set<string>;
-};
-
-export type NativeCIMemo = {
-  definitions: Map<string, Promise<WorkflowDefinition | undefined>>;
-  limit: <T>(fn: () => Promise<T>) => Promise<T>;
-};
-
-export function createNativeCIMemo(concurrency = ciReadConcurrency): NativeCIMemo {
-  return {
-    definitions: new Map(),
-    limit: createLimiter(concurrency),
-  };
-}
-
-async function loadDefinition(
-  api: API,
-  x: Dependency,
-  workflow: string,
-  limit?: NativeCIMemo["limit"],
-): Promise<WorkflowDefinition | undefined> {
+async function definition(api: API, x: Dependency, workflow: string) {
+  if (!path.test(workflow)) return;
   const prefix = "contents/" + workflow + "?ref=";
-  const read = (ref: string) => (limit ? limit(() => api(prefix + ref)) : api(prefix + ref));
-  const [sourceResult, headResult] = await Promise.allSettled([read(x.base), read(x.head)]);
-  if (sourceResult.status === "rejected") throw sourceResult.reason;
-  const source = sourceResult.value;
+  const source = await api(prefix + x.base);
   if (
     source?.type !== "file" ||
     source.encoding !== "base64" ||
@@ -54,8 +26,7 @@ async function loadDefinition(
     source.content.length > 200000
   )
     return;
-  if (headResult.status === "rejected") throw headResult.reason;
-  const head = headResult.value;
+  const head = await api(prefix + x.head);
   if (head?.type !== "file" || source.sha !== head.sha) return;
   const config = Bun.YAML.parse(Buffer.from(source.content, "base64").toString()) as any;
   if (
@@ -106,42 +77,8 @@ async function loadDefinition(
   return { routed, names, ignored, dependent };
 }
 
-export function definition(
-  api: API,
-  x: Dependency,
-  workflow: string,
-  memo?: NativeCIMemo,
-): Promise<WorkflowDefinition | undefined> {
-  if (!path.test(workflow)) return Promise.resolve(undefined);
-  if (!memo) return loadDefinition(api, x, workflow);
-  const key = `${x.base}:${x.head}:${workflow}`;
-  let cached = memo.definitions.get(key);
-  if (!cached) {
-    cached = loadDefinition(api, x, workflow, memo.limit);
-    cached.catch(() => {
-      if (memo.definitions.get(key) === cached) memo.definitions.delete(key);
-    });
-    memo.definitions.set(key, cached);
-  }
-  return cached;
-}
-
-export async function pushOnly(
-  api: API,
-  x: Dependency,
-  workflow: string,
-  job: string,
-  memo?: NativeCIMemo,
-) {
-  return (await definition(api, x, workflow, memo))?.ignored.has(job) === true;
-}
-
-function hasBillingRefusal(result: any) {
-  return (
-    Array.isArray(result?.jobs) &&
-    result.total_count === result.jobs.length &&
-    result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
-  );
+export async function pushOnly(api: API, x: Dependency, workflow: string, job: string) {
+  return (await definition(api, x, workflow))?.ignored.has(job) === true;
 }
 
 // A label triggers all eligible workflows. Keep their original attempts together
@@ -152,7 +89,6 @@ export async function nativeRequest(
   runs: any[],
   required: Map<string, readonly string[]>,
   previous?: PCRequest,
-  memo?: NativeCIMemo,
 ): Promise<PCRequest | undefined> {
   if (
     !runs.length ||
@@ -204,42 +140,18 @@ export async function nativeRequest(
     return;
   }
   if (!runs.every((r) => r.status === "completed" && r.conclusion === "failure")) return;
-  const cache = memo ?? createNativeCIMemo();
-  const jobResults = await mapWithConcurrency(runs, ciReadConcurrency, (run) =>
-    Promise.resolve()
-      .then(() =>
-        cache.limit(() =>
-          api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100"),
-        ),
-      )
-      .then(
-        (value) => ({ ok: true as const, value }),
-        (error) => ({ ok: false as const, error }),
-      ),
-  );
-  let defCount = 0;
-  for (const settled of jobResults) {
-    if (!settled.ok || !hasBillingRefusal(settled.value)) break;
-    defCount++;
-  }
-  const specResults = await mapWithConcurrency(runs.slice(0, defCount), ciReadConcurrency, (run) =>
-    Promise.resolve()
-      .then(() => definition(api, x, run.path, cache))
-      .then(
-        (value) => ({ ok: true as const, value }),
-        (error) => ({ ok: false as const, error }),
-      ),
-  );
   const custom: NativeFlow[] = [];
-  for (let i = 0; i < runs.length; i++) {
-    const run = runs[i];
-    const settledJob = jobResults[i];
-    if (!settledJob.ok) throw settledJob.error;
-    const result = settledJob.value;
-    if (!hasBillingRefusal(result)) return;
-    const settledSpec = specResults[i];
-    if (!settledSpec.ok) throw settledSpec.error;
-    const spec = settledSpec.value;
+  for (const run of runs) {
+    const result = await api(
+      "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
+    );
+    if (
+      !Array.isArray(result?.jobs) ||
+      result.total_count !== result.jobs.length ||
+      !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
+    )
+      return;
+    const spec = await definition(api, x, run.path);
     if (!spec?.routed) return;
     const jobs: string[] = [];
     for (const j of result.jobs) {
@@ -289,7 +201,6 @@ export async function nativeResult(
   run: any,
   jobs: any[],
   prior?: PCRequest,
-  memo?: NativeCIMemo,
 ) {
   const label = "stitch-pc-" + run.id;
   const saved = prior?.custom?.find((f) => f.workflow === run.path);
@@ -301,7 +212,7 @@ export async function nativeResult(
     (saved && saved.run >= run.id)
   )
     return false;
-  const spec = await definition(api, x, run.path, memo);
+  const spec = await definition(api, x, run.path);
   if (!spec?.routed) return false;
   const actual = jobs.filter((j) => !(j.conclusion === "skipped" && spec.ignored.has(j.name)));
   const names = new Set(actual.map((j) => j.name));
