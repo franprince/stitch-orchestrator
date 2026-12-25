@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { maxAutoMergeLines } from "./batch-limits";
 import { inspectSource, writablePR } from "./candidate";
+import { dependencyCI } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
 import { type API, githubRetryAt, loopPullAPI } from "./github";
 import { githubFeedback } from "./github-review";
@@ -498,8 +499,26 @@ export class LoopReview {
     // A labeled retry on a stale PR can still target the old merge ref.
     // Synchronize only a previously refused, managed same-repo head after
     // approval on the live base. The new head starts review and CI afresh.
-    if (target !== base && routine && !Object.hasOwn(builtins, repo)) {
-      const previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
+    if (
+      target !== base &&
+      routine &&
+      !Object.hasOwn(builtins, repo) &&
+      item.branch!.startsWith("stitch/")
+    ) {
+      let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
+      // A repair can arrive after develop advances but still run on the stale
+      // PR base. Inspect that exact pair only to qualify a branch update.
+      // Never enqueue the old base or transfer its CI result to the live tip.
+      if (!previous && pull.head.repo?.private === true && pull.base.repo?.private === true) {
+        const prior = await dependencyCI(api, {
+          repo,
+          pr: num,
+          head: sha,
+          branch: item.branch!,
+          base: target,
+        });
+        if (prior.state === "waiting") previous = prior.pc;
+      }
       if (previous && !previous.custom) {
         if (!(await trustedCI(api, base, sha))) return hold("Falta verificar el workflow de CI.");
         const latest = await check();

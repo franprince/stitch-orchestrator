@@ -2531,6 +2531,10 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
     "unknown",
     "conflict",
     "different",
+    "repaired",
+    "ran",
+    "wrong-base",
+    "wrong-pr",
     "unapproved",
     "head",
     "workflow",
@@ -2539,7 +2543,14 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
     const s = reviewFixture(mode === "unapproved" ? "wait" : "approve");
     s.control.ci = true;
     const mock = s.cycle.client!(repo, 8, head);
-    loopFallback(s.db, repo, 8, "stitch/test", mode === "different" ? old : head, old).save({
+    loopFallback(
+      s.db,
+      repo,
+      8,
+      "stitch/test",
+      ["different", "repaired", "ran", "wrong-base", "wrong-pr"].includes(mode) ? old : head,
+      old,
+    ).save({
       run: 21,
       attempt: 1,
       checkIds: [7],
@@ -2581,6 +2592,54 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
           content: Buffer.from(yaml).toString("base64"),
         };
       }
+      if (["repaired", "ran", "wrong-base", "wrong-pr"].includes(mode)) {
+        const workflow = ".github/workflows/stitch-ci.yml";
+        if (path.startsWith("actions/workflows?"))
+          return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
+        if (path.startsWith("actions/runs?"))
+          return {
+            total_count: 1,
+            workflow_runs: [
+              {
+                path: workflow,
+                id: 22,
+                run_attempt: 1,
+                status: "completed",
+                conclusion: "failure",
+                event: "pull_request",
+                head_sha: head,
+                head_branch: "stitch/test",
+                head_repository: { private: true, full_name: "franprince/" + repo },
+                pull_requests: [
+                  {
+                    number: mode === "wrong-pr" ? 9 : 8,
+                    head: { sha: head },
+                    base: { ref: "develop", sha: mode === "wrong-base" ? base : old },
+                  },
+                ],
+              },
+            ],
+          };
+        if (path === "actions/runs/22/attempts/1/jobs?per_page=100")
+          return {
+            total_count: 1,
+            jobs: [
+              {
+                id: 23,
+                name: "Stitch verify",
+                run_id: 22,
+                run_attempt: 1,
+                head_sha: head,
+                conclusion: "failure",
+                runner_id: 0,
+                steps:
+                  mode === "ran" ? [{ name: "Run project checks", conclusion: "failure" }] : [],
+                labels: ["ubuntu-latest"],
+                check_run_url: "https://api.github.com/repos/franprince/" + repo + "/check-runs/23",
+              },
+            ],
+          };
+      }
       if (method === "PUT") {
         writes.push([path, data]);
         if (mode === "unknown") throw Error("lost");
@@ -2593,7 +2652,7 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
     await s.boot().tick();
     await s.boot().tick();
     expect(writes).toEqual(
-      ["ok", "unknown"].includes(mode)
+      ["ok", "unknown", "repaired"].includes(mode)
         ? [["pulls/8/update-branch", { expected_head_sha: head }]]
         : [],
     );
