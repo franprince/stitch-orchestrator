@@ -124,29 +124,6 @@ def trusted_dependency(q, get, verified=None):
     return ok
 
 
-def ssh_control_path():
-    root = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or str(HOME))
-    ctl_dir = root / "stitch-ssh"
-    if len(str(ctl_dir)) + 42 > 100:
-        ctl_dir = pathlib.Path(tempfile.gettempdir()) / ("stitch-ssh-%d" % os.getuid())
-    ctl_dir.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(ctl_dir, 0o700)
-    return str(ctl_dir / "%C")
-
-
-def _discard_ssh_master(host, ctl_path):
-    try:
-        subprocess.run(
-            ["ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-             "-oForwardAgent=no", "-oControlPath=" + ctl_path,
-             "-O", "exit", "--", host],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=5, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
 def queue(managed=False, completion=None, ack=None, snapshot=False):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
@@ -167,18 +144,9 @@ def queue(managed=False, completion=None, ack=None, snapshot=False):
         remote += "pc-queue.ts managed" if managed else "pc-queue.ts"
     if not host:
         raise ValueError("Missing SSH target")
-    ctl_path = ssh_control_path()
-    try:
-        output = subprocess.check_output(
-            ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-             "-oConnectTimeout=8", "-oForwardAgent=no",
-             "-oServerAliveInterval=5", "-oServerAliveCountMax=3",
-             "-oControlMaster=auto", "-oControlPersist=90s",
-             "-oControlPath=" + ctl_path,
-             "--", host, remote], timeout=90 if completion else 25)
-    except subprocess.TimeoutExpired:
-        _discard_ssh_master(host, ctl_path)
-        raise
+    output = subprocess.check_output(
+        ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+         "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion else 25)
     if not completion and ack is None:
         return json.loads(output)
 

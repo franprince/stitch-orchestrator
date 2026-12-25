@@ -171,11 +171,15 @@ class Fallback(unittest.TestCase):
                 self.assertIsNone(a.decide(self.q,self.get))
                 obj[field]=original
 
-    def test_queue_uses_controlmaster_and_0700_socket_dir(self):
+    def test_queue_uses_independent_ssh_connections_without_control_socket(self):
         import os
-        import stat
+        import pathlib
+        import subprocess
         import tempfile
         from unittest.mock import patch
+
+        self.assertFalse(hasattr(a, "ssh_control_path"))
+        self.assertFalse(hasattr(a, "_discard_ssh_master"))
 
         calls = []
 
@@ -183,88 +187,50 @@ class Fallback(unittest.TestCase):
             calls.append((cmd, timeout))
             return b'{"projects":[],"fallback":[],"requests":[],"loopChecks":[]}'
 
-        with tempfile.TemporaryDirectory() as rt, patch.dict(
-            os.environ, {"STITCH_SSH": "ops@example.test", "XDG_RUNTIME_DIR": rt}, clear=False
-        ), patch.object(a.subprocess, "check_output", fake_check_output):
-            res = a.queue(snapshot=True)
-            self.assertEqual(res["requests"], [])
-            self.assertEqual(len(calls), 1)
-            cmd, _ = calls[0]
-            self.assertIn("-oBatchMode=yes", cmd)
-            self.assertIn("-oStrictHostKeyChecking=yes", cmd)
-            self.assertIn("-oForwardAgent=no", cmd)
-            self.assertIn("-oControlMaster=auto", cmd)
-            self.assertIn("-oControlPersist=90s", cmd)
-            alive_interval = int(
-                next(arg for arg in cmd if arg.startswith("-oServerAliveInterval=")).split("=", 1)[1]
-            )
-            alive_count = int(
-                next(arg for arg in cmd if arg.startswith("-oServerAliveCountMax=")).split("=", 1)[1]
-            )
-            self.assertGreater(alive_interval, 0)
-            self.assertLessEqual(alive_interval, 15)
-            self.assertGreaterEqual(alive_count, 1)
-            self.assertLessEqual(alive_count, 3)
-            self.assertLess(alive_interval * alive_count, 25)
-            ctl = next(arg for arg in cmd if arg.startswith("-oControlPath=")).split("=", 1)[1]
-            self.assertTrue(ctl.endswith("/%C"))
-            ctl_dir = os.path.dirname(ctl)
-            self.assertEqual(stat.S_IMODE(os.stat(ctl_dir).st_mode), 0o700)
-            self.assertIn("pc-queue.ts snapshot", cmd[-1])
+        with tempfile.TemporaryDirectory() as rt, tempfile.TemporaryDirectory() as tmp:
+            long_rt = os.path.join(rt, "x" * 90)
+            os.makedirs(long_rt, exist_ok=True)
+            with patch.dict(
+                os.environ,
+                {"STITCH_SSH": "ops@example.test", "XDG_RUNTIME_DIR": long_rt, "TMPDIR": tmp},
+                clear=False,
+            ), patch.object(a.subprocess, "check_output", fake_check_output), patch.object(
+                a.subprocess, "run", side_effect=AssertionError("unexpected subprocess.run")
+            ):
+                res1 = a.queue(snapshot=True)
+                res2 = a.queue(snapshot=True)
+                self.assertEqual(res1["requests"], [])
+                self.assertEqual(res2["requests"], [])
+                self.assertEqual(len(calls), 2)
+                for cmd, timeout in calls:
+                    self.assertEqual(
+                        cmd[:-1],
+                        [
+                            "ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                            "-oConnectTimeout=8", "-oForwardAgent=no", "--", "ops@example.test",
+                        ],
+                    )
+                    self.assertEqual(timeout, 25)
+                    self.assertIn("pc-queue.ts snapshot", cmd[-1])
+                    for arg in cmd:
+                        self.assertNotIn("ControlMaster", arg)
+                        self.assertNotIn("ControlPath", arg)
+                        self.assertNotIn("ControlPersist", arg)
+                self.assertEqual(list(pathlib.Path(long_rt).iterdir()), [])
+                self.assertEqual(list(pathlib.Path(tmp).iterdir()), [])
 
-    def test_queue_discards_controlmaster_on_timeout_and_recovers(self):
-        import os
-        import subprocess
-        import tempfile
-        from unittest.mock import patch
-
-        attempts = 0
-        cleanup_calls = []
-
-        def fake_check_output(cmd, timeout=None):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise subprocess.TimeoutExpired(cmd, timeout)
-            return b'{"projects":[],"fallback":[],"requests":[],"loopChecks":[]}'
-
-        def fake_run(cmd, **kwargs):
-            cleanup_calls.append((cmd, kwargs))
-            return subprocess.CompletedProcess(cmd, 0)
-
-        with tempfile.TemporaryDirectory() as rt, patch.dict(
-            os.environ, {"STITCH_SSH": "ops@example.test", "XDG_RUNTIME_DIR": rt}, clear=False
-        ), patch.object(a.subprocess, "check_output", fake_check_output), patch.object(
-            a.subprocess, "run", fake_run
-        ):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                a.queue(snapshot=True)
-            self.assertEqual(len(cleanup_calls), 1)
-            exit_cmd, exit_kwargs = cleanup_calls[0]
-            self.assertEqual(exit_cmd[0], "ssh")
-            self.assertIn("-oBatchMode=yes", exit_cmd)
-            self.assertIn("-oStrictHostKeyChecking=yes", exit_cmd)
-            self.assertIn("-oForwardAgent=no", exit_cmd)
-            self.assertIn("-O", exit_cmd)
-            self.assertEqual(exit_cmd[exit_cmd.index("-O") + 1], "exit")
-            self.assertEqual(exit_cmd[-2:], ["--", "ops@example.test"])
-            ctl = next(arg for arg in exit_cmd if arg.startswith("-oControlPath=")).split("=", 1)[1]
-            self.assertEqual(ctl, a.ssh_control_path())
-            self.assertLessEqual(exit_kwargs.get("timeout", 999), 10)
-            # Subsequent poll recovers on a fresh connection.
-            res = a.queue(snapshot=True)
-            self.assertEqual(res["requests"], [])
-            self.assertEqual(attempts, 2)
-
-        # Cleanup errors never mask the original TimeoutExpired.
-        attempts = 0
-        with tempfile.TemporaryDirectory() as rt, patch.dict(
-            os.environ, {"STITCH_SSH": "ops@example.test", "XDG_RUNTIME_DIR": rt}, clear=False
-        ), patch.object(a.subprocess, "check_output", fake_check_output), patch.object(
-            a.subprocess, "run", side_effect=OSError("ssh exit failed")
-        ):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                a.queue(snapshot=True)
+            # Timeout propagates directly without invoking control-socket cleanup.
+            with patch.dict(
+                os.environ,
+                {"STITCH_SSH": "ops@example.test", "XDG_RUNTIME_DIR": rt, "TMPDIR": tmp},
+                clear=False,
+            ), patch.object(
+                a.subprocess, "check_output", side_effect=subprocess.TimeoutExpired(["ssh"], 25)
+            ), patch.object(
+                a.subprocess, "run", side_effect=AssertionError("control socket cleanup must not run")
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    a.queue(snapshot=True)
 
     def test_api_uses_gh_api_per_request_without_persistent_connections(self):
         import http.client
