@@ -55,3 +55,5 @@
 
 - [x] 29. Verify base-only refresh scheduling, restart behavior and material changes in `src/loop-cycle.test.ts`.
 - [x] 30. Verify that a second timeout waits for evidence and a failed replacement preserves the CI retry in `src/loop-cycle.test.ts` and `src/worker.test.ts`.
+
+- [x] 31. Reproduce a busy goal starving independent suggestions, verify the guarded assessment path, and run the repository checks.
