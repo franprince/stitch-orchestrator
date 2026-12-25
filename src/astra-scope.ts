@@ -100,6 +100,7 @@ export class AstraScope {
     private stopped: (repo: string) => boolean,
     private wake: () => void,
     private linked: (repo: string, item: Item) => boolean = () => false,
+    private onBackground?: (job: Promise<unknown>) => void,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS astra_scope(
       id TEXT PRIMARY KEY, verdict TEXT NOT NULL, updated INTEGER NOT NULL, evidence TEXT
@@ -375,7 +376,7 @@ export class AstraScope {
       if ((this.routinePoll.get(id) ?? 0) > Date.now()) return "pending";
       this.active.add(id);
       this.routinePoll.set(id, Date.now() + 30000);
-      void this.routineScope(
+      const job = this.routineScope(
         api,
         repo,
         item,
@@ -387,6 +388,7 @@ export class AstraScope {
       )
         .catch(() => console.warn("Routine scope unavailable", repo, item.pr))
         .finally(() => this.active.delete(id));
+      this.onBackground?.(job);
       return "pending";
     }
     if (!loopBudget(this.db).usage().remaining) return "backoff";
@@ -412,7 +414,7 @@ export class AstraScope {
     )
       return "pending";
     this.active.add(id);
-    void this.evaluate(
+    const job = this.evaluate(
       api,
       repo,
       item,
@@ -430,6 +432,7 @@ export class AstraScope {
         this.active.delete(id);
         this.wake();
       });
+    this.onBackground?.(job);
     return "pending";
   }
   private async routineScope(
