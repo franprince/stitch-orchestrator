@@ -86,7 +86,12 @@ Local verification for 43 on c80f5e1 passed with Bun 1.4.5, frozen install, Biom
 
 Local verification for 44 on e955ead passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,046 Bun tests and 55 PC CI tests. Read-only comparison checks passed on a 300-file target and on an omitted 1,289-addition, 150-deletion test patch. Check live reviews after deployment.
 
+- [x] 45. Verify current project membership and exclusive pickup with a concurrent import removal.
+- [x] 46. Verify CLI timeouts, worker shutdown, pending reviews and refreshes, and run the repository gates.
+
+Local verification for 45–46 passed on Bun 1.4.5 with a frozen install, Biome, typecheck, 1,058 Bun tests and 55 PC CI tests. A clean worker exited successfully on each signal and both temporary databases passed integrity checks. Verify the published image, replica and first tick separately in production.
+
 ## Read-only inspection and base-branch advice
 
-- [x] 45. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
-- [x] 46. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.
+- [x] 47. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 48. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.
