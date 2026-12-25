@@ -325,10 +325,18 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
   ctx = { ...ctx, api: (path, method, data) => limit(() => api(path, method, data)) };
   let sendingCount = 0;
   let ambiguousFailure = false;
+  let aborted = false;
   // A restart after the outbound request but before persisting its receipt must
   // never duplicate a mention, validation or integration.
   const sendJob: SendFn = async (item, fn) => {
-    await ctx.beforeSend(item);
+    if (aborted) throw Error("Revisión interrumpida");
+    try {
+      await ctx.beforeSend(item);
+    } catch (error) {
+      aborted = true;
+      throw error;
+    }
+    if (aborted || ctx.stopped?.()) throw Error("Revisión interrumpida");
     sendingCount++;
     b.cloud.phase = "sending";
     ctx.save();

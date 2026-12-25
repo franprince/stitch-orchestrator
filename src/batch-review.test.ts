@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { runBatchReviewCycle } from "./batch-review";
 import { type API, github } from "./github";
+import { runMain } from "./main";
 import { fullName, type Pull, Queue, type Repo } from "./queue";
 
 const originalToken = process.env.GITHUB_TOKEN;
@@ -404,4 +405,86 @@ test("ambiguous dispatch timeout prevents automatic duplicate retries and preser
   // Manual recovery via --done (q.finish(..., "done")) still works and frees the slot.
   q.finish(repo, 9, sha, "done");
   expect(q.inFlightCount()).toBe(0);
+});
+
+test("main serve (inspect) stays read-only and never dispatches reviews, while cycle dispatches automatically", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "d".repeat(40);
+  const q = new Queue();
+  let syncCalls = 0;
+  let cycleCalls = 0;
+  let dispatchCalls = 0;
+  let handler: ((req: Request) => Response | Promise<Response>) | undefined;
+  let scheduled = 0;
+
+  await runMain(["serve"], {
+    q,
+    repos: [repo],
+    syncRepo: async (r, queue) => {
+      syncCalls++;
+      queue.replace(r, [makePull(r, 42, sha)]);
+    },
+    runCycle: async (opts) => {
+      cycleCalls++;
+      return runBatchReviewCycle({
+        ...opts,
+        client: () => async (path) =>
+          path.startsWith("pulls?state=open") ? [makePull(repo, 42, sha)] : [],
+        credentials: () => ({ id: "trig_test", token: "tok" }),
+        request: (async () => {
+          dispatchCalls++;
+          return Response.json({ claude_code_session_id: "session_42" });
+        }) as unknown as typeof fetch,
+      });
+    },
+    serve: (opts) => {
+      handler = opts.fetch;
+    },
+    schedule: () => {
+      scheduled++;
+    },
+  });
+
+  expect(syncCalls).toBe(1);
+  expect(cycleCalls).toBe(0);
+  expect(dispatchCalls).toBe(0);
+  expect(scheduled).toBe(1);
+  expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
+    { num: 42, state: "queued" },
+  ]);
+
+  const healthRes = await handler!(new Request("http://127.0.0.1:3180/health"));
+  expect(healthRes.status).toBe(200);
+  expect(await healthRes.json()).toEqual({ healthy: true });
+
+  const queueRes = await handler!(new Request("http://127.0.0.1:3180/queue"));
+  expect(queueRes.status).toBe(200);
+  const queueBody = (await queueRes.json()) as { jobs: Array<{ num: number; state: string }> };
+  expect(queueBody.jobs.map((j) => ({ num: j.num, state: j.state }))).toEqual([
+    { num: 42, state: "queued" },
+  ]);
+
+  // Explicit cycle action runs automatic dispatch.
+  await runMain(["cycle"], {
+    q,
+    repos: [repo],
+    runCycle: async (opts) => {
+      cycleCalls++;
+      return runBatchReviewCycle({
+        ...opts,
+        client: () => async (path) =>
+          path.startsWith("pulls?state=open") ? [makePull(repo, 42, sha)] : [],
+        credentials: () => ({ id: "trig_test", token: "tok" }),
+        request: (async () => {
+          dispatchCalls++;
+          return Response.json({ claude_code_session_id: "session_42" });
+        }) as unknown as typeof fetch,
+      });
+    },
+  });
+  expect(cycleCalls).toBe(1);
+  expect(dispatchCalls).toBe(1);
+  expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
+    { num: 42, state: "running" },
+  ]);
 });

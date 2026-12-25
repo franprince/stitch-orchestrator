@@ -1852,27 +1852,28 @@ export class Worker {
       if (stopped()) return false;
       checkDeadline();
       if (b.cloud) {
-        const guardSend = async () => {
+        const beforeSend = async (item?: Item) => {
           if (reviewMode(b.repo, this.env) !== "github" || stopped())
             throw Error("Revisión interrumpida");
+          // Revalidate the target at each dispatch, then the full batch before integration.
+          const target = item ? { ...b, items: [item] } : b;
+          const inputs = await this.inputs(target, api, true, stopped);
+          if (reviewMode(b.repo, this.env) !== "github" || inputs === "stale" || stopped())
+            throw Error("Revisión interrumpida");
+          if (inputs === "waiting") throw superseded;
           checkDeadline();
+          if (this.needsFix(target, inputs.failures)) {
+            this.queueSourceFix(b, checkpoint);
+            throw superseded;
+          }
         };
-        await guardSend();
-        const batchInputs = await this.inputs(b, api, true, stopped);
-        if (reviewMode(b.repo, this.env) !== "github" || batchInputs === "stale" || stopped())
-          throw Error("Revisión interrumpida");
-        if (batchInputs === "waiting") throw superseded;
-        checkDeadline();
-        if (this.needsFix(b, batchInputs.failures)) {
-          this.queueSourceFix(b, checkpoint);
-          throw superseded;
-        }
+        await beforeSend();
         if (
           !(await advanceCloud(b as CloudBatch, {
             api,
             request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
-            beforeSend: guardSend,
+            beforeSend,
             stopped,
             save: () => checkpoint("awaiting"),
           }))
