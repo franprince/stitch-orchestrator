@@ -651,36 +651,51 @@ test("large dataset worker tick executes zero full-table scans and stays bounded
   let totalRowsReturned = 0;
   const origQuery = q.db.query.bind(q.db);
   const origPrepare = q.db.prepare.bind(q.db);
-  const wrapStmt = (sql: string, stmt: any) => {
+  const wrapStmt = <T extends ReturnType<typeof origQuery>>(sql: string, stmt: T): T => {
     const origAll = stmt.all.bind(stmt);
     const origGet = stmt.get.bind(stmt);
-    stmt.all = (...args: any[]) => {
-      executedSql.push(sql);
-      const res = origAll(...args);
-      totalRowsReturned += res.length;
-      return res;
-    };
-    stmt.get = (...args: any[]) => {
-      executedSql.push(sql);
-      const res = origGet(...args);
-      if (res) totalRowsReturned += 1;
-      return res;
-    };
+    stmt.all = new Proxy(origAll, {
+      apply(allTarget, allCtx, allArgs: SQLQueryBindings[]) {
+        executedSql.push(sql);
+        const res = Reflect.apply(allTarget, allCtx, allArgs);
+        totalRowsReturned += res.length;
+        return res;
+      },
+    });
+    stmt.get = new Proxy(origGet, {
+      apply(getTarget, getCtx, getArgs: SQLQueryBindings[]) {
+        executedSql.push(sql);
+        const res = Reflect.apply(getTarget, getCtx, getArgs);
+        if (res) totalRowsReturned += 1;
+        return res;
+      },
+    });
     return stmt;
   };
-  (q.db as any).query = (sql: string) => wrapStmt(sql, origQuery(sql));
-  (q.db as any).prepare = (sql: string) => wrapStmt(sql, origPrepare(sql));
+  q.db.query = new Proxy(origQuery, {
+    apply(target, ctx, args: Parameters<typeof origQuery>) {
+      return wrapStmt(args[0], target.apply(ctx, args));
+    },
+  });
+  q.db.prepare = new Proxy(origPrepare, {
+    apply(target, ctx, args: Parameters<typeof origPrepare>) {
+      return wrapStmt(args[0], target.apply(ctx, args));
+    },
+  });
 
-  const t0 = performance.now();
-  await releases.tick(repos, new Date(now));
-  releases.listActive();
-  await worker.tick(repos, repos);
-  worker.budget(repos);
-  const elapsedMs = performance.now() - t0;
-
-  // Restore original methods before running EXPLAIN QUERY PLAN checks.
-  (q.db as any).query = origQuery;
-  (q.db as any).prepare = origPrepare;
+  let elapsedMs: number;
+  try {
+    const t0 = performance.now();
+    await releases.tick(repos, new Date(now));
+    releases.listActive();
+    await worker.tick(repos, repos);
+    worker.budget(repos);
+    elapsedMs = performance.now() - t0;
+  } finally {
+    // Restore original methods before running EXPLAIN QUERY PLAN checks.
+    q.db.query = origQuery;
+    q.db.prepare = origPrepare;
+  }
 
   // Every query against batches or releases must use an index (no full-table SCAN).
   const batchOrReleaseSql = executedSql.filter((sql) => /\bFROM\s+(batches|releases)\b/i.test(sql));
@@ -760,29 +775,36 @@ test("repo-filtered batch queries handle empty lists, deduplicate repos, and pre
   expect(worker.findWaiting([])).toEqual([]);
 
   // Duplicate repo entries must deduplicate parameters and preserve exact results and ordering.
-  const executed: { sql: string; params: any[] }[] = [];
+  const executed: { sql: string; params: SQLQueryBindings[] }[] = [];
   const origQuery = q.db.query.bind(q.db);
-  (q.db as any).query = (sql: string) => {
-    const stmt = origQuery(sql);
-    const origAll = stmt.all.bind(stmt);
-    stmt.all = (...args: any[]) => {
-      executed.push({ sql, params: args });
-      return origAll(...args);
-    };
-    return stmt;
-  };
+  q.db.query = new Proxy(origQuery, {
+    apply(target, ctx, args: Parameters<typeof origQuery>) {
+      const [sql] = args;
+      const stmt = target.apply(ctx, args);
+      const origAll = stmt.all.bind(stmt);
+      stmt.all = new Proxy(origAll, {
+        apply(allTarget, allCtx, allArgs: SQLQueryBindings[]) {
+          executed.push({ sql, params: allArgs });
+          return Reflect.apply(allTarget, allCtx, allArgs);
+        },
+      });
+      return stmt;
+    },
+  });
 
   const dupRepos = ["nihongo-renshuu", "spoty-stats", "nihongo-renshuu", "spoty-stats"];
-  expect(worker.listForRepos(dupRepos).map((b) => b.id)).toEqual([
-    "spoty-done",
-    "spoty-waiting",
-    "nihongo-hold",
-    "nihongo-done",
-  ]);
-  expect(worker.findHeld(dupRepos).map((b) => b.id)).toEqual(["spoty-waiting", "nihongo-hold"]);
-  expect(worker.findWaiting(dupRepos).map((b) => b.id)).toEqual(["spoty-waiting"]);
-
-  (q.db as any).query = origQuery;
+  try {
+    expect(worker.listForRepos(dupRepos).map((b) => b.id)).toEqual([
+      "spoty-done",
+      "spoty-waiting",
+      "nihongo-hold",
+      "nihongo-done",
+    ]);
+    expect(worker.findHeld(dupRepos).map((b) => b.id)).toEqual(["spoty-waiting", "nihongo-hold"]);
+    expect(worker.findWaiting(dupRepos).map((b) => b.id)).toEqual(["spoty-waiting"]);
+  } finally {
+    q.db.query = origQuery;
+  }
 
   // Each query bound only the 2 deduplicated repos and used SQLite expression indexes.
   expect(executed).toHaveLength(3);
@@ -889,28 +911,42 @@ test("Dashboard.snapshot() executes O(1) SQLite queries as open PR count scales 
     const wrapped = new WeakSet<object>();
     const origQuery = q.db.query.bind(q.db);
     const origPrepare = q.db.prepare.bind(q.db);
-    const wrapStmt = (sql: string, stmt: any) => {
+    const wrapStmt = <T extends ReturnType<typeof origQuery>>(sql: string, stmt: T): T => {
       if (wrapped.has(stmt)) return stmt;
       wrapped.add(stmt);
       const origAll = stmt.all.bind(stmt);
       const origGet = stmt.get.bind(stmt);
-      stmt.all = (...args: any[]) => {
-        executedSql.push(sql);
-        return origAll(...args);
-      };
-      stmt.get = (...args: any[]) => {
-        executedSql.push(sql);
-        return origGet(...args);
-      };
+      stmt.all = new Proxy(origAll, {
+        apply(allTarget, allCtx, allArgs: SQLQueryBindings[]) {
+          executedSql.push(sql);
+          return Reflect.apply(allTarget, allCtx, allArgs);
+        },
+      });
+      stmt.get = new Proxy(origGet, {
+        apply(getTarget, getCtx, getArgs: SQLQueryBindings[]) {
+          executedSql.push(sql);
+          return Reflect.apply(getTarget, getCtx, getArgs);
+        },
+      });
       return stmt;
     };
-    (q.db as any).query = (sql: string) => wrapStmt(sql, origQuery(sql));
-    (q.db as any).prepare = (sql: string) => wrapStmt(sql, origPrepare(sql));
+    q.db.query = new Proxy(origQuery, {
+      apply(target, ctx, args: Parameters<typeof origQuery>) {
+        return wrapStmt(args[0], target.apply(ctx, args));
+      },
+    });
+    q.db.prepare = new Proxy(origPrepare, {
+      apply(target, ctx, args: Parameters<typeof origPrepare>) {
+        return wrapStmt(args[0], target.apply(ctx, args));
+      },
+    });
 
-    panel.snapshot("csrf");
-
-    (q.db as any).query = origQuery;
-    (q.db as any).prepare = origPrepare;
+    try {
+      panel.snapshot("csrf");
+    } finally {
+      q.db.query = origQuery;
+      q.db.prepare = origPrepare;
+    }
     return executedSql;
   };
 
@@ -3063,59 +3099,130 @@ test("pc-queue requests() skips superseding query when idle and includes custom 
   q.db.close();
 });
 
+function assignedDbMethod(
+  left: ts.Expression,
+): { receiver: ts.Expression; name: "query" | "prepare" } | null {
+  if (
+    ts.isPropertyAccessExpression(left) &&
+    (left.name.text === "query" || left.name.text === "prepare")
+  ) {
+    return { receiver: left.expression, name: left.name.text };
+  }
+  if (
+    ts.isElementAccessExpression(left) &&
+    ts.isStringLiteralLike(left.argumentExpression) &&
+    (left.argumentExpression.text === "query" || left.argumentExpression.text === "prepare")
+  ) {
+    return { receiver: left.expression, name: left.argumentExpression.text };
+  }
+  return null;
+}
+
+function isInsideFinallyBlock(node: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (ts.isTryStatement(cur) && cur.finallyBlock) {
+      if (node.pos >= cur.finallyBlock.pos && node.end <= cur.finallyBlock.end) return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function hasTypeAssertionNode(node: ts.Node): boolean {
+  if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) return true;
+  let found = false;
+  ts.forEachChild(node, (child) => {
+    if (hasTypeAssertionNode(child)) found = true;
+  });
+  return found;
+}
+
+function hasAnyKeywordNode(node: ts.Node): boolean {
+  if (node.kind === ts.SyntaxKind.AnyKeyword) return true;
+  let found = false;
+  ts.forEachChild(node, (child) => {
+    if (hasAnyKeywordNode(child)) found = true;
+  });
+  return found;
+}
+
+function findUntypedDbQuerySpies(sourceText: string, fileName: string) {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const violations: string[] = [];
+  let proxySpyAssignments = 0;
+  let finallySpyRestorations = 0;
+
+  const visit = (node: ts.Node) => {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const target = assignedDbMethod(node.left);
+      if (target) {
+        const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+        if (hasTypeAssertionNode(target.receiver)) {
+          violations.push(
+            `${fileName}:${line + 1} casts receiver before assigning .${target.name}`,
+          );
+        }
+        if (hasAnyKeywordNode(node.right)) {
+          violations.push(
+            `${fileName}:${line + 1} uses explicit any when assigning .${target.name}`,
+          );
+        }
+        if (
+          ts.isNewExpression(node.right) &&
+          ts.isIdentifier(node.right.expression) &&
+          node.right.expression.text === "Proxy"
+        ) {
+          proxySpyAssignments++;
+        } else if (ts.isIdentifier(node.right) && isInsideFinallyBlock(node)) {
+          finallySpyRestorations++;
+        } else {
+          violations.push(
+            `${fileName}:${line + 1} assigns .${target.name} without a type-preserving Proxy or finally restoration`,
+          );
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
+  return { violations, proxySpyAssignments, finallySpyRestorations };
+}
+
 function findLooseTypeBypasses(sourceText: string, fileName: string, onlyPcQueueTests: boolean) {
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const violations: string[] = [];
   let proxyQueryAssignments = 0;
   let finallyQueryRestorations = 0;
 
-  const isInsideFinally = (node: ts.Node): boolean => {
-    let cur: ts.Node | undefined = node.parent;
-    while (cur) {
-      if (ts.isTryStatement(cur) && cur.finallyBlock) {
-        if (node.pos >= cur.finallyBlock.pos && node.end <= cur.finallyBlock.end) return true;
-      }
-      cur = cur.parent;
-    }
-    return false;
-  };
-
-  const hasTypeAssertion = (node: ts.Node): boolean => {
-    if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) return true;
-    let found = false;
-    ts.forEachChild(node, (child) => {
-      if (hasTypeAssertion(child)) found = true;
-    });
-    return found;
-  };
-
   const visit = (node: ts.Node) => {
     if (node.kind === ts.SyntaxKind.AnyKeyword) {
       const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
       violations.push(`${fileName}:${line + 1} uses explicit any`);
     }
-    if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      ts.isPropertyAccessExpression(node.left) &&
-      node.left.name.text === "query"
-    ) {
-      const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
-      if (hasTypeAssertion(node.left.expression)) {
-        violations.push(`${fileName}:${line + 1} casts receiver before assigning .query`);
-      }
-      if (
-        ts.isNewExpression(node.right) &&
-        ts.isIdentifier(node.right.expression) &&
-        node.right.expression.text === "Proxy"
-      ) {
-        proxyQueryAssignments++;
-      } else if (ts.isIdentifier(node.right) && isInsideFinally(node)) {
-        finallyQueryRestorations++;
-      } else {
-        violations.push(
-          `${fileName}:${line + 1} assigns .query without a type-preserving Proxy or finally restoration`,
-        );
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const target = assignedDbMethod(node.left);
+      if (target) {
+        const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+        if (hasTypeAssertionNode(target.receiver)) {
+          violations.push(
+            `${fileName}:${line + 1} casts receiver before assigning .${target.name}`,
+          );
+        }
+        if (
+          ts.isNewExpression(node.right) &&
+          ts.isIdentifier(node.right.expression) &&
+          node.right.expression.text === "Proxy"
+        ) {
+          proxyQueryAssignments++;
+        } else if (ts.isIdentifier(node.right) && isInsideFinallyBlock(node)) {
+          finallyQueryRestorations++;
+        } else {
+          violations.push(
+            `${fileName}:${line + 1} assigns .${target.name} without a type-preserving Proxy or finally restoration`,
+          );
+        }
       }
     }
     ts.forEachChild(node, visit);
@@ -3158,11 +3265,15 @@ function findLooseTypeBypasses(sourceText: string, fileName: string, onlyPcQueue
 
 test("pc-queue requests() test preserves Database.query typing without loose any casts", () => {
   const testPath = join(import.meta.dir, "sqlite-queries.test.ts");
-  const testResult = findLooseTypeBypasses(
-    readFileSync(testPath, "utf8"),
-    "src/sqlite-queries.test.ts",
-    true,
-  );
+  const testSource = readFileSync(testPath, "utf8");
+
+  // Enforce type-preserving Proxy spies and finally restoration across the entire test file.
+  const wholeFileSpyResult = findUntypedDbQuerySpies(testSource, "src/sqlite-queries.test.ts");
+  expect(wholeFileSpyResult.proxySpyAssignments).toBeGreaterThanOrEqual(9);
+  expect(wholeFileSpyResult.finallySpyRestorations).toBeGreaterThanOrEqual(9);
+  expect(wholeFileSpyResult.violations).toEqual([]);
+
+  const testResult = findLooseTypeBypasses(testSource, "src/sqlite-queries.test.ts", true);
   expect(testResult.matchedTests).toBeGreaterThanOrEqual(2);
   expect(testResult.proxyQueryAssignments).toBeGreaterThanOrEqual(2);
   expect(testResult.finallyQueryRestorations).toBeGreaterThanOrEqual(2);
@@ -3176,15 +3287,39 @@ test("pc-queue requests() test preserves Database.query typing without loose any
   );
   expect(prodResult.violations).toEqual([]);
 
-  // Self-check: verify the AST validator catches the original regression patterns
-  // (loose `as any` / `as unknown` receiver casts, non-Proxy `.query` override, and missing `finally`).
+  // Self-check: verify the AST validators catch the original regression patterns
+  // across both pc-queue tests and other tests in the file (loose `as any` / `as unknown`
+  // receiver casts on `.query`/`.prepare`, non-Proxy overrides, and missing `finally`).
   const regressionFixture = [
+    'test("other sqlite test regression fixture", () => {',
+    "  (q.db as any).query = (sql: string) => wrapStmt(sql, origQuery(sql));",
+    "  (q.db as any).prepare = (sql: string) => wrapStmt(sql, origPrepare(sql));",
+    "  (q.db as any).query = origQuery;",
+    "  (q.db as any).prepare = origPrepare;",
+    "});",
     'test("pc-queue requests() regression fixture", () => {',
     "  const executed: { sql: string; params: any[] }[] = [];",
     "  (q.db as any).query = (sql: string) => origQuery(sql);",
     "  (q.db as unknown as { query: unknown }).query = origQuery;",
     "});",
   ].join("\n");
+  const wholeFileFixtureResult = findUntypedDbQuerySpies(regressionFixture, "fixture.ts");
+  expect(
+    wholeFileFixtureResult.violations.some((v) =>
+      v.includes("casts receiver before assigning .query"),
+    ),
+  ).toBe(true);
+  expect(
+    wholeFileFixtureResult.violations.some((v) =>
+      v.includes("casts receiver before assigning .prepare"),
+    ),
+  ).toBe(true);
+  expect(
+    wholeFileFixtureResult.violations.some((v) =>
+      v.includes("assigns .prepare without a type-preserving Proxy or finally restoration"),
+    ),
+  ).toBe(true);
+
   const fixtureResult = findLooseTypeBypasses(regressionFixture, "fixture.ts", true);
   expect(fixtureResult.matchedTests).toBe(1);
   expect(fixtureResult.violations.some((v) => v.includes("uses explicit any"))).toBe(true);
