@@ -6,7 +6,7 @@ import { ApprovedWorker } from "./fixtures/approved-worker";
 import { batchSummaries } from "./metrics";
 import { fullName, Queue } from "./queue";
 import { classifyReview } from "./review-model";
-import { blockedReview, mismatchedSession } from "./review-report";
+import { blockedReview, mismatchedSession, remoteReviewTimeout } from "./review-report";
 import { reviewTarget } from "./review-requests";
 import type { Batch, Worker } from "./worker";
 
@@ -1926,4 +1926,30 @@ test("a verified Loop handoff releases one idle job atomically and cannot overri
   s.worker.save(c, "observing", reason);
   expect(s.worker.resumeLoop(c, 1, p.head.sha)).toBeFalse();
   expect(s.q.list()[0].state).toBe("observing");
+});
+
+test("a shared review timeout releases only the approved source even after its sibling advances", () => {
+  const s = sandbox();
+  const a = s.source(1, "a");
+  const b = s.source(2, "b");
+  const prior = s.original([1, 2]);
+  delete prior.session;
+  prior.cloud = { phase: "review", jobs: [] };
+  prior.recovery = prior.items.map((i) => ({
+    pr: i.pr,
+    sha: i.head_sha,
+    status: "waiting",
+    reason: "timeout",
+  }));
+  s.worker.save(prior, "waiting", remoteReviewTimeout);
+  expect(s.worker.resumeLoop(prior, 1, a.head.sha)).toBeTrue();
+  expect(s.worker.resumeLoop(prior, 2, b.head.sha)).toBeFalse();
+  expect(s.q.list().find((j) => j.num === 2)?.state).toBe("waiting");
+  const next = s.original([1], "next");
+  s.worker.save(next, "awaiting");
+  const w = s.boot();
+  const updated = w.findById(prior.id)!;
+  expect(w.resumeLoop(updated, 2, b.head.sha)).toBeTrue();
+  expect(w.findById(next.id)?.state).toBe("awaiting");
+  expect(w.findById(prior.id)?.recovery?.map((r) => r.loopHead)).toEqual([a.head.sha, b.head.sha]);
 });

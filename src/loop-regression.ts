@@ -8,6 +8,7 @@ export type Regression = {
   reason: string;
   path?: string;
   baseline: string[];
+  pythonEvidence?: true;
   reminded?: boolean;
 };
 
@@ -42,6 +43,56 @@ const tests =
   /(?:^|\/)(?:__tests__|tests?|specs?)\/|\.(?:test|spec)\.|(?:^|\/)test_[^/]+\.py$|_test\.py$/;
 const validators = /(?:^|\/)(?:check|validate|verify|lint)(?:[._-]|[A-Z])/;
 const lint = /(?:^|\/)(?:biome\.jsonc?|\.eslintrc(?:\.json)?)$/;
+
+// Only inspect complete statements visible together in one hunk. Keep the
+// old assert hashes intact so stored diagnoses remain comparable.
+function pythonEvidence(text: string) {
+  const code = text
+    .replace(/"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)/g, "\n")
+    .replace(/#.*$/gm, "");
+  const found = new Set<string>();
+  const sets = new Map<string, string[]>();
+  for (const [, name, body] of code.matchAll(/^(EXPECTED_\w+)\s*=\s*\{([^{}]*)\}[ \t]*$/gm)) {
+    const values = body
+      .trim()
+      .replace(/,$/, "")
+      .split(",")
+      .map((s) => s.trim());
+    if (values.every((s) => /^(?:"\w+"|'\w+')$/.test(s)))
+      sets.set(
+        name,
+        values.map((s) => s.slice(1, -1)),
+      );
+  }
+  // Fingerprint each required member so order, duplicates and removals
+  // cannot masquerade as additional coverage.
+  const seen = new Set<string>();
+  for (const [, actual, name] of code.matchAll(
+    /^[ \t]+assert[ \t]+(\w+)[ \t]*==[ \t]*(EXPECTED_\w+)[ \t]*$/gm,
+  )) {
+    if (actual === name || seen.has(name)) continue;
+    seen.add(name);
+    for (const member of sets.get(name) ?? []) found.add("python-set:" + name + ":" + member);
+  }
+
+  let testBody = false;
+  let decorated = false;
+  const lines = code.split("\n").filter((line) => line.trim());
+  for (const [i, line] of lines.entries()) {
+    if (/^\S/.test(line)) {
+      testBody = !decorated && /^def test_\w+\(/.test(line);
+      decorated = line.startsWith("@");
+    }
+    if (!testBody) continue;
+    const match = /^([ \t]+)with\s+pytest\.raises\(\s*([\w.]+)\s*\)\s*:\s*$/.exec(line);
+    const next = lines[i + 1];
+    if (!match || !next?.startsWith(match[1]) || next.search(/\S/) <= match[1].length) continue;
+    const call = next.trim();
+    if (/^[a-zA-Z_]\w*(?:\.\w+)*\([\w., \t]*\)$/.test(call))
+      found.add("pytest-raises:" + match[2] + ":" + call);
+  }
+  return found;
+}
 
 async function checks(path: string, text: string) {
   if (lint.test(path))
@@ -104,6 +155,7 @@ async function checks(path: string, text: string) {
 export async function regressionChecks(files: Patch[]) {
   const before = new Set<string>();
   const after = new Map<string, string>();
+  const expanded = new Set<string>();
   const key = (value: string) => fingerprint(value.replace(/\s+/g, ""));
   for (const { filename, patch } of files) {
     // Keep hunk context for multiline assertions, but never join code
@@ -115,19 +167,46 @@ export async function regressionChecks(files: Patch[]) {
           .filter((s) => s[0] === sign || s[0] === " ")
           .map((s) => s.slice(1))
           .join("\n");
-      for (const check of await checks(filename, side("-"))) before.add(key(check));
-      for (const check of await checks(filename, side("+"))) after.set(key(check), filename);
+      const removed = side("-");
+      const added = side("+");
+      for (const check of await checks(filename, removed)) before.add(key(check));
+      for (const check of await checks(filename, added)) after.set(key(check), filename);
+      if (tests.test(filename) && filename.endsWith(".py")) {
+        for (const check of pythonEvidence(removed)) before.add(key(check));
+        for (const check of pythonEvidence(added)) {
+          const hash = key(check);
+          after.set(hash, filename);
+          expanded.add(hash);
+        }
+      }
     }
   }
-  return [...after].filter(([hash]) => !before.has(hash)).map(([hash, path]) => ({ hash, path }));
+  return [...after]
+    .filter(([hash]) => !before.has(hash))
+    .map(([hash, path]) => ({ hash, path, expanded: expanded.has(hash) }));
 }
 
 // Only the reviewer can establish relevance to the reported behavior.
 // Supply candidate paths and the original diagnosis, never the stored hashes.
-export async function regressionReview(files: Patch[], head: string, prior?: Regression) {
+export async function regressionReview(
+  files: Patch[],
+  head: string,
+  prior?: Regression,
+  rejectedFiles?: (sha: string) => Promise<Patch[]>,
+) {
   const candidates = prior ? await regressionChecks(files) : undefined;
   const baseline = new Set(prior?.baseline);
-  const paths = candidates?.filter((c) => !baseline.has(c.hash)).map((c) => c.path);
+  // Older records only fingerprinted the assertion line. Reconstruct
+  // the missing fingerprints from the original diagnosis, never a reminder.
+  let upgraded = !prior || !!prior.pythonEvidence;
+  if (prior && !upgraded && rejectedFiles && candidates?.some((c) => c.expanded)) {
+    const old = await regressionChecks(await rejectedFiles(prior.head));
+    for (const c of old) if (c.expanded) baseline.add(c.hash);
+    upgraded = true;
+  }
+  const paths = candidates
+    ?.filter((c) => (!c.expanded || upgraded) && !baseline.has(c.hash))
+    .map((c) => c.path);
   const context: RegressionContext | undefined = prior && {
     head: prior.head,
     reason: prior.reason,
@@ -136,7 +215,13 @@ export async function regressionReview(files: Patch[], head: string, prior?: Reg
   };
   const defect = async (reason: string, path?: string): Promise<Regression> => {
     for (const check of candidates ?? (await regressionChecks(files))) baseline.add(check.hash);
-    return { head, reason, path, baseline: [...baseline] };
+    return {
+      head,
+      reason,
+      path,
+      baseline: [...baseline],
+      ...(upgraded && { pythonEvidence: true }),
+    };
   };
   return { context, defect };
 }
