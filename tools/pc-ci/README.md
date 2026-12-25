@@ -4,11 +4,15 @@ El worker comprueba los jobs de GitHub Actions tras la revisión. Si un job obli
 
 El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesión local de `gh` para confirmar la anotación de facturación de cada fallo, el workflow, la rama, la base y la punta. Solo entonces agrega `stitch-ci-pc`. Un fallo real conserva la corrección habitual. Cada job de la nueva ejecución usa una VM descartable, de a una, con una etiqueta exclusiva para esa ejecución y registro JIT del repositorio. Cada lote nuevo empieza en GitHub.
 
+## Cuenta del agente
+
+El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor predeterminado `franprince`. Debe coincidir con la cuenta personal configurada en el worker y en la sesión de GitHub de la PC. Una cuenta inválida impide el arranque. Los proyectos de otro propietario se descartan. No compartas el directorio de reservas entre cuentas. Para actualizar, instalá juntos `agent.py`, `enroll.py`, `native.py` y `postmerge.py` entre jobs y reiniciá `stitch-ci.service`. La verificación especial de producción de Asaichi sigue limitada a la cuenta original.
+
 ## Proyectos importados
 
 La PC consulta `bun src/pc-queue.ts managed` en la réplica activa. Esa lista reúne los proyectos adicionales habilitados y las importaciones de Loops. Excluye al orquestador, los proyectos con integración propia y las pausas. El servicio atiende primero la cola normal y revisa cada proyecto nuevo o sin configurar aproximadamente cada 15 minutos mientras está libre.
 
-Para repositorios de `franprince` con `develop`, sin CI de PR y con archivos de proyecto reconocidos, `enroll.py` propone únicamente `.github/workflows/stitch-ci.yml` desde `codex/managed-dependency-ci`. No toma ramas existentes, forks ni repositorios archivados. Conserva los workflows de publicación y programación. Si no puede determinar los eventos de un workflow, deja el repositorio intacto. La sesión local de `gh` necesita permiso para escribir workflows y gestionar PRs. Instalá PyYAML para distinguir los workflows ajenos al PR.
+Para repositorios del propietario configurado con `develop`, sin CI de PR y con archivos de proyecto reconocidos, `enroll.py` propone únicamente `.github/workflows/stitch-ci.yml` desde `codex/managed-dependency-ci`. No toma ramas existentes, forks ni repositorios archivados. Conserva los workflows de publicación y programación. Si no puede determinar los eventos de un workflow, deja el repositorio intacto. La sesión local de `gh` necesita permiso para escribir workflows y gestionar PRs. Instalá PyYAML para distinguir los workflows ajenos al PR.
 
 La PC guarda una reserva en `enrollment/PROYECTO.json` antes de crear la rama y otra en `enrollment/PROYECTO.merge` antes de integrar. Si se pierde la respuesta, inspeccioná GitHub y las reservas antes de intervenir. Para integrar exige que sigan vigentes la autorización, el único cambio, la base, la punta y el resultado de `Run project checks`. Una revisión pendiente, una modificación del PR o una base nueva detienen esa propuesta.
 

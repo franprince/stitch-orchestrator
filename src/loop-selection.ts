@@ -48,6 +48,7 @@ export function selectionPlan(
   revision: string,
   input: string,
   now: number,
+  trigger: string,
 ): { reason: string; selection: Selection } | { decision: Decision } | { reason: string } {
   const prior = effects.receipt(repo, kind, key, revision);
   if (prior?.state === "sent" && prior.result) {
@@ -71,7 +72,7 @@ export function selectionPlan(
     /<\/?routine-fire-payload/i.test(input)
   )
     return { reason: "Contexto sensible o demasiado extenso para la rutina de Claude." };
-  const wait = effects.routineDelay(repo, key, now, true);
+  const wait = effects.routineDelay(repo, key, now, true, trigger);
   if (wait) return { reason: wait.note };
   const lastAsked = effects.latest(repo, kind, key)?.created;
   return {

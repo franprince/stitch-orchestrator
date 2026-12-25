@@ -114,6 +114,8 @@ export class Loops {
   private dismissalErrors = new Map<string, Map<string, DismissalError>>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
+  private stopping = false;
+  private pollTimer?: ReturnType<typeof setTimeout>;
   private lastManualSync = 0;
   private manualRevision = 0;
   private syncCycle = 0;
@@ -577,6 +579,7 @@ export class Loops {
       automation: this.modes(),
       credit: this.budget.usage(now),
       stitchRetryAt: this.retryAt(now),
+      claudeRetryAt: this.budget.routineRetryAt(undefined, now),
     };
   }
 
@@ -774,6 +777,7 @@ export class Loops {
       githubRetryAt(),
       credit.used,
       this.retryAt(now),
+      this.budget.routineRetryAt(undefined, now),
       this.decisions?.retryCooldownKey(now) ?? "",
       repoState,
     ].join("|");
@@ -1023,6 +1027,7 @@ export class Loops {
   }
 
   syncProjects(imported = false) {
+    if (this.stopping) return;
     if (this.refreshGitHub && !this.githubSyncing)
       this.githubSyncing = this.refreshGitHub()
         .catch(() => {
@@ -1510,6 +1515,7 @@ export class Loops {
   }
 
   tick() {
+    if (this.stopping) return this.running ?? Promise.resolve();
     if (!this.running)
       this.running = this.run().finally(() => {
         this.running = undefined;
@@ -1518,15 +1524,31 @@ export class Loops {
     return this.running;
   }
 
+  private clearPollTimer() {
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  async stop() {
+    this.stopping = true;
+    this.clearPollTimer();
+    await Promise.allSettled([this.running, this.githubSyncing]);
+  }
+
   poll() {
-    let timer: ReturnType<typeof setTimeout>;
+    if (this.stopping) return;
     let again = false;
     const cycle = async () => {
+      if (this.stopping) return;
+      this.clearPollTimer();
       try {
         await this.tick();
       } catch {
         console.warn("Stitch Loop sync failed");
       }
+      if (this.stopping) return;
       const view = this.snapshot();
       console.log(
         "Loop inventory",
@@ -1543,15 +1565,13 @@ export class Loops {
               p.solutions.length ||
               p.tasks.some((t) => t.state === "PENDING" || (t.problem && t.pr))),
         );
-      timer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
+      this.pollTimer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
       again = false;
     };
     this.wake = () => {
+      if (this.stopping) return;
       if (this.running) again = true;
-      else {
-        clearTimeout(timer);
-        void cycle();
-      }
+      else void cycle();
     };
     void cycle();
   }

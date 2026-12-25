@@ -10,3 +10,5 @@
 
 7. For criteria 8–9, hide `#publication` outside `#releases` and keep `#batch-capacity` and `#turns` hidden on Resumen in `src/ui/panel.js`. Extract `nextScheduledRelease(repos)` shared with `showReleases(repos)` to drive `#overview-schedule` below `#summary` in `src/page.ts` and `src/ui/panel.js`, including the `En pausa` and `Sin horario` fallbacks and the `#releases` link.
 8. Add `#wait-summary` below `.toolbar` in `src/page.ts` and `renderWaitSummary(groups)` in `src/ui/processing.js` (registered in `biome.json`), styling both slim strips in `src/ui/panel.css` and `src/ui/processing.css` for desktop and narrow viewports. Update in-app help, `README.md`, and `src/dashboard.test.ts` to cover Resumen/empty-hash visibility, paused and empty states, `#releases` continuity, and Dokploy card placement.
+
+Keep SQL in BatchStore, use shared schema predicates and let PlanningNotes own note keys. Derive the page contract from Dashboard.snapshot and compare script reads with a fixture.

@@ -134,11 +134,11 @@ export async function triggerRoutine(
       if (sensitivePatch(body)) throw Error("Sensitive routine metadata");
       fired = true;
       const started = Date.now();
-      const session = await fireRoutine(config.id, config.token, body, request);
+      const session = await fireRoutine(effects.budget, config.id, config.token, body, request);
       if (!session) throw Error("Unconfirmed routine trigger");
       return JSON.stringify({ id, session, started, ...meta });
     },
-    offer,
+    { trigger: config.id, codexOffer: offer },
   );
   return { receipt, fired };
 }
