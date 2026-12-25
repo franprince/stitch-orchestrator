@@ -217,7 +217,10 @@ function createLoopPanel() {
     verdict = "",
     tab,
     page = 0,
-    historyView = "tasks";
+    historyView = "tasks",
+    staleExpanded = false,
+    staleRefreshBtn = null,
+    staleRefreshLabel = null;
   const picks = new Map();
   let visibleKeys = new Set();
   const goals = (p, s) => p.goals.filter((g) => (s.goals || []).includes(g.id));
@@ -298,6 +301,19 @@ function createLoopPanel() {
   function cooldownSeconds() {
     return cooldownRemainingMs > 0 ? Math.ceil(cooldownRemainingMs / 1000) : 0;
   }
+  function syncStaleRefreshControl() {
+    if (!staleRefreshBtn?.isConnected) return;
+    const seconds = cooldownSeconds();
+    staleRefreshBtn.disabled = syncing || seconds > 0;
+    if (syncing) staleRefreshBtn.setAttribute("aria-busy", "true");
+    else staleRefreshBtn.removeAttribute("aria-busy");
+    if (staleRefreshLabel) {
+      staleRefreshLabel.replaceChildren(syncing ? "Actualizando…" : "Actualizar");
+    }
+    staleRefreshBtn.setAttribute("aria-label", syncing ? "Actualizando loops" : "Actualizar loops");
+    staleRefreshBtn.title =
+      seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "Actualizar loops";
+  }
   function applyRefreshCooldown() {
     const seconds = cooldownSeconds();
     const btn = $("refresh");
@@ -308,6 +324,7 @@ function createLoopPanel() {
       btn.disabled = false;
       if (location.hash === "#loops") btn.title = "Actualizar loops";
     }
+    syncStaleRefreshControl();
   }
   function clearCooldown({ dismissNotice = false } = {}) {
     clearTimeout(cooldownTimer);
@@ -322,6 +339,7 @@ function createLoopPanel() {
     } else {
       cooldownNotice = false;
     }
+    syncStaleRefreshControl();
   }
   function startCooldown(ms) {
     clearTimeout(cooldownTimer);
@@ -378,8 +396,14 @@ function createLoopPanel() {
       $("loop-advisor").hidden = $("loop-history").hidden = $("loop-selection").hidden = true;
       if ($("loop-review-banner")) $("loop-review-banner").hidden = true;
       $("loop-alerts").replaceChildren();
+      staleExpanded = false;
+      staleRefreshBtn = null;
+      staleRefreshLabel = null;
     } else if (location.hash !== "#loops") {
       syncPoll = null;
+      staleExpanded = false;
+      staleRefreshBtn = null;
+      staleRefreshLabel = null;
       clearPoll();
       clearCooldown();
       clearLoopNotice();
@@ -557,10 +581,12 @@ function createLoopPanel() {
           boardEtag = null;
           syncing = true;
           $("refresh").setAttribute("aria-busy", "true");
+          syncStaleRefreshControl();
         },
         onFinally() {
           syncing = false;
           $("refresh").removeAttribute("aria-busy");
+          syncStaleRefreshControl();
         },
       },
     );
@@ -1722,11 +1748,15 @@ function createLoopPanel() {
               ? " · Inicio automático"
               : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
-      const alerts = [];
+      const globalAlerts = [];
+      const urgentGoalAlerts = [];
+      const projectAlerts = [];
+      const staleProjects = [];
       const goalStatuses = [];
       if (board.credit)
         $("loop-capacity").textContent +=
           " · API de modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
+      if (error) globalAlerts.push(el("p", "", error));
       if (board.credit?.remaining === 0) {
         const credit = board.credit;
         const warning = el(
@@ -1738,15 +1768,15 @@ function createLoopPanel() {
               : "") +
             " La selección de tareas y la revisión de PRs con rutinas de Claude usan la suscripción y pueden continuar.",
         );
-        alerts.push(warning);
+        globalAlerts.push(warning);
       }
       if (board.stitchRetryAt > Date.now())
-        alerts.push(
+        globalAlerts.push(
           el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),
         );
 
       if (board.githubRetryAt > Date.now())
-        alerts.push(
+        globalAlerts.push(
           el(
             "p",
             "",
@@ -1757,7 +1787,7 @@ function createLoopPanel() {
         );
       for (const p of projects) {
         if (p.paused) {
-          alerts.push(el("p", "", p.repo + " · En pausa"));
+          projectAlerts.push(el("p", "", p.repo + " · En pausa"));
           continue;
         }
         for (const g of p.goals) {
@@ -1774,7 +1804,7 @@ function createLoopPanel() {
             const row = el("p", "loop-alert-goal loop-alert-" + alertTone + " flex", copy);
             const stitchLink = stitchGoalLink(p.repo, g.id, "loop-stitch-link", "Ver en Stitch");
             if (stitchLink) row.append(stitchLink);
-            alerts.push(row);
+            urgentGoalAlerts.push(row);
           } else if (
             message &&
             (loop === p.repo + "/" + g.id || (!loop && projects.length === 1))
@@ -1788,11 +1818,10 @@ function createLoopPanel() {
             goalStatuses.push(el("p", "loop-alert-goal loop-alert-" + statusTone + " flex", copy));
           }
         }
-        if (p.error) alerts.push(el("p", "", p.repo + " · " + p.error));
-        else if (p.at && Date.now() - p.at > 6 * 60_000)
-          alerts.push(el("p", "", p.repo + " · Stitch desactualizado (" + ago(p.at) + ")"));
+        const stitchStale = !p.error && Boolean(p.at && Date.now() - p.at > 6 * 60_000);
+        if (p.error) projectAlerts.push(el("p", "", p.repo + " · " + p.error));
         if (p.readOnly)
-          alerts.push(
+          projectAlerts.push(
             el(
               "p",
               "",
@@ -1800,22 +1829,19 @@ function createLoopPanel() {
                 " · Solo lectura. Configurá develop como rama base en Stitch para iniciar tareas.",
             ),
           );
+        const githubStale = !p.githubError && Boolean(p.githubStale);
         if (p.githubError) {
           const detail =
             p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
-          alerts.push(el("p", "", p.repo + " · Error de sincronización de GitHub" + detail));
-        } else if (p.githubStale) {
-          alerts.push(
-            el(
-              "p",
-              "",
-              p.repo +
-                " · " +
-                (p.githubAt
-                  ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
-                  : "GitHub sin sincronizar"),
-            ),
-          );
+          projectAlerts.push(el("p", "", p.repo + " · Error de sincronización de GitHub" + detail));
+        }
+        if (stitchStale || githubStale) {
+          staleProjects.push({
+            repo: p.repo,
+            stitchAt: stitchStale ? p.at : 0,
+            githubStale,
+            githubAt: githubStale ? p.githubAt || 0 : 0,
+          });
         }
         for (const d of p.dismissalErrors || []) {
           const alert = el(
@@ -1831,11 +1857,119 @@ function createLoopPanel() {
             "Ver en Stitch",
           );
           if (stitchLink) alert.append(" ", stitchLink);
-          alerts.push(alert);
+          projectAlerts.push(alert);
         }
       }
-      if (error) alerts.unshift(el("p", "", error));
-      $("loop-alerts").replaceChildren(...alerts, ...goalStatuses);
+      staleRefreshBtn = null;
+      staleRefreshLabel = null;
+      let staleSummary = null;
+      if (staleProjects.length) {
+        const refreshLabel = span("", syncing ? "Actualizando…" : "Actualizar");
+        const refreshBtn = button(
+          "loop-alert-stale-refresh flex",
+          syncing ? "Actualizando loops" : "Actualizar loops",
+          () => {
+            if (syncing || cooldownSeconds() > 0) return;
+            void refresh({ manual: true });
+          },
+          icon("refresh"),
+          refreshLabel,
+        );
+        refreshBtn.type = "button";
+        refreshBtn.dataset.focusKey = "loop-stale-refresh";
+        refreshBtn.dataset.focusFallback =
+          staleProjects.length > 1
+            ? "loop-stale-toggle,loop-tab:0,loop-search"
+            : "loop-tab:0,loop-search";
+        staleRefreshBtn = refreshBtn;
+        staleRefreshLabel = refreshLabel;
+        if (staleProjects.length === 1) {
+          const entry = staleProjects[0];
+          const singleParts = [];
+          if (entry.stitchAt) {
+            singleParts.push("Stitch desactualizado (" + ago(entry.stitchAt) + ")");
+          }
+          if (entry.githubStale) {
+            singleParts.push(
+              entry.githubAt
+                ? "GitHub desactualizado (" + ago(entry.githubAt) + ")"
+                : "GitHub sin sincronizar",
+            );
+          }
+          staleSummary = div(
+            "loop-alert-stale loop-alert-stale-single flex",
+            span(
+              "loop-alert-copy flex",
+              icon("warning"),
+              span("", entry.repo + " · " + singleParts.join(" · ")),
+            ),
+            refreshBtn,
+          );
+        } else {
+          const summaryParts = [];
+          const stitchTimes = staleProjects.map((s) => s.stitchAt).filter((ts) => ts > 0);
+          if (stitchTimes.length) {
+            summaryParts.push("Stitch " + ago(Math.min(...stitchTimes)));
+          }
+          const githubEntries = staleProjects.filter((s) => s.githubStale);
+          if (githubEntries.length) {
+            const oldestGithub = Math.min(...githubEntries.map((s) => s.githubAt || 0));
+            summaryParts.push(
+              oldestGithub ? "GitHub " + ago(oldestGithub) : "GitHub sin sincronizar",
+            );
+          }
+          const summaryText =
+            "Sincronización desactualizada en " +
+            staleProjects.length +
+            " proyectos · " +
+            summaryParts.join(" · ");
+          const toggleLabel = span("", staleExpanded ? "Ocultar detalle" : "Ver detalle");
+          const summary = el(
+            "summary",
+            "loop-alert-stale-summary flex",
+            span("loop-alert-copy flex", icon("warning"), span("", summaryText)),
+            span("loop-alert-stale-toggle flex", toggleLabel, icon("down")),
+          );
+          summary.dataset.focusKey = "loop-stale-toggle";
+          summary.dataset.focusFallback = "loop-stale-refresh,loop-tab:0,loop-search";
+          const breakdown = el(
+            "ul",
+            "loop-alert-stale-list",
+            ...staleProjects.map((entry) => {
+              const ages = [];
+              if (entry.stitchAt) ages.push("Stitch " + ago(entry.stitchAt));
+              if (entry.githubStale) {
+                ages.push(
+                  entry.githubAt ? "GitHub " + ago(entry.githubAt) : "GitHub sin sincronizar",
+                );
+              }
+              return el(
+                "li",
+                "flex",
+                span("loop-alert-stale-repo", entry.repo),
+                span("loop-alert-stale-age", ages.join(" · ")),
+              );
+            }),
+          );
+          const details = el("details", "loop-alert-stale-details", summary, breakdown);
+          details.open = staleExpanded;
+          details.ontoggle = () => {
+            if (details.isConnected) {
+              staleExpanded = details.open;
+              toggleLabel.replaceChildren(details.open ? "Ocultar detalle" : "Ver detalle");
+            }
+          };
+          staleSummary = div("loop-alert-stale", details, refreshBtn);
+        }
+      }
+      $("loop-alerts").replaceChildren(
+        ...globalAlerts,
+        ...urgentGoalAlerts,
+        ...projectAlerts,
+        ...(staleSummary ? [staleSummary] : []),
+        ...goalStatuses,
+      );
+      syncStaleRefreshControl();
       const groups = new Map();
       const lists = tabs.map(() => []);
       const archived = [];
