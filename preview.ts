@@ -331,6 +331,7 @@ function batch(index: number, first: number, age: number, state: string, count =
       conflict: false,
       integrated: false,
       batchId: b.id,
+      originBatchId: b.id,
       integration: true,
       canMerge: false,
       processing: {
