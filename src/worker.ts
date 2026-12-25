@@ -28,6 +28,12 @@ import {
   maxBatchSize,
 } from "./batch-limits";
 import {
+  activePendingSql,
+  BatchStore,
+  type NewerBatchLookup,
+  newerBatchLookup,
+} from "./batch-store";
+import {
   changesRequested,
   eligible,
   type Item,
@@ -73,6 +79,7 @@ import {
   repairSnapshot,
 } from "./original-pr";
 import { type PCRequest, pcTarget, pcWait, unstarted, waitingOnPC } from "./pc-ci";
+import { type PlanNote, PlanningNotes } from "./planning-notes";
 import {
   type PrimaryReview,
   prepareReview,
@@ -163,7 +170,8 @@ export type Batch = {
   recoveryChecked?: number;
 };
 
-export type NewerBatchLookup = (b: Batch) => boolean;
+export type { NewerBatchLookup };
+export { newerBatchLookup };
 
 export type RetryCIContext = {
   paused: boolean;
@@ -171,26 +179,6 @@ export type RetryCIContext = {
   hasNewerBatch: NewerBatchLookup;
   hasPendingRequest: (repo: Repo, pr: number) => boolean;
 };
-
-export function newerBatchLookup(history: Batch[]): NewerBatchLookup {
-  const knownIds = new Set<string>();
-  const newestByPr = new Map<string, string>();
-  for (const b of history) {
-    knownIds.add(b.id);
-    for (const item of b.items) {
-      const key = `${b.repo}:${item.pr}`;
-      if (!newestByPr.has(key)) newestByPr.set(key, b.id);
-    }
-  }
-  return (b: Batch) => {
-    if (!b.items.length || !knownIds.has(b.id)) return false;
-    for (const item of b.items) {
-      const newest = newestByPr.get(`${b.repo}:${item.pr}`);
-      if (newest !== undefined && newest !== b.id) return true;
-    }
-    return false;
-  };
-}
 type Plan = Pick<
   Batch,
   | "repo"
@@ -244,35 +232,8 @@ function reviewHoldMessage(stopped: boolean, cloud?: boolean) {
   if (stopped) return reviewHoldMessages.paused;
   return cloud ? reviewHoldMessages.cloud : reviewHoldMessages.cli;
 }
-type PlanNote = {
-  status: "blocked" | "eligible";
-  reason: string;
-  until?: number;
-};
 type OpenPRs = { rows: Pull[]; integrating: (ignore?: number) => boolean };
 
-const activeSql = "'awaiting','checking','merging','closing'";
-const pendingSql = "'retryQueued','requeued'";
-const activePendingSql = `${activeSql},${pendingSql}`;
-const heldSql = "'hold','recovering','waiting','observing'";
-type BatchRow = { data: string };
-function repoFilter(repos: Repo[]) {
-  const unique = [...new Set(repos)];
-  if (!unique.length) return undefined;
-  const qs = unique.map(() => "?").join(",");
-  return {
-    repos: unique,
-    clause: `json_extract(data, '$.repo') IN (${qs})`,
-  };
-}
-function parseBatch(row: BatchRow): Batch;
-function parseBatch(row: BatchRow | null | undefined): Batch | undefined;
-function parseBatch(row: BatchRow | null | undefined): Batch | undefined {
-  return row ? (JSON.parse(row.data) as Batch) : undefined;
-}
-function parseBatches(rows: BatchRow[]): Batch[] {
-  return rows.map((row) => parseBatch(row));
-}
 const branch = (b: Batch) => "claude/stitch-" + b.id;
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
 function resultCheck(
@@ -393,44 +354,22 @@ export class Worker {
 
   // Last planning pass only. Never persist diagnostics as job state or use
   // them to decide whether to launch a review.
-  private notes = new Map<Repo, Map<string, PlanNote & { at: number }>>();
-  private planning = new Set<Repo>();
-  private _planningRevision = 0;
+  private readonly store: BatchStore;
+  private readonly planNotes = new PlanningNotes();
   nextPlanningExpiry(now: number) {
-    let next = Infinity;
-    for (const entries of this.notes.values())
-      for (const note of entries.values()) {
-        const expiry = Math.min(note.at + 5 * 60000 + 1, note.until || Infinity);
-        if (expiry > now && expiry < next) next = expiry;
-      }
-    return Number.isFinite(next) ? next : null;
+    return this.planNotes.nextExpiry(now);
   }
   get planningRevision() {
-    return this._planningRevision;
+    return this.planNotes.revision;
   }
   isPlanning(repo: Repo) {
-    return this.planning.has(repo);
+    return this.planNotes.isPlanning(repo);
   }
   private note(repo: Repo, note: PlanNote, source?: { num: number; sha: string }) {
-    let notes = this.notes.get(repo);
-    if (!notes) {
-      notes = new Map();
-      this.notes.set(repo, notes);
-    }
-    notes.set(source ? source.num + ":" + source.sha : "*", {
-      ...note,
-      at: Date.now(),
-    });
-    this._planningRevision++;
+    this.planNotes.set(repo, note, source);
   }
   planningNote(source: ReviewRequest | Repo): PlanNote | undefined {
-    const project = typeof source === "string";
-    const notes = this.notes.get(project ? source : source.repo);
-    const key = project ? "*" : source.num + ":" + source.sha;
-    const note = notes?.get(key) ?? notes?.get("*");
-    if (!note || Date.now() - note.at > 5 * 60_000 || (note.until && Date.now() >= note.until))
-      return;
-    return { status: note.status, reason: note.reason, until: note.until };
+    return this.planNotes.get(source);
   }
 
   budget(repos: Repo[], controls = this.controls.read()) {
@@ -473,8 +412,7 @@ export class Worker {
       source: "worker",
       reason: "astra-pending",
     });
-    const notes = this.notes.get(repo);
-    if (notes?.delete(pr + ":" + head)) this._planningRevision++;
+    this.planNotes.deleteKey(repo, pr + ":" + head);
     return true;
   }
   protected scope(
@@ -569,6 +507,7 @@ export class Worker {
     private cli: ReviewCall = runCLI,
   ) {
     this.controls = new ReviewControls(q.db);
+    this.store = new BatchStore(q.db);
     this.astraScope = new AstraScope(
       q.db,
       env,
@@ -612,235 +551,52 @@ export class Worker {
     status: EligibilityStatus,
     preserveExcluded = false,
   ) {
-    if (preserveExcluded) {
-      const existing = this.q.db
-        .query<{ data: string }, [string, number, string]>(
-          "SELECT data FROM pr_eligibility WHERE repo=? AND num=? AND sha=?",
-        )
-        .get(repo, num, sha);
-      if (existing) {
-        const parsed = JSON.parse(existing.data) as EligibilityStatus;
-        if (parsed.status === "excluded") return;
-      }
-    }
-    this.q.db.run("INSERT OR REPLACE INTO pr_eligibility VALUES(?,?,?,?,?)", [
-      repo,
-      num,
-      sha,
-      JSON.stringify(status),
-      Date.now(),
-    ]);
+    this.store.recordEligibility(repo, num, sha, status, preserveExcluded);
   }
   eligibility(enabled?: Set<string>) {
-    const map = new Map<string, EligibilityStatus>();
-    const rows = this.q.db
-      .query<{ repo: string; num: number; sha: string; data: string }, [number]>(
-        `SELECT repo, num, sha, data FROM pr_eligibility WHERE updated >= ?
-         OR (json_extract(data,'$.reason')='scope-repair' AND EXISTS (
-           SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
-           AND j.sha=pr_eligibility.sha AND j.active=1 AND j.draft=0 AND j.state='queued'
-         ))`,
-      )
-      .all(Date.now() - 5 * 60_000);
-    for (const row of rows) {
-      if (enabled && !enabled.has(row.repo)) continue;
-      map.set(row.repo + ":" + row.num + ":" + row.sha, JSON.parse(row.data) as EligibilityStatus);
-    }
-    return map;
+    return this.store.eligibility(enabled);
   }
   all() {
-    return parseBatches(
-      this.q.db.query<BatchRow, []>("SELECT data FROM batches ORDER BY rowid DESC").all(),
-    );
-  }
-  private queryByRepos(repos: Repo[], extraWhere = "") {
-    const filter = repoFilter(repos);
-    if (!filter) return [];
-    const where = extraWhere ? `${filter.clause} AND ${extraWhere}` : filter.clause;
-    return parseBatches(
-      this.q.db
-        .query<BatchRow, string[]>(`SELECT data FROM batches WHERE ${where} ORDER BY rowid DESC`)
-        .all(...filter.repos),
-    );
+    return this.store.all();
   }
   listForRepos(repos: Repo[]) {
-    return this.queryByRepos(repos);
+    return this.store.listForRepos(repos);
   }
   listForPRs(repo: Repo, prs: Iterable<number>): Batch[] {
-    const unique = [...new Set(prs)];
-    if (!unique.length) return [];
-    const buildQuery = (columns: string, count: number, orderBy = "") => {
-      const qs = Array(count).fill("?").join(",");
-      return `SELECT ${columns}
-         FROM batches b
-         WHERE json_extract(b.data, '$.repo') = ?
-           AND json_type(b.data, '$.items') = 'array'
-           AND EXISTS (
-             SELECT 1
-             FROM json_each(b.data, '$.items') AS j
-             WHERE j.type = 'object'
-               AND json_extract(j.value, '$.pr') IN (${qs})
-           )${orderBy ? `\n         ${orderBy}` : ""}`;
-    };
-    const chunkSize = 500;
-    if (unique.length <= chunkSize) {
-      return parseBatches(
-        this.q.db
-          .query<BatchRow, (Repo | number)[]>(
-            buildQuery("b.data", unique.length, "ORDER BY b.rowid DESC"),
-          )
-          .all(repo, ...unique),
-      );
-    }
-    const byRowId = new Map<number, string>();
-    for (let i = 0; i < unique.length; i += chunkSize) {
-      const chunk = unique.slice(i, i + chunkSize);
-      const found = this.q.db
-        .query<{ rowid: number; data: string }, (Repo | number)[]>(
-          buildQuery("b.rowid AS rowid, b.data", chunk.length),
-        )
-        .all(repo, ...chunk);
-      for (const row of found) byRowId.set(row.rowid, row.data);
-    }
-    return [...byRowId.entries()]
-      .sort((a, b) => b[0] - a[0])
-      .map(([, data]) => JSON.parse(data) as Batch);
+    return this.store.listForPRs(repo, prs);
   }
   findActive() {
-    return parseBatches(
-      this.q.db
-        .query<BatchRow, []>(
-          `SELECT data FROM batches INDEXED BY idx_batches_active_pending
-           WHERE json_extract(data, '$.state') IN (${activePendingSql})
-             AND json_extract(data, '$.state') IN (${activeSql})
-           ORDER BY rowid DESC`,
-        )
-        .all(),
-    );
+    return this.store.findActive();
   }
   findById(id: string) {
-    return parseBatch(
-      this.q.db.query<BatchRow, [string]>("SELECT data FROM batches WHERE id = ?").get(id),
-    );
+    return this.store.findById(id);
   }
   findByPR(repo: Repo, pr: number) {
-    return parseBatch(
-      this.q.db
-        .query<BatchRow, [string, number]>(
-          `SELECT data FROM batches
-           WHERE json_extract(data, '$.repo') = ?
-             AND json_extract(data, '$.pr') = ?
-           ORDER BY rowid DESC
-           LIMIT 1`,
-        )
-        .get(repo, pr),
-    );
+    return this.store.findByPR(repo, pr);
   }
   findPending(repo: Repo) {
-    return parseBatch(
-      this.q.db
-        .query<BatchRow, [string]>(
-          `SELECT data FROM batches INDEXED BY idx_batches_active_pending
-           WHERE json_extract(data, '$.state') IN (${activePendingSql})
-             AND json_extract(data, '$.state') IN (${pendingSql})
-             AND json_extract(data, '$.repo') = ?
-           ORDER BY rowid DESC
-           LIMIT 1`,
-        )
-        .get(repo),
-    );
+    return this.store.findPending(repo);
   }
   supersededPRs(repo: Repo) {
-    const rows = this.q.db
-      .query<{ pr: number }, [string]>(
-        `SELECT json_extract(data, '$.pr') AS pr FROM batches
-         WHERE json_extract(data, '$.repo') = ?
-           AND json_extract(data, '$.state') = 'superseded'
-           AND json_extract(data, '$.pr') IS NOT NULL`,
-      )
-      .all(repo);
-    return new Set(rows.map((x) => x.pr));
+    return this.store.supersededPRs(repo);
   }
   quotaInputs(windowStart: number, repos?: Repo[]) {
-    const recent = this.q.db
-      .query<{ repo: Repo; started: number }, [number]>(
-        `SELECT json_extract(data, '$.repo') AS repo, json_extract(data, '$.started') AS started
-         FROM batches
-         WHERE json_extract(data, '$.started') > ?`,
-      )
-      .all(windowStart);
-    const seen = new Set(recent.map((x) => x.repo));
-    if (repos) {
-      const latest = this.q.db.prepare<{ started: number | null }, [string]>(
-        `SELECT json_extract(data, '$.started') AS started
-         FROM batches
-         WHERE json_extract(data, '$.repo') = ?
-         ORDER BY json_extract(data, '$.started') DESC
-         LIMIT 1`,
-      );
-      for (const r of new Set(repos)) {
-        if (seen.has(r)) continue;
-        const row = latest.get(r);
-        if (row && typeof row.started === "number" && row.started <= windowStart)
-          recent.push({ repo: r, started: row.started });
-      }
-    } else {
-      const older = this.q.db
-        .query<{ repo: Repo; started: number | null }, []>(
-          `SELECT json_extract(data, '$.repo') AS repo, MAX(json_extract(data, '$.started')) AS started
-           FROM batches
-           GROUP BY json_extract(data, '$.repo')`,
-        )
-        .all();
-      for (const row of older) {
-        if (!seen.has(row.repo) && typeof row.started === "number" && row.started <= windowStart)
-          recent.push({ repo: row.repo, started: row.started });
-      }
-    }
-    return recent;
+    return this.store.quotaInputs(windowStart, repos);
   }
   findHeld(repos: Repo[]) {
-    return this.queryByRepos(repos, `json_extract(data, '$.state') IN (${heldSql})`);
+    return this.store.findHeld(repos);
   }
   findRecovering(repo: Repo) {
-    return parseBatches(
-      this.q.db
-        .query<BatchRow, [string]>(
-          `SELECT data FROM batches
-           WHERE json_extract(data, '$.repo') = ?
-             AND json_extract(data, '$.state') = 'recovering'
-           ORDER BY rowid DESC`,
-        )
-        .all(repo),
-    );
+    return this.store.findRecovering(repo);
   }
   findWaiting(repos: Repo[]) {
-    return this.queryByRepos(repos, "json_extract(data, '$.state') = 'waiting'");
+    return this.store.findWaiting(repos);
   }
   private hasNewerBatchForPRs(b: Batch) {
-    const prs = new Set(b.items.map((i) => i.pr));
-    if (!prs.size) return false;
-    const rows = this.q.db
-      .query<BatchRow, [string, string]>(
-        `SELECT data FROM batches
-         WHERE json_extract(data, '$.repo') = ?
-           AND rowid > (SELECT rowid FROM batches WHERE id = ?)
-         ORDER BY rowid DESC`,
-      )
-      .all(b.repo, b.id);
-    return rows.some((row) => parseBatch(row).items.some((i) => prs.has(i.pr)));
+    return this.store.hasNewerBatchForPRs(b);
   }
   private hasPendingOrRecovering(repos: Repo[]) {
-    const filter = repoFilter(repos);
-    if (!filter) return false;
-    return !!this.q.db
-      .query<{ ok: number }, string[]>(
-        `SELECT 1 AS ok FROM batches
-         WHERE ${filter.clause}
-           AND json_extract(data, '$.state') IN ('retryQueued','requeued','recovering')
-         LIMIT 1`,
-      )
-      .get(...filter.repos);
+    return this.store.hasPendingOrRecovering(repos);
   }
   save(b: Batch, state: string, msg = "", reason?: BatchReason) {
     if (b.state === "waiting" && state !== "waiting") {
@@ -1222,7 +978,7 @@ export class Worker {
       [Date.now() - 5 * 60_000],
     );
     if (fresh) {
-      if (this.notes.delete(r)) this._planningRevision++;
+      this.planNotes.clear(r);
       this.q.db.run(
         "DELETE FROM pr_eligibility WHERE repo=? AND json_extract(data, '$.status') != 'excluded' AND json_extract(data,'$.reason') IS NOT 'scope-repair'",
         [r],
@@ -1301,7 +1057,7 @@ export class Worker {
     });
     // The dashboard imports GitHub separately. Its latest snapshot can
     // still include eligible revisions absent from the worker's queue.
-    if (!priority && !jobs.length && !this.notes.get(r)?.size)
+    if (!priority && !jobs.length && !this.planNotes.hasAny(r))
       this.note(r, {
         status: "eligible",
         reason:
@@ -1740,7 +1496,7 @@ export class Worker {
     }
     // Preserve any per-PR waits discovered during individual recovery.
     if (!requests.length && !open.integrating()) return this.fillPlan(r, api, open.rows);
-    if (!this.notes.get(r)?.has("*"))
+    if (!this.planNotes.hasProjectNote(r))
       this.note(r, {
         status: "eligible",
         reason: "Hay una revisión en cola con prioridad.",
@@ -3998,13 +3754,11 @@ export class Worker {
         .filter((repo) => this.hasSlot(repo, budget) && budget.order.includes(repo));
       const results = await Promise.allSettled(
         group.map(async (repo) => {
-          this.planning.add(repo);
-          this._planningRevision++;
+          this.planNotes.startPlanning(repo);
           try {
             await this.dispatch(repo, participants);
           } finally {
-            this.planning.delete(repo);
-            this._planningRevision++;
+            this.planNotes.finishPlanning(repo);
           }
         }),
       );
@@ -4105,10 +3859,10 @@ export class Worker {
           source: "worker",
           reason: "scope-repair",
         });
-        if (this.notes.get(repo)?.delete(num + ":" + sha)) this._planningRevision++;
+        this.planNotes.deleteKey(repo, num + ":" + sha);
       } else if (this.admitted(api, repo, item, base)) {
         this.recordEligibility(repo, num, sha, { status: "eligible", source: "worker" });
-        if (this.notes.get(repo)?.delete(num + ":" + sha)) this._planningRevision++;
+        this.planNotes.deleteKey(repo, num + ":" + sha);
       }
     } catch {
       console.warn("Scope check deferred", repo, num);
@@ -4116,7 +3870,7 @@ export class Worker {
   }
 
   private async dispatch(r: Repo, participants: Repo[]) {
-    if (this.notes.delete(r)) this._planningRevision++;
+    this.planNotes.clear(r);
     if (this.projectCIWait(r)) return this.continueScope(r, participants);
     const pending = this.findPending(r);
     if (!pending || (pending.state === "retryQueued" && pending.pr)) {
@@ -4126,7 +3880,7 @@ export class Worker {
         // A corrected original head can be a new queue entry. Reserve the
         // entire PR until its retry is replaced, even across worker restarts.
         if (this.requests.pending(r).length) return;
-        const reserved = this.queryByRepos([r], `json_extract(data, '$.state') IN (${pendingSql})`);
+        const reserved = this.store.listPending(r);
         plan = await this.plan(
           r,
           false,
