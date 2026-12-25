@@ -158,7 +158,15 @@ def _read_snapshot():
         # Preserve compatibility with call sites or tests stubbing 0-arg queue().
         data = queue()
     if isinstance(data, list):
-        return {"requests": data}
+        try:
+            managed = queue(managed=True)
+        except TypeError:
+            return {"requests": data}
+        if not isinstance(managed, dict):
+            raise ValueError("Invalid managed queue response")
+        return dict(managed, requests=data)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid queue snapshot")
     return data
 
 

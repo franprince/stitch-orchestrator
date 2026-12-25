@@ -512,3 +512,73 @@ class Fallback(unittest.TestCase):
         self.assertEqual(len(wf_reads), 2)
         self.assertIn(("POST", "/issues/7/labels"), api_paths)
 
+    def test_legacy_worker_list_snapshot_falls_back_to_managed_and_preserves_state(self):
+        import pathlib
+        from unittest.mock import patch
+
+        managed_repo = "franprince/managed-demo"
+        native_repo = "franprince/native-demo"
+        prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
+        loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
+        queued_req = dict(self.q, repo=managed_repo)
+        ssh_calls = []
+
+        def legacy_queue(managed=False, completion=None, ack=None, snapshot=False):
+            ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+            if managed:
+                return {
+                    "projects": [managed_repo],
+                    "fallback": [managed_repo, native_repo],
+                    "production": prod_release,
+                    "loopChecks": [loop_req],
+                }
+            # Older worker ignores "snapshot" arg and returns the default requests list.
+            return [queued_req]
+
+        class StopLoop(BaseException):
+            pass
+
+        prod_calls = []
+        loop_calls = []
+        proc_calls = []
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            with patch.object(a, "queue", legacy_queue), patch.object(
+                a, "production_step", side_effect=lambda rel, cache=None: prod_calls.append(rel) or "waiting"
+            ), patch.object(
+                a, "process_loop", side_effect=lambda chk: loop_calls.append(chk) or True
+            ), patch.object(
+                a, "process", side_effect=lambda req: proc_calls.append(req) or True
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(a.MANAGED, {managed_repo})
+            self.assertEqual(a.NATIVE, {managed_repo, native_repo})
+            self.assertEqual(prod_calls, [prod_release])
+            self.assertEqual(loop_calls, [loop_req])
+            self.assertEqual(proc_calls, [queued_req])
+            self.assertEqual(
+                ssh_calls,
+                [dict(managed=False, snapshot=True), dict(managed=True, snapshot=False)],
+            )
+
+            # Non-dict managed response fails closed rather than silently emptying projects.
+            with patch.object(a, "queue", lambda managed=False, snapshot=False: []):
+                with self.assertRaises(ValueError):
+                    a._read_snapshot()
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+        readme = (pathlib.Path(a.__file__).resolve().parent / "README.md").read_text()
+        self.assertIn("tools/pc-ci/native.py", readme)
+        self.assertIn("tools/pc-ci/production.py", readme)
+        self.assertIn("tools/pc-ci/agent.py", readme)
+
+
