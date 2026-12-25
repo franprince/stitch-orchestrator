@@ -4,6 +4,8 @@ import agent as a
 
 class Fallback(unittest.TestCase):
     def setUp(self):
+        self._saved_managed = set(a.MANAGED)
+        self._saved_native = set(a.NATIVE)
         repo = {"full_name": "franprince/asaichi-coffee", "private": True}
         self.q = dict(repo=repo["full_name"], pr=9, head="abc", base="def",
                       workflow=".github/workflows/checks.yml", run=23, attempt=1,
@@ -24,6 +26,19 @@ class Fallback(unittest.TestCase):
                      "/actions/runs/23/attempts/1/jobs?per_page=100": dict(jobs=[self.job], total_count=1),
                      "/check-runs/50/annotations": self.notes,
                      "/actions/runs/24/jobs?per_page=100": dict(jobs=[self.queued])}
+
+    def tearDown(self):
+        actual_managed = set(a.MANAGED)
+        actual_native = set(a.NATIVE)
+        a.MANAGED.clear()
+        a.MANAGED.update(self._saved_managed)
+        a.NATIVE.clear()
+        a.NATIVE.update(self._saved_native)
+        self.assertEqual(
+            (actual_managed, actual_native),
+            (self._saved_managed, self._saved_native),
+            "test leaked global a.MANAGED / a.NATIVE state",
+        )
 
     def get(self, path):
         if path.startswith("/actions/runs?"):
@@ -219,106 +234,114 @@ class Fallback(unittest.TestCase):
         from unittest.mock import patch
         import enroll
 
-        # 1. Idle poll: 1 SSH snapshot call, 0 gh api subprocesses.
-        ssh_calls = []
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            # 1. Idle poll: 1 SSH snapshot call, 0 gh api subprocesses.
+            ssh_calls = []
 
-        def idle_queue(managed=False, completion=None, ack=None, snapshot=False):
-            ssh_calls.append(dict(managed=managed, snapshot=snapshot))
-            return {"projects": [], "fallback": [], "requests": [], "loopChecks": []}
+            def idle_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                return {"projects": [], "fallback": [], "requests": [], "loopChecks": []}
 
-        class StopLoop(BaseException):
-            pass
+            class StopLoop(BaseException):
+                pass
 
-        with patch.object(a, "queue", idle_queue), patch.object(
-            a.time, "sleep", side_effect=StopLoop()
-        ), patch.object(a.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
-            with self.assertRaises(StopLoop):
-                a.main()
-        self.assertEqual(ssh_calls, [dict(managed=False, snapshot=True)])
+            with patch.object(a, "queue", idle_queue), patch.object(
+                a.time, "sleep", side_effect=StopLoop()
+            ), patch.object(a.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+                with self.assertRaises(StopLoop):
+                    a.main()
+            self.assertEqual(ssh_calls, [dict(managed=False, snapshot=True)])
 
-        # 2. Active standard managed PR tick: 1 main() snapshot call + develop process() checks.
-        repo_name = "franprince/managed-demo"
-        base_sha, head_sha = "b" * 40, "a" * 40
-        repo_info = {"full_name": repo_name, "private": True}
-        pr = dict(
-            number=7, auto_merge=None, state="open", draft=False, merged=False, mergeable=True,
-            requested_reviewers=[], requested_teams=[],
-            head=dict(repo=repo_info, sha=head_sha, ref="stitch/feat"),
-            base=dict(repo=repo_info, sha=base_sha, ref="develop"),
-            labels=[dict(name="stitch-ci")],
-        )
-        run = dict(
-            id=100, status="completed", conclusion="failure", head_repository=repo_info,
-            event="pull_request", path=enroll.WORKFLOW, run_attempt=1,
-            head_sha=head_sha, head_branch="stitch/feat", pull_requests=[pr],
-            actor=dict(login=a.OWNER),
-        )
-        job = dict(
-            id=200, run_id=100, name=enroll.VERIFY[0], head_sha=head_sha, run_attempt=1,
-            conclusion="failure", runner_id=0, runner_name="", steps=[], labels=["ubuntu-24.04"],
-        )
-        q = dict(
-            repo=repo_name, pr=7, head=head_sha, base=base_sha, branch="stitch/feat",
-            workflow=enroll.WORKFLOW, jobs=enroll.VERIFY, run=100, attempt=1,
-            checkIds=[200], loop=True,
-        )
-        wf_obj = {"sha": "wf-sha", "content": a.base64.b64encode(enroll.TEMPLATE).decode()}
-        api_paths = []
+            # 2. Active standard managed PR tick: 1 main() snapshot call + develop process() checks.
+            repo_name = "franprince/managed-demo"
+            base_sha, head_sha = "b" * 40, "a" * 40
+            repo_info = {"full_name": repo_name, "private": True}
+            pr = dict(
+                number=7, auto_merge=None, state="open", draft=False, merged=False, mergeable=True,
+                requested_reviewers=[], requested_teams=[],
+                head=dict(repo=repo_info, sha=head_sha, ref="stitch/feat"),
+                base=dict(repo=repo_info, sha=base_sha, ref="develop"),
+                labels=[dict(name="stitch-ci")],
+            )
+            run = dict(
+                id=100, status="completed", conclusion="failure", head_repository=repo_info,
+                event="pull_request", path=enroll.WORKFLOW, run_attempt=1,
+                head_sha=head_sha, head_branch="stitch/feat", pull_requests=[pr],
+                actor=dict(login=a.OWNER),
+            )
+            job = dict(
+                id=200, run_id=100, name=enroll.VERIFY[0], head_sha=head_sha, run_attempt=1,
+                conclusion="failure", runner_id=0, runner_name="", steps=[], labels=["ubuntu-24.04"],
+            )
+            q = dict(
+                repo=repo_name, pr=7, head=head_sha, base=base_sha, branch="stitch/feat",
+                workflow=enroll.WORKFLOW, jobs=enroll.VERIFY, run=100, attempt=1,
+                checkIds=[200], loop=True,
+            )
+            wf_obj = {"sha": "wf-sha", "content": a.base64.b64encode(enroll.TEMPLATE).decode()}
+            api_paths = []
 
-        def fake_api(repo, path="", data=None, method="GET"):
-            api_paths.append((method, path))
-            if method == "POST":
-                return {}
-            if path == "":
-                return repo_info
-            if path == "/pulls/7":
-                return pr
-            if path == "/branches/develop":
-                return {"commit": {"sha": base_sha}}
-            if path.startswith("/actions/runs?"):
-                return {"total_count": 1, "workflow_runs": [run]}
-            if path.startswith("/contents/" + enroll.WORKFLOW + "?ref="):
-                return wf_obj
-            if path == "/actions/runs/100/attempts/1/jobs?per_page=100":
-                return {"total_count": 1, "jobs": [job]}
-            if path == "/check-runs/200/annotations":
-                return [{"annotation_level": "failure", "message": a.BILLING}]
-            if path == "/labels?per_page=100":
-                return [{"name": a.LABEL}]
-            raise AssertionError("unexpected path: " + path)
+            def fake_api(repo, path="", data=None, method="GET"):
+                api_paths.append((method, path))
+                if method == "POST":
+                    return {}
+                if path == "":
+                    return repo_info
+                if path == "/pulls/7":
+                    return pr
+                if path == "/branches/develop":
+                    return {"commit": {"sha": base_sha}}
+                if path.startswith("/actions/runs?"):
+                    return {"total_count": 1, "workflow_runs": [run]}
+                if path.startswith("/contents/" + enroll.WORKFLOW + "?ref="):
+                    return wf_obj
+                if path == "/actions/runs/100/attempts/1/jobs?per_page=100":
+                    return {"total_count": 1, "jobs": [job]}
+                if path == "/check-runs/200/annotations":
+                    return [{"annotation_level": "failure", "message": a.BILLING}]
+                if path == "/labels?per_page=100":
+                    return [{"name": a.LABEL}]
+                raise AssertionError("unexpected path: " + path)
 
-        ssh_calls.clear()
+            ssh_calls.clear()
 
-        def active_queue(managed=False, completion=None, ack=None, snapshot=False):
-            ssh_calls.append(dict(managed=managed, snapshot=snapshot))
-            if not managed and not snapshot:
-                return [q]
-            return {
-                "projects": [repo_name],
-                "fallback": [repo_name],
-                "requests": [q],
-                "loopChecks": [],
-            }
+            def active_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if not managed and not snapshot:
+                    return [q]
+                return {
+                    "projects": [repo_name],
+                    "fallback": [repo_name],
+                    "requests": [q],
+                    "loopChecks": [],
+                }
 
-        with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
-            a, "queue", active_queue
-        ), patch.object(a, "api", fake_api), patch.object(
-            a, "postmerge_step", return_value=False
-        ), patch.object(a.time, "sleep", side_effect=StopLoop()), patch.object(
-            a.subprocess, "run", side_effect=AssertionError("unexpected subprocess")
-        ):
-            with self.assertRaises(StopLoop):
-                a.main()
+            with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
+                a, "queue", active_queue
+            ), patch.object(a, "api", fake_api), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()), patch.object(
+                a.subprocess, "run", side_effect=AssertionError("unexpected subprocess")
+            ):
+                with self.assertRaises(StopLoop):
+                    a.main()
 
-        self.assertEqual(
-            ssh_calls,
-            [
-                dict(managed=False, snapshot=True),
-                dict(managed=False, snapshot=False),
-                dict(managed=True, snapshot=False),
-            ],
-        )
-        self.assertIn(("POST", "/issues/7/labels"), api_paths)
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=False, snapshot=False),
+                    dict(managed=True, snapshot=False),
+                ],
+            )
+            self.assertIn(("POST", "/issues/7/labels"), api_paths)
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
 
     def test_legacy_worker_list_snapshot_falls_back_to_managed_and_preserves_state(self):
         import pathlib
