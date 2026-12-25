@@ -42,7 +42,7 @@ Las ramas `stitch-pc/post-RAMA-SHA` y su variante con sufijo de intento contiene
 
 El resultado aparece en GitHub en el commit integrado como **Stitch post-merge / RAMA** con enlace a Actions. Solo se informa éxito después de comprobar de nuevo la punta, la membresía, los intentos, los runners y los pasos. Si GitHub ya verificó directamente el push no se agrega otro estado. Los rechazos originales se conservan. Para diagnosticar, revisá `journalctl --user -u stitch-ci.service`, Actions y las reservas en `~/.local/share/stitch-ci/postmerge/PROYECTO/RAMA-SHA/`. Una respuesta ambigua bloquea escrituras duplicadas. Verificá las referencias antes de intervenir.
 
-Para actualizar, instalá `postmerge.py` junto a `agent.py` con el servicio entre jobs y reinicialo. La sesión local de GitHub necesita publicar workflows en ramas de verificación y estados de commit, además de administrar runners. El worker conserva sus permisos. Volver a la versión anterior del agente entre jobs desactiva este respaldo y conserva las reservas.
+Para actualizar, instalá `postmerge.py` y `verify.py` junto a `agent.py` con el servicio entre jobs y reinicialo. La sesión local de GitHub necesita publicar workflows en ramas de verificación y estados de commit, además de administrar runners. El worker conserva sus permisos. Volver a la versión anterior del agente entre jobs desactiva este respaldo y conserva las reservas.
 
 ## Releases de Asaichi Coffee
 
@@ -60,7 +60,7 @@ La sesión local de GitHub requiere permisos para crear una rama con un workflow
 
 El archivo local `production/production-RUN-INTENTO-RUN-INTENTO` reserva la escritura y conserva el commit de verificación. Si se pierde la respuesta, compará esa reserva con la rama y la ejecución antes de intervenir. La PC reanuda la ejecución existente. Solo al terminar invoca por SSH `bun src/production-pc.ts MERGE COMMIT_VERIFICACION RUN`. El worker valida con su propio cliente las ejecuciones, el archivo generado, los pasos y la punta de main. Actualiza la misma solicitud si sigue vigente y sin pausa. En Releases aparece el enlace a la verificación exitosa. Los intentos rechazados conservan su resultado en GitHub.
 
-Para actualizar, desplegá el worker y, entre jobs, instalá `production.py` junto a `agent.py` y reiniciá `stitch-ci.service`. Para desactivar esta ruta restaurá el agente anterior entre jobs. Si cambian los workflows, revisá los pasos y permisos antes de actualizar `SOURCES` en `production.py` y la huella de `approvedWorkflow` en `src/production-pc.ts`. Compará el archivo generado con ambos originales y comprobá los cinco checkouts, la base y las condiciones del runner.
+Para actualizar, desplegá el worker y, entre jobs, instalá `production.py` y `verify.py` junto a `agent.py` y reiniciá `stitch-ci.service`. Para desactivar esta ruta restaurá el agente anterior entre jobs. Si cambian los workflows, revisá los pasos y permisos antes de actualizar `SOURCES` en `production.py` y la huella de `approvedWorkflow` en `src/production-pc.ts`. Compará el archivo generado con ambos originales y comprobá los cinco checkouts, la base y las condiciones del runner.
 
 ## Instalar en Linux x86-64
 
@@ -77,7 +77,7 @@ curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-am
 curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
 "$scripts/prepare.sh"
 "$scripts/smoke.sh"
-install -m 600 "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
+install -m 600 "$scripts/verify.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
 install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
 install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
 printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env

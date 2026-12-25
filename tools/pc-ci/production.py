@@ -3,6 +3,8 @@ import base64
 import hashlib
 import re
 
+import verify
+
 REPO = "franprince/asaichi-coffee"
 STORE = ".github/workflows/checks.yml"
 SMOKE = ".github/workflows/post-deploy-smoke.yml"
@@ -24,7 +26,7 @@ def require(ok):
 
 
 def private(repo):
-    return repo["private"] is True and repo["full_name"] == REPO
+    return verify.private_repo(REPO, repo, reject_fork=False)
 
 
 def identity(q, get):
@@ -41,26 +43,15 @@ def identity(q, get):
 
 
 def runs(sha, get):
-    result = get("/actions/runs?event=push&head_sha=" + sha + "&per_page=100")
-    require(len(result["workflow_runs"]) == result["total_count"])
-    return result["workflow_runs"]
+    return verify.push_runs(get, sha, require)
 
 
 def jobs(run, names, get):
-    data = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (run["id"], run["run_attempt"]))
-    rows = data["jobs"]
-    require(len(rows) == data["total_count"] == len(names)
-            and {j["name"] for j in rows} == names
-            and all(j["run_id"] == run["id"] and j["head_sha"] == run["head_sha"]
-                    and j["run_attempt"] == run["run_attempt"] for j in rows))
-    return rows
+    return verify.attempt_jobs(run, names, get, require)
 
 
 def matches(run, branch, head):
-    return (run["head_branch"] == branch and run["head_sha"] == head
-            and run["event"] == "push" and private(run["head_repository"])
-            and run["actor"]["login"] == "franprince"
-            and run["triggering_actor"]["login"] == "franprince")
+    return verify.push_run_matches(run, REPO, branch, head, "franprince", reject_fork=False)
 
 
 def evidence(q, get, billing):
@@ -73,19 +64,13 @@ def evidence(q, get, billing):
         run = next(r for r in hosted if r["path"] == path)
         require(matches(run, "main", q["merge"]) and run["status"] == "completed"
                 and run["conclusion"] in ("success", "failure"))
-        require(all(type(run[k]) is int and run[k] > 0 for k in ("id", "run_attempt")))
         keys.extend([str(run["id"]), str(run["run_attempt"])])
         blocked = False
         for job in jobs(run, JOBS[path], get):
             if job["conclusion"] == "success":
                 require(job["steps"] and job["runner_id"])
                 continue
-            require(job["conclusion"] == "failure" and job["steps"] == []
-                    and job["runner_id"] == 0 and not job["runner_name"]
-                    and job["labels"] == ["ubuntu-latest"])
-            notes = get("/check-runs/%d/annotations" % job["id"])
-            require(len(notes) == 1 and notes[0]["annotation_level"] == "failure"
-                    and notes[0]["message"].startswith(billing))
+            require(verify.billing_refusal(job, get, billing, (["ubuntu-latest"],)))
             blocked = True
             refused.append(job["id"])
         require(blocked == (run["conclusion"] == "failure"))
@@ -115,19 +100,13 @@ def definition(q, branch, get):
 
 
 def prepare(q, branch, get, write):
-    workflow = definition(q, branch, get)
-    commit = get("/git/commits/" + q["merge"])
-    require(commit["sha"] == q["merge"])
-    tree = write("/git/trees", {"base_tree": commit["tree"]["sha"], "tree": [
-        {"path": STORE, "mode": "100644", "type": "blob", "content": workflow}]})
-    return write("/git/commits", {"message": "ci: verify Asaichi production " + q["merge"],
-                                  "tree": tree["sha"], "parents": [q["merge"]]})["sha"]
+    return verify.create_commit(q["merge"], {STORE: definition(q, branch, get)},
+                                "ci: verify Asaichi production " + q["merge"], get, write, require)
 
 
 def inspect_run(q, branch, head, get):
-    require(re.fullmatch("[a-f0-9]{40}", head))
-    commit = get("/git/commits/" + head)
-    require([p["sha"] for p in commit["parents"]] == [q["merge"]])
+    require(verify.SHA.fullmatch(head))
+    verify.check_parent(head, q["merge"], get, require)
     require(get("/git/ref/heads/" + branch)["object"]["sha"] == head)
     raw = base64.b64decode(get("/contents/" + STORE + "?ref=" + head)["content"])
     require(raw == definition(q, branch, get).encode())
@@ -152,12 +131,8 @@ def inspect_run(q, branch, head, get):
 
 
 def pending(run, get):
-    data = get("/actions/runs/%d/jobs?per_page=100" % run["id"])
-    rows = data["jobs"]
-    require(len(rows) == data["total_count"] == len({j["name"] for j in rows})
-            and all(j["name"] in ALL and j["run_id"] == run["id"] and j["run_attempt"] == 1
-                    and j["head_sha"] == run["head_sha"] for j in rows))
-    return rows
+    return verify.attempt_jobs(run, ALL, get, require, complete=False, attempt=1,
+                               path="/actions/runs/%d/jobs?per_page=100" % run["id"])
 
 
 def process(q, home, api, billing, live, run_vm, finish):
@@ -172,14 +147,12 @@ def process(q, home, api, billing, live, run_vm, finish):
     receipts.mkdir(mode=0o700, exist_ok=True)
     receipt = receipts / branch.split("/")[1]
     if not receipt.exists():
-        require(not get("/git/matching-refs/heads/" + branch))
-        head = prepare(q, branch, get, write)
-        require(re.fullmatch("[a-f0-9]{40}", head) and live() == q)
-        identity(q, get)
+        def guard():
+            require(live() == q)
+            identity(q, get)
+
         # Never repeat a ref creation after an ambiguous write.
-        with receipt.open("x") as file:
-            file.write(head)
-        write("/git/refs", {"ref": "refs/heads/" + branch, "sha": head})
+        verify.reserve_ref(branch, receipt, get, write, require, lambda: prepare(q, branch, get, write), guard)
         return "submitted"
     head = receipt.read_text()
     action, target = inspect_run(q, branch, head, get)
