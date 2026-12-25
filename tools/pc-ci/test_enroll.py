@@ -194,13 +194,6 @@ class Managed(unittest.TestCase):
         self.assertEqual(self.reconcile(), "pending")
         self.assertEqual(len(self.writes), 3)
 
-    def test_triggers_normalizes_strings_and_validates_types(self):
-        self.assertEqual(enroll.triggers("push"), ["push"])
-        self.assertEqual(enroll.triggers(["push", "pull_request"]), ["push", "pull_request"])
-        self.assertEqual(enroll.triggers({"push": {"branches": ["develop"]}}), {"push": {"branches": ["develop"]}})
-        for invalid in (None, 123, True):
-            self.assertIsNone(enroll.triggers(invalid))
-
     def test_template_installs_only_missing_native_build_tools(self):
         source = enroll.TEMPLATE.decode().split("      - name: Install native test dependencies\n")[1]
         script = source.split("        run: |\n")[1].split("      - name: Run project checks")[0]

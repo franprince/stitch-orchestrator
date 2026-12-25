@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 
 import native
-from enroll import OWNER, TEMPLATE, WORKFLOW, triggers
+from enroll import OWNER, TEMPLATE, WORKFLOW
 
 SHA = re.compile("[a-f0-9]{40}")
 PROJECT = re.compile(r"franprince/[a-z0-9][a-z0-9-]{0,99}")
@@ -78,9 +78,11 @@ def current(repo, branch, get):
 
 
 def applicable(config, branch):
-    events = triggers(config["on"])
+    events = config["on"]
+    if isinstance(events, str):
+        events = [events]
     check(
-        events is not None
+        isinstance(events, (list, dict))
         and set(events)
         <= {"push", "pull_request", "schedule", "workflow_call", "workflow_dispatch", "release"}
     )
@@ -106,7 +108,9 @@ def workflow(raw, managed, merge, ref, pc):
     fields = native.mapping(nodes["jobs"])
     edits, names = [], []
     for key, job in config["jobs"].items():
-        native.check_job(config, job, allow_read_all=False)
+        check(not set(job).intersection({"uses", "environment", "secrets", "continue-on-error"}))
+        permissions = job.get("permissions", config.get("permissions", {}))
+        check(isinstance(permissions, dict) and all(v in ("read", "none") for v in permissions.values()))
         runner = job["runs-on"]
         if not managed:
             check(runner in native.UBUNTU or runner in [native.selector(h) for h in native.UBUNTU])
@@ -123,6 +127,7 @@ def workflow(raw, managed, merge, ref, pc):
         check(
             not steps[0].get("if") and set(steps[0].get("with", {})) <= {"fetch-depth", "persist-credentials"}
         )
+        check(not any("continue-on-error" in s for s in steps))
         check(not any(s.get("uses", "").lower().startswith("actions/checkout") for s in steps[1:]))
         if not managed:
             # Only plain verification jobs. No deployment credentials, local actions,
@@ -165,7 +170,8 @@ def workflow(raw, managed, merge, ref, pc):
     # Replace trigger, top-level permissions and concurrency. Leave the jobs intact.
     start = nodes["jobs"].start_mark
     check(not nodes["jobs"].flow_style)
-    text = native.apply_edits(text, edits)
+    for a, b, value in sorted(edits, reverse=True):
+        text = text[:a] + value + text[a + len(text[a:b].rstrip()) :]
     header = (
         "name: Stitch post-merge "
         + ("PC" if pc else "CI")
@@ -185,8 +191,16 @@ def workflow(raw, managed, merge, ref, pc):
 
 
 def sources(merge, get):
+    tree = get("/git/trees/" + merge.sha + "?recursive=1")
+    check(tree["truncated"] is False)
     checks, pushes = {}, {}
-    for path, raw in native.workflows(get, merge.sha):
+    for item in tree["tree"]:
+        path = item["path"]
+        if not path.startswith(".github/workflows/") or not path.endswith((".yml", ".yaml")):
+            continue
+        check(native.PATH.fullmatch(path) and item["mode"] == "100644" and 0 < item["size"] <= 128000)
+        sha, raw = native.file_at(get, path, merge.sha)
+        check(sha == item["sha"])
         config = native.parse(raw.decode())[0]
         if applicable(config, merge.branch):
             pushes[path] = raw

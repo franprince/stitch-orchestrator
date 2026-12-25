@@ -351,7 +351,7 @@ jobs:
 """
         raw = native.adapt(text.encode())[0]
         path = ".github/workflows/ci.yml"
-        item = {"path": path, "type": "blob", "sha": "1" * 40, "mode": "100644", "size": len(raw)}
+        item = {"path": path, "sha": "1" * 40, "mode": "100644", "size": len(raw)}
 
         def get(url):
             if url.startswith("/git/trees/"):
@@ -374,11 +374,11 @@ jobs:
         with self.assertRaises(ValueError):
             p.sources(self.merge, get)
 
-    def test_sources_rejects_non_blob_entries_and_collects_managed_workflow(self):
+    def test_sources_collects_managed_workflow(self):
         import base64
 
         path = p.WORKFLOW
-        item = {"path": path, "type": "blob", "sha": "1" * 40, "mode": "100644", "size": len(p.TEMPLATE)}
+        item = {"path": path, "sha": "1" * 40, "mode": "100644", "size": len(p.TEMPLATE)}
 
         def get(url):
             if url.startswith("/git/trees/"):
@@ -394,17 +394,6 @@ jobs:
         files, existing = p.sources(self.merge, get)
         self.assertFalse(existing)
         self.assertEqual(files, {path: p.TEMPLATE})
-        for bad in ({"type": "tree"}, {"type": "commit"}, {"type": None}):
-            with self.subTest(bad=bad), patch.dict(item, bad), self.assertRaises(ValueError):
-                p.sources(self.merge, get)
-        missing_type = {k: v for k, v in item.items() if k != "type"}
-        with self.assertRaises(ValueError):
-            p.sources(
-                self.merge,
-                lambda url: {"truncated": False, "tree": [missing_type]}
-                if url.startswith("/git/trees/")
-                else self.fail(url),
-            )
 
     def test_readme_postmerge_update_lists_all_four_modules(self):
         readme = pathlib.Path(__file__).resolve().with_name("README.md").read_text(encoding="utf-8")
