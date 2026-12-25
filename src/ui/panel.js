@@ -1817,12 +1817,18 @@ function renderProjectBoard(repos) {
     ...(quota
       ? [
           meter("Lotes", quota.activeRepos.length, quota.parallelBatches, "blue"),
-          meter(
-            "Revisiones · 24 h",
-            quota.used,
-            quota.limit,
-            quota.remaining ? "purple" : "orange",
-          ),
+          quota.limit === 0 || quota.remaining === null
+            ? span(
+                "limit flex",
+                span("", "Revisiones · 24 h"),
+                el("strong", "", quota.used + " · Sin límite"),
+              )
+            : meter(
+                "Revisiones · 24 h",
+                quota.used,
+                quota.limit,
+                quota.remaining === 0 ? "orange" : "purple",
+              ),
         ]
       : []),
     icon("next"),
