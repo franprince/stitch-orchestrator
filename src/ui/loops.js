@@ -617,7 +617,10 @@ function createLoopPanel() {
       for (const control of list.querySelectorAll("input")) control.disabled = disabled;
       for (const control of list.querySelectorAll("button")) control.disabled = disabled;
     };
-    const failed = (message, { unlockList = false, focusTarget = retry } = {}) => {
+    const failed = (
+      message,
+      { unlockList = false, focusTarget = retry, notifyOnClose = false } = {},
+    ) => {
       feedback.textContent = message;
       const showSubmit = unlockList && available.length > 0;
       submit.hidden = !showSubmit;
@@ -630,7 +633,7 @@ function createLoopPanel() {
       cancel.setAttribute("aria-label", "Cerrar");
       if (unlockList) setListDisabled(false);
       if (current()) focusTarget?.focus?.({ preventScroll: true });
-      else loopNotice(message, true);
+      else if (notifyOnClose) loopNotice(message, true);
     };
     const lockControls = () => {
       submit.disabled = retry.disabled = cancel.disabled = true;
@@ -652,6 +655,7 @@ function createLoopPanel() {
       if (!res.ok) throw Error();
       ({ apps } = await res.json());
     } catch {
+      if (!current()) return;
       status.textContent = "";
       return failed("No se pudieron consultar las apps de Stitch.");
     }
@@ -706,13 +710,14 @@ function createLoopPanel() {
           return failed("Cambió el catálogo. Volvé a consultar las apps.", {
             unlockList: false,
             focusTarget: retry,
+            notifyOnClose: true,
           });
         }
         if (current()) $("detail").close();
         onSuccess();
       } catch {
         onFailure?.();
-        return failed(errorMessage, errorOptions);
+        return failed(errorMessage, { ...errorOptions, notifyOnClose: true });
       } finally {
         saving = false;
       }

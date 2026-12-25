@@ -20045,6 +20045,67 @@ test("importApps sets dataset.sync on the Sincronizando notice and refresh() cle
   expect(noticeBox.dataset.scope).toBeUndefined();
 });
 
+test("importApps ignores failed initial GET after modal is closed or reopened", async () => {
+  const snapshot = { ...sampleSnapshot({ loopRepos: [repo] }), canImportLoops: true };
+  const pendingGets: Array<{ resolve: (r: Response) => void; reject: (e: unknown) => void }> = [];
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops/apps") {
+        return await new Promise<Response>((resolve, reject) => {
+          pendingGets.push({ resolve, reject });
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({ active: 0, limit: 5, revision: 0, projects: [] });
+      }
+      return Response.json(snapshot);
+    },
+  });
+
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const noticeBox = get("notice");
+  noticeBox.hidden = true;
+
+  // 1. Closing the modal while initial GET is in flight and having it fail must not show #notice.
+  const firstOpen = get("loop-import").onclick();
+  expect(get("detail").open).toBeTrue();
+  expect(pendingGets).toHaveLength(1);
+  get("detail").close();
+  expect(get("detail").open).toBeFalse();
+  pendingGets[0]?.reject(new Error("get timeout"));
+  await firstOpen;
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.firstElementChild.textContent).toBe("");
+
+  // 2. Reopening the modal so a newer GET succeeds, then having an older GET fail (HTTP 500),
+  //    must not show #notice or clobber the reopened modal.
+  const staleOpen = get("loop-import").onclick();
+  expect(pendingGets).toHaveLength(2);
+  get("detail").close();
+  const freshOpen = get("loop-import").onclick();
+  expect(pendingGets).toHaveLength(3);
+  pendingGets[2]?.resolve(
+    Response.json({
+      apps: [{ repo: "new-app", branch: "develop", key: "pick-1", status: "available" }],
+    }),
+  );
+  await freshOpen;
+  expect(get("detail").open).toBeTrue();
+  expect(dialog().querySelectorAll("input")).toHaveLength(1);
+
+  pendingGets[1]?.resolve(new Response(null, { status: 500 }));
+  await staleOpen;
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.firstElementChild.textContent).toBe("");
+  expect(get("detail").open).toBeTrue();
+  expect(dialog().querySelectorAll("input")).toHaveLength(1);
+});
+
 test("editReleasePolicy uses inline validation, hides time in manual mode, and preserves valid schedule payload", async () => {
   const { send, login } = setup();
   await login();
