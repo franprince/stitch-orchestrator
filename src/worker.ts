@@ -939,11 +939,23 @@ export class Worker {
     this.recordRecovery(b, rows, 0);
   }
 
-  currentLoopHold(b: Batch) {
+  currentLoopHold(b: Batch, queuedPR?: number) {
+    if (JSON.stringify(this.findById(b.id)) !== JSON.stringify(b)) return false;
+    // Split recoveries can have a newer batch for an already sent sibling.
+    // Scope only the read-only admission check, never a parent transition.
+    let target = b;
+    if (queuedPR !== undefined) {
+      if (
+        b.state !== "recovering" ||
+        !b.recovery?.some((r) => r.pr === queuedPR && r.status === "queued" && !r.next)
+      )
+        return false;
+      target = { ...b, items: b.items.filter((i) => i.pr === queuedPR) };
+    }
     return (
-      JSON.stringify(this.findById(b.id)) === JSON.stringify(b) &&
-      !this.hasNewerBatchForPRs(b) &&
-      !this.requests.pending(b.repo).some((x) => b.items.some((i) => i.pr === x.num))
+      target.items.length > 0 &&
+      !this.hasNewerBatchForPRs(target) &&
+      !this.requests.pending(b.repo).some((x) => target.items.some((i) => i.pr === x.num))
     );
   }
 

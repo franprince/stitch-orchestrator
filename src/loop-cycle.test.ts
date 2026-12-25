@@ -1496,7 +1496,7 @@ test("queued recovery renews only exact Loop admission on current develop withou
     b.base_sha = "f".repeat(40);
     b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
     s.history.push(b);
-    s.cycle.currentHold = (batch) => batch.id === b.id;
+    s.cycle.currentHold = (batch, num) => batch.id === b.id && num === 8;
     await s.loops.tick();
     s.sign("verified");
     const restarted = s.boot();
@@ -3266,3 +3266,55 @@ for (const priorRepair of [false, true]) {
     expect(s.pr.merged).toBeTrue();
   });
 }
+
+test("a reminder uses the original rejected snapshot to identify Python evidence for a fresh routine review", async () => {
+  for (const mode of ["same", "added", "truncated", "unavailable"]) {
+    const s = reviewFixture();
+    const first = "e".repeat(40),
+      reminder = "f".repeat(40);
+    const code = [
+      "def test_schema(db):",
+      "    with pytest.raises(AssertionError):",
+      "        _check(db)",
+    ];
+    s.addCheck();
+    const file = s.files[1];
+    file.filename = "tests/test_archive.py";
+    file.additions = code.length;
+    file.patch = "@@ -0,0 +1,3 @@\n+" + code.join("\n+");
+    s.pr.additions = 4;
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(repo, "w", "t", "a", 8),
+      reminder,
+      JSON.stringify({ head: first, reason: "schema", baseline: [], reminded: true }),
+    ]);
+    const mock = s.cycle.client!(repo, 8, head);
+    let read = false;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "compare/" + base + "..." + first + "?per_page=1") {
+        read = true;
+        if (mode === "unavailable") throw Error("unavailable");
+        return {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          files: [
+            s.files[0],
+            ...(mode === "added"
+              ? []
+              : [{ ...file, patch: mode === "truncated" ? "@@ -0,0 +1,3 @@\n+pass" : file.patch }]),
+          ],
+        };
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    expect(read).toBeTrue();
+    if (mode === "unavailable" || mode === "truncated") expect(s.body()).toBeUndefined();
+    else
+      expect(s.body()).toMatchObject({
+        context: { regression: { head: first, checks: mode === "same" ? [] : [file.filename] } },
+      });
+    expect(s.messages).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
