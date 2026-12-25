@@ -4185,6 +4185,55 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   expect(h.location.hash).toBe("releases");
 });
 
+test("global limits renders unlimited review quota without a warning meter and distinguishes capped states", () => {
+  const base = sampleSnapshot();
+  const renderQuota = (quota: { limit: number; used: number; remaining: number | null }) => {
+    const h = createPanelHarness({
+      ...base,
+      quota: { ...base.quota, ...quota },
+    });
+    const limits = h.elements.get("global-limits");
+    const reviewItem = collectNodes(
+      limits,
+      (n) => n.className === "limit flex" && collectText(n).includes("Revisiones · 24 h"),
+    )[0];
+    const meters = collectNodes(reviewItem, (n) => n.tagName === "METER");
+    return { limits, reviewItem, meters };
+  };
+
+  const unlimited = renderQuota({ limit: 0, used: 12, remaining: null });
+  expect(collectText(unlimited.reviewItem)).toBe("Revisiones · 24 h12 · Sin límite");
+  expect(collectText(unlimited.limits)).not.toContain("12/0");
+  expect(unlimited.meters).toHaveLength(0);
+  expect(collectNodes(unlimited.limits, (n) => n.className === "orange")).toHaveLength(0);
+
+  const unlimitedZero = renderQuota({ limit: 0, used: 0, remaining: null });
+  expect(collectText(unlimitedZero.reviewItem)).toBe("Revisiones · 24 h0 · Sin límite");
+  expect(unlimitedZero.meters).toHaveLength(0);
+  expect(collectNodes(unlimitedZero.limits, (n) => n.className === "orange")).toHaveLength(0);
+
+  const available = renderQuota({ limit: 10, used: 9, remaining: 1 });
+  expect(collectText(available.reviewItem)).toBe("Revisiones · 24 h9/10");
+  expect(available.meters).toHaveLength(1);
+  expect(available.meters[0].className).toBe("purple");
+  expect(available.meters[0].value).toBe(9);
+  expect(available.meters[0].max).toBe(10);
+
+  const exhausted = renderQuota({ limit: 10, used: 10, remaining: 0 });
+  expect(collectText(exhausted.reviewItem)).toBe("Revisiones · 24 h10/10");
+  expect(exhausted.meters).toHaveLength(1);
+  expect(exhausted.meters[0].className).toBe("orange");
+  expect(exhausted.meters[0].value).toBe(10);
+  expect(exhausted.meters[0].max).toBe(10);
+
+  const overLimit = renderQuota({ limit: 10, used: 12, remaining: 0 });
+  expect(collectText(overLimit.reviewItem)).toBe("Revisiones · 24 h12/10");
+  expect(overLimit.meters).toHaveLength(1);
+  expect(overLimit.meters[0].className).toBe("orange");
+  expect(overLimit.meters[0].value).toBe(12);
+  expect(overLimit.meters[0].max).toBe(12);
+});
+
 test("project activity flags paused, missing, stale and failed snapshots before reporting progress", () => {
   const at = Date.now();
   for (const [progress, message] of [
