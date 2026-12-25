@@ -211,9 +211,8 @@ export async function complete(
       ref.commit.parents[0].sha === merge,
   );
   // A hosted retry during verification invalidates the old pair of attempts.
-  const [freshBranch, mainRef] = await Promise.all([sourceBranch(api, q), api("branches/main")]);
-  validate(freshBranch === branch);
-  const main = mainRef.commit;
+  validate((await sourceBranch(api, q)) === branch);
+  const main = (await api("branches/main")).commit;
   validate(main.sha === merge && mergeOf(main, q.main, q.sha));
   db.transaction(() => {
     validate(

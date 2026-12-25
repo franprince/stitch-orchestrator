@@ -146,10 +146,16 @@ test("complete() runs independent GitHub reads concurrently and rejects mutated 
   );
 
   try {
-    for (const mode of ["ok", "mutated_source", "mutated_main"] as const) {
+    for (const mode of [
+      "ok",
+      "main_advances_during_revalidation",
+      "mutated_source",
+      "mutated_main",
+    ] as const) {
       const { db, releases } = fixture();
       let sourceCalls = 0;
       let mainCalls = 0;
+      let mainSha = mode === "mutated_main" ? "f".repeat(40) : merge;
       let inFlight = 0;
       let maxInFlight = 0;
       const api = async (path: string) => {
@@ -203,6 +209,9 @@ test("complete() runs independent GitHub reads concurrently and rejects mutated 
             };
           }
           if (path.startsWith("actions/runs/10/attempts/")) {
+            if (mode === "main_advances_during_revalidation" && sourceCalls === 2) {
+              mainSha = "e".repeat(40);
+            }
             const attempt = path.includes("/attempts/2/") ? 2 : 1;
             return {
               total_count: 4,
@@ -298,7 +307,7 @@ test("complete() runs independent GitHub reads concurrently and rejects mutated 
             mainCalls++;
             return {
               commit: {
-                sha: mode === "mutated_main" ? "f".repeat(40) : merge,
+                sha: mainSha,
                 parents: [{ sha: main }, { sha }],
               },
             };
@@ -324,7 +333,7 @@ test("complete() runs independent GitHub reads concurrently and rejects mutated 
         );
         expect(maxInFlight).toBeGreaterThanOrEqual(4);
         expect(sourceCalls).toBe(2);
-        expect(mainCalls).toBe(1);
+        expect(mainCalls).toBe(mode === "mutated_source" ? 0 : 1);
         expect(releases.list()[0].state).toBe("failed");
       }
     }
