@@ -149,6 +149,65 @@ test("standalone stitch-ui server serves versioned assets with immutable cache h
       expect(assetRes.headers.get("x-content-type-options")).toBe("nosniff");
       expect((await assetRes.text()).length).toBeGreaterThan(0);
     }
+
+    // Unauthenticated login gate page also links versioned common CSS with strict CSP and no inline styles.
+    const loginRes = await fetch(new URL("/dashboard", uiServer.url));
+    expect(loginRes.status).toBe(200);
+    expect(loginRes.headers.get("cache-control")).toBe("private, no-store");
+    const loginCsp = loginRes.headers.get("content-security-policy") ?? "";
+    expect(loginCsp).toContain("style-src 'self'");
+    expect(loginCsp).toContain("script-src 'self'");
+    expect(loginCsp).not.toContain("'unsafe-inline'");
+    const loginHtml = await loginRes.text();
+    expect(loginHtml).toContain(`<link rel="stylesheet" href="${dashboardAssets.commonCss.path}">`);
+    expect(loginHtml).not.toMatch(/<style\b/i);
+    expect(loginHtml).not.toMatch(/\sstyle="/i);
+  } finally {
+    uiServer.stop(true);
+    workerServer.stop(true);
+  }
+});
+
+test("versioned assets linked by standalone stitch-ui resolve identically when routed to stitch-worker", async () => {
+  const { panel, cookie } = createTestPanel();
+  const workerServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req) =>
+      new URL(req.url).pathname.startsWith("/dashboard")
+        ? panel.handle(req)
+        : statusResponse(req, Date.now(), { configured: true }),
+  });
+  const uiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: dashboardUI(workerServer.url.origin),
+  });
+
+  try {
+    const pageRes = await fetch(new URL("/dashboard", uiServer.url), { headers: { cookie } });
+    expect(pageRes.status).toBe(200);
+    const html = await pageRes.text();
+    const cssPath = html.match(/<link rel="stylesheet" href="(\/assets\/[^"]+)">/)?.[1];
+    const jsPath = html.match(/<script src="(\/assets\/[^"]+)" defer><\/script>/)?.[1];
+    expect(cssPath).toBe(dashboardAssets.dashboardCss.path);
+    expect(jsPath).toBe(dashboardAssets.dashboardJs.path);
+
+    for (const [assetPath, expectedType] of [
+      [cssPath!, "text/css; charset=utf-8"],
+      [jsPath!, "text/javascript; charset=utf-8"],
+    ]) {
+      const [workerRes, uiRes] = await Promise.all([
+        fetch(new URL(assetPath, workerServer.url)),
+        fetch(new URL(assetPath, uiServer.url)),
+      ]);
+      expect(workerRes.status).toBe(200);
+      expect(uiRes.status).toBe(200);
+      expect(workerRes.headers.get("content-type")).toBe(expectedType);
+      expect(workerRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+      expect(workerRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await workerRes.text()).toBe(await uiRes.text());
+    }
   } finally {
     uiServer.stop(true);
     workerServer.stop(true);
