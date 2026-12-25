@@ -19967,3 +19967,47 @@ test("Slim wait summary hides cleanly when data.turns has no waiting entries and
   expect(html).toContain('id="overview-releases-link" href="#releases"');
   expect(html).toContain('id="wait-summary"');
 });
+
+test("Dokploy deployment cards appear only in Releases, Resumen shows status/mode/branch in Última publicación, and README stays in sync", async () => {
+  const directRepo = "stitch-orchestrator";
+  const deployedAt = Date.UTC(2026, 11, 24, 18, 30, 0); // 15:30 ART
+  const snapshot = sampleSnapshot({
+    prRepos: [repo, directRepo],
+    publish: [repo],
+    deployments: {
+      [directRepo]: {
+        status: "done",
+        automatic: false,
+        branch: "develop",
+        at: deployedAt,
+      },
+    },
+  });
+
+  const resumen = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
+  expect(resumen.elements.get("publication").hidden).toBeTrue();
+  const boardText = collectText(resumen.elements.get("project-board"));
+  expect(boardText).toContain("Última publicación");
+  expect(boardText).toContain("Desplegado");
+  expect(boardText).toContain("Manual · develop");
+  expect(boardText).not.toContain("ART");
+
+  const releases = createPanelHarness(snapshot, { hash: "#releases", manualTimers: true });
+  expect(releases.elements.get("publication").hidden).toBeFalse();
+  const projectsText = collectText(releases.elements.get("projects"));
+  expect(projectsText).toContain(directRepo);
+  expect(projectsText).toContain("Despliegue manual");
+  expect(projectsText).toContain("develop");
+  expect(projectsText).toContain("ART");
+
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  expect(readme).not.toMatch(/En\s+\*\*Resumen\*\*\s+y\s+\*\*Releases\*\*[^\n]*tarjetas/i);
+  const deploymentLine = readme
+    .split("\n")
+    .find((line) => line.includes("tools/deployments/README.md"));
+  expect(deploymentLine).toBeDefined();
+  expect(deploymentLine).not.toMatch(/\*\*Resumen\*\*[^.;\n]*tarjetas/i);
+  expect(deploymentLine).toContain("**Última publicación**");
+  expect(deploymentLine).toMatch(/\*\*Releases\*\*[^.\n]*tarjetas/i);
+  expect(deploymentLine).toMatch(/\*\*Releases\*\*[^.\n]*hora de inicio/i);
+});
