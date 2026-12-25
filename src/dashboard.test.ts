@@ -21948,3 +21948,96 @@ test("Loops groups multi-project stale sync notices below urgent alerts, preserv
     /#loop-alerts\s+\.loop-alert-stale\s*\{[^}]*background:\s*var\(--inset\);[^}]*color:\s*var\(--muted\);/s,
   );
 });
+
+test("confirmRepo busy guard and paused releaseDetail preserve En pausa and consolidated retry copy", () => {
+  const panel = uiText("panel.js");
+  const nodes = {
+    target: { value: repo },
+    confirmRepo: { value: "" },
+    warning: { textContent: "" },
+    submit: { disabled: false },
+  };
+  const sliceData: { releases: Array<{ repo: string; state: string }> } = { releases: [] };
+  const confirm = new Function(
+    "$",
+    "data",
+    panel.slice(
+      panel.indexOf("function restoreReleaseTarget("),
+      panel.indexOf("const stopped = (repo)"),
+    ) + "\nreturn confirmRepo;",
+  )((key: keyof typeof nodes) => nodes[key], sliceData);
+
+  for (const state of ["queued", "checking", "merging", "creating", "monitoring"]) {
+    sliceData.releases = [{ repo, state }];
+    confirm();
+    expect(nodes.warning.textContent).toBe("Ya hay una release en curso para " + repo);
+    expect(nodes.submit.disabled).toBeTrue();
+  }
+  for (const state of ["done", "failed", "blocked"]) {
+    sliceData.releases = [{ repo, state }];
+    confirm();
+    expect(nodes.warning.textContent).toBe("Publicar en producción · " + repo);
+    expect(nodes.submit.disabled).toBeFalse();
+  }
+
+  const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
+  const mergedFailed = {
+    repo,
+    version: "v2.5.0",
+    state: "failed",
+    merge: "abc1234",
+    start: Date.UTC(2026, 11, 23, 23, 0, 0),
+    updated: Date.UTC(2026, 11, 23, 23, 5, 0),
+    retryAt,
+  };
+  const h = createPanelHarness(
+    sampleSnapshot({
+      publish: [repo],
+      stopped: [repo],
+      releases: [mergedFailed],
+    }),
+    { manualTimers: true },
+  );
+  const detailContent = h.document.getElementById("detail-content");
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+  const fieldValue = (label: string): string => {
+    const terms = findAll(detailContent, (el) => el.tagName === "DT");
+    const defs = findAll(detailContent, (el) => el.tagName === "DD");
+    const idx = terms.findIndex((dt) => textOf(dt) === label);
+    return idx >= 0 ? textOf(defs[idx]) : "";
+  };
+
+  h.api.releaseDetail(mergedFailed);
+  expect(fieldValue("Próximo intento")).toBe("En pausa");
+  const pausedBtn = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el) === "Verificar producción…",
+  )[0];
+  expect(pausedBtn).toBeDefined();
+  expect(pausedBtn.disabled).toBeTrue();
+  expect(pausedBtn.title).toBe("Proyecto en pausa");
+  expect(textOf(detailContent)).toContain(
+    "El proyecto está en pausa. Reanudalo para reintentar la release.",
+  );
+
+  h.api.getData().stopped = [];
+  h.api.releaseDetail(mergedFailed);
+  expect(fieldValue("Próximo intento")).toContain(" ART");
+  const resumedBtn = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el) === "Verificar producción…",
+  )[0];
+  expect(resumedBtn).toBeDefined();
+  expect(resumedBtn.disabled).toBeFalse();
+  expect(textOf(detailContent)).toContain("Solo comprueba");
+});
