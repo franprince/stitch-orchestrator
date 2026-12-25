@@ -395,14 +395,12 @@ def process(q, eligible=None):
             return False
         labels = api(repo, "/labels?per_page=100")
         if not any(label["name"] == LABEL for label in labels):
-            if not _still_eligible(q, eligible) or not current(q, api(repo, "/pulls/%d" % q["pr"])):
+            if not current(q, api(repo, "/pulls/%d" % q["pr"])) or not _still_eligible(q, eligible):
                 return False
             api(repo, "/labels", {"name": LABEL, "color": "2451a4",
                 "description": "Reintento privado de CI tras bloqueo de facturación"}, "POST")
-        if not _still_eligible(q, eligible):
-            return False
         pr = api(repo, "/pulls/%d" % q["pr"])
-        if not current(q, pr):
+        if not current(q, pr) or not _still_eligible(q, eligible):
             return False
         # A corrected head may retain the previous attempt's label.
         # Reserve the original run before the write, including on ambiguous replies.
@@ -415,7 +413,7 @@ def process(q, eligible=None):
         receipt.touch(exist_ok=False)
         api(repo, path, {"labels": [LABEL]}, "POST")
     else:
-        if not _still_eligible(q, eligible) or not current(q, api(repo, "/pulls/%d" % q["pr"])):
+        if not current(q, api(repo, "/pulls/%d" % q["pr"])) or not _still_eligible(q, eligible):
             return False
         run_vm(repo, action)
     return True

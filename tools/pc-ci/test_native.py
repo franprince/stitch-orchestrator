@@ -438,3 +438,59 @@ class Native(unittest.TestCase):
             self.assertEqual(get_paths.count("/contents/" + p + "?ref=" + self.head), 1)
         self.assertIn(("POST", "/issues/16/labels"), api_calls)
 
+    def test_custom_revocation_during_pr_query_aborts_all_writes(self):
+        # Revoking a custom request (via queue snapshot or eligible callback)
+        # while fetching the pre-write /pulls/{pr} must abort all writes and receipts.
+        del self.q["setup"]
+        self.q.update(loop=True, branch="stitch/custom-revoke")
+        self.pr["head"]["ref"] = self.q["branch"]
+        self.pr["labels"] = [dict(name="stitch-ci"), dict(name=agent.LABEL)]
+        for r in self.rows:
+            r["head_branch"] = self.q["branch"]
+            self.data["/contents/" + r["path"] + "?ref=" + self.base] = self.file(native.adapt(SOURCE)[0])
+        self.data["/labels?per_page=100"] = [dict(name=agent.LABEL)]
+
+        for mode in ("queue_request", "queue_fallback", "eligible_callback"):
+            with self.subTest(mode=mode):
+                writes = []
+                pr_calls = 0
+                revoked = False
+
+                def fake_api(repo, path="", data_body=None, method="GET"):
+                    nonlocal pr_calls, revoked
+                    if method != "GET":
+                        writes.append((method, path))
+                        return {}
+                    if path == "/pulls/16":
+                        pr_calls += 1
+                        if pr_calls == 2:
+                            revoked = True
+                    return self.get(path)
+
+                def fake_queue(**kw):
+                    if mode == "queue_request":
+                        reqs = [] if revoked else [self.q]
+                        fb = [self.repo]
+                    elif mode == "queue_fallback":
+                        reqs = [self.q]
+                        fb = [] if revoked else [self.repo]
+                    else:
+                        reqs = [self.q]
+                        fb = [self.repo]
+                    return dict(projects=[], fallback=fb, requests=reqs, loopChecks=[])
+
+                eligible_cb = (lambda: not revoked) if mode == "eligible_callback" else None
+                with tempfile.TemporaryDirectory() as d, patch.object(
+                    agent, "HOME", pathlib.Path(d)
+                ), patch.object(agent, "api", fake_api), patch.object(
+                    agent, "queue", fake_queue
+                ), patch.object(agent, "active", lambda _: True):
+                    self.assertFalse(agent.process(self.q, eligible=eligible_cb))
+                    self.assertEqual(pr_calls, 2)
+                    self.assertTrue(revoked)
+                    self.assertEqual(writes, [])
+                    self.assertFalse(
+                        (pathlib.Path(d) / "dispatched" / ("%d-%d" % (self.q["run"], self.q["attempt"]))).exists()
+                    )
+
+

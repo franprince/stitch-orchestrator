@@ -373,6 +373,7 @@ class Fallback(unittest.TestCase):
 
         writes = []
         pr_calls = 0
+        mutate_pr = True
 
         def request(repo, path, data=None, method="GET"):
             nonlocal pr_calls
@@ -381,7 +382,7 @@ class Fallback(unittest.TestCase):
                 return {}
             if path == "/pulls/9":
                 pr_calls += 1
-                if pr_calls >= 2:
+                if mutate_pr and pr_calls >= 2:
                     mutated = dict(self.pr, head=dict(self.pr["head"], sha="mutated"))
                     return mutated
                 return self.pr
@@ -401,6 +402,7 @@ class Fallback(unittest.TestCase):
 
         # Revoked queue eligibility in pre-write snapshot also blocks writes.
         pr_calls = 0
+        mutate_pr = False
         empty_snap = {"projects": [], "fallback": [], "requests": [], "loopChecks": []}
         with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
             a, "api", request
