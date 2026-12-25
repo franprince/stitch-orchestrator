@@ -19812,3 +19812,190 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
     expect(collectText(button)).not.toContain("Pasó");
   }
 });
+
+test("Loops groups multi-project stale sync notices below urgent alerts, preserves expansion across polling, and supports inline refresh", async () => {
+  const now = Date.now();
+  const sixRepos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+    "stitch-orchestrator",
+    "bookmark-save",
+  ];
+  const snapshot = sampleSnapshot({ loopRepos: sixRepos });
+  let board: any = {
+    active: 2,
+    limit: 5,
+    revision: 1,
+    automation: Object.fromEntries(sixRepos.map((r) => [r, { enabled: true, astra: true }])),
+    projects: sixRepos.map((r, i) => ({
+      repo: r,
+      paused: false,
+      ready: true,
+      at: now - (8 - Math.min(i, 1)) * 60_000,
+      githubAt: i === 1 ? now - 10 * 60_000 : now - 60_000,
+      githubStale: i === 1,
+      goals:
+        i === 0
+          ? [
+              {
+                id: "g-blk-0",
+                title: "Práctica de lectura",
+                health: 1,
+                blocked: true,
+                progress: "Stitch solicita información.",
+                progressTone: "blocked",
+              },
+            ]
+          : i === 1
+            ? [
+                {
+                  id: "g-blk-1",
+                  title: "Rendimiento",
+                  health: 1,
+                  blocked: true,
+                  progress: "Stitch solicita información.",
+                  progressTone: "blocked",
+                },
+              ]
+            : [],
+      solutions: [],
+      tasks: [],
+    })),
+  };
+
+  let resolveSync: ((res: Response) => void) | null = null;
+  let syncCalls = 0;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        syncCalls++;
+        return new Promise<Response>((resolve) => {
+          resolveSync = resolve;
+        });
+      }
+      return url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children ?? [])
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // 1. 6 stale projects + 2 blocked goals -> 2 urgent blocked rows first, then exactly 1 stale summary row.
+  const rows = get("loop-alerts").children;
+  expect(rows).toHaveLength(3);
+  expect(rows[0].className).toContain("loop-alert-blocked");
+  expect(text(rows[0])).toContain("nihongo-renshuu · Práctica de lectura");
+  expect(rows[1].className).toContain("loop-alert-blocked");
+  expect(text(rows[1])).toContain("asaichi-coffee · Rendimiento");
+  expect(rows[2].className).toContain("loop-alert-stale");
+
+  const staleRow = rows[2];
+  const details = nodes(staleRow).find((n) => n.tagName === "DETAILS");
+  expect(details).toBeTruthy();
+  expect(details.open).toBeFalse();
+  const summary = nodes(details).find((n) => n.tagName === "SUMMARY");
+  expect(text(summary)).toContain("Sincronización desactualizada en 6 proyectos");
+  expect(text(summary)).toContain("Stitch hace 8 min");
+  expect(text(summary)).toContain("GitHub hace 10 min");
+  expect(text(summary)).toContain("Ver detalle");
+
+  // Breakdown lists all 6 stale projects and their sync ages.
+  const listItems = nodes(details).filter((n) => n.tagName === "LI");
+  expect(listItems).toHaveLength(6);
+  expect(text(listItems[0])).toContain("nihongo-renshuu");
+  expect(text(listItems[0])).toContain("Stitch hace 8 min");
+  expect(text(listItems[1])).toContain("asaichi-coffee");
+  expect(text(listItems[1])).toContain("GitHub hace 10 min");
+
+  // 2. Expanding <details> persists across background polling refreshes.
+  details.open = true;
+  details.ontoggle();
+  expect(text(summary)).toContain("Ocultar detalle");
+
+  await h.api.refresh();
+  const refreshedDetails = nodes(get("loop-alerts")).find((n) => n.tagName === "DETAILS");
+  expect(refreshedDetails?.open).toBeTrue();
+
+  // 3. Clicking inline Actualizar triggers manual sync and shows disabled/busy state while in flight.
+  const refreshBtn = nodes(get("loop-alerts")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-stale-refresh",
+  );
+  expect(refreshBtn).toBeTruthy();
+  expect(refreshBtn.disabled).toBeFalse();
+  refreshBtn.click();
+  expect(syncCalls).toBe(1);
+  expect(refreshBtn.disabled).toBeTrue();
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+
+  // Resolve sync with fresh timestamps -> staleness summary row disappears.
+  board = {
+    ...board,
+    revision: 2,
+    projects: board.projects.map((p: any) => ({
+      ...p,
+      at: Date.now(),
+      githubAt: Date.now(),
+      githubStale: false,
+    })),
+  };
+  resolveSync!(Response.json({ result: "syncing", board }));
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const freshRows = get("loop-alerts").children;
+  expect(freshRows).toHaveLength(2);
+  expect(freshRows.every((r: any) => r.className.includes("loop-alert-blocked"))).toBeTrue();
+  expect(text(get("loop-alerts"))).not.toContain("Sincronización desactualizada");
+
+  // 4. Priority tiers: rate limit -> blocked goal -> hard project error -> single-project stale row.
+  board = {
+    ...board,
+    revision: 3,
+    stitchRetryAt: Date.now() + 10 * 60_000,
+    projects: [
+      {
+        ...board.projects[0],
+        error: "Token expirado",
+        githubError: "HTTP 502",
+      },
+      {
+        ...board.projects[1],
+        at: Date.now() - 9 * 60_000,
+        githubStale: false,
+        goals: [],
+      },
+    ],
+  };
+  await h.api.refresh();
+  const tiered = get("loop-alerts").children;
+  expect(tiered).toHaveLength(5);
+  expect(text(tiered[0])).toContain("Stitch limitó los pedidos");
+  expect(tiered[1].className).toContain("loop-alert-blocked");
+  expect(text(tiered[2])).toContain("nihongo-renshuu · Token expirado");
+  expect(text(tiered[3])).toContain(
+    "nihongo-renshuu · Error de sincronización de GitHub (HTTP 502)",
+  );
+  expect(tiered[4].className).toContain("loop-alert-stale-single");
+  expect(nodes(tiered[4]).find((n) => n.tagName === "DETAILS")).toBeUndefined();
+  expect(text(tiered[4])).toContain("asaichi-coffee · Stitch desactualizado (hace 9 min)");
+
+  // 5. CSS uses muted neutral surface (--inset) and muted text (--muted).
+  const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
+  expect(css).toMatch(
+    /#loop-alerts\s+\.loop-alert-stale\s*\{[^}]*background:\s*var\(--inset\);[^}]*color:\s*var\(--muted\);/s,
+  );
+});
