@@ -49,7 +49,7 @@ const schema = {
   additionalProperties: false,
 };
 type ReviewResult = {
-  action: "complete" | "hold" | "handoff" | "resume" | "repair" | "obsolete" | "merged";
+  action: "complete" | "hold" | "handoff" | "resume" | "clarify" | "repair" | "obsolete" | "merged";
   note: string;
   path?: string;
   pending?: boolean;
@@ -217,6 +217,11 @@ export class LoopReview {
           ? "Esperando que Stitch confirme la finalización de la tarea."
           : "Pedido de finalización sin confirmar.",
       );
+    const requirement =
+      requested &&
+      this.db
+        .query("SELECT 1 FROM loop_regressions WHERE subject=? AND sha=?")
+        .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), sha);
     // Stitch can finish a blocked task on the same head after reporting
     // a billing refusal. Revisit an approval, never a repair or lost send.
     const revisit =
@@ -227,11 +232,44 @@ export class LoopReview {
       !this.config.batches.includes(repo) &&
       (t.state === "COMPLETED" || billing) &&
       t.updated > requested.created &&
-      !this.db
-        .query("SELECT 1 FROM loop_regressions WHERE subject=? AND sha=?")
-        .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), sha) &&
+      !requirement &&
       this.approvedBeforeRequest(repo, num, sha, requested.created);
-    if (!inactive && requested && requested.state !== "retry" && !revisit)
+    // A response alone cannot clear a finding. Give the original task
+    // one chance to publish the requested change after the push window.
+    const clarify =
+      !inactive &&
+      routine &&
+      !admissionOnly &&
+      !resume &&
+      !priorBlock &&
+      !billing &&
+      !row.rejected &&
+      !t.remoteArchived &&
+      t.assessment &&
+      t.insights.length &&
+      requested?.state === "sent" &&
+      (t.state === "COMPLETED" || t.state === "FAILED") &&
+      t.outcome?.trim() &&
+      t.updated > requested.created &&
+      Date.now() - t.updated >= 15 * 60_000 &&
+      (requirement || row.scope?.status === "sensitive") &&
+      t.insights.every((k) => board.activeInsights?.some((i) => i.id === k)) &&
+      !board.tasks.some(
+        (other) =>
+          other.id !== t.id &&
+          !other.remoteArchived &&
+          other.insights.some((k) => t.insights.includes(k)),
+      );
+    if (clarify) {
+      const prior = this.effects.receipt(repo, "repair-followup", subject, "once");
+      if (prior && prior.state !== "retry")
+        return hold(
+          prior.state === "sent"
+            ? "Aclaración enviada. Esperando otro commit."
+            : "Aclaración sin confirmar.",
+        );
+    }
+    if (!inactive && requested && requested.state !== "retry" && !revisit && !clarify)
       return hold(
         requested.state === "sent"
           ? "Corrección solicitada. Esperando otro commit."
@@ -240,11 +278,37 @@ export class LoopReview {
     const api = (this.config.client ?? loopPullAPI)(repo, num, sha);
     const path = "pulls/" + num;
     const source = await inspectSource(api, repo, num, sha);
+    const protectedChange =
+      row.scope?.status === "sensitive" &&
+      (source.item ? !!source.item.exampleBlobs : source.status === "sensitive");
+    if (clarify) {
+      const regression =
+        requirement && row.scope?.status === "ok" && source.item && !source.item.exampleBlobs;
+      if (
+        !(protectedChange || regression) ||
+        !current() ||
+        !(await verified()) ||
+        !current() ||
+        !writablePR(await api(path), repo, num, sha) ||
+        !current()
+      )
+        return hold("Falta confirmar la corrección pendiente.");
+      return {
+        action: "clarify",
+        note:
+          "GitHub aún muestra el mismo commit " +
+          sha +
+          " después de la respuesta. En la rama original, " +
+          (protectedChange
+            ? "buscá una alternativa limitada al código de aplicación y pruebas permitidos. Revertí solo los cambios propios en archivos protegidos."
+            : "publicá la corrección con una aserción de regresión nueva o reforzada que falle con el defecto y pase tras corregirlo. Citar una prueba existente no cambia el parche.") +
+          " Si no es viable, dejá la rama intacta y explicá el impedimento. No crees PRs ni commits vacíos, no modifiques protecciones ni integres cambios.",
+      };
+    }
     if (
       !admissionOnly &&
       routine &&
-      row.scope?.status === "sensitive" &&
-      (source.item ? !!source.item.exampleBlobs : source.status === "sensitive") &&
+      protectedChange &&
       !inactive &&
       !row.rejected &&
       current() &&

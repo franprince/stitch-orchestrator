@@ -3534,3 +3534,75 @@ test("a stranded original needs both a fresh approval and a verified integration
     expect(s.messages).toHaveLength(0);
   }
 });
+
+test("a confirmed terminal repair response without a commit gets one clarification, never approval", async () => {
+  for (const mode of [
+    "regression",
+    "protected",
+    "unknown",
+    "lost",
+    "recent",
+    "earlier",
+    "changed",
+    "archived",
+    "pushed",
+    "other",
+    "reserved",
+    "shared",
+  ]) {
+    const s = reviewFixture();
+    s.cycle.batches = [repo];
+    const prior = Date.now() - 3600000;
+    const key = fingerprint(repo, "fix", "w/t", fingerprint(8, head));
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,?,NULL)", [
+      key,
+      repo,
+      "fix",
+      "w/t",
+      prior,
+      mode === "unknown" ? "unknown" : "sent",
+    ]);
+    s.task.updated =
+      mode === "recent" ? Date.now() : mode === "earlier" ? prior - 1 : prior + 60000;
+    s.task.outcome = "done-canary";
+    if (mode === "protected") {
+      s.task.state = "FAILED";
+      s.files[0].filename = "compose.yaml";
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.scope.status','sensitive')");
+    } else if (mode !== "other")
+      s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+        fingerprint(repo, "w", "t", "a", 8),
+        head,
+        JSON.stringify({ head, baseline: [], reason: "defect" }),
+      ]);
+    if (mode === "reserved") s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
+    if (mode === "shared")
+      s.board.tasks.push({ ...s.task, id: "other", state: "ACTIVE", pr: undefined });
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, pr: 15 });
+    if (mode === "archived") s.google.readTask = async () => ({ ...s.task, remoteArchived: true });
+    if (mode === "pushed")
+      s.google.readTask = async () => {
+        s.pr.head.sha = "b".repeat(40);
+        return s.task;
+      };
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("lost");
+      };
+    await s.loops.tick();
+    s.task.outcome = "different-canary";
+    s.task.updated++;
+    await s.boot().tick();
+    expect(s.events).toEqual(
+      mode === "lost" ? ["lost"] : ["regression", "protected"].includes(mode) ? ["fix t"] : [],
+    );
+    if (mode === "regression" || mode === "protected") {
+      expect(s.messages[0]).toContain(head);
+      expect(s.messages[0]).toContain(mode === "protected" ? "protegidos" : "regresión");
+    }
+    expect(s.messages.join("")).not.toContain("canary");
+    expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+    expect(s.pr.state).toBe("open");
+  }
+});

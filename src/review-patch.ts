@@ -1,5 +1,6 @@
 import { maxBatchFiles, maxBatchLines, maxSourceFiles } from "./batch-limits";
 import { type Item, reviewable } from "./candidate";
+import { concurrentPatch } from "./concurrent-patch";
 import { numericExample, sensitivePatch } from "./eligibility";
 import type { API } from "./github";
 import { classifyReview, defaults, primaryTier } from "./review-model";
@@ -45,12 +46,13 @@ export function correctedSource(
   };
 }
 
-async function compare(api: API, base: string, head: string) {
+async function compare(api: API, base: string, head: string, target = false) {
   if (!oid.test(base) || !oid.test(head)) throw Error("SHA inválido");
   const result = await api("compare/" + base + "..." + head + "?per_page=1");
   if (
     !Array.isArray(result.files) ||
-    result.files.length >= maxBatchFiles ||
+    result.files.length > (target ? maxBatchFiles : maxSourceFiles) ||
+    (target && result.merge_base_commit?.sha !== base) ||
     result.base_commit?.sha !== base ||
     !oid.test(result.merge_base_commit?.sha)
   )
@@ -90,17 +92,14 @@ export async function fromGitHub(
 ): Promise<Source> {
   const proposal = await compare(api, base_sha, item.head_sha);
   const fork = proposal.merge_base_commit.sha;
-  const updates: Patch[] = fork === base_sha ? [] : (await compare(api, fork, base_sha)).files;
+  const updates: Patch[] =
+    fork === base_sha ? [] : (await compare(api, fork, base_sha, true)).files;
   return {
     repo,
     base_sha,
     item,
     files: proposal.files,
-    concurrent: updates.filter(
-      (f) =>
-        item.paths.includes(f.filename) ||
-        (f.previous_filename && item.paths.includes(f.previous_filename)),
-    ),
+    concurrent: await concurrentPatch(api, fork, base_sha, item.paths, updates),
   };
 }
 
