@@ -25,41 +25,14 @@ export type WorkflowDefinition = {
 
 export type NativeCIMemo = {
   definitions: Map<string, Promise<WorkflowDefinition | undefined>>;
-  runJobs: Map<string, Promise<any>>;
   limit: <T>(fn: () => Promise<T>) => Promise<T>;
 };
 
 export function createNativeCIMemo(concurrency = ciReadConcurrency): NativeCIMemo {
   return {
     definitions: new Map(),
-    runJobs: new Map(),
     limit: createLimiter(concurrency),
   };
-}
-
-export function runJobsKey(runId: number, attempt: number) {
-  return `${runId}:${attempt}`;
-}
-
-export function fetchRunJobs(
-  api: API,
-  runId: number,
-  attempt: number,
-  jobsPath: string,
-  memo?: NativeCIMemo,
-): Promise<any> {
-  const read = () => (memo ? memo.limit(() => api(jobsPath)) : api(jobsPath));
-  if (!memo) return read();
-  const key = runJobsKey(runId, attempt);
-  let cached = memo.runJobs.get(key);
-  if (!cached) {
-    cached = read();
-    cached.catch(() => {
-      if (memo.runJobs.get(key) === cached) memo.runJobs.delete(key);
-    });
-    memo.runJobs.set(key, cached);
-  }
-  return cached;
 }
 
 async function loadDefinition(
@@ -141,13 +114,14 @@ export function definition(
 ): Promise<WorkflowDefinition | undefined> {
   if (!path.test(workflow)) return Promise.resolve(undefined);
   if (!memo) return loadDefinition(api, x, workflow);
-  let cached = memo.definitions.get(workflow);
+  const key = `${x.base}:${x.head}:${workflow}`;
+  let cached = memo.definitions.get(key);
   if (!cached) {
     cached = loadDefinition(api, x, workflow, memo.limit);
     cached.catch(() => {
-      if (memo.definitions.get(workflow) === cached) memo.definitions.delete(workflow);
+      if (memo.definitions.get(key) === cached) memo.definitions.delete(key);
     });
-    memo.definitions.set(workflow, cached);
+    memo.definitions.set(key, cached);
   }
   return cached;
 }
@@ -234,12 +208,8 @@ export async function nativeRequest(
   const jobResults = await mapWithConcurrency(runs, ciReadConcurrency, (run) =>
     Promise.resolve()
       .then(() =>
-        fetchRunJobs(
-          api,
-          run.id,
-          run.run_attempt,
-          "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-          cache,
+        cache.limit(() =>
+          api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100"),
         ),
       )
       .then(

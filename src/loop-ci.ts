@@ -82,13 +82,7 @@ export async function loopCI(
       fallback.confirm({ refresh: latest });
       return "blocked";
     }
-    const gate = await dependencyCI(
-      api,
-      { repo, pr: num, head, base, branch },
-      fallback.previous,
-      undefined,
-      { runs, catalog },
-    );
+    const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
     if (gate.state === "failed") return "failed";
     if (gate.state !== "passed") return "blocked";

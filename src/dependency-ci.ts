@@ -12,24 +12,12 @@ import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
 import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
-import {
-  createNativeCIMemo,
-  definition,
-  fetchRunJobs,
-  nativeRequest,
-  nativeResult,
-  pushOnly,
-} from "./native-ci";
+import { createNativeCIMemo, definition, nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { builtins, fullName } from "./queue";
 
 const ciReadConcurrency = 8;
-
-export type PrefetchedCI = {
-  runs?: any;
-  catalog?: any;
-};
 
 export type FailedJob = {
   workflow: string;
@@ -55,7 +43,6 @@ export async function dependencyCI(
   x: Dependency,
   previous?: PCRequest,
   floor: RetryCursor[] = [],
-  prefetched?: PrefetchedCI,
 ): Promise<Gate> {
   const { repo, pr, head, base, branch } = x;
   const memo = createNativeCIMemo(ciReadConcurrency);
@@ -65,7 +52,7 @@ export async function dependencyCI(
   } else if (workflows[repo]) required.set(".github/workflows/" + workflows[repo], checks[repo]);
   let replacement: { run: number; job: number } | undefined;
   const failures: FailedJob[] = [];
-  const runs = prefetched?.runs !== undefined ? prefetched.runs : await api(prRunsPath(head));
+  const runs = await api(prRunsPath(head));
   if (
     !Array.isArray(runs?.workflow_runs) ||
     !runs.total_count ||
@@ -111,10 +98,7 @@ export async function dependencyCI(
   ) {
     // Imports have no hard-coded job contract. Prove that every missing
     // workflow is unrelated to PRs from the trusted base.
-    const catalog =
-      prefetched?.catalog !== undefined
-        ? prefetched.catalog
-        : await api("actions/workflows?per_page=100");
+    const catalog = await api("actions/workflows?per_page=100");
     if (
       !Array.isArray(catalog?.workflows) ||
       !catalog.total_count ||
@@ -196,7 +180,7 @@ export async function dependencyCI(
         ? "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100"
         : runJobsPath(run.id);
     return Promise.resolve()
-      .then(() => fetchRunJobs(api, run.id, run.run_attempt, jobsPath, memo))
+      .then(() => memo.limit(() => api(jobsPath)))
       .then(
         (value) => ({ ok: true as const, value }),
         (error) => ({ ok: false as const, error }),

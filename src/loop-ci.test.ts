@@ -407,7 +407,7 @@ test("loopCI fetches unrelated workflows and run jobs in 2 waves with bounded co
   ).rejects.toThrow("later jobs read failed");
 });
 
-test("delegated loopCI and dependencyCI memoize workflows and run jobs within bounded waves and concurrency", async () => {
+test("delegated loopCI and dependencyCI memoize revision-pinned workflow definitions with fresh runs, catalog, and jobs reads", async () => {
   const repo = "private-wave-test";
   const ownerRepo = `franprince/${repo}`;
   const pr = 77;
@@ -599,18 +599,22 @@ jobs:
     };
     api.confirmGreen = async () => confirmGreen;
 
-    const duplicates = () => {
+    const duplicateContents = () => {
       const counts = new Map<string, number>();
       for (const c of calls) {
-        const norm = c.replace(/\/attempts\/\d+\/jobs\?/, "/jobs?");
-        counts.set(norm, (counts.get(norm) ?? 0) + 1);
+        if (!c.startsWith("contents/")) continue;
+        counts.set(c, (counts.get(c) ?? 0) + 1);
       }
       let total = 0;
       for (const n of counts.values()) if (n > 1) total += n - 1;
       return total;
     };
 
-    return { api, calls, stats: () => ({ waves, maxActive, duplicates: duplicates() }) };
+    return {
+      api,
+      calls,
+      stats: () => ({ waves, maxActive, duplicateContents: duplicateContents() }),
+    };
   }
 
   // 1. Delegated loopCI -> dependencyCI (W=3, U=2, S=3): passed, waiting, failed, blocked
@@ -627,11 +631,11 @@ jobs:
       loopFallback(passedDb, repo, pr, branch, sha, base),
     ),
   ).toBe("passed");
-  expect(passedH.stats().waves).toBeLessThanOrEqual(4);
-  expect(passedH.stats().duplicates).toBe(0);
+  expect(passedH.stats().waves).toBeLessThanOrEqual(6);
+  expect(passedH.stats().duplicateContents).toBe(0);
   expect(passedH.stats().maxActive).toBeLessThanOrEqual(8);
-  expect(passedH.calls.filter((p) => p === "actions/workflows?per_page=100")).toHaveLength(1);
-  expect(passedH.calls.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(1);
+  expect(passedH.calls.filter((p) => p === "actions/workflows?per_page=100")).toHaveLength(2);
+  expect(passedH.calls.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(2);
   // Each workflow with 3 skipped push-only jobs fetches base and head once total.
   expect(
     passedH.calls.filter((p) => p.startsWith("contents/.github/workflows/ci-0.yml?ref=")),
@@ -650,8 +654,8 @@ jobs:
       loopFallback(waitingDb, repo, pr, branch, sha, base),
     ),
   ).toBe("blocked");
-  expect(waitingH.stats().waves).toBeLessThanOrEqual(4);
-  expect(waitingH.stats().duplicates).toBe(0);
+  expect(waitingH.stats().waves).toBeLessThanOrEqual(6);
+  expect(waitingH.stats().duplicateContents).toBe(0);
   expect(loopFallback(waitingDb, repo, pr, branch, sha, base).previous?.custom).toHaveLength(3);
 
   const failedH = makeHarness({ W: 3, U: 2, S: 3, mode: "failed" });
@@ -680,10 +684,13 @@ jobs:
       loopFallback(failedDb, repo, pr, branch, sha, base),
     ),
   ).toBe("failed");
-  expect(failedH.stats().waves).toBeLessThanOrEqual(4);
-  expect(failedH.stats().duplicates).toBe(0);
-  // nativeRequest fetched attempt jobs once per run and dependencyCI reused them on fallback.
-  expect(failedH.calls.filter((p) => p.includes("/jobs?"))).toHaveLength(3);
+  expect(failedH.stats().waves).toBeLessThanOrEqual(7);
+  expect(failedH.stats().duplicateContents).toBe(0);
+  // nativeRequest fetches attempt-pinned jobs and dependencyCI performs fresh latest-attempt reads.
+  expect(failedH.calls.filter((p) => p.includes("/attempts/1/jobs?"))).toHaveLength(3);
+  expect(
+    failedH.calls.filter((p) => /^actions\/runs\/\d+\/jobs\?per_page=100$/.test(p)),
+  ).toHaveLength(3);
 
   const blockedH = makeHarness({ W: 3, U: 2, S: 3, mode: "blocked" });
   const blockedDb = new Database(":memory:");
@@ -698,16 +705,16 @@ jobs:
       loopFallback(blockedDb, repo, pr, branch, sha, base),
     ),
   ).toBe("blocked");
-  expect(blockedH.stats().waves).toBeLessThanOrEqual(4);
-  expect(blockedH.stats().duplicates).toBe(0);
+  expect(blockedH.stats().waves).toBeLessThanOrEqual(6);
+  expect(blockedH.stats().duplicateContents).toBe(0);
 
-  // 2. Direct dependencyCI at the 12-workflow cap (W=12, U=2, S=3): <= 6 waves, 0 duplicates, maxActive <= 8
+  // 2. Direct dependencyCI at the 12-workflow cap (W=12, U=2, S=3): <= 6 waves, 0 duplicate contents, maxActive <= 8
   const capH = makeHarness({ W: 12, U: 2, S: 3, mode: "waiting" });
   const capGate = await dependencyCI(capH.api, { repo, pr, head: sha, base, branch });
   expect(capGate.state).toBe("waiting");
   if (capGate.state === "waiting") expect(capGate.pc?.custom).toHaveLength(12);
   expect(capH.stats().waves).toBeLessThanOrEqual(6);
-  expect(capH.stats().duplicates).toBe(0);
+  expect(capH.stats().duplicateContents).toBe(0);
   expect(capH.stats().maxActive).toBeLessThanOrEqual(8);
   expect(capH.stats().maxActive).toBeGreaterThan(1);
 
@@ -1074,4 +1081,180 @@ jobs:
       sha,
     ),
   ).toBe(false);
+});
+
+test("loopCI returns blocked when a failed workflow is rerun between reads", async () => {
+  const repo = "private-rerun-test";
+  const ownerRepo = `franprince/${repo}`;
+  const pr = 88;
+  const run = {
+    id: 500,
+    run_attempt: 1,
+    path: ".github/workflows/ci-0.yml",
+    event: "pull_request",
+    head_sha: sha,
+    head_branch: branch,
+    head_repository: { full_name: ownerRepo, private: true },
+    actor: { login: "franprince" },
+    status: "completed",
+    conclusion: "failure",
+    pull_requests: [{ number: pr, base: { ref: "develop", sha: base }, head: { sha } }],
+  };
+  const failedAttempt1Job = {
+    id: 1500,
+    name: "Verify 0",
+    run_id: 500,
+    run_attempt: 1,
+    head_sha: sha,
+    status: "completed",
+    conclusion: "failure",
+    runner_id: 42,
+    runner_name: "hosted",
+    labels: ["ubuntu-latest"],
+    steps: [
+      {
+        name: "Run tests",
+        conclusion: "failure",
+        started_at: "2026-12-24T00:00:00Z",
+        completed_at: "2026-12-24T00:00:10Z",
+      },
+    ],
+  };
+
+  // 1. Rerun happens between nativeRequest's attempt-1 jobs read and dependencyCI's latest jobs read.
+  const jobCalls: string[] = [];
+  const rerunBetweenJobsApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return {
+        total_count: 1,
+        workflows: [{ path: ".github/workflows/ci-0.yml", state: "active" }],
+      };
+    if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path === "actions/runs/500/attempts/1/jobs?per_page=100") {
+      jobCalls.push(path);
+      return { total_count: 1, jobs: [failedAttempt1Job] };
+    }
+    if (path === "actions/runs/500/jobs?per_page=100") {
+      jobCalls.push(path);
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            ...failedAttempt1Job,
+            id: 1501,
+            run_attempt: 2,
+            status: "in_progress",
+            conclusion: null,
+          },
+        ],
+      };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  const db1 = new Database(":memory:");
+  expect(
+    await loopCI(
+      rerunBetweenJobsApi,
+      repo,
+      pr,
+      sha,
+      base,
+      branch,
+      loopFallback(db1, repo, pr, branch, sha, base),
+    ),
+  ).toBe("blocked");
+  expect(jobCalls).toEqual([
+    "actions/runs/500/attempts/1/jobs?per_page=100",
+    "actions/runs/500/jobs?per_page=100",
+  ]);
+
+  // 2. Rerun happens between loopCI's initial runs read and dependencyCI's fresh runs read.
+  let runsReads = 0;
+  const rerunBetweenRunsApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return {
+        total_count: 1,
+        workflows: [{ path: ".github/workflows/ci-0.yml", state: "active" }],
+      };
+    if (path.startsWith("actions/runs?")) {
+      runsReads++;
+      return {
+        total_count: 1,
+        workflow_runs: [
+          runsReads === 1
+            ? run
+            : { ...run, run_attempt: 2, status: "in_progress", conclusion: null },
+        ],
+      };
+    }
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path === "actions/runs/500/attempts/1/jobs?per_page=100")
+      return { total_count: 1, jobs: [failedAttempt1Job] };
+    if (path === "actions/runs/500/jobs?per_page=100")
+      return { total_count: 1, jobs: [failedAttempt1Job] };
+    throw Error(`Unexpected path: ${path}`);
+  };
+  const db2 = new Database(":memory:");
+  expect(
+    await loopCI(
+      rerunBetweenRunsApi,
+      repo,
+      pr,
+      sha,
+      base,
+      branch,
+      loopFallback(db2, repo, pr, branch, sha, base),
+    ),
+  ).toBe("blocked");
+  expect(runsReads).toBe(2);
+
+  // 3. Workflow catalog changes between loopCI's initial catalog read and dependencyCI's fresh catalog read.
+  let catalogReads = 0;
+  const catalogChangeApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100") {
+      catalogReads++;
+      return {
+        total_count: 1,
+        workflows: [
+          {
+            path: ".github/workflows/ci-0.yml",
+            state: catalogReads === 1 ? "active" : "disabled_manually",
+          },
+        ],
+      };
+    }
+    if (path.startsWith("actions/runs?"))
+      return { total_count: 1, workflow_runs: [{ ...run, conclusion: "success" }] };
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path === "actions/runs/500/jobs?per_page=100")
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            ...failedAttempt1Job,
+            conclusion: "success",
+            steps: [{ name: "Run tests", conclusion: "success" }],
+          },
+        ],
+      };
+    throw Error(`Unexpected path: ${path}`);
+  };
+  catalogChangeApi.confirmGreen = async () => true;
+  const db3 = new Database(":memory:");
+  expect(
+    await loopCI(
+      catalogChangeApi,
+      repo,
+      pr,
+      sha,
+      base,
+      branch,
+      loopFallback(db3, repo, pr, branch, sha, base),
+    ),
+  ).toBe("blocked");
+  expect(catalogReads).toBe(2);
 });
