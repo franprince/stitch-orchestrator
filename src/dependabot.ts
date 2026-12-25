@@ -33,7 +33,7 @@ type Status =
   | "closed"
   | "merged";
 type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
-export type DependencyStatusItem = {
+type DependencyStatusItem = {
   repo: string;
   pr: number;
   branch: string;
@@ -42,7 +42,7 @@ export type DependencyStatusItem = {
   updated: number;
   busy?: boolean;
 };
-export type DependencyStatusSnapshot = {
+type DependencyStatusSnapshot = {
   active: DependencyStatusItem[];
   recent: DependencyStatusItem[];
   deferredRepos: string[];
