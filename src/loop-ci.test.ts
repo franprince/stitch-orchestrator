@@ -1,6 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { loopPullAPI } from "./github";
+import { dependencyCI } from "./dependency-ci";
+import { type LoopPullAPI, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
+import { loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
+import { nativeRequest } from "./native-ci";
 
 const token = process.env.GITHUB_TOKEN;
 afterEach(() => {
@@ -441,4 +445,398 @@ test("loopCI blocks Ignore unrelated label jobs", async () => {
     throw Error("Unexpected path " + path);
   };
   expect(await loopCI(api, "imported", 52, sha, base, branch)).toBe("blocked");
+});
+
+test("loopCI returns blocked when a failed workflow is rerun between reads", async () => {
+  const repo = "private-rerun-test";
+  const ownerRepo = `franprince/${repo}`;
+  const pr = 88;
+  const run = {
+    id: 500,
+    run_attempt: 1,
+    path: ".github/workflows/ci-0.yml",
+    event: "pull_request",
+    head_sha: sha,
+    head_branch: branch,
+    head_repository: { full_name: ownerRepo, private: true },
+    actor: { login: "franprince" },
+    status: "completed",
+    conclusion: "failure",
+    pull_requests: [{ number: pr, base: { ref: "develop", sha: base }, head: { sha } }],
+  };
+  const failedAttempt1Job = {
+    id: 1500,
+    name: "Verify 0",
+    run_id: 500,
+    run_attempt: 1,
+    head_sha: sha,
+    status: "completed",
+    conclusion: "failure",
+    runner_id: 42,
+    runner_name: "hosted",
+    labels: ["ubuntu-latest"],
+    steps: [
+      {
+        name: "Run tests",
+        conclusion: "failure",
+        started_at: "2026-12-24T00:00:00Z",
+        completed_at: "2026-12-24T00:00:10Z",
+      },
+    ],
+  };
+
+  // 1. Rerun happens between nativeRequest's attempt-1 jobs read and dependencyCI's latest jobs read.
+  const jobCalls: string[] = [];
+  const rerunBetweenJobsApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return {
+        total_count: 1,
+        workflows: [{ path: ".github/workflows/ci-0.yml", state: "active" }],
+      };
+    if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path === "actions/runs/500/attempts/1/jobs?per_page=100") {
+      jobCalls.push(path);
+      return { total_count: 1, jobs: [failedAttempt1Job] };
+    }
+    if (path === "actions/runs/500/jobs?per_page=100") {
+      jobCalls.push(path);
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            ...failedAttempt1Job,
+            id: 1501,
+            run_attempt: 2,
+            status: "in_progress",
+            conclusion: null,
+          },
+        ],
+      };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  const db1 = new Database(":memory:");
+  expect(
+    await loopCI(
+      rerunBetweenJobsApi,
+      repo,
+      pr,
+      sha,
+      base,
+      branch,
+      loopFallback(db1, repo, pr, branch, sha, base),
+    ),
+  ).toBe("blocked");
+  expect(jobCalls).toEqual([
+    "actions/runs/500/attempts/1/jobs?per_page=100",
+    "actions/runs/500/jobs?per_page=100",
+  ]);
+  expect(loopFallback(db1, repo, pr, branch, sha, base).previous).toBeUndefined();
+
+  // 1b. Rerun completes on attempt 2 between attempt-1 jobs read and latest jobs read.
+  const completedRerunJobCalls: string[] = [];
+  let completedRerunConfirmGreenCalls = 0;
+  const completedRerunBetweenJobsApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return {
+        total_count: 1,
+        workflows: [{ path: ".github/workflows/ci-0.yml", state: "active" }],
+      };
+    if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path === "actions/runs/500/attempts/1/jobs?per_page=100") {
+      completedRerunJobCalls.push(path);
+      return { total_count: 1, jobs: [failedAttempt1Job] };
+    }
+    if (path === "actions/runs/500/jobs?per_page=100") {
+      completedRerunJobCalls.push(path);
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            ...failedAttempt1Job,
+            id: 1502,
+            run_attempt: 2,
+            status: "completed",
+            conclusion: "success",
+            steps: [{ name: "Run tests", conclusion: "success" }],
+          },
+        ],
+      };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  completedRerunBetweenJobsApi.confirmGreen = async () => {
+    completedRerunConfirmGreenCalls++;
+    return true;
+  };
+  const db1b = new Database(":memory:");
+  expect(
+    await loopCI(
+      completedRerunBetweenJobsApi,
+      repo,
+      pr,
+      sha,
+      base,
+      branch,
+      loopFallback(db1b, repo, pr, branch, sha, base),
+    ),
+  ).toBe("blocked");
+  expect(completedRerunJobCalls).toEqual([
+    "actions/runs/500/attempts/1/jobs?per_page=100",
+    "actions/runs/500/jobs?per_page=100",
+  ]);
+  expect(completedRerunConfirmGreenCalls).toBe(0);
+
+  // 2. Rerun happens between loopCI's initial runs read and dependencyCI's fresh runs read.
+  let runsReads = 0;
+  let rerunJobsReads = 0;
+  const rerunBetweenRunsApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return {
+        total_count: 1,
+        workflows: [{ path: ".github/workflows/ci-0.yml", state: "active" }],
+      };
+    if (path.startsWith("actions/runs?")) {
+      runsReads++;
+      return {
+        total_count: 1,
+        workflow_runs: [
+          runsReads === 1
+            ? run
+            : { ...run, run_attempt: 2, status: "in_progress", conclusion: null },
+        ],
+      };
+    }
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path === "actions/runs/500/attempts/1/jobs?per_page=100") {
+      rerunJobsReads++;
+      return { total_count: 1, jobs: [failedAttempt1Job] };
+    }
+    if (path === "actions/runs/500/jobs?per_page=100") {
+      rerunJobsReads++;
+      return { total_count: 1, jobs: [failedAttempt1Job] };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  const db2 = new Database(":memory:");
+  expect(
+    await loopCI(
+      rerunBetweenRunsApi,
+      repo,
+      pr,
+      sha,
+      base,
+      branch,
+      loopFallback(db2, repo, pr, branch, sha, base),
+    ),
+  ).toBe("blocked");
+  expect(runsReads).toBe(2);
+  expect(rerunJobsReads).toBe(0);
+
+  // 3. Workflow catalog changes between loopCI's initial catalog read and dependencyCI's fresh catalog read.
+  let catalogReads = 0;
+  let catalogJobsReads = 0;
+  let confirmGreenCalls = 0;
+  const catalogChangeApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100") {
+      catalogReads++;
+      return {
+        total_count: 1,
+        workflows: [
+          {
+            path: ".github/workflows/ci-0.yml",
+            state: catalogReads === 1 ? "active" : "disabled_manually",
+          },
+        ],
+      };
+    }
+    if (path.startsWith("actions/runs?"))
+      return { total_count: 1, workflow_runs: [{ ...run, conclusion: "success" }] };
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path === "actions/runs/500/jobs?per_page=100") {
+      catalogJobsReads++;
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            ...failedAttempt1Job,
+            conclusion: "success",
+            steps: [{ name: "Run tests", conclusion: "success" }],
+          },
+        ],
+      };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  catalogChangeApi.confirmGreen = async () => {
+    confirmGreenCalls++;
+    return true;
+  };
+  const db3 = new Database(":memory:");
+  expect(
+    await loopCI(
+      catalogChangeApi,
+      repo,
+      pr,
+      sha,
+      base,
+      branch,
+      loopFallback(db3, repo, pr, branch, sha, base),
+    ),
+  ).toBe("blocked");
+  expect(catalogReads).toBe(2);
+  expect(catalogJobsReads).toBe(0);
+  expect(confirmGreenCalls).toBe(0);
+});
+
+test("CI gate control modules stay free of memoization and speculative concurrent rewrites", async () => {
+  // 1. Static scope guard across merge-enabling CI control modules.
+  const gateSources = {
+    "dependency-ci.ts": await Bun.file(new URL("./dependency-ci.ts", import.meta.url)).text(),
+    "native-ci.ts": await Bun.file(new URL("./native-ci.ts", import.meta.url)).text(),
+    "managed-ci.ts": await Bun.file(new URL("./managed-ci.ts", import.meta.url)).text(),
+  };
+  const forbiddenPatterns = [
+    /from\s+["']\.\/concurrency["']/,
+    /\b(mapWithConcurrency|createLimiter)\b/,
+    /\b(NativeCIMemo|createNativeCIMemo|PrefetchedCI|fetchRunJobs)\b/,
+    /\bPromise\.allSettled\b/,
+  ];
+  for (const [, source] of Object.entries(gateSources)) {
+    for (const pattern of forbiddenPatterns) {
+      expect(source).not.toMatch(pattern);
+    }
+  }
+  const nativeExports = Array.from(
+    gateSources["native-ci.ts"].matchAll(
+      /^export\s+(?:async\s+)?(?:function|const|let|var|type|interface|class)\s+(\w+)/gm,
+    ),
+    (match) => match[1],
+  ).sort();
+  expect(nativeExports).toEqual(["nativeRequest", "nativeResult", "pushOnly"]);
+
+  const loopCISource = await Bun.file(new URL("./loop-ci.ts", import.meta.url)).text();
+  expect(loopCISource).toContain(
+    "dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous)",
+  );
+
+  // 2. trustedCI must not speculatively read head when base fails trust validation.
+  const trustedCalls: string[] = [];
+  const untrustedBaseApi: LoopPullAPI = async (path: string) => {
+    trustedCalls.push(path);
+    if (path === `contents/${managedWorkflow}?ref=${base}`) {
+      return {
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from("name: untrusted\n").toString("base64"),
+        sha: "1".repeat(40),
+      };
+    }
+    throw Error(`Unexpected speculative read: ${path}`);
+  };
+  expect(await trustedCI(untrustedBaseApi, base, sha)).toBe(false);
+  expect(trustedCalls).toEqual([`contents/${managedWorkflow}?ref=${base}`]);
+
+  // 3. nativeRequest must stop before fetching later run jobs once an earlier run is not billing-refused.
+  const repo = "private-scope-test";
+  const ownerRepo = `franprince/${repo}`;
+  const pr = 91;
+  const makePrivateRun = (id: number, path: string) => ({
+    id,
+    run_attempt: 1,
+    path,
+    event: "pull_request",
+    head_sha: sha,
+    head_branch: branch,
+    head_repository: { full_name: ownerRepo, private: true },
+    actor: { login: "franprince" },
+    status: "completed",
+    conclusion: "failure",
+    pull_requests: [{ number: pr, base: { ref: "develop", sha: base }, head: { sha } }],
+  });
+  const nativeCalls: string[] = [];
+  const nativeShortCircuitApi: LoopPullAPI = async (path: string) => {
+    nativeCalls.push(path);
+    if (path === "actions/runs/601/attempts/1/jobs?per_page=100") {
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            id: 1601,
+            name: "Verify 1",
+            run_id: 601,
+            run_attempt: 1,
+            head_sha: sha,
+            status: "completed",
+            conclusion: "failure",
+            runner_id: 7,
+            runner_name: "hosted",
+            labels: ["ubuntu-latest"],
+          },
+        ],
+      };
+    }
+    throw Error(`Unexpected speculative read: ${path}`);
+  };
+  expect(
+    await nativeRequest(
+      nativeShortCircuitApi,
+      { repo, pr, head: sha, base, branch },
+      [
+        makePrivateRun(601, ".github/workflows/ci-1.yml"),
+        makePrivateRun(602, ".github/workflows/ci-2.yml"),
+      ],
+      new Map(),
+    ),
+  ).toBeUndefined();
+  expect(nativeCalls).toEqual(["actions/runs/601/attempts/1/jobs?per_page=100"]);
+
+  // 4. dependencyCI must stop reading later missing workflows once an earlier missing workflow blocks.
+  const missingReads: string[] = [];
+  const missingWorkflowShortCircuitApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100") {
+      return {
+        total_count: 3,
+        workflows: [
+          { path: ".github/workflows/ci.yml", state: "active" },
+          { path: ".github/workflows/missing-a.yml", state: "active" },
+          { path: ".github/workflows/missing-b.yml", state: "active" },
+        ],
+      };
+    }
+    if (path.startsWith("actions/runs?")) {
+      return {
+        total_count: 1,
+        workflow_runs: [
+          {
+            ...makePrivateRun(701, ".github/workflows/ci.yml"),
+            conclusion: "success",
+          },
+        ],
+      };
+    }
+    if (path.startsWith("contents/")) {
+      missingReads.push(path);
+      if (path === `contents/.github/workflows/missing-a.yml?ref=${base}`) {
+        return {
+          type: "file",
+          encoding: "base64",
+          content: Buffer.from("name: PR\non:\n  pull_request:\n").toString("base64"),
+          sha: "2".repeat(40),
+        };
+      }
+      throw Error(`Unexpected speculative read: ${path}`);
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  expect(
+    await dependencyCI(missingWorkflowShortCircuitApi, { repo, pr, head: sha, base, branch }),
+  ).toEqual({ state: "blocked" });
+  expect(missingReads).toEqual([`contents/.github/workflows/missing-a.yml?ref=${base}`]);
 });

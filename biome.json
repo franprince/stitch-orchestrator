@@ -336,6 +336,7 @@
           "processingStates",
           "releaseStates",
           "renderTurns",
+          "renderWaitSummary",
           "requestedProcessing",
           "resolutionAction",
           "reviewNode",

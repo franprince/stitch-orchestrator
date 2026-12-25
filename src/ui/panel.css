@@ -478,6 +478,42 @@ h1 {
   text-decoration: underline;
   text-underline-offset: 4px;
 }
+#overview-schedule {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 10px var(--board-pad);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 15px 15px;
+  background: var(--inset);
+  font-size: 12px;
+  color: var(--muted);
+}
+.schedule-summary {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.schedule-summary .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+#overview-next-release {
+  color: var(--text);
+  font-weight: 540;
+  overflow-wrap: anywhere;
+}
+#overview-releases-link {
+  color: var(--purple);
+  font-weight: 520;
+  white-space: nowrap;
+  gap: 5px;
+}
+#overview-releases-link .icon {
+  width: 14px;
+  height: 14px;
+}
 .integration-label {
   gap: 5px;
   color: var(--purple);
@@ -494,7 +530,7 @@ h1 {
     font-size: 11px;
     gap: 3px;
   }
-  .board-loops {
+  .board-loops:not(.board-na) {
     gap: 7px;
   }
   .goal-ring {
@@ -603,10 +639,20 @@ h1 {
   .board-loops {
     justify-self: end;
   }
+  .board-na.board-loops {
+    text-align: right;
+  }
   #summary,
   #summary > div {
     gap: 3px 12px;
     font-size: 12px;
+  }
+  #overview-schedule {
+    gap: 6px 12px;
+    padding-block: 10px;
+  }
+  #overview-releases-link {
+    min-height: 36px;
   }
   #global-limits {
     gap: 4px 8px;
