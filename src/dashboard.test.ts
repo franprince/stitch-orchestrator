@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Dashboard } from "./dashboard";
 import {
   batchDetailData,
@@ -6295,92 +6298,246 @@ function stripMaxWidthMediaBlocks(css: string): string {
   return out;
 }
 
-function findHeadlessBrowser(): string | null {
-  for (const bin of [
+const HEADLESS_BROWSER_TIMEOUT_MS = 20_000;
+const HEADLESS_BROWSER_TEST_TIMEOUT_MS = 35_000;
+
+function isCIEnvironment(env: Record<string, string | undefined> = process.env): boolean {
+  const raw = env.CI?.trim().toLowerCase();
+  return Boolean(raw && raw !== "false" && raw !== "0");
+}
+
+function findHeadlessBrowser(env: Record<string, string | undefined> = process.env): string | null {
+  const candidates = [
+    env.CHROME_BIN,
+    env.CHROMIUM_BIN,
     "/usr/bin/google-chrome",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
     "google-chrome",
     "chromium",
     "chromium-browser",
-  ]) {
-    const resolved = bin.startsWith("/") ? (Bun.file(bin).size > 0 ? bin : null) : Bun.which(bin);
+  ];
+  for (const bin of candidates) {
+    if (!bin) continue;
+    const resolved = bin.startsWith("/") ? (existsSync(bin) ? bin : null) : Bun.which(bin);
     if (resolved) return resolved;
   }
   return null;
 }
 
-test("desktop filter popover renders group headings, two-column PR grid, and pinned footer under constrained height", async () => {
-  const { send, login } = setup();
-  await login();
-  const html = await (await send("")).text();
-  expect(html).toContain(
-    '<div id="pr-filter">\n            <h3 class="filter-group-title">Pull request</h3>',
-  );
-  expect(html).toContain(
-    '<div id="review-filters">\n            <h3 class="filter-group-title">Revisión</h3>',
-  );
-
-  const filtersMatch = html.match(/<details\b[^>]*\bid="filters"[^>]*>[\s\S]*?<\/details>/);
-  expect(filtersMatch).not.toBeNull();
-  const filtersHtml = filtersMatch![0];
-  const bodyStart = filtersHtml.indexOf('<div class="filter-sheet-body">');
-  const footerStart = filtersHtml.indexOf('<div class="filter-sheet-footer">');
-  expect(bodyStart).toBeGreaterThan(-1);
-  expect(footerStart).toBeGreaterThan(bodyStart);
-  const bodyHtml = filtersHtml.slice(bodyStart, footerStart);
-  const footerHtml = filtersHtml.slice(footerStart);
-
-  for (const id of [
-    "stage",
-    "state",
-    "eligibility",
-    "review",
-    "base",
-    "level",
-    "model",
-    "verdict",
-  ]) {
-    expect(bodyHtml).toContain(`id="${id}"`);
+function resolveHeadlessBrowser(
+  env: Record<string, string | undefined> = process.env,
+  find: (e: Record<string, string | undefined>) => string | null = findHeadlessBrowser,
+): string | null {
+  const browser = find(env);
+  if (!browser && isCIEnvironment(env)) {
+    throw new Error(
+      "Headless Chromium/Chrome is required in CI to verify desktop filter popover layout",
+    );
   }
-  expect(bodyHtml).not.toContain('id="reset"');
-  expect(footerHtml).toContain('id="reset"');
-  expect(footerHtml).toContain('id="filters-apply"');
+  return browser;
+}
 
-  const css = uiText("panel.css");
-  // Strip @media (max-width: ...) blocks so mobile bottom-sheet rules cannot satisfy desktop checks.
-  const desktopCss = stripMaxWidthMediaBlocks(css);
+async function runHeadlessBrowser(options: {
+  browser: string;
+  url?: string;
+  timeoutMs?: number;
+  buildArgs?: (userDataDir: string) => string[];
+  onSpawn?: (pid: number) => void;
+}): Promise<{
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  userDataDir: string;
+  pid: number;
+}> {
+  const timeoutMs = options.timeoutMs ?? HEADLESS_BROWSER_TIMEOUT_MS;
+  const userDataDir = mkdtempSync(join(tmpdir(), "stitch-chrome-"));
+  const args = options.buildArgs
+    ? options.buildArgs(userDataDir)
+    : [
+        "--headless",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--no-proxy-server",
+        `--user-data-dir=${userDataDir}`,
+        "--window-size=1280,620",
+        "--dump-dom",
+        options.url!,
+      ];
 
-  const popoverRule = desktopCss.match(/(?:^|\n)#filters \.popover\s*\{([^}]*)\}/);
-  expect(popoverRule).not.toBeNull();
-  expect(popoverRule?.[1]).toMatch(/display:\s*flex;/);
-  expect(popoverRule?.[1]).toMatch(/flex-direction:\s*column;/);
-  expect(popoverRule?.[1]).toMatch(/max-height:\s*[^;]+;/);
-  expect(popoverRule?.[1]).toMatch(/overflow:\s*hidden;/);
-  expect(popoverRule?.[1]).not.toMatch(/overflow-y:\s*(?:auto|scroll);/);
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
 
-  const bodyRule = desktopCss.match(/(?:^|\n)\.filter-sheet-body\s*\{([^}]*)\}/);
-  expect(bodyRule).not.toBeNull();
-  expect(bodyRule?.[1]).toMatch(/flex:\s*1\s+1\s+auto;/);
-  expect(bodyRule?.[1]).toMatch(/min-height:\s*0;/);
-  expect(bodyRule?.[1]).toMatch(/overflow-y:\s*auto;/);
-  expect(bodyRule?.[1]).toMatch(/scrollbar-width:\s*thin;/);
+  try {
+    proc = Bun.spawn([options.browser, ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    options.onSpawn?.(proc.pid);
+    const stdoutPromise = new Response(proc.stdout).text();
+    const stderrPromise = new Response(proc.stderr).text();
 
-  const footerRule = desktopCss.match(/(?:^|\n)\.filter-sheet-footer\s*\{([^}]*)\}/);
-  expect(footerRule).not.toBeNull();
-  expect(footerRule?.[1]).toMatch(/flex:\s*(?:none|0\s+0\s+auto);/);
-  expect(footerRule?.[1]).toMatch(/border-top:\s*1px solid var\(--border\);/);
-  expect(footerRule?.[1]).toMatch(/background:\s*var\(--panel\);/);
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc?.kill("SIGKILL");
+      } catch {}
+    }, timeoutMs);
 
-  expect(desktopCss).toContain("#filters .popover:has(#pr-filter:not([hidden]))");
-  expect(desktopCss).toContain("grid-template-columns: repeat(2, minmax(0, 1fr))");
-  expect(desktopCss).toContain(".filter-group-title");
+    const [stdout, stderr, exitCode] = await Promise.all([
+      stdoutPromise,
+      stderrPromise,
+      proc.exited,
+    ]);
 
-  // Real browser layout check: under constrained desktop height, .filter-sheet-body scrolls
-  // while .filter-sheet-footer and #reset stay pinned and visible inside #filters-sheet.
-  const browser = findHeadlessBrowser();
-  if (browser) {
-    const fixtureHtml = `<!doctype html>
+    if (timedOut) {
+      throw new Error(
+        `Headless browser timed out after ${timeoutMs}ms${stderr ? `: ${stderr.slice(0, 500)}` : ""}`,
+      );
+    }
+    return { stdout, stderr, exitCode, userDataDir, pid: proc.pid };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (proc) {
+      if (proc.exitCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }
+      await proc.exited.catch(() => {});
+    }
+    rmSync(userDataDir, { recursive: true, force: true });
+  }
+}
+
+test("headless browser test runner enforces CI availability, drains stderr, cleans temp profiles, and kills timed-out processes", async () => {
+  expect(() => resolveHeadlessBrowser({ CI: "true" }, () => null)).toThrow(/required in CI/i);
+  expect(() => resolveHeadlessBrowser({ CI: "1" }, () => null)).toThrow(/required in CI/i);
+  expect(resolveHeadlessBrowser({ CI: "" }, () => null)).toBeNull();
+  expect(resolveHeadlessBrowser({ CI: "false" }, () => null)).toBeNull();
+  expect(resolveHeadlessBrowser({ CI: "true" }, () => "/usr/bin/google-chrome")).toBe(
+    "/usr/bin/google-chrome",
+  );
+  expect(HEADLESS_BROWSER_TEST_TIMEOUT_MS).toBeGreaterThan(HEADLESS_BROWSER_TIMEOUT_MS);
+
+  // Draining >128KB of stderr must not deadlock, and the isolated temp profile must be deleted.
+  const heavyStderr = await runHeadlessBrowser({
+    browser: process.execPath,
+    timeoutMs: 5_000,
+    buildArgs: (dir) => [
+      "-e",
+      `process.stderr.write("x".repeat(200_000)); process.stdout.write(${JSON.stringify(dir)});`,
+    ],
+  });
+  expect(heavyStderr.exitCode).toBe(0);
+  expect(heavyStderr.stderr.length).toBe(200_000);
+  expect(heavyStderr.stdout).toBe(heavyStderr.userDataDir);
+  expect(existsSync(heavyStderr.userDataDir)).toBeFalse();
+
+  // A hanging process must be killed on timeout (no orphan process) and its temp profile deleted.
+  let observedDir = "";
+  let spawnedPid = 0;
+  await expect(
+    runHeadlessBrowser({
+      browser: process.execPath,
+      timeoutMs: 250,
+      onSpawn: (pid) => {
+        spawnedPid = pid;
+      },
+      buildArgs: (dir) => {
+        observedDir = dir;
+        return ["-e", "setTimeout(() => {}, 30_000);"];
+      },
+    }),
+  ).rejects.toThrow(/timed out after 250ms/i);
+  expect(observedDir).not.toBe("");
+  expect(existsSync(observedDir)).toBeFalse();
+  expect(spawnedPid).toBeGreaterThan(0);
+  expect(() => process.kill(spawnedPid, 0)).toThrow();
+}, 15_000);
+
+test(
+  "desktop filter popover renders group headings, two-column PR grid, and pinned footer under constrained height",
+  async () => {
+    const { send, login } = setup();
+    await login();
+    const html = await (await send("")).text();
+    expect(html).toContain(
+      '<div id="pr-filter">\n            <h3 class="filter-group-title">Pull request</h3>',
+    );
+    expect(html).toContain(
+      '<div id="review-filters">\n            <h3 class="filter-group-title">Revisión</h3>',
+    );
+
+    const filtersMatch = html.match(/<details\b[^>]*\bid="filters"[^>]*>[\s\S]*?<\/details>/);
+    expect(filtersMatch).not.toBeNull();
+    const filtersHtml = filtersMatch![0];
+    const bodyStart = filtersHtml.indexOf('<div class="filter-sheet-body">');
+    const footerStart = filtersHtml.indexOf('<div class="filter-sheet-footer">');
+    expect(bodyStart).toBeGreaterThan(-1);
+    expect(footerStart).toBeGreaterThan(bodyStart);
+    const bodyHtml = filtersHtml.slice(bodyStart, footerStart);
+    const footerHtml = filtersHtml.slice(footerStart);
+
+    for (const id of [
+      "stage",
+      "state",
+      "eligibility",
+      "review",
+      "base",
+      "level",
+      "model",
+      "verdict",
+    ]) {
+      expect(bodyHtml).toContain(`id="${id}"`);
+    }
+    expect(bodyHtml).not.toContain('id="reset"');
+    expect(footerHtml).toContain('id="reset"');
+    expect(footerHtml).toContain('id="filters-apply"');
+
+    const css = uiText("panel.css");
+    // Strip @media (max-width: ...) blocks so mobile bottom-sheet rules cannot satisfy desktop checks.
+    const desktopCss = stripMaxWidthMediaBlocks(css);
+
+    const popoverRule = desktopCss.match(/(?:^|\n)#filters \.popover\s*\{([^}]*)\}/);
+    expect(popoverRule).not.toBeNull();
+    expect(popoverRule?.[1]).toMatch(/display:\s*flex;/);
+    expect(popoverRule?.[1]).toMatch(/flex-direction:\s*column;/);
+    expect(popoverRule?.[1]).toMatch(/max-height:\s*[^;]+;/);
+    expect(popoverRule?.[1]).toMatch(/overflow:\s*hidden;/);
+    expect(popoverRule?.[1]).not.toMatch(/overflow-y:\s*(?:auto|scroll);/);
+
+    const bodyRule = desktopCss.match(/(?:^|\n)\.filter-sheet-body\s*\{([^}]*)\}/);
+    expect(bodyRule).not.toBeNull();
+    expect(bodyRule?.[1]).toMatch(/flex:\s*1\s+1\s+auto;/);
+    expect(bodyRule?.[1]).toMatch(/min-height:\s*0;/);
+    expect(bodyRule?.[1]).toMatch(/overflow-y:\s*auto;/);
+    expect(bodyRule?.[1]).toMatch(/scrollbar-width:\s*thin;/);
+
+    const footerRule = desktopCss.match(/(?:^|\n)\.filter-sheet-footer\s*\{([^}]*)\}/);
+    expect(footerRule).not.toBeNull();
+    expect(footerRule?.[1]).toMatch(/flex:\s*(?:none|0\s+0\s+auto);/);
+    expect(footerRule?.[1]).toMatch(/border-top:\s*1px solid var\(--border\);/);
+    expect(footerRule?.[1]).toMatch(/background:\s*var\(--panel\);/);
+
+    expect(desktopCss).toContain("#filters .popover:has(#pr-filter:not([hidden]))");
+    expect(desktopCss).toContain("grid-template-columns: repeat(2, minmax(0, 1fr))");
+    expect(desktopCss).toContain(".filter-group-title");
+
+    // Real browser layout check: under constrained desktop height, .filter-sheet-body scrolls
+    // while .filter-sheet-footer and #reset stay pinned and visible inside #filters-sheet.
+    // In CI, a missing browser fails the test rather than silently skipping this check.
+    const browser = resolveHeadlessBrowser();
+    if (browser) {
+      const fixtureHtml = `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8">
@@ -6442,65 +6599,63 @@ test("desktop filter popover renders group headings, two-column PR grid, and pin
   </script>
 </body>
 </html>`;
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch() {
-        return new Response(fixtureHtml, {
-          headers: { "content-type": "text/html; charset=utf-8" },
-        });
-      },
-    });
-    try {
-      const proc = Bun.spawn(
-        [
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch() {
+          return new Response(fixtureHtml, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        },
+      });
+      try {
+        const { stdout, stderr, exitCode, userDataDir } = await runHeadlessBrowser({
           browser,
-          "--headless",
-          "--no-sandbox",
-          "--disable-gpu",
-          "--no-proxy-server",
-          "--window-size=1280,620",
-          "--dump-dom",
-          `http://127.0.0.1:${server.port}/`,
-        ],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-      expect(exitCode).toBe(0);
-      const reportMatch = stdout.match(/<pre id="layout-report">([\s\S]*?)<\/pre>/);
-      expect(reportMatch).not.toBeNull();
-      const report = JSON.parse(reportMatch![1].replaceAll("&quot;", '"'));
+          url: `http://127.0.0.1:${server.port}/`,
+          timeoutMs: HEADLESS_BROWSER_TIMEOUT_MS,
+        });
+        expect(existsSync(userDataDir)).toBeFalse();
+        if (exitCode !== 0) {
+          throw new Error(`Headless browser exited with code ${exitCode}: ${stderr.slice(0, 500)}`);
+        }
+        const reportMatch = stdout.match(/<pre id="layout-report">([\s\S]*?)<\/pre>/);
+        expect(reportMatch).not.toBeNull();
+        const report = JSON.parse(reportMatch![1].replaceAll("&quot;", '"'));
 
-      // Outer popover stays non-scrolling; body absorbs vertical overflow and scrolls.
-      expect(report.sheetMetrics.overflowY).toBe("hidden");
-      expect(report.sheetMetrics.scrollHeight).toBeLessThanOrEqual(
-        report.sheetMetrics.clientHeight + 1,
-      );
-      expect(report.bodyMetricsBefore.overflowY).toBe("auto");
-      expect(report.bodyMetricsBefore.scrollHeight).toBeGreaterThan(
-        report.bodyMetricsBefore.clientHeight,
-      );
-      expect(report.bodyScrollTopAfter).toBeGreaterThan(0);
+        // Outer popover stays non-scrolling; body absorbs vertical overflow and scrolls.
+        expect(report.sheetMetrics.overflowY).toBe("hidden");
+        expect(report.sheetMetrics.scrollHeight).toBeLessThanOrEqual(
+          report.sheetMetrics.clientHeight + 1,
+        );
+        expect(report.bodyMetricsBefore.overflowY).toBe("auto");
+        expect(report.bodyMetricsBefore.scrollHeight).toBeGreaterThan(
+          report.bodyMetricsBefore.clientHeight,
+        );
+        expect(report.bodyScrollTopAfter).toBeGreaterThan(0);
 
-      // Footer and #reset remain visible inside #filters-sheet and stay pinned while body scrolls.
-      expect(report.footerBefore.height).toBeGreaterThan(0);
-      expect(report.resetBefore.height).toBeGreaterThan(0);
-      expect(report.bodyBefore.bottom).toBeLessThanOrEqual(report.footerBefore.top + 1);
-      expect(report.footerBefore.top).toBeGreaterThanOrEqual(report.sheetBefore.top - 1);
-      expect(report.footerBefore.bottom).toBeLessThanOrEqual(report.sheetBefore.bottom + 1);
-      expect(report.resetBefore.top).toBeGreaterThanOrEqual(report.sheetBefore.top - 1);
-      expect(report.resetBefore.bottom).toBeLessThanOrEqual(report.sheetBefore.bottom + 1);
-      expect(Math.abs(report.footerAfter.top - report.footerBefore.top)).toBeLessThanOrEqual(1);
-      expect(Math.abs(report.footerAfter.bottom - report.footerBefore.bottom)).toBeLessThanOrEqual(
-        1,
-      );
-      expect(Math.abs(report.resetAfter.top - report.resetBefore.top)).toBeLessThanOrEqual(1);
-      expect(Math.abs(report.resetAfter.bottom - report.resetBefore.bottom)).toBeLessThanOrEqual(1);
-    } finally {
-      server.stop(true);
+        // Footer and #reset remain visible inside #filters-sheet and stay pinned while body scrolls.
+        expect(report.footerBefore.height).toBeGreaterThan(0);
+        expect(report.resetBefore.height).toBeGreaterThan(0);
+        expect(report.bodyBefore.bottom).toBeLessThanOrEqual(report.footerBefore.top + 1);
+        expect(report.footerBefore.top).toBeGreaterThanOrEqual(report.sheetBefore.top - 1);
+        expect(report.footerBefore.bottom).toBeLessThanOrEqual(report.sheetBefore.bottom + 1);
+        expect(report.resetBefore.top).toBeGreaterThanOrEqual(report.sheetBefore.top - 1);
+        expect(report.resetBefore.bottom).toBeLessThanOrEqual(report.sheetBefore.bottom + 1);
+        expect(Math.abs(report.footerAfter.top - report.footerBefore.top)).toBeLessThanOrEqual(1);
+        expect(
+          Math.abs(report.footerAfter.bottom - report.footerBefore.bottom),
+        ).toBeLessThanOrEqual(1);
+        expect(Math.abs(report.resetAfter.top - report.resetBefore.top)).toBeLessThanOrEqual(1);
+        expect(Math.abs(report.resetAfter.bottom - report.resetBefore.bottom)).toBeLessThanOrEqual(
+          1,
+        );
+      } finally {
+        server.stop(true);
+      }
     }
-  }
-});
+  },
+  HEADLESS_BROWSER_TEST_TIMEOUT_MS,
+);
 
 test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
   const initial = sampleSnapshot();
