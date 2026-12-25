@@ -3,12 +3,54 @@ import { checks, matchesRunPR, workflows } from "./ci-config";
 
 export { matchesRunPR } from "./ci-config";
 
-import type { API } from "./github";
+import { type API, GitHubError, githubRetryAt } from "./github";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { fullName, type Repo } from "./queue";
 import type { Patch } from "./review-patch";
 
 export { checks, workflows };
+
+// Only defer read failures. A lost write response may already have started
+// a run or a remote session and must keep its own durable reservation.
+export class CIReadUnavailable extends Error {}
+
+function transientRead(path: string, error: unknown) {
+  // After Actions exhausts the shared quota even the next base lookup
+  // can be refused locally, before the worker gets back to Actions.
+  if (
+    error instanceof GitHubError &&
+    (error.status === 429 || (error.status === 403 && githubRetryAt() > 0))
+  )
+    return true;
+  if (
+    !/^(actions\/|commits\/[a-f0-9]{40}\/check-runs\?|contents\/\.github\/workflows\/)/.test(path)
+  )
+    return false;
+  if (error instanceof GitHubError) return error.status === 408 || error.status >= 500;
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === "TimeoutError" ||
+    ("code" in error &&
+      ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENOTFOUND"].includes(
+        String(error.code),
+      ))
+  );
+}
+
+export function batchCIReads(api: API): API {
+  return async (path, method, body) => {
+    try {
+      return await api(path, method, body);
+    } catch (error) {
+      if ((!method || method === "GET") && transientRead(path, error))
+        throw new CIReadUnavailable("GitHub CI temporalmente no disponible", { cause: error });
+      throw error;
+    }
+  };
+}
+
+const attemptJobs = (id: number, attempt: number) =>
+  "actions/runs/" + id + "/attempts/" + attempt + "/jobs?per_page=100";
 
 export async function missingJobs(
   api: API,
@@ -39,7 +81,8 @@ export async function failingJobs(
       .filter((j: any) => conclusions.includes(j.conclusion))
       .map((j: any) => j.name)
       .filter((n: unknown): n is string => typeof n === "string" && n.length > 0);
-  } catch {
+  } catch (error) {
+    if (error instanceof CIReadUnavailable) throw error;
     return [];
   }
 }
@@ -57,7 +100,68 @@ export function isOpenDevelopPR(p: any, repo: string, pr: number | undefined): b
   );
 }
 
+export const interruptedCI = (conclusion: string) =>
+  ["cancelled", "timed_out", "startup_failure"].includes(conclusion);
+
+// A cancellation may hide a failed job. Only treat an interrupted attempt
+// as recoverable if GitHub reports no test failure, including in its steps.
+export async function interruptedAttempt(api: API, run: any) {
+  if (
+    run.status !== "completed" ||
+    !interruptedCI(run.conclusion) ||
+    !Number.isSafeInteger(run.id) ||
+    run.id < 1 ||
+    !Number.isSafeInteger(run.run_attempt) ||
+    run.run_attempt < 1
+  )
+    return false;
+  const result = await api(attemptJobs(run.id, run.run_attempt));
+  return (
+    Array.isArray(result?.jobs) &&
+    result.jobs.length === result.total_count &&
+    result.jobs.every(
+      (job: any) =>
+        job?.run_id === run.id &&
+        job.run_attempt === run.run_attempt &&
+        job.head_sha === run.head_sha &&
+        job.status === "completed" &&
+        (interruptedCI(job.conclusion) ||
+          job.conclusion === "success" ||
+          job.conclusion === "skipped") &&
+        Array.isArray(job.steps) &&
+        job.steps.every(
+          (step: any) =>
+            interruptedCI(step?.conclusion) ||
+            ["success", "skipped", "neutral"].includes(step?.conclusion),
+        ) &&
+        !job.labels?.some((label: string) => label.startsWith("stitch-pc-")),
+    )
+  );
+}
+
+function executedJob(job: {
+  status: string;
+  runner_id: number;
+  steps?: { name: string; conclusion: string }[];
+}) {
+  return (
+    job.status === "completed" &&
+    job.runner_id > 0 &&
+    Array.isArray(job.steps) &&
+    !job.steps.some((step) => step?.conclusion === "failure") &&
+    job.steps.some(
+      (step) =>
+        step?.conclusion === "success" &&
+        typeof step.name === "string" &&
+        step.name &&
+        !["Set up job", "Complete job"].includes(step.name) &&
+        !step.name.startsWith("Post "),
+    )
+  );
+}
+
 export type GateResult = {
+  interrupted?: boolean;
   state: "waiting" | "green" | "failed" | "blocked";
   detail?: string;
   pc?: PCRequest;
@@ -226,8 +330,8 @@ async function obsoletePC(api: API, repo: Repo, pr: number, run: any, previous?:
   );
 }
 
-// Before requesting CI, a hosted job that never started is not evidence
-// of a broken patch. Its run ID is only a cursor. The reviewed candidate
+// An interrupted or unstarted source run cannot establish a code defect
+// on its own. Its run ID is only a cursor. The reviewed candidate
 // still needs new checks, and only the PC can confirm billing and dispatch.
 async function retryableSourceRun(
   api: API,
@@ -240,7 +344,8 @@ async function retryableSourceRun(
   // newer failure just because it happens to be on the same commit.
   if (previous) return obsoletePC(api, repo, pr, run, previous);
   if (
-    run.conclusion !== "failure" ||
+    (run.conclusion !== "failure" && !interruptedCI(run.conclusion)) ||
+    run.head_repository?.full_name !== fullName(repo) ||
     !run.head_branch?.startsWith("stitch/") ||
     run.actor?.login !== fullName(repo).split("/")[0] ||
     !run.pull_requests?.some(
@@ -252,6 +357,7 @@ async function retryableSourceRun(
     )
   )
     return false;
+  if (interruptedCI(run.conclusion)) return interruptedAttempt(api, run);
   return !!(await unstarted(api, repo, run.head_sha, run));
 }
 
@@ -302,7 +408,7 @@ export async function actionsGate(
   } & (
       | { pr: number; base: string; original?: undefined }
       | {
-          original: { pr: number; base: string; after: number };
+          original: { pr: number; base: string; after: number; retry?: boolean };
           pr?: undefined;
           base?: undefined;
         }
@@ -348,43 +454,47 @@ export async function actionsGate(
       return { state: "waiting", runUrl };
     if (pc && run.id === pc.run && run.run_attempt === pc.attempt && run.conclusion === "failure")
       return { state: "waiting", runUrl, pc };
-    if (run.conclusion === "success") {
-      const { jobs, total_count } = await api(
-        "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-      );
-      if (
-        !Array.isArray(jobs) ||
-        total_count !== jobs.length ||
-        !checks[x.repo]?.length ||
-        (pc &&
-          (run.id <= pc.run ||
-            run.run_attempt !== 1 ||
-            run.actor?.login !== fullName(x.repo).split("/")[0] ||
-            run.head_repository?.private !== true ||
-            jobs.length !== checks[x.repo].length)) ||
-        !checks[x.repo].every((name) => {
-          const found = jobs.filter((j: any) => j.name === name);
-          return (
-            found.length === 1 &&
-            found[0].run_id === run.id &&
-            found[0].run_attempt === run.run_attempt &&
-            found[0].head_sha === x.sha &&
-            (!pc ||
-              (found[0].labels?.length === 1 &&
-                found[0].labels[0] === "stitch-pc-" + run.id &&
-                found[0].runner_id > 0 &&
-                found[0].steps?.length > 0)) &&
-            found[0].conclusion === "success"
-          );
-        })
-      )
-        return {
-          state: "blocked",
-          runUrl,
-          detail: "Faltan checks exitosos para el nuevo commit y la base de la release.",
-        };
-      return { state: "green", runUrl };
-    }
+  }
+  if ((x.fresh || x.original?.retry) && run.conclusion === "success") {
+    const pc = x.fresh?.pc;
+    if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1)
+      return { state: "blocked", runUrl, detail: "No se pudo verificar el intento de CI." };
+    const { jobs, total_count } = await api(attemptJobs(run.id, run.run_attempt));
+    if (
+      !Array.isArray(jobs) ||
+      total_count !== jobs.length ||
+      !checks[x.repo]?.length ||
+      (pc &&
+        (run.id <= pc.run ||
+          run.run_attempt !== 1 ||
+          run.actor?.login !== fullName(x.repo).split("/")[0] ||
+          run.head_repository?.private !== true ||
+          jobs.length !== checks[x.repo].length)) ||
+      !checks[x.repo].every((name) => {
+        const found = jobs.filter((j: any) => j?.name === name);
+        return (
+          found.length === 1 &&
+          found[0].run_id === run.id &&
+          found[0].run_attempt === run.run_attempt &&
+          found[0].head_sha === x.sha &&
+          (!x.original?.retry || executedJob(found[0])) &&
+          (!pc ||
+            (found[0].labels?.length === 1 &&
+              found[0].labels[0] === "stitch-pc-" + run.id &&
+              found[0].runner_id > 0 &&
+              found[0].steps?.length > 0)) &&
+          found[0].conclusion === "success"
+        );
+      })
+    )
+      return {
+        state: "blocked",
+        runUrl,
+        detail: x.original?.retry
+          ? "Faltan checks ejecutados con éxito en el nuevo intento de CI."
+          : "Faltan checks exitosos para el nuevo commit y la base de la release.",
+      };
+    return { state: "green", runUrl };
   }
   if (run.conclusion === "failure") {
     const pc = x.base === "main" && (await unstarted(api, x.repo, x.sha!, run));
@@ -418,6 +528,7 @@ export async function actionsGate(
   if (run.conclusion !== "success")
     return {
       state: "blocked",
+      ...(interruptedCI(run.conclusion) && { interrupted: true }),
       detail: `El workflow ${workflow} terminó con estado ${run.conclusion || "desconocido"}.`,
       runUrl,
     };

@@ -1,0 +1,114 @@
+import { expect, test } from "bun:test";
+import { Dashboard } from "./dashboard";
+import { dashboardUI } from "./dashboard-ui";
+import { GitHubLogin } from "./oauth";
+import { Queue } from "./queue";
+import { Releases } from "./releases";
+import { Worker } from "./worker";
+
+const origin = "http://worker:3180";
+const session = "a".repeat(64);
+const token = "b".repeat(64);
+const cookie = "__Host-stitch=" + session;
+const request = (path = "/dashboard", method = "GET") =>
+  new Request("https://stitch.franprince.dev" + path, {
+    method,
+    headers: {
+      cookie: "other=test; " + cookie + "; __Host-stitch-oauth=unused",
+      "x-forwarded-host": "untrusted.example",
+    },
+  });
+
+test("standalone UI uses only the worker session and matches the authenticated page", async () => {
+  const worker = new Worker(new Queue());
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    [],
+    [],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  panel.sessions.set(session, { csrf: token, expires: Date.now() + 60_000 });
+  const render = dashboardUI(origin, async (url, options) => {
+    expect(url.href).toBe(origin + "/dashboard/data");
+    expect(options.redirect).toBe("error");
+    expect(options.headers).toEqual({ cookie, accept: "application/json" });
+    return panel.handle(new Request(url, options));
+  });
+  const response = await render(request("/dashboard?repo=ignored"));
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
+  expect(response.headers.get("referrer-policy")).toBe("same-origin");
+  expect(response.headers.has("set-cookie")).toBeFalse();
+  const html = await response.text();
+  const nonce = html.match(/<script nonce="([a-f0-9]+)"/)?.[1];
+  expect(response.headers.get("content-security-policy")).toContain("'nonce-" + nonce + "'");
+  expect(html).toContain('name="csrf" value="' + token + '"');
+  const direct = await (await panel.handle(request())).text();
+  expect(direct).not.toContain('nonce="' + nonce + '"');
+  const normalize = (s: string) => s.replace(/nonce="[a-f0-9]+"/, 'nonce=""');
+  expect(normalize(html) === normalize(direct)).toBeTrue();
+  panel.sessions.clear();
+  const expired = await (await render(request())).text();
+  expect(expired).toContain("/dashboard/login");
+  expect(expired).not.toContain(token);
+});
+
+test("UI owns no API, action, OAuth or worker health routes", async () => {
+  let calls = 0;
+  const render = dashboardUI(origin, async () => {
+    calls++;
+    throw Error("unexpected");
+  });
+  for (const path of [
+    "/",
+    "/dashboard/data",
+    "/dashboard/callback",
+    "/dashboard/login",
+    "/dashboard/prs",
+  ])
+    expect((await render(request(path))).status).toBe(404);
+  expect((await render(request("/dashboard/logout", "POST"))).status).toBe(405);
+  expect(await (await render(new Request(origin + "/dashboard"))).text()).toContain(
+    "/dashboard/login",
+  );
+  expect(calls).toBe(0);
+});
+
+test("UI health requires a reachable worker that enforces login without forwarding cookies", async () => {
+  for (const status of [401, 200, 503]) {
+    const render = dashboardUI(origin, async (url, options) => {
+      expect(url.pathname).toBe("/dashboard/data");
+      expect(options.headers).toBeUndefined();
+      return new Response(null, { status });
+    });
+    const response = await render(request("/health"));
+    expect(response.status).toBe(status === 401 ? 200 : 503);
+  }
+});
+
+test("invalid origins, missing snapshots and unsafe form values fail closed", async () => {
+  for (const bad of ["file:///tmp", "https://a:b@example.org", "http://worker/unexpected"])
+    expect(() => dashboardUI(bad)).toThrow();
+  for (const read of [
+    async () => {
+      throw Error("private detail");
+    },
+    async () => new Response("private detail", { status: 503 }),
+    async () => new Response("private detail"),
+    async () => Response.json({ csrf: token }),
+    async () =>
+      Response.json({
+        csrf: '"><script>private detail</script>',
+        prRepos: [],
+        rows: [],
+        currentBatches: [],
+        worker: {},
+        quota: {},
+      }),
+  ]) {
+    const response = await dashboardUI(origin, read)(request());
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toContain("private detail");
+  }
+});

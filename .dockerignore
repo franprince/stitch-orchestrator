@@ -9,3 +9,4 @@ src/*.test.ts
 !Dockerfile
 !package.json
 !bun.lock
+!Dockerfile.ui
