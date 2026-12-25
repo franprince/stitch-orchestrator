@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { collect, type Pull, Queue } from "./queue";
+import { collect, openDatabase, type Pull, Queue, SQLITE_BUSY_TIMEOUT_MS } from "./queue";
 import { dispatch, fireRoutine } from "./routine";
 
 const repo = "nihongo-renshuu";
@@ -533,4 +533,36 @@ test("claim enforces configurable global concurrency cap across repos using cove
   expect(q.inFlightCount()).toBe(1);
   q.claim(repo, 2, sha2, 2);
   expect(q.inFlightCount()).toBe(2);
+});
+
+test("openDatabase configures busy_timeout for memory, readwrite, and readonly connections", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-busy-timeout-"));
+  const dbPath = join(dir, "queue.sqlite");
+  try {
+    const memory = openDatabase(":memory:");
+    expect(memory.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout).toBe(
+      SQLITE_BUSY_TIMEOUT_MS,
+    );
+    memory.close();
+
+    const seed = new Queue(dbPath);
+    expect(seed.db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout).toBe(
+      SQLITE_BUSY_TIMEOUT_MS,
+    );
+    seed.db.close();
+
+    const readwrite = openDatabase(dbPath, { readwrite: true, create: false });
+    expect(readwrite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout).toBe(
+      SQLITE_BUSY_TIMEOUT_MS,
+    );
+    readwrite.close();
+
+    const readonly = openDatabase(dbPath, { readonly: true });
+    expect(readonly.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout).toBe(
+      SQLITE_BUSY_TIMEOUT_MS,
+    );
+    readonly.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

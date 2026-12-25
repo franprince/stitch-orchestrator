@@ -377,6 +377,7 @@ export class Worker {
   private running?: Promise<void>;
   private localReviews = new Map<string, Promise<void>>();
   onWake?: () => void;
+  onBackground?: (job: Promise<unknown>) => void;
   loopAdmission?: (repo: Repo, num: number, sha: string, base: string) => boolean;
   loopTargets?: (repo: Repo, conflictRepair?: { num: number; sha: string }) => ReviewRequest[];
 
@@ -575,6 +576,7 @@ export class Worker {
       () => this.onWake?.(),
       (repo, item) =>
         !!this.loopTargets?.(repo).some((r) => r.num === item.pr && r.sha === item.head_sha),
+      (job) => this.onBackground?.(job),
     );
     this.selectors = new ReviewSelectors(q.db, env);
     this.conflictModels = new ConflictModels(env, request, (repo) =>
@@ -2003,6 +2005,7 @@ export class Worker {
       }
     })();
     this.localReviews.set(b.id, job);
+    this.onBackground?.(job);
   }
 
   private astraCapacity(repo: Repo) {
