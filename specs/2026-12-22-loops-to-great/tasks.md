@@ -71,7 +71,22 @@
 - [x] 40. Verify no-PR follow-up once, restart safety, task changes, shared suggestions and Great.
   - Local checks on d10eec1 passed the frozen install, strict Biome checks, typecheck, 1,039 Bun tests and 55 dispatcher tests. Production verification follows the checked worker rollout. The separate UI rollout is independent.
 
+## Agent decisions for pending suggestions
+
+- [x] 41. Verify the agent sees the cited PR and the dashboard distinguishes its status from a block.
+- [x] 42. Verify subscription decisions under saturation, rotation, restart and the final capacity check. Run local quality gates.
+
+Local verification for 41–42 on b2cd60a passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,043 Bun tests and 55 PC CI tests. The browser tests required a local listener outside the sandbox. Verify both images after the checked release and confirm new selection receipts in production.
+
+- [x] 43. Verify exact no-change follow-up, lost delivery, stale snapshots, unrelated updates, protected scope and no additional approval.
+
+Local verification for 43 on c80f5e1 passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,044 Bun tests and 55 PC CI tests. Check the separate follow-up receipt after deploying the verified worker.
+
+- [x] 44. Verify recovery for capped target comparisons and omitted concurrent patches, including malformed trees, changed paths, corrupt blobs, unexpected totals and screened text.
+
+Local verification for 44 on e955ead passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,046 Bun tests and 55 PC CI tests. Read-only comparison checks passed on a 300-file target and on an omitted 1,289-addition, 150-deletion test patch. Check live reviews after deployment.
+
 ## Read-only inspection and base-branch advice
 
-- [x] 41. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
-- [x] 42. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.
+- [x] 45. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 46. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.

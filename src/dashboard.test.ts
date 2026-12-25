@@ -16654,7 +16654,19 @@ test("pending Loop rows prioritize automation-selected alternative and pre-selec
           makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
           makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto", autoNote),
           makeSolution("n2", 2, ["i2"], "review", "No-start rank 2", "Problema eval", evalNote),
-          makeSolution("n1", 1, ["i2"], "review", "No-start rank 1", "Problema eval", evalNote),
+          {
+            ...makeSolution(
+              "n1",
+              1,
+              ["i2"],
+              "review",
+              "No-start rank 1",
+              "Problema eval",
+              evalNote,
+            ),
+            advice: { verdict: "review", reason: "Este objetivo tiene un PR abierto.", pr: 55 },
+            sharedGoalPR: true,
+          },
           makeSolution("a1", 1, ["i3"], "review", "Advice review", "Problema advice", waitNote),
           makeSolution("a2", 2, ["i3"], "suggest", "Advice suggest", "Problema advice", waitNote),
         ],
@@ -16704,6 +16716,9 @@ test("pending Loop rows prioritize automation-selected alternative and pre-selec
   expect(evalRow).toBeDefined();
   expect(text(evalRow)).toContain("No-start rank 1");
   expect(text(evalRow)).toContain(evalNote);
+  expect(text(evalRow)).toContain("Mismo objetivo");
+  expect(text(evalRow)).toContain("#55");
+  expect(text(evalRow)).not.toContain("Revisar");
 
   const evalStartBtn = nodes(evalRow).find(
     (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Iniciar Problema eval",
@@ -18450,17 +18465,17 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
 
   for (const doc of [loopsSpec, loopsPlan, loopsTasks]) {
     expect(doc).not.toMatch(/^(<<<<<<<|=======|>>>>>>>)/m);
-    for (const num of [34, 35, 36, 37, 38, 39, 40, 41, 42]) {
+    for (const num of [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46]) {
       const matches = doc.match(new RegExp(`^(?:-\\s+(?:\\[x\\]\\s+)?)?${num}\\.`, "gm")) ?? [];
       expect(matches).toHaveLength(1);
     }
   }
-  expect(loopsSpec).toMatch(/^41\.\s+Preserve the resolved workspace `baseBranch`/m);
-  expect(loopsSpec).toMatch(/^42\.\s+Keep task starts and automatic dispatch blocked/m);
-  expect(loopsPlan).toMatch(/^- 41\.\s+Preserve `baseBranch`/m);
-  expect(loopsPlan).toMatch(/^- 42\.\s+Replace disabled row checkboxes/m);
-  expect(loopsTasks).toMatch(/^- \[x\] 41\.\s+Verify `baseBranch` preservation/m);
-  expect(loopsTasks).toMatch(/^- \[x\] 42\.\s+Verify read-only `Solo lectura` derivation/m);
+  expect(loopsSpec).toMatch(/^45\.\s+Preserve the resolved workspace `baseBranch`/m);
+  expect(loopsSpec).toMatch(/^46\.\s+Keep task starts and automatic dispatch blocked/m);
+  expect(loopsPlan).toMatch(/^- 45\.\s+Preserve `baseBranch`/m);
+  expect(loopsPlan).toMatch(/^- 46\.\s+Replace disabled row checkboxes/m);
+  expect(loopsTasks).toMatch(/^- \[x\] 45\.\s+Verify `baseBranch` preservation/m);
+  expect(loopsTasks).toMatch(/^- \[x\] 46\.\s+Verify read-only `Solo lectura` derivation/m);
 });
 
 test("batchSummaries exposes sanitized scopeRepair metadata and omits it for standard batches", () => {

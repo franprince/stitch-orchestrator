@@ -70,7 +70,16 @@ For the manual switch to the attested worker image, retain deployment reporting 
 - 39. Share planner overlap and size checks with LoopCycle. Use the live configured batch size within the existing per-project and global caps. Keep sequential and isolated recovery paths at one refresh and wait for pending work from earlier polls.
 - 40. Recheck the original task, goals, etags and workspace. Use a durable one-time request for a status update in the same task. Keep explicit or uncertain decisions, stops and archived work protected.
 
+## Agent decisions for pending suggestions
+
+- 41. Use the classified GitHub rows in Loops to prepare selection context. Prioritize the cited PR and active work within the ten-item bound in LoopDecisions. Test a long history and dashboard labels.
+- 42. Use existing routine receipts to order pending consultations within each project. Separate subscription admission from Stitch task capacity in automate. Exercise saturated slots, restart, changed evidence, fairness and direct API limits.
+
+- 43. Require a verified current task, live unique suggestion owner, branch, PR and SHA. Use a separate durable clarification receipt after the publication window. Preserve all regression and CI requirements when a new revision arrives.
+
+- 44. Resolve both immutable commit trees. Restrict recovery to unchanged regular paths or one omitted concurrent modification. Check blob identity, size and encoding, isolate Git from repository config and reject mismatched hunks. Exercise both production shapes with read-only comparisons.
+
 ## Read-only inspection and base-branch advice
 
-- 41. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.
-- 42. Replace disabled row checkboxes and `Iniciar` buttons with `Ver detalle` on read-only pending rows, open the read-only `Detalle de solución` modal in `src/ui/loops.js`, surface `Solo lectura` sidebar badges, multi-project capacity counts and a consolidated read-only alert, and keep `README.md` and `advisorHelp()` aligned with the advisor and panel.
+- 45. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.
+- 46. Replace disabled row checkboxes and `Iniciar` buttons with `Ver detalle` on read-only pending rows, open the read-only `Detalle de solución` modal in `src/ui/loops.js`, surface `Solo lectura` sidebar badges, multi-project capacity counts and a consolidated read-only alert, and keep `README.md` and `advisorHelp()` aligned with the advisor and panel.
