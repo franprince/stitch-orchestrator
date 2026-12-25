@@ -18,7 +18,7 @@
     "review:local": "bun --no-env-file tools/review-pr.ts",
     "review:cloud": "bun --no-env-file tools/review-cloud.ts",
     "protect:develop": "bun --no-env-file tools/protect-develop.ts",
-    "test": "bun test",
+    "test": "bun test --parallel",
     "test:pc-ci": "python3 -B -m unittest discover -s tools/pc-ci -v",
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings .",
