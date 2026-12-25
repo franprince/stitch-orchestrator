@@ -288,10 +288,13 @@ function createLoopPanel() {
     return result;
   }
 
-  function loopNotice(message, tone = false, action = null) {
+  function loopNotice(message, tone = false, action = null, { sync = false } = {}) {
     notice(message, tone, action);
     const box = $("notice");
-    if (box?.dataset) box.dataset.scope = "loops";
+    if (box?.dataset) {
+      box.dataset.scope = "loops";
+      if (sync) box.dataset.sync = "loops";
+    }
   }
   function clearLoopNotice() {
     if ($("notice")?.dataset?.scope === "loops") clearNotice();
@@ -615,7 +618,10 @@ function createLoopPanel() {
       for (const control of list.querySelectorAll("input")) control.disabled = disabled;
       for (const control of list.querySelectorAll("button")) control.disabled = disabled;
     };
-    const failed = (message, { unlockList = false, focusTarget = retry } = {}) => {
+    const failed = (
+      message,
+      { unlockList = false, focusTarget = retry, notifyOnClose = false } = {},
+    ) => {
       feedback.textContent = message;
       const showSubmit = unlockList && available.length > 0;
       submit.hidden = !showSubmit;
@@ -625,8 +631,10 @@ function createLoopPanel() {
       retry.className = showSubmit ? "btn" : "btn primary";
       cancel.disabled = false;
       cancel.textContent = "Cerrar";
+      cancel.setAttribute("aria-label", "Cerrar");
       if (unlockList) setListDisabled(false);
-      if (current()) focusTarget?.focus?.();
+      if (current()) focusTarget?.focus?.({ preventScroll: true });
+      else if (notifyOnClose) loopNotice(message, true);
     };
     const lockControls = () => {
       submit.disabled = retry.disabled = cancel.disabled = true;
@@ -639,12 +647,16 @@ function createLoopPanel() {
       if (res.status === 409) {
         status.textContent = "Reanudá el orquestador para consultar Stitch.";
         submit.hidden = true;
+        retry.hidden = false;
         cancel.textContent = "Cerrar";
+        cancel.setAttribute("aria-label", "Cerrar");
+        if (current()) retry.focus?.({ preventScroll: true });
         return;
       }
       if (!res.ok) throw Error();
       ({ apps } = await res.json());
     } catch {
+      if (!current()) return;
       status.textContent = "";
       return failed("No se pudieron consultar las apps de Stitch.");
     }
@@ -699,13 +711,14 @@ function createLoopPanel() {
           return failed("Cambió el catálogo. Volvé a consultar las apps.", {
             unlockList: false,
             focusTarget: retry,
+            notifyOnClose: true,
           });
         }
         if (current()) $("detail").close();
         onSuccess();
       } catch {
         onFailure?.();
-        return failed(errorMessage, errorOptions);
+        return failed(errorMessage, { ...errorOptions, notifyOnClose: true });
       } finally {
         saving = false;
       }
@@ -807,7 +820,6 @@ function createLoopPanel() {
             ? "Rama develop"
             : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura";
         const name = githubRepo(app.repo);
-        pick.setAttribute("aria-label", name);
         pick.onchange = () => {
           if (pick.checked) selected.add(app.key);
           else selected.delete(app.key);
@@ -853,6 +865,9 @@ function createLoopPanel() {
               selected.size === 1
                 ? "App importada. Sincronizando…"
                 : "Apps importadas. Sincronizando…",
+              false,
+              null,
+              { sync: true },
             );
           }
         },
