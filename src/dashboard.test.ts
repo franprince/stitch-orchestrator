@@ -19901,7 +19901,7 @@ test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0
     "createModalMutation",
     "postForm",
     "displayList",
-    "githubRepo",
+    "githubBase",
     "showDetail",
     "refresh",
     "wirePrDialogTrigger",
@@ -19946,7 +19946,7 @@ test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0
       },
     }),
     () => {},
-    (repo: string) => repo,
+    (repo: string) => "https://github.com/franprince/" + repo,
     (_title: string, ...content: FakeNode[]) => {
       dialogBody.replaceChildren(...content);
       dialogBody.scrollTop = 0;
@@ -23236,6 +23236,25 @@ test("overview renders skip hidden #deploys rebuilds and opening #releases rende
   expect(deploysRebuildCount).toBe(3);
   expect(deploys.children).toHaveLength(12);
   expect(deploys.children[0].getAttribute("aria-label")).toContain("Falló");
+});
+
+test("dashboard links use the snapshot owner and repository aliases", () => {
+  const { panel } = setup();
+  const data = {
+    ...panel.snapshot("test"),
+    githubOwner: "demo-owner",
+    repoSlugs: { "old-name": "new-name" },
+  };
+  expect(dashboardPage(data, "nonce")).toContain("<strong>demo-owner</strong>");
+  const script = uiText("panel.js");
+  const links = new Function(
+    "data",
+    script.slice(script.indexOf("const githubRepo ="), script.indexOf("function externalLink")) +
+      "; return { githubBase, githubPath };",
+  )(data);
+  expect(links.githubBase("old-name")).toBe("https://github.com/demo-owner/new-name");
+  expect(links.githubPath("another")).toBe("demo-owner/another");
+  expect(() => dashboardPage({ ...data, githubOwner: "<unsafe>" }, "nonce")).toThrow();
 });
 
 test("classic scripts read only declared dashboard snapshot fields", () => {

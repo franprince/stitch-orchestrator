@@ -267,6 +267,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
   <div class="dialog-body">
   <h3>Actividad por proyecto</h3>
+  <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker. Para importar una app, elegí un repositorio de esa cuenta. La dirección del perfil por sí sola no identifica un repositorio.</p>
   <p><strong>Actualizar panel</strong> renueva los datos de los proyectos y los lotes. Para ver cambios en la interfaz, como íconos nuevos, recargá la pestaña del navegador.</p>
   <p>Con el despliegue automático activo, los cambios exclusivos del panel se publican tras verificar el merge a <code>develop</code>. Si falla el despliegue, se restaura la versión anterior. Los lotes siguen en curso y la sesión depende del worker, que se actualiza manualmente.</p>
   <p>En <strong>Resumen</strong>, elegí un proyecto para ver sus PRs abiertos o un contador para ir a esa cola. La búsqueda, los filtros y la página del mapa solo afectan la lista inferior. <strong>Global</strong> abre los límites compartidos de tareas, lotes y revisiones.</p>
@@ -329,6 +330,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
 </dialog>`;
 
 export function dashboardPage(data: DashboardSnapshot, nonce: string, preview = false) {
+  // Older workers omit the tenant fields until their first coordinated rollout.
+  const owner = data.githubOwner ?? "franprince";
+  if (typeof owner !== "string" || !/^[a-zA-Z0-9-]{1,39}$/.test(owner))
+    throw Error("Invalid dashboard owner");
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
   return frame(
     "Panel",
@@ -344,7 +349,7 @@ export function dashboardPage(data: DashboardSnapshot, nonce: string, preview = 
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
-          <strong>franprince</strong>
+          <strong>${owner}</strong>
           <button type="button" id="account-service" aria-haspopup="dialog">${icon("pulse")}Estado del servicio</button>
           <a href="/">${icon("pulse")}<span>Salud pública</span>${icon("external")}</a>
           <form action="/dashboard/logout" method="post">${csrf}<button>${icon("logout")}Salir</button></form>

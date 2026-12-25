@@ -41,7 +41,7 @@ function createLoopPanel() {
   };
   function stitchGoalUrl(repo, goalId) {
     if (!goalId) return "";
-    return "https://stitch.google.com/loop/franprince/" + githubRepo(repo) + "/loops/" + goalId;
+    return "https://stitch.google.com/loop/" + githubPath(repo) + "/loops/" + goalId;
   }
   function stitchGoalLink(repo, goalId, className, label) {
     const href = stitchGoalUrl(repo, goalId);
@@ -95,14 +95,7 @@ function createLoopPanel() {
   }
   function stitchInsightUrl(repo, goalId, insightId) {
     if (!goalId || !insightId) return "";
-    return (
-      "https://stitch.google.com/loop/franprince/" +
-      githubRepo(repo) +
-      "/loops/" +
-      goalId +
-      "/insights/" +
-      insightId
-    );
+    return stitchGoalUrl(repo, goalId) + "/insights/" + insightId;
   }
   function stitchInsightLink(repo, goalId, insightId, className, label) {
     const href = stitchInsightUrl(repo, goalId, insightId);
