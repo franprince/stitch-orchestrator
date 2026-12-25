@@ -3,6 +3,7 @@ import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
 import { ServiceLifecycle } from "./lifecycle";
+import { ownRepo } from "./loop-api";
 import { LoopApps } from "./loop-apps";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
@@ -217,12 +218,29 @@ if (cmd === "refresh-release") {
       }
     },
   });
+  const resolvedWorkspace = (repo: string) =>
+    workspace(repo) || panel.loopApps?.workspaceFor(repo) || "";
   initFeedbackTable(worker.q.db);
   const feedbackTask = lifecycle.schedule({
     name: "feedback",
     intervalMs: 300_000,
     run: async () => {
-      await sweepFeedback(worker.q.db, enabled, workspace, token, {
+      const policyRepos = [...new Set([...enabled, ...(panel.loopApps?.repos ?? [])])].filter(
+        (r) => r !== ownRepo,
+      );
+      for (const r of policyRepos) {
+        if (lifecycle.isStopping) return;
+        if (stopped(r)) continue;
+        const ws = resolvedWorkspace(r);
+        if (!ws) continue;
+        try {
+          await notifyPolicy(worker.q.db, r, ws, token);
+        } catch (e) {
+          console.warn("Stitch policy", r, e instanceof Error ? e.message : "unknown");
+        }
+      }
+      if (lifecycle.isStopping) return;
+      await sweepFeedback(worker.q.db, enabled, resolvedWorkspace, token, {
         request: fetch,
         stopped: (r) => lifecycle.isStopping || stopped(r),
       });
@@ -231,7 +249,8 @@ if (cmd === "refresh-release") {
   if (process.env.GITHUB_TOKEN && additions.length) void onboardTask.start();
   if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length))
     void reconcileTask.start();
-  if (process.env.GITHUB_TOKEN && token && enabled.length) void feedbackTask.start();
+  if (process.env.GITHUB_TOKEN && token && (enabled.length || panel.loopApps))
+    void feedbackTask.start();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
     if (panel.loops) panel.loops.refreshGitHub = () => panel.metrics.refresh(panel.scopes, stopped);

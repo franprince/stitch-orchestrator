@@ -10,7 +10,7 @@ export const fingerprint = (...values: unknown[]) =>
 export const reviewSlots = { project: 4, worker: 12 };
 const hour = 3600_000;
 type Receipt = {
-  state: "sent" | "unknown" | "retry";
+  state: "sent" | "unknown" | "retry" | "refused";
   result: string | null;
   created: number;
   attempts: number;
@@ -196,8 +196,13 @@ export class LoopEffects {
           id,
         ]);
       } catch (error) {
-        if (
-          error instanceof Refused ||
+        if (error instanceof Refused && error.status !== 429) {
+          this.db.run(
+            "UPDATE loop_effects SET state='refused',result=? WHERE id=? AND state='unknown'",
+            [JSON.stringify({ status: error.status ?? null }), id],
+          );
+        } else if (
+          (error instanceof Refused && error.status === 429) ||
           isRejected(error) ||
           isGitHubRefusal(error, [405, 409]) ||
           (error instanceof ModelHTTPError && [401, 403, 429].includes(error.status))
