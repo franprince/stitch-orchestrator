@@ -379,8 +379,10 @@ jobs:
 
         path = p.WORKFLOW
         item = {"path": path, "sha": "1" * 40, "mode": "100644", "size": len(p.TEMPLATE)}
+        urls = []
 
         def get(url):
+            urls.append(url)
             if url.startswith("/git/trees/"):
                 return {"truncated": False, "tree": [item]}
             self.assertIn(path, url)
@@ -391,9 +393,11 @@ jobs:
                 "content": base64.b64encode(p.TEMPLATE),
             }
 
-        files, existing = p.sources(self.merge, get)
-        self.assertFalse(existing)
-        self.assertEqual(files, {path: p.TEMPLATE})
+        self.assertEqual(p.sources(self.merge, get), ({path: p.TEMPLATE}, False))
+        self.assertEqual(
+            urls,
+            [f"/git/trees/{self.merge.sha}?recursive=1", f"/contents/{path}?ref={self.merge.sha}"],
+        )
 
     def test_readme_postmerge_update_lists_all_four_modules(self):
         readme = pathlib.Path(__file__).resolve().with_name("README.md").read_text(encoding="utf-8")
