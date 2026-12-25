@@ -15,6 +15,7 @@ import {
   WrongProject,
 } from "./loop-api";
 import type { LoopAutomation } from "./loop-automation";
+import { LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
@@ -4147,29 +4148,26 @@ test("mutate queuing a manual start preempts stalled loopOpinion and dispatches 
   expect(app.started).toEqual(["c"]);
 });
 
-test("requestSync preempts stalled selection fireRoutine and leaves no permanent unknown row in loop_effects", async () => {
-  let stallFirst = true;
+test("requestSync during in-flight selection fireRoutine preserves the receipt, avoids duplicate fires, and counts hourly quota", async () => {
   let startedRoutine!: () => void;
   const routineInFlight = new Promise<void>((resolve) => {
     startedRoutine = resolve;
   });
+  let finishRoutine!: (response: Response) => void;
   let seenSignal: AbortSignal | undefined;
   let calls = 0;
   const request = (async (_url: string, init?: RequestInit) => {
     calls++;
-    if (stallFirst) {
-      stallFirst = false;
-      seenSignal = init?.signal ?? undefined;
-      startedRoutine();
-      return await new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener(
-          "abort",
-          () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
-          { once: true },
-        );
-      });
-    }
-    return Response.json({ claude_code_session_id: "cse_routine-1" });
+    seenSignal = init?.signal ?? undefined;
+    startedRoutine();
+    return await new Promise<Response>((resolve, reject) => {
+      finishRoutine = resolve;
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
   }) as unknown as typeof fetch;
 
   const app = example([], {
@@ -4179,10 +4177,27 @@ test("requestSync preempts stalled selection fireRoutine and leaves no permanent
       NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "tok-test",
     },
     request,
-    selectionClient: () => async () => ({ commit: { sha: "a".repeat(40) } }),
+    selectionClient: () => async (path: string) => {
+      if (path === "branches/develop") return { commit: { sha: "a".repeat(40) } };
+      throw Error("not found");
+    },
   });
   app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
   app.source.solutions = [solution("a")];
+  const effects = new LoopEffects(app.db);
+  const now = Date.now();
+  for (let i = 0; i < 29; i++) {
+    app.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      `prior-select-${i}`,
+      repo,
+      "routine-selection",
+      `prior-${i}`,
+      now - 1000,
+      JSON.stringify({ id: `p${i}`, session: `cse_p${i}`, started: now - 1000 }),
+    ]);
+  }
+  expect(effects.routineDelay(repo, "other-selection", now, true)).toBeUndefined();
+
   let wakes = 0;
   app.loops.wake = () => {
     wakes++;
@@ -4190,22 +4205,33 @@ test("requestSync preempts stalled selection fireRoutine and leaves no permanent
 
   const firstTick = app.loops.tick();
   await routineInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
   expect(seenSignal?.aborted).toBeFalse();
 
   const t0 = Date.now();
   expect(app.loops.requestSync(t0)).toBe("syncing");
   expect(wakes).toBe(1);
-  expect(seenSignal?.aborted).toBeTrue();
-  await firstTick;
-  expect(Date.now() - t0).toBeLessThan(1000);
-  expect(app.db.query("SELECT * FROM loop_effects").all()).toHaveLength(0);
+  // Once POST /fire is in flight, caller cancellation must not abort it.
+  expect(seenSignal?.aborted).toBeFalse();
 
-  // Next tick triggers the routine cleanly without being blocked by an unknown receipt.
+  finishRoutine(Response.json({ claude_code_session_id: "cse_routine-1" }));
+  await firstTick;
+  expect(calls).toBe(1);
+  const saved = app.db
+    .query<{ state: string; result: string }, []>(
+      "SELECT state, result FROM loop_effects WHERE kind='routine-selection' AND id NOT LIKE 'prior-select-%'",
+    )
+    .all();
+  expect(saved).toHaveLength(1);
+  expect(saved[0].state).toBe("sent");
+  expect(JSON.parse(saved[0].result)).toMatchObject({ session: "cse_routine-1" });
+  expect(effects.routineDelay(repo, "other-selection", Date.now(), true)).toMatchObject({
+    limited: true,
+  });
+
+  // Next tick polls the saved session instead of firing a duplicate routine.
   await app.loops.tick();
-  expect(calls).toBe(2);
-  expect(app.db.query<{ state: string }, []>("SELECT state FROM loop_effects").all()).toEqual([
-    { state: "sent" },
-  ]);
+  expect(calls).toBe(1);
 });
 
 test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance without poisoning loop_effects", async () => {

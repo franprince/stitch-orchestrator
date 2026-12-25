@@ -35,12 +35,13 @@ export async function fireRoutine(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   if (!isTriggerId(id) || !token) throw Error("Missing routine credentials");
-  // Aborting after the POST reaches Anthropic can still create an orphan routine session.
-  const timeout = AbortSignal.timeout(30000);
+  // Check cancellation only before sending; once the POST is in flight, let it
+  // finish within its 30s timeout so the session ID and receipt are never lost.
+  signal?.throwIfAborted();
   const res = await request("https://api.anthropic.com/v1/claude_code/routines/" + id + "/fire", {
     method: "POST",
     redirect: "error",
-    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+    signal: AbortSignal.timeout(30000),
     headers: {
       Authorization: "Bearer " + token,
       "content-type": "application/json",
