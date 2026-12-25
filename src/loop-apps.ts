@@ -126,10 +126,16 @@ export class LoopApps {
         const hasPauses = !!this.db
           .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pauses'")
           .get();
+        const hasDependencyPrs = !!this.db
+          .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_prs'")
+          .get();
         for (const repo of repos) {
           this.db.run("DELETE FROM loop_imports WHERE repo=?", [repo]);
           if (hasPauses && !this.enabled.has(repo)) {
             this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, repo]);
+          }
+          if (hasDependencyPrs && !this.enabled.has(repo)) {
+            this.db.run("DELETE FROM dependency_prs WHERE repo=?", [repo]);
           }
         }
       })

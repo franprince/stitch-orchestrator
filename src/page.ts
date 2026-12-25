@@ -89,6 +89,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     <div class="flex">
       <h2 id="heading" tabindex="-1">Mapa de lotes</h2>
       <button class="quiet" data-help aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
+      <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
       <button id="groups">Lotes</button>

@@ -594,3 +594,37 @@ test("removing an imported app that remains enabled in the worker preserves its 
   expect(panel.worker.controls.stopped("second-app")).toBeFalse();
   expect((await registry.list()).find((a) => a.repo === "second-app")?.status).toBe("available");
 });
+
+test("removeSelected deletes orphaned dependency_prs rows for removed non-enabled repos only", async () => {
+  const { registry, db } = fixture();
+  const key = (await registry.list()).find((a) => a.repo === bookmark)!.key!;
+  expect(await registry.importSelected([key], allow)).toBe("imported");
+
+  db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  const now = Date.now();
+  for (const [r, pr] of [
+    [bookmark, 12],
+    ["brave-video-downloader", 15],
+    [ownRepo, 21],
+  ] as const) {
+    db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      r,
+      pr,
+      "dependabot/npm_and_yarn/test-1",
+      "a".repeat(40),
+      "b".repeat(40),
+      "review",
+      now,
+      now,
+      null,
+    ]);
+  }
+
+  expect(registry.removeSelected([bookmark], allow)).toBe("removed");
+  const remaining = db
+    .query<{ repo: string }, []>("SELECT repo FROM dependency_prs ORDER BY repo")
+    .all()
+    .map((r) => r.repo);
+  expect(remaining).toEqual(["brave-video-downloader", ownRepo]);
+});

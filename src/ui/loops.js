@@ -623,8 +623,8 @@ function createLoopPanel() {
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
     );
     status.textContent = available.length
-      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
-      : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
+      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases y el mantenimiento de Dependabot no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      : "No hay apps nuevas disponibles para importar. Las releases y el mantenimiento de Dependabot no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
     submit.hidden = !available.length;
     if (!available.length) cancel.textContent = "Cerrar";
 

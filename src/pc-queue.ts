@@ -6,6 +6,7 @@ import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
 import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
+import { projectName } from "./onboard";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName } from "./queue";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
@@ -19,6 +20,18 @@ export function managedProjects(db: Database, enabled: string[]) {
   );
 }
 
+function pcProjects(db: Database, enabled: string[]) {
+  const imports = db
+    .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_imports'")
+    .get()
+    ? db
+        .query<{ repo: string }, []>("SELECT repo FROM loop_imports")
+        .all()
+        .map((x) => x.repo)
+    : [];
+  return new Set([...projects(db, enabled), ...imports.filter(Boolean).map(projectName)]);
+}
+
 export function activeProjects(db: Database, enabled: string[]) {
   const settings = db
     .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
@@ -27,7 +40,7 @@ export function activeProjects(db: Database, enabled: string[]) {
   const controls = JSON.parse(settings.data);
   if (controls.paused) return [];
   const paused = db.query("SELECT 1 FROM pauses WHERE scope IN ('*',?) AND ended IS NULL");
-  return [...projects(db, enabled)].filter(
+  return [...pcProjects(db, enabled)].filter(
     (repo) => controls.caps[repo] !== 0 && !paused.get(repo),
   );
 }
@@ -48,6 +61,7 @@ export function requests(
   );
   if (paused.has("*")) return [];
   const active = new Set(activeProjects(db, registered));
+  const dependabotScope = projects(db, registered);
   const rows = db.query<{ data: string }, []>("SELECT data FROM batches ORDER BY rowid DESC").all();
   for (const row of rows) {
     const b: Batch = JSON.parse(row.data);
@@ -77,6 +91,7 @@ export function requests(
       if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
         continue;
       const dependency = table === "dependency_prs";
+      if (dependency && !dependabotScope.has(project)) continue;
       const condition = dependency ? "status='waiting' AND " : "";
       const rows = db
         .query<

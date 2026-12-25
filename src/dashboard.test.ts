@@ -7116,7 +7116,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   const text = allText(dialog());
   expect(text).toContain("Gestionar apps de Loops");
   expect(text).toContain(
-    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
+    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases y el mantenimiento de Dependabot no cambian.",
   );
   expect(text).toContain(
     "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.",
@@ -7163,7 +7163,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
 
 test("Gestionar apps shows import impact warning only when available apps exist", async () => {
   const warning =
-    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
+    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases y el mantenimiento de Dependabot no cambian.";
   const removalNote = "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
   const baseSnapshot = {
     ...sampleSnapshot({ loopRepos: [repo, "bookmark-save"] }),
@@ -19811,4 +19811,78 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
     expect(collectText(button)).toContain(label);
     expect(collectText(button)).not.toContain("Pasó");
   }
+});
+
+test("Dashboard.snapshot exposes Dependabot active runs, deferredRepos, and recent outcomes while UI renders diagnostics and Mapa de lotes indicator", () => {
+  const now = Date.now();
+  const q = new Queue();
+  q.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    142,
+    "dependabot/npm_and_yarn/vite-6.3.5",
+    "1".repeat(40),
+    "2".repeat(40),
+    "review",
+    now - 120_000,
+    now - 60_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    281,
+    "dependabot/docker/alpine-3.21",
+    "3".repeat(40),
+    "4".repeat(40),
+    "blocked",
+    now - 2_400_000,
+    now - 2_100_000,
+    null,
+  ]);
+  const worker = new Worker(q);
+  const releases = new Releases(q.db);
+  const panel = new Dashboard(
+    worker,
+    releases,
+    [repo],
+    [repo],
+    new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+  );
+  const snap = panel.snapshot("csrf-dep");
+  expect(snap.dependabot.active).toHaveLength(1);
+  expect(snap.dependabot.active[0]).toMatchObject({
+    repo,
+    pr: 142,
+    status: "review",
+    busy: true,
+  });
+  expect(snap.dependabot.deferredRepos).toEqual([repo]);
+  expect(snap.dependabot.recent).toHaveLength(1);
+  expect(snap.dependabot.recent[0]).toMatchObject({ repo, pr: 281, status: "blocked" });
+
+  // Render UI with dependabot payload and verify Mapa de lotes chip + Estado del servicio modal.
+  const h = createPanelHarness({
+    ...sampleSnapshot(),
+    quota: snap.quota,
+    dependabot: snap.dependabot,
+  });
+  const chip = h.elements.get("dependabot-active");
+  expect(chip.hidden).toBeFalse();
+
+  // Clicking the chip opens Estado del servicio on the Estado tab with Mantenimiento de Dependabot expanded.
+  chip.onclick();
+  expect(h.elements.get("detail").open).toBeTrue();
+  const detailText = collectText(h.elements.get("detail-content"));
+  expect(detailText).toContain("Estado del servicio");
+  expect(detailText).toContain("Mantenimiento de Dependabot");
+  expect(detailText).toContain("1 activo · 1 lote diferido");
+  expect(detailText).toContain(
+    "Alcance estricto: solo repos habilitados en el servidor y stitch-orchestrator. Las apps importadas de Loops no se inscriben.",
+  );
+  expect(detailText).toContain("PR #142");
+  expect(detailText).toContain("En revisión");
+  expect(detailText).toContain("Difiere lotes");
+  expect(detailText).toContain("PR #281");
+  expect(detailText).toContain("Bloqueado");
 });

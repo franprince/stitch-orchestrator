@@ -18,6 +18,7 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { dependencyStatus } from "./dependabot";
 import { directDeployments } from "./deployments";
 import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
@@ -974,6 +975,7 @@ export class Dashboard {
       ...this.stateVersionInfo(),
       deployments: directDeployments(this.scopes, this.deploymentSource),
       postMerge: this.postMerge.snapshot(this.scopes),
+      dependabot: dependencyStatus(this.worker.q.db, this.repos),
     };
   }
   snapshot(csrf: string, state = this.snapshotState()) {
@@ -989,6 +991,7 @@ export class Dashboard {
       ...base,
       deployments: state.deployments,
       postMerge: Object.keys(state.postMerge).length ? state.postMerge : undefined,
+      dependabot: state.dependabot,
       apiQuotas: apiQuotas.snapshot(),
       githubRetryAt: githubRetryAt(),
       csrf,
@@ -1106,6 +1109,7 @@ export class Dashboard {
           state.version,
           JSON.stringify(state.deployments ?? null),
           JSON.stringify(state.postMerge),
+          JSON.stringify(state.dependabot),
           String(apiQuotas.revision),
           String(githubRetryAt()),
           session.csrf,
