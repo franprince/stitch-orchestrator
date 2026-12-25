@@ -16,7 +16,12 @@ const managedHashes = new Set([
 ]);
 export async function trustedCI(api: API, base: string, head: string) {
   const path = "contents/" + managedWorkflow + "?ref=";
-  const source = await api(path + base);
+  const [sourceResult, candidateResult] = await Promise.allSettled([
+    api(path + base),
+    api(path + head),
+  ]);
+  if (sourceResult.status === "rejected") throw sourceResult.reason;
+  const source = sourceResult.value;
   if (
     source?.type !== "file" ||
     source.encoding !== "base64" ||
@@ -27,7 +32,8 @@ export async function trustedCI(api: API, base: string, head: string) {
     )
   )
     return false;
-  const candidate = await api(path + head);
+  if (candidateResult.status === "rejected") throw candidateResult.reason;
+  const candidate = candidateResult.value;
   return candidate?.type === "file" && candidate.sha === source.sha;
 }
 
