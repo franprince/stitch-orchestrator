@@ -125,6 +125,40 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
   return entry;
 }
 
+function hasTurnWaits(turns) {
+  if (!turns?.length) return false;
+  for (const { status, eligible } of turns) {
+    if (eligible > 0 && ["active", "pc", "full", "waiting", "planning", "pending"].includes(status))
+      return true;
+  }
+  return false;
+}
+
+function waitSummaryText(turns) {
+  if (!hasTurnWaits(turns)) return "";
+  const parts = [turnExplanation(turns)];
+  if (data.quota) {
+    const { parallelBatches = 0, activeRepos = [] } = data.quota;
+    const free = parallelBatches - activeRepos.length;
+    parts.push(
+      free < 0
+        ? "Se espera que terminen los lotes en curso"
+        : free
+          ? free + plural(free, " turno libre", " turnos libres")
+          : "Sin turnos libres",
+    );
+  }
+  return parts.join(" · ");
+}
+
+function renderWaitSummary(groups) {
+  const note = $("wait-summary");
+  if (!note) return;
+  const text = groups ? waitSummaryText(data.turns) : "";
+  note.textContent = text;
+  note.hidden = !text;
+}
+
 // Capacity belongs to the whole worker, independent of map filters and pagination.
 function renderTurns() {
   const { parallelBatches = 0, activeRepos = [] } = data.quota ?? {};
@@ -196,4 +230,5 @@ function processingOptions(source, groups, visible) {
 globalThis.processingInfo = processingInfo;
 globalThis.processingOptions = processingOptions;
 globalThis.renderTurns = renderTurns;
+globalThis.renderWaitSummary = renderWaitSummary;
 void requestedProcessing;
