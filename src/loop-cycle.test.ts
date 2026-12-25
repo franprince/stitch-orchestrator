@@ -2736,8 +2736,8 @@ test("LoopCycle.advance reuses one api.read inventory across 10 eligible idle go
   // One shared api.read(repo) and one workspaceBranch check (via api.read), not one per goal.
   expect(readCalls).toBe(1);
   expect(workspaceCalls).toBe(1);
-  // Single generation() read per goal (no duplicate post-read generation() check).
-  expect(generationCalls).toBe(10);
+  // 10 pre-read generation() checks + 9 post-inventory re-checks for the 9 surviving goals.
+  expect(generationCalls).toBe(19);
   expect(generateCalls).toBe(9);
   expect(generated.sort()).toEqual(["g1", "g10", "g2", "g3", "g5", "g6", "g8", "g9"]);
   // Bounded parallelism with cap 4.
@@ -2913,5 +2913,89 @@ test("LoopCycle.advance memoizes workspaceBranch and parallelizes assess reads a
       expect(g.progress).toBe("Esperando soluciones de Stitch.");
       expect(g.progressTone).toBe("info");
     }
+  }
+});
+
+test("LoopCycle.advance re-checks generation state after shared inventory and skips goals that became PROCESSING or changed execution", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 6 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  const states = new Map<string, Generation>(
+    goals.map((g) => [g.id, { executionId: `exec-${g.id}`, state: "COMPLETED" }]),
+  );
+  let readCalls = 0;
+  let inventoryRead = false;
+  let postReadGenCalls = 0;
+  let postReadGenInFlight = 0;
+  let maxPostReadGenInFlight = 0;
+  const generated: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.read = async () => {
+    readCalls++;
+    await delay();
+    // Mutate generation state during the shared inventory read:
+    // - g2 starts PROCESSING under the same executionId
+    // - g4 advances to a new executionId
+    states.set("g2", { executionId: "exec-g2", state: "PROCESSING" });
+    states.set("g4", { executionId: "exec-g4-new", state: "COMPLETED" });
+    inventoryRead = true;
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    const afterRead = inventoryRead;
+    if (afterRead) {
+      postReadGenCalls++;
+      postReadGenInFlight++;
+      maxPostReadGenInFlight = Math.max(maxPostReadGenInFlight, postReadGenInFlight);
+    }
+    await delay();
+    try {
+      return states.get(id);
+    } finally {
+      if (afterRead) postReadGenInFlight--;
+    }
+  };
+  s.google.generate = async (_r, _b, id) => {
+    await delay();
+    generated.push(id);
+    return `new-${id}`;
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  expect(readCalls).toBe(1);
+  expect(postReadGenCalls).toBe(6);
+  expect(maxPostReadGenInFlight).toBeGreaterThan(1);
+  expect(maxPostReadGenInFlight).toBeLessThanOrEqual(4);
+  expect(generated.filter((id) => id === "g2" || id === "g4")).toEqual([]);
+  expect(generated.sort()).toEqual(["g1", "g3", "g5", "g6"]);
+  for (const id of ["g2", "g4"]) {
+    expect(goals.find((g) => g.id === id)?.progress).toBe(
+      "Esperando la sincronización con Stitch.",
+    );
+    expect(goals.find((g) => g.id === id)?.progressTone).toBe("info");
+  }
+  for (const id of ["g1", "g3", "g5", "g6"]) {
+    expect(goals.find((g) => g.id === id)?.progress).toBe("Nuevo análisis solicitado.");
+    expect(goals.find((g) => g.id === id)?.progressTone).toBe("info");
   }
 });

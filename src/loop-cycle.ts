@@ -851,11 +851,22 @@ export class LoopCycle {
           return;
         }
         try {
+          const latest = await this.api.generation(repo, next, g.id);
+          if (!current()) return;
+          if (
+            generation?.executionId !== latest?.executionId ||
+            latest?.state === "PROCESSING" ||
+            !this.canSelect(repo)
+          ) {
+            g.progress = syncing;
+            g.progressTone = "info";
+            return;
+          }
           const receipt = await this.effects.once(
             repo,
             "generate",
             subject,
-            generation?.executionId ?? "initial",
+            latest?.executionId ?? "initial",
             () => this.api.generate(repo, next, g.id),
           );
           if (receipt.state === "sent" && receipt.result && streak?.execution !== receipt.result)
