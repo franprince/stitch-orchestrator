@@ -275,6 +275,7 @@ export async function maintainPulls(worker: Worker, repo: Repo) {
       conflict: false,
       integrated: false,
       batchId: changed ? undefined : b.id,
+      originBatchId: b.id,
       batch: undefined,
       preliminary: undefined,
       eligibility: undefined,
