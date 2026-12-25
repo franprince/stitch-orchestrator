@@ -49,3 +49,7 @@ For 20–22 use the existing SQLite claims to admit full reviews under shared ca
 
 - 29. Use the persisted review evidence and pending routine reservations in LoopCycle to stagger base-only refreshes. Test restarts, concurrent changes and active batches.
 - 30. Keep timeout handling separate from confirmed findings in LoopReview. Exercise the worker's transaction rollback if it cannot persist a replacement for a failed CI batch.
+
+31. Separate assessment selection from the task status in LoopCycle. Reuse the existing workspace, goal, insight and receipt checks. Exercise blocked PRs, reserved suggestions, restarts and Great in the offline cycle fixture. After release, verify assessment receipts separately from starts and score changes.
+
+For the manual switch to the attested worker image, retain deployment reporting by accepting its pinned GHCR digest in the host collector. Keep the existing identity checks and the GitHub requirement for Bookmark Save.
