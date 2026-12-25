@@ -1601,13 +1601,14 @@ function boardWork(repo, turn, batch, warning) {
     const state = batchStage(batch);
     const n = batch.totalItems ?? batch.items.length;
     const sources = n + plural(n, " PR", " PRs");
-    const detail =
-      status === "pc" && turn.pcUntil && batch.pr
+    const batchSummary = batch.pr
+      ? (batch.originalBranch ? "PR original " : sources + " → ") + "#" + batch.pr
+      : [modelName(batch), sources].filter(Boolean).join(" · ");
+    const detail = paused
+      ? batchSummary
+      : status === "pc" && turn.pcUntil && batch.pr
         ? "PR #" + batch.pr + " · hasta " + timeOfDay(turn.pcUntil) + " ART"
-        : turn.reason ||
-          (batch.pr
-            ? (batch.originalBranch ? "PR original " : sources + " → ") + "#" + batch.pr
-            : [modelName(batch), sources].filter(Boolean).join(" · "));
+        : turn.reason || batchSummary;
     const step = !paused && status === "pc" ? ["CI en PC · no ocupa turno", "blue"] : state;
     const control = boardStep(
       repo,

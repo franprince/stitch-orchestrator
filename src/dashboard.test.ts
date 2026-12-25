@@ -4339,15 +4339,27 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
       stopped: [repo],
       currentBatches: [],
       turnBatches: { "batch-1": sample._allBatches[0] },
-      turns: [{ repo, status: "active", batchId: "batch-1", eligible: 0 }],
+      turns: [
+        {
+          repo,
+          status: "active",
+          batchId: "batch-1",
+          eligible: 0,
+          reason: "El proyecto está en pausa.",
+        },
+      ],
     },
     { icons: ["i-pause", "i-pulse", "i-clock"] },
   );
   const pausedBoard = pausedBatchHarness.elements.get("project-board");
   const pausedWork = collectNodes(pausedBoard, (n) => n.className === "board-work")[0];
   expect(collectText(pausedWork)).toContain("En pausa");
-  expect(collectText(pausedWork)).toContain("#201");
+  expect(collectText(pausedWork)).toContain("1 PR → #201");
   expect(collectText(pausedWork)).not.toContain("Ver pausas");
+  expect(collectText(pausedWork)).not.toContain("El proyecto está en pausa.");
+  expect(pausedWork.getAttribute("aria-label")).toContain("En pausa");
+  expect(pausedWork.getAttribute("aria-label")).toContain("1 PR → #201");
+  expect(pausedWork.getAttribute("aria-label")).not.toContain("El proyecto está en pausa.");
   expect(collectNodes(pausedWork, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(
     "#i-pause",
   );
@@ -4358,6 +4370,46 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
     (n) => n.id === "detail-title",
   )[0];
   expect(collectText(batchDetailTitle)).toContain("Lote batch-1");
+
+  const pausedSourcesHarness = createPanelHarness(
+    {
+      ...sample,
+      stopped: ["*"],
+      currentBatches: [],
+      turnBatches: {
+        "batch-2": {
+          ...sample._allBatches[0],
+          id: "batch-2",
+          state: "awaiting",
+          pr: undefined,
+        },
+      },
+      turns: [
+        {
+          repo,
+          status: "blocked",
+          batchId: "batch-2",
+          eligible: 0,
+          reason: "El worker está en pausa.",
+        },
+      ],
+    },
+    { icons: ["i-pause", "i-pulse", "i-clock"] },
+  );
+  const pausedSourcesBoard = pausedSourcesHarness.elements.get("project-board");
+  const pausedSourcesWork = collectNodes(
+    pausedSourcesBoard,
+    (n) => n.className === "board-work",
+  )[0];
+  expect(collectText(pausedSourcesWork)).toContain("En pausa");
+  expect(collectText(pausedSourcesWork)).toContain("Sonnet · 1 PR");
+  expect(collectText(pausedSourcesWork)).not.toContain("El worker está en pausa.");
+  expect(pausedSourcesWork.getAttribute("aria-label")).toContain("En pausa");
+  expect(pausedSourcesWork.getAttribute("aria-label")).toContain("Sonnet · 1 PR");
+  expect(pausedSourcesWork.getAttribute("aria-label")).not.toContain("El worker está en pausa.");
+  expect(collectNodes(pausedSourcesWork, (n) => n.tagName === "USE")[0].getAttribute("href")).toBe(
+    "#i-pause",
+  );
 
   const idleRepo = "bookmark-save";
   const idleHarness = createPanelHarness(
