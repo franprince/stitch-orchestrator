@@ -7480,6 +7480,165 @@ test("Gestionar apps shows import impact warning only when available apps exist"
   expect(submitWithoutAvailable?.hidden).toBeTrue();
 });
 
+test("Gestionar apps renders unavailable app badges and recovers from stale catalog on remove", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let removeAttempts = 0;
+  let removed = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          const body = new URLSearchParams(options.body);
+          if (body.get("action") === "remove") {
+            removeAttempts++;
+            if (removeAttempts === 1) {
+              return new Response(JSON.stringify({ error: "stale" }), { status: 409 });
+            }
+            removed = true;
+            return Response.json({ result: "removed", csrf: "next-csrf" });
+          }
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo, branch: "main", status: "configured" },
+            { repo: "ambiguous-app", status: "ambiguous" },
+            { repo: "paused-app", status: "paused" },
+            { repo: "other-app", status: "mystery" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 0,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? {
+              ...baseSnapshot,
+              csrf: "next-csrf",
+              loopRepos: [repo],
+              prRepos: [repo],
+            }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  type NodeLike = { className?: string; textContent?: string; children?: unknown[] };
+  const findNodes = (
+    node: unknown,
+    predicate: (el: NodeLike) => boolean,
+    found: NodeLike[] = [],
+  ): NodeLike[] => {
+    if (!node || typeof node !== "object") return found;
+    const el = node as NodeLike;
+    if (predicate(el)) found.push(el);
+    for (const child of el.children ?? []) findNodes(child, predicate, found);
+    return found;
+  };
+
+  await get("loop-import").onclick();
+  const initialText = allText(dialog());
+  expect(initialText).toContain("No disponibles (3)");
+  const readonlyRows = findNodes(
+    dialog(),
+    (el) =>
+      typeof el.className === "string" && el.className.split(" ").includes("loop-app-readonly"),
+  );
+  const badgeFor = (name: string) => {
+    const row = readonlyRows.find(
+      (r) =>
+        findNodes(
+          r,
+          (el) =>
+            typeof el.className === "string" &&
+            el.className.split(" ").includes("loop-app-name") &&
+            allText(el).trim() === name,
+        ).length > 0,
+    );
+    expect(row).toBeDefined();
+    const badges = findNodes(
+      row,
+      (el) =>
+        typeof el.className === "string" && el.className.split(" ").includes("loop-app-badge"),
+    );
+    expect(badges).toHaveLength(1);
+    return allText(badges[0]).trim();
+  };
+  expect(badgeFor(repo)).toBe("Configurada en el servidor");
+  expect(badgeFor("ambiguous-app")).toBe("Más de un workspace coincide");
+  expect(badgeFor("paused-app")).toBe("Proyecto en pausa");
+  expect(badgeFor("other-app")).toBe("No disponible");
+
+  // First remove attempt returns 409 (stale catalog): dialog stays open with retry action.
+  const removeBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeBtn).toBeDefined();
+  removeBtn.onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  expect(removeAttempts).toBe(1);
+  expect(get("detail").open).toBeTrue();
+  expect(allText(dialog())).toContain("Cambió el catálogo. Volvé a consultar las apps.");
+  const retryBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Volver a consultar");
+  expect(retryBtn).toBeDefined();
+  expect(retryBtn.hidden).toBeFalse();
+
+  // Retrying reloads the catalog and allows the second remove attempt to succeed.
+  await retryBtn.onclick();
+  const retryRemoveBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(retryRemoveBtn).toBeDefined();
+  retryRemoveBtn.onclick();
+  const retryConfirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(retryConfirmBtn).toBeDefined();
+  await retryConfirmBtn.onclick();
+
+  expect(removeAttempts).toBe(2);
+  expect(get("detail").open).toBeFalse();
+  expect(get("repo").children.some((o: { value: string }) => o.value === importedRepo)).toBeFalse();
+});
+
 test("Loops sidebar and tab buttons omit aria-label so counts remain in computed names", async () => {
   const { get, nodes } = await loopPanel();
   const sidebarButtons = nodes(get("loop-groups")).filter((n) => n.tagName === "BUTTON");
