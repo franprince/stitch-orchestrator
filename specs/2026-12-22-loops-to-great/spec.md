@@ -129,3 +129,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 ## Repair responses without a commit
 
 43. For a confirmed repair request and a newer terminal response on the same unchanged PR head, allow one separate clarification per task if an exact regression requirement or protected-file finding remains. Give publication 15 minutes. Never accept a summary as proof, disclose the patch, replay an uncertain write or authorize a merge or closure through this path.
+
+## Verifiable comparisons on older PRs
+
+44. Keep the submitted diff complete and pinned. If the target comparison reaches 300 files, allow only exact proof that every submitted path has an unchanged regular blob and mode in both complete trees. For one missing concurrent text patch in a complete comparison, reconstruct it from verified bounded blobs. Require GitHub line totals, existing screens, review and CI. Fail closed on conflicting or incomplete evidence.
