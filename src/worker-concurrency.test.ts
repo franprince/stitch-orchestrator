@@ -978,3 +978,95 @@ test("nextPlan + priority fillPlan reuses pulls/{num} cache with at most one fet
     expect(count, `PR #${pr} fetched ${count} times`).toBe(1);
   }
 });
+
+test("re-reads pulls/{num} once when mergeable is null in individual inspection and priority fillPlan, and fetches once when defined", async () => {
+  const items = makeItems(3);
+
+  const runScenario = async (mode: "individual" | "individual-first" | "priority-fill") => {
+    const pulls = items.map((item, idx) =>
+      makePlannablePull(
+        item.pr,
+        item.head_sha,
+        new Date(Date.UTC(2026, 0, 1, 0, idx)).toISOString(),
+      ),
+    );
+    const conflictPr = mode === "individual-first" ? items[0].pr : items[1].pr;
+    const pullFetchCounts = new Map<number, number>();
+
+    const api: API = async (path) => {
+      if (path.startsWith("pulls?state=open")) return pulls;
+      if (path === "branches/develop") return { commit: { sha: baseSha } };
+      if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+      if (path.includes("/reviews?")) return [];
+      const filesMatch = path.match(/^pulls\/(\d+)\/files\?/);
+      if (filesMatch) {
+        const pr = Number(filesMatch[1]);
+        const item = items.find((i) => i.pr === pr)!;
+        return [{ filename: item.paths[0], status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+      }
+      const pullMatch = path.match(/^pulls\/(\d+)$/);
+      if (pullMatch) {
+        const pr = Number(pullMatch[1]);
+        const count = (pullFetchCounts.get(pr) ?? 0) + 1;
+        pullFetchCounts.set(pr, count);
+        const base = pulls.find((p) => p.number === pr)!;
+        if (pr === conflictPr) {
+          return count === 1
+            ? { ...base, mergeable: null, mergeable_state: "unknown" }
+            : { ...base, mergeable: false, mergeable_state: "dirty" };
+        }
+        return base;
+      }
+      throw Error(`Unexpected path: ${path}`);
+    };
+
+    const q = new Queue(":memory:");
+    const worker = new ApprovedWorker(q, () => api);
+    worker.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(worker.controls.read().revision),
+        limit: "6",
+        batchSize: "6",
+      }),
+      [repo],
+    );
+
+    if (mode === "priority-fill") {
+      worker.requests.enqueue({ repo, num: items[0].pr, sha: items[0].head_sha });
+    } else {
+      for (const item of items) {
+        worker.requests.enqueue({ repo, num: item.pr, sha: item.head_sha });
+      }
+    }
+
+    const plan = await worker[workerInternal.nextPlan](repo);
+    return { plan, pullFetchCounts };
+  };
+
+  // 1. Individual inspection: second manual PR returns mergeable=null then dirty -> not grouped
+  {
+    const { plan, pullFetchCounts } = await runScenario("individual");
+    expect(plan?.items.map((i) => i.pr)).toEqual([items[0].pr, items[2].pr]);
+    expect(pullFetchCounts.get(items[0].pr)).toBe(1);
+    expect(pullFetchCounts.get(items[1].pr)).toBe(2);
+    expect(pullFetchCounts.get(items[2].pr)).toBe(1);
+  }
+
+  // 2. Individual inspection: first manual PR returns mergeable=null then dirty -> standalone conflict, not grouped
+  {
+    const { plan, pullFetchCounts } = await runScenario("individual-first");
+    expect(plan?.items.map((i) => i.pr)).toEqual([items[0].pr]);
+    expect(plan?.items[0]?.conflict).toBeTrue();
+    expect(pullFetchCounts.get(items[0].pr)).toBe(2);
+  }
+
+  // 3. Priority fillPlan: queued sibling returns mergeable=null then dirty -> not grouped
+  {
+    const { plan, pullFetchCounts } = await runScenario("priority-fill");
+    expect(plan?.items.map((i) => i.pr)).toEqual([items[0].pr, items[2].pr]);
+    expect(pullFetchCounts.get(items[0].pr)).toBe(1);
+    expect(pullFetchCounts.get(items[1].pr)).toBe(2);
+    expect(pullFetchCounts.get(items[2].pr)).toBe(1);
+  }
+});

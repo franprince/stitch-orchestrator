@@ -34,6 +34,7 @@ import {
   includesRevision,
   inspectSource,
   type PullCache,
+  pullCacheKey,
   reviewable,
 } from "./candidate";
 import {
@@ -1359,7 +1360,17 @@ export class Worker {
           if (repair) return { j, source, repair };
           return;
         }
-        const latest = source.pull;
+        let latest = source.pull;
+        if (priority && latest.mergeable === null) {
+          latest = await limitedApi("pulls/" + source.item.pr);
+          if (signal.aborted) return;
+          if (eligible(latest, r, source.item.head_sha)) {
+            pullCache.set(pullCacheKey(r, source.item.pr, source.item.head_sha), latest);
+          }
+        }
+        if (latest.mergeable === false || latest.mergeable_state === "dirty") {
+          source.item.conflict = true;
+        }
         const priorityPullBlocked =
           Boolean(priority) &&
           (source.item.conflict ||
@@ -1544,9 +1555,17 @@ export class Worker {
     });
     if (signal?.aborted) return { kind: "aborted" };
     if ("reason" in source) return { kind: "reject", reason: source.reason };
-    const { item, pull: latest } = source;
+    const { item } = source;
+    let latest = source.pull;
     if (parent && inspectionOnly(item) && request.astraBatch === undefined)
       return { kind: "reject", reason: "Este cambio requiere inspección manual." };
+    if (latest.mergeable === null) {
+      latest = await api("pulls/" + num);
+      if (signal?.aborted) return { kind: "aborted" };
+      if (eligible(latest, repo, sha)) {
+        ctx.pullCache.set(pullCacheKey(repo, num, sha), latest);
+      }
+    }
     const pullReject = !eligible(latest, repo, sha)
       ? stale
       : latest.labels?.some(rejectionLabel)
