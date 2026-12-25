@@ -4033,6 +4033,7 @@ function editReleasePolicy(repo) {
 function releaseDetail(x) {
   const branchName = "release/" + (x.sourceVersion ?? x.version);
   const hasBranch = !!x.sha || !!x.pr;
+  const paused = stopped(x.repo);
   const content = [badge(releaseState(x.state, x.reason))];
   const cause = formatReleaseReason(x);
   const technicalDetail = formatReleaseTechnicalDetail(x);
@@ -4072,7 +4073,8 @@ function releaseDetail(x) {
     ]);
   if (x.refreshed) detailFields.push(["Actualizaciones", String(x.refreshed)]);
   if (x.onlyPR) detailFields.push(["Modo", "Verificar sin publicar"]);
-  if (x.retryAt) detailFields.push(["Próximo intento", date(x.retryAt) + " ART"]);
+  if (x.retryAt)
+    detailFields.push(["Próximo intento", paused ? "En pausa" : date(x.retryAt) + " ART"]);
   if (x.failures) detailFields.push(["Fallos consecutivos", String(x.failures)]);
   if (x.lastError) detailFields.push(["Último error", x.lastError]);
   if (technicalDetail) detailFields.push(["Detalle técnico", technicalDetail]);
@@ -4122,7 +4124,6 @@ function releaseDetail(x) {
       );
     } else {
       const publishEnabled = data.publish.includes(x.repo);
-      const paused = stopped(x.repo);
       const busy =
         latest &&
         ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
@@ -4350,7 +4351,8 @@ function showReleases(repos) {
       const row = releaseRow(repo, latest, true);
       const cfg = data.releaseSettings?.[repo];
       if (!cfg) return row;
-      if (latest?.retryAt) {
+      const paused = stopped(repo);
+      if (latest?.retryAt && !paused) {
         const retry = button(
           "policy-edit policy-retry flex",
           "Ver detalle del reintento de " + repo,
@@ -4368,7 +4370,11 @@ function showReleases(repos) {
         settings.setAttribute("aria-haspopup", "dialog");
         return div("release-project", row, div("policy-footer flex", retry, settings));
       }
-      const when = cfg.nextAt ? "Próxima · " + date(cfg.nextAt) : "Solo manual";
+      const when = paused
+        ? "En pausa"
+        : cfg.nextAt
+          ? "Próxima · " + date(cfg.nextAt)
+          : "Solo manual";
       const edit = button(
         "policy-edit flex",
         "Configurar releases de " + repo,
@@ -4377,6 +4383,7 @@ function showReleases(repos) {
         span("", when),
         icon("filters"),
       );
+      edit.setAttribute("aria-haspopup", "dialog");
       return div("release-project", row, edit);
     }),
   );
