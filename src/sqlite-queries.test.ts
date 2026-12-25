@@ -810,7 +810,7 @@ test("repo-filtered batch queries handle empty lists, deduplicate repos, and pre
   // Each query bound only the 2 deduplicated repos and used SQLite expression indexes.
   expect(executed).toHaveLength(3);
   const expectedIndexes = [
-    "idx_batches_repo_started",
+    "idx_batches_repo (",
     "idx_batches_repo_state",
     "idx_batches_repo_state",
   ];
@@ -1936,7 +1936,7 @@ test("EXPLAIN QUERY PLAN confirms openPullRows and listForPRs use indexes withou
     10,
     20,
   );
-  expect(listPrsPlan.join(" ")).toMatch(/SEARCH b USING INDEX idx_batches_repo_(started|state)/);
+  expect(listPrsPlan.join(" ")).toMatch(/SEARCH b USING INDEX idx_batches_repo \(/);
   expect(listPrsPlan.join(" ")).not.toContain("SCAN batches");
   expect(listPrsPlan.join(" ")).not.toContain("SCAN b ");
   q.db.close();
@@ -2863,35 +2863,16 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
     { repo: "franprince/imported-app", pr: 99, run: 77 },
   ]);
 
-  // Verify EXPLAIN QUERY PLAN for both batches queries (candidates + superseding newer rows),
+  // Verify EXPLAIN QUERY PLAN for the batches CTE query (candidates + superseding check),
   // dependency_prs, loop_pc, and deps.busy().
   const batchesQueries = executed.filter((e) => /\bFROM\s+batches\b/i.test(e.sql));
-  expect(batchesQueries).toHaveLength(2);
+  expect(batchesQueries).toHaveLength(1);
 
-  const batchesCandidateQuery = batchesQueries.find((e) => e.sql.includes("$.state"));
-  expect(batchesCandidateQuery).toBeDefined();
-  const batchesPlan = explain(
-    q.db,
-    batchesCandidateQuery!.sql,
-    ...batchesCandidateQuery!.params,
-  ).join(" | ");
+  const batchesPlan = explain(q.db, batchesQueries[0].sql, ...batchesQueries[0].params).join(" | ");
   expect(batchesPlan).toContain("SEARCH batches USING INDEX idx_batches_repo_state");
+  expect(batchesPlan).toContain("SEARCH b USING INDEX idx_batches_repo (");
   expect(batchesPlan).not.toMatch(/\bSCAN batches\b/);
-
-  const batchesNewerQuery = batchesQueries.find((e) => !e.sql.includes("$.state"));
-  expect(batchesNewerQuery).toBeDefined();
-  const oldestCandidateRowid = q.db
-    .query<{ rowid: number }, [string]>("SELECT rowid FROM batches WHERE id = ?")
-    .get(holdSuperseded.id)?.rowid;
-  expect(oldestCandidateRowid).toBeDefined();
-  expect(oldestCandidateRowid!).toBeGreaterThan(500);
-  expect(batchesNewerQuery!.params).toContain(oldestCandidateRowid!);
-  const batchesNewerPlan = explain(q.db, batchesNewerQuery!.sql, ...batchesNewerQuery!.params).join(
-    " | ",
-  );
-  expect(batchesNewerPlan).toContain("SEARCH batches USING INTEGER PRIMARY KEY (rowid>?)");
-  expect(batchesNewerPlan).not.toMatch(/\bSCAN batches\b/);
-  expect(batchesNewerPlan).not.toContain("idx_batches_repo_");
+  expect(batchesPlan).not.toMatch(/\bSCAN b\b/);
 
   const depQueueQuery = executed.find(
     (e) => /\bFROM\s+dependency_prs\b/i.test(e.sql) && e.sql.includes("ORDER BY updated DESC"),

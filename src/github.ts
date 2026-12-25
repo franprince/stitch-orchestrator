@@ -69,33 +69,41 @@ function routineRead(path: string) {
   );
 }
 
+// Shared read allowlist for PR-scoped clients.
+function pullRead(pr: number): (path: string) => boolean {
+  const pull = "pulls/" + pr;
+  const reads = new Set([
+    pull,
+    "branches/develop",
+    "issues/" + pr + "/comments?per_page=100",
+    pull + "/reviews?per_page=100",
+    pull + "/comments?per_page=100",
+  ]);
+  const files = new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$");
+  return (path: string) =>
+    reads.has(path) ||
+    routineRead(path) ||
+    files.test(path) ||
+    /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
+    /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path);
+}
+
 // Never register the worker's own repository as a general-purpose target.
 // This client can read one PR and post only the fixed review command.
 export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
   if (!Number.isSafeInteger(pr) || pr < 1) throw Error("Invalid PR");
   const api = repository(ownRepo, request);
   const comments = "issues/" + pr + "/comments";
-  const pull = "pulls/" + pr;
-  const reads = [
-    pull,
-    "branches/develop",
-    comments + "?per_page=100",
-    pull + "/reviews?per_page=100",
-    pull + "/comments?per_page=100",
-  ];
+  const sharedRead = pullRead(pr);
   return async (path, method = "GET", body) => {
     if (
       method === "GET" &&
-      (reads.includes(path) ||
-        routineRead(path) ||
+      (sharedRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
         /^contents\/\.github\/workflows\/(?:ci|container-release)\.yml\?ref=[a-f0-9]{40}$/.test(
           path,
         ) ||
-        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
-        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
-        /^actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100$/.test(path) ||
-        /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
+        /^actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100$/.test(path))
     )
       return api(path);
     if (
@@ -423,12 +431,8 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     throw Error("Invalid Loop PR");
   const api = repository(repo, request);
   const pull = "pulls/" + pr;
+  const sharedRead = pullRead(pr);
   const reads = new Set([
-    pull,
-    "branches/develop",
-    "issues/" + pr + "/comments?per_page=100",
-    pull + "/reviews?per_page=100",
-    pull + "/comments?per_page=100",
     "actions/workflows?per_page=100",
     "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
     "commits/" + sha + "/check-runs?per_page=100",
@@ -442,13 +446,10 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
   const scoped: LoopPullAPI = async (path, method = "GET") => {
     if (
       method === "GET" &&
-      (reads.has(path) ||
+      (sharedRead(path) ||
+        reads.has(path) ||
         objects.has(path) ||
-        routineRead(path) ||
-        /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path) ||
-        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
-        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
-        /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
+        /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path))
     ) {
       const data = await api(path);
       if (!data) return data;

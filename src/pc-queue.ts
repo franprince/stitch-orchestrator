@@ -1,14 +1,15 @@
 // Read-only command invoked over the owner's existing SSH connection.
 // Never send patches, tokens or routine details to the runner host.
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { checks, workflows } from "./ci";
 import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
 import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
-import { builtins, fullName } from "./queue";
+import { builtins, fullName, openDatabase } from "./queue";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
+import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
 // Only explicit registry entries can authorize additional PC targets.
@@ -32,6 +33,32 @@ function activeProjects(db: Database, enabled: string[]) {
   );
 }
 
+// Expand each relevant batch once, starting at the oldest pending request per repo.
+// A newer batch in any state supersedes all requests sharing one of its PRs.
+export function pcBatchQuery(count: number) {
+  const repos = Array(count).fill("?").join(",");
+  return `WITH candidates AS MATERIALIZED (
+    SELECT rowid AS id, json_extract(data,'$.repo') AS repo, data FROM batches
+    WHERE json_extract(data,'$.repo') IN (${repos})
+      AND json_extract(data,'$.state') IN ('hold','waiting')
+      AND json_extract(data,'$.pc') IS NOT NULL
+  ), bounds AS (
+    SELECT repo, MIN(id) AS first FROM candidates GROUP BY repo
+  ), latest AS MATERIALIZED (
+    SELECT bounds.repo, json_extract(item.value,'$.pr') AS pr, MAX(b.rowid) AS id
+    FROM bounds CROSS JOIN batches b
+    CROSS JOIN json_each(b.data,'$.items') item
+    WHERE json_extract(b.data,'$.repo')=bounds.repo AND b.rowid>=bounds.first
+      AND item.type='object'
+    GROUP BY bounds.repo, json_extract(item.value,'$.pr')
+  )
+  SELECT c.data FROM candidates c
+  CROSS JOIN json_each(c.data,'$.items') item
+  CROSS JOIN latest l ON l.repo=c.repo AND l.pr=json_extract(item.value,'$.pr')
+  GROUP BY c.id HAVING MAX(l.id)=c.id
+  ORDER BY c.id DESC`;
+}
+
 export function requests(
   db: Database,
   enabled: string[],
@@ -47,71 +74,34 @@ export function requests(
   );
   if (paused.has("*")) return [];
   const active = new Set(activeProjects(db, registered));
-  const batchRepos = [...new Set(enabled)].filter((r) => active.has(r));
-  if (batchRepos.length) {
-    const placeholders = batchRepos.map(() => "?").join(",");
+  const eligibleRepos = [...active].filter((r) => enabled.includes(r));
+  if (eligibleRepos.length && hasTable(db, "batches")) {
     const rows = db
-      .query<{ rowid: number; data: string }, string[]>(
-        `SELECT rowid, data FROM batches
-         WHERE json_extract(data, '$.repo') IN (${placeholders})
-           AND json_extract(data, '$.state') IN ('hold', 'waiting')
-           AND json_extract(data, '$.pc') IS NOT NULL
-         ORDER BY rowid DESC`,
-      )
-      .all(...batchRepos);
-    const candidates = [];
+      .query<{ data: string }, string[]>(pcBatchQuery(eligibleRepos.length))
+      .all(...eligibleRepos);
     for (const row of rows) {
-      const b: Batch = JSON.parse(row.data);
+      const b = JSON.parse(row.data) as Batch;
       if (!waitingOnPC(b) || (!Object.hasOwn(builtins, b.repo) && !b.pc.custom)) continue;
-      candidates.push({ rowid: row.rowid, batch: b });
-    }
-    if (candidates.length) {
-      const minCandidateRowid = candidates[candidates.length - 1].rowid;
-      const candidateRepos = [...new Set(candidates.map(({ batch }) => batch.repo))];
-      const newerPlaceholders = candidateRepos.map(() => "?").join(",");
-      const latestRowidByPR = new Map<string, number>();
-      const newerRows = db
-        .query<{ rowid: number; data: string }, (string | number)[]>(
-          `SELECT rowid, data FROM batches
-           WHERE rowid > ?
-             AND +json_extract(data, '$.repo') IN (${newerPlaceholders})`,
-        )
-        .all(minCandidateRowid, ...candidateRepos);
-      for (const row of newerRows) {
-        const b: Batch = JSON.parse(row.data);
-        for (const item of b.items) {
-          const key = b.repo + "/" + item.pr;
-          const prev = latestRowidByPR.get(key);
-          if (prev === undefined || row.rowid > prev) latestRowidByPR.set(key, row.rowid);
-        }
-      }
-      for (const { rowid, batch: b } of candidates) {
-        const superseded = b.items.some(
-          (item) => (latestRowidByPR.get(b.repo + "/" + item.pr) ?? -1) > rowid,
-        );
-        if (superseded) continue;
-        ready.push({
-          repo: fullName(b.repo),
-          pr: b.pr,
-          branch: b.direct?.branch ?? "claude/stitch-" + b.id,
-          base: b.base_sha,
-          head: b.head,
-          ...(b.pc.custom
-            ? { ...b.pc.custom[0], batch: true }
-            : { workflow: ".github/workflows/" + workflows[b.repo], jobs: checks[b.repo] }),
-          ...b.pc,
-        });
-      }
-      ready.reverse();
+      ready.push({
+        repo: fullName(b.repo),
+        pr: b.pr,
+        branch: b.direct?.branch ?? "claude/stitch-" + b.id,
+        base: b.base_sha,
+        head: b.head,
+        ...(b.pc.custom
+          ? { ...b.pc.custom[0], batch: true }
+          : { workflow: ".github/workflows/" + workflows[b.repo], jobs: checks[b.repo] }),
+        ...b.pc,
+      });
     }
   }
+  ready.reverse();
   const repo = "asaichi-coffee";
   for (const project of active) {
     const store = project === repo;
     if (paused.has(project) || (store && !registered.includes(project))) continue;
     for (const table of ["dependency_prs", "loop_pc"]) {
-      if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
-        continue;
+      if (!hasTable(db, table)) continue;
       const dependency = table === "dependency_prs";
       const condition = dependency ? "status='waiting' AND " : "";
       const rows = db
@@ -233,25 +223,31 @@ export function productionRequest(db: Database, enabled: string[], publish: stri
 }
 
 if (import.meta.main) {
-  const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", { readonly: true });
-  const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
-  const active = (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
-  const releases = (process.env.RELEASE_REPOS ?? "").split(",");
-  console.log(
-    JSON.stringify(
-      process.argv[2] === "managed"
-        ? {
-            loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-            projects: managedProjects(db, enabled).map(fullName),
-            production: productionRequest(db, enabled, releases),
-            fallback: activeProjects(db, enabled).map(fullName),
-          }
-        : requests(
-            db,
-            enabled.filter((r) => active.includes(r)),
-            enabled.filter((r) => releases.includes(r)),
-            enabled,
-          ),
-    ),
-  );
+  const db = openDatabase((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
+    readonly: true,
+  });
+  try {
+    const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
+    const active = (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
+    const releases = (process.env.RELEASE_REPOS ?? "").split(",");
+    console.log(
+      JSON.stringify(
+        process.argv[2] === "managed"
+          ? {
+              loopChecks: pendingChecks(db, managedProjects(db, enabled)),
+              projects: managedProjects(db, enabled).map(fullName),
+              production: productionRequest(db, enabled, releases),
+              fallback: activeProjects(db, enabled).map(fullName),
+            }
+          : requests(
+              db,
+              enabled.filter((r) => active.includes(r)),
+              enabled.filter((r) => releases.includes(r)),
+              enabled,
+            ),
+      ),
+    );
+  } finally {
+    db.close();
+  }
 }

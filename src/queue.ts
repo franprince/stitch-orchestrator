@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { ensureQueueSchema } from "./schema";
 
 // Keep the stable key for SQLite, Dokploy and routine credentials after a GitHub rename.
 export const slug = (repo: string) =>
@@ -52,29 +53,28 @@ export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) 
   }
 }
 
+export const SQLITE_BUSY_TIMEOUT_MS = 5000;
+
+export interface OpenDatabaseOptions {
+  readonly?: boolean;
+  readwrite?: boolean;
+  create?: boolean;
+}
+
+export function openDatabase(path: string, options?: OpenDatabaseOptions) {
+  const db = new Database(path, options);
+  db.run(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS}`);
+  return db;
+}
+
 export class Queue {
   db: Database;
   constructor(path = ":memory:") {
-    this.db = new Database(path);
+    this.db = openDatabase(path);
     this.db.run(`
-      PRAGMA busy_timeout=5000;
       PRAGMA journal_mode=WAL;
-      CREATE TABLE IF NOT EXISTS jobs(
-        repo TEXT, num INTEGER, sha TEXT, title TEXT, created TEXT,
-        draft INTEGER, active INTEGER, state TEXT DEFAULT 'queued', session TEXT,
-        PRIMARY KEY(repo,num,sha)
-      );
-      CREATE INDEX IF NOT EXISTS idx_jobs_active_queue
-        ON jobs(created, repo, num)
-        WHERE active=1 OR state IN ('starting','running','unknown');
-      CREATE INDEX IF NOT EXISTS idx_jobs_in_flight
-        ON jobs(state)
-        WHERE state IN ('starting','running','unknown');
-      CREATE INDEX IF NOT EXISTS idx_jobs_repo_active
-        ON jobs(repo)
-        WHERE active=1;
-      CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
     `);
+    ensureQueueSchema(this.db);
   }
   replace(repo: Repo, rows: Pull[]) {
     this.db.transaction(() => {
