@@ -432,8 +432,7 @@ export class Worker {
     return { status: note.status, reason: note.reason, until: note.until };
   }
 
-  budget(repos: Repo[], controls = this.controls.read()) {
-    const now = Date.now();
+  budget(repos: Repo[], controls = this.controls.read(), now = Date.now()) {
     const stopped = this.controls.stops();
     const budget = quota(this.quotaInputs(now - 86_400_000, repos), repos, now, controls, stopped);
     const activeRepos = this.findActive()
@@ -767,6 +766,18 @@ export class Worker {
          WHERE json_extract(data, '$.started') > ?`,
       )
       .all(windowStart);
+    try {
+      const recentDispatches = this.q.db
+        .query<{ repo: Repo; started: number }, [number]>(
+          `SELECT repo, started
+           FROM batch_review_dispatches
+           WHERE started > ?`,
+        )
+        .all(windowStart);
+      recent.push(...recentDispatches);
+    } catch (err) {
+      if (!String(err).includes("no such table")) throw err;
+    }
     const seen = new Set(recent.map((x) => x.repo));
     if (repos) {
       const latest = this.q.db.prepare<{ started: number | null }, [string]>(

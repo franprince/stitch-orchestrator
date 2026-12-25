@@ -4,6 +4,7 @@ import { type API, github } from "./github";
 import { runMain } from "./main";
 import { fullName, type Pull, Queue, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
+import { Worker } from "./worker";
 
 const originalToken = process.env.GITHUB_TOKEN;
 const bot = { id: 42, login: "chatgpt-codex-connector[bot]", type: "Bot" };
@@ -749,4 +750,58 @@ test("daily quota persists in SQLite across cycles after closing completed or am
   expect(
     cAmb2.skipped.some((s) => s.repo === repo && s.num === 2 && s.reason === "quota"),
   ).toBeTrue();
+});
+
+test("Worker.budget() counts SQLite batch-review dispatches for 24h even after closing the review and releases after 24h", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha1 = "1".repeat(40);
+  const t0 = Date.now();
+
+  // Tolerates databases where batch_review_dispatches table has not been created yet.
+  const freshQueue = new Queue();
+  const freshWorker = new Worker(freshQueue);
+  expect(
+    freshWorker.controls.change(new URLSearchParams("revision=0&action=save&limit=1"), [repo]),
+  ).toBe("save");
+  const freshBudget = freshWorker.budget([repo]);
+  expect(freshBudget.used).toBe(0);
+  expect(freshBudget.remaining).toBe(1);
+  expect(freshBudget.order).toEqual([repo]);
+
+  // Dispatch via cycle with limit=1, close the review, and verify Worker.budget() drops to 0 within 24h.
+  const q = new Queue();
+  const worker = new Worker(q);
+  expect(
+    worker.controls.change(new URLSearchParams("revision=0&action=save&limit=1"), [repo]),
+  ).toBe("save");
+
+  const pulls = [makePull(repo, 1, sha1)];
+  const api: API = async (path) => (path.startsWith("pulls?state=open") ? pulls : []);
+  const request = (async () =>
+    Response.json({ claude_code_session_id: "session_worker_quota_1" })) as unknown as typeof fetch;
+
+  const cycle = await runBatchReviewCycle({
+    q,
+    repos: [repo],
+    maxConcurrent: 1,
+    client: () => api,
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+    now: () => t0,
+  });
+  expect(cycle.dispatched.map((d) => d.num)).toEqual([1]);
+
+  q.finish(repo, 1, sha1, "done");
+  expect(q.inFlightCount()).toBe(0);
+
+  const within24h = worker.budget([repo]);
+  expect(within24h.used).toBe(1);
+  expect(within24h.remaining).toBe(0);
+  expect(within24h.order).toEqual([]);
+
+  // After 24 hours elapse, the worker budget is released again.
+  const after24h = worker.budget([repo], undefined, t0 + 86_400_000);
+  expect(after24h.used).toBe(0);
+  expect(after24h.remaining).toBe(1);
+  expect(after24h.order).toEqual([repo]);
 });
