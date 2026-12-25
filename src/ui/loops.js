@@ -165,7 +165,8 @@ function createLoopPanel() {
   }
   function recommendation(p, s, allowRetry = false) {
     const { verdict, reason, pr } = s.advice;
-    const [label, color, symbol] = verdicts[verdict];
+    const [label, color, symbol] =
+      s.sharedGoalPR && s.automatic ? ["Mismo objetivo", "muted", "info"] : verdicts[verdict];
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
     if (s.automatic) {
@@ -217,7 +218,10 @@ function createLoopPanel() {
     verdict = "",
     tab,
     page = 0,
-    historyView = "tasks";
+    historyView = "tasks",
+    staleExpanded = false,
+    staleRefreshBtn = null,
+    staleRefreshLabel = null;
   const picks = new Map();
   let visibleKeys = new Set();
   const goals = (p, s) => p.goals.filter((g) => (s.goals || []).includes(g.id));
@@ -284,16 +288,32 @@ function createLoopPanel() {
     return result;
   }
 
-  function loopNotice(message, tone = false, action = null) {
+  function loopNotice(message, tone = false, action = null, { sync = false } = {}) {
     notice(message, tone, action);
     const box = $("notice");
-    if (box?.dataset) box.dataset.scope = "loops";
+    if (box?.dataset) {
+      box.dataset.scope = "loops";
+      if (sync) box.dataset.sync = "loops";
+    }
   }
   function clearLoopNotice() {
     if ($("notice")?.dataset?.scope === "loops") clearNotice();
   }
   function cooldownSeconds() {
     return cooldownRemainingMs > 0 ? Math.ceil(cooldownRemainingMs / 1000) : 0;
+  }
+  function syncStaleRefreshControl() {
+    if (!staleRefreshBtn?.isConnected) return;
+    const seconds = cooldownSeconds();
+    staleRefreshBtn.disabled = syncing || seconds > 0;
+    if (syncing) staleRefreshBtn.setAttribute("aria-busy", "true");
+    else staleRefreshBtn.removeAttribute("aria-busy");
+    if (staleRefreshLabel) {
+      staleRefreshLabel.replaceChildren(syncing ? "Actualizando…" : "Actualizar");
+    }
+    staleRefreshBtn.setAttribute("aria-label", syncing ? "Actualizando loops" : "Actualizar loops");
+    staleRefreshBtn.title =
+      seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "Actualizar loops";
   }
   function applyRefreshCooldown() {
     const seconds = cooldownSeconds();
@@ -305,6 +325,7 @@ function createLoopPanel() {
       btn.disabled = false;
       if (location.hash === "#loops") btn.title = "Actualizar loops";
     }
+    syncStaleRefreshControl();
   }
   function clearCooldown({ dismissNotice = false } = {}) {
     clearTimeout(cooldownTimer);
@@ -319,6 +340,7 @@ function createLoopPanel() {
     } else {
       cooldownNotice = false;
     }
+    syncStaleRefreshControl();
   }
   function startCooldown(ms) {
     clearTimeout(cooldownTimer);
@@ -375,8 +397,14 @@ function createLoopPanel() {
       $("loop-advisor").hidden = $("loop-history").hidden = $("loop-selection").hidden = true;
       if ($("loop-review-banner")) $("loop-review-banner").hidden = true;
       $("loop-alerts").replaceChildren();
+      staleExpanded = false;
+      staleRefreshBtn = null;
+      staleRefreshLabel = null;
     } else if (location.hash !== "#loops") {
       syncPoll = null;
+      staleExpanded = false;
+      staleRefreshBtn = null;
+      staleRefreshLabel = null;
       clearPoll();
       clearCooldown();
       clearLoopNotice();
@@ -554,10 +582,12 @@ function createLoopPanel() {
           boardEtag = null;
           syncing = true;
           $("refresh").setAttribute("aria-busy", "true");
+          syncStaleRefreshControl();
         },
         onFinally() {
           syncing = false;
           $("refresh").removeAttribute("aria-busy");
+          syncStaleRefreshControl();
         },
       },
     );
@@ -570,7 +600,7 @@ function createLoopPanel() {
     status.setAttribute("role", "status");
     const list = div("loop-app-list");
     const cancel = button("btn", "", () => $("detail").close(), "Cancelar");
-    const retry = button("btn", "", importApps, "Volver a consultar");
+    const retry = button("btn primary", "", importApps, "Volver a consultar");
     const submit = button("btn primary", "", null, "Importar");
     retry.hidden = submit.hidden = submit.disabled = true;
     const feedback = el("p", "loop-error");
@@ -582,17 +612,33 @@ function createLoopPanel() {
     );
     showDetail("Gestionar apps de Loops", content);
     const current = () => content.isConnected && $("detail").open;
-    const failed = (message) => {
+    const selected = new Set();
+    let available = [];
+    const setListDisabled = (disabled) => {
+      for (const control of list.querySelectorAll("input")) control.disabled = disabled;
+      for (const control of list.querySelectorAll("button")) control.disabled = disabled;
+    };
+    const failed = (
+      message,
+      { unlockList = false, focusTarget = retry, notifyOnClose = false } = {},
+    ) => {
       feedback.textContent = message;
-      submit.hidden = true;
+      const showSubmit = unlockList && available.length > 0;
+      submit.hidden = !showSubmit;
+      submit.disabled = !showSubmit || !selected.size || selected.size > 50;
       retry.hidden = false;
+      retry.disabled = false;
+      retry.className = showSubmit ? "btn" : "btn primary";
       cancel.disabled = false;
       cancel.textContent = "Cerrar";
+      cancel.setAttribute("aria-label", "Cerrar");
+      if (unlockList) setListDisabled(false);
+      if (current()) focusTarget?.focus?.({ preventScroll: true });
+      else if (notifyOnClose) loopNotice(message, true);
     };
     const lockControls = () => {
-      submit.disabled = cancel.disabled = true;
-      for (const control of list.querySelectorAll("input")) control.disabled = true;
-      for (const control of list.querySelectorAll("button")) control.disabled = true;
+      submit.disabled = retry.disabled = cancel.disabled = true;
+      setListDisabled(true);
     };
     let apps;
     try {
@@ -601,23 +647,26 @@ function createLoopPanel() {
       if (res.status === 409) {
         status.textContent = "Reanudá el orquestador para consultar Stitch.";
         submit.hidden = true;
+        retry.hidden = false;
         cancel.textContent = "Cerrar";
+        cancel.setAttribute("aria-label", "Cerrar");
+        if (current()) retry.focus?.({ preventScroll: true });
         return;
       }
       if (!res.ok) throw Error();
       ({ apps } = await res.json());
     } catch {
+      if (!current()) return;
       status.textContent = "";
       return failed("No se pudieron consultar las apps de Stitch.");
     }
     if (!current()) return;
-    const selected = new Set();
     const unavailable = {
       ambiguous: "Más de un workspace coincide",
       paused: "Proyecto en pausa",
     };
     const imported = apps.filter((a) => a.status === "added");
-    const available = apps.filter((a) => a.status === "available" && a.key);
+    available = apps.filter((a) => a.status === "available" && a.key);
     const configured = apps.filter((a) => a.status === "configured");
     const other = apps.filter(
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
@@ -635,37 +684,81 @@ function createLoopPanel() {
         el("h3", "loop-app-section-title", title),
         div("loop-app-group", ...rows),
       );
-
-    let activeConfirm = null;
-    const removeApp = async (app, confirmBtn) => {
+    const readonlyRow = (app, badge) =>
+      div(
+        "loop-app loop-app-readonly",
+        span("loop-app-name", githubRepo(app.repo)),
+        el("small", "loop-app-badge", badge),
+      );
+    const submitCatalog = async (
+      body,
+      busyBtn,
+      busyLabel,
+      errorMessage,
+      onSuccess,
+      { onFailure, errorOptions } = {},
+    ) => {
       if (saving || !current()) return;
       saving = true;
       lockControls();
-      confirmBtn.textContent = "Quitando…";
+      busyBtn.textContent = busyLabel;
       feedback.textContent = "";
-      const body = new URLSearchParams({
-        action: "remove",
-        repo: app.repo,
-        confirm: "remove:1",
-      });
       try {
         const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
         if (result.reloaded) return;
-        if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
-        if (current()) $("detail").close();
-        expanded.delete(app.repo);
-        if ($("repo").value === app.repo) $("repo").value = "";
-        if (location.hash === "#loops") {
-          if (!picks.size || loop === app.repo || loop.startsWith(app.repo + "\0")) reset();
-          invalidate();
-          loopNotice("App quitada del panel.");
+        if (result.stale) {
+          onFailure?.();
+          return failed("Cambió el catálogo. Volvé a consultar las apps.", {
+            unlockList: false,
+            focusTarget: retry,
+            notifyOnClose: true,
+          });
         }
+        if (current()) $("detail").close();
+        onSuccess();
       } catch {
-        return failed("No se pudo quitar la app. Consultá el catálogo antes de reintentar.");
+        onFailure?.();
+        return failed(errorMessage, { ...errorOptions, notifyOnClose: true });
       } finally {
         saving = false;
       }
       await refresh();
+    };
+
+    let activeConfirm = null;
+    const removeApp = (app, confirmBtn, closeConfirm, removeBtn) => {
+      const restoreConfirm = () => {
+        confirmBtn.textContent = "Confirmar";
+        closeConfirm(false, { force: true });
+      };
+      return submitCatalog(
+        new URLSearchParams({
+          action: "remove",
+          repo: app.repo,
+          confirm: "remove:1",
+        }),
+        confirmBtn,
+        "Quitando…",
+        "No se pudo quitar la app. Consultá el catálogo antes de reintentar.",
+        () => {
+          expanded.delete(app.repo);
+          if ($("repo").value === app.repo) $("repo").value = "";
+          if (location.hash === "#loops") {
+            if (!picks.size) {
+              reset();
+            } else if (loop === app.repo || loop.startsWith(app.repo + "/")) {
+              loop = "";
+              page = 0;
+            }
+            invalidate();
+            loopNotice("App quitada del panel.");
+          }
+        },
+        {
+          onFailure: restoreConfirm,
+          errorOptions: { unlockList: true, focusTarget: removeBtn },
+        },
+      );
     };
 
     if (imported.length) {
@@ -688,8 +781,8 @@ function createLoopPanel() {
             "loop-app-confirm-note",
             "¿Quitar del panel? No modifica Stitch.",
           );
-          const closeConfirm = (focusBack) => {
-            if (saving) return;
+          const closeConfirm = (focusBack, { force = false } = {}) => {
+            if (saving && !force) return;
             confirmBar.remove();
             row.classList.remove("is-confirming");
             removeBtn.hidden = false;
@@ -700,7 +793,7 @@ function createLoopPanel() {
           const confirmRemove = button(
             "btn primary",
             "",
-            () => removeApp(app, confirmRemove),
+            () => removeApp(app, confirmRemove, closeConfirm, removeBtn),
             "Confirmar",
           );
           const confirmBar = div(
@@ -727,7 +820,6 @@ function createLoopPanel() {
             ? "Rama develop"
             : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura";
         const name = githubRepo(app.repo);
-        pick.setAttribute("aria-label", name);
         pick.onchange = () => {
           if (pick.checked) selected.add(app.key);
           else selected.delete(app.key);
@@ -741,24 +833,12 @@ function createLoopPanel() {
     }
 
     if (configured.length) {
-      const rows = configured.map((app) =>
-        div(
-          "loop-app loop-app-readonly",
-          span("loop-app-name", githubRepo(app.repo)),
-          el("small", "loop-app-badge", "Configurada en el servidor"),
-        ),
-      );
+      const rows = configured.map((app) => readonlyRow(app, "Configurada en el servidor"));
       list.append(section("Configuradas en el servidor (" + configured.length + ")", rows));
     }
 
     if (other.length) {
-      const rows = other.map((app) =>
-        div(
-          "loop-app loop-app-readonly",
-          span("loop-app-name", githubRepo(app.repo)),
-          el("small", "loop-app-badge", unavailable[app.status] || "No disponible"),
-        ),
-      );
+      const rows = other.map((app) => readonlyRow(app, unavailable[app.status] || "No disponible"));
       list.append(section("No disponibles (" + other.length + ")", rows));
     }
 
@@ -767,36 +847,31 @@ function createLoopPanel() {
     }
 
     submit.onclick = async () => {
-      if (saving || submit.disabled || !current()) return;
-      saving = true;
-      lockControls();
-      submit.textContent = "Importando…";
+      if (submit.disabled) return;
       const body = new URLSearchParams({ confirm: "import:" + selected.size });
       for (const key of selected) body.append("pick", key);
-      try {
-        const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
-        if (result.reloaded) return;
-        if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
-        if (current()) $("detail").close();
-        for (const app of apps) if (selected.has(app.key)) expanded.add(app.repo);
-        if (location.hash === "#loops") {
-          $("repo").value = "";
-          if (!picks.size) reset();
-          invalidate();
-          loopNotice(
-            selected.size === 1
-              ? "App importada. Sincronizando…"
-              : "Apps importadas. Sincronizando…",
-          );
-        }
-      } catch {
-        return failed(
-          "No se pudo confirmar la importación. Consultá el catálogo antes de reintentar.",
-        );
-      } finally {
-        saving = false;
-      }
-      await refresh();
+      await submitCatalog(
+        body,
+        submit,
+        "Importando…",
+        "No se pudo confirmar la importación. Consultá el catálogo antes de reintentar.",
+        () => {
+          for (const app of apps) if (selected.has(app.key)) expanded.add(app.repo);
+          if (location.hash === "#loops") {
+            $("repo").value = "";
+            if (!picks.size) reset();
+            invalidate();
+            loopNotice(
+              selected.size === 1
+                ? "App importada. Sincronizando…"
+                : "Apps importadas. Sincronizando…",
+              false,
+              null,
+              { sync: true },
+            );
+          }
+        },
+      );
     };
   }
 
@@ -1464,7 +1539,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Revisar · Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
+        "Revisar · Un PR del mismo objetivo aporta contexto. El agente decide si iniciar, descartar o esperar. Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
       ),
       el(
         "p",
@@ -1641,6 +1716,24 @@ function createLoopPanel() {
         return;
       }
       const projects = board.projects.filter(selectedRepo);
+      if (loop) {
+        const hasLoop = projects.some((p) =>
+          (p.goals || []).some((g) => p.repo + "/" + g.id === loop),
+        );
+        if (!hasLoop) {
+          const loopProject = projects.find(
+            (p) => loop === p.repo || loop.startsWith(p.repo + "/"),
+          );
+          if (!loopProject || loopProject.at > 0) {
+            loop = "";
+            page = 0;
+            loopNotice(
+              "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+              "info",
+            );
+          }
+        }
+      }
       const activeProjects = projects.filter((p) => !p.paused);
       const pausedCount = projects.length - activeProjects.length;
       const hasGithubMeta = activeProjects.some(
@@ -1688,6 +1781,7 @@ function createLoopPanel() {
         0,
       );
       data.loopCapacity = {
+        ...data.loopCapacity,
         automation: board.automation,
         credit: board.credit,
         limit: board.limit,
@@ -1710,11 +1804,15 @@ function createLoopPanel() {
               ? " · Inicio automático"
               : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
-      const alerts = [];
+      const globalAlerts = [];
+      const urgentGoalAlerts = [];
+      const projectAlerts = [];
+      const staleProjects = [];
       const goalStatuses = [];
       if (board.credit)
         $("loop-capacity").textContent +=
           " · API de modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
+      if (error) globalAlerts.push(el("p", "", error));
       if (board.credit?.remaining === 0) {
         const credit = board.credit;
         const warning = el(
@@ -1726,15 +1824,15 @@ function createLoopPanel() {
               : "") +
             " La selección de tareas y la revisión de PRs con rutinas de Claude usan la suscripción y pueden continuar.",
         );
-        alerts.push(warning);
+        globalAlerts.push(warning);
       }
       if (board.stitchRetryAt > Date.now())
-        alerts.push(
+        globalAlerts.push(
           el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),
         );
 
       if (board.githubRetryAt > Date.now())
-        alerts.push(
+        globalAlerts.push(
           el(
             "p",
             "",
@@ -1745,7 +1843,7 @@ function createLoopPanel() {
         );
       for (const p of projects) {
         if (p.paused) {
-          alerts.push(el("p", "", p.repo + " · En pausa"));
+          projectAlerts.push(el("p", "", p.repo + " · En pausa"));
           continue;
         }
         for (const g of p.goals) {
@@ -1762,7 +1860,7 @@ function createLoopPanel() {
             const row = el("p", "loop-alert-goal loop-alert-" + alertTone + " flex", copy);
             const stitchLink = stitchGoalLink(p.repo, g.id, "loop-stitch-link", "Ver en Stitch");
             if (stitchLink) row.append(stitchLink);
-            alerts.push(row);
+            urgentGoalAlerts.push(row);
           } else if (
             message &&
             (loop === p.repo + "/" + g.id || (!loop && projects.length === 1))
@@ -1776,11 +1874,10 @@ function createLoopPanel() {
             goalStatuses.push(el("p", "loop-alert-goal loop-alert-" + statusTone + " flex", copy));
           }
         }
-        if (p.error) alerts.push(el("p", "", p.repo + " · " + p.error));
-        else if (p.at && Date.now() - p.at > 6 * 60_000)
-          alerts.push(el("p", "", p.repo + " · Stitch desactualizado (" + ago(p.at) + ")"));
+        const stitchStale = !p.error && Boolean(p.at && Date.now() - p.at > 6 * 60_000);
+        if (p.error) projectAlerts.push(el("p", "", p.repo + " · " + p.error));
         if (p.readOnly)
-          alerts.push(
+          projectAlerts.push(
             el(
               "p",
               "",
@@ -1788,22 +1885,19 @@ function createLoopPanel() {
                 " · Solo lectura. Configurá develop como rama base en Stitch para iniciar tareas.",
             ),
           );
+        const githubStale = !p.githubError && Boolean(p.githubStale);
         if (p.githubError) {
           const detail =
             p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
-          alerts.push(el("p", "", p.repo + " · Error de sincronización de GitHub" + detail));
-        } else if (p.githubStale) {
-          alerts.push(
-            el(
-              "p",
-              "",
-              p.repo +
-                " · " +
-                (p.githubAt
-                  ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
-                  : "GitHub sin sincronizar"),
-            ),
-          );
+          projectAlerts.push(el("p", "", p.repo + " · Error de sincronización de GitHub" + detail));
+        }
+        if (stitchStale || githubStale) {
+          staleProjects.push({
+            repo: p.repo,
+            stitchAt: stitchStale ? p.at : 0,
+            githubStale,
+            githubAt: githubStale ? p.githubAt || 0 : 0,
+          });
         }
         for (const d of p.dismissalErrors || []) {
           const alert = el(
@@ -1819,11 +1913,119 @@ function createLoopPanel() {
             "Ver en Stitch",
           );
           if (stitchLink) alert.append(" ", stitchLink);
-          alerts.push(alert);
+          projectAlerts.push(alert);
         }
       }
-      if (error) alerts.unshift(el("p", "", error));
-      $("loop-alerts").replaceChildren(...alerts, ...goalStatuses);
+      staleRefreshBtn = null;
+      staleRefreshLabel = null;
+      let staleSummary = null;
+      if (staleProjects.length) {
+        const refreshLabel = span("", syncing ? "Actualizando…" : "Actualizar");
+        const refreshBtn = button(
+          "loop-alert-stale-refresh flex",
+          syncing ? "Actualizando loops" : "Actualizar loops",
+          () => {
+            if (syncing || cooldownSeconds() > 0) return;
+            void refresh({ manual: true });
+          },
+          icon("refresh"),
+          refreshLabel,
+        );
+        refreshBtn.type = "button";
+        refreshBtn.dataset.focusKey = "loop-stale-refresh";
+        refreshBtn.dataset.focusFallback =
+          staleProjects.length > 1
+            ? "loop-stale-toggle,loop-tab:0,loop-search"
+            : "loop-tab:0,loop-search";
+        staleRefreshBtn = refreshBtn;
+        staleRefreshLabel = refreshLabel;
+        if (staleProjects.length === 1) {
+          const entry = staleProjects[0];
+          const singleParts = [];
+          if (entry.stitchAt) {
+            singleParts.push("Stitch desactualizado (" + ago(entry.stitchAt) + ")");
+          }
+          if (entry.githubStale) {
+            singleParts.push(
+              entry.githubAt
+                ? "GitHub desactualizado (" + ago(entry.githubAt) + ")"
+                : "GitHub sin sincronizar",
+            );
+          }
+          staleSummary = div(
+            "loop-alert-stale loop-alert-stale-single flex",
+            span(
+              "loop-alert-copy flex",
+              icon("warning"),
+              span("", entry.repo + " · " + singleParts.join(" · ")),
+            ),
+            refreshBtn,
+          );
+        } else {
+          const summaryParts = [];
+          const stitchTimes = staleProjects.map((s) => s.stitchAt).filter((ts) => ts > 0);
+          if (stitchTimes.length) {
+            summaryParts.push("Stitch " + ago(Math.min(...stitchTimes)));
+          }
+          const githubEntries = staleProjects.filter((s) => s.githubStale);
+          if (githubEntries.length) {
+            const oldestGithub = Math.min(...githubEntries.map((s) => s.githubAt || 0));
+            summaryParts.push(
+              oldestGithub ? "GitHub " + ago(oldestGithub) : "GitHub sin sincronizar",
+            );
+          }
+          const summaryText =
+            "Sincronización desactualizada en " +
+            staleProjects.length +
+            " proyectos · " +
+            summaryParts.join(" · ");
+          const toggleLabel = span("", staleExpanded ? "Ocultar detalle" : "Ver detalle");
+          const summary = el(
+            "summary",
+            "loop-alert-stale-summary flex",
+            span("loop-alert-copy flex", icon("warning"), span("", summaryText)),
+            span("loop-alert-stale-toggle flex", toggleLabel, icon("down")),
+          );
+          summary.dataset.focusKey = "loop-stale-toggle";
+          summary.dataset.focusFallback = "loop-stale-refresh,loop-tab:0,loop-search";
+          const breakdown = el(
+            "ul",
+            "loop-alert-stale-list",
+            ...staleProjects.map((entry) => {
+              const ages = [];
+              if (entry.stitchAt) ages.push("Stitch " + ago(entry.stitchAt));
+              if (entry.githubStale) {
+                ages.push(
+                  entry.githubAt ? "GitHub " + ago(entry.githubAt) : "GitHub sin sincronizar",
+                );
+              }
+              return el(
+                "li",
+                "flex",
+                span("loop-alert-stale-repo", entry.repo),
+                span("loop-alert-stale-age", ages.join(" · ")),
+              );
+            }),
+          );
+          const details = el("details", "loop-alert-stale-details", summary, breakdown);
+          details.open = staleExpanded;
+          details.ontoggle = () => {
+            if (details.isConnected) {
+              staleExpanded = details.open;
+              toggleLabel.replaceChildren(details.open ? "Ocultar detalle" : "Ver detalle");
+            }
+          };
+          staleSummary = div("loop-alert-stale", details, refreshBtn);
+        }
+      }
+      $("loop-alerts").replaceChildren(
+        ...globalAlerts,
+        ...urgentGoalAlerts,
+        ...projectAlerts,
+        ...(staleSummary ? [staleSummary] : []),
+        ...goalStatuses,
+      );
+      syncStaleRefreshControl();
       const groups = new Map();
       const lists = tabs.map(() => []);
       const archived = [];

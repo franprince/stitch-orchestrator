@@ -1,4 +1,9 @@
-import { groupedSourceFiles, maxAutoMergeLines } from "./batch-limits";
+import {
+  groupedSourceFiles,
+  maxAutoMergeLines,
+  maxBatchFiles,
+  maxBatchLines,
+} from "./batch-limits";
 import type { Repo } from "./queue";
 import { isTriggerId } from "./routine";
 
@@ -50,6 +55,34 @@ export const largeChange = (i: ReviewInput) => exceedsGroupSize(i.paths.length, 
 export const inspectionOnly = (i: ReviewInput) =>
   i.paths.some((p) => backendPath(p) && !p.startsWith("tests/")) &&
   (i.lines ?? Infinity) > maxAutoMergeLines;
+
+export function batchExclusion(
+  items: ReviewInput[],
+  item: ReviewInput,
+): { reason: string; waitReason: "file-overlap" | "batch-capacity" } | undefined {
+  if (!items.length) return;
+  const paths = new Set(items.flatMap((i) => i.paths));
+  if (items.reduce((n, i) => n + i.lines!, item.lines!) > maxBatchLines)
+    return {
+      reason: `Con este PR el lote superaría las ${maxBatchLines} líneas.`,
+      waitReason: "batch-capacity",
+    };
+  if (paths.size + item.paths.length > maxBatchFiles)
+    return {
+      reason: `Con este PR el lote superaría los ${maxBatchFiles} archivos.`,
+      waitReason: "batch-capacity",
+    };
+  if (item.paths.some((path) => paths.has(path)))
+    return {
+      reason: "Comparte archivos con otro PR del lote. Espera un lote separado.",
+      waitReason: "file-overlap",
+    };
+  if (inspectionOnly(item) || largeChange(item))
+    return {
+      reason: "Este cambio necesita una revisión individual.",
+      waitReason: "batch-capacity",
+    };
+}
 
 export function requiresOpus(reasons: string[]) {
   return reasons.some((reason) =>

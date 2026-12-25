@@ -2,3 +2,10 @@
 2. Recognize the workflow for managed projects, validate the job contract, and extend private dispatch to registered imports.
 3. Provision the same reviewed file through a bounded setup PR on future imports. Preserve native workflows, reject unsupported suites and recheck membership and GitHub state before writes.
 4. Verify both test suites and roll out the dispatcher, application and worker. Check live deployment and queue health.
+5. Revisit completed requests in Loop review. Bind PC confirmation to the exact imported PR, revisions and job IDs over the existing SSH channel. Keep the merge decision in the worker.
+6. Test refusal, expiry, unrelated failures, changed bases and duplicate protection. Verify the rollout separately against Bookmark Save.
+7. Separate the PC read window from confirmation validity. Prioritize an unread confirmation only for the current project, PR and commit. Exercise slow rotations with an isolated database.
+8. Reuse the verified ancestor and Loop effects receipt to synchronize a blocked managed PR once. Exercise changed heads, conflicts, altered workflow files and replay.
+9. Use the managed CI gate to reconstruct an unstarted job on a repaired head solely for branch synchronization. Keep the existing review and fresh CI requirements.
+10. Use the existing ancestry comparison and workflow digest to identify PRs opened before CI installation. Verify run provenance separately from dispatch, then reuse the guarded branch update and receipt.
+11. Separate reported billing interruptions from defect handling, use the existing dispatcher and confirmation path, and require a completed task before merge.

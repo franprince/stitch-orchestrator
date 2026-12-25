@@ -1,7 +1,8 @@
 import { apiQuotas } from "./api-quotas";
 import { jobLog } from "./dependency-log";
+import { reviewable } from "./eligibility";
 import { ownRepo } from "./loop-api";
-import { fullName, type Repo, slug, targets } from "./queue";
+import { builtins, fullName, type Repo, slug, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
@@ -68,33 +69,41 @@ function routineRead(path: string) {
   );
 }
 
+// Shared read allowlist for PR-scoped clients.
+function pullRead(pr: number): (path: string) => boolean {
+  const pull = "pulls/" + pr;
+  const reads = new Set([
+    pull,
+    "branches/develop",
+    "issues/" + pr + "/comments?per_page=100",
+    pull + "/reviews?per_page=100",
+    pull + "/comments?per_page=100",
+  ]);
+  const files = new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$");
+  return (path: string) =>
+    reads.has(path) ||
+    routineRead(path) ||
+    files.test(path) ||
+    /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
+    /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path);
+}
+
 // Never register the worker's own repository as a general-purpose target.
 // This client can read one PR and post only the fixed review command.
 export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
   if (!Number.isSafeInteger(pr) || pr < 1) throw Error("Invalid PR");
   const api = repository(ownRepo, request);
   const comments = "issues/" + pr + "/comments";
-  const pull = "pulls/" + pr;
-  const reads = [
-    pull,
-    "branches/develop",
-    comments + "?per_page=100",
-    pull + "/reviews?per_page=100",
-    pull + "/comments?per_page=100",
-  ];
+  const sharedRead = pullRead(pr);
   return async (path, method = "GET", body) => {
     if (
       method === "GET" &&
-      (reads.includes(path) ||
-        routineRead(path) ||
+      (sharedRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
         /^contents\/\.github\/workflows\/(?:ci|container-release)\.yml\?ref=[a-f0-9]{40}$/.test(
           path,
         ) ||
-        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
-        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
-        /^actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100$/.test(path) ||
-        /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
+        /^actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100$/.test(path))
     )
       return api(path);
     if (
@@ -174,7 +183,7 @@ function observeQuota(res: Response) {
   }
 }
 
-function repository(repo: Repo, request?: typeof fetch): API {
+function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
@@ -187,7 +196,8 @@ function repository(repo: Repo, request?: typeof fetch): API {
     const log = method === "GET" && /^actions\/jobs\/[1-9]\d*\/logs$/.test(path);
     const key = repoPath(repo, path);
     const revalidate =
-      method === "GET" && /^(pulls[/?]|branches\/develop$|issues\/\d+\/comments)/.test(path);
+      method === "GET" &&
+      (cacheReads || /^(pulls[/?]|branches\/develop$|issues\/\d+\/comments)/.test(path));
     const cached = revalidate ? validators.get(key) : undefined;
     const res = await (request ?? fetch)("https://api.github.com/" + key, {
       method,
@@ -421,28 +431,62 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     throw Error("Invalid Loop PR");
   const api = repository(repo, request);
   const pull = "pulls/" + pr;
+  const sharedRead = pullRead(pr);
   const reads = new Set([
-    pull,
-    "branches/develop",
-    "issues/" + pr + "/comments?per_page=100",
-    pull + "/reviews?per_page=100",
-    pull + "/comments?per_page=100",
     "actions/workflows?per_page=100",
     "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
     "commits/" + sha + "/check-runs?per_page=100",
     "commits/" + sha + "/statuses?per_page=100",
   ]);
+  // Only follow immutable objects reached from the comparison for this
+  // PR. Never expose general blob reads to the scoped client.
+  const compared = new Set<string>();
+  const objects = new Set<string>();
+  const object = /^[a-f0-9]{40}$/;
   const scoped: LoopPullAPI = async (path, method = "GET") => {
     if (
       method === "GET" &&
-      (reads.has(path) ||
-        routineRead(path) ||
-        /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path) ||
-        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
-        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
-        /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
+      (sharedRead(path) ||
+        reads.has(path) ||
+        objects.has(path) ||
+        /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path))
+    ) {
+      const data = await api(path);
+      if (!data) return data;
+      if (
+        path === "compare/" + data.base_commit?.sha + "..." + sha + "?per_page=1" &&
+        object.test(data.merge_base_commit?.sha) &&
+        Array.isArray(data.files)
+      ) {
+        objects.add("git/commits/" + data.base_commit.sha);
+        objects.add("git/commits/" + data.merge_base_commit.sha);
+        for (const f of data.files)
+          if (typeof f.filename === "string" && reviewable(f.filename)) compared.add(f.filename);
+      } else if (path === "git/commits/" + data.sha && object.test(data.tree?.sha)) {
+        objects.add("git/trees/" + data.tree.sha + "?recursive=1");
+      } else if (
+        path === "git/trees/" + data.sha + "?recursive=1" &&
+        data.truncated === false &&
+        Array.isArray(data.tree)
+      ) {
+        for (const f of data.tree)
+          if (
+            compared.has(f.path) &&
+            f.type === "blob" &&
+            f.mode === "100644" &&
+            object.test(f.sha)
+          )
+            objects.add("git/blobs/" + f.sha);
+      }
+      return data;
+    }
+    if (
+      method === "PUT" &&
+      path === pull + "/update-branch" &&
+      repo !== ownRepo &&
+      !Object.hasOwn(builtins, repo)
     )
-      return api(path);
+      return api(path, method, { expected_head_sha: sha });
     if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)
       return api(path, method, { sha, merge_method: "merge" });
     if (method === "PATCH" && path === pull) return api(path, method, { state: "closed" });
@@ -539,5 +583,22 @@ export function dependencyAPI(repo: string, request = fetch): API {
         description: "Validar el PR individual revisado por Stitch",
       });
     throw Error("Invalid dependency operation");
+  };
+}
+
+// Dashboard reads include the orchestrator and imported projects without granting a writer.
+export function postMergeAPI(repo: string, request = fetch): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, request, true);
+  return (path, method = "GET", body) => {
+    if (
+      method !== "GET" ||
+      body ||
+      !/^(branches\/(main|develop)|git\/commits\/[a-f0-9]{40}|actions\/runs(\?event=push&(head_sha=[a-f0-9]{40}|branch=stitch-pc%2F[\w-]+)&per_page=100|\/[1-9]\d*\/attempts\/[1-9]\d*\/jobs\?per_page=100))$/.test(
+        path,
+      )
+    )
+      throw Error("Invalid post-merge read");
+    return api(path);
   };
 }

@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { completeCodex } from "./codex-queue";
-import { Dependencies } from "./dependabot";
+import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
 import { restorePlatforms } from "./dependency-lock";
 import { candidate, claimDependency, projects } from "./dependency-review";
 import type { API } from "./github";
+import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { managedProjects, requests } from "./pc-queue";
@@ -1204,7 +1205,33 @@ test("approved Loop checks retain a billing request and require a matching green
   finishPC(f);
   expect(await gate(false)).toBe("blocked");
   expect(requests(f.db, [])).toHaveLength(0);
+  const [request] = pendingChecks(f.db, [repo]);
+  expect(request).toMatchObject({
+    repo: fullName(repo),
+    pr: 12,
+    head,
+    base,
+    branch,
+    original: { run: 42, attempt: 1, checkIds: [60] },
+    run: 43,
+    job: 65,
+  });
+  expect(pendingChecks(f.db, [])).toEqual([]);
+  expect(confirmChecks(f.db, request.id)).toBeTrue();
+  expect(await gate(false)).toBe("passed");
+  expect(pendingChecks(f.db, [repo])).toEqual([]);
+  f.db.run("UPDATE loop_checks SET confirmed=1");
+  expect(await gate(false)).toBe("blocked");
+  expect(confirmChecks(f.db, request.id)).toBeTrue();
+  f.jobs[0].id++;
+  expect(await gate(false)).toBe("blocked");
+  expect(confirmChecks(f.db, request.id)).toBeFalse();
   expect(await gate(true)).toBe("passed");
+  f.run.pull_requests[0].base.sha = other;
+  expect(await gate(true)).toBe("blocked");
+  const [refresh] = pendingChecks(f.db, [repo]);
+  expect(refresh.refresh).toBe(43);
+  expect(confirmChecks(f.db, refresh.id)).toBeFalse();
 });
 
 test("failing private runs fetch attempt jobs once in dependencyCI for both real and unstarted failures", async () => {
@@ -1535,4 +1562,93 @@ test("two workflows share one PC reservation and both latest attempts must run",
   two.labels = ["stitch-pc-52"];
   expect((await dependencyCI(client, x, result.pc)).state).toBe("passed");
   expect((await dependencyCI(client, x)).state).toBe("blocked");
+});
+
+test("imported non-enabled apps stay in Dependabot scope, preserve dependency_prs on restart, and appear in dependencyStatus", () => {
+  const db = new Worker(new Queue()).q.db;
+  db.run("CREATE TABLE loop_imports(repo TEXT)");
+  db.run("INSERT INTO loop_imports VALUES ('imported-only')");
+  db.run(`CREATE TABLE dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  const now = Date.now();
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    "imported-only",
+    99,
+    "dependabot/npm_and_yarn/foo-1",
+    base,
+    head,
+    "review",
+    now - 10_000,
+    now - 5_000,
+    null,
+  ]);
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    "spoty-stats",
+    142,
+    "dependabot/npm_and_yarn/vite-6",
+    base,
+    head,
+    "review",
+    now - 60_000,
+    now - 30_000,
+    null,
+  ]);
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    "stitch-orchestrator",
+    7,
+    "dependabot/github_actions/actions/checkout-4",
+    base,
+    head,
+    "waiting",
+    now - 20_000,
+    now - 10_000,
+    null,
+  ]);
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    "no-batch-app",
+    44,
+    "dependabot/npm_and_yarn/eslint-9",
+    base,
+    head,
+    "sync",
+    now - 25_000,
+    now - 15_000,
+    null,
+  ]);
+  for (let i = 1; i <= 12; i++) {
+    db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      "spoty-stats",
+      200 + i,
+      `dependabot/npm_and_yarn/pkg-${i}`,
+      base,
+      head,
+      i % 2 === 0 ? "merged" : "blocked",
+      now - (20 - i) * 60_000,
+      now - (20 - i) * 60_000,
+      null,
+    ]);
+  }
+
+  expect(projects(db, ["spoty-stats", "no-batch-app"]).has("imported-only")).toBe(true);
+
+  // Restarting Dependencies must not delete existing dependency_prs rows for imported apps.
+  new Dependencies(db, ["spoty-stats", "no-batch-app"]);
+  expect(db.query("SELECT pr,status FROM dependency_prs WHERE repo='imported-only'").all()).toEqual(
+    [{ pr: 99, status: "review" }],
+  );
+  expect(
+    db.query("SELECT pr,status FROM dependency_prs WHERE repo='stitch-orchestrator'").all(),
+  ).toEqual([{ pr: 7, status: "waiting" }]);
+
+  const snap = dependencyStatus(db, ["spoty-stats", "no-batch-app"], ["spoty-stats"], now);
+  expect(snap.active.map((r) => [r.repo, r.pr, r.status, r.busy])).toEqual([
+    ["imported-only", 99, "review", false],
+    ["stitch-orchestrator", 7, "waiting", false],
+    ["no-batch-app", 44, "sync", false],
+    ["spoty-stats", 142, "review", true],
+  ]);
+  expect(snap.deferredRepos).toEqual(["spoty-stats"]);
+  expect(snap.recent).toHaveLength(10);
+  expect(snap.recent[0]?.pr).toBe(212);
+  expect(snap.recent.at(-1)?.pr).toBe(203);
 });

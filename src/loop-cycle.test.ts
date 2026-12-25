@@ -3,22 +3,25 @@ import { AstraScope } from "./astra-scope";
 import { inspectSource } from "./candidate";
 import { claimCodex, completeCodex } from "./codex-queue";
 import { sensitivePatch } from "./eligibility";
-import { type API, selectionAPI } from "./github";
+import { type API, GitHubError, selectionAPI } from "./github";
 import {
   type Board,
   type Generation,
+  type Goal,
   type LoopAPI,
   type LoopTask,
   Refused,
   StitchLoops,
 } from "./loop-api";
 import { LoopBudget, loopBudget } from "./loop-budget";
+import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
-import type { CycleConfig } from "./loop-cycle";
+import { type CycleConfig, LoopCycle } from "./loop-cycle";
 import { fingerprint, LoopEffects } from "./loop-effects";
 import { confirmRoutine, routineReview, triggerRoutine } from "./loop-routine";
 import { selectWithRoutine } from "./loop-selection";
 import { Loops } from "./loops";
+import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
 import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
@@ -691,6 +694,63 @@ test("a verified configured batch needs an approval for its precise head and bas
   expect(s.loops.allowsReview(repo, 8, "c".repeat(40), base)).toBeFalse();
   s.control.paused = true;
   expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+});
+
+test("an unresolved PR allows independent proposals on its goal without regenerating it", async () => {
+  const s = fixture();
+  s.control.verdict = "wait";
+  const waiting = ["second", "third"].map((id) => ({ ...issue, id }));
+  s.board.activeInsights?.push(...waiting);
+  s.board.waiting = waiting;
+  for (const item of waiting) s.board.etags?.set(item.id, "e");
+  await s.loops.tick();
+  expect(s.events).toEqual(["loop_review", "assess second"]);
+  expect(s.loops.view().projects[0].tasks[0].progress).toBeTruthy();
+  await s.boot().tick();
+  await s.loops.tick();
+  expect(s.events).toEqual(["loop_review", "assess second", "assess third"]);
+  s.board.waiting = [];
+  s.board.activeInsights = [];
+  s.task.state = "ACTIVE";
+  s.task.insights = [];
+  await s.loops.tick();
+  expect(s.events).not.toContain("generate g");
+});
+
+test("busy goals skip reserved suggestions and revalidate Great before requesting proposals", async () => {
+  const s = fixture();
+  s.task.state = "ACTIVE";
+  const other = { ...issue, id: "other" };
+  s.board.waiting = [issue, other];
+  s.board.activeInsights?.push(other);
+  s.board.etags?.set(other.id, "e");
+  s.google.readGoal = async () => ({ ...s.goal, health: 3 });
+  await s.loops.tick();
+  expect(s.events).toEqual([]);
+  s.google.readGoal = async () => s.goal;
+  await s.loops.tick();
+  expect(s.events).toEqual(["assess other"]);
+});
+
+test("a lost assessment cannot hide a later retry or cause another send after restart", async () => {
+  const s = fixture();
+  s.task.state = "ACTIVE";
+  const waiting = ["lost", "refused"].map((id) => ({ ...issue, id }));
+  s.board.activeInsights?.push(...waiting);
+  s.board.waiting = waiting;
+  for (const item of waiting) s.board.etags?.set(item.id, "e");
+  s.google.assess = async (_r, _b, id) => {
+    s.events.push(id);
+    if (id === "lost") throw Error("lost");
+    throw new Refused("Stitch 429", 429);
+  };
+  await s.loops.tick();
+  await s.loops.tick();
+  await s.boot().tick();
+  expect(s.events).toEqual(["lost", "refused"]);
+  s.db.run("UPDATE loop_effects SET created=0 WHERE kind='assess'");
+  await s.boot().tick();
+  expect(s.events).toEqual(["lost", "refused", "refused"]);
 });
 
 test("assessment requests, running generation, uncertain generation and cooldown are durable", async () => {
@@ -1430,6 +1490,32 @@ test("a queued CI retry can regain exact admission on restart without repeating 
   expect(s.events).toHaveLength(1);
 });
 
+test("queued recovery renews only exact Loop admission on current develop without taking over writes", async () => {
+  for (const verdict of ["approve", "repair", "obsolete"] as const) {
+    const s = reviewFixture(verdict);
+    s.cycle.batches = [repo];
+    const b = reviewBatch("recovering");
+    b.base_sha = "f".repeat(40);
+    b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
+    s.history.push(b);
+    s.cycle.currentHold = (batch, num) => batch.id === b.id && num === 8;
+    await s.loops.tick();
+    s.sign("verified");
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
+    expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
+    expect(s.messages).toEqual([]);
+    expect(s.pr.state).toBe("open");
+    expect(s.events).toHaveLength(1);
+    expect(b.recovery[0].status).toBe("queued");
+    s.pr.head.sha = "c".repeat(40);
+    s.sync();
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+  }
+});
+
 test("a retry reservation never authorizes independent Loop repairs or closure", async () => {
   for (const verdict of ["repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
@@ -1642,6 +1728,32 @@ test("a delayed base refresh across polls and restarts leaves slots for new work
   expect(s.fired).toHaveLength(6);
 });
 
+test("a direct retry without admission leaves a base refresh available for another PR", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.loops.tick();
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "other",
+    state: "FAILED",
+    pr: 9,
+    insights: [],
+  });
+  s.history.push({
+    ...reviewBatch("retryQueued"),
+    pr: 9,
+    head,
+    direct: { branch: "stitch/other", tree: head, result: head },
+    items: [{ pr: 9, head_sha: head, paths: ["other.ts"] }],
+  });
+  s.pr.base.sha = "d".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+});
+
 test("an active batch postpones base-only refreshes but not material findings", async () => {
   const s = reviewFixture();
   s.cycle.batches = [repo];
@@ -1758,7 +1870,11 @@ function selectionFixture() {
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_select",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "routine-token",
   };
-  const payloads: { id: string; branch: string; context: { options: { title: string }[] } }[] = [];
+  const payloads: {
+    id: string;
+    branch: string;
+    context: { options: { title: string }[]; related: unknown[] };
+  }[] = [];
   const response = {
     session: "session_selected",
     parent: base,
@@ -1847,6 +1963,95 @@ test("Claude selects an alternative once across restarts with no direct API or w
     expect(s.events.slice(1)).toEqual(["start b"]);
     expect(s.loops.capacity().credit.used).toBe(0);
   }
+});
+
+test("selection includes the open PR behind the advice even after ten completed tasks", async () => {
+  const s = selectionFixture();
+  s.board.tasks = Array.from({ length: 12 }, (_, i) => ({
+    ...s.task,
+    id: "old" + i,
+    title: "History " + i,
+    insights: [],
+    assessment: "other" + i,
+    pr: 100 + i,
+  }));
+  s.board.tasks.push({ ...s.task, insights: [], assessment: "existing" });
+  await s.loops.tick();
+  expect(s.loops.view().projects[0].solutions[0]).toMatchObject({
+    advice: { verdict: "review", pr: 8 },
+    sharedGoalPR: true,
+  });
+  const context = s.payloads[0].context;
+  expect(context.related).toHaveLength(10);
+  expect(context.related[0]).toMatchObject({ pr: 8, title: "Calculate", openPRTitle: "Calculate" });
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+});
+
+test("Claude can decide with full Stitch slots and the verified choice waits for a free slot", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(1, 1, 0);
+  s.board.tasks = [
+    { ...s.task, state: "ACTIVE", assessment: "busy", insights: [], goals: [], pr: undefined },
+  ];
+  await s.loops.tick();
+  expect(s.payloads).toHaveLength(1);
+  const next = s.boot();
+  await next.tick();
+  expect(next.view().projects[0].solutions[0].automatic).toContain("Espera turno de Stitch");
+  expect(s.events).toHaveLength(1);
+  expect(next.capacity()).toMatchObject({ active: 1, pending: 0 });
+  s.board.tasks = [];
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+  expect(s.payloads).toHaveLength(1);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("a decision waiting for capacity cannot start after the related PR changes", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(1, 1, 0);
+  s.board.tasks = [
+    { ...s.task, insights: [], assessment: "existing" },
+    {
+      ...s.task,
+      id: "busy",
+      state: "BLOCKED",
+      goals: [],
+      insights: [],
+      assessment: "other",
+      pr: undefined,
+    },
+  ];
+  await s.loops.tick();
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.board.tasks.pop();
+  s.pr.state = "closed";
+  s.sync();
+  await s.boot().tick();
+  expect(s.payloads).toHaveLength(2);
+  expect(s.events).not.toContain("start");
+});
+
+test("untouched groups get a selection turn before a changed goal consumes another session", async () => {
+  const s = selectionFixture();
+  s.board.solutions.push({
+    ...s.board.solutions[0],
+    id: "b",
+    key: "k2",
+    title: "Second",
+    insights: ["j"],
+  });
+  await s.loops.tick();
+  expect(s.payloads).toHaveLength(1);
+  const [first, second] = s.loops.view().projects[0].solutions;
+  expect(first.automatic).toContain("En evaluación");
+  expect(second.automatic).toContain("Por evaluar");
+  s.board.goals[0].updated = "2026-12-25T20:10:23Z";
+  await s.boot().tick();
+  expect(s.payloads.map((p) => p.context.options[0].title)).toEqual(["Improve", "Second"]);
+  expect(s.events).toHaveLength(2);
 });
 
 test("a malformed, mismatched or unsafe selection never authorizes work or another fire", async () => {
@@ -2532,4 +2737,954 @@ test("LoopCycle.finish parallelizes workspace, readTask, and per-insight reads p
   expect(stage2Max).toBe(3);
   expect(dismissed).toEqual(["i1", "i2", "i3"]);
   expect(s.events).toEqual(["archive", "dismiss", "dismiss", "dismiss"]);
+});
+
+test("a completed routine with a sent same-head request can return to managed CI, never replay the repair", async () => {
+  const s = reviewFixture();
+  await s.loops.tick();
+  s.sign("verified");
+  s.control.ci = true;
+  await s.boot().tick();
+  const effects = new LoopEffects(s.db);
+  await effects.once(repo, "fix", "w/t", fingerprint(8, head), async () => "sent");
+  s.task.updated = Date.now() + 1000;
+  const next = s.boot();
+  await next.tick();
+  expect(next.pendingReview(repo, 8, head)).toEqual({ reason: expect.stringContaining("CI") });
+  expect(s.events).toHaveLength(1);
+  expect(s.pr.merged).toBeFalse();
+  s.control.ci = false;
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+  s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+    fingerprint(repo, "w", "t", "a", 8),
+    head,
+    "{}",
+  ]);
+  const defect = s.boot();
+  await defect.tick();
+  expect(defect.pendingReview(repo, 8, head)).toEqual({
+    reason: expect.stringContaining("Esperando otro commit"),
+  });
+  expect(s.events).toHaveLength(1);
+});
+
+test("a busy PC can still verify a completed job, and its fresh confirmation gets the next review slot", async () => {
+  const s = parallelFixture(7);
+  s.cycle.batches = [];
+  const target = { repo, pr: 14, head, base, branch: "stitch/test" };
+  const proof = { run: 44, job: 89, original: { run: 43, attempt: 1, checkIds: [88] } };
+  requestChecks(s.db, target, proof);
+  requestChecks(s.db, { ...target, pr: 13 }, { refresh: 41 });
+  s.db.run("UPDATE loop_checks SET requested=requested-600000");
+  const queue = pendingChecks(s.db, [repo]);
+  expect(queue.map((q) => q.pr)).toEqual([14]);
+  expect(confirmChecks(s.db, queue[0].id)).toBeTrue();
+  expect(pendingChecks(s.db, [repo])).toEqual([]);
+  await s.boot().tick();
+  expect(s.fired).toEqual([14, 8, 9, 10]);
+});
+
+test("a consumed, expired or wrong-head confirmation cannot jump the review queue", async () => {
+  const s = parallelFixture(7);
+  for (const pr of [12, 13, 14]) {
+    const target = {
+      repo,
+      pr,
+      head: pr === 12 ? "f".repeat(40) : head,
+      base,
+      branch: "stitch/test",
+    };
+    const proof = { run: 44, job: 89, original: { run: 43, attempt: 1, checkIds: [88] } };
+    requestChecks(s.db, target, proof);
+    const [q] = pendingChecks(s.db, [repo]).filter((row) => row.pr === pr);
+    expect(confirmChecks(s.db, q.id)).toBeTrue();
+  }
+  s.db.run("UPDATE loop_checks SET confirmed=confirmed-600000 WHERE pr=13");
+  s.db.run("UPDATE loop_checks SET requested=confirmed+1 WHERE pr=14");
+  await s.boot().tick();
+  expect(s.fired).toEqual([8, 9, 10, 11]);
+  s.db.run("UPDATE loop_checks SET requested=1");
+  expect(pendingChecks(s.db, [repo])).toEqual([]);
+});
+
+test("a stale managed fallback updates only an approved, conflict-free PR once and waits for a new head", async () => {
+  const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  const old = "c".repeat(40);
+  const beforeCI = [
+    "no-runs",
+    "refused",
+    "executed",
+    "bad-source",
+    "modified",
+    "incomplete",
+    "denied",
+    "other-pr",
+    "extra-workflow",
+    "old-head-changed",
+  ];
+  for (const mode of [
+    ...beforeCI,
+    "ok",
+    "unknown",
+    "conflict",
+    "different",
+    "repaired",
+    "ran",
+    "wrong-base",
+    "wrong-pr",
+    "unapproved",
+    "head",
+    "workflow",
+    "pending",
+  ]) {
+    const legacy = beforeCI.includes(mode);
+    const s = reviewFixture(mode === "unapproved" ? "wait" : "approve");
+    s.control.ci = true;
+    const mock = s.cycle.client!(repo, 8, head);
+    if (!legacy)
+      loopFallback(
+        s.db,
+        repo,
+        8,
+        "stitch/test",
+        ["different", "repaired", "ran", "wrong-base", "wrong-pr"].includes(mode) ? old : head,
+        old,
+      ).save({
+        run: 21,
+        attempt: 1,
+        checkIds: [7],
+      });
+    const writes: unknown[] = [];
+    let moved = false;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "pulls/8" && !method)
+        return {
+          ...s.pr,
+          mergeable: mode !== "conflict",
+          requested_reviewers: mode === "pending" ? [{}] : [],
+          requested_teams: [],
+          base: {
+            ref: "develop",
+            sha: old,
+            repo: { private: true, full_name: "franprince/" + repo },
+          },
+          head: {
+            ...s.pr.head,
+            sha: moved ? old : head,
+            repo: { ...s.pr.head.repo, private: true },
+          },
+        };
+      if (path.startsWith("compare/" + old + "..."))
+        return {
+          base_commit: { sha: old },
+          merge_base_commit: { sha: old },
+          files: legacy
+            ? [
+                {
+                  filename: ".github/workflows/stitch-ci.yml",
+                  status: mode === "modified" ? "modified" : "added",
+                  sha: head,
+                },
+              ]
+            : [],
+          status: "ahead",
+          ahead_by: 1,
+          behind_by: 0,
+        };
+      if (path.startsWith("contents/.github/workflows/")) {
+        if (legacy && path.endsWith(head) && mode !== "old-head-changed")
+          throw new GitHubError(mode === "denied" ? 403 : 404, "GET", path);
+        if (mode === "head") moved = true;
+        return {
+          type: "file",
+          encoding: "base64",
+          sha:
+            (mode === "workflow" || mode === "old-head-changed") && path.endsWith(head)
+              ? old
+              : head,
+          content: Buffer.from(mode === "bad-source" ? "unknown" : yaml).toString("base64"),
+        };
+      }
+      if (legacy || ["repaired", "ran", "wrong-base", "wrong-pr"].includes(mode)) {
+        const workflow = ".github/workflows/stitch-ci.yml";
+        if (path.startsWith("actions/workflows?") && mode === "extra-workflow")
+          return {
+            total_count: 2,
+            workflows: [
+              { path: workflow, state: "active" },
+              { path: "other", state: "active" },
+            ],
+          };
+        if (path.startsWith("actions/runs?") && ["no-runs", "incomplete"].includes(mode))
+          return { total_count: mode === "incomplete" ? 1 : 0, workflow_runs: [] };
+        if (path.startsWith("actions/workflows?"))
+          return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
+        if (path.startsWith("actions/runs?"))
+          return {
+            total_count: 1,
+            workflow_runs: [
+              {
+                path: workflow,
+                id: 22,
+                run_attempt: 1,
+                status: "completed",
+                conclusion: "failure",
+                event: "pull_request",
+                head_sha: head,
+                head_branch: "stitch/test",
+                head_repository: { private: true, full_name: "franprince/" + repo },
+                pull_requests: [
+                  {
+                    number: mode === "wrong-pr" || mode === "other-pr" ? 9 : 8,
+                    head: { sha: head },
+                    base: { ref: "develop", sha: mode === "wrong-base" ? base : old },
+                  },
+                ],
+              },
+            ],
+          };
+        if (path === "actions/runs/22/attempts/1/jobs?per_page=100")
+          return {
+            total_count: 1,
+            jobs: [
+              {
+                id: 23,
+                name: "Stitch verify",
+                run_id: 22,
+                run_attempt: 1,
+                head_sha: head,
+                conclusion: "failure",
+                runner_id: 0,
+                steps:
+                  mode === "ran" || mode === "executed"
+                    ? [{ name: "Run project checks", conclusion: "failure" }]
+                    : [],
+                labels: ["ubuntu-latest"],
+                check_run_url: "https://api.github.com/repos/franprince/" + repo + "/check-runs/23",
+              },
+            ],
+          };
+      }
+      if (method === "PUT") {
+        writes.push([path, data]);
+        if (mode === "unknown") throw Error("lost");
+        return { message: "Updating pull request branch." };
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    s.sign("verified");
+    await s.boot().tick();
+    await s.boot().tick();
+    if (legacy) expect(pendingChecks(s.db, [repo])).toEqual([]);
+    expect(writes, mode).toEqual(
+      ["no-runs", "refused", "ok", "unknown", "repaired"].includes(mode)
+        ? [["pulls/8/update-branch", { expected_head_sha: head }]]
+        : [],
+    );
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("LoopCycle.advance reuses one api.read inventory across 10 eligible idle goals, caps concurrency at 4, and isolates errors", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  let readCalls = 0;
+  let workspaceCalls = 0;
+  let generationCalls = 0;
+  let generateCalls = 0;
+  let genInFlight = 0;
+  let maxGenInFlight = 0;
+  let dispatchInFlight = 0;
+  let maxDispatchInFlight = 0;
+  const generated: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.workspaceBranch = async () => {
+    workspaceCalls++;
+    return "develop";
+  };
+  s.google.read = async () => {
+    readCalls++;
+    // StitchLoops.read(repo) verifies the workspace branch once internally.
+    workspaceCalls++;
+    await delay();
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    generationCalls++;
+    genInFlight++;
+    maxGenInFlight = Math.max(maxGenInFlight, genInFlight);
+    await delay();
+    try {
+      if (id === "g4") throw Error("transient generation error");
+      return { executionId: `exec-${id}`, state: "COMPLETED" };
+    } finally {
+      genInFlight--;
+    }
+  };
+  s.google.generate = async (_r, _b, id) => {
+    generateCalls++;
+    dispatchInFlight++;
+    maxDispatchInFlight = Math.max(maxDispatchInFlight, dispatchInFlight);
+    await delay();
+    try {
+      if (id === "g7") throw Error("transient generate error");
+      generated.push(id);
+      return `new-${id}`;
+    } finally {
+      dispatchInFlight--;
+    }
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  // One shared api.read(repo) and one workspaceBranch check (via api.read), not one per goal.
+  expect(readCalls).toBe(1);
+  expect(workspaceCalls).toBe(1);
+  // 10 pre-read generation() checks + 9 post-inventory re-checks for the 9 surviving goals.
+  expect(generationCalls).toBe(19);
+  expect(generateCalls).toBe(9);
+  expect(generated.sort()).toEqual(["g1", "g10", "g2", "g3", "g5", "g6", "g8", "g9"]);
+  // Bounded parallelism with cap 4.
+  expect(maxGenInFlight).toBeGreaterThan(1);
+  expect(maxGenInFlight).toBeLessThanOrEqual(4);
+  expect(maxDispatchInFlight).toBeGreaterThan(1);
+  expect(maxDispatchInFlight).toBeLessThanOrEqual(4);
+  // Error isolation: failed read gets error tone, failed generate records unknown send, siblings succeed.
+  expect(goals.find((g) => g.id === "g4")?.progress).toBe(
+    "No se pudo confirmar el estado del objetivo. Se volverá a consultar.",
+  );
+  expect(goals.find((g) => g.id === "g4")?.progressTone).toBe("error");
+  expect(goals.find((g) => g.id === "g7")?.progress).toBe(
+    "Envío sin confirmar. Esperando a Stitch.",
+  );
+  expect(goals.find((g) => g.id === "g7")?.progressTone).toBe("info");
+  for (const g of goals) {
+    if (g.id !== "g4" && g.id !== "g7") {
+      expect(g.progress).toBe("Nuevo análisis solicitado.");
+      expect(g.progressTone).toBe("info");
+    }
+  }
+});
+
+test("LoopCycle.advance checks PROCESSING goals in bounded parallel batches with zero api.read calls", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  let readCalls = 0;
+  let generationCalls = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.read = async () => {
+    readCalls++;
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    generationCalls++;
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await delay();
+    try {
+      return { executionId: `exec-${id}`, state: "PROCESSING" };
+    } finally {
+      inFlight--;
+    }
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  expect(readCalls).toBe(0);
+  expect(generationCalls).toBe(10);
+  expect(maxInFlight).toBeGreaterThan(1);
+  expect(maxInFlight).toBeLessThanOrEqual(4);
+  for (const g of goals) {
+    expect(g.progress).toBe("Análisis en curso.");
+    expect(g.progressTone).toBe("info");
+  }
+});
+
+test("LoopCycle.advance memoizes workspaceBranch and parallelizes assess reads across waiting goals", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  const waiting = goals.map((g, i) => ({
+    id: `i${i + 1}`,
+    title: `Insight ${i + 1}`,
+    goals: [g.id],
+    updated: 1,
+  }));
+  s.board.tasks = [];
+  s.board.goals = goals;
+  s.board.activeInsights = waiting;
+  s.board.waiting = waiting;
+  s.board.etags = new Map(waiting.map((w) => [w.id, `etag-${w.id}`]));
+
+  let workspaceCalls = 0;
+  let assessInFlight = 0;
+  let maxAssessInFlight = 0;
+  let singleGoalReadsInFlight = 0;
+  let maxSingleGoalReadsInFlight = 0;
+  const assessed: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.workspaceBranch = async () => {
+    workspaceCalls++;
+    await delay();
+    return "develop";
+  };
+  s.google.readGoal = async (_r, _b, id) => {
+    if (id === "g1") {
+      singleGoalReadsInFlight++;
+      maxSingleGoalReadsInFlight = Math.max(maxSingleGoalReadsInFlight, singleGoalReadsInFlight);
+    }
+    await delay();
+    try {
+      if (id === "g5") throw Error("readGoal failed");
+      return structuredClone(goals.find((g) => g.id === id)!);
+    } finally {
+      if (id === "g1") singleGoalReadsInFlight--;
+    }
+  };
+  s.google.insight = async (_r, _b, id) => {
+    if (id === "i1") {
+      singleGoalReadsInFlight++;
+      maxSingleGoalReadsInFlight = Math.max(maxSingleGoalReadsInFlight, singleGoalReadsInFlight);
+    }
+    await delay();
+    try {
+      return { state: "ACTIVE", etag: `etag-${id}` };
+    } finally {
+      if (id === "i1") singleGoalReadsInFlight--;
+    }
+  };
+  s.google.assess = async (_r, _b, id) => {
+    assessInFlight++;
+    maxAssessInFlight = Math.max(maxAssessInFlight, assessInFlight);
+    await delay();
+    try {
+      assessed.push(id);
+    } finally {
+      assessInFlight--;
+    }
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  // workspaceBranch is memoized to a single call across all 10 waiting-assessment goals.
+  expect(workspaceCalls).toBe(1);
+  // Regression check: readGoal and insight for a single goal run in parallel via Promise.all.
+  expect(maxSingleGoalReadsInFlight).toBe(2);
+  // Bounded concurrency across waiting-assessment goals capped at 4.
+  expect(maxAssessInFlight).toBeGreaterThan(1);
+  expect(maxAssessInFlight).toBeLessThanOrEqual(4);
+  // Error isolation: g5 failure does not block sibling assessments.
+  expect(assessed.sort()).toEqual(["i1", "i10", "i2", "i3", "i4", "i6", "i7", "i8", "i9"]);
+  expect(goals.find((g) => g.id === "g5")?.progressTone).toBe("error");
+  for (const g of goals) {
+    if (g.id !== "g5") {
+      expect(g.progress).toBe("Esperando soluciones de Stitch.");
+      expect(g.progressTone).toBe("info");
+    }
+  }
+});
+
+test("LoopCycle.advance re-checks generation state after shared inventory and skips goals that became PROCESSING or changed execution", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 6 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  const states = new Map<string, Generation>(
+    goals.map((g) => [g.id, { executionId: `exec-${g.id}`, state: "COMPLETED" }]),
+  );
+  let readCalls = 0;
+  let inventoryRead = false;
+  let postReadGenCalls = 0;
+  let postReadGenInFlight = 0;
+  let maxPostReadGenInFlight = 0;
+  const generated: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.read = async () => {
+    readCalls++;
+    await delay();
+    // Mutate generation state during the shared inventory read:
+    // - g2 starts PROCESSING under the same executionId
+    // - g4 advances to a new executionId
+    states.set("g2", { executionId: "exec-g2", state: "PROCESSING" });
+    states.set("g4", { executionId: "exec-g4-new", state: "COMPLETED" });
+    inventoryRead = true;
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    const afterRead = inventoryRead;
+    if (afterRead) {
+      postReadGenCalls++;
+      postReadGenInFlight++;
+      maxPostReadGenInFlight = Math.max(maxPostReadGenInFlight, postReadGenInFlight);
+    }
+    await delay();
+    try {
+      return states.get(id);
+    } finally {
+      if (afterRead) postReadGenInFlight--;
+    }
+  };
+  s.google.generate = async (_r, _b, id) => {
+    await delay();
+    generated.push(id);
+    return `new-${id}`;
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  expect(readCalls).toBe(1);
+  expect(postReadGenCalls).toBe(6);
+  expect(maxPostReadGenInFlight).toBeGreaterThan(1);
+  expect(maxPostReadGenInFlight).toBeLessThanOrEqual(4);
+  expect(generated.filter((id) => id === "g2" || id === "g4")).toEqual([]);
+  expect(generated.sort()).toEqual(["g1", "g3", "g5", "g6"]);
+  for (const id of ["g2", "g4"]) {
+    expect(goals.find((g) => g.id === id)?.progress).toBe(
+      "Esperando la sincronización con Stitch.",
+    );
+    expect(goals.find((g) => g.id === id)?.progressTone).toBe("info");
+  }
+  for (const id of ["g1", "g3", "g5", "g6"]) {
+    expect(goals.find((g) => g.id === id)?.progress).toBe("Nuevo análisis solicitado.");
+    expect(goals.find((g) => g.id === id)?.progressTone).toBe("info");
+  }
+});
+
+for (const priorRepair of [false, true]) {
+  test(`billing failure waits for verified PC checks, asks for completion once and never merges while failed (prior repair: ${priorRepair})`, async () => {
+    const s = reviewFixture();
+    s.task.state = "FAILED";
+    s.task.outcome = "CI job blocked by GitHub Actions billing/spending limit";
+    const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+    const mock = s.cycle.client!(repo, 8, head);
+    const project = { private: true, full_name: "franprince/" + repo };
+    const path = ".github/workflows/stitch-ci.yml";
+    let replacement = false;
+    const run = {
+      id: 22,
+      path,
+      run_attempt: 1,
+      status: "completed",
+      conclusion: "failure",
+      head_sha: head,
+      head_branch: "stitch/test",
+      head_repository: project,
+      event: "pull_request",
+      pull_requests: [{ number: 8, head: { sha: head }, base: { ref: "develop", sha: base } }],
+    };
+    const job = {
+      id: 23,
+      run_id: 22,
+      run_attempt: 1,
+      name: "Stitch verify",
+      head_sha: head,
+      status: "completed",
+      conclusion: "failure",
+      runner_id: 0,
+      steps: [],
+      labels: ["ubuntu-latest"],
+      check_run_url: "https://api.github.com/repos/franprince/" + repo + "/check-runs/23",
+    };
+    s.cycle.client = () => async (url, method, data) => {
+      if (url === "pulls/8" && !method)
+        return {
+          ...s.pr,
+          head: { ...s.pr.head, repo: project },
+          base: { ...s.pr.base, repo: project },
+          requested_reviewers: [],
+          requested_teams: [],
+        };
+      if (url.startsWith("contents/" + path))
+        return {
+          type: "file",
+          encoding: "base64",
+          sha: head,
+          content: Buffer.from(yaml).toString("base64"),
+        };
+      if (url.startsWith("actions/workflows?"))
+        return { total_count: 1, workflows: [{ path, state: "active" }] };
+      if (url.startsWith("actions/runs?"))
+        return replacement
+          ? {
+              total_count: 2,
+              workflow_runs: [
+                { ...run, id: 24, conclusion: "success", actor: { login: "franprince" } },
+                run,
+              ],
+            }
+          : { total_count: 1, workflow_runs: [run] };
+      if (url.startsWith("actions/runs/22/")) return { total_count: 1, jobs: [job] };
+      if (url.startsWith("actions/runs/24/"))
+        return {
+          total_count: 1,
+          jobs: [
+            {
+              ...job,
+              id: 25,
+              run_id: 24,
+              runner_id: 17,
+              labels: ["stitch-pc-24"],
+              conclusion: "success",
+              steps: [{ name: "Run project checks", conclusion: "success" }],
+            },
+          ],
+        };
+      return mock(url, method, data);
+    };
+    await s.loops.tick();
+    s.sign("verified");
+    await s.boot().tick();
+    expect(s.messages).toEqual([]);
+    expect(loopFallback(s.db, repo, 8, "stitch/test", head, base).previous?.run).toBe(22);
+    if (priorRepair) {
+      await new LoopEffects(s.db).once(
+        repo,
+        "fix",
+        "w/t",
+        fingerprint(8, head),
+        async () => "old repair",
+      );
+      s.task.updated = Date.now() + 1;
+    }
+    replacement = true;
+    await s.boot().tick();
+    expect(s.messages).toEqual([]);
+    const [check] = pendingChecks(s.db, [repo]);
+    expect(check).toMatchObject({ pr: 8, run: 24, job: 25, head, base });
+    expect(confirmChecks(s.db, check.id)).toBeTrue();
+    await s.boot().tick();
+    await s.boot().tick();
+    expect(s.messages).toHaveLength(1);
+    expect(s.messages[0]).toContain("sin modificar");
+    expect(s.pr.merged).toBeFalse();
+    s.task.state = "COMPLETED";
+    s.task.updated = Date.now() + 100;
+    await s.boot().tick();
+    expect(s.pr.merged).toBeFalse();
+    await s.boot().tick();
+    expect(s.pr.merged).toBeTrue();
+  });
+}
+
+test("a reminder uses the original rejected snapshot to identify Python evidence for a fresh routine review", async () => {
+  for (const mode of ["same", "added", "truncated", "unavailable"]) {
+    const s = reviewFixture();
+    const first = "e".repeat(40),
+      reminder = "f".repeat(40);
+    const code = [
+      "def test_schema(db):",
+      "    with pytest.raises(AssertionError):",
+      "        _check(db)",
+    ];
+    s.addCheck();
+    const file = s.files[1];
+    file.filename = "tests/test_archive.py";
+    file.additions = code.length;
+    file.patch = "@@ -0,0 +1,3 @@\n+" + code.join("\n+");
+    s.pr.additions = 4;
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(repo, "w", "t", "a", 8),
+      reminder,
+      JSON.stringify({ head: first, reason: "schema", baseline: [], reminded: true }),
+    ]);
+    const mock = s.cycle.client!(repo, 8, head);
+    let read = false;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "compare/" + base + "..." + first + "?per_page=1") {
+        read = true;
+        if (mode === "unavailable") throw Error("unavailable");
+        return {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          files: [
+            s.files[0],
+            ...(mode === "added"
+              ? []
+              : [{ ...file, patch: mode === "truncated" ? "@@ -0,0 +1,3 @@\n+pass" : file.patch }]),
+          ],
+        };
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    expect(read).toBeTrue();
+    if (mode === "unavailable" || mode === "truncated") expect(s.body()).toBeUndefined();
+    else
+      expect(s.body()).toMatchObject({
+        context: { regression: { head: first, checks: mode === "same" ? [] : [file.filename] } },
+      });
+    expect(s.messages).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("screened source requests one safe reduction without sending the patch or authorizing a merge", async () => {
+  for (const mode of ["source", "changed", "concurrent", "reserved", "lost"]) {
+    const s = reviewFixture();
+    const previous = s.cycle.client!(repo, 8, head);
+    const secret = 'password = "example-only-canary"';
+    const screened = { ...s.files[0], patch: "@@ -1 +1 @@\n-return x;\n+" + secret };
+    const fork = "d".repeat(40);
+    s.cycle.client = () => async (path, method, data) => {
+      if (path.startsWith("compare/")) {
+        if (mode === "changed") s.pr.head.sha = fork;
+        if (mode === "concurrent" && !path.startsWith("compare/" + fork))
+          return { base_commit: s.pr.base, merge_base_commit: { sha: fork }, files: s.files };
+        return {
+          base_commit: { sha: mode === "concurrent" ? fork : base },
+          merge_base_commit: s.pr.base,
+          files: [screened],
+        };
+      }
+      return previous(path, method, data);
+    };
+    if (mode === "reserved") {
+      s.cycle.batches = [repo];
+      s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
+    }
+    if (mode === "lost") {
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("unknown");
+      };
+    }
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toEqual(mode === "source" ? ["fix t"] : mode === "lost" ? ["lost"] : []);
+    expect(s.messages.join("")).not.toContain("canary");
+    expect(s.messages.join("")).not.toContain("calc.ts");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+  }
+});
+
+test("base refresh groups only compatible sources up to the configured batch size", async () => {
+  const s = parallelFixture(4);
+  s.cycle.batchSize = () => 2;
+  const client = s.cycle.client!;
+  s.cycle.client = (r, num, sha) => {
+    const api = client(r, num, sha);
+    return async (path, method, data) => {
+      const result = await api(path, method, data);
+      const patch = { ...s.files[0], filename: "src/calc" + (num === 9 ? 8 : num) + ".ts" };
+      if (path.includes("/files?")) return [patch];
+      if (path.startsWith("compare/")) return { ...result, files: [patch] };
+      return result;
+    };
+  };
+  await s.loops.tick();
+  for (const n of s.fired)
+    s.replies.set(n, JSON.stringify({ verdict: "approve", path: "", reason: "Bien." }));
+  await s.loops.tick();
+  s.pr.base.sha = "d".repeat(40);
+  s.replies.clear();
+  const next = s.boot();
+  await next.tick();
+  expect(s.fired.slice(4)).toEqual([8, 10]);
+  expect(next.allowsReview(repo, 8, head, s.pr.base.sha)).toBeFalse();
+  await s.boot().tick();
+  expect(s.fired.slice(4)).toEqual([8, 10]);
+});
+
+test("a stalled task without a PR gets one status request in the same task and retains its reservation", async () => {
+  for (const mode of [
+    "idle",
+    "failed",
+    "fresh",
+    "great",
+    "changed",
+    "shared",
+    "archived",
+    "lost",
+  ]) {
+    const s = reviewFixture();
+    delete s.task.pr;
+    s.task.state = mode === "failed" ? "FAILED" : "ACTIVE";
+    s.task.updated = Date.now() - (mode === "fresh" ? 60000 : 90_000_000);
+    if (mode === "great") s.goal.health = 3;
+    if (mode === "archived") s.task.remoteArchived = true;
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, pr: 99 });
+    if (mode === "shared") s.board.tasks.push({ ...s.task, id: "sibling" });
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("lost");
+      };
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toEqual(
+      mode === "lost" ? ["lost"] : ["idle", "failed"].includes(mode) ? ["fix t"] : [],
+    );
+    expect(s.task.state).toBe(mode === "failed" ? "FAILED" : "ACTIVE");
+  }
+});
+
+test("a stranded original needs both a fresh approval and a verified integration before handoff", async () => {
+  for (const mode of ["ready", "blocked", "repair", "obsolete"] as const) {
+    const s = reviewFixture(mode === "repair" || mode === "obsolete" ? mode : "approve");
+    s.cycle.batches = [repo];
+    const b = { ...reviewBatch("superseded"), pr: 9, reviewVerdict: "ok" as const };
+    s.history.push(b);
+    s.cycle.resumeStranded = async (batch, num, sha, tip, current) => {
+      expect([batch.id, num, sha, tip, current()]).toEqual([b.id, 8, head, base, true]);
+      s.events.push("verified");
+      return mode === "ready";
+    };
+    await s.loops.tick();
+    s.sign("verified");
+    const next = s.boot();
+    await next.tick();
+    expect(next.allowsReview(repo, 8, head, base)).toBe(mode === "ready");
+    expect(s.events.slice(1)).toEqual(mode === "ready" || mode === "blocked" ? ["verified"] : []);
+    expect(s.pr.state).toBe("open");
+    expect(s.messages).toHaveLength(0);
+  }
+});
+
+test("a confirmed terminal repair response without a commit gets one clarification, never approval", async () => {
+  for (const mode of [
+    "regression",
+    "protected",
+    "unknown",
+    "lost",
+    "recent",
+    "earlier",
+    "changed",
+    "archived",
+    "pushed",
+    "other",
+    "reserved",
+    "shared",
+  ]) {
+    const s = reviewFixture();
+    s.cycle.batches = [repo];
+    const prior = Date.now() - 3600000;
+    const key = fingerprint(repo, "fix", "w/t", fingerprint(8, head));
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,?,NULL)", [
+      key,
+      repo,
+      "fix",
+      "w/t",
+      prior,
+      mode === "unknown" ? "unknown" : "sent",
+    ]);
+    s.task.updated =
+      mode === "recent" ? Date.now() : mode === "earlier" ? prior - 1 : prior + 60000;
+    s.task.outcome = "done-canary";
+    if (mode === "protected") {
+      s.task.state = "FAILED";
+      s.files[0].filename = "compose.yaml";
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.scope.status','sensitive')");
+    } else if (mode !== "other")
+      s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+        fingerprint(repo, "w", "t", "a", 8),
+        head,
+        JSON.stringify({ head, baseline: [], reason: "defect" }),
+      ]);
+    if (mode === "reserved") s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
+    if (mode === "shared")
+      s.board.tasks.push({ ...s.task, id: "other", state: "ACTIVE", pr: undefined });
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, pr: 15 });
+    if (mode === "archived") s.google.readTask = async () => ({ ...s.task, remoteArchived: true });
+    if (mode === "pushed")
+      s.google.readTask = async () => {
+        s.pr.head.sha = "b".repeat(40);
+        return s.task;
+      };
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("lost");
+      };
+    await s.loops.tick();
+    s.task.outcome = "different-canary";
+    s.task.updated++;
+    await s.boot().tick();
+    expect(s.events).toEqual(
+      mode === "lost" ? ["lost"] : ["regression", "protected"].includes(mode) ? ["fix t"] : [],
+    );
+    if (mode === "regression" || mode === "protected") {
+      expect(s.messages[0]).toContain(head);
+      expect(s.messages[0]).toContain(mode === "protected" ? "protegidos" : "regresión");
+    }
+    expect(s.messages.join("")).not.toContain("canary");
+    expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+    expect(s.pr.state).toBe("open");
+  }
 });

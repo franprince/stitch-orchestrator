@@ -40,6 +40,30 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
+queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
+  repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "spoty-stats",
+  142,
+  "dependabot/npm_and_yarn/vite-6.3.5",
+  "1".repeat(40),
+  "2".repeat(40),
+  "review",
+  now - 2 * minute,
+  now - minute,
+  null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "nihongo-renshuu",
+  281,
+  "dependabot/docker/alpine-3.21",
+  "3".repeat(40),
+  "4".repeat(40),
+  "blocked",
+  now - 45 * minute,
+  now - 35 * minute,
+  null,
+]);
 panel.deploymentSource = () =>
   JSON.stringify({
     observedAt: Date.now(),
@@ -53,6 +77,48 @@ panel.deploymentSource = () =>
   });
 panel.worker.controls.change(new URLSearchParams("action=save&revision=0&limit=10"), repos);
 const sha = (id: string) => new Bun.CryptoHasher("sha1").update(id).digest("hex");
+panel.postMerge.snapshot = () =>
+  Object.fromEntries(
+    loopRepos.map((repo, i) => {
+      const pc = repo === "asaichi-coffee" || repo === "bookmark-save";
+      const state = (["success", "success", "running", "skipped", "success", "failure"] as const)[
+        i
+      ];
+      const run = {
+        id: 10000 + i,
+        attempt: 1,
+        name: pc ? "Verificación en PC" : "CI",
+        state,
+        jobs: [
+          {
+            name: "Verify",
+            state,
+            runner: state === "skipped" ? null : pc ? ("PC" as const) : ("GitHub" as const),
+          },
+        ],
+      };
+      return [
+        repo,
+        {
+          branch: repos.includes(repo) ? ("main" as const) : ("develop" as const),
+          sha: sha(repo),
+          at: now,
+          runs: [run],
+          original: pc
+            ? [
+                {
+                  id: 9000 + i,
+                  attempt: 1,
+                  name: "CI",
+                  state: "failure" as const,
+                  jobs: [{ name: "Verify", state: "failure" as const, runner: null }],
+                },
+              ]
+            : [],
+        },
+      ];
+    }),
+  );
 panel.worker.client = (repo) => async (path, method) => {
   if (path.includes("/reviews?")) return [];
   const number = Number(path.split("/")[1]);
@@ -248,6 +314,36 @@ function batch(index: number, first: number, age: number, state: string, count =
       reason: "Revisión individual sobre develop actualizado.",
     }));
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
+  if (state === "checking" && b.pr) {
+    const integration = {
+      repo,
+      num: b.pr,
+      sha: b.head,
+      title: "Integrar mejoras de vocabulario y repaso",
+      state: "OPEN",
+      updated: new Date(started).toISOString(),
+      base: "develop",
+      draft: false,
+      reviewed: true,
+      modified: false,
+      rejected: false,
+      githubReviewed: false,
+      conflict: false,
+      integrated: false,
+      batchId: b.id,
+      originBatchId: b.id,
+      integration: true,
+      canMerge: false,
+      processing: {
+        status: "active",
+        reason: "El worker comprueba el CI y la integración del lote.",
+      },
+    };
+    queue.db.run("INSERT INTO open_integrations VALUES(?,?)", [
+      repo,
+      JSON.stringify([integration]),
+    ]);
+  }
 }
 for (const repo of loopRepos) {
   queue.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date(now - 2 * minute).toISOString()]);
@@ -508,7 +604,7 @@ for (const [i, repo] of loopRepos.entries()) {
   const [problem, title, summary] = examples[i];
   const goals = ["Accesibilidad", "Rendimiento", "Calidad del código"].map((title, n) => {
     const blocked = (i === 0 && n === 1) || (i === 1 && n === 1);
-    const health = n === 2 ? 3 : i === 2 && n === 1 ? -1 : 1;
+    const health = n === 2 || (n === 1 && i >= 3) ? 3 : i === 2 && n === 1 ? -1 : 1;
     return {
       id: String(n),
       title: i === 0 && n === 1 ? "Práctica de lectura" : title,
@@ -516,14 +612,14 @@ for (const [i, repo] of loopRepos.entries()) {
       ...(blocked && { blocked: true }),
       progress: blocked
         ? "Stitch solicita información."
-        : n === 2
+        : health === 3
           ? "Óptimo"
           : i === 2 && n === 1
             ? "Stitch está analizando el objetivo."
             : "Evaluando sugerencias.",
       progressTone: blocked
         ? ("blocked" as const)
-        : n === 2
+        : health === 3
           ? ("healthy" as const)
           : ("info" as const),
     };
@@ -575,7 +671,8 @@ for (const [i, repo] of loopRepos.entries()) {
       goals: [String(n)],
       insights: [],
       updated: now - (i + n + 1) * day,
-      state: i === 2 && n === 0 ? "FAILED" : "COMPLETED",
+      state:
+        i === 2 && n === 0 ? "FAILED" : (i === 3 || i === 5) && n === 0 ? "ACTIVE" : "COMPLETED",
       // Include a delivered solution and another goal with a conflicting PR.
       pr: i === 1 && n === 0 ? 316 : i === 2 && n === 1 ? 264 : 200 + i + n,
       title: i === 1 && n === 0 ? title : titles[i][n],

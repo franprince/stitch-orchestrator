@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { checks, workflows } from "./ci";
 import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
+import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName } from "./queue";
@@ -18,7 +19,7 @@ export function managedProjects(db: Database, enabled: string[]) {
   );
 }
 
-export function activeProjects(db: Database, enabled: string[]) {
+function activeProjects(db: Database, enabled: string[]) {
   const settings = db
     .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
     .get();
@@ -153,6 +154,48 @@ export function requests(
   ];
 }
 
+// Production retries have no open PR. Never route them through the label dispatcher.
+export function productionRequest(db: Database, enabled: string[], publish: string[]) {
+  const repo = "asaichi-coffee";
+  if (
+    !enabled.includes(repo) ||
+    !publish.includes(repo) ||
+    !activeProjects(db, enabled).includes(repo)
+  )
+    return;
+  const row = db
+    .query<{ data: string }, [string]>(
+      "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
+    )
+    .get(repo);
+  if (!row) return;
+  const x: Release = JSON.parse(row.data);
+  if (
+    x.repo !== repo ||
+    x.state !== "failed" ||
+    x.reason?.code !== "production_workflow_failed" ||
+    x.reason.params?.conclusion !== "failure" ||
+    x.write ||
+    x.onlyPR ||
+    !x.pr ||
+    !Number.isSafeInteger(x.pr) ||
+    x.pr < 1 ||
+    !validSha(x.merge) ||
+    !validSha(x.main) ||
+    !validSha(x.sha)
+  )
+    return;
+  return {
+    repo: fullName(repo),
+    version: x.version,
+    pr: x.pr,
+    branch: releaseBranch(x),
+    main: x.main,
+    sha: x.sha,
+    merge: x.merge,
+  };
+}
+
 if (import.meta.main) {
   const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", { readonly: true });
   const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
@@ -162,7 +205,9 @@ if (import.meta.main) {
     JSON.stringify(
       process.argv[2] === "managed"
         ? {
+            loopChecks: pendingChecks(db, managedProjects(db, enabled)),
             projects: managedProjects(db, enabled).map(fullName),
+            production: productionRequest(db, enabled, releases),
             fallback: activeProjects(db, enabled).map(fullName),
           }
         : requests(

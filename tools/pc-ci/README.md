@@ -16,6 +16,12 @@ El respaldo privado funciona con la plantilla verificada de Bookmark Save y las 
 
 La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cuando el repositorio los necesita. Instala las herramientas que falten dentro del runner descartable. Si un proyecto requiere otra versión o bibliotecas adicionales, la instalación queda pendiente hasta que pase su CI.
 
+### PRs de Loop anteriores a la instalación
+
+Para actualizar una rama anterior al alta, el worker exige una aprobación contra la punta vigente, un ancestro verificado y la incorporación de la plantilla conocida en `develop`. Comprueba que el archivo esté ausente en el commit revisado, que la plantilla sea el único workflow y esté activo, y que no haya ejecuciones de PR para ese commit o haya una sola rechazada sin empezar en la base anterior. La actualización queda reservada por PR, base y commit. No inicia una VM ni transfiere la aprobación al commit nuevo.
+
+Si Stitch informa que una tarea falló por facturación de GitHub Actions, la PC sigue exigiendo la anotación de GitHub para despachar. Para solicitar la finalización de la tarea, el worker exige la confirmación de la PC sobre el reemplazo y los demás checks. Un pedido de corrección ya enviado o sin confirmar no se repite. La tarea debe pasar a completada y el worker vuelve a comprobar la revisión y el CI antes de integrar.
+
 ## Workflows propios
 
 El comando de solo lectura `bun src/pc-queue.ts managed` devuelve también `fallback`, el conjunto activo de proyectos habilitados, importados y el propio orquestador. Solo una negativa de facturación comprobada en un repositorio privado admite la PC. Los repositorios públicos siguen en GitHub. Se mantienen el flujo de cuatro jobs de Asaichi, su release a main y las plantillas ya instaladas.
@@ -26,17 +32,39 @@ Se admiten hasta 12 workflows con jobs de PR en `ubuntu-latest` o `ubuntu-24.04`
 
 Se verifica cada intento rechazado y cada anotación antes de aplicar una sola etiqueta por grupo. Un intento con error real no habilita la PC. El worker conserva el conjunto de jobs durante la espera y comprueba cada resultado en la nueva ejecución. Solo se omiten jobs de publicación que la base limita explícitamente a push. Si un prerrequisito no arrancó por facturación, sus dependientes también deben ejecutarse en el reintento. La baja o pausa de un proyecto lo quita de la cola. El servicio usa la sesión local de GitHub para las propuestas de configuración y nunca entrega esa sesión al invitado.
 
+## Checks después del merge
+
+El agente consulta la lista activa `fallback` de `bun src/pc-queue.ts managed`. Revisa una punta por ciclo, por turnos, aproximadamente cada 15 minutos por rama cuando la PC está libre. Admite `develop` y `main` de proyectos privados del propietario, incluidas las nuevas importaciones. Asaichi mantiene su verificador de releases. Solo entra el merge vigente de un PR del mismo repositorio integrado por el propietario, con dos padres que coincidan con base y punta. Los pushes directos, squash, forks y proyectos pausados quedan fuera.
+
+Si existen checks de push compatibles, la PC busca sus intentos originales en el commit integrado. Cuando el proyecto solo tiene la plantilla de PR de Stitch o verificaciones propias ya adaptadas, primero pide a GitHub una ejecución en una rama de verificación. El agente exige el inventario completo de jobs y comprueba cada rechazo por facturación antes de reservar un único respaldo. Una prueba fallida, una omisión, un runner ya asignado al job fallido o una anotación dudosa impiden el respaldo.
+
+Las ramas `stitch-pc/post-RAMA-SHA` y su variante con sufijo de intento contienen solo cambios de CI sobre el merge. Los jobs hacen checkout del SHA original con permisos de lectura. Se admiten los comandos de la plantilla conocida y workflows de Ubuntu con checkout fijado, pasos de prueba, acciones de configuración compatibles y matrices estáticas. Se excluyen los flujos que requieren secretos, escritura, publicación, entornos, eventos encadenados o condiciones ambiguas. El agente respeta las ramas de despliegue y no envía webhooks.
+
+El resultado aparece en GitHub en el commit integrado como **Stitch post-merge / RAMA** con enlace a Actions. Solo se informa éxito después de comprobar de nuevo la punta, la membresía, los intentos, los runners y los pasos. Si GitHub ya verificó directamente el push no se agrega otro estado. Los rechazos originales se conservan. Para diagnosticar, revisá `journalctl --user -u stitch-ci.service`, Actions y las reservas en `~/.local/share/stitch-ci/postmerge/PROYECTO/RAMA-SHA/`. Una respuesta ambigua bloquea escrituras duplicadas. Verificá las referencias antes de intervenir.
+
+Para actualizar, instalá `postmerge.py` junto a `agent.py` con el servicio entre jobs y reinicialo. La sesión local de GitHub necesita publicar workflows en ramas de verificación y estados de commit, además de administrar runners. El worker conserva sus permisos. Volver a la versión anterior del agente entre jobs desactiva este respaldo y conserva las reservas.
+
 ## Releases de Asaichi Coffee
 
 Para `asaichi-coffee` habilitado en `RELEASE_REPOS`, el worker puede ofrecer a la PC el último candidato verificado de `release/*` a `main`. La PC comprueba la rama, el PR abierto, los tres commits y el workflow de la punta contra el de `develop`. Antes de agregar la etiqueta comprueba la anotación de facturación de cada job fallido. Una respuesta perdida conserva la reserva por ejecución e intento.
 
-La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit, un fallo de pruebas o un intento ambiguo impiden usar ese resultado. Si la PC está desconectada, rige el plazo configurado para la release. Los pushes a `main`, el backup y las pruebas de producción siguen en GitHub.
+La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit, un fallo de pruebas o un intento ambiguo impiden usar ese resultado. Si la PC está desconectada, rige el plazo configurado para la release. El backup y el despliegue quedan fuera del respaldo.
 
 Primero integrá el workflow de Asaichi en `develop`. Actualizá `agent.py` con el servicio local inactivo entre jobs, reiniciá el servicio y desplegá el worker. Para verificar sin publicar, usá `bun --no-env-file src/service.ts refresh-release asaichi-coffee 353` dentro del worker. Compará la ejecución inicial, sus anotaciones y los cuatro resultados de la nueva ejecución con los commits del PR. La verificación solo puede actualizar el PR de release existente.
 
+### Verificación de producción
+
+El campo `production` de `bun src/pc-queue.ts managed` ofrece únicamente el último fallo de un workflow de producción de Asaichi, con el proyecto habilitado y sin pausa. La PC compara el PR cerrado y sus dos commits con el merge vigente de `main`. Revisa los intentos más recientes de los dos workflows de push. Cada fallo debe tener cero pasos, ningún runner y una única anotación de facturación. Si hay un error real, un job omitido o un workflow distinto, inspeccioná Actions. La PC vuelve a consultar los casos bloqueados cada 15 minutos.
+
+La sesión local de GitHub requiere permisos para crear una rama con un workflow. La PC genera `checks.yml` a partir de las dos definiciones aprobadas en el merge. Crea una sola rama `stitch-pc/production-RUN-INTENTO-RUN-INTENTO` con ese cambio, sin PR ni despliegue. Los cinco checkouts apuntan al merge publicado y la comparación de migraciones usa el padre de main. Cada job usa la etiqueta exclusiva de la ejecución. La prueba de producción espera a los cuatro jobs. El flujo no admite `BACKUP_GATED_DEPLOY=true`.
+
+El archivo local `production/production-RUN-INTENTO-RUN-INTENTO` reserva la escritura y conserva el commit de verificación. Si se pierde la respuesta, compará esa reserva con la rama y la ejecución antes de intervenir. La PC reanuda la ejecución existente. Solo al terminar invoca por SSH `bun src/production-pc.ts MERGE COMMIT_VERIFICACION RUN`. El worker valida con su propio cliente las ejecuciones, el archivo generado, los pasos y la punta de main. Actualiza la misma solicitud si sigue vigente y sin pausa. En Releases aparece el enlace a la verificación exitosa. Los intentos rechazados conservan su resultado en GitHub.
+
+Para actualizar, desplegá el worker y, entre jobs, instalá `production.py` junto a `agent.py` y reiniciá `stitch-ci.service`. Para desactivar esta ruta restaurá el agente anterior entre jobs. Si cambian los workflows, revisá los pasos y permisos antes de actualizar `SOURCES` en `production.py` y la huella de `approvedWorkflow` en `src/production-pc.ts`. Compará el archivo generado con ambos originales y comprobá los cinco checkouts, la base y las condiciones del runner.
+
 ## Instalar en Linux x86-64
 
-Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3 con PyYAML, gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
+Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3 con `venv` y las dependencias de `tools/pc-ci/requirements.txt` (`PyYAML`), gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
 
 Desde la raíz del orquestador, prepará un directorio privado. El checksum de Ubuntu corresponde a la imagen Noble del 15 de diciembre de 2026. Si la imagen o la versión del runner cambian, verificá los nuevos hashes antes de actualizar `checksums` y el tamaño del archivo de runner en `user-data`.
 
@@ -49,7 +77,7 @@ curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-am
 curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
 "$scripts/prepare.sh"
 "$scripts/smoke.sh"
-install -m 600 "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
+install -m 600 "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
 install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
 install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
 printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env
@@ -59,9 +87,17 @@ systemctl --user enable --now stitch-ci.service
 
 El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. La VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
+## Confirmación de Loops
+
+Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en la consulta `bun src/pc-queue.ts managed`.
+
+Si el resumen de GitHub no confirma un respaldo de **Stitch verify**, la PC lee todos los checks y estados del commit, las anotaciones de facturación y los pasos reales. Confirma por SSH con `bun src/loop-checks.ts ID` solo el pedido vigente, ligado al PR, rama, base, punta, ejecución y job. La lectura de un job ya terminado puede esperar hasta 30 minutos si la VM está ocupada. El comprobante dura tres minutos y tiene prioridad en el próximo ciclo. Los pedidos de ejecución y de etiquetas siguen venciendo a los tres minutos. El worker vuelve a verificar la aprobación, los jobs y el estado de merge. Un check adicional fallido o pendiente impide la confirmación. Buscá **Loop CI** en el registro del servicio.
+
+Si el propio PR conserva la base de un respaldo anterior, el worker puede pedir a GitHub actualizar la rama de Stitch después de verificar la aprobación contra la base vigente. Una respuesta incierta queda reservada en `loop_effects` como `loop-update-branch`. Si el PR ya está actualizado pero solo hay ejecuciones de otra base, la PC pide una ejecución normal con `stitch-ci` una vez por pedido. Ante una respuesta incierta revisá la reserva `dispatched/refresh-ID` y Actions antes de intervenir. El respaldo sigue requiriendo un rechazo de facturación para la nueva base. Si una corrección llegó con la base anterior y todavía no se registró su respaldo, el worker comprueba que GitHub no inició el job de ese PR y ese par de commits. Solo usa esa evidencia para actualizar la rama.
+
 ## Operación
 
 - Verificá el servicio con `systemctl --user status stitch-ci.service` y `journalctl --user -u stitch-ci.service -n 30`. Revisá en Actions el run y cada job. El worker vuelve a comprobar los resultados antes del merge.
 - Si hay una interrupción al poner la etiqueta, consultá el historial del PR y el archivo `dispatched/ID-INTENTO`. Se reserva antes del POST. No vuelvas a pedir el intento si GitHub ya registró la solicitud. Un job en cola en GitHub puede expirar si la PC se desconecta tras solicitarlo.
 - Para desactivar el servicio, esperá a que termine el job y ejecutá `systemctl --user disable --now stitch-ci.service`. GitHub sigue siendo el primer destino. Para actualizar el runner, reconstruí la imagen en otro directorio y reemplazá el disco base con el servicio detenido.
-- Ejecutá `bun --no-env-file test src/pc-ci.test.ts src/original-pr.test.ts` y `python3 -B -m unittest discover -s tools/pc-ci` para probar sin conexión ni cambios externos.
+- Ejecutá `bun --no-env-file test src/pc-ci.test.ts src/original-pr.test.ts` y, con un entorno virtual temporal donde instalaste `tools/pc-ci/requirements.txt` (`python3 -m venv "$VENV" && "$VENV/bin/python" -m pip install -r tools/pc-ci/requirements.txt`), corré `PATH="$VENV/bin:$PATH" bun run test:pc-ci` (o `"$VENV/bin/python" -B -m unittest discover -s tools/pc-ci`) para probar sin conexión ni cambios externos.

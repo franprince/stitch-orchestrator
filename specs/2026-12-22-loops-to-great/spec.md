@@ -91,3 +91,45 @@ Fran authorized Codex overflow for PR reviews, preserving subscriptions, avoidin
 26. Offer a full PR review or PR scope check to Codex only on a confirmed Claude trigger rate limit or exhausted hourly allowance. Keep Claude primary. Never infer exhaustion from ordinary concurrency, permissions, a timeout, a missing result or a negative decision. Selection, integration batches and independent GitHub opinions retain their own rules.
 27. Use one durable reservation per exact review across providers. Only one worker may claim it. An unclaimed offer can return to Claude. A claimed review with unknown outcome cannot be sent again. Reuse a confirmed decision and revalidate all current evidence, CI and permissions before any effect.
 28. Run a restricted, subscription-only reviewer over the existing private transport. Validate the current PR and digest before handing over the patch. Reject unsafe or mismatched answers. Expose fallback status and verify the production worker and the local service without duplicating a live review.
+
+## Repeat reviews and timeouts
+
+29. When only `develop` advances, refresh at most one approval per project per poll. Wait for the current batch and give the first pending review up to five minutes before starting another for that base. Changes to code, requirements or findings still allow parallel review. Revalidate both commits before merging.
+30. After an inconclusive retry, wait for new evidence. A timeout alone cannot justify a repair request. Preserve operator pauses, uncertain closes and active integrations. Keep a failed CI attempt queued until its replacement is reserved atomically.
+
+See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how the panel reports this work.
+
+## Independent suggestions on busy goals
+
+31. An open PR or an active task must not prevent Stitch from preparing proposals for a separate suggestion on the same eligible goal. Request at most one per goal per poll. Respect existing task reservations, pauses, model availability, freshness and delivery receipts. Keep task progress visible and require the entire goal to drain before another generation.
+
+## Batch progress with a waiting Loop review
+
+32. A confirmed CI failure on a single original PR that lacks current Loop admission keeps its retry reserved. Other PRs in that project may refresh stale approvals at the existing rate and proceed once approved. Preserve the one-active-batch limit, explicit requests, review and CI gates and integration PR locks.
+33. An automatic recovery queued for an exact PR head may obtain Loop admission on current develop. Only the worker may replace that attempt. No independent Loop repair, close or merge is allowed. Operator holds stay reserved.
+34. A newer attempt for one sibling in a split recovery must not invalidate a different queued PR. Recheck the full parent snapshot and reject newer attempts or manual requests on the PR under review.
+
+## Python regression evidence
+
+35. Treat an executable pytest exception check or an expanded literal set used by an equality assertion as candidate regression evidence. Ignore formatting, order, unrelated constants and checks present on the rejected revision. For saved reviews that predate this detector, verify the original rejected patch before admitting newly recognized evidence. Preserve fresh review, task identity, protected paths, CI and merge requirements.
+
+## Draining stalled Loop PRs
+
+36. After a multi-source review times out before integration, let each eligible unchanged source obtain its own Loop decision and return to normal planning once. Never release a sibling, repeat a timed-out head, override an operator or reuse a stale decision.
+37. When the submission itself trips the credential screen or touches a protected template, request a safe reduction from the exact linked Stitch task once. No screened content, path or value may enter a request. A concurrent change on develop alone cannot justify a repair. Keep incomplete evidence, stale tasks, operator holds and uncertain deliveries blocked.
+38. An open source stranded by a superseded integration can rejoin planning after fresh Loop approval if the old integration is still owned, untouched, conflicting and has no successor for that source. Never close or edit the integration through this path.
+39. For projects with grouped integration, renew up to one compatible group of stale approvals on the same live base per poll. This refines criterion 29 for grouped projects. Keep one refresh for individual work and preserve active batch, pending session and quota limits.
+40. For a single live suggestion owner without a PR, allow a single progress request to the original task after a day without updates or after a failure with no available review. Keep capacity reserved for active tasks. No duplicate task, repeated message, implied completion, automatic cancellation or extra model spend.
+
+## Agent decisions for pending suggestions
+
+41. Give the selection agent the linked open PR and active work ahead of older history, even on goals with more than ten prior tasks. A shared goal alone calls for comparison. Keep duplicate, risk and freshness checks. Show the distinction between related work, queued selection, a live consultation and an approved start waiting for Stitch capacity.
+42. Keep subscription selection moving when Stitch task slots are occupied. Within a project, give untouched groups a turn before revisiting changed evidence. Keep one new selection per poll, project rotation, hourly limits and direct API spending controls. Recheck current evidence and available slots before starting any task.
+
+## Repair responses without a commit
+
+43. For a confirmed repair request and a newer terminal response on the same unchanged PR head, allow one separate clarification per task if an exact regression requirement or protected-file finding remains. Give publication 15 minutes. Never accept a summary as proof, disclose the patch, replay an uncertain write or authorize a merge or closure through this path.
+
+## Verifiable comparisons on older PRs
+
+44. Keep the submitted diff complete and pinned. If the target comparison reaches 300 files, allow only exact proof that every submitted path has an unchanged regular blob and mode in both complete trees. For one missing concurrent text patch in a complete comparison, reconstruct it from verified bounded blobs. Require GitHub line totals, existing screens, review and CI. Fail closed on conflicting or incomplete evidence.

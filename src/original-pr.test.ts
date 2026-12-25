@@ -1319,6 +1319,44 @@ test("stale heads, external failures, skipped jobs and new feedback prevent merg
   }
 });
 
+test("an original CI retry waiting for Loop admission leaves the next approved PR runnable", async () => {
+  const s = sandbox(true);
+  await s.step();
+  await s.step();
+  s.runs.push(s.run(11, "failure"));
+  const failed = await s.step(false);
+  expect(failed.state).toBe("retryQueued");
+  const sibling = {
+    ...s.pr,
+    number: 24,
+    created_at: "2026-01-01T00:00:00Z",
+    head: { ...s.pr.head, ref: "stitch/other", sha: sha("7") },
+  };
+  const api: API = async (path, method, data) => {
+    if (path.startsWith("pulls?state=open")) return [s.pr, sibling];
+    if (path === "pulls/24") return sibling;
+    if (path.startsWith("pulls/24/files?")) return s.api(path.replace("24", "23"));
+    if (path.startsWith("actions/runs?") && path.includes(sibling.head.sha))
+      return { workflow_runs: [] };
+    return s.api(path, method, data);
+  };
+  const worker = new ApprovedWorker(s.boot().q, () => api, fetch, {
+    NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_test",
+    NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "test",
+  });
+  const launches: number[][] = [];
+  worker.launch = async (plan) => {
+    launches.push(plan.items.map((item) => item.pr));
+  };
+  worker.loopAdmission = (_r, num) => num === 24;
+  await worker.tick([repo]);
+  expect(launches).toEqual([[24]]);
+  expect(worker.findById(failed.id)).toEqual(failed);
+  worker.loopAdmission = () => true;
+  await worker.tick([repo]);
+  expect(launches).toEqual([[24], [23]]);
+});
+
 test("a failed direct run sends the current corrected SHA to Opus and repeats CI on the same PR", async () => {
   const s = sandbox(true);
   await s.step();
@@ -1480,4 +1518,52 @@ test("a previously unrecognized workflow resumes the existing approved session e
   expect(s.latest().direct?.ci).toBeDefined();
   expect(s.writes).toEqual(["POST issues/23/labels"]);
   expect(s.calls).toHaveLength(0);
+});
+
+test("a cancelled original gets one fresh CI request without repeating its routine", async () => {
+  const s = sandbox();
+  Object.assign(s.pr.base, { repo: s.pr.head.repo });
+  await s.step();
+  await s.step();
+  s.config.hostedJob = { status: "completed", conclusion: "cancelled" };
+  s.runs.push(s.run(11, "cancelled"));
+  expect((await s.step()).direct?.ci?.after).toBe(11);
+  await s.step();
+  s.runs.push(s.run(12, "timed_out"));
+  await s.step();
+  expect(s.writes.filter((w) => w === "POST issues/23/labels")).toHaveLength(2);
+  expect(s.pr.merged).toBeFalse();
+  expect(s.calls).toHaveLength(0);
+  expect(s.boot().canRetryCI(s.latest())).toBeTrue();
+});
+
+test("a verified interrupted source is only a cursor for new CI after review", async () => {
+  const s = sandbox();
+  s.runs.push({ ...s.run(11, "cancelled"), actor: { login: "franprince" } });
+  s.config.hostedJob = { status: "completed", conclusion: "cancelled" };
+  expect((await s.step()).reviewVerdict).toBe("ok");
+  expect((await s.step()).direct?.ci?.after).toBe(11);
+  expect(s.writes).toEqual(["POST issues/23/labels"]);
+  await s.step();
+  expect(s.pr.merged).toBeFalse();
+  s.runs.push(s.run(12));
+  expect((await s.step()).state).toBe("closing");
+  expect(s.calls).toHaveLength(0);
+});
+
+test("source cancellation with failed steps or a different PR cannot release a routine", async () => {
+  for (const invalid of ["owner", "pr", "job", "step", "pc"]) {
+    const s = sandbox();
+    const run = { ...s.run(11, "cancelled"), actor: { login: "franprince" } };
+    if (invalid === "owner") run.actor.login = "other";
+    if (invalid === "pr") run.pull_requests = [];
+    s.runs.push(run);
+    s.config.hostedJob = { status: "completed", conclusion: "cancelled" };
+    if (invalid === "job") s.config.hostedJob.run_id = 10;
+    if (invalid === "step") s.config.hostedJob.steps = [{ conclusion: "failure" }];
+    if (invalid === "pc") s.config.hostedJob.labels = ["stitch-pc-11"];
+    expect((await s.step()).state).toBe("hold");
+    expect(s.writes).toEqual([]);
+    expect(s.calls).toEqual([]);
+  }
 });

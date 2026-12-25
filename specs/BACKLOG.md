@@ -16,3 +16,5 @@ See [Loops to Great](2026-12-22-loops-to-great/spec.md).
 1. [Release PC CI](2026-12-23-release-pc-ci/spec.md) requires the Asaichi workflow on develop first. Then deploy the Stitch worker and PC agent and verify #353 without publication.
 2. [Dependabot maintenance](2026-12-23-dependabot-maintenance/spec.md) uses the Asaichi runner predicate before enabling the matching dispatcher and worker.
 3. [Custom CI](2026-12-24-custom-ci/spec.md) validates native jobs and setup PRs before deploying the worker and installing the matching dispatcher.
+4. [Asaichi production checks](2026-12-23-release-pc-ci/spec.md) extend the release PC service to #353 after merge. Verify the isolated jobs before enabling completion on the active worker.
+5. [Private post-merge verification](2026-12-24-custom-ci/spec.md) uses the existing active registry on the PC. Verified on the first private managed merge with a linked Actions result.

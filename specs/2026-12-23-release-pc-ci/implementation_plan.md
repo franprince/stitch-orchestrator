@@ -3,3 +3,6 @@
 1. Update Asaichi checks.yml and the workflow tests for the four jobs. Validate the develop PR locally and in GitHub before merging. Use the existing exact-commit bootstrap if hosted billing blocks the change.
 2. Extend Stitch release verification, the read-only PC queue and the host dispatcher. Verify source evidence, trust the workflow on pinned develop, deduplicate attempts and reject mismatched results. Cover public repos, forks, stale commits, pauses, restarts and genuine failures.
 3. Ship the reviewed dispatcher and Stitch worker after their checks. Use a refresh-only request for #353 and compare the resulting run, jobs and unchanged main to the recorded candidate.
+
+4. Read the latest failed production request over the existing SSH connection. Verify GitHub on the PC, pin both approved workflow sources and create a single-purpose verification ref via the Git data API. Launch disposable JIT runners serially.
+5. Verify results independently in the worker against GitHub before completing the same failed request transactionally. Test negative cases and the generated definition, install the agent between jobs and verify #353 and the live store.

@@ -32,7 +32,7 @@ export function parseDecision(value: unknown, count: number): Decision {
 }
 
 const kind = "routine-selection";
-export type Selection = { revision: string; poll: boolean };
+export type Selection = { revision: string; poll: boolean; lastAsked?: number };
 type Session = {
   id: string;
   session: string;
@@ -73,7 +73,11 @@ export function selectionPlan(
     return { reason: "Contexto sensible o demasiado extenso para la rutina de Claude." };
   const wait = effects.routineDelay(repo, key, now, true);
   if (wait) return { reason: wait.note };
-  return { selection: { revision, poll: false }, reason: "Pendiente de la rutina de Claude." };
+  const lastAsked = effects.latest(repo, kind, key)?.created;
+  return {
+    selection: { revision, poll: false, lastAsked },
+    reason: "En cola para la rutina de Claude.",
+  };
 }
 
 export async function selectWithRoutine(

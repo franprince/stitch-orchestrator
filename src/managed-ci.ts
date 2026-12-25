@@ -1,7 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import type { API } from "./github";
-import type { PCRequest } from "./pc-ci";
+import { matchesRunPR, prRunsPath } from "./ci-config";
+import type { Dependency } from "./dependency-review";
+import { type API, GitHubError } from "./github";
+import { type LoopCheck, requestChecks } from "./loop-checks";
+import { type PCRequest, unstarted } from "./pc-ci";
+import { fullName } from "./queue";
 
 export const managedWorkflow = ".github/workflows/stitch-ci.yml";
 export const managedJobs = ["Stitch verify"];
@@ -13,9 +17,9 @@ const managedHashes = new Set([
   // Bookmark #98 predates native toolchain setup and uses single quotes.
   "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
 ]);
-export async function trustedCI(api: API, base: string, head: string) {
-  const path = "contents/" + managedWorkflow + "?ref=";
-  const source = await api(path + base);
+const workflowPath = "contents/" + managedWorkflow + "?ref=";
+async function trustedBlob(api: API, base: string): Promise<string | undefined> {
+  const source = await api(workflowPath + base);
   if (
     source?.type !== "file" ||
     source.encoding !== "base64" ||
@@ -25,9 +29,55 @@ export async function trustedCI(api: API, base: string, head: string) {
       createHash("sha256").update(Buffer.from(source.content, "base64")).digest("hex"),
     )
   )
+    return;
+  return source.sha;
+}
+
+export async function trustedCI(api: API, base: string, head: string) {
+  const blob = await trustedBlob(api, base);
+  if (!blob) return false;
+  const candidate = await api(workflowPath + head);
+  return candidate?.type === "file" && candidate.sha === blob;
+}
+
+// Only for a non-forced branch update. The verified ancestor comparison
+// must show the exact pinned file being added after the PR's base.
+export async function canAdoptCI(api: API, target: Dependency, live: string, added: string) {
+  if ((await trustedBlob(api, live)) !== added) return false;
+  const { repo, pr, head, branch, base } = target;
+  try {
+    await api(workflowPath + head);
     return false;
-  const candidate = await api(path + head);
-  return candidate?.type === "file" && candidate.sha === source.sha;
+  } catch (error) {
+    if (!(error instanceof GitHubError && error.status === 404)) throw error;
+  }
+  const [catalog, runs] = await Promise.all([
+    api("actions/workflows?per_page=100"),
+    api(prRunsPath(head)),
+  ]);
+  if (
+    catalog?.total_count !== 1 ||
+    !Array.isArray(catalog.workflows) ||
+    catalog.workflows.length !== 1 ||
+    catalog.workflows[0]?.path !== managedWorkflow ||
+    catalog.workflows[0]?.state !== "active" ||
+    !Array.isArray(runs?.workflow_runs) ||
+    runs.total_count !== runs.workflow_runs.length
+  )
+    return false;
+  if (!runs.total_count) return true;
+  const [run] = runs.workflow_runs;
+  if (
+    runs.total_count !== 1 ||
+    run?.path !== managedWorkflow ||
+    run.event !== "pull_request" ||
+    run.head_branch !== branch ||
+    run.head_repository?.full_name !== fullName(repo) ||
+    run.pull_requests?.length !== 1 ||
+    !matchesRunPR(run, pr, base, head)
+  )
+    return false;
+  return !!(await unstarted(api, repo, head, run, managedJobs));
 }
 
 export function loopFallback(
@@ -47,6 +97,7 @@ export function loopFallback(
     )
     .get(repo, pr, branch, head, base);
   return {
+    confirm: (check: LoopCheck) => requestChecks(db, { repo, pr, branch, head, base }, check),
     previous: row ? (JSON.parse(row.pc) as PCRequest) : undefined,
     save: (pc?: PCRequest) => {
       // Release the runner immediately but retain the original job set for

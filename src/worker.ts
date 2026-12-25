@@ -24,7 +24,6 @@ import {
 import {
   inspectConcurrency,
   localReviewConcurrency,
-  maxBatchFiles,
   maxBatchLines,
   maxBatchSize,
 } from "./batch-limits";
@@ -38,9 +37,12 @@ import {
 } from "./candidate";
 import {
   actionsGate,
+  batchCIReads,
+  CIReadUnavailable,
   type Corrections,
   checks,
   compareEdits,
+  interruptedCI,
   isOpenDevelopPR,
   latestRun,
   type PreviousPC,
@@ -93,6 +95,7 @@ import { type TestProof, verifyTest } from "./recovery";
 import { runCLI } from "./review-cli";
 import {
   backendPath,
+  batchExclusion,
   inspectionOnly,
   integrationReview,
   largeChange,
@@ -141,6 +144,7 @@ export type Batch = {
   pc?: PCRequest;
   previousPC?: PreviousPC;
   retryAfter?: number;
+  autoRetryAttempted?: boolean;
   previous_pr?: number;
   message?: string;
   ciUrl?: string;
@@ -247,33 +251,6 @@ type PlanNote = {
 };
 type OpenPRs = { rows: Pull[]; integrating: (ignore?: number) => boolean };
 
-function batchExclusion(
-  items: Item[],
-  item: Item,
-): { reason: string; waitReason: "file-overlap" | "batch-capacity" } | undefined {
-  if (!items.length) return;
-  const paths = new Set(items.flatMap((i) => i.paths));
-  if (items.reduce((n, i) => n + i.lines!, item.lines!) > maxBatchLines)
-    return {
-      reason: `Con este PR el lote superaría las ${maxBatchLines} líneas.`,
-      waitReason: "batch-capacity",
-    };
-  if (paths.size + item.paths.length > maxBatchFiles)
-    return {
-      reason: `Con este PR el lote superaría los ${maxBatchFiles} archivos.`,
-      waitReason: "batch-capacity",
-    };
-  if (item.paths.some((path) => paths.has(path)))
-    return {
-      reason: "Comparte archivos con otro PR del lote. Espera un lote separado.",
-      waitReason: "file-overlap",
-    };
-  if (inspectionOnly(item) || largeChange(item))
-    return {
-      reason: "Este cambio necesita una revisión individual.",
-      waitReason: "batch-capacity",
-    };
-}
 const activeSql = "'awaiting','checking','merging','closing'";
 const pendingSql = "'retryQueued','requeued'";
 const activePendingSql = `${activeSql},${pendingSql}`;
@@ -605,7 +582,7 @@ export class Worker {
       loopBudget(q.db).meter(request, repo, "repair"),
     );
     this.requests = new ReviewRequests(q.db);
-    this.client = (r) => this.controls.guard(r, client(r));
+    this.client = (r) => this.controls.guard(r, batchCIReads(client(r)));
     q.db.run(`
       CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS open_integrations(repo TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -690,23 +667,25 @@ export class Worker {
   listForPRs(repo: Repo, prs: Iterable<number>): Batch[] {
     const unique = [...new Set(prs)];
     if (!unique.length) return [];
+    const buildQuery = (columns: string, count: number, orderBy = "") => {
+      const qs = Array(count).fill("?").join(",");
+      return `SELECT ${columns}
+         FROM batches b
+         WHERE json_extract(b.data, '$.repo') = ?
+           AND json_type(b.data, '$.items') = 'array'
+           AND EXISTS (
+             SELECT 1
+             FROM json_each(b.data, '$.items') AS j
+             WHERE j.type = 'object'
+               AND json_extract(j.value, '$.pr') IN (${qs})
+           )${orderBy ? `\n         ${orderBy}` : ""}`;
+    };
     const chunkSize = 500;
     if (unique.length <= chunkSize) {
-      const qs = unique.map(() => "?").join(",");
       return parseBatches(
         this.q.db
           .query<BatchRow, (Repo | number)[]>(
-            `SELECT b.data
-             FROM batches b
-             WHERE json_extract(b.data, '$.repo') = ?
-               AND json_type(b.data, '$.items') = 'array'
-               AND EXISTS (
-                 SELECT 1
-                 FROM json_each(b.data, '$.items') AS j
-                 WHERE j.type = 'object'
-                   AND json_extract(j.value, '$.pr') IN (${qs})
-               )
-             ORDER BY b.rowid DESC`,
+            buildQuery("b.data", unique.length, "ORDER BY b.rowid DESC"),
           )
           .all(repo, ...unique),
       );
@@ -714,19 +693,9 @@ export class Worker {
     const byRowId = new Map<number, string>();
     for (let i = 0; i < unique.length; i += chunkSize) {
       const chunk = unique.slice(i, i + chunkSize);
-      const qs = chunk.map(() => "?").join(",");
       const found = this.q.db
         .query<{ rowid: number; data: string }, (Repo | number)[]>(
-          `SELECT b.rowid AS rowid, b.data
-           FROM batches b
-           WHERE json_extract(b.data, '$.repo') = ?
-             AND json_type(b.data, '$.items') = 'array'
-             AND EXISTS (
-               SELECT 1
-               FROM json_each(b.data, '$.items') AS j
-               WHERE j.type = 'object'
-                 AND json_extract(j.value, '$.pr') IN (${qs})
-             )`,
+          buildQuery("b.rowid AS rowid, b.data", chunk.length),
         )
         .all(repo, ...chunk);
       for (const row of found) byRowId.set(row.rowid, row.data);
@@ -938,11 +907,24 @@ export class Worker {
     this.recordRecovery(b, rows, 0);
   }
 
-  currentLoopHold(b: Batch) {
+  currentLoopHold(b: Batch, queuedPR?: number) {
+    if (JSON.stringify(this.findById(b.id)) !== JSON.stringify(b)) return false;
+    // Split recoveries can have a newer batch for an already sent sibling.
+    // Check the full snapshot above even for a single source transition.
+    let target = b;
+    if (queuedPR !== undefined) {
+      if (
+        !(b.items.length > 1 && autonomousHold(b, queuedPR)) &&
+        (b.state !== "recovering" ||
+          !b.recovery?.some((r) => r.pr === queuedPR && r.status === "queued" && !r.next))
+      )
+        return false;
+      target = { ...b, items: b.items.filter((i) => i.pr === queuedPR) };
+    }
     return (
-      JSON.stringify(this.findById(b.id)) === JSON.stringify(b) &&
-      !this.hasNewerBatchForPRs(b) &&
-      !this.requests.pending(b.repo).some((x) => b.items.some((i) => i.pr === x.num))
+      target.items.length > 0 &&
+      !this.hasNewerBatchForPRs(target) &&
+      !this.requests.pending(b.repo).some((x) => target.items.some((i) => i.pr === x.num))
     );
   }
 
@@ -955,7 +937,8 @@ export class Worker {
         if (
           this.controls.stopped(repo) ||
           !autonomousHold(b, num) ||
-          !this.currentLoopHold(b) ||
+          (b.items.length > 1 && !b.items.some((i) => i.pr === num && i.head_sha === sha)) ||
+          !this.currentLoopHold(b, b.items.length > 1 ? num : undefined) ||
           this.listForRepos([repo]).some((x) =>
             x.recovery?.some((r) => r.pr === num && r.loopHead === sha),
           )
@@ -1227,7 +1210,7 @@ export class Worker {
     return { rows, integrating };
   }
   private offset = new Map<Repo, number>();
-  async plan(r: Repo, fresh = true) {
+  async plan(r: Repo, fresh = true, excluded?: Set<number>) {
     this.q.db.run(
       `DELETE FROM pr_eligibility WHERE updated < ? AND NOT EXISTS (
       SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
@@ -1257,7 +1240,7 @@ export class Worker {
         );
       return;
     }
-    return this.fillPlan(r, api, rows);
+    return this.fillPlan(r, api, rows, undefined, excluded);
   }
 
   // Consult only the most recent attempt for the exact revision. A changed
@@ -1943,7 +1926,7 @@ export class Worker {
       }
       return true;
     } catch (error) {
-      if (error === superseded) return false;
+      if (error === superseded || error instanceof CIReadUnavailable) return false;
       // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
       checkpoint("hold", reviewHoldMessage(stopped(), Boolean(b.cloud)));
       return false;
@@ -3246,6 +3229,7 @@ export class Worker {
       return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     let verdict: ReturnType<typeof status> | "blocked" | undefined;
     let ciDetail: string | undefined;
+    let interrupted = false;
     if (b.direct) {
       const res = await checkOriginal(api, b, p, () => this.save(b, "checking"), {
         ownerId: this.env.DASHBOARD_OWNER_ID,
@@ -3264,6 +3248,7 @@ export class Worker {
         if (res.runUrl) b.ciUrl = res.runUrl;
         verdict = res.state;
         ciDetail = res.detail;
+        interrupted = !!res.interrupted;
       }
     } else if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
@@ -3276,13 +3261,17 @@ export class Worker {
       };
       const gate = await actionsGate(
         b.retryAfter
-          ? { ...gateTarget, original: { pr: b.pr, base: b.base_sha, after: b.retryAfter } }
+          ? {
+              ...gateTarget,
+              original: { pr: b.pr, base: b.base_sha, after: b.retryAfter, retry: true },
+            }
           : { ...gateTarget, pr: b.pr, base: "develop" },
         api,
       );
       if (gate.runUrl) b.ciUrl = gate.runUrl;
       verdict = gate.state;
       ciDetail = gate.detail;
+      interrupted = !!gate.interrupted;
     }
     // Additional registered batch projects can have several native PR workflows.
     // Keep the ordinary batch gate and also verify every member of a PC retry.
@@ -3307,8 +3296,8 @@ export class Worker {
       if (gate.state === "blocked" || gate.state === "waiting") verdict = "blocked";
       else if (gate.state === "failed") verdict = "failed";
     }
-    if (verdict === "blocked")
-      return this.save(
+    if (verdict === "blocked") {
+      this.save(
         b,
         "hold",
         ciDetail ? "Required CI unavailable · " + ciDetail : "Required CI unavailable",
@@ -3317,6 +3306,9 @@ export class Worker {
           ...(ciDetail ? { params: { detail: ciDetail } } : {}),
         },
       );
+      if (interrupted) await this.retryInterrupted(b, api);
+      return;
+    }
     if (
       p.base.repo?.private === true &&
       Object.hasOwn(builtins, b.repo) &&
@@ -3376,6 +3368,24 @@ export class Worker {
         return this.save(b, "hold", "Too many checks", {
           code: "too_many_checks",
         });
+      // Nihongo integration PRs normally use the Checks API. Confirm an
+      // interrupted required job against Actions before requesting a retry.
+      if (
+        !verdict &&
+        runs.check_runs.some(
+          (x: any) =>
+            x.app?.id === 15368 && checks[b.repo].includes(x.name) && interruptedCI(x.conclusion),
+        ) &&
+        runs.check_runs.every(
+          (x: any) =>
+            x.status === "completed" &&
+            (interruptedCI(x.conclusion) ||
+              ["success", "skipped", "neutral"].includes(x.conclusion)),
+        )
+      ) {
+        this.save(b, "hold", "External or infrastructure failure", { code: "external_ci_failure" });
+        return this.retryInterrupted(b, api);
+      }
       const checksStatus = status(b.repo, runs.check_runs);
       if (verdict === "failed" && checksStatus !== "failed")
         return this.save(b, "hold", "External or infrastructure failure", {
@@ -3457,6 +3467,8 @@ export class Worker {
         items = [source.item];
         const failure = await sourceCI(api, b.repo, source.item, b.direct.branch);
         if (!failure || failure === "waiting") return;
+        if (!b.manual && this.loopAdmission?.(b.repo, b.pr!, b.head!, b.base_sha) === false)
+          return "waitingForLoop" as const;
         inputs.failures.push(failure);
       }
       await this.launch(
@@ -3696,36 +3708,52 @@ export class Worker {
       !this.requests.pending(b.repo).some((r) => b.items.some((i) => i.pr === r.num))
     );
   }
+  private async retryInterrupted(b: Batch, api: API) {
+    if (b.pc || b.retryAfter || b.autoRetryAttempted) return;
+    await this.requestRetry(b, api, () => true, true);
+  }
+
+  private async requestRetry(b: Batch, api: API, authorized: () => boolean, automatic: boolean) {
+    const current = () =>
+      authorized() &&
+      this.canRetryCI(b) &&
+      this.hasSlot(b.repo) &&
+      JSON.stringify(this.findById(b.id)) === JSON.stringify(b);
+    if (!current()) return "stale";
+    const inputs = await this.inputs(b, api);
+    if (typeof inputs === "string" || this.needsFix(b, inputs.failures) || !current())
+      return "stale";
+    return retryRun(
+      b,
+      api,
+      current,
+      (after) => {
+        // A definite refusal restores manual retry eligibility, but must
+        // not cause an automatic POST on every subsequent poll.
+        if (automatic) b.autoRetryAttempted = true;
+        const original = structuredClone(b);
+        delete b.pc;
+        delete b.recoveryChecked;
+        if (b.direct) b.direct.ci = { after, start: Date.now() };
+        b.retryAfter = after;
+        this.save(b, "waiting", retryWait);
+        return () => {
+          if (JSON.stringify(this.findById(b.id)) === JSON.stringify(b))
+            this.save(original, original.state, original.message, original.reason);
+        };
+      },
+      automatic,
+    );
+  }
+
   async retryCI(id: string, head: string, enabled: Repo[], authorized: () => boolean) {
     // Serialize with the poller so a stale waiting snapshot can't undo the cursor.
     while (this.running) await this.running.catch(() => {});
     const b = this.findById(id);
     if (!b || b.head !== head || !enabled.includes(b.repo)) return "stale";
-    const current = () =>
-      authorized() &&
-      this.canRetryCI(b) &&
-      this.hasSlot(b.repo) &&
-      JSON.stringify(this.findById(id)) === JSON.stringify(b);
-    if (!current()) return "stale";
-    const run = async () => {
-      const api = this.client(b.repo);
-      const inputs = await this.inputs(b, api);
-      if (typeof inputs === "string" || this.needsFix(b, inputs.failures) || !current())
-        return "stale";
-      return retryRun(b, api, current, (after) => {
-        const original = structuredClone(b);
-        delete b.pc;
-        delete b.recoveryChecked;
-        if (b.direct) b.direct.ci = { after, start: Date.now() };
-        else b.retryAfter = after;
-        this.save(b, "waiting", retryWait);
-        return () => {
-          if (JSON.stringify(this.findById(id)) === JSON.stringify(b))
-            this.save(original, original.state, original.message, original.reason);
-        };
-      });
-    };
-    const ticket = run().catch(() => "unavailable");
+    const ticket = this.requestRetry(b, this.client(b.repo), authorized, false).catch(
+      () => "unavailable",
+    );
     this.running = ticket.then(() => {
       this.running = undefined;
     });
@@ -3755,7 +3783,12 @@ export class Worker {
     // Each project advances at most once per cycle. Even after a limit
     // reduction all existing batches must still reach a terminal state.
     const work = running.map(async (b) => {
-      await this.step(b, false, participants);
+      try {
+        await this.step(b, false, participants);
+      } catch (error) {
+        if (!(error instanceof CIReadUnavailable)) throw error;
+        console.warn("CI check deferred", b.repo, b.id);
+      }
       await this.reconcileHolds([b.repo]);
       await this.continueScope(b.repo, participants);
     });
@@ -4083,10 +4116,20 @@ export class Worker {
     if (this.notes.delete(r)) this._planningRevision++;
     if (this.projectCIWait(r)) return this.continueScope(r, participants);
     const pending = this.findPending(r);
-    if (pending?.state === "retryQueued" && pending.pr)
-      return await this.step(pending, true, participants);
-    if (!pending) {
-      const plan = await this.nextPlan(r);
+    if (!pending || (pending.state === "retryQueued" && pending.pr)) {
+      let plan: Plan | undefined;
+      if (pending) {
+        if ((await this.step(pending, true, participants)) !== "waitingForLoop") return;
+        // A corrected original head can be a new queue entry. Reserve the
+        // entire PR until its retry is replaced, even across worker restarts.
+        if (this.requests.pending(r).length) return;
+        const reserved = this.queryByRepos([r], `json_extract(data, '$.state') IN (${pendingSql})`);
+        plan = await this.plan(
+          r,
+          false,
+          new Set(reserved.flatMap((b) => b.items.map((i) => i.pr))),
+        );
+      } else plan = await this.nextPlan(r);
       if (!plan) return;
       // A request may arrive while the ordinary planner is reading GitHub.
       if (

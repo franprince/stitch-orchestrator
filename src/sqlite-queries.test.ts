@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
-import { Dashboard } from "./dashboard";
+import { Dashboard, dashboardRelease } from "./dashboard";
 import {
   computeCharts,
   computeProcessingCounts,
@@ -377,7 +377,8 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
   const baselineRecent = releases.list().filter((r) => enabled.has(r.repo));
   const baselineReleases = enabledRepos
     .flatMap((r) => baselineRecent.filter((x) => x.repo === r).slice(0, 12))
-    .sort((a, b) => b.start - a.start);
+    .sort((a, b) => b.start - a.start)
+    .map(dashboardRelease);
   const baselineHistory = worker.all().filter((b) => enabled.has(b.repo));
   const baselineSelectors = enabledRepos
     .filter((repo) => worker.selectors.configured(repo))
@@ -547,6 +548,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     publish: ["nihongo-renshuu"],
     releaseSettings: releases.policies.view(["nihongo-renshuu"]),
     releases: baselineReleases,
+    dependabot: { active: [], recent: [], deferredRepos: [] },
     apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
     csrf: "csrf-token",
@@ -1994,9 +1996,23 @@ test("listForPRs filters by repo and items without adding batch_prs table or tri
   ]);
   expect(worker.listForPRs("nihongo-renshuu", [16]).map((b) => b.id)).toEqual(["malformed-elem"]);
 
-  // Chunked lookup (>500 PRs) preserves descending rowid order and deduplicates batches.
+  // Chunked lookup (>500 PRs) preserves descending rowid order and deduplicates batches across chunks.
+  const crossChunk: Batch = {
+    id: "cross-chunk",
+    repo: "nihongo-renshuu",
+    base_sha: "a".repeat(40),
+    items: [
+      { pr: 11, head_sha: "f".repeat(40), paths: ["src/a.ts"] },
+      { pr: 525, head_sha: "0".repeat(40), paths: ["src/d.ts"] },
+    ],
+    attempt: 1,
+    started: 4000,
+    state: "hold",
+  };
+  q.db.run("INSERT INTO batches VALUES(?,?)", [crossChunk.id, JSON.stringify(crossChunk)]);
   const manyPRs = Array.from({ length: 550 }, (_, i) => i + 1);
   expect(worker.listForPRs("nihongo-renshuu", manyPRs).map((b) => b.id)).toEqual([
+    "cross-chunk",
     "malformed-elem",
     "direct-3",
     "saved-2",

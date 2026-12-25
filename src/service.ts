@@ -8,7 +8,7 @@ import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy } from "./policy";
-import { maintainPulls } from "./pr-maintenance";
+import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
@@ -98,9 +98,12 @@ if (cmd === "refresh-release") {
         cycle: {
           google: apps.api,
           batches: requested,
+          batchSize: () => worker.controls.read().batchSize,
           env: process.env,
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
-          currentHold: (batch) => worker.currentLoopHold(batch),
+          resumeStranded: (batch, num, sha, base, current) =>
+            resumeStranded(worker, batch, num, sha, base, current),
+          currentHold: (batch, queuedPR) => worker.currentLoopHold(batch, queuedPR),
         },
         env: process.env,
         ready: (repo) => {
@@ -128,6 +131,14 @@ if (cmd === "refresh-release") {
     }
   }
   if (configured) void maintainDependencies();
+  async function refreshPostMerge() {
+    try {
+      await panel.postMerge.refresh(panel.scopes, releaseRepos);
+    } finally {
+      setTimeout(refreshPostMerge, 180000);
+    }
+  }
+  if (configured && panel.login.ready) void refreshPostMerge();
   // Background work is independent from the release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {
