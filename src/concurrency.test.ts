@@ -328,4 +328,38 @@ describe("runOrderedWithConcurrency", () => {
       ),
     ).rejects.toThrow("needed-item boom");
   });
+
+  test("does not deadlock when 5 items settle in the same tick with index 0 last and more items remain", async () => {
+    const items = [0, 1, 2, 3, 4, 5];
+    const gates = items.map(() => deferred<void>());
+    const consumed: number[] = [];
+
+    const run = runOrderedWithConcurrency(
+      items,
+      5,
+      async (n) => {
+        await gates[n].promise;
+        return n;
+      },
+      (n) => {
+        consumed.push(n);
+        return "continue";
+      },
+    );
+
+    // Wait a tick for the 5 workers to claim indices 0..4 and suspend on their gates.
+    await Promise.resolve();
+    gates[5].resolve();
+    // Resolve 1..4 before 0 in the same turn so index 0 settles while the
+    // initial drain from index 1 has already exited its loop.
+    gates[1].resolve();
+    gates[2].resolve();
+    gates[3].resolve();
+    gates[4].resolve();
+    gates[0].resolve();
+
+    const status = await Promise.race([run.then(() => "done"), Bun.sleep(250).then(() => "hung")]);
+    expect(status).toBe("done");
+    expect(consumed).toEqual([0, 1, 2, 3, 4, 5]);
+  });
 });

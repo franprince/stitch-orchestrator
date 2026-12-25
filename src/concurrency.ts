@@ -141,6 +141,8 @@ export async function runOrderedWithConcurrency<T, R>(
   let stopped = false;
   let hasError = false;
   let firstError: unknown;
+  let draining = false;
+  let drainRequested = false;
   let activeDrain: Promise<void> | undefined;
   const waiters: (() => void)[] = [];
 
@@ -156,46 +158,57 @@ export async function runOrderedWithConcurrency<T, R>(
   };
 
   const drainLoop = async () => {
-    let advanced = false;
-    while (!stopped && commit < items.length) {
-      if (options?.shouldStop?.()) {
-        stop();
-        return;
-      }
-      const entry = settled[commit];
-      if (!entry) break;
-      const i = commit++;
-      advanced = true;
-      if (entry.kind === "skipped") continue;
-      if (entry.kind === "error") {
-        hasError = true;
-        firstError = entry.error;
-        stop();
-        return;
-      }
-      try {
-        const outcome = await consume(entry.value, items[i], i);
-        if (outcome === "stop" || options?.shouldStop?.()) {
-          stop();
-          return;
+    draining = true;
+    try {
+      while (!stopped) {
+        drainRequested = false;
+        let advanced = false;
+        while (!stopped && commit < items.length) {
+          if (options?.shouldStop?.()) {
+            stop();
+            return;
+          }
+          const entry = settled[commit];
+          if (!entry) break;
+          const i = commit++;
+          advanced = true;
+          if (entry.kind === "skipped") continue;
+          if (entry.kind === "error") {
+            hasError = true;
+            firstError = entry.error;
+            stop();
+            return;
+          }
+          try {
+            const outcome = await consume(entry.value, items[i], i);
+            if (outcome === "stop" || options?.shouldStop?.()) {
+              stop();
+              return;
+            }
+          } catch (error) {
+            hasError = true;
+            firstError = error;
+            stop();
+            return;
+          }
         }
-      } catch (error) {
-        hasError = true;
-        firstError = error;
-        stop();
-        return;
+        if (advanced && !stopped) wakeAll();
+        if (commit >= items.length || (!drainRequested && !settled[commit])) break;
       }
+    } finally {
+      draining = false;
+      activeDrain = undefined;
     }
-    if (advanced && !stopped) wakeAll();
   };
 
   const runDrain = () => {
-    if (!activeDrain) {
-      activeDrain = drainLoop().finally(() => {
-        activeDrain = undefined;
-      });
+    if (draining) {
+      drainRequested = true;
+      return activeDrain!;
     }
-    return activeDrain;
+    const p = drainLoop();
+    if (draining) activeDrain = p;
+    return p;
   };
 
   const worker = async () => {
@@ -210,6 +223,10 @@ export async function runOrderedWithConcurrency<T, R>(
         options?.maxAhead ? Math.floor(options.maxAhead()) || 0 : limit,
       );
       if (next - commit >= ahead) {
+        if (!draining && settled[commit]) {
+          await runDrain();
+          continue;
+        }
         await new Promise<void>((resolve) => {
           waiters.push(resolve);
         });
@@ -218,7 +235,8 @@ export async function runOrderedWithConcurrency<T, R>(
       const i = next++;
       if (options?.shouldSkip?.(items[i], i)) {
         settled[i] = { kind: "skipped" };
-        if (!activeDrain) await runDrain();
+        if (!draining) await runDrain();
+        else drainRequested = true;
         continue;
       }
       try {
@@ -227,7 +245,8 @@ export async function runOrderedWithConcurrency<T, R>(
       } catch (error) {
         settled[i] = { kind: "error", error };
       }
-      if (!activeDrain) await runDrain();
+      if (!draining) await runDrain();
+      else drainRequested = true;
     }
   };
 
