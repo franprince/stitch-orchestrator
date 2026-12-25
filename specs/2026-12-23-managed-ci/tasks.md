@@ -6,3 +6,4 @@
 - [x] Verify the managed PC confirmation and fresh CI after base changes.
 - [x] Check slow runner pickup, stale acknowledgements, queue order and dispatch expiry.
 - [x] Verify stale PR recovery with fresh approval and a pinned, non-forced branch update.
+- [x] Cover unsaved refusals on repaired heads, mismatched PRs and bases, and jobs with executed steps.
