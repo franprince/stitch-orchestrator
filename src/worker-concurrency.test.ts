@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { inspectConcurrency, maxBatchSize } from "./batch-limits";
 import { reviewsUnchanged } from "./cloud-review";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
 import { fullName, Queue, type Repo } from "./queue";
 
@@ -9,6 +10,7 @@ import { type Batch, Worker } from "./worker";
 const repo: Repo = "spoty-stats";
 const workerInternal = {
   inputs: "inputs",
+  nextPlan: "nextPlan",
   useOriginal: "useOriginal",
   verifyCorrections: "verifyCorrections",
 } as const;
@@ -697,5 +699,282 @@ test("reviewsUnchanged() and Worker.verifyCorrections() execute with bounded con
     const { maxInFlight } = tracker.metrics();
     expect(maxInFlight).toBeGreaterThan(1);
     expect(maxInFlight).toBeLessThanOrEqual(inspectConcurrency);
+  }
+});
+
+function makeTimedWaveAPI(
+  delayMs: number,
+  handler: (path: string, method?: string, body?: unknown) => unknown,
+) {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let calls = 0;
+  let waves = 0;
+  const log: { path: string; method: string }[] = [];
+  const pendingResolvers: (() => void)[] = [];
+  let flushScheduled = false;
+
+  const waitWave = () =>
+    new Promise<void>((resolve) => {
+      pendingResolvers.push(resolve);
+      if (!flushScheduled) {
+        flushScheduled = true;
+        setTimeout(() => {
+          flushScheduled = false;
+          waves++;
+          const batch = pendingResolvers.splice(0);
+          for (const r of batch) r();
+        }, delayMs);
+      }
+    });
+
+  const api: API = async (path, method = "GET", body) => {
+    calls++;
+    log.push({ path, method });
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    try {
+      await waitWave();
+      return await handler(path, method, body);
+    } finally {
+      inFlight--;
+    }
+  };
+
+  return {
+    api,
+    metrics: () => ({ calls, waves, maxInFlight, log }),
+  };
+}
+
+function makePlannablePull(
+  pr: number,
+  headSha: string,
+  createdAt: string,
+  overrides: Record<string, any> = {},
+) {
+  return makePull(pr, headSha, {
+    created_at: createdAt,
+    changed_files: 1,
+    additions: 10,
+    deletions: 2,
+    ...overrides,
+  });
+}
+
+test("15-candidate nextPlan and fillPlan finish within 14 waves and 80ms at 5ms RTT with zero duplicate pulls/{num} fetches", async () => {
+  const items = makeItems(maxBatchSize);
+  const pulls = items.map((item, idx) =>
+    makePlannablePull(item.pr, item.head_sha, new Date(Date.UTC(2026, 0, 1, 0, idx)).toISOString()),
+  );
+
+  const buildApi = () =>
+    makeTimedWaveAPI(5, (path) => {
+      if (path.startsWith("pulls?state=open")) return pulls;
+      if (path === "branches/develop") return { commit: { sha: baseSha } };
+      if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+      const filesMatch = path.match(/^pulls\/(\d+)\/files\?/);
+      if (filesMatch) {
+        const pr = Number(filesMatch[1]);
+        const item = items.find((i) => i.pr === pr)!;
+        return [{ filename: item.paths[0], status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+      }
+      if (path.includes("/reviews?")) return [];
+      const pullMatch = path.match(/^pulls\/(\d+)$/);
+      if (pullMatch) {
+        const pr = Number(pullMatch[1]);
+        return pulls.find((p) => p.number === pr)!;
+      }
+      throw Error(`Unexpected path: ${path}`);
+    });
+
+  // 1. 15 manual priority candidates in nextPlan()
+  {
+    const tracker = buildApi();
+    const q = new Queue(":memory:");
+    const worker = new ApprovedWorker(q, () => tracker.api);
+    worker.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(worker.controls.read().revision),
+        limit: "15",
+        batchSize: String(maxBatchSize),
+      }),
+      [repo],
+    );
+    for (const item of items) {
+      worker.requests.enqueue({ repo, num: item.pr, sha: item.head_sha });
+    }
+
+    const t0 = performance.now();
+    const plan = await worker[workerInternal.nextPlan](repo);
+    const elapsedMs = performance.now() - t0;
+
+    expect(plan?.items.map((i) => i.pr)).toEqual(items.map((i) => i.pr));
+    const { waves, maxInFlight, log } = tracker.metrics();
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(inspectConcurrency);
+    expect(waves).toBeLessThanOrEqual(14);
+    expect(waves * 5).toBeLessThan(80);
+    expect(elapsedMs).toBeLessThan(250);
+    for (const item of items) {
+      const pullFetches = log.filter((c) => c.method === "GET" && c.path === `pulls/${item.pr}`);
+      expect(pullFetches).toHaveLength(1);
+    }
+  }
+
+  // 2. 15 queued candidates in plan()/fillPlan()
+  {
+    const tracker = buildApi();
+    const q = new Queue(":memory:");
+    const worker = new ApprovedWorker(q, () => tracker.api);
+    worker.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(worker.controls.read().revision),
+        limit: "15",
+        batchSize: String(maxBatchSize),
+      }),
+      [repo],
+    );
+
+    const t0 = performance.now();
+    const plan = await worker.plan(repo);
+    const elapsedMs = performance.now() - t0;
+
+    expect(plan?.items.map((i) => i.pr)).toEqual(items.map((i) => i.pr));
+    const { waves, maxInFlight, log } = tracker.metrics();
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(inspectConcurrency);
+    expect(waves).toBeLessThanOrEqual(14);
+    expect(waves * 5).toBeLessThan(80);
+    expect(elapsedMs).toBeLessThan(250);
+    for (const item of items) {
+      const pullFetches = log.filter((c) => c.method === "GET" && c.path === `pulls/${item.pr}`);
+      expect(pullFetches).toHaveLength(1);
+    }
+  }
+});
+
+test("single-candidate nextPlan stops dispatching remaining candidates once higher-priority winner is confirmed", async () => {
+  const items = makeItems(maxBatchSize);
+  const pulls = items.map((item, idx) =>
+    makePlannablePull(
+      item.pr,
+      item.head_sha,
+      new Date(Date.UTC(2026, 0, 1, 0, idx)).toISOString(),
+      // Mark PR #101 (index 1) with auto_merge so if it were committed out of order it would be rejected.
+      idx === 1 ? { auto_merge: { enabled_by: { login: "owner" } } } : {},
+    ),
+  );
+  const fetchedPulls: number[] = [];
+
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return pulls;
+    if (path === "branches/develop") return { commit: { sha: baseSha } };
+    if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+    if (path.includes("/reviews?")) return [];
+    const filesMatch = path.match(/^pulls\/(\d+)\/files\?/);
+    if (filesMatch) {
+      const pr = Number(filesMatch[1]);
+      const item = items.find((i) => i.pr === pr)!;
+      return [{ filename: item.paths[0], status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+    }
+    const pullMatch = path.match(/^pulls\/(\d+)$/);
+    if (pullMatch) {
+      const pr = Number(pullMatch[1]);
+      fetchedPulls.push(pr);
+      // Let candidate 1 resolve faster than candidate 0 to verify deferred side effects.
+      await Bun.sleep(pr === items[1].pr ? 1 : 8);
+      return pulls.find((p) => p.number === pr)!;
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+
+  const q = new Queue(":memory:");
+  const worker = new ApprovedWorker(q, () => api);
+  worker.controls.change(
+    new URLSearchParams({
+      action: "save",
+      revision: String(worker.controls.read().revision),
+      limit: "6",
+      batchSize: "1",
+    }),
+    [repo],
+  );
+  for (const item of items) {
+    worker.requests.enqueue({ repo, num: item.pr, sha: item.head_sha });
+  }
+
+  const plan = await worker[workerInternal.nextPlan](repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([items[0].pr]);
+  // Candidates beyond the initial concurrency window must never be dispatched.
+  expect(fetchedPulls.length).toBeLessThanOrEqual(inspectConcurrency);
+  expect(fetchedPulls.some((pr) => pr >= items[inspectConcurrency].pr)).toBeFalse();
+  // Candidate 1 must NOT have been rejected in SQLite since candidate 0 won ahead of it.
+  expect(worker.requests.pending(repo).some((r) => r.num === items[1].pr)).toBeTrue();
+});
+
+test("nextPlan + priority fillPlan reuses pulls/{num} cache with at most one fetch per (repo, pr, sha) and deterministic out-of-order selection", async () => {
+  const items = makeItems(8);
+  // Assign creation times so FIFO order is items[2], items[3], items[4], items[5], items[6], items[7]
+  // while items[0] and items[1] are manual priority requests.
+  const pulls = items.map((item, idx) =>
+    makePlannablePull(item.pr, item.head_sha, new Date(Date.UTC(2026, 0, 1, 0, idx)).toISOString()),
+  );
+  const pullFetchCounts = new Map<number, number>();
+
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return pulls;
+    if (path === "branches/develop") return { commit: { sha: baseSha } };
+    if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+    if (path.includes("/reviews?")) return [];
+    const filesMatch = path.match(/^pulls\/(\d+)\/files\?/);
+    if (filesMatch) {
+      const pr = Number(filesMatch[1]);
+      const item = items.find((i) => i.pr === pr)!;
+      // Inverted delays so higher PR numbers complete much faster than lower PR numbers.
+      const idx = items.findIndex((i) => i.pr === pr);
+      await Bun.sleep((items.length - idx) * 4);
+      return [{ filename: item.paths[0], status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+    }
+    const pullMatch = path.match(/^pulls\/(\d+)$/);
+    if (pullMatch) {
+      const pr = Number(pullMatch[1]);
+      pullFetchCounts.set(pr, (pullFetchCounts.get(pr) ?? 0) + 1);
+      const idx = items.findIndex((i) => i.pr === pr);
+      await Bun.sleep((items.length - idx) * 3);
+      return pulls.find((p) => p.number === pr)!;
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+
+  const q = new Queue(":memory:");
+  const worker = new ApprovedWorker(q, () => api);
+  worker.controls.change(
+    new URLSearchParams({
+      action: "save",
+      revision: String(worker.controls.read().revision),
+      limit: "6",
+      batchSize: "6",
+    }),
+    [repo],
+  );
+  // Queue items[1] first, then items[0] so manual priority order is [items[1], items[0]]
+  // followed by FIFO queued candidates [items[2], items[3], items[4], items[5]].
+  worker.requests.enqueue({ repo, num: items[1].pr, sha: items[1].head_sha });
+  worker.requests.enqueue({ repo, num: items[0].pr, sha: items[0].head_sha });
+
+  const plan = await worker[workerInternal.nextPlan](repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([
+    items[1].pr,
+    items[0].pr,
+    items[2].pr,
+    items[3].pr,
+    items[4].pr,
+    items[5].pr,
+  ]);
+  for (const [pr, count] of pullFetchCounts) {
+    expect(count, `PR #${pr} fetched ${count} times`).toBe(1);
   }
 });

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createAbortingLimiter, createLimiter, mapWithConcurrency } from "./concurrency";
+import {
+  createAbortingLimiter,
+  createLimiter,
+  mapWithConcurrency,
+  runOrderedWithConcurrency,
+} from "./concurrency";
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -233,5 +238,94 @@ describe("mapWithConcurrency", () => {
       () => stop,
     );
     expect(started).toEqual([0, 1]);
+  });
+});
+
+describe("runOrderedWithConcurrency", () => {
+  test("starts next item immediately without chunk barriers and consumes in deterministic index order", async () => {
+    const items = [0, 1, 2, 3, 4, 5];
+    const started: number[] = [];
+    const consumed: number[] = [];
+    let active = 0;
+    let peak = 0;
+
+    await runOrderedWithConcurrency(
+      items,
+      3,
+      async (item) => {
+        started.push(item);
+        active++;
+        peak = Math.max(peak, active);
+        const delay = item === 0 ? 35 : (items.length - item) * 2;
+        await Bun.sleep(delay);
+        active--;
+        return item * 10;
+      },
+      (value) => {
+        consumed.push(value);
+        return "continue";
+      },
+      { maxAhead: () => items.length },
+    );
+
+    expect(peak).toBe(3);
+    expect(consumed).toEqual([0, 10, 20, 30, 40, 50]);
+    expect(started.slice(0, 3)).toEqual([0, 1, 2]);
+  });
+
+  test("stops scheduling and aborts in-flight signal when consume returns stop", async () => {
+    const started: number[] = [];
+    const consumed: number[] = [];
+    let sawAbort = false;
+
+    await runOrderedWithConcurrency(
+      [0, 1, 2, 3, 4, 5, 6, 7],
+      3,
+      async (n, _index, signal) => {
+        started.push(n);
+        await Bun.sleep(n === 0 ? 5 : 25);
+        if (signal.aborted) sawAbort = true;
+        return n;
+      },
+      (n) => {
+        consumed.push(n);
+        return n === 0 ? "stop" : "continue";
+      },
+    );
+
+    expect(consumed).toEqual([0]);
+    expect(started).toEqual([0, 1, 2]);
+    expect(sawAbort).toBe(true);
+  });
+
+  test("ignores lower-priority errors when an earlier item stops, and propagates errors ahead of stop", async () => {
+    const consumed: number[] = [];
+    await runOrderedWithConcurrency(
+      [0, 1, 2],
+      3,
+      async (n) => {
+        if (n === 1) throw Error("lower-priority boom");
+        await Bun.sleep(10);
+        return n;
+      },
+      (n) => {
+        consumed.push(n);
+        return n === 0 ? "stop" : "continue";
+      },
+    );
+    expect(consumed).toEqual([0]);
+
+    await expect(
+      runOrderedWithConcurrency(
+        [0, 1, 2],
+        3,
+        async (n) => {
+          if (n === 1) throw Error("needed-item boom");
+          await Bun.sleep(5);
+          return n;
+        },
+        (n) => (n === 2 ? "stop" : "continue"),
+      ),
+    ).rejects.toThrow("needed-item boom");
   });
 });
