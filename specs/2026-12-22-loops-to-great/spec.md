@@ -133,3 +133,8 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 ## Verifiable comparisons on older PRs
 
 44. Keep the submitted diff complete and pinned. If the target comparison reaches 300 files, allow only exact proof that every submitted path has an unchanged regular blob and mode in both complete trees. For one missing concurrent text patch in a complete comparison, reconstruct it from verified bounded blobs. Require GitHub line totals, existing screens, review and CI. Fail closed on conflicting or incomplete evidence.
+
+## Worker stability
+
+45. Allow Codex pickup for the orchestrator, enabled repositories (including aliases) and currently imported Loop apps. Recheck membership at reservation time. Removing an import during inspection must prevent handoff unless another permission still applies.
+46. Use a five-second SQLite busy timeout for the worker and its SSH queue commands. On SIGTERM or SIGINT stop accepting requests and scheduling polls. Drain active work, including reviews and manual refreshes, before closing SQLite. Repeated signals share the same 15-second deadline. Exit unsuccessfully on timeout.

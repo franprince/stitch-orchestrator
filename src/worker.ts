@@ -115,7 +115,7 @@ import {
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
 import { astraKey, ReviewSelectors } from "./review-selector";
 import { fireRoutine, isRejected } from "./routine";
-import { ensureWorkerSchema } from "./schema";
+import { activePendingSql, activeSql, ensureWorkerSchema, pendingSql } from "./schema";
 export type Batch = {
   id: string;
   repo: Repo;
@@ -252,9 +252,6 @@ type PlanNote = {
 };
 type OpenPRs = { rows: Pull[]; integrating: (ignore?: number) => boolean };
 
-const activeSql = "'awaiting','checking','merging','closing'";
-const pendingSql = "'retryQueued','requeued'";
-const activePendingSql = `${activeSql},${pendingSql}`;
 const heldSql = "'hold','recovering','waiting','observing'";
 type BatchRow = { data: string };
 function repoFilter(repos: Repo[]) {
@@ -378,6 +375,7 @@ export class Worker {
   private running?: Promise<void>;
   private localReviews = new Map<string, Promise<void>>();
   onWake?: () => void;
+  onBackground?: (job: Promise<unknown>) => void;
   loopAdmission?: (repo: Repo, num: number, sha: string, base: string) => boolean;
   loopTargets?: (repo: Repo, conflictRepair?: { num: number; sha: string }) => ReviewRequest[];
 
@@ -577,6 +575,7 @@ export class Worker {
       () => this.onWake?.(),
       (repo, item) =>
         !!this.loopTargets?.(repo).some((r) => r.num === item.pr && r.sha === item.head_sha),
+      (job) => this.onBackground?.(job),
     );
     this.selectors = new ReviewSelectors(q.db, env);
     this.conflictModels = new ConflictModels(env, request, (repo) =>
@@ -1973,6 +1972,7 @@ export class Worker {
       }
     })();
     this.localReviews.set(b.id, job);
+    this.onBackground?.(job);
   }
 
   private astraCapacity(repo: Repo) {

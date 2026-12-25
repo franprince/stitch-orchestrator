@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { pcWait } from "./pc-ci";
-import { requests } from "./pc-queue";
+import { pcBatchQuery, requests } from "./pc-queue";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
 import {
@@ -35,7 +35,7 @@ function makeBatch(id: string, pr: number, state: string, repo = "asaichi-coffee
 
 test("schema helpers initialize core tables, set user_version, and are idempotent", () => {
   const { db } = new Queue();
-  expect(schemaVersion(db)).toBe(SCHEMA_VERSION);
+  expect(schemaVersion(db)).toBe(0);
   expect(hasTable(db, "jobs")).toBe(true);
   expect(hasTable(db, "syncs")).toBe(true);
   expect(hasTable(db, "batches")).toBe(false);
@@ -68,18 +68,12 @@ test("pc-queue requests uses idx_batches_repo_state and avoids parsing historica
   }
 
   const plan = db
-    .query<{ detail: string }, [string]>(
-      `EXPLAIN QUERY PLAN
-       SELECT rowid, data FROM batches
-       WHERE json_extract(data, '$.repo') IN (?)
-         AND json_extract(data, '$.state') IN ('hold', 'waiting')
-         AND json_extract(data, '$.pc') IS NOT NULL
-       ORDER BY rowid DESC`,
-    )
+    .query<{ detail: string }, [string]>("EXPLAIN QUERY PLAN " + pcBatchQuery(1))
     .all(repo)
     .map((r) => r.detail)
     .join(" | ");
   expect(plan).toContain("USING INDEX idx_batches_repo_state");
+  expect(plan).toContain("USING INDEX idx_batches_repo (");
   expect(plan).not.toMatch(/\bSCAN batches\b/);
 
   const origParse = JSON.parse;
@@ -111,4 +105,30 @@ test("pc-queue requests uses idx_batches_repo_state and avoids parsing historica
     JSON.stringify({ ...makeBatch("newer-done", 900, "done", repo), pc: undefined }),
   );
   expect(requests(db, [repo])).toEqual([]);
+});
+
+test("a failed migration leaves the version unchanged and rejects future versions", () => {
+  const { db } = new Queue();
+  db.run("CREATE TABLE batches(id TEXT PRIMARY KEY)");
+  expect(() => ensureWorkerSchema(db)).toThrow();
+  expect(schemaVersion(db)).toBe(0);
+  expect(hasTable(db, "pr_eligibility")).toBeFalse();
+  db.run("PRAGMA user_version=99");
+  expect(() => ensureWorkerSchema(db)).toThrow("Unsupported worker schema version");
+  expect(schemaVersion(db)).toBe(99);
+});
+
+test("PC pickup respects sibling overlap, other repositories and oldest-first order", () => {
+  const { db } = new Queue();
+  new ReviewControls(db);
+  ensureWorkerSchema(db);
+  const insert = (b: Batch) => db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
+  const first = makeBatch("first", 12, "waiting");
+  first.items.push(...makeBatch("sibling", 13, "done").items);
+  insert(first);
+  insert(makeBatch("second", 14, "hold"));
+  insert(makeBatch("other", 13, "done", "spoty-stats"));
+  expect(requests(db, [first.repo]).map((x) => x.pr)).toEqual([12, 14]);
+  insert(makeBatch("latest", 13, "done"));
+  expect(requests(db, [first.repo]).map((x) => x.pr)).toEqual([14]);
 });

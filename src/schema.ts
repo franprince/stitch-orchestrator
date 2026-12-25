@@ -17,12 +17,6 @@ export function schemaVersion(db: Database): number {
   return row?.user_version ?? 0;
 }
 
-function stampSchemaVersion(db: Database): void {
-  if (schemaVersion(db) < SCHEMA_VERSION) {
-    db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-  }
-}
-
 export function ensureQueueSchema(db: Database): void {
   db.run(`
     CREATE TABLE IF NOT EXISTS jobs(
@@ -41,11 +35,15 @@ export function ensureQueueSchema(db: Database): void {
       WHERE active=1;
     CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
   `);
-  stampSchemaVersion(db);
 }
 
+// Queue-only commands never advertise a complete worker migration.
 export function ensureWorkerSchema(db: Database): void {
-  db.run(`
+  db.transaction(() => {
+    const version = schemaVersion(db);
+    if (version > SCHEMA_VERSION) throw Error("Unsupported worker schema version");
+    ensureQueueSchema(db);
+    db.run(`
     CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS open_integrations(repo TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS pr_retirements(
@@ -56,6 +54,8 @@ export function ensureWorkerSchema(db: Database): void {
       ON pr_eligibility(updated);
     CREATE INDEX IF NOT EXISTS idx_batches_repo_state
       ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
+    CREATE INDEX IF NOT EXISTS idx_batches_repo
+      ON batches(json_extract(data, '$.repo'));
     CREATE INDEX IF NOT EXISTS idx_batches_started
       ON batches(json_extract(data, '$.started'), json_extract(data, '$.repo'));
     CREATE INDEX IF NOT EXISTS idx_batches_repo_started
@@ -64,5 +64,6 @@ export function ensureWorkerSchema(db: Database): void {
       ON batches(json_extract(data, '$.state'), json_extract(data, '$.repo'))
       WHERE json_extract(data, '$.state') IN (${activePendingSql});
   `);
-  stampSchemaVersion(db);
+    if (version < SCHEMA_VERSION) db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  }).immediate();
 }
