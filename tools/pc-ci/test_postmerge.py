@@ -145,6 +145,7 @@ jobs:
         self.assertIn(self.merge.sha, text)
         for unsafe in (
             "contents: write",
+            "permissions: read-all",
             "environment: prod",
             "make deploy",
             "echo ${{ secrets.KEY }}",
@@ -153,6 +154,8 @@ jobs:
             old = (
                 "contents: read"
                 if unsafe.startswith("contents")
+                else "permissions:\n  contents: read"
+                if unsafe.startswith("permissions:")
                 else "runs-on: ubuntu-latest"
                 if unsafe.startswith("environment")
                 else "actions/checkout@" + "1" * 40
@@ -342,7 +345,7 @@ jobs:
 """
         raw = native.adapt(text.encode())[0]
         path = ".github/workflows/ci.yml"
-        item = {"path": path, "sha": "1" * 40, "mode": "100644", "size": len(raw)}
+        item = {"path": path, "type": "blob", "sha": "1" * 40, "mode": "100644", "size": len(raw)}
 
         def get(url):
             if url.startswith("/git/trees/"):
@@ -364,3 +367,35 @@ jobs:
         raw = text.replace("pull_request:", "workflow_run:").encode()
         with self.assertRaises(ValueError):
             p.sources(self.merge, get)
+
+    def test_sources_rejects_non_blob_entries_and_collects_managed_workflow(self):
+        import base64
+
+        path = p.WORKFLOW
+        item = {"path": path, "type": "blob", "sha": "1" * 40, "mode": "100644", "size": len(p.TEMPLATE)}
+
+        def get(url):
+            if url.startswith("/git/trees/"):
+                return {"truncated": False, "tree": [item]}
+            self.assertIn(path, url)
+            return {
+                "sha": item["sha"],
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(p.TEMPLATE),
+            }
+
+        files, existing = p.sources(self.merge, get)
+        self.assertFalse(existing)
+        self.assertEqual(files, {path: p.TEMPLATE})
+        for bad in ({"type": "tree"}, {"type": "commit"}, {"type": None}):
+            with self.subTest(bad=bad), patch.dict(item, bad), self.assertRaises(ValueError):
+                p.sources(self.merge, get)
+        missing_type = {k: v for k, v in item.items() if k != "type"}
+        with self.assertRaises(ValueError):
+            p.sources(
+                self.merge,
+                lambda url: {"truncated": False, "tree": [missing_type]}
+                if url.startswith("/git/trees/")
+                else self.fail(url),
+            )

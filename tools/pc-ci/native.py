@@ -11,7 +11,7 @@ import re
 
 import yaml
 
-from enroll import OWNER, WORKFLOW, proposal
+from enroll import OWNER, WORKFLOW, proposal, triggers
 
 BRANCH = "codex/custom-pc-ci"
 PATH = re.compile(r"\.github/workflows/[\w.-]+\.ya?ml", re.ASCII)
@@ -103,14 +103,29 @@ def names(job, key):
     return result
 
 
+def check_job(config, job, allow_read_all=False):
+    steps = job.get("steps")
+    check(isinstance(steps, list) and steps and not set(job) & {"uses", "environment", "secrets", "continue-on-error"})
+    permissions = job.get("permissions", config.get("permissions", {}))
+    check(
+        (allow_read_all and permissions == "read-all")
+        or (isinstance(permissions, dict) and all(v in ("read", "none") for v in permissions.values()))
+    )
+    check(all(isinstance(s, dict) and "continue-on-error" not in s for s in steps))
+
+
+def apply_edits(text, edits):
+    for start, end, value in sorted(edits, reverse=True):
+        text = text[:start] + value + text[start + len(text[start:end].rstrip()) :]
+    return text
+
+
 def adapt(raw):
     """Return (patched bytes, required job names, push-only names) or None for unrelated events."""
     text = raw.decode("utf-8")
     config, root = parse(text)
-    events = config["on"]
-    if isinstance(events, str):
-        events = [events]
-    check(isinstance(events, (dict, list)) and events and "pull_request_target" not in events)
+    events = triggers(config["on"])
+    check(events and "pull_request_target" not in events)
     if "pull_request" not in events:
         return None
     check(set(events) <= {"push", "pull_request", "workflow_dispatch", "schedule"})
@@ -126,8 +141,7 @@ def adapt(raw):
     edits = []
 
     def replace(node, value):
-        start, end = node.start_mark.index, node.end_mark.index
-        edits.append((start, start + len(text[start:end].rstrip()), value))
+        edits.append((node.start_mark.index, node.end_mark.index, value))
 
     added = "labeled" not in types
     if added:
@@ -148,18 +162,8 @@ def adapt(raw):
         if PUSH.fullmatch(condition):
             ignored.extend(names(job, key))
             continue
-        check(job.get("steps") and not any(k in job for k in ("uses", "environment", "secrets")))
+        check_job(config, job, allow_read_all=True)
         check(not re.search(r"\bsecrets\s*[.\[]", json.dumps([config.get("env"), job]), re.I))
-        permissions = job.get("permissions", config.get("permissions", {}))
-        check(
-            permissions == "read-all"
-            or isinstance(permissions, dict)
-            and all(v in ("read", "none") for v in permissions.values())
-        )
-        check(
-            not job.get("continue-on-error")
-            and not any(step.get("continue-on-error") for step in job["steps"])
-        )
         required.extend(names(job, key))
         fields = mapping(nodes[key])
         current = job["runs-on"]
@@ -197,8 +201,7 @@ def adapt(raw):
     check(0 < len(required) <= 64 and len(set(required + ignored)) == len(required + ignored))
     check(all(0 < len(n) <= 200 and n != "Await integration" for n in required))
     # Validate the entire result, including unchanged jobs, actions, triggers and permissions.
-    for start, end, value in sorted(edits, reverse=True):
-        text = text[:start] + value + text[end:]
+    text = apply_edits(text, edits)
     check(parse(text)[0] == expected)
     return text.encode(), sorted(required), sorted(ignored)
 
@@ -209,24 +212,32 @@ def file_at(get, path, ref):
     return f["sha"], base64.b64decode(f["content"])
 
 
-def plan(get, base):
-    tree = get("/git/trees/" + base + "?recursive=1")
+def workflows(get, ref, stop_on=None):
+    tree = get("/git/trees/" + ref + "?recursive=1")
     check(tree["truncated"] is False)
-    routes, changes = {}, {}
     for entry in tree["tree"]:
         path = entry["path"]
         if not path.startswith(".github/workflows/") or not path.endswith((".yml", ".yaml")):
             continue
-        if path == WORKFLOW:
-            return {}, {}
+        if path == stop_on:
+            yield path, None
+            return
         check(
             PATH.fullmatch(path)
-            and entry["type"] == "blob"
-            and entry["mode"] == "100644"
-            and 0 < entry["size"] <= 128000
+            and entry.get("type") == "blob"
+            and entry.get("mode") == "100644"
+            and 0 < (entry.get("size") or 0) <= 128000
         )
-        sha, source = file_at(get, path, base)
+        sha, source = file_at(get, path, ref)
         check(sha == entry["sha"])
+        yield path, source
+
+
+def plan(get, base):
+    routes, changes = {}, {}
+    for path, source in workflows(get, base, stop_on=WORKFLOW):
+        if source is None:
+            return {}, {}
         result = adapt(source)
         if result:
             updated, required, ignored = result

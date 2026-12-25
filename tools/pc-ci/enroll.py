@@ -16,6 +16,11 @@ TEMPLATE = pathlib.Path(__file__).with_name("stitch-ci.yml").read_bytes()
 OWNER = "franprince"
 
 
+def triggers(value):
+    value = [value] if isinstance(value, str) else value
+    return value if isinstance(value, (list, dict)) else None
+
+
 def unrelated(entry, get, base):
     # Existing deployment and scheduled workflows stay untouched. If a
     # workflow cannot be classified, preserve the native setup.
@@ -33,12 +38,9 @@ def unrelated(entry, get, base):
     if content.get("sha") != entry["sha"] or content.get("type") != "file":
         return False
     config = yaml.load(base64.b64decode(content["content"]), Loader=yaml.BaseLoader)
-    events = config.get("on")
-    if isinstance(events, str):
-        events = [events]
+    events = triggers(config.get("on"))
     return (
-        isinstance(events, (dict, list))
-        and bool(events)
+        bool(events)
         and set(events)
         <= {"push", "workflow_dispatch", "workflow_call", "schedule", "release", "repository_dispatch"}
     )

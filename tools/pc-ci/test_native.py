@@ -56,6 +56,20 @@ class Native(unittest.TestCase):
             self.assertIn(b"format('stitch-pc-{0}', github.run_id)", text)
             self.assertIn(b"github.event.action != 'labeled'", text)
         self.assertIsNone(native.adapt(b"on: push\njobs: {}\n"))
+        read_all = SOURCE.replace(b"permissions:\n  contents: read", b"permissions: read-all")
+        self.assertEqual(native.adapt(read_all)[1], ["Custom lint"])
+
+    def test_plan_returns_empty_early_when_managed_workflow_is_present(self):
+        tree = {
+            "truncated": False,
+            "tree": [{"path": native.WORKFLOW, "type": "blob", "mode": "100644", "size": 10, "sha": "1" * 40}],
+        }
+
+        def get(url):
+            self.assertTrue(url.startswith("/git/trees/"))
+            return tree
+
+        self.assertEqual(native.plan(get, "b" * 40), ({}, {}))
 
     def test_matrix_and_both_orchestrator_definitions(self):
         src = SOURCE.replace(b"name: Custom lint", b"strategy:\n      matrix:\n        node: [20, 22]")
