@@ -24,7 +24,6 @@ import {
 import {
   inspectConcurrency,
   localReviewConcurrency,
-  maxBatchFiles,
   maxBatchLines,
   maxBatchSize,
 } from "./batch-limits";
@@ -96,6 +95,7 @@ import { type TestProof, verifyTest } from "./recovery";
 import { runCLI } from "./review-cli";
 import {
   backendPath,
+  batchExclusion,
   inspectionOnly,
   integrationReview,
   largeChange,
@@ -251,33 +251,6 @@ type PlanNote = {
 };
 type OpenPRs = { rows: Pull[]; integrating: (ignore?: number) => boolean };
 
-function batchExclusion(
-  items: Item[],
-  item: Item,
-): { reason: string; waitReason: "file-overlap" | "batch-capacity" } | undefined {
-  if (!items.length) return;
-  const paths = new Set(items.flatMap((i) => i.paths));
-  if (items.reduce((n, i) => n + i.lines!, item.lines!) > maxBatchLines)
-    return {
-      reason: `Con este PR el lote superaría las ${maxBatchLines} líneas.`,
-      waitReason: "batch-capacity",
-    };
-  if (paths.size + item.paths.length > maxBatchFiles)
-    return {
-      reason: `Con este PR el lote superaría los ${maxBatchFiles} archivos.`,
-      waitReason: "batch-capacity",
-    };
-  if (item.paths.some((path) => paths.has(path)))
-    return {
-      reason: "Comparte archivos con otro PR del lote. Espera un lote separado.",
-      waitReason: "file-overlap",
-    };
-  if (inspectionOnly(item) || largeChange(item))
-    return {
-      reason: "Este cambio necesita una revisión individual.",
-      waitReason: "batch-capacity",
-    };
-}
 const activeSql = "'awaiting','checking','merging','closing'";
 const pendingSql = "'retryQueued','requeued'";
 const activePendingSql = `${activeSql},${pendingSql}`;
@@ -934,11 +907,24 @@ export class Worker {
     this.recordRecovery(b, rows, 0);
   }
 
-  currentLoopHold(b: Batch) {
+  currentLoopHold(b: Batch, queuedPR?: number) {
+    if (JSON.stringify(this.findById(b.id)) !== JSON.stringify(b)) return false;
+    // Split recoveries can have a newer batch for an already sent sibling.
+    // Check the full snapshot above even for a single source transition.
+    let target = b;
+    if (queuedPR !== undefined) {
+      if (
+        !(b.items.length > 1 && autonomousHold(b, queuedPR)) &&
+        (b.state !== "recovering" ||
+          !b.recovery?.some((r) => r.pr === queuedPR && r.status === "queued" && !r.next))
+      )
+        return false;
+      target = { ...b, items: b.items.filter((i) => i.pr === queuedPR) };
+    }
     return (
-      JSON.stringify(this.findById(b.id)) === JSON.stringify(b) &&
-      !this.hasNewerBatchForPRs(b) &&
-      !this.requests.pending(b.repo).some((x) => b.items.some((i) => i.pr === x.num))
+      target.items.length > 0 &&
+      !this.hasNewerBatchForPRs(target) &&
+      !this.requests.pending(b.repo).some((x) => target.items.some((i) => i.pr === x.num))
     );
   }
 
@@ -951,7 +937,8 @@ export class Worker {
         if (
           this.controls.stopped(repo) ||
           !autonomousHold(b, num) ||
-          !this.currentLoopHold(b) ||
+          (b.items.length > 1 && !b.items.some((i) => i.pr === num && i.head_sha === sha)) ||
+          !this.currentLoopHold(b, b.items.length > 1 ? num : undefined) ||
           this.listForRepos([repo]).some((x) =>
             x.recovery?.some((r) => r.pr === num && r.loopHead === sha),
           )
@@ -1223,7 +1210,7 @@ export class Worker {
     return { rows, integrating };
   }
   private offset = new Map<Repo, number>();
-  async plan(r: Repo, fresh = true) {
+  async plan(r: Repo, fresh = true, excluded?: Set<number>) {
     this.q.db.run(
       `DELETE FROM pr_eligibility WHERE updated < ? AND NOT EXISTS (
       SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
@@ -1253,7 +1240,7 @@ export class Worker {
         );
       return;
     }
-    return this.fillPlan(r, api, rows);
+    return this.fillPlan(r, api, rows, undefined, excluded);
   }
 
   // Consult only the most recent attempt for the exact revision. A changed
@@ -3480,6 +3467,8 @@ export class Worker {
         items = [source.item];
         const failure = await sourceCI(api, b.repo, source.item, b.direct.branch);
         if (!failure || failure === "waiting") return;
+        if (!b.manual && this.loopAdmission?.(b.repo, b.pr!, b.head!, b.base_sha) === false)
+          return "waitingForLoop" as const;
         inputs.failures.push(failure);
       }
       await this.launch(
@@ -4127,10 +4116,20 @@ export class Worker {
     if (this.notes.delete(r)) this._planningRevision++;
     if (this.projectCIWait(r)) return this.continueScope(r, participants);
     const pending = this.findPending(r);
-    if (pending?.state === "retryQueued" && pending.pr)
-      return await this.step(pending, true, participants);
-    if (!pending) {
-      const plan = await this.nextPlan(r);
+    if (!pending || (pending.state === "retryQueued" && pending.pr)) {
+      let plan: Plan | undefined;
+      if (pending) {
+        if ((await this.step(pending, true, participants)) !== "waitingForLoop") return;
+        // A corrected original head can be a new queue entry. Reserve the
+        // entire PR until its retry is replaced, even across worker restarts.
+        if (this.requests.pending(r).length) return;
+        const reserved = this.queryByRepos([r], `json_extract(data, '$.state') IN (${pendingSql})`);
+        plan = await this.plan(
+          r,
+          false,
+          new Set(reserved.flatMap((b) => b.items.map((i) => i.pr))),
+        );
+      } else plan = await this.nextPlan(r);
       if (!plan) return;
       // A request may arrive while the ordinary planner is reading GitHub.
       if (

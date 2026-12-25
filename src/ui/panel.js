@@ -168,7 +168,7 @@ const stages = {
   recovering: [
     "Recuperación en cola",
     "blue",
-    "El worker volverá a revisar los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
+    "Loop puede renovar la aprobación de cada PR en cola por separado. El worker revisará los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
   ],
   observing: ["En observación", "orange", "La recuperación está pausada hasta que retomes el PR."],
   discarded: ["Descartado", "muted", "El PR se cerró en GitHub sin integrarlo."],
@@ -180,7 +180,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Opus retomará el lote cuando haya cupo.",
+    "El CI falló. Si el PR original espera aprobación de Loop, el worker puede procesar otros PRs aprobados mientras tanto.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
