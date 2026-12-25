@@ -428,7 +428,7 @@ export class LoopCycle {
           board,
           t,
           row,
-          batch?.reviewVerdict === "blocked" || t.state !== "COMPLETED",
+          batch?.reviewVerdict === "blocked",
           eligible,
           verified,
           {
@@ -465,7 +465,7 @@ export class LoopCycle {
           waiting(t, await this.finish(ctx, t, true));
           continue;
         }
-        if (result.action === "repair") {
+        if (result.action === "repair" || result.action === "resume") {
           // inspect already metered this verdict. A repair message to
           // Stitch does not require a second direct model request.
           if ((!result.verified && !(await verified())) || !eligible()) {
@@ -475,10 +475,12 @@ export class LoopCycle {
           const subject = board.workspace + "/" + t.id;
           const receipt = await this.effects.once(
             repo,
-            "fix",
+            result.action === "resume" ? "ci-completion" : "fix",
             subject,
             row ? fingerprint(row.num, row.sha) : result.revision!,
             () => {
+              if (result.action === "resume")
+                return this.api.message(repo, board, t.id, result.note);
               // Record the requirement before the send. A lost response
               // must neither replay the repair nor waive the next check.
               if (row && result.regression)
@@ -501,9 +503,11 @@ export class LoopCycle {
           const note =
             receipt.state !== "sent"
               ? unknown
-              : result.regression
-                ? "Se solicitó una corrección con control de regresión."
-                : "Corrección solicitada. Esperando otro commit.";
+              : result.action === "resume"
+                ? "Se pidió a Stitch que confirme la finalización tras verificar el CI."
+                : result.regression
+                  ? "Se solicitó una corrección con control de regresión."
+                  : "Corrección solicitada. Esperando otro commit.";
           if (row) this.holds.set(reviewKey, { sha: row.sha, reason: note });
           waiting(t, note);
         } else if (result.action === "obsolete") {
