@@ -563,7 +563,10 @@ class Fallback(unittest.TestCase):
             self.assertEqual(proc_calls, [queued_req])
             self.assertEqual(
                 ssh_calls,
-                [dict(managed=False, snapshot=True), dict(managed=True, snapshot=False)],
+                [
+                    dict(managed=False, snapshot=True), dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=True), dict(managed=True, snapshot=False),
+                ],
             )
 
             # Non-dict managed response fails closed rather than silently emptying projects.
@@ -580,5 +583,148 @@ class Fallback(unittest.TestCase):
         self.assertIn("tools/pc-ci/native.py", readme)
         self.assertIn("tools/pc-ci/production.py", readme)
         self.assertIn("tools/pc-ci/agent.py", readme)
+
+    def test_main_refreshes_snapshot_after_production_or_loop_before_requests(self):
+        from unittest.mock import patch
+
+        managed_repo = "franprince/managed-demo"
+        prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
+        loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
+        arrived_req = dict(self.q, repo=managed_repo, pr=99, run=777)
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            # 1. Request arrives during production work: must be processed before postmerge and skip setup.
+            events = []
+            ssh_calls = []
+            requests = []
+
+            def prod_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                return {
+                    "projects": [managed_repo],
+                    "fallback": [managed_repo],
+                    "production": prod_release,
+                    "loopChecks": [],
+                    "requests": list(requests),
+                }
+
+            def fake_production(rel, cache=None):
+                events.append("production")
+                requests.append(arrived_req)
+                return "vm"
+
+            with patch.object(a, "queue", prod_queue), patch.object(
+                a, "production_step", side_effect=fake_production
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["production", ("process", 99), "postmerge"])
+            self.assertEqual(
+                ssh_calls,
+                [dict(managed=False, snapshot=True), dict(managed=False, snapshot=True)],
+            )
+
+            # 2. Request arrives during a failing production VM run: still refreshed and processed first.
+            events.clear()
+            ssh_calls.clear()
+            requests.clear()
+
+            def failing_production(rel, cache=None):
+                events.append("production_error")
+                requests.append(arrived_req)
+                raise RuntimeError("vm timeout")
+
+            with patch.object(a, "queue", prod_queue), patch.object(
+                a, "production_step", side_effect=failing_production
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["production_error", ("process", 99), "postmerge"])
+            self.assertEqual(len(ssh_calls), 2)
+
+            # 3. Request arrives while a Loop check does work: refreshed before requests.
+            events.clear()
+            ssh_calls.clear()
+            requests.clear()
+
+            def loop_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                return {
+                    "projects": [managed_repo],
+                    "fallback": [managed_repo],
+                    "production": None,
+                    "loopChecks": [loop_req],
+                    "requests": list(requests),
+                }
+
+            def fake_loop(chk):
+                events.append("loop")
+                requests.append(arrived_req)
+                return True
+
+            with patch.object(a, "queue", loop_queue), patch.object(
+                a, "process_loop", side_effect=fake_loop
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["loop", ("process", 99), "postmerge"])
+            self.assertEqual(len(ssh_calls), 2)
+
+            # 4. No-op Loop check does not trigger an extra snapshot read.
+            events.clear()
+            ssh_calls.clear()
+            requests.clear()
+
+            with patch.object(a, "queue", loop_queue), patch.object(
+                a, "process_loop", return_value=False
+            ), patch.object(
+                a, "reconcile", return_value=None
+            ), patch.object(
+                a.native, "reconcile", return_value=None
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(ssh_calls, [dict(managed=False, snapshot=True)])
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
 
 

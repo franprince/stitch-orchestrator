@@ -579,16 +579,22 @@ def main():
     while True:
         delay = 60
         try:
-            directory = _read_snapshot()
-            names = projects(directory)
-            MANAGED.clear()
-            MANAGED.update(names)
-            NATIVE.clear()
-            NATIVE.update(projects(directory, "fallback"))
+            def refresh():
+                snap = _read_snapshot()
+                managed_names = projects(snap)
+                MANAGED.clear()
+                MANAGED.update(managed_names)
+                NATIVE.clear()
+                NATIVE.update(projects(snap, "fallback"))
+                return snap, managed_names
+
+            directory, names = refresh()
             release = directory.get("production")
+            stale = False
             if release and next_check.get("production", 0) <= time.monotonic():
                 # Bound repeated checks for a real failure. Keep other queues moving.
                 next_check["production"] = time.monotonic() + 900
+                stale = True
                 try:
                     if release.get("merge") not in production_cache:
                         production_cache.clear()
@@ -603,8 +609,11 @@ def main():
                     if process_loop(check):
                         print("Loop CI", check["repo"], check["pr"], flush=True)
                         delay = 8
+                        stale = True
                 except Exception as exc:
                     print("Loop verification deferred", type(exc).__name__, flush=True)
+            if stale:
+                directory, names = refresh()
             for q in directory.get("requests", []):
                 try:
                     if process(q):
