@@ -19,7 +19,7 @@ export function managedProjects(db: Database, enabled: string[]) {
   );
 }
 
-export function activeProjects(db: Database, enabled: string[]) {
+function activeProjects(db: Database, enabled: string[]) {
   const settings = db
     .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
     .get();
