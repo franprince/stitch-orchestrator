@@ -84,3 +84,73 @@ test("alternating two rejected patches cannot recycle an old assertion as new co
     checks: [],
   });
 });
+
+const pythonPath = "tests/test_archive.py";
+const schema = (members: string, guard = "") =>
+  change(
+    pythonPath,
+    `EXPECTED_TABLES = {
+${members}
+}
+
+def _check(db):
+    assert tables == EXPECTED_TABLES
+
+def test_schema_guard(db):
+    _check(db)
+${guard}`,
+  );
+const raises = `    with pytest.raises(AssertionError):
+        _check(db)`;
+
+test("new pytest exception checks and expanded expected sets independently strengthen the schema guard", async () => {
+  const first = schema('    "posts",');
+  const prior = await (await regressionReview([first], "a")).defect("schema");
+  for (const added of [schema('    "posts",', raises), schema('    "posts",\n    "plan_meta",')]) {
+    const review = await regressionReview([added], "b", prior);
+    expect(review.context?.checks).toEqual([pythonPath]);
+    expect(
+      (await regressionReview([first], "c", await review.defect("again"))).context?.checks,
+    ).toEqual([]);
+  }
+});
+
+test("formatting, unrelated sets, removed expectations and empty exception checks give no credit", async () => {
+  const before = schema('    "posts",\n    "meta",', raises);
+  const prior = await (await regressionReview([before], "a")).defect("schema");
+  for (const after of [
+    schema("    'meta', 'posts', 'posts', # comment", raises),
+    schema('    "posts",'),
+    schema('    "posts",', '    UNUSED = {"other"}'),
+    schema('    "posts",', "    with pytest.raises(ValueError):\n        pass"),
+    schema('    "posts",', "    with pytest.raises(ValueError):\n        # check(db)"),
+    schema(
+      '    "posts",',
+      '    """\n    with pytest.raises(ValueError):\n        check(db)\n    """',
+    ),
+    schema('    "posts",', "    # with pytest.raises(ValueError):\n    check(db)"),
+  ])
+    expect((await regressionReview([after], "b", prior)).context?.checks).toEqual([]);
+});
+
+test("an older diagnosis cannot claim newly supported checks without comparing the rejected revision", async () => {
+  const first = schema('    "posts",', raises);
+  const more = schema('    "posts",\n    "meta",', raises);
+  const prior = {
+    head: "a",
+    reason: "schema",
+    reminded: true,
+    baseline: (await regressionChecks([first])).filter((c) => !c.expanded).map((c) => c.hash),
+  };
+  const old = async (sha: string) => {
+    expect(sha).toBe("a");
+    return [first];
+  };
+  expect((await regressionReview([more], "b", prior)).context?.checks).toEqual([]);
+  expect((await regressionReview([first], "b", prior, old)).context?.checks).toEqual([]);
+  const changed = await regressionReview([more], "c", prior, old);
+  expect(changed.context?.checks).toEqual([pythonPath]);
+  const rejected = await changed.defect("unrelated");
+  expect((await regressionReview([first], "d", rejected)).context?.checks).toEqual([]);
+  expect((await regressionReview([more], "e", rejected)).context?.checks).toEqual([]);
+});
