@@ -61,6 +61,24 @@ export class LoopBudget {
       .query("SELECT 1 FROM loop_provider_cooldown WHERE id=? AND until>?")
       .get(id, now);
   }
+  // All subscription routines share an account. An hourly trigger refusal
+  // without an account limit only affects the specific trigger.
+  routineRetryAt(trigger?: string, now = Date.now()) {
+    return this.db
+      .query<{ until: number }, [string, number]>(
+        "SELECT until FROM loop_provider_cooldown WHERE id IN ('claude-account',?) AND until>? ORDER BY until DESC LIMIT 1",
+      )
+      .get(trigger ? providerId("claude-trigger", trigger) : "claude-account", now)?.until;
+  }
+  limitRoutine(trigger: string | undefined, until: number) {
+    this.defer(trigger ? providerId("claude-trigger", trigger) : "claude-account", until);
+  }
+  private defer(id: string, until: number) {
+    this.db.run(
+      "INSERT INTO loop_provider_cooldown VALUES(?,?) ON CONFLICT(id) DO UPDATE SET until=max(until,excluded.until)",
+      [id, until],
+    );
+  }
   get limit() {
     return this.db
       .query<{ maximum: number }, []>("SELECT maximum FROM loop_credit WHERE id=1")
@@ -131,10 +149,7 @@ export class LoopBudget {
       if (provider && response.status === 429) {
         const retry = Number(response.headers?.get("retry-after"));
         const duration = Number.isSafeInteger(retry) ? Math.max(300, Math.min(retry, 86400)) : 300;
-        this.db.run(
-          "INSERT INTO loop_provider_cooldown VALUES(?,?) ON CONFLICT(id) DO UPDATE SET until=max(until,excluded.until)",
-          [provider, Date.now() + 1000 * duration],
-        );
+        this.defer(provider, Date.now() + 1000 * duration);
       }
       this.db.run("UPDATE loop_model_calls SET outcome=? WHERE id=?", [
         response.ok ? "received" : "error",

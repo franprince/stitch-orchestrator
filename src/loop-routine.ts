@@ -222,7 +222,14 @@ export async function routineReview(
       if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
       fired = true;
       const started = Date.now();
-      const session = await fireRoutine(config.id, config.token, payload, request, signal);
+      const session = await fireRoutine(
+        effects.budget,
+        config.id,
+        config.token,
+        payload,
+        request,
+        signal,
+      );
       if (!session) throw Error("Unconfirmed trigger");
       return JSON.stringify({
         id,
@@ -235,7 +242,7 @@ export async function routineReview(
         autonomous: true,
       });
     },
-    offer,
+    { trigger: config.id, codexOffer: offer },
     signal,
   );
   if (receipt.state === "aborted") return { note: "Revisión interrumpida. Se volverá a intentar." };

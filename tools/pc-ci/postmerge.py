@@ -7,10 +7,9 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 
 import native
-from enroll import OWNER, TEMPLATE, WORKFLOW
+from enroll import OWNER, PROJECT, TEMPLATE, WORKFLOW
 
 SHA = re.compile("[a-f0-9]{40}")
-PROJECT = re.compile(r"franprince/[a-z0-9][a-z0-9-]{0,99}")
 BRANCHES = ("develop", "main")
 SEPARATE = OWNER + "/asaichi-coffee"
 RUNNER = "${{ format('stitch-pc-{0}', github.run_id) }}"

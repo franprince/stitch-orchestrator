@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { isGitHubRefusal } from "./github";
 import { Refused } from "./loop-api";
+import { loopBudget } from "./loop-budget";
 import { ModelHTTPError } from "./openai-responses";
 import { isRejected, routineLimited } from "./routine";
 
@@ -30,7 +31,9 @@ export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 // explicit refusal permits another send. Reads may prove completion after
 // a crash without ever replaying an ambiguous write.
 export class LoopEffects {
+  readonly budget;
   constructor(private db: Database) {
+    this.budget = loopBudget(db);
     db.run(`CREATE TABLE IF NOT EXISTS loop_effects(
       id TEXT PRIMARY KEY,repo TEXT NOT NULL,kind TEXT NOT NULL,subject TEXT NOT NULL,
       created INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,result TEXT
@@ -95,7 +98,14 @@ export class LoopEffects {
 
   // Count unconfirmed claims as occupied. Read and reserve under the same
   // SQLite write lock, including while a previous worker is draining.
-  routineDelay(repo: string, subject: string, now: number, skipSlots = false) {
+  routineDelay(repo: string, subject: string, now: number, skipSlots = false, trigger?: string) {
+    const retryAt = this.budget.routineRetryAt(trigger, now);
+    if (retryAt)
+      return {
+        limited: true,
+        retryAt,
+        note: "Cupo de Claude agotado hasta " + new Date(retryAt).toUTCString() + ".",
+      };
     const counts = this.db
       .query<
         { total: number; local: number; busy: number; active: number },
@@ -151,7 +161,7 @@ export class LoopEffects {
     subject: string,
     revision: string,
     run: () => Promise<string> | Promise<void>,
-    codexOffer?: string,
+    routine?: { trigger: string; codexOffer?: string },
     signal?: AbortSignal,
   ) {
     if (signal?.aborted) return { state: "aborted" as const, result: null };
@@ -174,29 +184,35 @@ export class LoopEffects {
     // an unsent request. The original receipt arbitrates both providers.
     const offer = (limited: boolean) =>
       this.db.run("UPDATE loop_effects SET state='retry',result=? WHERE id=? AND state='unknown'", [
-        limited ? (codexOffer ?? null) : null,
+        limited ? (routine?.codexOffer ?? null) : null,
         id,
       ]);
-    const claimed =
-      kind === "routine-review" ||
-      kind === "routine-dependency" ||
-      kind === "routine-selection" ||
-      kind === "routine-scope"
-        ? this.db
-            .transaction(() => {
-              const wait = this.routineDelay(
-                repo,
-                subject,
-                now,
-                kind !== "routine-review" && kind !== "routine-dependency",
+    const claimed = routine
+      ? this.db
+          .transaction(() => {
+            const wait = this.routineDelay(
+              repo,
+              subject,
+              now,
+              kind !== "routine-review" && kind !== "routine-dependency",
+              routine.trigger,
+            );
+            if (!wait) return claim();
+            if (!wait.limited || !routine.codexOffer) return wait;
+            // Renew an unclaimed PC offer after its five-minute lease without
+            // counting an attempt or moving Claude's retry past the reset.
+            if (wait.retryAt && prior?.result) {
+              this.db.run(
+                "UPDATE loop_effects SET created=? WHERE id=? AND state='retry' AND created=?",
+                [Math.min(now, wait.retryAt - delay(prior.attempts)), id, prior.created],
               );
-              if (!wait) return claim();
-              if (!wait.limited || !codexOffer) return wait;
-              if (claim().changes) offer(true);
               return { changes: 0 };
-            })
-            .immediate()
-        : claim();
+            }
+            if (claim().changes) offer(true);
+            return { changes: 0 };
+          })
+          .immediate()
+      : claim();
     if ("note" in claimed) return { state: "deferred" as const, result: null, note: claimed.note };
     if (claimed.changes) {
       try {

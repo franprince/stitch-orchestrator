@@ -25,8 +25,12 @@ function button(c, label, click, ...content) {
   b.onclick = click;
   return b;
 }
-const githubRepo = (r) => (r === "brave-video-downloader" ? "video-downloader-plugin" : r);
-const githubBase = (r) => "https://github.com/franprince/" + githubRepo(r);
+const githubRepo = (r) => {
+  if (!data.repoSlugs) return r === "brave-video-downloader" ? "video-downloader-plugin" : r;
+  return Object.hasOwn(data.repoSlugs, r) ? data.repoSlugs[r] : r;
+};
+const githubPath = (r) => (data.githubOwner ?? "franprince") + "/" + githubRepo(r);
+const githubBase = (r) => "https://github.com/" + githubPath(r);
 function externalLink(href, ...content) {
   const a = el("a", "flex", ...content);
   a.href = href;
@@ -2585,13 +2589,12 @@ function renderBatchDetail(detail) {
         "Corrección para CI · " + item.finalSha.slice(0, 7),
         icon("external"),
       );
-      fix.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + item.finalSha;
+      fix.href = githubBase(b.repo) + "/commit/" + item.finalSha;
       info.append(fix);
     }
     if (item.failedRun) {
       const run = link(b.repo, item.pr, "Ver fallo de CI del PR de origen", icon("external"));
-      run.href =
-        "https://github.com/franprince/" + githubRepo(b.repo) + "/actions/runs/" + item.failedRun;
+      run.href = githubBase(b.repo) + "/actions/runs/" + item.failedRun;
       info.append(run);
     }
     if (item.classification)

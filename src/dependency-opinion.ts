@@ -88,34 +88,47 @@ async function secondOpinion(
     if (prior && prior.attempts >= 3) return "unresolved";
     const context = await ci?.context();
     if (!(await fresh())) return "unresolved";
-    const sent = await effects.once(repo, kind, key, digest, async () => {
-      const id = randomBytes(16).toString("hex");
-      const payload = JSON.stringify({
-        mode,
-        id,
-        repository: fullName(repo),
-        pr,
-        head_sha: head,
-        base: "develop",
-        base_sha: base,
-        branch: "claude/review-" + id,
-        context,
-      });
-      if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
-      const started = Date.now();
-      const session = await fireRoutine(config.id, config.token, payload, request);
-      if (!session) throw Error("Unknown session");
-      return JSON.stringify({
-        id,
-        started,
-        session,
-        pr,
-        sha: head,
-        base,
-        paths: context ? (context.fix ? [context.fix.path] : []) : paths,
-        canClose: context ? context.canClose : true,
-      });
-    });
+    const sent = await effects.once(
+      repo,
+      kind,
+      key,
+      digest,
+      async () => {
+        const id = randomBytes(16).toString("hex");
+        const payload = JSON.stringify({
+          mode,
+          id,
+          repository: fullName(repo),
+          pr,
+          head_sha: head,
+          base: "develop",
+          base_sha: base,
+          branch: "claude/review-" + id,
+          context,
+        });
+        if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
+        const started = Date.now();
+        const session = await fireRoutine(
+          effects.budget,
+          config.id,
+          config.token,
+          payload,
+          request,
+        );
+        if (!session) throw Error("Unknown session");
+        return JSON.stringify({
+          id,
+          started,
+          session,
+          pr,
+          sha: head,
+          base,
+          paths: context ? (context.fix ? [context.fix.path] : []) : paths,
+          canClose: context ? context.canClose : true,
+        });
+      },
+      { trigger: config.id },
+    );
     if (sent.state === "deferred" || sent.state === "retry" || sent.state === "aborted")
       return "pending";
     receipt = sent;

@@ -51,6 +51,7 @@ export function selectionPlan(
   revision: string,
   input: string,
   now: number,
+  trigger: string,
 ): { reason: string; selection: Selection } | { decision: Decision } | { reason: string } {
   const prior = effects.receipt(repo, kind, key, revision);
   if (prior?.state === "sent" && prior.result) {
@@ -74,7 +75,7 @@ export function selectionPlan(
     /<\/?routine-fire-payload/i.test(input)
   )
     return { reason: "Contexto sensible o demasiado extenso para la rutina de Claude." };
-  const wait = effects.routineDelay(repo, key, now, true);
+  const wait = effects.routineDelay(repo, key, now, true, trigger);
   if (wait) return { reason: wait.note };
   const lastAsked = effects.latest(repo, kind, key)?.created;
   return {
@@ -127,11 +128,18 @@ export async function selectWithRoutine(
             context: JSON.parse(input),
           });
           const started = Date.now();
-          const session = await fireRoutine(config.id, config.token, payload, request, signal);
+          const session = await fireRoutine(
+            effects.budget,
+            config.id,
+            config.token,
+            payload,
+            request,
+            signal,
+          );
           if (!session) throw Error("Unconfirmed selection trigger");
           return JSON.stringify({ id, session, started, parent });
         },
-        undefined,
+        { trigger: config.id },
         signal,
       );
       return;

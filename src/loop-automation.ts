@@ -14,7 +14,7 @@ import {
   modelFailure,
   preferFable,
 } from "./loop-model";
-import { selectionReady, usesReviewRoutine } from "./loop-routine";
+import { routineCredentials, usesReviewRoutine } from "./loop-routine";
 import {
   type Decision,
   parseDecision,
@@ -397,8 +397,12 @@ export class LoopDecisions {
     };
     if (cached && cached.action !== "defer") return apply(cached, recorded.label ?? "Astra");
     if (subscription) {
-      if (!selectionReady(repo, this.routineEnv))
+      let trigger: string;
+      try {
+        trigger = routineCredentials(repo, this.routineEnv).id;
+      } catch {
         return wait("Configuración de la rutina de Claude incompleta.");
+      }
       // Bind the decision to all alternatives (including excluded duplicates),
       // insight versions and goals, even when their display text is unchanged.
       const revision = fingerprint(
@@ -407,7 +411,7 @@ export class LoopDecisions {
         options[0].insights.map((id) => board.etags?.get(id)),
         options[0].goals.map((id) => board.goals.find((g) => g.id === id)?.updated),
       );
-      const state = selectionPlan(this.effects, repo, key, revision, q.input, now);
+      const state = selectionPlan(this.effects, repo, key, revision, q.input, now, trigger);
       if ("decision" in state) return apply(state.decision, "Claude · rutina");
       if (!("selection" in state)) return wait(state.reason);
       q.routine = state.selection;

@@ -581,6 +581,7 @@ export class Loops {
       automation: this.modes(),
       credit: this.budget.usage(now),
       stitchRetryAt: this.retryAt(now),
+      claudeRetryAt: this.budget.routineRetryAt(undefined, now),
     };
   }
 
@@ -778,6 +779,7 @@ export class Loops {
       githubRetryAt(),
       credit.used,
       this.retryAt(now),
+      this.budget.routineRetryAt(undefined, now),
       this.decisions?.retryCooldownKey(now) ?? "",
       repoState,
     ].join("|");
