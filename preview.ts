@@ -40,6 +40,30 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
+queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
+  repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "spoty-stats",
+  142,
+  "dependabot/npm_and_yarn/vite-6.3.5",
+  "1".repeat(40),
+  "2".repeat(40),
+  "review",
+  now - 2 * minute,
+  now - minute,
+  null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "nihongo-renshuu",
+  281,
+  "dependabot/docker/alpine-3.21",
+  "3".repeat(40),
+  "4".repeat(40),
+  "blocked",
+  now - 45 * minute,
+  now - 35 * minute,
+  null,
+]);
 panel.deploymentSource = () =>
   JSON.stringify({
     observedAt: Date.now(),
@@ -307,6 +331,7 @@ function batch(index: number, first: number, age: number, state: string, count =
       conflict: false,
       integrated: false,
       batchId: b.id,
+      originBatchId: b.id,
       integration: true,
       canMerge: false,
       processing: {
