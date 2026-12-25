@@ -702,7 +702,34 @@ class Fallback(unittest.TestCase):
             self.assertEqual(events, ["loop", ("process", 99), "postmerge"])
             self.assertEqual(len(ssh_calls), 2)
 
-            # 4. No-op Loop check does not trigger an extra snapshot read.
+            # 4. Request arrives during a failing Loop check: still refreshed and processed first.
+            events.clear()
+            ssh_calls.clear()
+            requests.clear()
+
+            def failing_loop(chk):
+                events.append("loop_error")
+                requests.append(arrived_req)
+                raise RuntimeError("loop api timeout")
+
+            with patch.object(a, "queue", loop_queue), patch.object(
+                a, "process_loop", side_effect=failing_loop
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["loop_error", ("process", 99), "postmerge"])
+            self.assertEqual(len(ssh_calls), 2)
+
+            # 5. No-op Loop check does not trigger an extra snapshot read.
             events.clear()
             ssh_calls.clear()
             requests.clear()

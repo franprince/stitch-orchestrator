@@ -611,6 +611,7 @@ def main():
                         delay = 8
                         stale = True
                 except Exception as exc:
+                    stale = True
                     print("Loop verification deferred", type(exc).__name__, flush=True)
             if stale:
                 directory, names = refresh()
