@@ -53,3 +53,11 @@ For 20–22 use the existing SQLite claims to admit full reviews under shared ca
 31. Separate assessment selection from the task status in LoopCycle. Reuse the existing workspace, goal, insight and receipt checks. Exercise blocked PRs, reserved suggestions, restarts and Great in the offline cycle fixture. After release, verify assessment receipts separately from starts and score changes.
 
 For the manual switch to the attested worker image, retain deployment reporting by accepting its pinned GHCR digest in the host collector. Keep the existing identity checks and the GitHub requirement for Bookmark Save.
+
+## Batch progress
+
+- 32. After confirming the direct CI failure in Worker.step, signal an unavailable Loop review to dispatch. Exclude the reserved PR during planning and keep all quota, CI and final admission checks. Exercise the retry across restarts and allow one base refresh when the original retry lacks approval.
+- 33. Let LoopCycle verify a queued recovery with matching task, PR, head and current reservation. Apply the same restrictions as for CI retries in LoopReview, but check the current develop tip for recovery. Verify approvals, rejected decisions and changed heads offline.
+- 34. Pass the queued PR number through LoopCycle to the worker for reservation checks before review and handoff. Keep whole-batch checks for idle holds and all writes.
+
+35. Extend Python hunk inspection in loop-regression.ts. Keep original assertion fingerprints stable, record the added evidence on new defects and reconstruct missing evidence from the pinned rejection for older records. Verify the routine context, the Bookmark Save #105 comparison and negative cases without executing PR code.

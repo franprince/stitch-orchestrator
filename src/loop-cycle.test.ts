@@ -1488,6 +1488,32 @@ test("a queued CI retry can regain exact admission on restart without repeating 
   expect(s.events).toHaveLength(1);
 });
 
+test("queued recovery renews only exact Loop admission on current develop without taking over writes", async () => {
+  for (const verdict of ["approve", "repair", "obsolete"] as const) {
+    const s = reviewFixture(verdict);
+    s.cycle.batches = [repo];
+    const b = reviewBatch("recovering");
+    b.base_sha = "f".repeat(40);
+    b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
+    s.history.push(b);
+    s.cycle.currentHold = (batch, num) => batch.id === b.id && num === 8;
+    await s.loops.tick();
+    s.sign("verified");
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
+    expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
+    expect(s.messages).toEqual([]);
+    expect(s.pr.state).toBe("open");
+    expect(s.events).toHaveLength(1);
+    expect(b.recovery[0].status).toBe("queued");
+    s.pr.head.sha = "c".repeat(40);
+    s.sync();
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+  }
+});
+
 test("a retry reservation never authorizes independent Loop repairs or closure", async () => {
   for (const verdict of ["repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
@@ -1698,6 +1724,32 @@ test("a delayed base refresh across polls and restarts leaves slots for new work
   s.db.run("UPDATE loop_effects SET created=created-310000 WHERE kind='routine-review'");
   await s.boot().tick();
   expect(s.fired).toHaveLength(6);
+});
+
+test("a direct retry without admission leaves a base refresh available for another PR", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.loops.tick();
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "other",
+    state: "FAILED",
+    pr: 9,
+    insights: [],
+  });
+  s.history.push({
+    ...reviewBatch("retryQueued"),
+    pr: 9,
+    head,
+    direct: { branch: "stitch/other", tree: head, result: head },
+    items: [{ pr: 9, head_sha: head, paths: ["other.ts"] }],
+  });
+  s.pr.base.sha = "d".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
 });
 
 test("an active batch postpones base-only refreshes but not material findings", async () => {
@@ -3214,3 +3266,55 @@ for (const priorRepair of [false, true]) {
     expect(s.pr.merged).toBeTrue();
   });
 }
+
+test("a reminder uses the original rejected snapshot to identify Python evidence for a fresh routine review", async () => {
+  for (const mode of ["same", "added", "truncated", "unavailable"]) {
+    const s = reviewFixture();
+    const first = "e".repeat(40),
+      reminder = "f".repeat(40);
+    const code = [
+      "def test_schema(db):",
+      "    with pytest.raises(AssertionError):",
+      "        _check(db)",
+    ];
+    s.addCheck();
+    const file = s.files[1];
+    file.filename = "tests/test_archive.py";
+    file.additions = code.length;
+    file.patch = "@@ -0,0 +1,3 @@\n+" + code.join("\n+");
+    s.pr.additions = 4;
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(repo, "w", "t", "a", 8),
+      reminder,
+      JSON.stringify({ head: first, reason: "schema", baseline: [], reminded: true }),
+    ]);
+    const mock = s.cycle.client!(repo, 8, head);
+    let read = false;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "compare/" + base + "..." + first + "?per_page=1") {
+        read = true;
+        if (mode === "unavailable") throw Error("unavailable");
+        return {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          files: [
+            s.files[0],
+            ...(mode === "added"
+              ? []
+              : [{ ...file, patch: mode === "truncated" ? "@@ -0,0 +1,3 @@\n+pass" : file.patch }]),
+          ],
+        };
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    expect(read).toBeTrue();
+    if (mode === "unavailable" || mode === "truncated") expect(s.body()).toBeUndefined();
+    else
+      expect(s.body()).toMatchObject({
+        context: { regression: { head: first, checks: mode === "same" ? [] : [file.filename] } },
+      });
+    expect(s.messages).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+  }
+});

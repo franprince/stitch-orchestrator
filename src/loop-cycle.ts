@@ -22,7 +22,7 @@ import type { Batch } from "./worker";
 
 export type CycleConfig = ReviewConfig & {
   resume?: (batch: Batch, num: number, sha: string) => boolean;
-  currentHold?: (batch: Batch) => boolean;
+  currentHold?: (batch: Batch, queuedPR?: number) => boolean;
   google: Pick<
     StitchLoops,
     | "read"
@@ -205,11 +205,16 @@ export class LoopCycle {
     let reviewed = 0;
     // Renew stale approvals at the pace of integration. New evidence and
     // collection of existing sessions still have all the parallel slots.
-    let refreshAvailable = !history.some(
-      (b) =>
-        b.repo === repo &&
-        ["awaiting", "checking", "merging", "closing", "retryQueued", "requeued"].includes(b.state),
-    );
+    let refreshAvailable = !history.some((b) => {
+      if (b.repo !== repo) return false;
+      if (b.state !== "retryQueued")
+        return ["awaiting", "checking", "merging", "closing", "requeued"].includes(b.state);
+      // An original retry awaiting Loop admission leaves the project free
+      // for independent approved PRs, which may need a fresh base review.
+      if (b.direct && !b.manual && b.pr && b.head && board.tasks.some((t) => t.pr === b.pr))
+        return this.admitted(board, repo, b.pr, b.head, b.base_sha);
+      return true;
+    });
     const claimRefresh = () => {
       if (!refreshAvailable) return false;
       refreshAvailable = false;
@@ -283,7 +288,24 @@ export class LoopCycle {
             reservation.id
             ? reservation
             : undefined;
-        const eligible = () => current() && (!idle || this.config.currentHold?.(idle) === true);
+        const queuedRecovery =
+          row?.state === "OPEN" &&
+          t.state === "COMPLETED" &&
+          this.config.batches.includes(repo) &&
+          reservation?.state === "recovering" &&
+          !reservation.manual &&
+          (!batch || batch.id === reservation.id) &&
+          reservation.recovery?.some(
+            (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
+          ) &&
+          this.config.currentHold?.(reservation, row.num)
+            ? reservation
+            : undefined;
+        const held = idle ?? queuedRecovery;
+        const eligible = () =>
+          current() &&
+          (!held ||
+            this.config.currentHold?.(held, queuedRecovery ? row?.num : undefined) === true);
         // A queued CI reconstruction still needs current Loop admission.
         // The existing attempt retains exclusive control of writes.
         const retry =
@@ -299,7 +321,9 @@ export class LoopCycle {
           !idle &&
           !closing &&
           !retry &&
-          ((reservation?.state === "observing" && row?.state === "OPEN") ||
+          !queuedRecovery &&
+          (((reservation?.state === "observing" || reservation?.state === "recovering") &&
+            row?.state === "OPEN") ||
             (batch &&
               (!["hold", "discarded", "superseded"].includes(batch.state) ||
                 batch.recovery?.some(
@@ -438,7 +462,7 @@ export class LoopCycle {
             priorRegression:
               row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
             claimRefresh,
-            retryBase: retry?.base_sha,
+            admissionOnly: retry ? { base: retry.base_sha } : queuedRecovery ? {} : undefined,
           },
         );
         if (!eligible()) return;

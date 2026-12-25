@@ -17,7 +17,7 @@ import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
-import { fromGitHub, oid } from "./review-patch";
+import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
 
 export type ReviewConfig = {
   env?: Record<string, string | undefined>;
@@ -131,12 +131,12 @@ export class LoopReview {
       recovery,
       priorRegression,
       claimRefresh,
-      retryBase,
+      admissionOnly,
     }: {
       recovery?: string;
       priorRegression?: Regression;
       claimRefresh: () => boolean;
-      retryBase?: string;
+      admissionOnly?: { base?: string };
     },
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
@@ -242,7 +242,7 @@ export class LoopReview {
     const source = await inspectSource(api, repo, num, sha);
     if (
       !source.item &&
-      retryBase === undefined &&
+      !admissionOnly &&
       routine &&
       source.status === "sensitive" &&
       row.scope?.status === "sensitive" &&
@@ -324,12 +324,13 @@ export class LoopReview {
     if (proposalResult.status === "rejected") throw proposalResult.reason;
     const proposal = proposalResult.value;
     const { evidence, sha256 } = prepareReview(proposal);
-    if (retryBase !== undefined && base !== retryBase)
+    if (admissionOnly?.base !== undefined && base !== admissionOnly.base)
       return hold("Cambió la base del reintento de CI.");
     const { context: regression, defect } = await regressionReview(
       proposal.files,
       sha,
       priorRegression,
+      (rejected) => rejectedPythonFiles(api, base, rejected),
     );
     const finding =
       feedback.verdict === "block" ||
@@ -432,13 +433,13 @@ export class LoopReview {
       return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
     if (
-      retryBase !== undefined &&
+      admissionOnly &&
       (vote.verdict !== "approve" ||
         blocked ||
         repairOnly ||
         (priorRegression && !regression?.checks.length))
     )
-      return hold("El reintento de CI requiere una revisión aprobada del cambio actual.");
+      return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
       if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
         return stale();

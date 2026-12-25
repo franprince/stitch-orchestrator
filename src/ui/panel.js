@@ -174,7 +174,7 @@ const stages = {
   recovering: [
     "Recuperación en cola",
     "blue",
-    "El worker volverá a revisar los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
+    "Loop puede renovar la aprobación de cada PR en cola por separado. El worker revisará los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
   ],
   observing: ["En observación", "orange", "La recuperación está pausada hasta que retomes el PR."],
   discarded: ["Descartado", "muted", "El PR se cerró en GitHub sin integrarlo."],
@@ -186,7 +186,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Opus retomará el lote cuando haya cupo.",
+    "El CI falló. Si el PR original espera aprobación de Loop, el worker puede procesar otros PRs aprobados mientras tanto.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -4415,8 +4415,9 @@ function showReleases(repos) {
   const direct = (repo) =>
     !data.publish.includes(repo) && Object.hasOwn(data.deployments ?? {}, repo);
   const onlyDirect = repos.length > 0 && repos.every(direct);
+  const hideHistory = !history || (onlyDirect && !recent.length);
   $("all-releases").hidden = history || (onlyDirect && !recent.length);
-  $("history").hidden = !history || (onlyDirect && !recent.length);
+  $("history").hidden = hideHistory;
   $("release-heading").textContent = onlyDirect
     ? "Último despliegue"
     : history
@@ -4466,11 +4467,13 @@ function showReleases(repos) {
     }),
   );
   if (!repos.length) $("projects").append(div("empty", "No hay proyectos habilitados."));
-  $("deploys").replaceChildren(
-    ...(recent.length
-      ? recent.map((x) => releaseRow(x.repo, x, false))
-      : [div("empty", "No hay releases registradas.")]),
-  );
+  if (!hideHistory) {
+    $("deploys").replaceChildren(
+      ...(recent.length
+        ? recent.map((x) => releaseRow(x.repo, x, false))
+        : [div("empty", "No hay releases registradas.")]),
+    );
+  }
 }
 function restoreReleaseTarget(requested) {
   // Setting a missing option clears the selection. A new target always needs explicit confirmation.
