@@ -3606,3 +3606,184 @@ test("a confirmed terminal repair response without a commit gets one clarificati
     expect(s.pr.state).toBe("open");
   }
 });
+
+test("LoopCycle.regenerateGoals guards unknown and sent receipts identically with and without generation", async () => {
+  const s = fixture();
+  const goals: Goal[] = [
+    { id: "no-gen-unknown", title: "No gen unknown", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "no-gen-sent", title: "No gen sent", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "gen-unknown", title: "Gen unknown", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "gen-sent", title: "Gen sent", health: 2, updated: "2026-12-24T00:00:00Z" },
+  ];
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  const now = Date.now();
+  const insertReceipt = (goalId: string, revision: string, state: "unknown" | "sent") => {
+    const subject = `${s.board.workspace}/${goalId}`;
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+      fingerprint(repo, "generate", subject, revision),
+      repo,
+      "generate",
+      subject,
+      now,
+      1,
+      state,
+      state === "sent" ? "exec-next" : null,
+    ]);
+  };
+  insertReceipt("no-gen-unknown", "initial", "unknown");
+  insertReceipt("no-gen-sent", "initial", "sent");
+  insertReceipt("gen-unknown", "exec-u", "unknown");
+  insertReceipt("gen-sent", "exec-s", "sent");
+
+  let readCalls = 0;
+  let generateCalls = 0;
+  s.google.read = async () => {
+    readCalls++;
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    if (id === "gen-unknown") return { executionId: "exec-u", state: "COMPLETED" };
+    if (id === "gen-sent") return { executionId: "exec-s", state: "COMPLETED" };
+    return undefined;
+  };
+  s.google.generate = async () => {
+    generateCalls++;
+    return "unexpected";
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  expect(readCalls).toBe(0);
+  expect(generateCalls).toBe(0);
+  expect(goals.find((g) => g.id === "no-gen-unknown")).toMatchObject({
+    progress: "Envío sin confirmar. Esperando a Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "no-gen-sent")).toMatchObject({
+    progress: "Esperando la sincronización con Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "gen-unknown")).toMatchObject({
+    progress: "Envío sin confirmar. Esperando a Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "gen-sent")).toMatchObject({
+    progress: "Esperando la sincronización con Stitch.",
+    progressTone: "info",
+  });
+});
+
+test("LoopCycle.regenerateGoals preserves prior.created exponential backoff when generation has no active receipt or retry receipt", async () => {
+  for (const mode of ["absent", "retry"] as const) {
+    const s = fixture();
+    const goal: Goal = {
+      id: `g-${mode}`,
+      title: `Backoff ${mode}`,
+      health: 2,
+      updated: "2026-12-24T00:00:00Z",
+    };
+    s.board.tasks = [];
+    s.board.activeInsights = [];
+    s.board.waiting = [];
+    s.board.goals = [goal];
+
+    const subject = `${s.board.workspace}/${goal.id}`;
+    const now = Date.now();
+    // Prior sent receipt from an earlier execution drives exponential backoff via prior.created.
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+      fingerprint(repo, "generate", subject, "exec-old"),
+      repo,
+      "generate",
+      subject,
+      now - 10_000,
+      1,
+      "sent",
+      "exec-new",
+    ]);
+    if (mode === "retry") {
+      // A newer retry receipt on the current execution does not short-circuit the receipt guard,
+      // and prior.created still enforces backoff.
+      s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+        fingerprint(repo, "generate", subject, "exec-new"),
+        repo,
+        "generate",
+        subject,
+        now - 5_000,
+        1,
+        "retry",
+        null,
+      ]);
+    }
+    s.db.run("INSERT INTO loop_streaks VALUES(?,?,?,?)", [
+      subject,
+      fingerprint(goal.health, []),
+      1,
+      "exec-new",
+    ]);
+
+    let readCalls = 0;
+    let generateCalls = 0;
+    s.google.read = async () => {
+      readCalls++;
+      return structuredClone(s.board);
+    };
+    s.google.generation = async () => ({ executionId: "exec-new", state: "COMPLETED" });
+    s.google.generate = async () => {
+      generateCalls++;
+      return "exec-after-backoff";
+    };
+
+    const cycle = new LoopCycle(s.db, s.cycle);
+    await cycle.advance({
+      claimReview: () => true,
+      repo,
+      board: s.board,
+      tasks: [],
+      rows: [],
+      history: [],
+      current: () => true,
+    });
+
+    expect(readCalls).toBe(0);
+    expect(generateCalls).toBe(0);
+    expect(goal).toMatchObject({
+      progress: "Esperando el próximo análisis.",
+      progressTone: "info",
+    });
+
+    // Once prior.created is older than delay(1) (5 minutes), regeneration proceeds.
+    s.db.run("UPDATE loop_effects SET created=? WHERE kind='generate' AND subject=?", [
+      now - 301_000,
+      subject,
+    ]);
+    await cycle.advance({
+      claimReview: () => true,
+      repo,
+      board: s.board,
+      tasks: [],
+      rows: [],
+      history: [],
+      current: () => true,
+    });
+
+    expect(readCalls).toBe(1);
+    expect(generateCalls).toBe(1);
+    expect(goal).toMatchObject({
+      progress: "Nuevo análisis solicitado.",
+      progressTone: "info",
+    });
+  }
+});
