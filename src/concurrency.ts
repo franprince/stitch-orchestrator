@@ -172,7 +172,7 @@ export async function runOrderedWithConcurrency<T, R>(
           if (!entry) break;
           const i = commit++;
           advanced = true;
-          if (entry.kind === "skipped") continue;
+          if (entry.kind === "skipped" || options?.shouldSkip?.(items[i], i)) continue;
           if (entry.kind === "error") {
             hasError = true;
             firstError = entry.error;

@@ -362,4 +362,95 @@ describe("runOrderedWithConcurrency", () => {
     expect(status).toBe("done");
     expect(consumed).toEqual([0, 1, 2, 3, 4, 5]);
   });
+
+  test("re-evaluates shouldSkip before propagating speculative errors and still propagates non-skipped errors", async () => {
+    type Candidate = { id: number; isolated: boolean };
+    const gate0 = deferred<void>();
+    const gate1 = deferred<void>();
+    const gate2 = deferred<void>();
+    let firstSelected = false;
+    const consumed: number[] = [];
+    const started: number[] = [];
+
+    const run = runOrderedWithConcurrency<Candidate, number>(
+      [
+        { id: 0, isolated: false },
+        { id: 1, isolated: true },
+        { id: 2, isolated: false },
+      ],
+      3,
+      async (item) => {
+        started.push(item.id);
+        if (item.id === 0) await gate0.promise;
+        if (item.id === 1) {
+          await gate1.promise;
+          throw Error("speculative isolated boom");
+        }
+        if (item.id === 2) await gate2.promise;
+        return item.id;
+      },
+      (id) => {
+        consumed.push(id);
+        if (id === 0) firstSelected = true;
+        return "continue";
+      },
+      { shouldSkip: (item) => firstSelected && item.isolated },
+    );
+
+    // Wait for all 3 candidates to be dispatched speculatively while firstSelected is false.
+    await Promise.resolve();
+    expect(started).toEqual([0, 1, 2]);
+
+    // Item 1 fails speculatively before item 0 completes and enables skipping isolated items.
+    gate1.resolve();
+    await Promise.resolve();
+    gate0.resolve();
+    gate2.resolve();
+
+    await run;
+    expect(consumed).toEqual([0, 2]);
+
+    // Non-skipped errors must still propagate even after an earlier item enabled shouldSkip.
+    const g0 = deferred<void>();
+    const g1 = deferred<void>();
+    const g2 = deferred<void>();
+    let selected = false;
+    const consumed2: number[] = [];
+
+    const failingRun = runOrderedWithConcurrency<Candidate, number>(
+      [
+        { id: 0, isolated: false },
+        { id: 1, isolated: true },
+        { id: 2, isolated: false },
+      ],
+      3,
+      async (item) => {
+        if (item.id === 0) await g0.promise;
+        if (item.id === 1) {
+          await g1.promise;
+          throw Error("skipped isolated boom");
+        }
+        if (item.id === 2) {
+          await g2.promise;
+          throw Error("non-skipped boom");
+        }
+        return item.id;
+      },
+      (id) => {
+        consumed2.push(id);
+        if (id === 0) selected = true;
+        return "continue";
+      },
+      { shouldSkip: (item) => selected && item.isolated },
+    );
+
+    await Promise.resolve();
+    g1.resolve();
+    g2.resolve();
+    await Promise.resolve();
+    g0.resolve();
+
+    await expect(failingRun).rejects.toThrow("non-skipped boom");
+    expect(consumed2).toEqual([0]);
+  });
 });
