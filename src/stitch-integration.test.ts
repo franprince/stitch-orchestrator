@@ -518,6 +518,10 @@ function makeApprovalHandoffFixture() {
     state: "OPEN",
     base: "develop",
     sha: head,
+    draft: false,
+    reviewed: false,
+    modified: false,
+    rejected: false,
     scope: { status: "ok" as const },
     updated: "2026-12-12",
   };
@@ -651,7 +655,9 @@ test("LoopEffects.once honors Retry-After on 429, records loop_backoff, and prev
     throw new Refused("Stitch 429", 429, 1_800_000);
   });
   expect(first.state).toBe("retry");
-  expect(first.retry_at).toBeGreaterThanOrEqual(before + 1_800_000);
+  expect(
+    effects.receipt("nihongo-renshuu", "assess", "s-ra", "rev")?.retry_at,
+  ).toBeGreaterThanOrEqual(before + 1_800_000);
   expect(stitchBackoffUntil(db, before)).toBeGreaterThanOrEqual(before + 1_800_000);
 
   db.run("UPDATE loop_effects SET created=? WHERE kind='assess' AND subject='s-ra'", [
@@ -743,7 +749,7 @@ test("LoopReview surfaces terminal refused receipts for fix, repair-followup, an
       false,
       () => true,
       async () => true,
-      {},
+      { claimRefresh: () => false },
     );
     expect(result.note).toBe(tc.expected);
   }
@@ -776,11 +782,11 @@ test("LoopReview surfaces terminal refused receipts for fix, repair-followup, an
     f.repo,
     f.board,
     { ...f.task, state: "COMPLETED", updated: Date.now() - 16 * 60_000, outcome: "Done" },
-    { ...f.row, scope: { status: "sensitive" as const } },
+    { ...f.row, scope: { status: "sensitive" as const, reason: "protected file" } },
     false,
     () => true,
     async () => true,
-    {},
+    { claimRefresh: () => false },
   );
   expect(clarifyResult.note).toBe("Stitch rechazó la solicitud.");
 });

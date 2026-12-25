@@ -50,7 +50,7 @@ export async function notifyPolicy(
   db.run(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
-  const key = [repo, workspace, 3];
+  const key: [string, string, number] = [repo, workspace, 3];
   const existing = db
     .query<{ state: string }, [string, string, number]>(
       "SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?",
