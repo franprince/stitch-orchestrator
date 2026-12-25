@@ -20099,6 +20099,157 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
   }
 });
 
+test("Dashboard.snapshot exposes Dependabot active runs (including imported apps), deferredRepos, and recent outcomes while UI renders diagnostics and Mapa de lotes indicator", () => {
+  const now = Date.now();
+  const nonBatchRepo = "spoty-stats";
+  const q = new Queue();
+  q.db.run("CREATE TABLE IF NOT EXISTS loop_imports(repo TEXT)");
+  q.db.run("INSERT INTO loop_imports VALUES ('imported-only')");
+  q.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    142,
+    "dependabot/npm_and_yarn/vite-6.3.5",
+    "1".repeat(40),
+    "2".repeat(40),
+    "review",
+    now - 120_000,
+    now - 60_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    "imported-only",
+    99,
+    "dependabot/npm_and_yarn/eslint-9.0.0",
+    "5".repeat(40),
+    "6".repeat(40),
+    "waiting",
+    now - 60_000,
+    now - 30_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    ownRepo,
+    7,
+    "dependabot/github_actions/actions/checkout-4",
+    "7".repeat(40),
+    "8".repeat(40),
+    "sync",
+    now - 45_000,
+    now - 15_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    nonBatchRepo,
+    55,
+    "dependabot/npm_and_yarn/typescript-5.9.3",
+    "9".repeat(40),
+    "a".repeat(40),
+    "review",
+    now - 50_000,
+    now - 20_000,
+    null,
+  ]);
+  q.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    281,
+    "dependabot/docker/alpine-3.21",
+    "3".repeat(40),
+    "4".repeat(40),
+    "blocked",
+    now - 2_400_000,
+    now - 2_100_000,
+    null,
+  ]);
+  const worker = new Worker(q);
+  const releases = new Releases(q.db);
+  const panel = new Dashboard(
+    worker,
+    releases,
+    [repo, nonBatchRepo],
+    [repo],
+    new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+    [repo],
+  );
+  const snap = panel.snapshot("csrf-dep");
+  expect(snap.dependabot.active).toHaveLength(4);
+  expect(snap.dependabot.active.map((r) => [r.repo, r.pr, r.status, r.busy])).toEqual([
+    [ownRepo, 7, "sync", false],
+    [nonBatchRepo, 55, "review", false],
+    ["imported-only", 99, "waiting", false],
+    [repo, 142, "review", true],
+  ]);
+  expect(snap.dependabot.deferredRepos).toEqual([repo]);
+  expect(snap.dependabot.recent).toHaveLength(1);
+  expect(snap.dependabot.recent[0]).toMatchObject({ repo, pr: 281, status: "blocked" });
+
+  // Render UI with dependabot payload and verify Mapa de lotes chip + Estado del servicio modal.
+  const h = createPanelHarness({
+    ...sampleSnapshot(),
+    quota: snap.quota,
+    dependabot: snap.dependabot,
+  });
+  const chip = h.elements.get("dependabot-active");
+  expect(chip.hidden).toBeFalse();
+
+  // Clicking the chip opens Estado del servicio on the Estado tab with Mantenimiento de Dependabot expanded.
+  chip.onclick();
+  expect(h.elements.get("detail").open).toBeTrue();
+  const detailText = collectText(h.elements.get("detail-content"));
+  expect(detailText).toContain("Estado del servicio");
+  expect(detailText).toContain("Mantenimiento de Dependabot");
+  expect(detailText).toContain("4 activos · 1 lote diferido");
+  expect(detailText).toContain(
+    "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+  );
+  expect(detailText).toContain("Lotes diferidos temporalmente en: " + repo + ".");
+
+  const rows = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => n.className === "dependabot-row",
+  );
+  const rowText = (targetRepo: string, pr: number) => {
+    const match = rows.find((r) => {
+      const text = collectText(r);
+      return text.includes(targetRepo) && text.includes("PR #" + pr);
+    });
+    expect(match).toBeDefined();
+    return collectText(match);
+  };
+  expect(rowText(repo, 142)).toContain("En revisión");
+  expect(rowText(repo, 142)).toContain("Difiere lotes");
+  expect(rowText("imported-only", 99)).toContain("Esperando CI");
+  expect(rowText("imported-only", 99)).not.toContain("Difiere lotes");
+  expect(rowText(ownRepo, 7)).toContain("Sincronizando");
+  expect(rowText(ownRepo, 7)).not.toContain("Difiere lotes");
+  expect(rowText(nonBatchRepo, 55)).toContain("En revisión");
+  expect(rowText(nonBatchRepo, 55)).not.toContain("Difiere lotes");
+  expect(rowText(repo, 281)).toContain("Bloqueado");
+  expect(rowText(repo, 281)).not.toContain("Difiere lotes");
+});
+
+test("README and Dependabot spec document panel labels and 3-minute hold expiry", async () => {
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  const spec = await Bun.file(
+    new URL("../specs/2026-12-23-dependabot-maintenance/spec.md", import.meta.url),
+  ).text();
+  const { panel } = setup();
+  const panelScript = uiText("panel.js");
+  const pageHtml = dashboardPage(panel.snapshot("csrf-doc"), "nonce-doc");
+
+  expect(panelScript).toContain("Mantenimiento de Dependabot");
+  expect(pageHtml).toContain("Dependabot activo");
+
+  expect(readme).toContain("Mantenimiento de Dependabot");
+  expect(readme).toContain("Dependabot activo");
+  expect(readme).toMatch(/tres minutos/i);
+
+  expect(spec).toContain("Mantenimiento de Dependabot");
+  expect(spec).toContain("Dependabot activo");
+  expect(spec).toMatch(/three minutes/i);
+});
+
 test("Loops groups multi-project stale sync notices below urgent alerts, preserves expansion across polling, and supports inline refresh", async () => {
   const now = Date.now();
   const sixRepos = [
