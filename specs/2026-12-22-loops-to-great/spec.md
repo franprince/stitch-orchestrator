@@ -138,3 +138,5 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 
 45. Allow Codex pickup for the orchestrator, enabled repositories (including aliases) and currently imported Loop apps. Recheck membership at reservation time. Removing an import during inspection must prevent handoff unless another permission still applies.
 46. Use a five-second SQLite busy timeout for the worker and its SSH queue commands. On SIGTERM or SIGINT stop accepting requests and scheduling polls. Drain active work, including reviews and manual refreshes, before closing SQLite. Repeated signals share the same 15-second deadline. Exit unsuccessfully on timeout.
+
+47. Evaluate Loop batch eligibility against the current repository selection on every lookup, including when the dashboard replaces the list.

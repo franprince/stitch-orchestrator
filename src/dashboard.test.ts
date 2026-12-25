@@ -81,6 +81,35 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("Loop targets follow replacement of the batch repository list", () => {
+  const { panel } = setupWithLoops([repo]);
+  panel.configured = true;
+  panel.loops!.automaticPRs = () => new Set([101]);
+  panel.metrics.openPullRows = () => [
+    {
+      repo,
+      num: 101,
+      title: "Linked",
+      sha: "a".repeat(40),
+      base: "develop",
+      updated: "2026-12-20T00:00:00Z",
+      state: "OPEN",
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      modified: false,
+      scope: { status: "ok" },
+    },
+  ];
+  const targets = panel.worker.loopTargets!;
+  expect(targets(repo)).toHaveLength(1);
+  panel.batchRepos = [];
+  expect(targets(repo)).toEqual([]);
+  panel.batchRepos = [repo];
+  expect(targets(repo)).toHaveLength(1);
+});
+
 test("private deployment cards refresh independently and never grant release access", async () => {
   const bookmark = "bookmark-save";
   const { panel, send, login } = setupWithLoops([ownRepo, bookmark]);
