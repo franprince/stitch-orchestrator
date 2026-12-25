@@ -74,3 +74,5 @@ For the manual switch to the attested worker image, retain deployment reporting 
 
 - 41. Use the classified GitHub rows in Loops to prepare selection context. Prioritize the cited PR and active work within the ten-item bound in LoopDecisions. Test a long history and dashboard labels.
 - 42. Use existing routine receipts to order pending consultations within each project. Separate subscription admission from Stitch task capacity in automate. Exercise saturated slots, restart, changed evidence, fairness and direct API limits.
+
+- 43. Require a verified current task, live unique suggestion owner, branch, PR and SHA. Use a separate durable clarification receipt after the publication window. Preserve all regression and CI requirements when a new revision arrives.
