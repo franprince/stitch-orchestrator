@@ -20018,3 +20018,115 @@ test("integration PRs are excluded from Resumen PRs abiertos, Sin lote, and Pull
   expect(integrationList.total).toBe(1);
   expect(integrationList.items[0].num).toBe(257);
 });
+
+test("selecting state=integration from Abiertos category clears category=open and renders the integration PR", async () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const sourceRow: ClassifiedRow = {
+    ...base,
+    num: 101,
+    title: "Source PR 101",
+  };
+  const integrationRow: ClassifiedRow = {
+    ...base,
+    num: 257,
+    title: "Integrar mejoras de vocabulario y repaso",
+    batchId: undefined,
+    originBatchId: "3021254abcdef0123456789abcdef012",
+    integration: true,
+    processing: {
+      status: "active",
+      reason: "El worker comprueba el CI y la integración del lote.",
+    },
+  };
+  const rows = [sourceRow, integrationRow];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+  const requestedUrls: string[] = [];
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      const params = new URLSearchParams(url.split("?")[1] ?? "");
+      return Response.json(queryPRs(rows, [], params));
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Activate the Abiertos category KPI card
+  const openCard = collectNodes(
+    h.elements.get("metrics"),
+    (n) => n.tagName === "BUTTON" && n.dataset?.filter === "open",
+  )[0];
+  expect(openCard).toBeDefined();
+  openCard.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(openCard.getAttribute("aria-pressed")).toBe("true");
+  expect(collectText(h.elements.get("list"))).toContain("Source PR 101");
+  expect(collectText(h.elements.get("list"))).not.toContain("#257");
+
+  // Select "Integraciones del worker" (state=integration) while Abiertos is active
+  requestedUrls.length = 0;
+  const stateSelect = h.elements.get("state");
+  stateSelect.value = "integration";
+  stateSelect.onchange();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(requestedUrls.length).toBeGreaterThan(0);
+  const lastParams = new URLSearchParams(requestedUrls.at(-1)!.split("?")[1] ?? "");
+  expect(lastParams.get("state")).toBe("integration");
+  expect(lastParams.get("category")).toBeNull();
+  expect(openCard.getAttribute("aria-pressed")).toBe("false");
+  expect(collectText(h.elements.get("list"))).toContain("#257");
+  expect(collectText(h.elements.get("list"))).toContain("Integrar mejoras de vocabulario y repaso");
+});
+
+test("hydrating from URL with category=open and state=integration drops category=open and renders the integration PR", async () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const sourceRow: ClassifiedRow = {
+    ...base,
+    num: 101,
+    title: "Source PR 101",
+  };
+  const integrationRow: ClassifiedRow = {
+    ...base,
+    num: 257,
+    title: "Integrar mejoras de vocabulario y repaso",
+    batchId: undefined,
+    originBatchId: "3021254abcdef0123456789abcdef012",
+    integration: true,
+    processing: {
+      status: "active",
+      reason: "El worker comprueba el CI y la integración del lote.",
+    },
+  };
+  const rows = [sourceRow, integrationRow];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+  const requestedUrls: string[] = [];
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#prs",
+    search: "?category=open&state=integration",
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      const params = new URLSearchParams(url.split("?")[1] ?? "");
+      return Response.json(queryPRs(rows, [], params));
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(requestedUrls.length).toBeGreaterThan(0);
+  const lastParams = new URLSearchParams(requestedUrls.at(-1)!.split("?")[1] ?? "");
+  expect(lastParams.get("state")).toBe("integration");
+  expect(lastParams.get("category")).toBeNull();
+
+  const openCard = collectNodes(
+    h.elements.get("metrics"),
+    (n) => n.tagName === "BUTTON" && n.dataset?.filter === "open",
+  )[0];
+  expect(openCard?.getAttribute("aria-pressed")).toBe("false");
+  expect(collectText(h.elements.get("list"))).toContain("#257");
+  expect(collectText(h.elements.get("list"))).toContain("Integrar mejoras de vocabulario y repaso");
+  const syncedParams = new URLSearchParams(h.location.search);
+  expect(syncedParams.get("state")).toBe("integration");
+  expect(syncedParams.get("category")).toBeNull();
+});
