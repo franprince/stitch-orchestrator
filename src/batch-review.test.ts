@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { runBatchReviewCycle } from "./batch-review";
 import { type API, github } from "./github";
 import { runMain } from "./main";
@@ -1085,4 +1085,122 @@ test("manual review --fire preserves single-active-review limit and rejects a se
     { num: 10, state: "done" },
     { num: 11, state: "running" },
   ]);
+});
+
+test("main cycle propagates configured env for GitHub client selection and routine credentials instead of process.env", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "c".repeat(40);
+  const pull = makePull(repo, 77, sha);
+  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+  const prevExitCode = process.exitCode;
+
+  const spawnCalls: string[][] = [];
+  const githubFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
+  const routineFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
+
+  const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((args: string[]) => {
+    spawnCalls.push(args);
+    const endpoint = args[args.length - 1] ?? "";
+    const payload = endpoint.includes("pulls?state=open") ? [pull] : [];
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(payload)));
+        controller.close();
+      },
+    });
+    return {
+      stdout: stream,
+      exited: Promise.resolve(0),
+    } as ReturnType<typeof Bun.spawn>;
+  }) as typeof Bun.spawn);
+
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const href = String(url);
+    const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
+    const auth = headers.Authorization;
+    if (href.startsWith("https://api.github.com/")) {
+      githubFetchCalls.push({ url: href, auth });
+      return Response.json(href.includes("pulls?state=open") ? [pull] : []);
+    }
+    if (href.startsWith("https://api.anthropic.com/")) {
+      routineFetchCalls.push({ url: href, auth });
+      return Response.json({ claude_code_session_id: "session_env_prop" });
+    }
+    throw Error("Unexpected URL: " + href);
+  }) as unknown as typeof fetch);
+
+  try {
+    // Case 1: process.env has GITHUB_TOKEN and process routine credentials,
+    // while configured env omits GITHUB_TOKEN and provides distinct routine credentials.
+    // Cycle must use githubCli (Bun.spawn) and the configured routine credentials.
+    process.env.GITHUB_TOKEN = "ghp_process_token";
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_process_env";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_process_env";
+    process.exitCode = 0;
+
+    const qCli = new Queue();
+    await runMain(["cycle"], {
+      q: qCli,
+      repos: [repo],
+      env: {
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_configured_cli",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_configured_cli",
+      },
+    });
+
+    expect(process.exitCode).toBe(0);
+    expect(spawnCalls.length).toBeGreaterThan(0);
+    expect(githubFetchCalls).toHaveLength(0);
+    expect(routineFetchCalls).toEqual([
+      {
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_configured_cli/fire",
+        auth: "Bearer tok_configured_cli",
+      },
+    ]);
+
+    // Case 2: process.env omits GITHUB_TOKEN and has process routine credentials,
+    // while configured env provides GITHUB_TOKEN and distinct routine credentials.
+    // Cycle must use GitHub REST API with the configured GITHUB_TOKEN and configured routine credentials.
+    spawnCalls.length = 0;
+    githubFetchCalls.length = 0;
+    routineFetchCalls.length = 0;
+    delete process.env.GITHUB_TOKEN;
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_process_env";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_process_env";
+    process.exitCode = 0;
+
+    const qRest = new Queue();
+    await runMain(["cycle"], {
+      q: qRest,
+      repos: [repo],
+      env: {
+        GITHUB_TOKEN: "ghp_configured_token",
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_configured_api",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_configured_api",
+      },
+    });
+
+    expect(process.exitCode).toBe(0);
+    expect(spawnCalls).toHaveLength(0);
+    expect(githubFetchCalls.length).toBeGreaterThan(0);
+    expect(githubFetchCalls.every((c) => c.auth === "Bearer ghp_configured_token")).toBeTrue();
+    expect(routineFetchCalls).toEqual([
+      {
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_configured_api/fire",
+        auth: "Bearer tok_configured_api",
+      },
+    ]);
+  } finally {
+    spawnSpy.mockRestore();
+    fetchSpy.mockRestore();
+    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+    process.exitCode = prevExitCode ?? 0;
+  }
 });
