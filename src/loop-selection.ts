@@ -1,12 +1,9 @@
-import { randomBytes } from "node:crypto";
 import { routineCommit } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, selectionAPI } from "./github";
 import { isAbortError, type LoopEffects, nextRetryAt } from "./loop-effects";
-import { routineCredentials } from "./loop-routine";
-import { fullName } from "./queue";
+import { confirmRoutine, routineCredentials, triggerRoutine } from "./loop-routine";
 import { oid } from "./review-patch";
-import { fireRoutine } from "./routine";
 
 export type Decision = { action: "start" | "discard" | "defer"; choice: number; reason: string };
 export function parseDecision(value: unknown, count: number): Decision {
@@ -135,6 +132,7 @@ export async function selectWithRoutine(
     count,
   } = query;
   const { env, request, client = selectionAPI } = transport;
+  const receiptKey = { repo, kind, subject: key, revision };
   try {
     if (!poll) {
       const config = routineCredentials(repo, env);
@@ -150,46 +148,24 @@ export async function selectWithRoutine(
       if (codex !== effects.prefersCodex(repo, "selection")) return;
       // develop anchors only the empty response commit. The choice depends
       // on the Stitch alternatives and related work, never on a code diff.
-      await effects.once(
-        repo,
-        kind,
-        key,
-        revision,
-        async () => {
+      await triggerRoutine(effects, {
+        key: receiptKey,
+        config,
+        request,
+        branchPrefix: "claude/select-",
+        payload: { mode: "loop-select", base_sha: parent, context: JSON.parse(input) },
+        meta: { parent },
+        offer: JSON.stringify({
+          provider: "codex",
+          purpose: "selection",
+          count,
+          input: JSON.parse(input),
+        }),
+        beforeFire: () => {
           if (!parent) throw Error("Selection provider changed");
-          const id = randomBytes(16).toString("hex");
-          const payload = JSON.stringify({
-            mode: "loop-select",
-            repository: fullName(repo),
-            id,
-            base: "develop",
-            base_sha: parent,
-            branch: "claude/select-" + id,
-            context: JSON.parse(input),
-          });
-          const started = Date.now();
-          const session = await fireRoutine(
-            effects.budget,
-            config.id,
-            config.token,
-            payload,
-            request,
-            signal,
-          );
-          if (!session) throw Error("Unconfirmed selection trigger");
-          return JSON.stringify({ id, session, started, parent });
-        },
-        {
-          trigger: config.id,
-          codexOffer: JSON.stringify({
-            provider: "codex",
-            purpose: "selection",
-            count,
-            input: JSON.parse(input),
-          }),
         },
         signal,
-      );
+      });
       return;
     }
     const prior = effects.receipt(repo, kind, key, revision);
@@ -205,16 +181,7 @@ export async function selectWithRoutine(
     );
     if (!reply?.body || !current()) return;
     const decision = selectionAnswer(reply.body, count);
-    if (
-      effects.confirm(
-        repo,
-        kind,
-        key,
-        revision,
-        prior.result,
-        JSON.stringify({ ...task, decision }),
-      )
-    )
+    if (confirmRoutine(effects, receiptKey, prior.result, { decision }))
       console.log("Loop selection", repo, "Claude", decision.action);
   } catch (error) {
     if (isAbortError(error, signal)) return;

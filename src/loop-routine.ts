@@ -88,6 +88,91 @@ export function routineVote(body: string, paths: string[], allowObsolete: boolea
   return vote;
 }
 
+export type RoutineKey = {
+  repo: string;
+  kind: string;
+  subject: string;
+  revision: string;
+};
+
+type RoutineTrigger = {
+  key: RoutineKey;
+  config: { id: string; token: string };
+  request: typeof fetch;
+  payload: Record<string, unknown>;
+  meta?: Record<string, unknown>;
+  branchPrefix?: string;
+  offer?: string;
+  beforeFire?: () => void;
+  signal?: AbortSignal;
+};
+
+export async function triggerRoutine(
+  effects: LoopEffects,
+  {
+    key: { repo, kind, subject, revision },
+    config,
+    request,
+    payload,
+    meta,
+    branchPrefix = "claude/review-",
+    offer,
+    beforeFire,
+    signal,
+  }: RoutineTrigger,
+) {
+  let fired = false;
+  const receipt = await effects.once(
+    repo,
+    kind,
+    subject,
+    revision,
+    async () => {
+      beforeFire?.();
+      const id = randomBytes(16).toString("hex");
+      const body = JSON.stringify({
+        ...payload,
+        id,
+        repository: fullName(repo),
+        base: "develop",
+        branch: branchPrefix + id,
+      });
+      if (sensitivePatch(body)) throw Error("Sensitive routine metadata");
+      fired = true;
+      const started = Date.now();
+      const session = await fireRoutine(
+        effects.budget,
+        config.id,
+        config.token,
+        body,
+        request,
+        signal,
+      );
+      if (!session) throw Error("Unconfirmed routine trigger");
+      return JSON.stringify({ id, session, started, ...meta });
+    },
+    { trigger: config.id, codexOffer: offer },
+    signal,
+  );
+  return { receipt, fired };
+}
+
+export function confirmRoutine(
+  effects: LoopEffects,
+  { repo, kind, subject, revision }: RoutineKey,
+  prior: string,
+  update: Record<string, unknown>,
+) {
+  return effects.confirm(
+    repo,
+    kind,
+    subject,
+    revision,
+    prior,
+    JSON.stringify({ ...JSON.parse(prior), ...update }),
+  );
+}
+
 export type CodexOffer = {
   provider: "codex";
   purpose: "scope" | "review" | "opinion";
@@ -203,55 +288,20 @@ export async function routineReview(
     const encoded = JSON.stringify(candidate);
     if (!sensitivePatch(encoded.replaceAll('\\"', '"'))) offer = encoded;
   }
-  let fired = false;
+  const receiptKey: RoutineKey = { repo, kind, subject, revision };
   const transfer =
     purpose === "review" ? effects.timeoutReview(repo, subject, revision, offer) : undefined;
-  const receipt =
-    transfer ??
-    (await effects.once(
-      repo,
-      kind,
-      subject,
-      revision,
-      async () => {
-        const id = randomBytes(16).toString("hex");
-        const payload = JSON.stringify({
-          mode: "loop-review",
-          purpose,
-          id,
-          repository: fullName(repo),
-          ...job,
-          base: "develop",
-          ...target,
-          branch: "claude/review-" + id,
-          context,
-        });
-        if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
-        fired = true;
-        const started = Date.now();
-        const session = await fireRoutine(
-          effects.budget,
-          config.id,
-          config.token,
-          payload,
-          request,
-          signal,
-        );
-        if (!session) throw Error("Unconfirmed trigger");
-        return JSON.stringify({
-          id,
-          session,
-          started,
-          pr: item.pr,
-          sha: item.head_sha,
-          refreshBase,
-          proof,
-          autonomous: true,
-        });
-      },
-      { trigger: config.id, codexOffer: offer },
-      signal,
-    ));
+  const { receipt, fired } = transfer
+    ? { receipt: transfer, fired: false }
+    : await triggerRoutine(effects, {
+        key: receiptKey,
+        config,
+        request,
+        payload: { mode: "loop-review", purpose, ...job, ...target, context },
+        meta: { pr: item.pr, sha: item.head_sha, refreshBase, proof, autonomous: true },
+        offer,
+        signal,
+      });
   if (receipt.state === "aborted") return { note: "Revisión interrumpida. Se volverá a intentar." };
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry" && receipt.result)
@@ -311,31 +361,13 @@ export async function routineReview(
   if (purpose === "review" && !reply.body?.trim()) {
     // A signed empty response has finished. Keep the original claim and
     // poll it on normal rotation in case the session corrects its output.
-    if (!task.empty)
-      effects.confirm(
-        repo,
-        kind,
-        subject,
-        revision,
-        receipt.result,
-        JSON.stringify({ ...task, empty: true }),
-      );
+    if (!task.empty) confirmRoutine(effects, receiptKey, receipt.result, { empty: true });
     return {
       note: "Claude publicó una respuesta sin veredicto. Se comprobará la misma sesión sin duplicarla.",
     };
   }
   const vote = routineVote(reply.body, item.paths, purpose === "review" && !!proof && !!context);
-  if (
-    !task.vote &&
-    !effects.confirm(
-      repo,
-      kind,
-      subject,
-      revision,
-      receipt.result,
-      JSON.stringify({ ...task, vote }),
-    )
-  )
+  if (!task.vote && !confirmRoutine(effects, receiptKey, receipt.result, { vote }))
     return { note: "Revalidando la respuesta de Claude." };
   return { vote, note: vote.reason, proof: task.proof, codex };
 }
