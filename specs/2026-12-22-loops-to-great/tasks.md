@@ -126,6 +126,14 @@ Local checks covered 1,146 Bun tests and 56 PC CI tests. A Chromium preview veri
 
 Production rollout is separate. Deploy worker and dashboard after CI and verify the existing batch without requesting a retry.
 
+## Interactive preemption of background Loops inference
+
+- [x] Preempt in-flight direct API inference (`loopOpinion()`) on **Actualizar loops** (`requestSync()`) and accepted manual Loops mutations (`queued`, `saved`, `retried`, `cancelled`) while preserving single-writer serialization and Stitch sync coalescing.
+- [x] Roll back uncommitted `loop_decisions` (`result IS NULL`) and `loop_effects` (`unknown`) claims on cooperative abort while preserving `loop_model_calls` budget accounting, keeping real timeouts unconfirmed, and letting already-sent Claude routine triggers finish within their 30-second timeout.
+- [x] Update the Loops spec, implementation plan, spec index, README operator guide, and dashboard help (`#help`) to document preemption behavior, `loop_model_calls` accounting, and in-flight routine completion.
+
+Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript (`tsc --noEmit`), `1,167` Bun tests (`18,072` assertions across `66` files), and `56` PC CI Python tests. Provider responses were simulated; production worker and dashboard rollout is separate.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
