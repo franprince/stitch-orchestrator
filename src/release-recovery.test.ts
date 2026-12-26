@@ -637,7 +637,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     const m = measure(s.api);
     const runner = new Releases(s.db, () => m.api, 4);
     await runner.tick([repo], new Date(start + 4 * minute));
-    expect(m.peak()).toBe(4);
+    expect(m.peak()).toBe(3);
     expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
   }
 
@@ -965,4 +965,26 @@ test("maintainRepos reports shouldSkip errors via onError and continues maintain
   });
   expect(errors).toEqual([{ repo: "nihongo-renshuu", error: skipFailure }]);
   expect(enqueued.sort()).toEqual(["brave-video-downloader", "spoty-stats"]);
+});
+
+test("checking->merging revalidates final candidate PR after the branch verification wave", async () => {
+  const s = fixture();
+  await s.stale();
+  await s.tick(2);
+  await s.tick(3);
+  let devReads = 0;
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (path === "branches/develop") {
+      devReads++;
+      if (devReads === 2) {
+        await Bun.sleep(10);
+        s.pr.base.sha = "f".repeat(40);
+      }
+    }
+    const res = await s.api(path, method, body);
+    return path === "pulls/353" ? structuredClone(res) : res;
+  });
+  await runner.tick([repo], new Date(start + 4 * minute));
+  expect(s.writes).not.toContain("pulls/353/merge");
+  expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "candidate_changed" } });
 });

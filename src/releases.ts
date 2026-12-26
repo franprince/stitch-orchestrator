@@ -856,14 +856,14 @@ export class Releases {
         },
       });
     if (verdict.state !== "green" || p.mergeable !== true || p.mergeable_state !== "clean") return;
-    const checkFinalPull = Boolean((x.refreshed || x.sourceVersion || x.pc) && !x.onlyPR);
-    const [requestedResult, mainBranchResult, devBranchResult, latestResult] =
-      await runWithConcurrency(this.concurrency, [
+    const [requestedResult, mainBranchResult, devBranchResult] = await runWithConcurrency(
+      this.concurrency,
+      [
         () => settle(() => changesRequested(api, x.pr!)),
         () => settle(() => api("branches/main")),
         () => settle(() => api("branches/develop")),
-        () => settle(() => (checkFinalPull ? api("pulls/" + x.pr) : Promise.resolve(undefined))),
-      ]);
+      ],
+    );
     if (unwrap(requestedResult))
       return this.save(x, "blocked", "Review requested", {
         code: "review_requested",
@@ -877,8 +877,8 @@ export class Releases {
       });
     if (x.onlyPR)
       return this.save(x, "skipped", "CI verificado sin publicar.", { code: "prepared" });
-    if (checkFinalPull) {
-      const latest = unwrap(latestResult);
+    if (x.refreshed || x.sourceVersion || x.pc) {
+      const latest = await api("pulls/" + x.pr);
       if (
         !openCandidate(x, latest) ||
         latest.mergeable !== true ||
