@@ -1,0 +1,19 @@
+# Batch planner tasks
+
+- [x] 1. Share `validPullIdentity` and `isCandidatePull` between `src/queue.ts` and `src/candidate.ts`.
+- [x] 2. Add `runOrderedWithConcurrency` in `src/concurrency.ts` with sliding-window concurrency, ordered consumption, `AbortSignal` early exit, drain deadlock prevention, and `shouldSkip` re-evaluation before propagating speculative errors.
+- [x] 3. Add per-run `PullCache` and `AbortSignal` support to `inspectSource` in `src/candidate.ts`.
+- [x] 4. Refactor `Worker.nextPlan`, `Worker.inspectIndividualCandidate`, `Worker.fillPlan`, and `Worker.repairPlan` in `src/worker.ts` for bounded concurrency, separated commit-time side effects, pull reuse, and single `mergeable === null` re-reads.
+- [x] 5. Add unit and planner regression tests in `src/concurrency.test.ts` and `src/worker-concurrency.test.ts`.
+- [x] 6. Record Chōwa specification artifacts and update `specs/INDEX.md`.
+
+## Local verification
+
+- Verified locally with Bun `1.4.5` on `develop` merge `a2553f7`:
+  - `bun run check` — passed with 0 errors and 0 warnings.
+  - `bun run typecheck` — passed (`tsc --noEmit`, 0 errors).
+  - `bun test` — passed (`1055 pass, 0 fail, 17007 expect() calls` across 58 files), including `src/concurrency.test.ts` (sliding-window execution, deterministic out-of-order consumption, early-stop aborting, same-tick drain deadlock regression, and `shouldSkip` error suppression) and `src/worker-concurrency.test.ts` (15-candidate `nextPlan` and `fillPlan` within `<= 14` waves and `< 80ms` at 5ms RTT, `maxInFlight <= inspectConcurrency`, single-candidate early-exit without lower-priority mutation, at most one `GET pulls/{num}` per `(repo, pr, sha)` when `mergeable` is resolved, single targeted re-read when `mergeable === null`, and deterministic priority/FIFO ordering under inverted delays).
+  - `bun run test:pc-ci` — passed (`55 tests`, OK).
+- Local verification is distinct from production worker rollout, which remains manual after merge to `develop`.
+
+- [x] Reproduced a speculative scope check for PR 101 ahead of PR 100 in a one-item batch. Moved admission and repair selection to ordered consumption. The regression verifies both read-only inspections can run but only the selected PR reaches scope review.
