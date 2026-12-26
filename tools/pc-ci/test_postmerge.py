@@ -1,3 +1,4 @@
+import ast
 import pathlib
 import tempfile
 import unittest
@@ -145,6 +146,7 @@ jobs:
         self.assertIn(self.merge.sha, text)
         for unsafe in (
             "contents: write",
+            "permissions: read-all",
             "environment: prod",
             "make deploy",
             "echo ${{ secrets.KEY }}",
@@ -153,6 +155,8 @@ jobs:
             old = (
                 "contents: read"
                 if unsafe.startswith("contents")
+                else "permissions:\n  contents: read"
+                if unsafe.startswith("permissions:")
                 else "runs-on: ubuntu-latest"
                 if unsafe.startswith("environment")
                 else "actions/checkout@" + "1" * 40
@@ -161,6 +165,12 @@ jobs:
             )
             with self.assertRaises((KeyError, ValueError)):
                 p.workflow(source.replace(old, unsafe).encode(), False, self.merge, "ref", True)
+        for old, bad in (
+            ("runs-on: ubuntu-latest", "runs-on: ubuntu-latest\n    continue-on-error: true"),
+            ("- run: make test", "- run: make test\n        continue-on-error: true"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                p.workflow(source.replace(old, bad).encode(), False, self.merge, "ref", True)
         self.assertTrue(p.applicable({"on": "push"}, "main"))
         for events in ({"push": {"branches": ["**"]}}, {"workflow_run": {}}):
             with self.assertRaises(ValueError):
@@ -364,6 +374,1087 @@ jobs:
         raw = text.replace("pull_request:", "workflow_run:").encode()
         with self.assertRaises(ValueError):
             p.sources(self.merge, get)
+
+    def test_sources_collects_managed_workflow(self):
+        import base64
+
+        path = p.WORKFLOW
+        item = {"path": path, "sha": "1" * 40, "mode": "100644", "size": len(p.TEMPLATE)}
+        urls = []
+
+        def get(url):
+            urls.append(url)
+            if url.startswith("/git/trees/"):
+                return {"truncated": False, "tree": [item]}
+            self.assertIn(path, url)
+            return {
+                "sha": item["sha"],
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(p.TEMPLATE),
+            }
+
+        self.assertEqual(p.sources(self.merge, get), ({path: p.TEMPLATE}, False))
+        self.assertEqual(
+            urls,
+            [f"/git/trees/{self.merge.sha}?recursive=1", f"/contents/{path}?ref={self.merge.sha}"],
+        )
+
+    def test_readme_postmerge_update_lists_all_four_modules(self):
+        readme = pathlib.Path(__file__).resolve().with_name("README.md").read_text(encoding="utf-8")
+        section = readme.split("## Checks después del merge", 1)[1].split("\n## ", 1)[0]
+        update_line = next(
+            (line for line in section.splitlines() if line.startswith("Para actualizar,")),
+            "",
+        )
+        self.assertTrue(update_line, "Missing post-merge update guidance in tools/pc-ci/README.md")
+        for module in ("postmerge.py", "native.py", "enroll.py", "agent.py"):
+            with self.subTest(module=module):
+                self.assertIn(f"`{module}`", update_line)
+
+    REMOTE_GIT_SUBCOMMANDS = ("fetch", "pull", "push", "clone", "ls-remote")
+    HISTORY_FREEZE_GIT_SUBCOMMANDS = ("diff", "merge-base")
+    OUTBOUND_NETWORK_CALLS = {
+        "urllib.request.urlopen",
+        "urllib.request.urlretrieve",
+        "http.client.HTTPConnection",
+        "http.client.HTTPSConnection",
+        "requests.get",
+        "requests.post",
+        "requests.put",
+        "requests.delete",
+        "requests.patch",
+        "requests.head",
+        "requests.options",
+        "requests.request",
+        "requests.Session",
+        "socket.create_connection",
+        "socket.getaddrinfo",
+    }
+
+    @classmethod
+    def _remote_or_credential_leaks(cls, source: str) -> list[str]:
+        tree = ast.parse(source)
+        violations: set[str] = set()
+
+        def str_value(node: ast.AST) -> str | None:
+            return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+        def is_sensitive_config_text(text: str) -> bool:
+            lowered = text.lower()
+            return (
+                "http." in lowered
+                or "http\\." in lowered
+                or "extraheader" in lowered
+                or "credential." in lowered
+                or "credential\\." in lowered
+            )
+
+        def is_risky_config_arg(node: ast.AST) -> bool:
+            text = str_value(node)
+            if text is not None:
+                return is_sensitive_config_text(text)
+            if isinstance(node, ast.JoinedStr):
+                for part in node.values:
+                    part_text = str_value(part)
+                    if part_text is not None and is_sensitive_config_text(part_text):
+                        return True
+                first_text = str_value(node.values[0]) if node.values else None
+                if first_text is not None and "=" in first_text:
+                    return False
+                return True
+            return True
+
+        origin_develop_ref = "/".join(("origin", "develop"))
+        refs_remotes_prefix = "/".join(("refs", "remotes", ""))
+        refs_heads_develop = "/".join(("refs", "heads", "develop"))
+        validator_paths = {f"tools/pc-ci/{name}.py" for name in ("native", "enroll", "postmerge")}
+
+        def is_remote_ref_literal(text: str) -> bool:
+            return text == origin_develop_ref or text.startswith(refs_remotes_prefix)
+
+        def is_develop_git_arg(text: str) -> bool:
+            return (
+                is_remote_ref_literal(text)
+                or text in ("develop", refs_heads_develop)
+                or "develop.." in text
+                or "..develop" in text
+            )
+
+        def is_sha256_hex(text: str) -> bool:
+            return len(text) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in text)
+
+        def is_loopback_target(node: ast.AST) -> bool:
+            def is_loopback_str(text: str) -> bool:
+                lowered = text.lower()
+                if lowered in ("127.0.0.1", "localhost", "::1"):
+                    return True
+                for prefix in ("http://127.0.0.1", "http://localhost", "http://[::1]"):
+                    if lowered == prefix or lowered.startswith((prefix + ":", prefix + "/")):
+                        return True
+                return False
+
+            text = str_value(node)
+            if text is not None:
+                return is_loopback_str(text)
+            if isinstance(node, ast.JoinedStr) and node.values:
+                first = str_value(node.values[0])
+                if first is not None:
+                    lowered = first.lower()
+                    return lowered.startswith(
+                        (
+                            "http://127.0.0.1:",
+                            "http://127.0.0.1/",
+                            "http://localhost:",
+                            "http://localhost/",
+                            "http://[::1]:",
+                            "http://[::1]/",
+                        )
+                    )
+            if isinstance(node, (ast.Tuple, ast.List)) and node.elts:
+                host = str_value(node.elts[0])
+                return host is not None and host.lower() in ("127.0.0.1", "localhost", "::1")
+            return False
+
+        def dotted_name(node: ast.AST) -> list[str] | None:
+            parts: list[str] = []
+            cur: ast.AST = node
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if isinstance(cur, ast.Name):
+                parts.append(cur.id)
+                parts.reverse()
+                return parts
+            return None
+
+        module_aliases: dict[str, str] = {}
+        symbol_aliases: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        module_aliases[alias.asname] = alias.name
+                    else:
+                        root = alias.name.split(".", 1)[0]
+                        module_aliases[root] = root
+                        module_aliases[alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    full = f"{node.module}.{alias.name}"
+                    symbol_aliases[bound] = full
+                    module_aliases[bound] = full
+
+        def resolve_callee(func: ast.AST) -> str | None:
+            parts = dotted_name(func)
+            if not parts:
+                return None
+            if len(parts) == 1:
+                return symbol_aliases.get(parts[0])
+            for prefix_len in range(len(parts) - 1, 0, -1):
+                prefix = ".".join(parts[:prefix_len])
+                if prefix in module_aliases:
+                    return ".".join([module_aliases[prefix], *parts[prefix_len:]])
+            return None
+
+        DEVELOP_QUERY_GIT_SUBCOMMANDS = {
+            "rev-parse",
+            "merge-base",
+            "diff",
+            "log",
+            "show",
+            "fetch",
+            "pull",
+            "ls-remote",
+            "for-each-ref",
+            "show-ref",
+        }
+
+        parent_scope: dict[ast.AST, ast.AST] = {}
+        git_invocations: list[tuple[ast.AST, list[ast.AST]]] = []
+        git_var_elements: dict[tuple[ast.AST, str], list[ast.AST]] = {}
+        seen_git_lists: set[int] = set()
+        flow_nodes: list[tuple[ast.AST, ast.AST]] = []
+        var_bindings: dict[tuple[ast.AST, str], ast.AST | None] = {}
+        raw_alias_links: list[tuple[ast.AST, str, ast.AST, str]] = []
+        mutated_in_scope: list[tuple[ast.AST, str]] = []
+        container_mutations: list[tuple[ast.AST, str, ast.AST]] = []
+        MUTATING_CONTAINER_METHODS = {
+            "append",
+            "extend",
+            "insert",
+            "pop",
+            "remove",
+            "clear",
+            "reverse",
+            "sort",
+            "update",
+            "setdefault",
+            "popitem",
+        }
+        TAINTING_CONTAINER_METHODS = {"append", "extend", "insert", "update", "setdefault"}
+
+        def record_binding(scope: ast.AST, name: str, value: ast.AST | None):
+            key = (scope, name)
+            if key not in var_bindings:
+                var_bindings[key] = value
+            else:
+                var_bindings[key] = None
+
+        def target_names(target: ast.AST) -> list[str]:
+            if isinstance(target, ast.Name):
+                return [target.id]
+            if isinstance(target, (ast.Tuple, ast.List)):
+                names: list[str] = []
+                for elt in target.elts:
+                    names.extend(target_names(elt))
+                return names
+            if isinstance(target, ast.Starred):
+                return target_names(target.value)
+            return []
+
+        def root_subscript_name(node: ast.Subscript) -> str | None:
+            cur: ast.AST = node.value
+            while isinstance(cur, ast.Subscript):
+                cur = cur.value
+            return cur.id if isinstance(cur, ast.Name) else None
+
+        def record_alias_links(scope: ast.AST, target: ast.AST, value: ast.AST):
+            if isinstance(target, ast.Name) and isinstance(value, ast.Name):
+                raw_alias_links.append((scope, target.id, scope, value.id))
+            elif (
+                isinstance(target, (ast.Tuple, ast.List))
+                and isinstance(value, (ast.Tuple, ast.List))
+                and len(target.elts) == len(value.elts)
+                and not any(isinstance(elt, ast.Starred) for elt in target.elts)
+                and not any(isinstance(elt, ast.Starred) for elt in value.elts)
+            ):
+                for t_elt, v_elt in zip(target.elts, value.elts):
+                    record_alias_links(scope, t_elt, v_elt)
+
+        def visit(node: ast.AST, scope: ast.AST):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                parent_scope[node] = scope
+                next_scope = node
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    flow_nodes.append((node, node))
+                    for arg in (
+                        list(node.args.posonlyargs)
+                        + list(node.args.args)
+                        + list(node.args.kwonlyargs)
+                        + ([node.args.vararg] if node.args.vararg else [])
+                        + ([node.args.kwarg] if node.args.kwarg else [])
+                    ):
+                        record_binding(node, arg.arg, None)
+            else:
+                next_scope = scope
+
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if is_remote_ref_literal(node.value):
+                    violations.add("git-develop-ref-dependency")
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    if key is not None and str_value(key) in validator_paths:
+                        val_text = str_value(value)
+                        if val_text is not None and is_sha256_hex(val_text):
+                            violations.add("validator-digest-freeze")
+            elif isinstance(node, ast.Assign):
+                flow_nodes.append((next_scope, node))
+                shared_mutable = len(node.targets) > 1 and isinstance(node.value, (ast.List, ast.Dict))
+                name_targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                for other_name in name_targets[1:]:
+                    raw_alias_links.append((next_scope, name_targets[0], next_scope, other_name))
+                for target in node.targets:
+                    record_alias_links(next_scope, target, node.value)
+                    if isinstance(target, ast.Name):
+                        record_binding(next_scope, target.id, None if shared_mutable else node.value)
+                    elif isinstance(target, ast.Subscript) and (root_name := root_subscript_name(target)) is not None:
+                        mutated_in_scope.append((next_scope, root_name))
+                        container_mutations.append((next_scope, root_name, node.value))
+                    else:
+                        for name in target_names(target):
+                            record_binding(next_scope, name, None)
+                if (
+                    isinstance(node.value, (ast.List, ast.Tuple))
+                    and node.value.elts
+                    and str_value(node.value.elts[0]) == "git"
+                ):
+                    elems = list(node.value.elts)
+                    seen_git_lists.add(id(node.value))
+                    git_invocations.append((next_scope, elems))
+                    for target in node.targets:
+                        for name in target_names(target):
+                            git_var_elements[(next_scope, name)] = elems
+            elif isinstance(node, ast.AnnAssign):
+                flow_nodes.append((next_scope, node))
+                if node.value is not None:
+                    record_alias_links(next_scope, node.target, node.value)
+                if isinstance(node.target, ast.Name):
+                    record_binding(next_scope, node.target.id, node.value)
+                elif isinstance(node.target, ast.Subscript) and (root_name := root_subscript_name(node.target)) is not None:
+                    mutated_in_scope.append((next_scope, root_name))
+                    if node.value is not None:
+                        container_mutations.append((next_scope, root_name, node.value))
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name):
+                    record_binding(next_scope, node.target.id, None)
+                    mutated_in_scope.append((next_scope, node.target.id))
+                    container_mutations.append((next_scope, node.target.id, node.value))
+                elif isinstance(node.target, ast.Subscript) and (root_name := root_subscript_name(node.target)) is not None:
+                    mutated_in_scope.append((next_scope, root_name))
+                    container_mutations.append((next_scope, root_name, node.value))
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript) and (root_name := root_subscript_name(target)) is not None:
+                        mutated_in_scope.append((next_scope, root_name))
+                    elif isinstance(target, ast.Name):
+                        record_binding(next_scope, target.id, None)
+            elif isinstance(node, (ast.NamedExpr, ast.For, ast.AsyncFor, ast.comprehension, ast.Return)):
+                flow_nodes.append((next_scope, node))
+                if isinstance(node, ast.NamedExpr):
+                    record_alias_links(next_scope, node.target, node.value)
+                    record_binding(next_scope, node.target.id, None)
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                    for name in target_names(node.target):
+                        record_binding(next_scope, name, None)
+            elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+                if str_value(node.elts[0]) == "git" and id(node) not in seen_git_lists:
+                    seen_git_lists.add(id(node))
+                    git_invocations.append((next_scope, list(node.elts)))
+            elif isinstance(node, ast.Call):
+                callee = resolve_callee(node.func)
+                if callee in cls.OUTBOUND_NETWORK_CALLS:
+                    target_arg = node.args[0] if node.args else None
+                    if target_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg in ("url", "host", "address"):
+                                target_arg = kw.value
+                                break
+                    if target_arg is None or not is_loopback_target(target_arg):
+                        violations.add(f"network-call:{callee}")
+                if isinstance(node.func, ast.Name) and node.func.id == "git":
+                    git_invocations.append((next_scope, list(node.args)))
+                elif isinstance(node.func, ast.Attribute):
+                    if (
+                        node.args
+                        and node.func.attr == "extend"
+                        and isinstance(node.args[0], (ast.List, ast.Tuple))
+                    ):
+                        elts = node.args[0].elts
+                        for idx, elt in enumerate(elts[:-1]):
+                            if str_value(elt) == "-c" and is_risky_config_arg(elts[idx + 1]):
+                                violations.add("git-config-argv-forwarding")
+                    mutated_name = (
+                        node.func.value.id
+                        if isinstance(node.func.value, ast.Name)
+                        else root_subscript_name(node.func.value)
+                        if isinstance(node.func.value, ast.Subscript)
+                        else None
+                    )
+                    if mutated_name is not None and node.func.attr in MUTATING_CONTAINER_METHODS:
+                        mutated_in_scope.append((next_scope, mutated_name))
+                        if node.func.attr in TAINTING_CONTAINER_METHODS:
+                            for arg in node.args:
+                                container_mutations.append((next_scope, mutated_name, arg))
+                            for kw in node.keywords:
+                                container_mutations.append((next_scope, mutated_name, kw.value))
+                    if isinstance(node.func.value, ast.Name):
+                        git_elems = git_var_elements.get((next_scope, node.func.value.id))
+                        if git_elems is not None and node.args:
+                            if node.func.attr == "append":
+                                git_elems.append(node.args[0])
+                            elif node.func.attr == "extend":
+                                if isinstance(node.args[0], (ast.List, ast.Tuple)):
+                                    git_elems.extend(node.args[0].elts)
+                                else:
+                                    git_elems.append(node.args[0])
+            for child in ast.iter_child_nodes(node):
+                visit(child, next_scope)
+
+        visit(tree, tree)
+
+        def resolve_binding_scope(name: str, scope: ast.AST) -> ast.AST:
+            cur: ast.AST | None = scope
+            while cur is not None:
+                if (cur, name) in var_bindings:
+                    return cur
+                cur = parent_scope.get(cur)
+            return scope
+
+        alias_neighbors: dict[tuple[ast.AST, str], set[tuple[ast.AST, str]]] = {}
+        for scope_a, name_a, scope_b, name_b in raw_alias_links:
+            key_a = (resolve_binding_scope(name_a, scope_a), name_a)
+            key_b = (resolve_binding_scope(name_b, scope_b), name_b)
+            if key_a != key_b:
+                alias_neighbors.setdefault(key_a, set()).add(key_b)
+                alias_neighbors.setdefault(key_b, set()).add(key_a)
+
+        def alias_component(start: tuple[ast.AST, str]) -> set[tuple[ast.AST, str]]:
+            seen_keys: set[tuple[ast.AST, str]] = {start}
+            stack = [start]
+            while stack:
+                cur_key = stack.pop()
+                for nbr in alias_neighbors.get(cur_key, ()):
+                    if nbr not in seen_keys:
+                        seen_keys.add(nbr)
+                        stack.append(nbr)
+            return seen_keys
+
+        for m_scope, m_name in mutated_in_scope:
+            m_key = (resolve_binding_scope(m_name, m_scope), m_name)
+            for key in alias_component(m_key):
+                if key in var_bindings:
+                    var_bindings[key] = None
+
+        def resolve_static_expr(
+            expr: ast.AST, scope: ast.AST, seen: set[tuple[ast.AST, str]] | None = None
+        ) -> tuple[ast.AST, ast.AST]:
+            if seen is None:
+                seen = set()
+            if isinstance(expr, ast.Name):
+                cur: ast.AST | None = scope
+                while cur is not None:
+                    key = (cur, expr.id)
+                    if key in var_bindings:
+                        bound = var_bindings[key]
+                        if bound is None or key in seen:
+                            return expr, scope
+                        return resolve_static_expr(bound, cur, seen | {key})
+                    cur = parent_scope.get(cur)
+                return expr, scope
+            if isinstance(expr, ast.Subscript) and not isinstance(expr.slice, ast.Slice):
+                selected = resolve_subscript_elements(expr, scope, seen)
+                if selected is not None and len(selected) == 1:
+                    elem_node, elem_scope = selected[0]
+                    return resolve_static_expr(elem_node, elem_scope, seen)
+            return expr, scope
+
+        def const_int(
+            node: ast.AST, scope: ast.AST, seen: set[tuple[ast.AST, str]] | None = None
+        ) -> int | None:
+            resolved, resolved_scope = resolve_static_expr(node, scope, seen)
+            if (
+                isinstance(resolved, ast.Constant)
+                and isinstance(resolved.value, int)
+                and not isinstance(resolved.value, bool)
+            ):
+                return resolved.value
+            if isinstance(resolved, ast.UnaryOp) and isinstance(resolved.op, (ast.UAdd, ast.USub)):
+                operand = const_int(resolved.operand, resolved_scope, seen)
+                if operand is not None:
+                    return operand if isinstance(resolved.op, ast.UAdd) else -operand
+            return None
+
+        def resolve_subscript_elements(
+            expr: ast.Subscript, scope: ast.AST, seen: set[tuple[ast.AST, str]] | None = None
+        ) -> list[tuple[ast.AST, ast.AST]] | None:
+            container, container_scope = resolve_static_expr(expr.value, scope, seen)
+            if isinstance(container, (ast.Tuple, ast.List)):
+                if any(isinstance(elt, ast.Starred) for elt in container.elts):
+                    return None
+                if isinstance(expr.slice, ast.Slice):
+                    lower = None if expr.slice.lower is None else const_int(expr.slice.lower, scope, seen)
+                    upper = None if expr.slice.upper is None else const_int(expr.slice.upper, scope, seen)
+                    step = None if expr.slice.step is None else const_int(expr.slice.step, scope, seen)
+                    if (
+                        (expr.slice.lower is not None and lower is None)
+                        or (expr.slice.upper is not None and upper is None)
+                        or (expr.slice.step is not None and (step is None or step == 0))
+                    ):
+                        return None
+                    return [(elt, container_scope) for elt in container.elts[slice(lower, upper, step)]]
+                idx = const_int(expr.slice, scope, seen)
+                if idx is None:
+                    return None
+                if -len(container.elts) <= idx < len(container.elts):
+                    return [(container.elts[idx], container_scope)]
+                return None
+            if isinstance(container, ast.Dict):
+                if any(k is None for k in container.keys):
+                    return None
+                key_node, _ = resolve_static_expr(expr.slice, scope, seen)
+                if not isinstance(key_node, ast.Constant):
+                    return None
+                matched: list[tuple[ast.AST, ast.AST]] = []
+                for k, v in zip(container.keys, container.values):
+                    if not isinstance(k, ast.Constant):
+                        return None
+                    if k.value == key_node.value and type(k.value) is type(key_node.value):
+                        matched.append((v, container_scope))
+                if len(matched) == 1:
+                    return matched
+                return None
+            return None
+
+        tainted_names: dict[ast.AST, set[str]] = {}
+        tainted_attrs: set[str] = set()
+        tainted_funcs: set[str] = set()
+        fetch_head_tainted_scopes: set[ast.AST] = set()
+
+        def is_tainted_git_cmd(elements: list[ast.AST], scope: ast.AST) -> bool:
+            strings = [s for elt in elements if (s := str_value(elt)) is not None]
+            if not any(s in DEVELOP_QUERY_GIT_SUBCOMMANDS for s in strings):
+                return False
+            return any(is_develop_expr(elt, scope) for elt in elements)
+
+        def is_develop_expr(expr: ast.AST, scope: ast.AST) -> bool:
+            text = str_value(expr)
+            if text is not None:
+                return is_develop_git_arg(text) or (text == "FETCH_HEAD" and scope in fetch_head_tainted_scopes)
+            if isinstance(expr, ast.Name):
+                cur: ast.AST | None = scope
+                while cur is not None:
+                    if expr.id in tainted_names.get(cur, ()):
+                        return True
+                    cur = parent_scope.get(cur)
+                return False
+            if isinstance(expr, ast.Attribute):
+                if isinstance(expr.value, ast.Name) and expr.value.id in ("self", "cls") and expr.attr in tainted_attrs:
+                    return True
+                return is_develop_expr(expr.value, scope)
+            if isinstance(expr, ast.Subscript):
+                selected = resolve_subscript_elements(expr, scope)
+                if selected is not None:
+                    return any(is_develop_expr(elt, elt_scope) for elt, elt_scope in selected)
+                return is_develop_expr(expr.value, scope)
+            if isinstance(expr, ast.Starred):
+                return is_develop_expr(expr.value, scope)
+            if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+                if isinstance(expr, (ast.Tuple, ast.List)) and expr.elts and str_value(expr.elts[0]) == "git":
+                    return is_tainted_git_cmd(list(expr.elts), scope)
+                return any(is_develop_expr(elt, scope) for elt in expr.elts)
+            if isinstance(expr, ast.Dict):
+                return any(v is not None and is_develop_expr(v, scope) for v in expr.values)
+            if isinstance(expr, ast.JoinedStr):
+                joined_static = "".join(s for part in expr.values if (s := str_value(part)) is not None)
+                if is_develop_git_arg(joined_static):
+                    return True
+                return any(
+                    is_develop_expr(part.value if isinstance(part, ast.FormattedValue) else part, scope)
+                    for part in expr.values
+                )
+            if isinstance(expr, ast.BinOp):
+                return is_develop_expr(expr.left, scope) or is_develop_expr(expr.right, scope)
+            if isinstance(expr, ast.IfExp):
+                return is_develop_expr(expr.body, scope) or is_develop_expr(expr.orelse, scope)
+            if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+                return any(is_develop_expr(gen.iter, scope) for gen in expr.generators) or is_develop_expr(
+                    expr.elt, scope
+                )
+            if isinstance(expr, ast.Call):
+                if isinstance(expr.func, ast.Name):
+                    if expr.func.id in tainted_funcs:
+                        return True
+                    if expr.func.id == "git":
+                        return is_tainted_git_cmd(list(expr.args), scope)
+                    if expr.func.id in ("str", "next", "iter", "list", "tuple", "set"):
+                        return any(is_develop_expr(arg, scope) for arg in expr.args)
+                elif isinstance(expr.func, ast.Attribute):
+                    if (
+                        isinstance(expr.func.value, ast.Name)
+                        and expr.func.value.id in ("self", "cls")
+                        and expr.func.attr in tainted_funcs
+                    ):
+                        return True
+                    if is_develop_expr(expr.func.value, scope):
+                        return True
+                    if expr.func.attr in ("run", "check_output", "check_call", "Popen"):
+                        if expr.args and is_develop_expr(expr.args[0], scope):
+                            return True
+                        for kw in expr.keywords:
+                            if kw.arg == "args" and is_develop_expr(kw.value, scope):
+                                return True
+                    if expr.func.attr in ("format", "join"):
+                        return any(is_develop_expr(arg, scope) for arg in expr.args) or any(
+                            is_develop_expr(kw.value, scope) for kw in expr.keywords
+                        )
+            return False
+
+        def add_taint(scope: ast.AST, name: str) -> bool:
+            bucket = tainted_names.setdefault(scope, set())
+            if name not in bucket:
+                bucket.add(name)
+                return True
+            return False
+
+        def taint_target(scope: ast.AST, target: ast.AST) -> bool:
+            changed = False
+            for name in target_names(target):
+                if add_taint(scope, name):
+                    changed = True
+                if isinstance(scope, ast.ClassDef) and name not in tainted_attrs:
+                    tainted_attrs.add(name)
+                    changed = True
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in ("self", "cls")
+                and target.attr not in tainted_attrs
+            ):
+                tainted_attrs.add(target.attr)
+                changed = True
+            return changed
+
+        def taint_from_value(scope: ast.AST, target: ast.AST, value: ast.AST, value_scope: ast.AST) -> bool:
+            if isinstance(target, (ast.Tuple, ast.List)) and not any(
+                isinstance(elt, ast.Starred) for elt in target.elts
+            ):
+                resolved_val, resolved_scope = resolve_static_expr(value, value_scope)
+                if (
+                    isinstance(resolved_val, (ast.Tuple, ast.List))
+                    and not any(isinstance(elt, ast.Starred) for elt in resolved_val.elts)
+                    and len(resolved_val.elts) == len(target.elts)
+                ):
+                    changed_local = False
+                    for t_elt, v_elt in zip(target.elts, resolved_val.elts):
+                        if taint_from_value(scope, t_elt, v_elt, resolved_scope):
+                            changed_local = True
+                    return changed_local
+            if is_develop_expr(value, value_scope):
+                return taint_target(scope, target)
+            return False
+
+        changed = True
+        while changed:
+            changed = False
+            for scope, elements in git_invocations:
+                strings = [s for elt in elements if (s := str_value(elt)) is not None]
+                if (
+                    "fetch" in strings
+                    and scope not in fetch_head_tainted_scopes
+                    and any(is_develop_expr(elt, scope) for elt in elements)
+                ):
+                    fetch_head_tainted_scopes.add(scope)
+                    changed = True
+            for (scope, name), elements in git_var_elements.items():
+                if is_tainted_git_cmd(elements, scope) and add_taint(scope, name):
+                    changed = True
+            for m_scope, m_name, m_val in container_mutations:
+                if is_develop_expr(m_val, m_scope):
+                    m_key = (resolve_binding_scope(m_name, m_scope), m_name)
+                    for target_scope, target_name in alias_component(m_key):
+                        if add_taint(target_scope, target_name):
+                            changed = True
+                        if isinstance(target_scope, ast.ClassDef) and target_name not in tainted_attrs:
+                            tainted_attrs.add(target_name)
+                            changed = True
+            for scope, node in flow_nodes:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    pos_args = list(node.args.posonlyargs) + list(node.args.args)
+                    for arg, default in zip(
+                        pos_args[len(pos_args) - len(node.args.defaults) :], node.args.defaults
+                    ):
+                        if is_develop_expr(default, parent_scope.get(node, tree)) and add_taint(node, arg.arg):
+                            changed = True
+                    for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                        if (
+                            default is not None
+                            and is_develop_expr(default, parent_scope.get(node, tree))
+                            and add_taint(node, arg.arg)
+                        ):
+                            changed = True
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                    if is_develop_expr(node.iter, scope) and taint_target(scope, node.target):
+                        changed = True
+                elif isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if taint_from_value(scope, target, node.value, scope):
+                            changed = True
+                elif isinstance(node, ast.AnnAssign):
+                    if node.value is not None and taint_from_value(scope, node.target, node.value, scope):
+                        changed = True
+                elif isinstance(node, ast.NamedExpr):
+                    if taint_from_value(scope, node.target, node.value, scope):
+                        changed = True
+                elif isinstance(node, ast.Return):
+                    if (
+                        isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and node.value is not None
+                        and is_develop_expr(node.value, scope)
+                        and scope.name not in tainted_funcs
+                    ):
+                        tainted_funcs.add(scope.name)
+                        changed = True
+
+        for scope, elements in git_invocations:
+            strings = [s for elt in elements if (s := str_value(elt)) is not None]
+            for subcmd in cls.REMOTE_GIT_SUBCOMMANDS:
+                if subcmd in strings:
+                    violations.add(f"git-remote-command:{subcmd}")
+            is_query_cmd = any(s in DEVELOP_QUERY_GIT_SUBCOMMANDS for s in strings)
+            feeds_develop = any(is_develop_expr(elt, scope) for elt in elements)
+            if is_query_cmd and feeds_develop:
+                violations.add("git-develop-ref-dependency")
+            for subcmd in cls.HISTORY_FREEZE_GIT_SUBCOMMANDS:
+                if subcmd in strings and feeds_develop:
+                    violations.add(f"git-history-freeze:{subcmd}")
+            if "remote" in strings and "get-url" in strings:
+                violations.add("git-remote-command:remote")
+            if "config" in strings and any(
+                (t := str_value(elt)) is not None and is_sensitive_config_text(t) for elt in elements
+            ):
+                violations.add("git-http-config-read")
+            for idx, elt in enumerate(elements[:-1]):
+                if str_value(elt) == "-c" and is_risky_config_arg(elements[idx + 1]):
+                    violations.add("git-config-argv-forwarding")
+
+        return sorted(violations)
+
+    def test_tests_avoid_remote_git_queries_and_http_config_argv(self):
+        observed_bad_source = (
+            "import subprocess\n"
+            "def _resolve_develop_base(repo_root):\n"
+            '    return subprocess.run(["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", "refs/heads/develop"])\n'
+            "def _origin_fetch_context(repo_root):\n"
+            '    subprocess.run(["git", "-C", str(repo_root), "remote", "get-url", "origin"])\n'
+            '    subprocess.run(["git", "-C", str(repo_root), "config", "--local", "--null", "--get-regexp", r"^http\\."])\n'
+            "    cfg_args = []\n"
+            '    cfg_args.extend(["-c", f"{key}={value}"])\n'
+            '    subprocess.run(["git", "clone", "-q", "file:///tmp/upstream", "/tmp/clone"])\n'
+            "    return cfg_args\n"
+        )
+        self.assertEqual(
+            self._remote_or_credential_leaks(observed_bad_source),
+            [
+                "git-config-argv-forwarding",
+                "git-develop-ref-dependency",
+                "git-http-config-read",
+                "git-remote-command:clone",
+                "git-remote-command:fetch",
+                "git-remote-command:remote",
+            ],
+        )
+
+        observed_develop_freeze_source = (
+            "import subprocess\n"
+            "def _resolve_local_develop_base(repo_root):\n"
+            '    for candidate in ("refs/remotes/origin/develop", "refs/heads/develop", "develop"):\n'
+            '        res = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", candidate])\n'
+            "        if res.returncode == 0:\n"
+            "            return res.stdout.strip()\n"
+            "def _changed_ci_validator_modules(repo_root, target_ref='HEAD'):\n"
+            "    base = _resolve_local_develop_base(repo_root)\n"
+            '    subprocess.run(["git", "-C", str(repo_root), "merge-base", base, target_ref])\n'
+            '    subprocess.run(["git", "-C", str(repo_root), "diff", "--name-only", base, "--", "tools/pc-ci/native.py"])\n'
+        )
+        self.assertEqual(
+            self._remote_or_credential_leaks(observed_develop_freeze_source),
+            [
+                "git-develop-ref-dependency",
+                "git-history-freeze:diff",
+                "git-history-freeze:merge-base",
+            ],
+        )
+
+        for label, bad_snippet, expected in (
+            (
+                "remote fetch",
+                'subprocess.run(["git", "-C", repo, "fetch", "origin", "refs/heads/develop"])\n',
+                ["git-develop-ref-dependency", "git-remote-command:fetch"],
+            ),
+            (
+                "http config read",
+                'subprocess.run(["git", "-C", repo, "config", "--local", "--get-regexp", r"^http\\."])\n',
+                ["git-http-config-read"],
+            ),
+            (
+                "http config argv forwarding",
+                'subprocess.run(["git", "-C", repo, "-c", f"{k}={v}", "diff"])\n',
+                ["git-config-argv-forwarding"],
+            ),
+            (
+                "develop merge-base freeze",
+                'subprocess.run(["git", "-C", repo, "merge-base", "develop", "HEAD"])\n',
+                ["git-develop-ref-dependency", "git-history-freeze:merge-base"],
+            ),
+            (
+                "validator path diff against develop",
+                'subprocess.run(["git", "-C", repo, "diff", "--name-only", "develop", "--", "tools/pc-ci/native.py"])\n',
+                ["git-develop-ref-dependency", "git-history-freeze:diff"],
+            ),
+            (
+                "indirect develop ref resolution",
+                'for ref in ("refs/remotes/origin/develop", "develop"):\n'
+                '    subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", ref])\n',
+                ["git-develop-ref-dependency"],
+            ),
+            (
+                "local develop ref resolution without remote ref",
+                'for ref in ("refs/heads/develop", "develop"):\n'
+                '    subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", ref])\n',
+                ["git-develop-ref-dependency"],
+            ),
+            (
+                "validator digest pinning",
+                f'PINNED = {{"tools/pc-ci/native.py": "{"a" * 64}"}}\n',
+                ["validator-digest-freeze"],
+            ),
+            (
+                "outbound urllib urlopen call",
+                'import urllib.request\nurllib.request.urlopen("https://api.github.com/repos/owner/repo")\n',
+                ["network-call:urllib.request.urlopen"],
+            ),
+            (
+                "outbound http.client HTTPSConnection call",
+                'import http.client\nhttp.client.HTTPSConnection("api.github.com")\n',
+                ["network-call:http.client.HTTPSConnection"],
+            ),
+            (
+                "outbound requests.get call",
+                'import requests\nrequests.get("https://api.github.com/repos/owner/repo")\n',
+                ["network-call:requests.get"],
+            ),
+            (
+                "outbound socket.create_connection call",
+                'import socket\nsocket.create_connection(("github.com", 443))\n',
+                ["network-call:socket.create_connection"],
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(self._remote_or_credential_leaks(bad_snippet), expected)
+
+        for label, legit_snippet in (
+            (
+                "local git rev-parse, merge-base, and diff without develop",
+                "import subprocess\n"
+                "def check_local(tmp_repo, base_sha, head_sha):\n"
+                '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", "HEAD"])\n'
+                '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", base_sha, head_sha])\n'
+                '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", base_sha, head_sha, "--", "README.md"])\n',
+            ),
+            (
+                "local git diff comparing two revisions of validator modules without develop",
+                "import subprocess\n"
+                "def compare_local_validators(tmp_repo, rev_a, rev_b):\n"
+                '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", rev_a, rev_b, "--", "tools/pc-ci/native.py", "tools/pc-ci/enroll.py", "tools/pc-ci/postmerge.py"])\n',
+            ),
+            (
+                "local git commit with benign static-key -c config",
+                "import subprocess\n"
+                "def init_repo(tmp_repo, email):\n"
+                '    subprocess.run(["git", "-C", str(tmp_repo), "-c", "user.name=Test", "-c", f"user.email={email}", "commit", "-qm", "init"])\n',
+            ),
+            (
+                "benign urllib.parse, urllib.error, and http.HTTPStatus imports",
+                "from http import HTTPStatus\n"
+                "from urllib.error import HTTPError, URLError\n"
+                "from urllib.parse import quote, urlencode, urlparse\n"
+                'url = urlparse("https://example.invalid/path?" + urlencode({"k": quote("v")}))\n'
+                "status = HTTPStatus.OK\n",
+            ),
+            (
+                "mocked http.client and urllib.request without outbound calls",
+                "import http.client\n"
+                "import urllib.request\n"
+                "from unittest.mock import patch\n"
+                'with patch.object(http.client, "HTTPSConnection"), patch.object(urllib.request, "urlopen"):\n'
+                "    pass\n",
+            ),
+            (
+                "loopback http.client and urllib calls",
+                "import http.client\n"
+                "import urllib.request\n"
+                'http.client.HTTPConnection("127.0.0.1", 8080)\n'
+                'urllib.request.urlopen(f"http://127.0.0.1:{port}/health")\n',
+            ),
+        ):
+            with self.subTest(legit_case=label):
+                self.assertEqual(self._remote_or_credential_leaks(legit_snippet), [])
+
+        test_dir = pathlib.Path(__file__).resolve().parent
+        for test_file in sorted(test_dir.glob("test_*.py")):
+            with self.subTest(test_file=test_file.name):
+                self.assertEqual(
+                    self._remote_or_credential_leaks(test_file.read_text(encoding="utf-8")),
+                    [],
+                    f"{test_file.name} must not perform remote git queries, freeze files against develop, make outbound network calls, or copy HTTP config into process args",
+                )
+
+        postmerge_tree = ast.parse(pathlib.Path(__file__).resolve().read_text(encoding="utf-8"))
+        imported_roots = {
+            alias.name.split(".", 1)[0]
+            for node in ast.walk(postmerge_tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        } | {
+            node.module.split(".", 1)[0]
+            for node in ast.walk(postmerge_tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        self.assertNotIn("subprocess", imported_roots)
+
+    def test_local_validator_revision_diff_without_develop_is_allowed(self):
+        local_validator_diff = (
+            "import subprocess\n"
+            "def compare_local_validators(tmp_repo, rev_a, rev_b):\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", rev_a, rev_b, "--", "tools/pc-ci/native.py", "tools/pc-ci/enroll.py", "tools/pc-ci/postmerge.py"])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(local_validator_diff), [])
+
+        develop_validator_diff = (
+            "import subprocess\n"
+            "def compare_validators_against_develop(tmp_repo):\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", "develop", "--", "tools/pc-ci/native.py"])\n'
+        )
+        expected_develop_violations = ["git-develop-ref-dependency", "git-history-freeze:diff"]
+        self.assertEqual(self._remote_or_credential_leaks(develop_validator_diff), expected_develop_violations)
+
+    def test_local_git_comparison_ignores_unrelated_develop_branch_list(self):
+        branch_list_without_local_ref = (
+            "import subprocess\n"
+            "def compare_with_branch_list(tmp_repo, rev_a, rev_b):\n"
+            '    branches = ("develop", "main")\n'
+            '    assert "develop" in branches\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", rev_a])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", rev_a, rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", rev_a, rev_b, "--", "tools/pc-ci/native.py"])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(branch_list_without_local_ref), [])
+
+        branch_list_with_local_develop_ref = (
+            "import subprocess\n"
+            "def compare_with_local_develop_ref_list(tmp_repo, rev_a, rev_b):\n"
+            '    local_refs = ("refs/heads/develop", "develop", "main")\n'
+            '    assert "refs/heads/develop" in local_refs\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", rev_a])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", rev_a, rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", rev_a, rev_b, "--", "tools/pc-ci/native.py"])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(branch_list_with_local_develop_ref), [])
+
+        branch_list_feeding_operations = (
+            "import subprocess\n"
+            "def compare_using_develop_list(tmp_repo, rev_b):\n"
+            '    for ref in ("refs/heads/develop", "develop"):\n'
+            '        res = subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", ref])\n'
+            "        base = res.stdout.strip()\n"
+            '        subprocess.run(["git", "-C", str(tmp_repo), "merge-base", base, rev_b])\n'
+            '        subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", base, rev_b, "--", "tools/pc-ci/native.py"])\n'
+        )
+        expected_fed_violations = [
+            "git-develop-ref-dependency",
+            "git-history-freeze:diff",
+            "git-history-freeze:merge-base",
+        ]
+        self.assertEqual(self._remote_or_credential_leaks(branch_list_feeding_operations), expected_fed_violations)
+
+    def test_constant_index_selection_from_branch_list_allows_main_and_rejects_develop(self):
+        main_from_list_const_idx = (
+            "import subprocess\n"
+            "def compare_main_from_list(tmp_repo, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            '    target = branches[1]\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", branches[1]])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", target, rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-1], rev_b, "--", "tools/pc-ci/native.py"])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", ("develop", "main")[1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(main_from_list_const_idx), [])
+
+        develop_from_same_list_const_idx = (
+            "import subprocess\n"
+            "def compare_develop_from_list(tmp_repo, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            '    target = branches[0]\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", branches[0]])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", target, rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-2], rev_b, "--", "tools/pc-ci/native.py"])\n'
+        )
+        expected_develop_list_violations = [
+            "git-develop-ref-dependency",
+            "git-history-freeze:diff",
+            "git-history-freeze:merge-base",
+        ]
+        self.assertEqual(self._remote_or_credential_leaks(develop_from_same_list_const_idx), expected_develop_list_violations)
+
+        develop_from_inline_tuple_idx = (
+            "import subprocess\n"
+            "def compare_inline_tuple_develop(tmp_repo, rev_b):\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", ("develop", "main")[0], rev_b])\n'
+        )
+        expected_diff_violations = ["git-develop-ref-dependency", "git-history-freeze:diff"]
+        self.assertEqual(self._remote_or_credential_leaks(develop_from_inline_tuple_idx), expected_diff_violations)
+
+        dynamic_index_from_branch_list = (
+            "import subprocess\n"
+            "def compare_dynamic_idx(tmp_repo, idx, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[idx], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(dynamic_index_from_branch_list), expected_diff_violations)
+
+        mutated_branch_list_const_idx = (
+            "import subprocess\n"
+            "def compare_mutated_list(tmp_repo, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            "    branches.reverse()\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(mutated_branch_list_const_idx), expected_diff_violations)
+
+    def test_aliased_container_mutation_propagates_develop_taint_to_original_variable(self):
+        expected_alias_diff_violations = ["git-develop-ref-dependency", "git-history-freeze:diff"]
+
+        aliased_item_replace_develop = (
+            "import subprocess\n"
+            "def compare_aliased_replace(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    alias = branches\n"
+            '    alias[0] = "develop"\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(aliased_item_replace_develop), expected_alias_diff_violations)
+
+        chained_alias_replace_develop = (
+            "import subprocess\n"
+            "def compare_chained_alias_replace(tmp_repo, rev_b):\n"
+            '    branches = alias = ["main"]\n'
+            '    alias[0] = "develop"\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(chained_alias_replace_develop), expected_alias_diff_violations)
+
+        aliased_augassign_develop = (
+            "import subprocess\n"
+            "def compare_aliased_augassign(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    alias = branches\n"
+            '    alias += ["develop"]\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(aliased_augassign_develop), expected_alias_diff_violations)
+
+        aliased_append_develop = (
+            "import subprocess\n"
+            "def compare_aliased_append(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    alias = branches\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(aliased_append_develop), expected_alias_diff_violations)
+
+        aliased_benign_replace = (
+            "import subprocess\n"
+            "def compare_aliased_benign(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    alias = branches\n"
+            '    alias[0] = "release"\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(aliased_benign_replace), [])
+
+        unmutated_alias_selects_main = (
+            "import subprocess\n"
+            "def compare_unmutated_alias(tmp_repo, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            "    alias = branches\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", alias[1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(unmutated_alias_selects_main), [])
 
     def test_private_requires_fork_flag_and_rejects_forks(self):
         repo = self.merge.repo
