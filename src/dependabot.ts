@@ -57,6 +57,7 @@ type DependencyStatusSnapshot = {
 };
 const minute = 60000;
 const running = (s: Status) => ["sync", "review", "waiting", "diagnosing"].includes(s);
+const attention = (s: Status) => s === "blocked" || s === "unresolved";
 
 export function dependencyStatus(
   db: Database,
@@ -224,6 +225,29 @@ export class Dependencies {
       }
     });
   }
+  private async reconcile(api: API, prior: Row) {
+    if (Number.isSafeInteger(prior.pr) && prior.pr > 0) {
+      try {
+        const p = await api("pulls/" + prior.pr);
+        if (p?.number === prior.pr && p.state === "closed" && p.merged === true) {
+          this.save(prior, "merged");
+          return;
+        }
+        if (p?.number === prior.pr && p.state === "closed" && p.merged === false) {
+          this.save(prior, "closed");
+          return;
+        }
+      } catch (e) {
+        console.warn(
+          "Dependabot reconcile deferred",
+          prior.repo,
+          prior.pr,
+          e instanceof GitHubError ? e.message : "unavailable",
+        );
+      }
+    }
+    if (running(prior.status)) this.save(prior, "blocked", undefined, "pr_unavailable");
+  }
   private async scan(repo: string, api: API, busy: (repo: string) => boolean) {
     const open = new Map<number, { head: string; branch: string }>();
     for (let page = 1; ; page++) {
@@ -236,9 +260,12 @@ export class Dependencies {
     const rows = this.db
       .query<Row, [string]>("SELECT * FROM dependency_prs WHERE repo=?")
       .all(repo);
-    for (const prior of rows)
-      if (running(prior.status) && !open.has(prior.pr))
-        this.save(prior, "blocked", undefined, "pr_unavailable");
+    for (const prior of rows) {
+      if (!open.has(prior.pr) && (running(prior.status) || attention(prior.status))) {
+        if (busy(repo) || !active(this.controls, repo)) return;
+        await this.reconcile(api, prior);
+      }
+    }
     if (!open.size) return;
     const base = (await api("branches/develop")).commit?.sha;
     if (!oid.test(base)) return;

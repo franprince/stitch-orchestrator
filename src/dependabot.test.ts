@@ -1874,3 +1874,127 @@ test("formatDependabotReason covers every closed-vocabulary code in es-AR and ne
   expect(formatted).toContain("GitHub");
   expect(formatDependabotReason({ status: "merged", reason: null })).toBe("");
 });
+
+test("Dependencies reconciles externally closed or merged blocked/unresolved PRs with GitHub and stops counting them as alerts", async () => {
+  const attentionOf = (db: ReturnType<typeof fixture>["db"]) =>
+    dependencyStatus(db, [store], [store]).recent.filter(
+      (r) => r.status === "blocked" || r.status === "unresolved",
+    );
+  const rowOf = (db: ReturnType<typeof fixture>["db"], pr = 12) =>
+    db
+      .query<{ status: string; reason: string | null }, [string, number]>(
+        "SELECT status, reason FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, pr);
+
+  // 1. Blocked PR closed externally on GitHub -> reconciled to closed, cleared from alerts.
+  {
+    const f = fixture();
+    f.pr.mergeable_state = "blocked";
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "merge_blocked" });
+    expect(attentionOf(f.db)).toHaveLength(1);
+
+    // Externally closed on GitHub (no longer returned by pulls?state=open).
+    f.pr.state = "closed";
+    f.pr.merged = false;
+    const worker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => (path.startsWith("pulls?") ? [] : f.api(path, method, body))
+        : async () => [],
+    );
+    await worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "closed", reason: null });
+    expect(attentionOf(f.db)).toHaveLength(0);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "closed",
+    });
+    expect(
+      dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)?.reason,
+    ).toBeUndefined();
+  }
+
+  // 2. Unresolved PR merged externally on GitHub -> reconciled to merged, cleared from alerts.
+  {
+    const f = fixture();
+    await f.vote("wait");
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "unresolved", reason: "review_unresolved" });
+    expect(attentionOf(f.db)).toHaveLength(1);
+
+    // Externally merged on GitHub.
+    f.pr.state = "closed";
+    f.pr.merged = true;
+    const worker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => (path.startsWith("pulls?") ? [] : f.api(path, method, body))
+        : async () => [],
+    );
+    await worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "merged", reason: null });
+    expect(attentionOf(f.db)).toHaveLength(0);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "merged",
+    });
+    expect(
+      dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)?.reason,
+    ).toBeUndefined();
+  }
+
+  // 3. Blocked PR still open on GitHub (e.g. labeled hold) or failing lookup stays blocked.
+  {
+    const f = fixture();
+    f.pr.mergeable_state = "blocked";
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "merge_blocked" });
+
+    // Still open with a human hold label -> excluded from open candidates, not closed/merged.
+    f.pr.labels.push({ name: "hold" });
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "merge_blocked" });
+    expect(attentionOf(f.db)).toHaveLength(1);
+
+    // Transient GitHub error while checking pulls/12 must also keep blocked state intact.
+    const flakyWorker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => {
+            if (path.startsWith("pulls?")) return [];
+            if (path === "pulls/12") throw Error("GitHub 500");
+            return f.api(path, method, body);
+          }
+        : async () => [],
+    );
+    await flakyWorker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "merge_blocked" });
+    expect(attentionOf(f.db)).toHaveLength(1);
+  }
+
+  // 4. Running PR externally merged transitions directly to merged; still-open held PR becomes blocked/pr_unavailable.
+  {
+    const f = fixture();
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "review", reason: null });
+
+    f.pr.labels.push({ name: "hold" });
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "pr_unavailable" });
+  }
+  {
+    const f = fixture();
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "review", reason: null });
+
+    f.pr.state = "closed";
+    f.pr.merged = true;
+    const worker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => (path.startsWith("pulls?") ? [] : f.api(path, method, body))
+        : async () => [],
+    );
+    await worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "merged", reason: null });
+    expect(attentionOf(f.db)).toHaveLength(0);
+  }
+});
