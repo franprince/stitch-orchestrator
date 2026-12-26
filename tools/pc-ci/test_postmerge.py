@@ -854,6 +854,22 @@ jobs:
         }
         self.assertNotIn("subprocess", imported_roots)
 
+    def test_local_validator_revision_diff_without_develop_is_allowed(self):
+        local_validator_diff = (
+            "import subprocess\n"
+            "def compare_local_validators(tmp_repo, rev_a, rev_b):\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", rev_a, rev_b, "--", "tools/pc-ci/native.py", "tools/pc-ci/enroll.py", "tools/pc-ci/postmerge.py"])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(local_validator_diff), [])
+
+        develop_validator_diff = (
+            "import subprocess\n"
+            "def compare_validators_against_develop(tmp_repo):\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", "develop", "--", "tools/pc-ci/native.py"])\n'
+        )
+        expected_develop_violations = ["git-develop-ref-dependency", "git-history-freeze:diff"]
+        self.assertEqual(self._remote_or_credential_leaks(develop_validator_diff), expected_develop_violations)
+
     def test_private_requires_fork_flag_and_rejects_forks(self):
         repo = self.merge.repo
         self.assertTrue(p.private(repo, {"full_name": repo, "private": True, "fork": False}))
