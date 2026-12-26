@@ -414,7 +414,23 @@ jobs:
 
     REMOTE_GIT_SUBCOMMANDS = ("fetch", "pull", "push", "clone", "ls-remote")
     HISTORY_FREEZE_GIT_SUBCOMMANDS = ("diff", "merge-base")
-    NETWORK_MODULES = ("urllib", "http", "requests", "socket")
+    OUTBOUND_NETWORK_CALLS = {
+        "urllib.request.urlopen",
+        "urllib.request.urlretrieve",
+        "http.client.HTTPConnection",
+        "http.client.HTTPSConnection",
+        "requests.get",
+        "requests.post",
+        "requests.put",
+        "requests.delete",
+        "requests.patch",
+        "requests.head",
+        "requests.options",
+        "requests.request",
+        "requests.Session",
+        "socket.create_connection",
+        "socket.getaddrinfo",
+    }
 
     @classmethod
     def _remote_or_credential_leaks(cls, source: str) -> list[str]:
@@ -424,58 +440,161 @@ jobs:
         def str_value(node: ast.AST) -> str | None:
             return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
-        def has_http_config_hint(node: ast.AST) -> bool:
+        def is_sensitive_config_text(text: str) -> bool:
+            lowered = text.lower()
+            return (
+                "http." in lowered
+                or "http\\." in lowered
+                or "extraheader" in lowered
+                or "credential." in lowered
+                or "credential\\." in lowered
+            )
+
+        def is_risky_config_arg(node: ast.AST) -> bool:
             text = str_value(node)
             if text is not None:
-                lowered = text.lower()
-                return "http." in lowered or "http\\." in lowered or "extraheader" in lowered
+                return is_sensitive_config_text(text)
             if isinstance(node, ast.JoinedStr):
-                return any(
-                    isinstance(part, ast.Constant)
-                    and isinstance(part.value, str)
-                    and (
-                        "=" in part.value
-                        or "http." in part.value.lower()
-                        or "extraheader" in part.value.lower()
-                    )
-                    for part in node.values
-                )
-            return False
+                for part in node.values:
+                    part_text = str_value(part)
+                    if part_text is not None and is_sensitive_config_text(part_text):
+                        return True
+                first_text = str_value(node.values[0]) if node.values else None
+                if first_text is not None and "=" in first_text:
+                    return False
+                return True
+            return True
 
         origin_develop_ref = "/".join(("origin", "develop"))
         refs_remotes_prefix = "/".join(("refs", "remotes", ""))
+        refs_heads_develop = "/".join(("refs", "heads", "develop"))
         validator_paths = {f"tools/pc-ci/{name}.py" for name in ("native", "enroll", "postmerge")}
 
         def is_remote_ref_literal(text: str) -> bool:
             return text == origin_develop_ref or text.startswith(refs_remotes_prefix)
 
+        def is_develop_git_arg(text: str) -> bool:
+            return (
+                is_remote_ref_literal(text)
+                or text in ("develop", refs_heads_develop)
+                or "develop.." in text
+                or "..develop" in text
+            )
+
         def is_sha256_hex(text: str) -> bool:
             return len(text) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in text)
 
-        def inspect_git_elements(elements: list[ast.AST]):
-            strings = [s for elt in elements if (s := str_value(elt)) is not None]
-            for subcmd in cls.REMOTE_GIT_SUBCOMMANDS:
-                if subcmd in strings:
-                    violations.add(f"git-remote-command:{subcmd}")
-            for subcmd in cls.HISTORY_FREEZE_GIT_SUBCOMMANDS:
-                if subcmd in strings:
-                    violations.add(f"git-history-freeze:{subcmd}")
-            if ("rev-parse" in strings and "--verify" in strings) or any(
-                is_remote_ref_literal(s) for s in strings
-            ):
-                violations.add("git-develop-ref-dependency")
-            if "remote" in strings and "get-url" in strings:
-                violations.add("git-remote-command:remote")
-            if "config" in strings and any(has_http_config_hint(elt) for elt in elements):
-                violations.add("git-http-config-read")
-            for idx, elt in enumerate(elements[:-1]):
-                if str_value(elt) == "-c":
-                    cfg_arg = elements[idx + 1]
-                    cfg_text = str_value(cfg_arg)
-                    if cfg_text is None or has_http_config_hint(cfg_arg):
-                        violations.add("git-config-argv-forwarding")
+        def is_loopback_target(node: ast.AST) -> bool:
+            def is_loopback_str(text: str) -> bool:
+                lowered = text.lower()
+                if lowered in ("127.0.0.1", "localhost", "::1"):
+                    return True
+                for prefix in ("http://127.0.0.1", "http://localhost", "http://[::1]"):
+                    if lowered == prefix or lowered.startswith((prefix + ":", prefix + "/")):
+                        return True
+                return False
 
+            text = str_value(node)
+            if text is not None:
+                return is_loopback_str(text)
+            if isinstance(node, ast.JoinedStr) and node.values:
+                first = str_value(node.values[0])
+                if first is not None:
+                    lowered = first.lower()
+                    return lowered.startswith(
+                        (
+                            "http://127.0.0.1:",
+                            "http://127.0.0.1/",
+                            "http://localhost:",
+                            "http://localhost/",
+                            "http://[::1]:",
+                            "http://[::1]/",
+                        )
+                    )
+            if isinstance(node, (ast.Tuple, ast.List)) and node.elts:
+                host = str_value(node.elts[0])
+                return host is not None and host.lower() in ("127.0.0.1", "localhost", "::1")
+            return False
+
+        def dotted_name(node: ast.AST) -> list[str] | None:
+            parts: list[str] = []
+            cur: ast.AST = node
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if isinstance(cur, ast.Name):
+                parts.append(cur.id)
+                parts.reverse()
+                return parts
+            return None
+
+        module_aliases: dict[str, str] = {}
+        symbol_aliases: dict[str, str] = {}
         for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        module_aliases[alias.asname] = alias.name
+                    else:
+                        root = alias.name.split(".", 1)[0]
+                        module_aliases[root] = root
+                        module_aliases[alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    full = f"{node.module}.{alias.name}"
+                    symbol_aliases[bound] = full
+                    module_aliases[bound] = full
+
+        def resolve_callee(func: ast.AST) -> str | None:
+            parts = dotted_name(func)
+            if not parts:
+                return None
+            if len(parts) == 1:
+                return symbol_aliases.get(parts[0])
+            for prefix_len in range(len(parts) - 1, 0, -1):
+                prefix = ".".join(parts[:prefix_len])
+                if prefix in module_aliases:
+                    return ".".join([module_aliases[prefix], *parts[prefix_len:]])
+            return None
+
+        def references_validator_target(elements: list[ast.AST]) -> bool:
+            for elt in elements:
+                text = str_value(elt)
+                if text is not None and text in validator_paths:
+                    return True
+                for sub in ast.walk(elt):
+                    if isinstance(sub, ast.Name) and "validator" in sub.id.lower():
+                        return True
+                    if isinstance(sub, ast.Attribute) and "validator" in sub.attr.lower():
+                        return True
+            return False
+
+        def scope_has_develop_ref_candidates(scope: ast.AST) -> bool:
+            for sub in ast.walk(scope):
+                if isinstance(sub, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in sub.elts:
+                        text = str_value(elt)
+                        if text is not None and (is_remote_ref_literal(text) or text in ("develop", refs_heads_develop)):
+                            return True
+                elif isinstance(sub, ast.Assign):
+                    val_text = str_value(sub.value)
+                    if val_text is not None and (
+                        is_remote_ref_literal(val_text) or val_text in ("develop", refs_heads_develop)
+                    ):
+                        for target in sub.targets:
+                            if isinstance(target, ast.Name) and any(
+                                hint in target.id.lower() for hint in ("develop", "base", "ref", "branch")
+                            ):
+                                return True
+            return False
+
+        git_invocations: list[tuple[ast.AST, list[ast.AST]]] = []
+
+        def visit(node: ast.AST, scope: ast.AST):
+            next_scope = node if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 if is_remote_ref_literal(node.value):
                     violations.add("git-develop-ref-dependency")
@@ -485,21 +604,22 @@ jobs:
                         val_text = str_value(value)
                         if val_text is not None and is_sha256_hex(val_text):
                             violations.add("validator-digest-freeze")
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    root = alias.name.split(".", 1)[0]
-                    if root in cls.NETWORK_MODULES:
-                        violations.add(f"network-import:{root}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                root = node.module.split(".", 1)[0]
-                if root in cls.NETWORK_MODULES:
-                    violations.add(f"network-import:{root}")
             elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
                 if str_value(node.elts[0]) == "git":
-                    inspect_git_elements(node.elts)
+                    git_invocations.append((next_scope, list(node.elts)))
             elif isinstance(node, ast.Call):
+                callee = resolve_callee(node.func)
+                if callee in cls.OUTBOUND_NETWORK_CALLS:
+                    target_arg = node.args[0] if node.args else None
+                    if target_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg in ("url", "host", "address"):
+                                target_arg = kw.value
+                                break
+                    if target_arg is None or not is_loopback_target(target_arg):
+                        violations.add(f"network-call:{callee}")
                 if isinstance(node.func, ast.Name) and node.func.id == "git":
-                    inspect_git_elements(list(node.args))
+                    git_invocations.append((next_scope, list(node.args)))
                 elif (
                     isinstance(node.func, ast.Attribute)
                     and node.func.attr == "extend"
@@ -508,8 +628,58 @@ jobs:
                 ):
                     elts = node.args[0].elts
                     for idx, elt in enumerate(elts[:-1]):
-                        if str_value(elt) == "-c" and has_http_config_hint(elts[idx + 1]):
+                        if str_value(elt) == "-c" and is_risky_config_arg(elts[idx + 1]):
                             violations.add("git-config-argv-forwarding")
+            for child in ast.iter_child_nodes(node):
+                visit(child, next_scope)
+
+        visit(tree, tree)
+
+        DEVELOP_QUERY_GIT_SUBCOMMANDS = {
+            "rev-parse",
+            "merge-base",
+            "diff",
+            "log",
+            "show",
+            "fetch",
+            "pull",
+            "ls-remote",
+            "for-each-ref",
+            "show-ref",
+        }
+
+        for scope, elements in git_invocations:
+            strings = [s for elt in elements if (s := str_value(elt)) is not None]
+            for subcmd in cls.REMOTE_GIT_SUBCOMMANDS:
+                if subcmd in strings:
+                    violations.add(f"git-remote-command:{subcmd}")
+            is_query_cmd = any(s in DEVELOP_QUERY_GIT_SUBCOMMANDS for s in strings)
+            if (is_query_cmd and any(is_develop_git_arg(s) for s in strings)) or (
+                "rev-parse" in strings and "--verify" in strings and scope_has_develop_ref_candidates(scope)
+            ):
+                violations.add("git-develop-ref-dependency")
+            if "remote" in strings and "get-url" in strings:
+                violations.add("git-remote-command:remote")
+            if "config" in strings and any(
+                (t := str_value(elt)) is not None and is_sensitive_config_text(t) for elt in elements
+            ):
+                violations.add("git-http-config-read")
+            for idx, elt in enumerate(elements[:-1]):
+                if str_value(elt) == "-c" and is_risky_config_arg(elements[idx + 1]):
+                    violations.add("git-config-argv-forwarding")
+
+        has_develop_ref_dep = "git-develop-ref-dependency" in violations
+        for scope, elements in git_invocations:
+            strings = [s for elt in elements if (s := str_value(elt)) is not None]
+            for subcmd in cls.HISTORY_FREEZE_GIT_SUBCOMMANDS:
+                if subcmd in strings and (
+                    has_develop_ref_dep
+                    or any(is_develop_git_arg(s) for s in strings)
+                    or references_validator_target(elements)
+                    or scope_has_develop_ref_candidates(scope)
+                ):
+                    violations.add(f"git-history-freeze:{subcmd}")
+
         return sorted(violations)
 
     def test_tests_avoid_remote_git_queries_and_http_config_argv(self):
@@ -529,6 +699,7 @@ jobs:
             self._remote_or_credential_leaks(observed_bad_source),
             [
                 "git-config-argv-forwarding",
+                "git-develop-ref-dependency",
                 "git-http-config-read",
                 "git-remote-command:clone",
                 "git-remote-command:fetch",
@@ -561,7 +732,7 @@ jobs:
             (
                 "remote fetch",
                 'subprocess.run(["git", "-C", repo, "fetch", "origin", "refs/heads/develop"])\n',
-                ["git-remote-command:fetch"],
+                ["git-develop-ref-dependency", "git-remote-command:fetch"],
             ),
             (
                 "http config read",
@@ -571,12 +742,17 @@ jobs:
             (
                 "http config argv forwarding",
                 'subprocess.run(["git", "-C", repo, "-c", f"{k}={v}", "diff"])\n',
-                ["git-config-argv-forwarding", "git-history-freeze:diff"],
+                ["git-config-argv-forwarding"],
             ),
             (
                 "develop merge-base freeze",
                 'subprocess.run(["git", "-C", repo, "merge-base", "develop", "HEAD"])\n',
-                ["git-history-freeze:merge-base"],
+                ["git-develop-ref-dependency", "git-history-freeze:merge-base"],
+            ),
+            (
+                "validator path diff freeze",
+                'subprocess.run(["git", "-C", repo, "diff", "--name-only", base_sha, "--", "tools/pc-ci/native.py"])\n',
+                ["git-history-freeze:diff"],
             ),
             (
                 "indirect develop ref resolution",
@@ -585,13 +761,81 @@ jobs:
                 ["git-develop-ref-dependency"],
             ),
             (
+                "local develop ref resolution without remote ref",
+                'for ref in ("refs/heads/develop", "develop"):\n'
+                '    subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", ref])\n',
+                ["git-develop-ref-dependency"],
+            ),
+            (
                 "validator digest pinning",
                 f'PINNED = {{"tools/pc-ci/native.py": "{"a" * 64}"}}\n',
                 ["validator-digest-freeze"],
             ),
+            (
+                "outbound urllib urlopen call",
+                'import urllib.request\nurllib.request.urlopen("https://api.github.com/repos/owner/repo")\n',
+                ["network-call:urllib.request.urlopen"],
+            ),
+            (
+                "outbound http.client HTTPSConnection call",
+                'import http.client\nhttp.client.HTTPSConnection("api.github.com")\n',
+                ["network-call:http.client.HTTPSConnection"],
+            ),
+            (
+                "outbound requests.get call",
+                'import requests\nrequests.get("https://api.github.com/repos/owner/repo")\n',
+                ["network-call:requests.get"],
+            ),
+            (
+                "outbound socket.create_connection call",
+                'import socket\nsocket.create_connection(("github.com", 443))\n',
+                ["network-call:socket.create_connection"],
+            ),
         ):
             with self.subTest(case=label):
                 self.assertEqual(self._remote_or_credential_leaks(bad_snippet), expected)
+
+        for label, legit_snippet in (
+            (
+                "local git rev-parse, merge-base, and diff without develop",
+                "import subprocess\n"
+                "def check_local(tmp_repo, base_sha, head_sha):\n"
+                '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", "HEAD"])\n'
+                '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", base_sha, head_sha])\n'
+                '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", base_sha, head_sha, "--", "README.md"])\n',
+            ),
+            (
+                "local git commit with benign static-key -c config",
+                "import subprocess\n"
+                "def init_repo(tmp_repo, email):\n"
+                '    subprocess.run(["git", "-C", str(tmp_repo), "-c", "user.name=Test", "-c", f"user.email={email}", "commit", "-qm", "init"])\n',
+            ),
+            (
+                "benign urllib.parse, urllib.error, and http.HTTPStatus imports",
+                "from http import HTTPStatus\n"
+                "from urllib.error import HTTPError, URLError\n"
+                "from urllib.parse import quote, urlencode, urlparse\n"
+                'url = urlparse("https://example.invalid/path?" + urlencode({"k": quote("v")}))\n'
+                "status = HTTPStatus.OK\n",
+            ),
+            (
+                "mocked http.client and urllib.request without outbound calls",
+                "import http.client\n"
+                "import urllib.request\n"
+                "from unittest.mock import patch\n"
+                'with patch.object(http.client, "HTTPSConnection"), patch.object(urllib.request, "urlopen"):\n'
+                "    pass\n",
+            ),
+            (
+                "loopback http.client and urllib calls",
+                "import http.client\n"
+                "import urllib.request\n"
+                'http.client.HTTPConnection("127.0.0.1", 8080)\n'
+                'urllib.request.urlopen(f"http://127.0.0.1:{port}/health")\n',
+            ),
+        ):
+            with self.subTest(legit_case=label):
+                self.assertEqual(self._remote_or_credential_leaks(legit_snippet), [])
 
         test_dir = pathlib.Path(__file__).resolve().parent
         for test_file in sorted(test_dir.glob("test_*.py")):
@@ -599,7 +843,7 @@ jobs:
                 self.assertEqual(
                     self._remote_or_credential_leaks(test_file.read_text(encoding="utf-8")),
                     [],
-                    f"{test_file.name} must not perform remote git queries, freeze files against develop, or copy HTTP config into process args",
+                    f"{test_file.name} must not perform remote git queries, freeze files against develop, make outbound network calls, or copy HTTP config into process args",
                 )
 
         postmerge_tree = ast.parse(pathlib.Path(__file__).resolve().read_text(encoding="utf-8"))
