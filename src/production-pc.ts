@@ -3,6 +3,7 @@
 import type { Database } from "bun:sqlite";
 import { actionsRunUrl } from "./ci";
 import { checks } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import { type API, github } from "./github";
 import { refusedJobs } from "./pc-ci";
 import { productionRequest } from "./pc-queue";
@@ -34,8 +35,8 @@ async function pushRuns(api: API, sha: string, branch: string) {
         run.event === "push" &&
         run.head_repository?.full_name === fullName(repo) &&
         run.head_repository.private === true &&
-        run.actor?.login === "franprince" &&
-        run.triggering_actor?.login === "franprince" &&
+        run.actor?.login === GITHUB_OWNER &&
+        run.triggering_actor?.login === GITHUB_OWNER &&
         positive(run.id) &&
         positive(run.run_attempt) &&
         run.status === "completed",

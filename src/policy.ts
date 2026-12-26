@@ -1,9 +1,18 @@
 import type { Database } from "bun:sqlite";
-import { postStitchContext, stitchWorkspaceUrl } from "./stitch";
+import { GITHUB_OWNER } from "./config";
+import { WrongProject } from "./loop-api";
+import {
+  DEFAULT_STITCH_BACKOFF_MS,
+  postStitchContext,
+  recordStitchBackoff,
+  recordStitchLimit,
+  stitchBackoffUntil,
+  stitchWorkspaceUrl,
+} from "./stitch";
 
 function policy(repo: string) {
   return [
-    "# Integración de Stitch Loop · franprince/" + repo,
+    `# Integración de Stitch Loop · ${GITHUB_OWNER}/${repo}`,
     "",
     "Usá develop como rama de partida y destino de todos los fixes y features. Creá las propuestas en ramas stitch/ del mismo repositorio y abrí los PRs contra develop. Reservá main para releases creadas desde develop por el orquestador. No hagas merges directos ni despliegues.",
     "",
@@ -11,6 +20,18 @@ function policy(repo: string) {
     "",
     "En un lote individual el orquestador puede agregar correcciones al PR original, pedir CI con la etiqueta stitch-ci e integrar ese PR en develop. Dejá esa etiqueta al orquestador. Un PR cerrado también puede haberse integrado en otro PR. Antes de proponer un seguimiento, comprobá el PR y el contenido de develop. Un merge en develop todavía no confirma la publicación en producción.",
   ].join("\n");
+}
+
+export interface SyncPoliciesOptions {
+  db: Database;
+  repos: readonly string[];
+  configuredWorkspace: (repo: string) => string;
+  importedWorkspace: (repo: string) => string;
+  verifyImportedWritable: (repo: string, workspace: string) => Promise<boolean>;
+  token: string;
+  stopped: (repo: string) => boolean;
+  request?: typeof fetch;
+  now?: number;
 }
 
 // Queue the policy for explicit per-repository workspaces. Never resend an
@@ -21,29 +42,47 @@ export async function notifyPolicy(
   workspace: string,
   token: string,
   request: typeof fetch = fetch,
+  now?: number,
+  verifyWritable?: () => Promise<boolean>,
+  canSend?: () => boolean,
 ) {
   if (!workspace || !token) return "pending";
+  if (stitchBackoffUntil(db, now ?? Date.now()) > 0) return "pending";
+  if (canSend && !canSend()) return "pending";
   const root = stitchWorkspaceUrl(workspace);
   db.run(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
-  const key = [repo, workspace, 3];
+  const key: [string, string, number] = [repo, workspace, 3];
+  const existing = db
+    .query<{ state: string }, [string, string, number]>(
+      "SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?",
+    )
+    .get(...key);
+  if (existing) return existing.state;
+  if (verifyWritable && !(await verifyWritable())) return "pending";
+  if (stitchBackoffUntil(db, now ?? Date.now()) > 0) return "pending";
+  if (canSend && !canSend()) return "pending";
   if (!db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key).changes)
     return (
       db
         .query("SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?")
         .get(...key) as { state: string }
     ).state;
-  const { state } = await postStitchContext(
+  const { state, status, retryAfterMs } = await postStitchContext(
     root,
     token,
     {
-      description: "Política de integración para franprince/" + repo,
-      annotations: { repository: "franprince/" + repo },
+      description: `Política de integración para ${GITHUB_OWNER}/${repo}`,
+      annotations: { repository: `${GITHUB_OWNER}/${repo}` },
       data: policy(repo),
     },
     request,
+    now,
   );
+  if (status === 429) {
+    recordStitchBackoff(db, now ?? Date.now(), retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
+  }
   if (state === "retry")
     db.run("DELETE FROM policies WHERE repo=? AND workspace=? AND version=?", key);
   else
@@ -52,4 +91,42 @@ export async function notifyPolicy(
       ...key,
     ]);
   return state;
+}
+
+export async function syncPolicies(options: SyncPoliciesOptions) {
+  const {
+    db,
+    repos,
+    configuredWorkspace,
+    importedWorkspace,
+    verifyImportedWritable,
+    token,
+    stopped,
+    request = fetch,
+    now,
+  } = options;
+  for (const r of repos) {
+    if (stitchBackoffUntil(db, now ?? Date.now()) > 0) break;
+    if (stopped(r)) continue;
+    const configured = configuredWorkspace(r);
+    const ws = configured || importedWorkspace(r);
+    if (!ws) continue;
+    try {
+      await notifyPolicy(
+        db,
+        r,
+        ws,
+        token,
+        request,
+        now,
+        configured ? undefined : () => verifyImportedWritable(r, ws),
+        () =>
+          !stopped(r) && (configured ? configuredWorkspace(r) === ws : importedWorkspace(r) === ws),
+      );
+    } catch (err) {
+      if (recordStitchLimit(db, err, now)) break;
+      if (err instanceof WrongProject) continue;
+      console.warn("Stitch policy", r, err instanceof Error ? err.message : "unknown");
+    }
+  }
 }

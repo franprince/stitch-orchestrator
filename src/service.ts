@@ -3,11 +3,13 @@ import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
 import { ServiceLifecycle } from "./lifecycle";
+import { ownRepo, WrongProject } from "./loop-api";
 import { LoopApps } from "./loop-apps";
+import { wireLoopCoordination } from "./loop-targets";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
-import { notifyPolicy } from "./policy";
+import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
@@ -74,6 +76,7 @@ if (cmd === "refresh-release") {
       owner: process.env.DASHBOARD_OWNER_ID || "",
     }),
     batches,
+    { bindWorker: false },
   );
   const configured = Boolean(
     process.env.GITHUB_TOKEN &&
@@ -84,10 +87,10 @@ if (cmd === "refresh-release") {
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
+  const canRefreshGitHub = Boolean(process.env.GITHUB_TOKEN && panel.login.ready);
   if (token && panel.login.ready) {
     const apps = new LoopApps(worker.q.db, enabled, workspace, stopped, token);
-    panel.loopApps = apps;
-    panel.loops = new Loops(
+    const loops = new Loops(
       worker.q.db,
       apps.repos,
       apps.api,
@@ -114,8 +117,22 @@ if (cmd === "refresh-release") {
         },
       },
     );
-    worker.loopAdmission = (r, num, sha, base) => panel.loops!.allowsReview(r, num, sha, base);
-    panel.loops.poll();
+    wireLoopCoordination({
+      worker,
+      dashboard: panel,
+      loops,
+      loopApps: apps,
+      stopped,
+      refreshGitHub: canRefreshGitHub,
+    });
+    loops.poll();
+  } else {
+    wireLoopCoordination({
+      worker,
+      dashboard: panel,
+      stopped,
+      refreshGitHub: false,
+    });
   }
   const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
   const dependenciesTask = lifecycle.schedule({
@@ -217,24 +234,50 @@ if (cmd === "refresh-release") {
       }
     },
   });
+  const resolvedWorkspace = (repo: string) =>
+    workspace(repo) || panel.loopApps?.workspaceFor(repo) || "";
   initFeedbackTable(worker.q.db);
   const feedbackTask = lifecycle.schedule({
     name: "feedback",
     intervalMs: 300_000,
     run: async () => {
-      await sweepFeedback(worker.q.db, enabled, workspace, token, {
+      const policyRepos = [...new Set([...enabled, ...(panel.loopApps?.repos ?? [])])].filter(
+        (r) => r !== ownRepo,
+      );
+      await syncPolicies({
+        db: worker.q.db,
+        repos: policyRepos,
+        configuredWorkspace: workspace,
+        importedWorkspace: (r) => panel.loopApps?.workspaceFor(r) || "",
+        verifyImportedWritable: async (r, ws) =>
+          !!panel.loopApps && (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop",
+        token,
+        stopped: (r) => lifecycle.isStopping || stopped(r),
+      });
+      if (lifecycle.isStopping) return;
+      await sweepFeedback(worker.q.db, enabled, resolvedWorkspace, token, {
         request: fetch,
         stopped: (r) => lifecycle.isStopping || stopped(r),
+        verifyWritable: async (r, ws) => {
+          if (workspace(r)) return workspace(r) === ws;
+          if (!panel.loopApps || panel.loopApps.workspaceFor(r) !== ws) return false;
+          try {
+            return (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop";
+          } catch (err) {
+            if (err instanceof WrongProject) return false;
+            throw err;
+          }
+        },
       });
     },
   });
   if (process.env.GITHUB_TOKEN && additions.length) void onboardTask.start();
   if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length))
     void reconcileTask.start();
-  if (process.env.GITHUB_TOKEN && token && enabled.length) void feedbackTask.start();
+  if (process.env.GITHUB_TOKEN && token && (enabled.length || panel.loopApps))
+    void feedbackTask.start();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
-    if (panel.loops) panel.loops.refreshGitHub = () => panel.metrics.refresh(panel.scopes, stopped);
     void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
     void lifecycle.track(releases.loadHistory(releaseRepos));
   }

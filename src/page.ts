@@ -267,10 +267,11 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
   <div class="dialog-body">
   <h3>Actividad por proyecto</h3>
+  <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker. Para importar una app, elegí un repositorio de esa cuenta. La dirección del perfil por sí sola no identifica un repositorio.</p>
   <p><strong>Actualizar panel</strong> renueva los datos de los proyectos y los lotes. Para ver cambios en la interfaz, como íconos nuevos, recargá la pestaña del navegador.</p>
   <p>Con el despliegue automático activo, los cambios exclusivos del panel se publican tras verificar el merge a <code>develop</code>. Si falla el despliegue, se restaura la versión anterior. Los lotes siguen en curso y la sesión depende del worker, que se actualiza manualmente.</p>
   <p>En <strong>Resumen</strong>, elegí un proyecto para ver sus PRs abiertos o un contador para ir a esa cola. La búsqueda, los filtros y la página del mapa solo afectan la lista inferior. <strong>Global</strong> abre los límites compartidos de tareas, lotes y revisiones.</p>
-  <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si GitHub omite datos de <code>develop</code>, el worker puede comprobar archivos idénticos o reconstruir un parche de texto a partir de versiones verificadas. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones compatibles en un mismo grupo por proyecto. Si vence la revisión del lote, puede retomar cada PR por separado. Para cambios protegidos puede pedir una versión acotada. Si Stitch responde sin cambiar el commit y persiste un problema de regresión o de archivos protegidos, puede pedir una sola aclaración por tarea tras 15 minutos. Tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización en esa tarea. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección.</p>
+  <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si GitHub omite datos de <code>develop</code>, el worker puede comprobar archivos idénticos o reconstruir un parche de texto a partir de versiones verificadas. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones compatibles en un mismo grupo por proyecto. Si vence la revisión del lote, puede retomar cada PR por separado. Para cambios protegidos puede pedir una versión acotada. Si Stitch responde sin cambiar el commit y persiste un problema de regresión o de archivos protegidos, puede pedir una sola aclaración por tarea tras 15 minutos. Tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización en esa tarea. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección. Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora). Pausa los sondeos, inicios, políticas y envíos de feedback. Si Stitch limita el descarte de una sugerencia, solo espera esa sugerencia. El plazo se conserva tras un reinicio y la consulta al modelo sigue vigente. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos. Las políticas y el feedback solo se escriben en workspaces configurados o en workspaces importados cuya rama base se confirma como <code>develop</code> antes de cada envío. Las aprobaciones de Loop persisten 15 minutos ante reinicios.</p>
   <p><strong>Post-merge</strong> muestra el resultado de los checks de la rama publicada y dónde se ejecutaron. Abrí el detalle para ver el commit, los jobs en GitHub o en la PC y el intento original. «Sin ejecutar» indica que el job todavía no tuvo un runner o no llegó a arrancar.</p>
   <p>En <strong>Revisión y CI</strong> podés abrir el lote en curso. El CI en la PC libera el turno global y espera resultados para el mismo commit. <strong>Última publicación</strong> abre la release o el estado del despliegue directo en Dokploy.</p>
   <p>El contador <strong>con acciones de lote</strong> reúne PRs de varias colas. Por ejemplo, un PR elegible puede tener conflictos y uno bloqueado puede esperar un reintento automático. Abrí el contador para revisar cuáles admiten acciones.</p>
@@ -329,6 +330,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
 </dialog>`;
 
 export function dashboardPage(data: DashboardSnapshot, nonce: string, preview = false) {
+  // Older workers omit the tenant fields until their first coordinated rollout.
+  const owner = data.githubOwner ?? "franprince";
+  if (typeof owner !== "string" || !/^[a-zA-Z0-9-]{1,39}$/.test(owner))
+    throw Error("Invalid dashboard owner");
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
   return frame(
     "Panel",
@@ -344,7 +349,7 @@ export function dashboardPage(data: DashboardSnapshot, nonce: string, preview = 
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
-          <strong>franprince</strong>
+          <strong>${owner}</strong>
           <button type="button" id="account-service" aria-haspopup="dialog">${icon("pulse")}Estado del servicio</button>
           <a href="/">${icon("pulse")}<span>Salud pública</span>${icon("external")}</a>
           <form action="/dashboard/logout" method="post">${csrf}<button>${icon("logout")}Salir</button></form>
