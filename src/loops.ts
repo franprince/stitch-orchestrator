@@ -11,6 +11,7 @@ import {
   type LoopTask,
   Refused,
   type Solution,
+  StitchContractError,
   terminal,
   WrongProject,
 } from "./loop-api";
@@ -27,6 +28,7 @@ import { reviewSlots } from "./loop-effects";
 import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
+import { DEFAULT_STITCH_BACKOFF_MS, recordStitchLimit, stitchBackoffUntil } from "./stitch";
 import type { Batch } from "./worker";
 
 type DismissalError = {
@@ -115,6 +117,8 @@ export class Loops {
   private dismissalErrors = new Map<string, Map<string, DismissalError>>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
+  private stopping = false;
+  private pollTimer?: ReturnType<typeof setTimeout>;
   private lastManualSync = 0;
   private manualRevision = 0;
   private syncCycle = 0;
@@ -139,6 +143,7 @@ export class Loops {
     private batches?: (repos: string[]) => Batch[],
     private automation?: LoopAutomation,
   ) {
+    api.bindBackoff?.(db);
     this.budget = loopBudget(db);
     if (automation?.cycle) this.cycle = new LoopCycle(db, automation.cycle);
     if (automation) this.decisions = new LoopDecisions(db, automation);
@@ -189,10 +194,7 @@ export class Loops {
   }
 
   private retryAt(now = Date.now()) {
-    const until =
-      this.db.query<{ until: number }, []>("SELECT until FROM loop_backoff WHERE id=1").get()
-        ?.until ?? 0;
-    return until > now ? until : 0;
+    return stitchBackoffUntil(this.db, now);
   }
   private unseen() {
     return this.activeOrdersStmt
@@ -578,6 +580,7 @@ export class Loops {
       automation: this.modes(),
       credit: this.budget.usage(now),
       stitchRetryAt: this.retryAt(now),
+      claudeRetryAt: this.budget.routineRetryAt(undefined, now),
     };
   }
 
@@ -775,6 +778,7 @@ export class Loops {
       githubRetryAt(),
       credit.used,
       this.retryAt(now),
+      this.budget.routineRetryAt(undefined, now),
       this.decisions?.retryCooldownKey(now) ?? "",
       repoState,
     ].join("|");
@@ -1024,6 +1028,7 @@ export class Loops {
   }
 
   syncProjects(imported = false) {
+    if (this.stopping) return;
     if (this.refreshGitHub && !this.githubSyncing)
       this.githubSyncing = this.refreshGitHub()
         .catch(() => {
@@ -1039,6 +1044,7 @@ export class Loops {
     this.repoGeneration.set(repo, (this.repoGeneration.get(repo) ?? 0) + 1);
     this.boards.delete(repo);
     this.dismissalErrors.delete(repo);
+    this.decisions?.clearDismissalRetries(repo);
     this.db.run("UPDATE loop_orders SET state='CANCELLED' WHERE repo=? AND state='PENDING'", [
       repo,
     ]);
@@ -1047,7 +1053,7 @@ export class Loops {
   }
 
   private async sync(repo: string) {
-    if (this.stopped(repo) || !this.repos.includes(repo)) return;
+    if (this.stopped(repo) || !this.repos.includes(repo) || this.retryAt()) return;
     const generation = this.repoGeneration.get(repo) ?? 0;
     const current = () =>
       !this.stopped(repo) &&
@@ -1080,8 +1086,11 @@ export class Loops {
       const repoDismissalErrors = this.dismissalErrors.get(repo);
       if (repoDismissalErrors) {
         const activeInsights = new Set(board.solutions.flatMap((s) => s.insights));
+        const now = Date.now();
         for (const [insight, err] of repoDismissalErrors) {
-          if (err.state === "RETRY" || !activeInsights.has(insight))
+          const coolingDown =
+            (this.decisions?.dismissalRetryAt(board.workspace, insight) ?? 0) > now;
+          if ((err.state === "RETRY" && !coolingDown) || !activeInsights.has(insight))
             repoDismissalErrors.delete(insight);
         }
         if (!repoDismissalErrors.size) this.dismissalErrors.delete(repo);
@@ -1101,10 +1110,21 @@ export class Loops {
           `goals=${board.goals.length} waiting=${board.waiting?.length ?? 0} solutions=${board.solutions.length} tasks=${board.tasks.length}`,
         );
     } catch (err) {
+      recordStitchLimit(this.db, err);
       if (!current()) return;
       if (!previous?.error) {
         const status = err instanceof Error && /^Stitch (\d{3})$/.exec(err.message);
-        console.warn("Stitch Loop sync failed", repo, status ? status[1] : "unknown");
+        const reason =
+          err instanceof Refused && err.status
+            ? "status=" + err.status
+            : err instanceof StitchContractError
+              ? "contract=" + err.code
+              : err instanceof WrongProject
+                ? "wrong_project"
+                : status
+                  ? "status=" + status[1]
+                  : "unknown";
+        console.warn("Stitch Loop sync failed", repo, reason);
       }
       this.syncRevision++;
       this.boards.set(repo, {
@@ -1129,9 +1149,16 @@ export class Loops {
   }
 
   private async run() {
+    if (this.retryAt()) return;
     // Isolate this poll from the worker's CI and release timers.
     const cap = Math.max(1, Math.min(4, Math.floor(this.syncConcurrency) || 1));
-    await mapWithConcurrency([...this.repos], cap, (repo) => this.sync(repo));
+    await mapWithConcurrency(
+      [...this.repos],
+      cap,
+      (repo) => this.sync(repo),
+      () => Boolean(this.retryAt()),
+    );
+    if (this.retryAt()) return;
     const snap = this.snapshot();
     let active = snap.active;
     let first = true;
@@ -1146,12 +1173,14 @@ export class Loops {
       let valid: boolean;
       try {
         valid = await this.api.check(repo, board, item);
-      } catch {
+      } catch (err) {
+        if (recordStitchLimit(this.db, err)) return;
         // No POST was attempted. Leave manual work queued for the next poll.
         if (this.boards.get(repo) === snapshot)
           snapshot.error = "No se pudo verificar la solución.";
         continue;
       }
+      if (this.retryAt()) return;
       if (this.shouldSkipRepo(repo, snapshot)) continue;
       if (!valid) {
         this.move(order, "SKIPPED");
@@ -1274,7 +1303,7 @@ export class Loops {
       if (refused && err.status === 429) {
         this.db
           .transaction(() => {
-            this.db.run("INSERT OR REPLACE INTO loop_backoff VALUES(1,?)", [Date.now() + 300000]);
+            recordStitchLimit(this.db, err);
             if (automatic)
               this.db.run(
                 "DELETE FROM loop_orders WHERE workspace=? AND assessment=? AND state='UNKNOWN'",
@@ -1418,7 +1447,8 @@ export class Loops {
               verifyGoals(),
             ]);
             if (!optionsOk || !goalsOk) continue;
-          } catch {
+          } catch (err) {
+            if (recordStitchLimit(this.db, err)) return;
             if (this.boards.get(repo) === snapshot)
               snapshot.error = "No se pudo verificar la solución.";
             continue;
@@ -1462,7 +1492,8 @@ export class Loops {
         started.push(item);
         startsByRepo.set(repo, started);
         if (await this.submit(repo, snapshot, item, true)) active++;
-      } catch {
+      } catch (err) {
+        if (recordStitchLimit(this.db, err)) return;
         if (this.boards.get(repo) === snapshot)
           snapshot.error = "No se pudo verificar la solución.";
       }
@@ -1513,6 +1544,7 @@ export class Loops {
     if (!goalsOk || !optionsOk || !current()) return;
     for (const insight of first.insights) {
       if (!current()) return;
+      if ((this.decisions?.dismissalRetryAt(board.workspace, insight) ?? 0) > Date.now()) continue;
       if (
         !this.decisions!.claimDismissal(
           repo,
@@ -1525,7 +1557,7 @@ export class Loops {
       )
         continue;
       try {
-        await this.api.dismiss(repo, board, insight, plan.reason);
+        await this.api.dismiss(repo, board, insight, plan.reason, "suggestion");
         this.decisions!.finishDismissal(board.workspace, insight, "SENT");
         this.dismissalErrors.get(repo)?.delete(insight);
         board.solutions = board.solutions.filter((s) => !s.insights.includes(insight));
@@ -1533,7 +1565,9 @@ export class Loops {
         let state: DismissalError["state"];
         let message: string;
         if (err instanceof Refused && err.status === 429) {
-          this.decisions!.finishDismissal(board.workspace, insight, "RETRY");
+          const retryAt =
+            (err.receivedAt ?? Date.now()) + (err.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
+          this.decisions!.finishDismissal(board.workspace, insight, "RETRY", retryAt);
           state = "RETRY";
           message = "Stitch limitó los pedidos. Se volverá a verificar el descarte.";
         } else if (err instanceof Refused) {
@@ -1564,6 +1598,7 @@ export class Loops {
   }
 
   tick() {
+    if (this.stopping) return this.running ?? Promise.resolve();
     if (!this.running)
       this.running = this.run().finally(() => {
         this.running = undefined;
@@ -1572,15 +1607,31 @@ export class Loops {
     return this.running;
   }
 
+  private clearPollTimer() {
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  async stop() {
+    this.stopping = true;
+    this.clearPollTimer();
+    await Promise.allSettled([this.running, this.githubSyncing]);
+  }
+
   poll() {
-    let timer: ReturnType<typeof setTimeout>;
+    if (this.stopping) return;
     let again = false;
     const cycle = async () => {
+      if (this.stopping) return;
+      this.clearPollTimer();
       try {
         await this.tick();
       } catch {
         console.warn("Stitch Loop sync failed");
       }
+      if (this.stopping) return;
       const view = this.snapshot();
       console.log(
         "Loop inventory",
@@ -1597,15 +1648,13 @@ export class Loops {
               p.solutions.length ||
               p.tasks.some((t) => t.state === "PENDING" || (t.problem && t.pr))),
         );
-      timer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
+      this.pollTimer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
       again = false;
     };
     this.wake = () => {
+      if (this.stopping) return;
       if (this.running) again = true;
-      else {
-        clearTimeout(timer);
-        void cycle();
-      }
+      else void cycle();
     };
     void cycle();
   }

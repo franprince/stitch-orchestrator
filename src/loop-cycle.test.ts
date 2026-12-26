@@ -307,6 +307,7 @@ function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "ap
   const s = fixture();
   s.loops.saveLimit(2, 0, 0);
   s.cycle.env = {
+    ENABLED_REPOS: repo,
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "token",
   };
@@ -747,6 +748,7 @@ test("a lost assessment cannot hide a later retry or cause another send after re
   await s.boot().tick();
   expect(s.events).toEqual(["lost", "refused"]);
   s.db.run("UPDATE loop_effects SET created=0 WHERE kind='assess'");
+  s.db.run("UPDATE loop_backoff SET until=0");
   await s.boot().tick();
   expect(s.events).toEqual(["lost", "refused", "refused"]);
 });
@@ -937,6 +939,7 @@ test("an explicit archive refusal waits and then retries before dismissal and ge
   await s.boot().tick();
   expect(s.events).toEqual(["loop_review", "close", "limited"]);
   s.db.run("UPDATE loop_effects SET created=0 WHERE kind='archive'");
+  s.db.run("UPDATE loop_backoff SET until=0");
   await s.boot().tick();
   expect(s.events.slice(-2)).toEqual(["archive", "dismiss"]);
 });
@@ -1183,6 +1186,7 @@ test("only an explicit trigger refusal can be retried after cooldown, even if an
     await s.boot().tick();
     expect(s.events).toHaveLength(1);
     s.db.run("UPDATE loop_effects SET created=created-310000");
+    s.db.run("UPDATE loop_provider_cooldown SET until=until-310000");
     await s.boot().tick();
     expect(s.events).toHaveLength(expected);
     expect(s.events.every((url) => url.endsWith("/trig_scoped/fire"))).toBeTrue();
@@ -2138,6 +2142,7 @@ test("subscription selection shares hourly review limits, retries a refusal and 
   await s.boot().tick();
   await s.boot().tick();
   expect(s.events).toEqual(["trigger"]);
+  s.db.run("UPDATE loop_provider_cooldown SET until=0");
   s.db.run("UPDATE loop_effects SET created=0");
   await s.boot().tick();
   s.db.run("UPDATE loop_effects SET created=0");
@@ -2284,7 +2289,7 @@ test("Codex claims respect pauses, current PR, exact patch, current task and con
   file.patch = patch;
   s.task.assessment = "another";
   await s.boot().tick();
-  expect(s.events).toHaveLength(2);
+  expect(s.events).toHaveLength(1);
   const job = await s.take();
   expect(job).toBeTruthy();
   expect(await s.take()).toBeNull();
@@ -2334,9 +2339,9 @@ test("a Codex approval covers scope once but never gives an independent opinion 
     });
   expect(await check("scope")).toMatchObject({ codex: true, vote: { verdict: "approve" } });
   expect(s.events).toHaveLength(1);
-  expect((await check("opinion")).vote).toBeUndefined();
+  expect(await check("opinion")).toMatchObject({ queued: true });
   expect(await s.take()).toBeNull();
-  expect(s.events).toHaveLength(2);
+  expect(s.events).toHaveLength(1);
 });
 
 test("a limited scope review can use Codex but cannot close a PR", async () => {
@@ -3605,4 +3610,38 @@ test("a confirmed terminal repair response without a commit gets one clarificati
     expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
     expect(s.pr.state).toBe("open");
   }
+});
+
+test("the subscription wait survives restart and new evidence without replaying a trigger", async () => {
+  const s = reviewFixture();
+  const accepted = s.cycle.request;
+  s.cycle.request = (async (_url: string) => {
+    s.events.push("limited");
+    return Response.json({ error: { message: "You've hit your 5-hour limit" } }, { status: 429 });
+  }) as typeof fetch;
+  await s.loops.tick();
+  const until = s.loops.view().claudeRetryAt!;
+  expect(until).toBeGreaterThan(Date.now() + 4 * 3600_000);
+  s.cycle.request = accepted;
+  s.cycle.env!.SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID = "trig_other";
+  s.pr.base.sha = "c".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toEqual(["limited"]);
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  s.db.run("UPDATE loop_effects SET created=created-310000");
+  await s.boot().tick();
+  const offer = new LoopEffects(s.db).latest(repo, "routine-review", repo + "/8");
+  expect(offer?.attempts).toBe(1);
+  expect(offer?.created).toBeGreaterThan(Date.now() - 300_000);
+  expect(s.events).toEqual(["limited"]);
+  s.db.run("UPDATE loop_effects SET created=0");
+  s.db.run("UPDATE loop_provider_cooldown SET until=0");
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+  expect(s.body()?.branch).toBeTruthy();
+  loopBudget(s.db).limitRoutine(undefined, until);
+  s.sign("verified", s.pr.base.sha);
+  await s.boot().tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.loops.capacity().credit.used).toBe(0);
 });
