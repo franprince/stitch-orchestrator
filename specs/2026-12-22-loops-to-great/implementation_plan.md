@@ -101,3 +101,7 @@ Use the project controls from the dashboard follow-up inside the existing LoopEf
 ## Loop providers by role
 
 Use the existing LoopEffects transaction and Codex queue. Validate proposals before pickup, strip selection/task text on claim, validate the first answer, then recheck live inputs before acting. Test paused projects, bad answers, both directions of provider changes and quota isolation.
+
+## Recovery from stalled reviews
+
+Pin the handoff to the current revision using a separate durable PC receipt. Handle late replies before transferring. Prioritize CI completion and manual refreshes through the normal Loop scheduler without erasing earlier requests.

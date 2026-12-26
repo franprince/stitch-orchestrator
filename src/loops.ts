@@ -330,6 +330,12 @@ export class Loops {
   routineEnabled(repo: string) {
     return !!this.cycle && usesReviewRoutine(repo, this.automation?.cycle?.env ?? {});
   }
+  recheck(repo: string, num: number, sha: string) {
+    const project = this.dashboardPRs(repo);
+    if (!this.cycle || !project?.linked.has(num) || project.wait) return false;
+    this.cycle.recheck(repo, num, sha);
+    return true;
+  }
   pendingReview(repo: string, num: number, sha: string) {
     const board = this.boards.get(repo)?.board;
     if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
@@ -339,8 +345,13 @@ export class Loops {
     const fallback = this.cycle.codexState(repo, num, sha);
     if (fallback) return fallback;
     if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
-    const reason = task && this.cycle.held(repo, task.id, sha);
-    return reason ? { reason } : ("routine" as const);
+    const hold = task && this.cycle.held(repo, task.id, sha);
+    if (hold?.progress && task?.state === "COMPLETED")
+      return {
+        progress: true,
+        reason: "Stitch confirmó la tarea. Se volverán a verificar el commit y el CI.",
+      };
+    return hold ?? ("routine" as const);
   }
 
   automaticPRs(repo: string, now = Date.now()) {
