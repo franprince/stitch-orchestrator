@@ -876,3 +876,63 @@ test("refresh and pre-merge preserve higher-priority blocks when secondary paral
     expect(latest.retryAt).toBeUndefined();
   }
 });
+
+test("reconcile blocks with write_unconfirmed without retries when main changed and secondary parallel reads fail with 502", async () => {
+  // 1. op="pull": main moved while openReleases (pulls?...) fails with 502 -> write_unconfirmed, no retries
+  {
+    const s = fixture();
+    s.control.lost = "pulls";
+    await s.tick(0);
+    expect(s.latest().write?.op).toBe("pull");
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path.startsWith("pulls?")) throw new GitHubError(502, "GET", path);
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "write_unconfirmed" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+    expect(s.writes.filter((w) => w === "pulls")).toHaveLength(1);
+  }
+
+  // 2. op="refresh": main moved while pulls/<pr> fails with 502 -> write_unconfirmed, no retries
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.lost = "merges";
+    await s.tick(2);
+    expect(s.latest().write?.op).toBe("refresh");
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "pulls/353") throw new GitHubError(502, "GET", path);
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 3 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "write_unconfirmed" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+    expect(s.writes.filter((w) => w === "merges")).toHaveLength(1);
+  }
+
+  // 3. op="ref": main moved while branches/develop fails with 502 -> write_unconfirmed, no retries
+  {
+    const s = fixture();
+    s.control.lost = "git/refs";
+    await s.tick(0);
+    expect(s.latest().write?.op).toBe("ref");
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "branches/develop") throw new GitHubError(502, "GET", path);
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "write_unconfirmed" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+    expect(s.writes.filter((w) => w === "git/refs")).toHaveLength(1);
+  }
+});

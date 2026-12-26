@@ -124,6 +124,19 @@ export function applyRefresh(x: Release, sha: string) {
 
 const defaultConcurrency = 4;
 
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+const settle = <T>(fn: () => Promise<T>): Promise<Settled<T>> =>
+  Promise.resolve()
+    .then(fn)
+    .then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error }),
+    );
+const unwrap = <T>(result: Settled<T>): T => {
+  if (!result.ok) throw result.error;
+  return result.value;
+};
+
 // Resolve only positive evidence. A missing ref, PR or merge can still be
 // an in-flight request. A restart must never turn it into a second write.
 export async function reconcile(x: Release, api: API, concurrency = defaultConcurrency) {
@@ -140,30 +153,35 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
   }
   const branch = releaseBranch(x);
   if (w.op === "refresh") {
-    const [branchRes, mainRes, pullRes] = await runWithConcurrency(concurrency, [
-      () => api("branches/" + branch),
-      () => api("branches/main"),
-      () => (x.pr ? api("pulls/" + x.pr) : Promise.resolve(undefined)),
+    const [branchResult, mainResult, pullResult] = await runWithConcurrency(concurrency, [
+      () => settle(() => api("branches/" + branch)),
+      () => settle(() => api("branches/main")),
+      () => settle(() => (x.pr ? api("pulls/" + x.pr) : Promise.resolve(undefined))),
     ]);
-    const tip = branchRes.commit.sha;
-    if (!validSha(tip) || mainRes.commit.sha !== x.main) return;
+    const tip = unwrap(branchResult).commit.sha;
+    if (!validSha(tip) || unwrap(mainResult).commit.sha !== x.main) return;
     if (!w.target || !x.sha || tip === x.sha) return;
     if (tip !== w.target) {
       const commit = await api("commits/" + tip);
       if (commit.sha !== tip || !mergeOf(commit, x.sha, w.target)) return;
     } else if (!(await forward(api, x.sha, tip))) return;
-    if (!openCandidate({ ...x, sha: tip }, pullRes)) return;
+    if (!openCandidate({ ...x, sha: tip }, unwrap(pullResult))) return;
     applyRefresh(x, tip);
     return "checking";
   }
   if (w.op === "ref" || w.op === "sync") {
-    const [branchRes, mainRes, devRes] = await runWithConcurrency(concurrency, [
-      () => api("branches/" + branch),
-      () => api("branches/main"),
-      () => api("branches/develop"),
+    const [branchResult, mainResult, devResult] = await runWithConcurrency(concurrency, [
+      () => settle(() => api("branches/" + branch)),
+      () => settle(() => api("branches/main")),
+      () => settle(() => api("branches/develop")),
     ]);
-    const tip = branchRes.commit.sha;
-    if (!validSha(tip) || mainRes.commit.sha !== x.main || devRes.commit.sha !== x.dev) return;
+    const tip = unwrap(branchResult).commit.sha;
+    if (
+      !validSha(tip) ||
+      unwrap(mainResult).commit.sha !== x.main ||
+      unwrap(devResult).commit.sha !== x.dev
+    )
+      return;
     if (w.op === "ref") {
       if (tip !== x.dev) return;
       x.sha = tip;
@@ -177,23 +195,23 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
     delete x.write;
     return "creating";
   }
-  const [branchRes, mainRes, devRes, open] = await runWithConcurrency(concurrency, [
-    () => api("branches/" + branch),
-    () => api("branches/main"),
-    () => api("branches/develop"),
-    () => (w.body ? openReleases(api, x.repo) : Promise.resolve(undefined)),
+  const [branchResult, mainResult, devResult, openResult] = await runWithConcurrency(concurrency, [
+    () => settle(() => api("branches/" + branch)),
+    () => settle(() => api("branches/main")),
+    () => settle(() => api("branches/develop")),
+    () => settle(() => (w.body ? openReleases(api, x.repo) : Promise.resolve(undefined))),
   ]);
-  const tip = branchRes.commit.sha;
+  const tip = unwrap(branchResult).commit.sha;
   if (
     !validSha(tip) ||
-    mainRes.commit.sha !== x.main ||
-    devRes.commit.sha !== x.dev ||
+    unwrap(mainResult).commit.sha !== x.main ||
+    unwrap(devResult).commit.sha !== x.dev ||
     tip !== x.sha ||
-    !w.body ||
-    !open ||
-    open.length !== 1
+    !w.body
   )
     return;
+  const open = unwrap(openResult) ?? [];
+  if (open.length !== 1) return;
   const pr = open[0].number;
   if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;
   const p = await api("pulls/" + pr);
