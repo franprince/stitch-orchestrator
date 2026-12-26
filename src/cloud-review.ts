@@ -198,6 +198,14 @@ async function advanceJob(
   if (!job.primary) {
     if (job.reviewer === "codex") {
       job.feedback = pre?.feedback ?? (await githubFeedback(ctx.api, item));
+      if (
+        pre?.feedback &&
+        !job.commentId &&
+        job.requestCodex &&
+        job.feedback.verdict === undefined &&
+        !job.feedback.requested
+      )
+        job.feedback = await githubFeedback(ctx.api, item);
       if (job.feedback.requested) throw Error("Cambios solicitados");
       if (job.feedback.verdict === "pending") return;
       if (job.feedback.verdict === undefined) {

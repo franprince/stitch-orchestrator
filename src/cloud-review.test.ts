@@ -1163,7 +1163,7 @@ test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential n
   reset();
   await worker.launch({ repo, base_sha, items });
   expect(inputsReads).toBe(N + 1);
-  expect(calls).toBe(9 * N + 1);
+  expect(calls).toBe(11 * N + 1);
   expect(posts).toHaveLength(N);
   expect(maxPostInFlight).toBeGreaterThan(1);
   expect(maxPostInFlight).toBeLessThanOrEqual(5);
@@ -1356,6 +1356,69 @@ test("ambiguous outbound send failure aborts sibling job waiting in beforeSend r
   expect(s.posts).toHaveLength(0);
   expect(s.current().state).toBe("hold");
   expect(s.current().cloud?.phase).toBe("sending");
+});
+
+test("rechecks Codex feedback before posting a mention when Codex starts or completes during prefetch", async () => {
+  const item1 = {
+    pr: 11,
+    paths: ["src/f11.ts"],
+    head_sha: "11".repeat(20),
+    lines: 2,
+  };
+  const item2 = {
+    pr: 12,
+    paths: ["src/f12.ts"],
+    head_sha: "12".repeat(20),
+    lines: 2,
+  };
+  for (const transition of ["started", "completed"] as const) {
+    const s = sandbox([item1, item2]);
+    const baseApi = s.api;
+    let item1CommentReads = 0;
+    s.worker.client =
+      () =>
+      async (p, m = "GET", body) => {
+        if (m === "GET" && p === "issues/11/comments?per_page=100") {
+          item1CommentReads++;
+          if (item1CommentReads === 1) {
+            // Simulate Codex starting or completing PR #11's review while other PRs are prefetched.
+            s.issues.push(
+              transition === "started"
+                ? summary(item1, {
+                    status: "running",
+                    has_any_findings: null,
+                    has_unresolved_findings: null,
+                  })
+                : summary(item1),
+            );
+            return [];
+          }
+        }
+        return baseApi(p, m, body);
+      };
+
+    await s.start();
+    expect(item1CommentReads).toBe(2);
+    expect(s.posts.map((p) => p.p)).toEqual(["issues/12/comments"]);
+    const batch = s.current();
+    const job1 = batch.cloud?.jobs.find((j) => j.pr === item1.pr);
+    const job2 = batch.cloud?.jobs.find((j) => j.pr === item2.pr);
+    expect(batch.state).toBe("awaiting");
+    expect(job1?.commentId).toBeUndefined();
+    expect(job2?.commentId).toBeNumber();
+    if (transition === "started") {
+      expect(job1?.feedback.verdict).toBe("pending");
+      expect(batch.primaryReviews).toHaveLength(0);
+    } else {
+      expect(job1?.feedback.verdict).toBe("ok");
+      expect(batch.primaryReviews).toHaveLength(1);
+      expect(batch.primaryReviews?.[0]).toMatchObject({
+        pr: item1.pr,
+        reviewer: "codex",
+        verdict: "ok",
+      });
+    }
+  }
 });
 
 test("chunked cloud reads halt remaining chunks on pause and propagate first error in batch order", async () => {
