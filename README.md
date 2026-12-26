@@ -486,7 +486,9 @@ Tanto en la resolución individual como en **Desbloquear en lote**, el panel con
 
 Para Astra también sirve la clave específica del proyecto si falta la global. Las claves habilitan las opciones de cada proveedor. El acceso efectivo depende de la cuenta. La facturación es independiente de las suscripciones y del cupo de sesiones de los lotes. El selector de revisiones del proyecto conserva sus valores.
 
-El servidor necesita Git y permiso de escritura de contenido en la rama del PR. La imagen Docker incluye Git. Se usan árboles y archivos de GitHub identificados por SHA. `git merge-file` combina los cambios compatibles en un directorio temporal. El modelo recibe las rutas, los bloques en conflicto y hasta 12 líneas de contexto por lado. Solo puede proponer reemplazos para esos bloques. Los conflictos de borrado contra edición, rutas renombradas, binarios, archivos en conflicto de más de 128 KiB y comparaciones incompletas quedan para resolución manual.
+El servidor necesita Git y permiso de escritura de contenido en la rama del PR. La imagen Docker incluye Git. Stitch verifica los árboles y archivos de GitHub por SHA. Para archivos editados en ambas ramas, `git merge-file` combina los cambios compatibles en un directorio temporal. Cada versión y el archivo resultante admiten hasta 2 MiB. Las versiones que Git necesita leer (ancestro, PR y `develop`) pueden sumar hasta 12 MiB por propuesta.
+
+El modelo recibe solo las rutas y los bloques en conflicto, con hasta 12 líneas de contexto por lado. Stitch reduce el contexto para que el conjunto en JSON ocupe como máximo 300 000 bytes. Si los bloques completos no entran, se detiene antes de consultar al modelo. Los reemplazos se limitan a 128 KiB por archivo. Los conflictos de borrado contra edición, las rutas renombradas, los binarios, las comparaciones incompletas y los casos que superan esos límites requieren resolución manual.
 
 En `bun run preview`, probá #207 del orquestador o #264 de Spoty. La propuesta y la actualización son simuladas.
 
