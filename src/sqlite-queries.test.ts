@@ -517,6 +517,14 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
   }
   const baselineSnapshot = {
     prRepos,
+    projectSettings: [
+      { repo: "nihongo-renshuu", ci: "auto", workflows: [{ file: "ci.yml", jobs: ["Verify"] }] },
+      {
+        repo: "spoty-stats",
+        ci: "auto",
+        workflows: [{ file: "deployment-persistence.yml", jobs: ["verify"] }],
+      },
+    ],
     rows: baselineInitialPRs.items,
     rowsTotal: baselineInitialPRs.total,
     unmergedTotal: baselineInitialPRs.unmergedTotal,
@@ -548,6 +556,8 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     publish: ["nihongo-renshuu"],
     releaseSettings: releases.policies.view(["nihongo-renshuu"]),
     releases: baselineReleases,
+    githubOwner: "franprince",
+    repoSlugs: { "brave-video-downloader": "video-downloader-plugin" },
     dependabot: { active: [], recent: [], deferredRepos: [] },
     apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
@@ -780,7 +790,7 @@ test("repo-filtered batch queries handle empty lists, deduplicate repos, and pre
   // Each query bound only the 2 deduplicated repos and used SQLite expression indexes.
   expect(executed).toHaveLength(3);
   const expectedIndexes = [
-    "idx_batches_repo_started",
+    "idx_batches_repo (",
     "idx_batches_repo_state",
     "idx_batches_repo_state",
   ];
@@ -1892,7 +1902,7 @@ test("EXPLAIN QUERY PLAN confirms openPullRows and listForPRs use indexes withou
     10,
     20,
   );
-  expect(listPrsPlan.join(" ")).toMatch(/SEARCH b USING INDEX idx_batches_repo_(started|state)/);
+  expect(listPrsPlan.join(" ")).toMatch(/SEARCH b USING INDEX idx_batches_repo \(/);
   expect(listPrsPlan.join(" ")).not.toContain("SCAN batches");
   expect(listPrsPlan.join(" ")).not.toContain("SCAN b ");
   q.db.close();

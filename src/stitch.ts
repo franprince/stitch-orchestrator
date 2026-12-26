@@ -1,13 +1,43 @@
 import type { Database } from "bun:sqlite";
 import { apiQuotas } from "./api-quotas";
+import { githubPrUrl, repoAliases } from "./config";
 import { slug } from "./queue";
 import type { Batch } from "./worker";
 
-export function stitchHeaders(token: string) {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (/^(AQ\.|AIza)/.test(token)) headers["x-goog-api-key"] = token;
+export const DEFAULT_STITCH_BACKOFF_MS = 300_000;
+export const MAX_STITCH_BACKOFF_MS = 3_600_000;
+
+export type StitchAuthMode = "api-key" | "bearer";
+
+export interface StitchHeaderOptions {
+  authMode?: StitchAuthMode;
+  json?: boolean;
+}
+
+export function parseRetryAfterMs(
+  header: string | null | undefined,
+  now = Date.now(),
+): number | undefined {
+  const trimmed = header?.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds)) return undefined;
+    return Math.min(MAX_STITCH_BACKOFF_MS, Math.max(0, Math.round(seconds * 1000)));
+  }
+  const timestamp = Date.parse(trimmed);
+  if (!Number.isFinite(timestamp)) return undefined;
+  return Math.min(MAX_STITCH_BACKOFF_MS, Math.max(0, timestamp - now));
+}
+
+export function stitchHeaders(token: string, options: StitchHeaderOptions = {}) {
+  const headers: Record<string, string> = {};
+  if (options.json !== false) headers["Content-Type"] = "application/json";
+  const envMode = process.env.STITCH_AUTH_MODE?.trim().toLowerCase();
+  const mode =
+    options.authMode ?? (envMode === "api-key" || envMode === "bearer" ? envMode : undefined);
+  const useApiKey = mode ? mode === "api-key" : /^(AQ\.|AIza)/.test(token);
+  if (useApiKey) headers["x-goog-api-key"] = token;
   else headers.Authorization = "Bearer " + token;
   return headers;
 }
@@ -20,6 +50,12 @@ export function stitchWorkspaceUrl(workspace: string) {
   return "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
 }
 
+export interface StitchContextResult {
+  state: "sent" | "retry" | "unknown";
+  status: number;
+  retryAfterMs?: number;
+}
+
 export async function postStitchContext(
   root: string,
   token: string,
@@ -29,7 +65,8 @@ export async function postStitchContext(
     data: string;
   },
   request: typeof fetch = fetch,
-): Promise<{ state: "sent" | "retry" | "unknown"; status: number }> {
+  now?: number,
+): Promise<StitchContextResult> {
   const res = await request(root + "/contexts", {
     method: "POST",
     redirect: "error",
@@ -41,8 +78,15 @@ export async function postStitchContext(
     }),
   });
   apiQuotas.observe("Stitch", res);
+  const responseNow = now ?? Date.now();
   const state = res.ok ? "sent" : [401, 403, 429].includes(res.status) ? "retry" : "unknown";
-  return { state, status: res.status };
+  const retryAfterMs =
+    res.status === 429 ? parseRetryAfterMs(res.headers.get("retry-after"), responseNow) : undefined;
+  return {
+    state,
+    status: res.status,
+    ...(retryAfterMs !== undefined && { retryAfterMs }),
+  };
 }
 
 export const FEEDBACK_MAX_PAGES = 20;
@@ -50,8 +94,38 @@ export const FEEDBACK_MAX_ATTEMPTS = 5;
 export const FEEDBACK_BASE_BACKOFF_MS = 10 * 60_000;
 
 const initializedDbs = new WeakSet<Database>();
+const backoffDbs = new WeakSet<Database>();
+
+function initBackoffTable(db: Database) {
+  if (backoffDbs.has(db)) return;
+  db.run("CREATE TABLE IF NOT EXISTS loop_backoff(id INTEGER PRIMARY KEY,until INTEGER NOT NULL)");
+  backoffDbs.add(db);
+}
+
+export function stitchBackoffUntil(db: Database, now = Date.now()): number {
+  initBackoffTable(db);
+  const row = db.query<{ until: number }, []>("SELECT until FROM loop_backoff WHERE id=1").get();
+  return row && row.until > now ? row.until : 0;
+}
+
+export function recordStitchBackoff(
+  db: Database,
+  now = Date.now(),
+  durationMs = DEFAULT_STITCH_BACKOFF_MS,
+): number {
+  initBackoffTable(db);
+  const bounded = Math.min(MAX_STITCH_BACKOFF_MS, Math.max(0, Math.round(durationMs)));
+  const current = db
+    .query<{ until: number }, []>("SELECT until FROM loop_backoff WHERE id=1")
+    .get();
+  const next = now + bounded;
+  if (current && current.until >= next) return current.until;
+  db.run("INSERT OR REPLACE INTO loop_backoff(id, until) VALUES(1, ?)", [next]);
+  return next;
+}
 
 export function initFeedbackTable(db: Database) {
+  initBackoffTable(db);
   if (initializedDbs.has(db)) return;
   db.run(
     "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY, state TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_retry INTEGER NOT NULL DEFAULT 0)",
@@ -69,8 +143,7 @@ export function initFeedbackTable(db: Database) {
   initializedDbs.add(db);
 }
 
-const prLink = (repo: string, pr: number) =>
-  "https://github.com/franprince/" + repo + "/pull/" + pr;
+const prLink = (repo: string, pr: number) => githubPrUrl(repo, pr);
 
 type PendingBatch = {
   batch: Batch;
@@ -84,9 +157,11 @@ type PendingBatch = {
 function buildPendingBatch(b: Batch, attempts = 0): PendingBatch {
   const sources = b.items.map((i) => prLink(slug(b.repo), i.pr));
   const aliases = new Map<string, number>();
+  const repoNames = repoAliases(b.repo);
   for (const { pr } of b.items) {
-    aliases.set(prLink(slug(b.repo), pr), pr);
-    aliases.set(prLink(b.repo, pr), pr);
+    for (const name of repoNames) {
+      aliases.set(`https://github.com/${name}/pull/${pr}`, pr);
+    }
   }
   return {
     batch: b,
@@ -137,14 +212,16 @@ function recordUnmatched(
 }
 
 async function fetchWorkspaceTasks(
+  db: Database,
   workspace: string,
   token: string,
   pending: PendingBatch[],
   request: typeof fetch,
   stopped: (repo: string) => boolean,
-) {
+  clock: () => number,
+): Promise<{ truncated: boolean }> {
   const root = stitchWorkspaceUrl(workspace);
-  const headers = stitchHeaders(token);
+  const headers = stitchHeaders(token, { json: false });
   const urlToBatches = new Map<string, PendingBatch[]>();
   for (const pb of pending) {
     for (const url of pb.aliases.keys()) {
@@ -157,16 +234,37 @@ async function fetchWorkspaceTasks(
     }
   }
   let page = "";
+  let stoppedEarly = false;
   for (let n = 0; n < FEEDBACK_MAX_PAGES; n++) {
+    if (stitchBackoffUntil(db, clock())) return { truncated: true };
     const repos = new Set(pending.filter((pb) => pb.missing.size).map((pb) => pb.batch.repo));
-    if (![...repos].some((repo) => !stopped(repo))) break;
-    const res = await request(root + "/tasks?pageSize=50&pageToken=" + encodeURIComponent(page), {
+    if (![...repos].some((repo) => !stopped(repo))) {
+      stoppedEarly = true;
+      break;
+    }
+    const query = new URLSearchParams({
+      pageSize: "100",
+      fields: "nextPageToken,tasks(name,artifacts(pullRequest(url)))",
+    });
+    if (page) query.set("pageToken", page);
+    const res = await request(root + "/tasks?" + query, {
       headers,
       redirect: "error",
       signal: AbortSignal.timeout(15000),
     });
     apiQuotas.observe("Stitch", res);
-    if (!res.ok) throw Error("Stitch tasks " + res.status);
+    if (!res.ok) {
+      if (res.status === 429) {
+        const responseNow = clock();
+        recordStitchBackoff(
+          db,
+          responseNow,
+          parseRetryAfterMs(res.headers.get("retry-after"), responseNow) ??
+            DEFAULT_STITCH_BACKOFF_MS,
+        );
+      }
+      throw Error("Stitch tasks " + res.status);
+    }
     const data = await res.json();
     for (const t of data.tasks || []) {
       for (const a of t.artifacts || []) {
@@ -180,9 +278,10 @@ async function fetchWorkspaceTasks(
           }
       }
     }
-    page = data.nextPageToken;
+    page = data.nextPageToken || "";
     if (!page) break;
   }
+  return { truncated: !stoppedEarly && Boolean(page) };
 }
 
 async function deliverContext(
@@ -192,12 +291,15 @@ async function deliverContext(
   token: string,
   request: typeof fetch,
   stopped: () => boolean,
+  clock: () => number,
+  fixedNow: number | undefined,
+  baseBackoffMs: number,
 ) {
   const b = pb.batch;
   if (stopped()) return;
   if (!claimSending(db, b.id)) return;
   const root = stitchWorkspaceUrl(workspace);
-  const { state, status } = await postStitchContext(
+  const { state, status, retryAfterMs } = await postStitchContext(
     root,
     token,
     {
@@ -217,16 +319,48 @@ async function deliverContext(
       }),
     },
     request,
+    fixedNow,
   );
-  if (state === "retry") db.run("DELETE FROM feedback WHERE id=?", [b.id]);
-  else db.run("UPDATE feedback SET state=?, next_retry=0 WHERE id=?", [state, b.id]);
+  if (state === "retry") {
+    const responseNow = clock();
+    const attempts = pb.attempts + 1;
+    const retryMs =
+      status === 429
+        ? (retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS)
+        : baseBackoffMs * 2 ** Math.min(attempts - 1, 6);
+    if (status === 429) recordStitchBackoff(db, responseNow, retryMs);
+    db.run("UPDATE feedback SET state='retry', attempts=?, next_retry=? WHERE id=?", [
+      attempts,
+      responseNow + retryMs,
+      b.id,
+    ]);
+  } else {
+    db.run("UPDATE feedback SET state=?, next_retry=0 WHERE id=?", [state, b.id]);
+  }
   if (state === "sent") console.log("Stitch delivered", b.repo, b.pr, pb.tasks.size);
   else throw Error("Stitch contexts " + status);
+}
+
+// A caller may observe a refusal only after other concurrent requests settle.
+// Keep the original response time when the transport already recorded it.
+export function recordStitchLimit(db: Database, err: unknown, now = Date.now()): boolean {
+  if (!(err instanceof Error) || !("status" in err) || err.status !== 429) return false;
+  const receivedAt =
+    "receivedAt" in err && typeof err.receivedAt === "number" ? err.receivedAt : now;
+  const delay =
+    "retryAfterMs" in err &&
+    typeof err.retryAfterMs === "number" &&
+    Number.isFinite(err.retryAfterMs)
+      ? err.retryAfterMs
+      : DEFAULT_STITCH_BACKOFF_MS;
+  recordStitchBackoff(db, receivedAt, delay);
+  return true;
 }
 
 type SweepFeedbackOptions = {
   request?: typeof fetch;
   stopped?: (repo: string) => boolean;
+  verifyWritable?: (repo: string, workspace: string) => Promise<boolean>;
   now?: number;
   maxAttempts?: number;
   baseBackoffMs?: number;
@@ -243,7 +377,9 @@ export async function sweepFeedback(
   if (!token || !enabled.length) return;
   const request = options.request ?? fetch;
   const stopped = options.stopped ?? (() => false);
-  const now = options.now ?? Date.now();
+  const fixedNow = options.now;
+  const clock = fixedNow !== undefined ? () => fixedNow : () => Date.now();
+  if (stitchBackoffUntil(db, clock()) > 0) return;
   const maxAttempts = options.maxAttempts ?? FEEDBACK_MAX_ATTEMPTS;
   const baseBackoffMs = options.baseBackoffMs ?? FEEDBACK_BASE_BACKOFF_MS;
 
@@ -260,7 +396,7 @@ export async function sweepFeedback(
          AND (f.id IS NULL OR (f.state = 'retry' AND f.next_retry <= ?))
        ORDER BY b.rowid DESC`,
     )
-    .all(...enabled, now);
+    .all(...enabled, clock());
 
   if (!rows.length) return;
 
@@ -284,24 +420,72 @@ export async function sweepFeedback(
     group.push(buildPendingBatch(b, row.attempts));
   }
 
-  for (const [ws, group] of byWorkspace) {
-    let incomplete = false;
+  const writable = async (b: Batch, ws: string) => {
+    if (stopped(b.repo) || workspace(b.repo) !== ws || stitchBackoffUntil(db, clock()))
+      return false;
     try {
-      await fetchWorkspaceTasks(ws, token, group, request, stopped);
+      return !options.verifyWritable || (await options.verifyWritable(b.repo, ws));
+    } catch (err) {
+      if (!recordStitchLimit(db, err, clock())) {
+        console.warn(
+          "Stitch feedback",
+          b.repo,
+          b.pr,
+          err instanceof Error ? err.message : "unknown",
+        );
+      }
+      return false;
+    }
+  };
+  for (const [ws, group] of byWorkspace) {
+    if (stitchBackoffUntil(db, clock())) break;
+    const checked = new Map<string, boolean>();
+    for (const { batch } of group) {
+      if (!checked.has(batch.repo)) checked.set(batch.repo, await writable(batch, ws));
+      if (stitchBackoffUntil(db, clock())) return;
+    }
+    const writableGroup = group.filter(({ batch }) => checked.get(batch.repo));
+    if (!writableGroup.length) continue;
+    let incomplete = false;
+    let truncated = false;
+    try {
+      ({ truncated } = await fetchWorkspaceTasks(
+        db,
+        ws,
+        token,
+        writableGroup,
+        request,
+        stopped,
+        clock,
+      ));
     } catch (e) {
       console.warn("Stitch feedback", ws, e instanceof Error ? e.message : "unknown");
       incomplete = true;
     }
-    for (const pb of group) {
+    for (const pb of writableGroup) {
+      if (stitchBackoffUntil(db, clock())) return;
       if (incomplete && pb.missing.size) continue;
+      if (truncated && pb.missing.size && pb.tasks.size) continue;
       const b = pb.batch;
-      if (stopped(b.repo)) continue;
+      if (stopped(b.repo) || workspace(b.repo) !== ws) continue;
       if (!pb.tasks.size) {
-        recordUnmatched(db, b.id, now, maxAttempts, baseBackoffMs, pb.attempts);
+        recordUnmatched(db, b.id, clock(), maxAttempts, baseBackoffMs, pb.attempts);
         continue;
       }
+      // The imported branch can change without changing the workspace ID.
+      if (!(await writable(b, ws))) continue;
       try {
-        await deliverContext(db, pb, ws, token, request, () => stopped(b.repo));
+        await deliverContext(
+          db,
+          pb,
+          ws,
+          token,
+          request,
+          () => stopped(b.repo) || workspace(b.repo) !== ws || stitchBackoffUntil(db, clock()) > 0,
+          clock,
+          fixedNow,
+          baseBackoffMs,
+        );
       } catch (e) {
         console.warn("Stitch feedback", b.repo, b.pr, e instanceof Error ? e.message : "unknown");
       }

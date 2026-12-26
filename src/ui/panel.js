@@ -25,8 +25,12 @@ function button(c, label, click, ...content) {
   b.onclick = click;
   return b;
 }
-const githubRepo = (r) => (r === "brave-video-downloader" ? "video-downloader-plugin" : r);
-const githubBase = (r) => "https://github.com/franprince/" + githubRepo(r);
+const githubRepo = (r) => {
+  if (!data.repoSlugs) return r === "brave-video-downloader" ? "video-downloader-plugin" : r;
+  return Object.hasOwn(data.repoSlugs, r) ? data.repoSlugs[r] : r;
+};
+const githubPath = (r) => (data.githubOwner ?? "franprince") + "/" + githubRepo(r);
+const githubBase = (r) => "https://github.com/" + githubPath(r);
 function externalLink(href, ...content) {
   const a = el("a", "flex", ...content);
   a.href = href;
@@ -273,6 +277,12 @@ function batchStage(batch) {
       ];
   }
   if (batch.waitingOnPC) {
+    if (data.projectSettings?.find((p) => p.repo === batch.repo)?.ci === "github")
+      return [
+        "CI en GitHub",
+        "orange",
+        "El respaldo en la PC está desactivado para los PRs de este proyecto.",
+      ];
     const wait = data.turns?.find((t) => t.status === "pc" && t.batchId === batch.id);
     return [
       "CI en la PC",
@@ -1494,7 +1504,17 @@ function boardProject(repo, warning) {
     project(repo, sub),
   );
   control.title = "Ver PRs abiertos · " + syncDetail(repo);
-  return control;
+  if (!data.projectSettings?.some((p) => p.repo === repo)) return control;
+  const settings = boardButton(
+    repo,
+    "settings",
+    "Configurar proyecto",
+    () => healthDetail({ tab: "projects", repo }),
+    icon("filters"),
+    "Configurar",
+  );
+  settings.setAttribute("aria-haspopup", "dialog");
+  return div("board-identity", control, settings);
 }
 
 function goalRing(optimal, goals) {
@@ -2585,13 +2605,12 @@ function renderBatchDetail(detail) {
         "Corrección para CI · " + item.finalSha.slice(0, 7),
         icon("external"),
       );
-      fix.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + item.finalSha;
+      fix.href = githubBase(b.repo) + "/commit/" + item.finalSha;
       info.append(fix);
     }
     if (item.failedRun) {
       const run = link(b.repo, item.pr, "Ver fallo de CI del PR de origen", icon("external"));
-      run.href =
-        "https://github.com/franprince/" + githubRepo(b.repo) + "/actions/runs/" + item.failedRun;
+      run.href = githubBase(b.repo) + "/actions/runs/" + item.failedRun;
       info.append(run);
     }
     if (item.classification)
@@ -4832,7 +4851,11 @@ function reviewControls(...intro) {
       const name = span("", repo);
       if (mode.reviewRoutine)
         name.append(
-          el("small", "muted", "Selección y PRs con rutina de Claude · sin límite diario local"),
+          el(
+            "small",
+            "muted",
+            providerSummary(data.projectSettings?.find((p) => p.repo === repo)?.routine),
+          ),
         );
       else if (!mode.astra)
         name.append(el("small", "muted", "Sin Astra ni Fable · evaluación en espera"));
@@ -5086,11 +5109,324 @@ function dependabotSection(expand = false) {
   if (expand || activeRows.length) group.open = true;
   return group;
 }
+const loopRoles = [
+  ["selection", "Selección de tareas", "Selección"],
+  ["reviewer", "Revisión y alcance", "Revisión"],
+  ["opinion", "Segundas opiniones", "Opiniones"],
+];
+function providerSummary(routine) {
+  const labels = loopRoles.map(([key]) => (routine?.[key] === "codex" ? "Codex" : "Claude"));
+  if (labels.every((label) => label === labels[0]))
+    return labels[0] === "Codex" ? "Todo con Codex · PC" : "Todo con Claude";
+  return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
+}
+function projectControls(initialRepo) {
+  const projects = data.projectSettings;
+  const form = workerForm("review-controls project-controls");
+  const body = div("dialog-body");
+  const editor = div("project-editor");
+  const jumps = div("project-jumps flex");
+  const field = (label, input) => el("label", "project-field", label, input);
+  const note = (text) => el("p", "settings-note", text);
+  function select(name, value, choices) {
+    const input = Object.assign(el("select"), { name, required: true });
+    for (const [key, title] of choices)
+      input.append(Object.assign(el("option", "", title), { value: key }));
+    input.value = value;
+    return input;
+  }
+  function limit(name, value) {
+    return Object.assign(el("input"), {
+      name,
+      type: "number",
+      min: 0,
+      max: 9999,
+      step: 1,
+      inputMode: "numeric",
+      placeholder: "Sin tope propio",
+      value: value ?? "",
+    });
+  }
+  const loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
+  const eligible = loops.filter((p) => p.routine);
+  const choices = projects.map((p) => [p.repo, p.repo]);
+  if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
+  const repoSelect = select(
+    "repo",
+    choices.some(([key]) => key === initialRepo) ? initialRepo : choices[0][0],
+    choices,
+  );
+  const providerFields = (routine, update) => {
+    const inputs = loopRoles.map(([key]) => {
+      const choices = [
+        ["claude", key === "reviewer" ? "Claude · Codex de respaldo" : "Claude"],
+        ["codex", "Codex · PC"],
+      ];
+      if (!routine) choices.unshift(["keep", "Sin cambios"]);
+      const picker = select(key, routine ? (routine[key] ?? "claude") : "keep", choices);
+      picker.disabled = !routine && !eligible.length;
+      picker.onchange = () => update(inputs);
+      return picker;
+    });
+    const shortcut = (value, label) => {
+      const control = button(
+        "btn",
+        label,
+        () => {
+          for (const input of inputs) input.value = value;
+          dirty = true;
+          update(inputs);
+        },
+        label,
+      );
+      control.disabled = inputs[0].disabled;
+      control.type = "button";
+      return control;
+    };
+    update(inputs);
+    return [
+      div(
+        "flex provider-shortcuts",
+        shortcut("codex", "Todo con Codex"),
+        shortcut("claude", "Todo con Claude"),
+      ),
+      div("project-fields", ...loopRoles.map(([, label], i) => field(label, inputs[i]))),
+      note(
+        "Codex espera a la PC con ChatGPT. La revisión incluye tareas sin PR. Si elegís Claude para revisión, Codex puede cubrir PRs y alcance cuando se agota el cupo. Los pedidos en curso conservan su proveedor.",
+      ),
+      note("Los lotes de integración y Dependabot se configuran por separado."),
+    ];
+  };
+  const save = Object.assign(el("button", "btn primary", "Guardar proyecto"), {
+    type: "submit",
+    name: "action",
+    value: "project",
+  });
+  const actions = div("dialog-actions flex", save);
+  const mutation = createModalMutation({ actions, submitButton: save });
+  form._modalMutation = mutation;
+  let active;
+  let dirty = false;
+  const confirm = createInlineConfirm({
+    message: "Hay cambios sin guardar en este proyecto.",
+    cancelLabel: "Seguir editando",
+    proceedLabel: "Descartar cambios",
+    onProceed: (next) => next.run?.(),
+  });
+  function leave(origin, run) {
+    if (form.dataset.busy === "1" || mutation.isLocked()) return;
+    if (dirty) confirm.show({ origin, run });
+    else run();
+  }
+  function render(repo) {
+    repoSelect.value = active = repo;
+    dirty = false;
+    mutation.setIdle();
+    editor.replaceChildren();
+    jumps.replaceChildren();
+    jumps.hidden = repo === "*";
+    save.value = repo === "*" ? "reviewers" : "project";
+    save.textContent = "Guardar proyecto";
+    save.disabled = false;
+    if (repo === "*") {
+      const targets = eligible
+        .map((p) => p.repo)
+        .sort()
+        .join(",");
+      const fields = providerFields(null, (inputs) => {
+        const chosen = inputs.filter((input) => input.value !== "keep");
+        const changed = eligible.filter((p) =>
+          chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
+        ).length;
+        save.disabled = !changed;
+        save.textContent =
+          chosen.length && !changed
+            ? "Sin cambios"
+            : "Aplicar a " + eligible.length + plural(eligible.length, " proyecto", " proyectos");
+      });
+      editor.append(
+        Object.assign(el("input"), { type: "hidden", name: "targets", value: targets }),
+        div(
+          "project-section",
+          el("h3", "settings-heading flex", icon("loops"), "Proveedores de Loops"),
+          ...fields,
+          el("h3", "settings-heading", "Proveedores actuales"),
+          ...loops.map((p) =>
+            div(
+              "reviewer-row flex",
+              span("", p.repo),
+              span(
+                p.routine ? "" : "muted",
+                !p.routine ? "Sin rutina · se omite" : providerSummary(p.routine),
+              ),
+            ),
+          ),
+          note("Para editar los límites o el CI, elegí un proyecto en el menú de arriba."),
+        ),
+      );
+      body.scrollTop = 0;
+      return;
+    }
+    const { routine, ci, workflows } = projects.find((p) => p.repo === repo);
+    const section = (symbol, title, ...content) => {
+      const heading = el("h3", "settings-heading flex", icon(symbol), title);
+      heading.tabIndex = -1;
+      const go = button(
+        "text-link flex",
+        title,
+        () => {
+          heading.focus();
+          heading.scrollIntoView({ block: "start" });
+        },
+        icon(symbol),
+        { loops: "Revisión", workflow: "CI", layers: "Lotes" }[symbol],
+      );
+      go.type = "button";
+      jumps.append(go);
+      editor.append(div("project-section", heading, ...content));
+    };
+    if (routine) {
+      const { usage } = routine;
+      const used = usage?.total ?? 0;
+      const totals = projects.reduce(
+        (s, p) => ({
+          recent: s.recent + (p.routine?.usage?.recent ?? 0),
+          total: s.total + (p.routine?.usage?.total ?? 0),
+        }),
+        { recent: 0, total: 0 },
+      );
+      section(
+        "loops",
+        "Proveedores de Loops",
+        ...providerFields(routine, () => {}),
+        field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
+        div(
+          "routine-usage",
+          el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
+          span(
+            "muted",
+            (usage?.reviews ?? 0) +
+              " revisiones (" +
+              (usage?.refreshes ?? 0) +
+              " por cambio de base) · " +
+              (usage?.selections ?? 0) +
+              " selecciones · " +
+              (used - (usage?.reviews ?? 0) - (usage?.selections ?? 0)) +
+              " otras · " +
+              (usage?.unknown ?? 0) +
+              " sin confirmar",
+          ),
+          span(
+            "muted",
+            "Todos los proyectos · " + totals.recent + " en 10 min · " + totals.total + " en 5 h",
+          ),
+        ),
+        note(
+          "El tope cuenta envíos, incluso sin confirmar. Con 0 se frenan las rutinas de Loops y las opiniones de Dependabot en Claude. El saldo de la cuenta se mide por separado.",
+        ),
+      );
+    } else
+      section(
+        "loops",
+        "Proveedores de Loops",
+        note(
+          "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
+        ),
+      );
+    const policy = select("ci", ci, [
+      ["auto", "GitHub con respaldo en la PC"],
+      ["github", "Solo GitHub"],
+    ]);
+    const hint = note("");
+    const describe = () => {
+      hint.textContent =
+        policy.value === "auto"
+          ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
+          : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
+    };
+    policy.onchange = describe;
+    describe();
+    section(
+      "workflow",
+      "CI de pull requests",
+      field("Ejecución de checks", policy),
+      hint,
+      ...(workflows.length
+        ? workflows.map(({ file, jobs }) =>
+            div("project-workflow", el("code", "", file), span("muted", jobs.join(" · "))),
+          )
+        : [
+            note(
+              "Se verifican los workflows del repositorio, incluido Stitch verify cuando corresponde.",
+            ),
+          ]),
+      externalLink(githubBase(repo) + "/actions", "Ver ejecuciones en GitHub", icon("external")),
+    );
+    if (Object.hasOwn(data.quota.counts, repo)) {
+      const links = [];
+      if (data.selectors?.some((s) => s.repo === repo)) {
+        const models = button(
+          "text-link",
+          "Selector de modelos de " + repo,
+          () => leave(models, () => selectorDetail(repo)),
+          "Selector de modelos",
+          icon("next"),
+        );
+        models.type = "button";
+        links.push(models);
+      }
+      section(
+        "layers",
+        "Lotes",
+        div(
+          "project-fields",
+          field("Máximo de intentos en 24 h", limit("batchLimit", data.quota.caps[repo])),
+          div(
+            "project-usage",
+            el("strong", "", data.quota.counts[repo] + " usados en 24 h"),
+            ...links,
+          ),
+        ),
+        note(
+          "Dejá vacío para usar el reparto global. Con 0 se pausan las revisiones y la PC deja de tomar trabajos del proyecto.",
+        ),
+      );
+    } else section("layers", "Lotes", note("Este proyecto no procesa lotes."));
+    body.scrollTop = 0;
+  }
+  repoSelect.onchange = () => {
+    const next = repoSelect.value;
+    repoSelect.value = active;
+    leave(repoSelect, () => render(next));
+  };
+  editor.oninput = () => {
+    dirty = true;
+  };
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (!mutation.isLocked()) void submitMutation(form, save, "worker");
+  };
+  body.append(div("project-nav", field("Proyecto", repoSelect), jumps), editor);
+  form.append(body, div("modal-footer", confirm.node, mutation.feedback, actions));
+  render(repoSelect.value);
+  return {
+    form,
+    guard: () =>
+      confirm.guardClose(() => dirty && !mutation.isLocked() && !form.closest("[hidden]")),
+    beforeTab: (run) =>
+      leave(repoSelect, () => {
+        render(active);
+        run();
+      }),
+  };
+}
+
 function healthDetail(options = {}) {
   const {
     feedback = null,
     tab = null,
     expandDependabot = false,
+    repo = $("repo").value,
   } = options && typeof options === "object" ? options : {};
   const activeTab = $("detail").open
     ? $("detail-content").querySelector('.service-tab[aria-selected="true"]')?.dataset.tab
@@ -5223,9 +5559,18 @@ function healthDetail(options = {}) {
         pauseControls(),
       ]
     : [el("p", "", "No hay controles de pausa disponibles.")];
+  const projectPanel = data.projectSettings?.length && data.quota ? projectControls(repo) : null;
   const tabs = [
+    ...(projectPanel
+      ? [{ id: "projects", label: "Proyectos", alert: false, content: [projectPanel.form] }]
+      : []),
     { id: "status", label: "Estado", alert, content: statusPanel },
-    { id: "limits", label: "Límites", alert: false, content: limitsPanel },
+    {
+      id: "limits",
+      label: projectPanel ? "Límites globales" : "Límites",
+      alert: false,
+      content: limitsPanel,
+    },
     { id: "pause", label: "Pausa", alert: false, content: pausePanel },
   ];
   const initial =
@@ -5245,7 +5590,11 @@ function healthDetail(options = {}) {
   tablist.setAttribute("aria-label", "Secciones del estado del servicio");
   const buttons = [];
   const panels = new Map();
-  const selectTab = (id, moveFocus = false) => {
+  let currentTab;
+  const selectTab = (id, moveFocus = false, confirmed = false) => {
+    if (currentTab === "projects" && id !== currentTab && !confirmed)
+      return projectPanel.beforeTab(() => selectTab(id, true, true));
+    currentTab = id;
     for (const btn of buttons) {
       const activeTab = btn.dataset.tab === id;
       btn.setAttribute("aria-selected", String(activeTab));
@@ -5299,7 +5648,11 @@ function healthDetail(options = {}) {
     }
   };
   selectTab(initial);
-  showDetail("Estado del servicio", div("service-status", ...status, tablist, ...panels.values()));
+  showDetail(
+    initial === "projects" ? "Configuración" : "Estado del servicio",
+    div("service-status", ...status, tablist, ...panels.values()),
+  );
+  projectPanel?.guard();
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
 function showStatus(repos = visibleRepos()) {
@@ -5402,7 +5755,8 @@ function display(prefetchedList, keepList = false) {
   $("overview").hidden = !overview();
   $("summary").hidden = !overview() || !choices.length;
   $("workspace").hidden = releases || loops;
-  $("loop-panel").hidden = $("loop-settings").hidden = !loops;
+  $("loop-panel").hidden = !loops;
+  $("loop-settings").hidden = !loops && !data.projectSettings?.length;
   $("new").hidden = loops;
   $("metrics").hidden = section() !== "#prs";
   const repo = $("repo").value;
@@ -5492,6 +5846,8 @@ function notice(message, bad = false, action = null) {
 }
 function workerFeedback(result, fallback = "") {
   const messages = {
+    reviewers: "Proveedores de Loops guardados en todos los proyectos compatibles.",
+    project: "Configuración del proyecto guardada. Se aplica a los próximos pedidos.",
     save:
       "Configuración guardada. " +
       (data.quota?.paused
@@ -5677,7 +6033,7 @@ async function submitMutation(form, submitter, kind) {
       if (ok) {
         if (feedback) notice(feedback.message, feedback.bad);
         if (payload?.snapshot && form.isConnected && $("detail").open) {
-          healthDetail({ feedback });
+          healthDetail({ feedback, repo: body.get("repo") || $("repo").value });
         }
         return;
       }

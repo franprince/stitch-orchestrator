@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 import unittest
 from unittest.mock import Mock
 import agent as a
@@ -30,6 +33,20 @@ class Fallback(unittest.TestCase):
         if path.startswith("/actions/runs?"):
             return dict(workflow_runs=self.runs, total_count=len(self.runs))
         return self.data[path]
+
+    def test_owner_only_accepts_its_own_projects(self):
+        script = """import agent, native, postmerge
+name = "team-1/demo"
+assert agent.projects({"projects": [name, "franprince/demo", "team-1/../demo"]}) == {name}
+assert native.PROJECT.fullmatch(name) and postmerge.PROJECT.fullmatch(name)
+assert not agent.production_step({})
+"""
+        subprocess.run([sys.executable, "-B", "-c", script], cwd=a.HOME,
+                       env={**os.environ, "GITHUB_OWNER": "team-1"}, check=True)
+        invalid = subprocess.run([sys.executable, "-B", "-c", "import enroll"], cwd=a.HOME,
+                                 env={**os.environ, "GITHUB_OWNER": "team/other"}, capture_output=True)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn(b"Invalid GITHUB_OWNER", invalid.stderr)
 
     def test_one_retry_only(self):
         self.assertEqual(a.decide(self.q, self.get), "label")
