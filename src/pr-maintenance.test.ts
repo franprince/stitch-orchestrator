@@ -294,19 +294,23 @@ test("a spoofed preview or a new human comment prevents cleanup", async () => {
     const worker = s.boot();
     const api = worker.client(repo);
     let reads = 0;
+    let sourceChecked = false;
     worker.client = () => async (path, method, body) => {
+      if (path === "pulls/1" || path === "pulls/2") sourceChecked = true;
       if (!path.startsWith("issues/3/comments?")) return api(path, method, body);
+      reads++;
       const user = {
         login: "vercel[bot]",
         type: change === "type" ? "User" : "Bot",
         id: change === "account" ? 1 : 35613825,
       };
       const preview = { user, body: change === "marker" ? "Other" : "[vc]: #preview" };
-      if (change === "discussion" && ++reads === 2)
+      if (change === "discussion" && sourceChecked)
         return [preview, { user: { login: "human" }, body: "Wait" }];
       return [preview];
     };
     await maintainPulls(worker, repo);
+    expect(reads).toBe(1);
     expect(s.writes).toEqual([]);
   }
 });
@@ -449,5 +453,288 @@ test("only a verified stranded source from a conflicting superseded integration 
       mode === "safe" ? "queued" : mode === "newer" ? "done" : "superseded",
     );
     expect(s.writes).toEqual([]);
+  }
+});
+
+test("retire fetches issues/{pr}/comments at most once per retirement", async () => {
+  const s = setup();
+  s.integration.comments = 1;
+  const worker = s.boot();
+  const api = worker.client(repo);
+  let commentFetches = 0;
+  worker.client = () => async (path, method, body) => {
+    if (path === "issues/3/comments?per_page=100") {
+      commentFetches++;
+      return [
+        { user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" },
+      ];
+    }
+    return api(path, method, body);
+  };
+  expect(await maintainPulls(worker, repo)).toEqual([3]);
+  expect(commentFetches).toBe(1);
+});
+
+test("maintainPulls evaluates candidates concurrently with cap 3 and preserves candidate order", async () => {
+  const q = new Queue();
+  const openPulls: any[] = [];
+  const pullsByNum = new Map<number, any>();
+  const delays = new Map<number, number>([
+    [101, 25],
+    [102, 5],
+    [103, 20],
+    [104, 15],
+    [105, 5],
+  ]);
+  const willClose = new Set([101, 103, 105]);
+  let inFlight = 0;
+  let peak = 0;
+
+  const api: API = async (path, method) => {
+    if (path.startsWith("pulls?state=open&per_page=100&page=1")) return openPulls;
+    const match = /^pulls\/(\d+)$/.exec(path);
+    if (match) {
+      const pr = Number(match[1]);
+      if (delays.has(pr) && !method) {
+        inFlight++;
+        if (inFlight > peak) peak = inFlight;
+        await Bun.sleep(delays.get(pr)!);
+        inFlight--;
+      }
+      const row = pullsByNum.get(pr);
+      if (!row) throw Error("Missing PR " + path);
+      if (method === "PATCH") return { ...row, state: "closed" };
+      return row;
+    }
+    if (path.includes("/reviews?")) return [];
+    throw Error("Unexpected " + path);
+  };
+
+  const worker = new Worker(q, () => api);
+  for (const pr of [101, 102, 103, 104, 105]) {
+    const srcPr = pr + 100;
+    const batchId = String(pr).padEnd(32, "a");
+    const batchHead = String(pr).padEnd(40, "b");
+    const srcSha = String(srcPr).padEnd(40, "1");
+    const items = [{ pr: srcPr, branch: `stitch/task-${srcPr}`, head_sha: srcSha, paths: ["a"] }];
+    const batch: Batch = {
+      repo,
+      id: batchId,
+      state: "superseded",
+      pr,
+      session: "ok",
+      attempt: 1,
+      head: batchHead,
+      reviewVerdict: "ok",
+      items,
+      base_sha: "c".repeat(40),
+      started: Date.now(),
+    };
+    worker.save(batch, "superseded");
+    const integration = {
+      number: pr,
+      user: { login: "franprince" },
+      state: "open",
+      merged: false,
+      draft: false,
+      auto_merge: null,
+      comments: 0,
+      review_comments: 0,
+      requested_teams: [],
+      requested_reviewers: [],
+      labels: [],
+      head: { ref: "claude/stitch-" + batchId, sha: batchHead, repo: dest },
+      base: { ref: "develop", repo: dest },
+      title: `feat: integrate Stitch #${srcPr}`,
+      body: `Stitch batch ${batchId}\n#${srcPr} ${srcSha}\n`,
+    };
+    openPulls.push(integration);
+    pullsByNum.set(pr, integration);
+    pullsByNum.set(srcPr, {
+      number: srcPr,
+      state: willClose.has(pr) ? "closed" : "open",
+      merged: willClose.has(pr),
+      head: { ref: `stitch/task-${srcPr}`, sha: srcSha, repo: dest },
+      base: { ref: "develop", repo: dest },
+    });
+  }
+
+  const closed = await maintainPulls(worker, repo);
+  expect(closed).toEqual([101, 103, 105]);
+  expect(peak).toBeGreaterThan(1);
+  expect(peak).toBeLessThanOrEqual(3);
+  const saved = q.db
+    .query<{ data: string }, [string]>("SELECT data FROM open_integrations WHERE repo=?")
+    .get(repo);
+  expect(JSON.parse(saved!.data).map((row: { num: number }) => row.num)).toEqual([102, 104]);
+});
+
+test("delivered checks sources concurrently with cap 4, deduplicates replacements, and stops early", async () => {
+  const q = new Queue();
+  const items = Array.from({ length: 6 }, (_, i) => ({
+    pr: 10 + i,
+    branch: `stitch/task-${10 + i}`,
+    head_sha: String(10 + i).padEnd(40, "1"),
+    paths: [`file-${i}`],
+  }));
+  const batch: Batch = {
+    repo,
+    id,
+    state: "superseded",
+    pr: 3,
+    session: "ok",
+    attempt: 1,
+    head,
+    reviewVerdict: "ok",
+    items,
+    base_sha: "c".repeat(40),
+    started: Date.now(),
+  };
+  const nextId = "d".repeat(32);
+  const nextHead = "e".repeat(40);
+  const integration = {
+    number: 3,
+    user: { login: "franprince" },
+    state: "open",
+    merged: false,
+    draft: false,
+    auto_merge: null,
+    comments: 0,
+    review_comments: 0,
+    requested_teams: [],
+    requested_reviewers: [],
+    labels: [],
+    head: { ref: "claude/stitch-" + id, sha: head, repo: dest },
+    base: { ref: "develop", repo: dest },
+    title: "feat: integrate Stitch " + items.map((i) => "#" + i.pr).join(", "),
+    body:
+      "Stitch batch " + id + "\n" + items.map((i) => "#" + i.pr + " " + i.head_sha + "\n").join(""),
+  };
+  const next = {
+    ...integration,
+    number: 4,
+    state: "closed",
+    merged: true,
+    head: { ref: "claude/stitch-" + nextId, sha: nextHead, repo: dest },
+    body: integration.body.replace(id, nextId),
+  };
+
+  let inFlight = 0;
+  let peak = 0;
+  let replacementFetches = 0;
+  const api: API = async (path, method) => {
+    if (path.startsWith("pulls?state=open&per_page=100&page=1")) return [integration];
+    if (path === "pulls/3")
+      return method === "PATCH" ? { ...integration, state: "closed" } : integration;
+    if (path === "pulls/4") {
+      replacementFetches++;
+      await Bun.sleep(10);
+      return next;
+    }
+    if (path.startsWith("pulls/3/reviews?")) return [];
+    const match = /^pulls\/(\d+)$/.exec(path);
+    if (match) {
+      const pr = Number(match[1]);
+      const item = items.find((i) => i.pr === pr)!;
+      inFlight++;
+      if (inFlight > peak) peak = inFlight;
+      await Bun.sleep(10);
+      inFlight--;
+      return {
+        number: pr,
+        state: "closed",
+        merged: false,
+        head: { ref: item.branch, sha: item.head_sha, repo: dest },
+        base: { ref: "develop", repo: dest },
+      };
+    }
+    throw Error("Unexpected " + path);
+  };
+
+  const worker = new Worker(q, () => api);
+  worker.save(batch, "superseded");
+  worker.save({ ...batch, id: nextId, pr: 4, head: nextHead, previous_pr: 3 }, "done");
+
+  expect(await maintainPulls(worker, repo)).toEqual([3]);
+  expect(peak).toBeGreaterThan(1);
+  expect(peak).toBeLessThanOrEqual(4);
+  expect(replacementFetches).toBe(1);
+
+  // Early stop: when the first source is open, remaining sources past the initial window are not scheduled.
+  const q2 = new Queue();
+  const manyItems = Array.from({ length: 10 }, (_, i) => ({
+    pr: 20 + i,
+    branch: `stitch/task-${20 + i}`,
+    head_sha: String(20 + i).padEnd(40, "2"),
+    paths: [`file-${i}`],
+  }));
+  const batch2: Batch = { ...batch, items: manyItems };
+  const integration2 = {
+    ...integration,
+    title: "feat: integrate Stitch " + manyItems.map((i) => "#" + i.pr).join(", "),
+    body:
+      "Stitch batch " +
+      id +
+      "\n" +
+      manyItems.map((i) => "#" + i.pr + " " + i.head_sha + "\n").join(""),
+  };
+  let sourceFetches = 0;
+  const api2: API = async (path) => {
+    if (path.startsWith("pulls?state=open&per_page=100&page=1")) return [integration2];
+    if (path === "pulls/3") return integration2;
+    const match = /^pulls\/(\d+)$/.exec(path);
+    if (match) {
+      sourceFetches++;
+      const pr = Number(match[1]);
+      const item = manyItems.find((i) => i.pr === pr)!;
+      await Bun.sleep(pr === 20 ? 2 : 15);
+      return {
+        number: pr,
+        state: pr === 20 ? "open" : "closed",
+        merged: pr !== 20,
+        head: { ref: item.branch, sha: item.head_sha, repo: dest },
+        base: { ref: "develop", repo: dest },
+      };
+    }
+    throw Error("Unexpected " + path);
+  };
+  const worker2 = new Worker(q2, () => api2);
+  worker2.save(batch2, "superseded");
+  expect(await maintainPulls(worker2, repo)).toEqual([]);
+  expect(sourceFetches).toBeLessThan(manyItems.length);
+});
+
+test("pre-PATCH verification preserves precedence of changesRequested, quiet, and TOCTOU state", async () => {
+  for (const mode of ["review", "quiet", "changed"] as const) {
+    const s = setup();
+    s.integration.comments = 1;
+    s.config.review = mode === "review";
+    s.config.changed = true;
+    const worker = s.boot();
+    const api = worker.client(repo);
+    worker.client = () => async (path, method, body) => {
+      if (path === "issues/3/comments?per_page=100") {
+        return mode === "changed"
+          ? [{ user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" }]
+          : [{ user: { login: "human", id: 2, type: "User" }, body: "Wait" }];
+      }
+      return api(path, method, body);
+    };
+    expect(await maintainPulls(worker, repo)).toEqual([]);
+    expect(s.writes).toEqual([]);
+    const saved = s.q.db
+      .query<{ data: string }, [string]>("SELECT data FROM open_integrations WHERE repo=?")
+      .get(repo);
+    const [row] = JSON.parse(saved!.data);
+    if (mode === "review") {
+      expect(row.processing.status).toBe("manual");
+      expect(row.processing.reason).toContain("cambios solicitados");
+    } else if (mode === "quiet") {
+      expect(row.processing.status).toBe("manual");
+      expect(row.processing.reason).toContain("conversación");
+    } else {
+      expect(row.processing.status).toBe("blocked");
+      expect(row.processing.reason).toContain("cambió durante la comprobación");
+    }
   }
 });
