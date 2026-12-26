@@ -4,6 +4,7 @@ import { type API, github } from "./github";
 import { runMain } from "./main";
 import { fullName, type Pull, Queue, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
+import { dispatch } from "./routine";
 import { Worker } from "./worker";
 
 const originalToken = process.env.GITHUB_TOKEN;
@@ -1008,4 +1009,80 @@ test("failed dispatch or feedback lookup marks cycle failed and sets non-zero ex
     console.error = origConsoleError;
     process.exitCode = prevExitCode ?? 0;
   }
+});
+
+test("manual review --fire preserves single-active-review limit and rejects a second dispatch while the first is active", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha1 = "a".repeat(40);
+  const sha2 = "b".repeat(40);
+  const q = new Queue();
+  const baseEnv: Record<string, string | undefined> = {
+    NIHONGO_RENSHUU_ROUTINE_ID: "trig_manual",
+    NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_manual",
+  };
+  let fetchCalls = 0;
+  const mockFetch = (async () => {
+    fetchCalls++;
+    return Response.json({ claude_code_session_id: `session_manual_${fetchCalls}` });
+  }) as unknown as typeof fetch;
+
+  const baseDeps = {
+    q,
+    repos: [repo],
+    env: baseEnv,
+    syncRepo: async (r: Repo, queue: Queue) => {
+      queue.replace(r, [makePull(r, 10, sha1), makePull(r, 11, sha2)]);
+    },
+    dispatchReview: (
+      queue: Queue,
+      r: Repo,
+      n: number,
+      s: string,
+      id: string,
+      token: string,
+      _request?: typeof fetch,
+      maxConcurrent?: number,
+    ) => dispatch(queue, r, n, s, id, token, mockFetch, maxConcurrent),
+  };
+
+  // First manual dispatch succeeds and marks PR #10 running.
+  await runMain(["review", repo, "10", sha1, "--fire"], baseDeps);
+  expect(fetchCalls).toBe(1);
+  expect(q.inFlightCount()).toBe(1);
+  expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
+    { num: 10, state: "running" },
+    { num: 11, state: "queued" },
+  ]);
+
+  // Second manual dispatch must be rejected while PR #10 is still active (default env).
+  await expect(runMain(["review", repo, "11", sha2, "--fire"], baseDeps)).rejects.toThrow(
+    "Busy, draft, stale or already dispatched",
+  );
+  expect(fetchCalls).toBe(1);
+  expect(q.inFlightCount()).toBe(1);
+
+  // Even when REVIEW_CONCURRENCY is configured > 1 for cycles, manual --fire stays capped at 1.
+  await expect(
+    runMain(["review", repo, "11", sha2, "--fire"], {
+      ...baseDeps,
+      env: { ...baseEnv, REVIEW_CONCURRENCY: "5" },
+    }),
+  ).rejects.toThrow("Busy, draft, stale or already dispatched");
+  expect(fetchCalls).toBe(1);
+  expect(q.inFlightCount()).toBe(1);
+  expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
+    { num: 10, state: "running" },
+    { num: 11, state: "queued" },
+  ]);
+
+  // Once the first review is marked --done, the second manual dispatch succeeds.
+  await runMain(["review", repo, "10", sha1, "--done"], baseDeps);
+  expect(q.inFlightCount()).toBe(0);
+  await runMain(["review", repo, "11", sha2, "--fire"], baseDeps);
+  expect(fetchCalls).toBe(2);
+  expect(q.inFlightCount()).toBe(1);
+  expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
+    { num: 10, state: "done" },
+    { num: 11, state: "running" },
+  ]);
 });

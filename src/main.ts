@@ -125,7 +125,7 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
     } else if (flag === "--fire") {
       await sync(repo);
       const { id, token } = reviewCredentials(repo, "sonnet", env);
-      const session = await dispatchReview(q, repo, num, sha, id, token, fetch, maxConcurrent);
+      const session = await dispatchReview(q, repo, num, sha, id, token);
       console.log("https://claude.ai/code/" + session);
     } else throw Error("Expected --fire or --done");
   } else throw Error("Expected sync, cycle, serve, list or review REPO NUMBER SHA --fire|--done");
