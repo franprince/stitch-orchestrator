@@ -445,33 +445,191 @@ class Managed(unittest.TestCase):
     def _global_fetchers(self, func_def):
         return set() if "api" in self._param_names(func_def) else {"api"}
 
-    def _scope_nodes(self, node):
-        stack = list(node.body) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else [node.body]
-        nodes = []
+    def _make_env(self, paths=None, dispatched=None, fetchers=None, funcs=None, private_funcs=None):
+        return {
+            "paths": {k: set(v) for k, v in (paths or {}).items()},
+            "dispatched": set(dispatched or ()),
+            "fetchers": set(fetchers or ()),
+            "funcs": {k: set(v) for k, v in (funcs or {}).items()},
+            "private_funcs": {k: set(v) for k, v in (private_funcs or {}).items()},
+        }
+
+    def _copy_env(self, env):
+        return self._make_env(
+            env["paths"], env["dispatched"], env["fetchers"], env["funcs"], env["private_funcs"]
+        )
+
+    def _merge_env_into(self, target, source):
+        changed = False
+        for key in ("paths", "funcs", "private_funcs"):
+            for name, vals in source[key].items():
+                if not vals.issubset(target[key].get(name, set())):
+                    target[key].setdefault(name, set()).update(vals)
+                    changed = True
+        for key in ("dispatched", "fetchers"):
+            if not source[key].issubset(target[key]):
+                target[key].update(source[key])
+                changed = True
+        return changed
+
+    def _join_env(self, env_a, env_b):
+        joined = self._copy_env(env_a)
+        self._merge_env_into(joined, env_b)
+        return joined
+
+    def _clear_env_name(self, env, name):
+        env["paths"].pop(name, None)
+        env["dispatched"].discard(name)
+        env["fetchers"].discard(name)
+        env["funcs"].pop(name, None)
+        env["private_funcs"].pop(name, None)
+
+    def _filter_env(self, env, exclude_names):
+        filtered = self._copy_env(env)
+        for name in exclude_names:
+            self._clear_env_name(filtered, name)
+        return filtered
+
+    def _assign_target_names(self, target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(self._assign_target_names(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(self._assign_target_names(target.value))
+        return names
+
+    def _pattern_names(self, pattern):
+        names = set()
+        if hasattr(ast, "MatchAs") and isinstance(pattern, ast.MatchAs):
+            if pattern.name:
+                names.add(pattern.name)
+            if pattern.pattern is not None:
+                names.update(self._pattern_names(pattern.pattern))
+        elif hasattr(ast, "MatchStar") and isinstance(pattern, ast.MatchStar):
+            if pattern.name:
+                names.add(pattern.name)
+        elif hasattr(ast, "MatchMapping") and isinstance(pattern, ast.MatchMapping):
+            if pattern.rest:
+                names.add(pattern.rest)
+            for sub in pattern.patterns:
+                names.update(self._pattern_names(sub))
+        elif hasattr(ast, "MatchSequence") and isinstance(pattern, ast.MatchSequence):
+            for sub in pattern.patterns:
+                names.update(self._pattern_names(sub))
+        elif hasattr(ast, "MatchClass") and isinstance(pattern, ast.MatchClass):
+            for sub in pattern.patterns:
+                names.update(self._pattern_names(sub))
+            for sub in pattern.kwd_patterns:
+                names.update(self._pattern_names(sub))
+        elif hasattr(ast, "MatchOr") and isinstance(pattern, ast.MatchOr):
+            for sub in pattern.patterns:
+                names.update(self._pattern_names(sub))
+        return names
+
+    def _scope_assigned_names(self, scope_node):
+        assigned_names = set()
+        global_names = set()
+        nonlocal_names = set()
+        stack = list(scope_node.body) if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)) else [scope_node.body]
         while stack:
             cur = stack.pop()
-            nodes.append(cur)
             if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assigned_names.add(cur.name)
                 stack.extend(cur.decorator_list)
                 stack.extend(cur.args.defaults)
                 stack.extend(d for d in cur.args.kw_defaults if d is not None)
-            elif isinstance(cur, ast.Lambda):
+                continue
+            if isinstance(cur, ast.Lambda):
                 stack.extend(cur.args.defaults)
                 stack.extend(d for d in cur.args.kw_defaults if d is not None)
-            else:
-                stack.extend(ast.iter_child_nodes(cur))
-        return nodes
+                continue
+            if isinstance(cur, ast.ClassDef):
+                assigned_names.add(cur.name)
+                stack.extend(cur.decorator_list)
+                stack.extend(cur.bases)
+                stack.extend(kw.value for kw in cur.keywords)
+                continue
+            if isinstance(cur, ast.Global):
+                global_names.update(cur.names)
+            elif isinstance(cur, ast.Nonlocal):
+                nonlocal_names.update(cur.names)
+            elif isinstance(cur, ast.Assign):
+                for target in cur.targets:
+                    assigned_names.update(self._assign_target_names(target))
+            elif isinstance(cur, (ast.AnnAssign, ast.AugAssign)):
+                assigned_names.update(self._assign_target_names(cur.target))
+            elif isinstance(cur, ast.NamedExpr) and isinstance(cur.target, ast.Name):
+                assigned_names.add(cur.target.id)
+            elif isinstance(cur, (ast.For, ast.AsyncFor)):
+                assigned_names.update(self._assign_target_names(cur.target))
+            elif isinstance(cur, (ast.With, ast.AsyncWith)):
+                for item in cur.items:
+                    if item.optional_vars is not None:
+                        assigned_names.update(self._assign_target_names(item.optional_vars))
+            elif isinstance(cur, ast.ExceptHandler):
+                if cur.name:
+                    assigned_names.add(cur.name)
+            elif isinstance(cur, (ast.Import, ast.ImportFrom)):
+                for alias in cur.names:
+                    assigned_names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(cur, ast.Delete):
+                for target in cur.targets:
+                    assigned_names.update(self._assign_target_names(target))
+            elif hasattr(ast, "match_case") and isinstance(cur, ast.match_case):
+                assigned_names.update(self._pattern_names(cur.pattern))
+            stack.extend(ast.iter_child_nodes(cur))
+        return assigned_names, global_names, nonlocal_names
+
+    def _eval_binding(self, value, env):
+        markers = self._api_path_markers(value, env["paths"])
+        is_dispatched = self._is_dispatched_path(value, env["dispatched"])
+        is_fetcher = self._is_fetcher_expr(value, env["fetchers"])
+        if isinstance(value, ast.Lambda):
+            funcs = {value}
+            private_funcs = set()
+        elif isinstance(value, ast.Name):
+            funcs = set(env["funcs"].get(value.id, ()))
+            private_funcs = set(env["private_funcs"].get(value.id, ()))
+        else:
+            funcs = set()
+            private_funcs = set()
+        return markers, is_dispatched, is_fetcher, funcs, private_funcs
+
+    def _set_env_binding(self, env, name, binding):
+        markers, is_dispatched, is_fetcher, funcs, private_funcs = binding
+        if markers:
+            env["paths"][name] = set(markers)
+        else:
+            env["paths"].pop(name, None)
+        if is_dispatched:
+            env["dispatched"].add(name)
+        else:
+            env["dispatched"].discard(name)
+        if is_fetcher:
+            env["fetchers"].add(name)
+        else:
+            env["fetchers"].discard(name)
+        if funcs:
+            env["funcs"][name] = set(funcs)
+        else:
+            env["funcs"].pop(name, None)
+        if private_funcs:
+            env["private_funcs"][name] = set(private_funcs)
+        else:
+            env["private_funcs"].pop(name, None)
 
     def _is_fetcher_expr(self, expr, fetchers):
         if isinstance(expr, ast.Name) and expr.id in fetchers:
             return True
         if isinstance(expr, ast.Lambda):
             inner_fetchers = fetchers - self._param_names(expr)
-            for _, scope_nodes, _, _, local_fetchers, _, _, _ in self._iter_function_scopes(expr, inner_fetchers):
-                if any(
-                    isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in local_fetchers
-                    for sub in scope_nodes
-                ):
+            for event in self._iter_function_events(expr, inner_fetchers):
+                if (event[0] == "call"
+                        and isinstance(event[1].func, ast.Name)
+                        and event[1].func.id in event[2]["fetchers"]):
                     return True
         return False
 
@@ -518,319 +676,541 @@ class Managed(unittest.TestCase):
                 bound.add(param.arg)
         return bound
 
-    def _local_bindings(
-        self,
-        scope_node,
-        scope_nodes,
-        fetchers,
-        outer_paths=None,
-        outer_dispatched=None,
-        outer_funcs=None,
-        outer_private_funcs=None,
-        module_private_funcs=None,
-    ):
-        path_bindings = {k: set(v) for k, v in (outer_paths or {}).items()}
-        dispatched_vars = set(outer_dispatched or ())
-        local_fetchers = set(fetchers)
-        local_funcs = {k: set(v) for k, v in (outer_funcs or {}).items()}
-        local_private_funcs = {k: set(v) for k, v in (outer_private_funcs or {}).items()}
-        own_funcs = {}
-        assignments = []
-        assigned_names = set()
-        global_names = set()
-        nonlocal_names = set()
-        assigned_lambdas = set()
-        alias_rhs_ids = set()
-        for sub in scope_nodes:
-            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                own_funcs.setdefault(sub.name, set()).add(sub)
-                assigned_names.add(sub.name)
-            elif isinstance(sub, ast.Global):
-                global_names.update(sub.names)
-            elif isinstance(sub, ast.Nonlocal):
-                nonlocal_names.update(sub.names)
-            elif isinstance(sub, ast.Assign):
-                all_names = all(isinstance(target, ast.Name) for target in sub.targets)
-                for target in sub.targets:
-                    if isinstance(target, ast.Name):
-                        assignments.append((target.id, sub.value, all_names))
-                        assigned_names.add(target.id)
-            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.value is not None:
-                assignments.append((sub.target.id, sub.value, True))
-                assigned_names.add(sub.target.id)
-            elif isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
-                assignments.append((sub.target.id, sub.value, False))
-                assigned_names.add(sub.target.id)
-        params = self._param_names(scope_node)
-        shadowed = assigned_names - params - global_names - nonlocal_names
-        local_fetchers -= shadowed
-        for shadowed_name in shadowed:
-            path_bindings.pop(shadowed_name, None)
-            local_funcs.pop(shadowed_name, None)
-            local_private_funcs.pop(shadowed_name, None)
-        for param_name in params:
-            local_private_funcs.pop(param_name, None)
-        dispatched_vars -= shadowed
-        if "api" in global_names and "api" not in params:
-            local_fetchers.add("api")
-        if module_private_funcs:
-            for name in global_names - params:
-                if name in module_private_funcs:
-                    local_private_funcs[name] = set(module_private_funcs[name])
-        for fn_name, fn_nodes in own_funcs.items():
-            local_funcs.setdefault(fn_name, set()).update(fn_nodes)
-        changed = True
-        while changed:
-            changed = False
-            for name, value, is_pure_alias in assignments:
-                markers = self._api_path_markers(value, path_bindings)
-                if markers and not markers.issubset(path_bindings.get(name, set())):
-                    path_bindings.setdefault(name, set()).update(markers)
-                    changed = True
-                if name not in dispatched_vars and self._is_dispatched_path(value, dispatched_vars):
-                    dispatched_vars.add(name)
-                    changed = True
-                if name not in local_fetchers and self._is_fetcher_expr(value, local_fetchers):
-                    local_fetchers.add(name)
-                    changed = True
-                if isinstance(value, ast.Lambda):
-                    assigned_lambdas.add(id(value))
-                    if value not in local_funcs.get(name, set()):
-                        local_funcs.setdefault(name, set()).add(value)
-                        changed = True
-                elif isinstance(value, ast.Name):
-                    if value.id in local_funcs:
-                        if is_pure_alias:
-                            alias_rhs_ids.add(id(value))
-                        if not local_funcs[value.id].issubset(local_funcs.get(name, set())):
-                            local_funcs.setdefault(name, set()).update(local_funcs[value.id])
-                            changed = True
-                    if value.id in local_private_funcs:
-                        if is_pure_alias:
-                            alias_rhs_ids.add(id(value))
-                        if not local_private_funcs[value.id].issubset(local_private_funcs.get(name, set())):
-                            local_private_funcs.setdefault(name, set()).update(local_private_funcs[value.id])
-                            changed = True
-        return (
-            path_bindings,
-            dispatched_vars,
-            local_fetchers,
-            local_funcs,
-            local_private_funcs,
-            assigned_lambdas,
-            alias_rhs_ids,
-        )
-
-    def _iter_function_scopes(self, root_node, initial_fetchers, module_private_funcs=None):
+    def _iter_function_events(self, root_node, initial_fetchers, module_private_funcs=None):
         seen = {}
+        seen_ancestors = {}
         pending = []
-        def_envs = {}
-        called_funcs = set()
-        escaped_funcs = set()
+        def_info = {}
+        escaped_envs = {}
+        scope_exit_envs = {}
 
-        def enqueue(fn_node, fetchers, paths, dispatched, funcs, private_funcs):
+        def enqueue(fn_node, env, ancestors):
             key = id(fn_node)
             if key not in seen:
-                seen[key] = (
-                    set(fetchers),
-                    {k: set(v) for k, v in paths.items()},
-                    set(dispatched),
-                    {k: set(v) for k, v in funcs.items()},
-                    {k: set(v) for k, v in private_funcs.items()},
-                )
+                seen[key] = self._copy_env(env)
+                seen_ancestors[key] = {k: self._copy_env(v) for k, v in ancestors.items()}
                 pending.append(fn_node)
                 return
-            cur_fetchers, cur_paths, cur_dispatched, cur_funcs, cur_private_funcs = seen[key]
-            updated = False
-            if not fetchers.issubset(cur_fetchers):
-                cur_fetchers.update(fetchers)
-                updated = True
-            for k, v in paths.items():
-                if not v.issubset(cur_paths.get(k, set())):
-                    cur_paths.setdefault(k, set()).update(v)
+            updated = self._merge_env_into(seen[key], env)
+            cur_anc = seen_ancestors[key]
+            for anc_id, anc_env in ancestors.items():
+                if anc_id not in cur_anc:
+                    cur_anc[anc_id] = self._copy_env(anc_env)
                     updated = True
-            if not dispatched.issubset(cur_dispatched):
-                cur_dispatched.update(dispatched)
-                updated = True
-            for k, v in funcs.items():
-                if not v.issubset(cur_funcs.get(k, set())):
-                    cur_funcs.setdefault(k, set()).update(v)
-                    updated = True
-            for k, v in private_funcs.items():
-                if not v.issubset(cur_private_funcs.get(k, set())):
-                    cur_private_funcs.setdefault(k, set()).update(v)
+                elif self._merge_env_into(cur_anc[anc_id], anc_env):
                     updated = True
             if updated:
                 pending.append(fn_node)
 
-        def record_def_env(sub, fetchers, paths, dispatched, funcs, private_funcs):
-            key = id(sub)
-            if key not in def_envs:
-                def_envs[key] = (
-                    sub,
-                    set(fetchers),
-                    {k: set(v) for k, v in paths.items()},
-                    set(dispatched),
-                    {k: set(v) for k, v in funcs.items()},
-                    {k: set(v) for k, v in private_funcs.items()},
-                )
+        def record_def(fn_node, env, parent_id):
+            key = id(fn_node)
+            if key not in def_info:
+                def_info[key] = (fn_node, self._copy_env(env), parent_id)
+            else:
+                self._merge_env_into(def_info[key][1], env)
+
+        def record_escape(fn_node, env, scope_id, ancestors):
+            key = id(fn_node)
+            if key not in def_info:
                 return
-            _, cur_fetchers, cur_paths, cur_dispatched, cur_funcs, cur_private_funcs = def_envs[key]
-            cur_fetchers.update(fetchers)
-            for k, v in paths.items():
-                cur_paths.setdefault(k, set()).update(v)
-            cur_dispatched.update(dispatched)
-            for k, v in funcs.items():
-                cur_funcs.setdefault(k, set()).update(v)
-            for k, v in private_funcs.items():
-                cur_private_funcs.setdefault(k, set()).update(v)
+            _, def_env, parent_id = def_info[key]
+            parent_env = env if parent_id == scope_id else ancestors.get(parent_id, def_env)
+            if key not in escaped_envs:
+                escaped_envs[key] = (self._copy_env(parent_env), {k: self._copy_env(v) for k, v in ancestors.items()})
+            else:
+                self._merge_env_into(escaped_envs[key][0], parent_env)
+                for anc_id, anc_env in ancestors.items():
+                    if anc_id not in escaped_envs[key][1]:
+                        escaped_envs[key][1][anc_id] = self._copy_env(anc_env)
+                    else:
+                        self._merge_env_into(escaped_envs[key][1][anc_id], anc_env)
 
-        def enqueue_with_defaults(fn_id):
-            sub, def_fetchers, def_paths, def_dispatched, def_funcs, def_private_funcs = def_envs[fn_id]
-            nested_params = self._param_names(sub)
-            default_bound = self._default_fetcher_params(sub, def_fetchers)
-            enqueue(
-                sub,
-                (def_fetchers - nested_params) | default_bound,
-                {k: set(v) for k, v in def_paths.items() if k not in nested_params},
-                def_dispatched - nested_params,
-                {k: set(v) for k, v in def_funcs.items() if k not in nested_params},
-                {k: set(v) for k, v in def_private_funcs.items() if k not in nested_params},
-            )
-
-        enqueue(root_node, set(initial_fetchers), {}, set(), {}, module_private_funcs or {})
+        enqueue(
+            root_node,
+            self._make_env(fetchers=initial_fetchers, private_funcs=module_private_funcs or {}),
+            {},
+        )
         while pending:
             scope_node = pending.pop()
-            scope_fetchers, scope_paths, scope_dispatched, scope_funcs, scope_private_funcs = seen[id(scope_node)]
-            scope_nodes = self._scope_nodes(scope_node)
-            (
-                path_bindings,
-                dispatched_vars,
-                local_fetchers,
-                local_funcs,
-                local_private_funcs,
-                assigned_lambdas,
-                alias_rhs_ids,
-            ) = self._local_bindings(
-                scope_node,
-                scope_nodes,
-                scope_fetchers,
-                scope_paths,
-                scope_dispatched,
-                scope_funcs,
-                scope_private_funcs,
-                module_private_funcs,
-            )
-            for sub in scope_nodes:
-                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                    record_def_env(
-                        sub,
-                        local_fetchers,
-                        path_bindings,
-                        dispatched_vars,
-                        local_funcs,
-                        local_private_funcs,
-                    )
-            yield (
-                scope_node,
-                scope_nodes,
-                path_bindings,
-                dispatched_vars,
-                local_fetchers,
-                local_funcs,
-                local_private_funcs,
-                alias_rhs_ids,
-            )
-            direct_lambda_calls = set()
-            call_func_names = set()
-            for sub in scope_nodes:
-                if isinstance(sub, ast.Call):
-                    if isinstance(sub.func, ast.Lambda):
-                        nested = sub.func
-                        direct_lambda_calls.add(id(nested))
-                        called_funcs.add(id(nested))
-                        (
-                            _,
-                            def_fetchers,
-                            def_paths,
-                            def_dispatched,
-                            def_funcs,
-                            def_private_funcs,
-                        ) = def_envs[id(nested)]
-                        bound = self._bound_fetcher_params(sub, nested, local_fetchers, default_fetchers=def_fetchers)
+            scope_id = id(scope_node)
+            ancestors = seen_ancestors[scope_id]
+            env = self._copy_env(seen[scope_id])
+            assigned_names, global_names, nonlocal_names = self._scope_assigned_names(scope_node)
+            params = self._param_names(scope_node)
+            shadowed = assigned_names - params - global_names - nonlocal_names
+            for shadowed_name in shadowed:
+                self._clear_env_name(env, shadowed_name)
+            for param_name in params:
+                env["private_funcs"].pop(param_name, None)
+            if "api" in global_names and "api" not in params:
+                env["fetchers"].add("api")
+            if module_private_funcs:
+                for name in global_names - params:
+                    if name in module_private_funcs:
+                        env["private_funcs"][name] = set(module_private_funcs[name])
+
+            events = []
+
+            def enqueue_nested_call(call_node, nested, call_env):
+                if id(nested) not in def_info:
+                    return
+                _, def_default_env, parent_id = def_info[id(nested)]
+                parent_live_env = call_env if parent_id == scope_id else ancestors.get(parent_id, def_default_env)
+                bound = self._bound_fetcher_params(
+                    call_node, nested, call_env["fetchers"], default_fetchers=def_default_env["fetchers"]
+                )
+                nested_params = self._param_names(nested)
+                nested_env = self._filter_env(parent_live_env, nested_params)
+                nested_env["fetchers"].update(bound)
+                nested_ancestors = {k: self._copy_env(v) for k, v in ancestors.items()}
+                nested_ancestors[scope_id] = self._copy_env(call_env)
+                enqueue(nested, nested_env, nested_ancestors)
+
+            def eval_target_subexprs(target, cur_env):
+                if isinstance(target, (ast.Tuple, ast.List)):
+                    for elt in target.elts:
+                        eval_target_subexprs(elt, cur_env)
+                elif isinstance(target, ast.Starred):
+                    eval_target_subexprs(target.value, cur_env)
+                elif isinstance(target, ast.Attribute):
+                    eval_expr(target.value, cur_env)
+                elif isinstance(target, ast.Subscript):
+                    eval_expr(target.value, cur_env)
+                    eval_expr(target.slice, cur_env)
+
+            def eval_expr(expr, cur_env, pure_alias_rhs=False):
+                if expr is None:
+                    return
+                if isinstance(expr, ast.NamedExpr):
+                    eval_expr(expr.value, cur_env)
+                    if isinstance(expr.target, ast.Name):
+                        self._set_env_binding(cur_env, expr.target.id, self._eval_binding(expr.value, cur_env))
+                    return
+                if isinstance(expr, ast.Call):
+                    if isinstance(expr.func, ast.Lambda):
+                        for default in expr.func.args.defaults:
+                            eval_expr(default, cur_env)
+                        for default in expr.func.args.kw_defaults:
+                            eval_expr(default, cur_env)
+                        record_def(expr.func, cur_env, scope_id)
+                        for arg in expr.args:
+                            eval_expr(arg, cur_env)
+                        for kw in expr.keywords:
+                            eval_expr(kw.value, cur_env)
+                        call_env = self._copy_env(cur_env)
+                        events.append(("call", expr, call_env))
+                        enqueue_nested_call(expr, expr.func, call_env)
+                        return
+                    if isinstance(expr.func, ast.Name):
+                        for arg in expr.args:
+                            eval_expr(arg, cur_env)
+                        for kw in expr.keywords:
+                            eval_expr(kw.value, cur_env)
+                        call_env = self._copy_env(cur_env)
+                        events.append(("call", expr, call_env))
+                        for nested in call_env["funcs"].get(expr.func.id, ()):
+                            enqueue_nested_call(expr, nested, call_env)
+                        return
+                    eval_expr(expr.func, cur_env)
+                    for arg in expr.args:
+                        eval_expr(arg, cur_env)
+                    for kw in expr.keywords:
+                        eval_expr(kw.value, cur_env)
+                    events.append(("call", expr, self._copy_env(cur_env)))
+                    return
+                if isinstance(expr, ast.Lambda):
+                    for default in expr.args.defaults:
+                        eval_expr(default, cur_env)
+                    for default in expr.args.kw_defaults:
+                        eval_expr(default, cur_env)
+                    record_def(expr, cur_env, scope_id)
+                    if not pure_alias_rhs:
+                        record_escape(expr, cur_env, scope_id, ancestors)
+                    return
+                if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
+                    if not pure_alias_rhs:
+                        for nested in cur_env["funcs"].get(expr.id, ()):
+                            record_escape(nested, cur_env, scope_id, ancestors)
+                        if expr.id in cur_env["private_funcs"]:
+                            events.append(("escape_private", expr, set(cur_env["private_funcs"][expr.id])))
+                    return
+                if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+                    eval_expr(expr.left, cur_env)
+                    eval_expr(expr.right, cur_env)
+                    events.append(("div", expr, self._copy_env(cur_env)))
+                    return
+                if isinstance(expr, ast.IfExp):
+                    eval_expr(expr.test, cur_env)
+                    env_a = self._copy_env(cur_env)
+                    env_b = self._copy_env(cur_env)
+                    eval_expr(expr.body, env_a)
+                    eval_expr(expr.orelse, env_b)
+                    cur_env.clear()
+                    cur_env.update(self._join_env(env_a, env_b))
+                    return
+                if isinstance(expr, ast.BoolOp):
+                    if expr.values:
+                        eval_expr(expr.values[0], cur_env)
+                        running = self._copy_env(cur_env)
+                        for val in expr.values[1:]:
+                            eval_expr(val, running)
+                            self._merge_env_into(cur_env, running)
+                    return
+                if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    comp_env = self._copy_env(cur_env)
+                    for index, gen in enumerate(expr.generators):
+                        eval_expr(gen.iter, cur_env if index == 0 else comp_env)
+                        for target_name in self._assign_target_names(gen.target):
+                            self._clear_env_name(comp_env, target_name)
+                        for cond in gen.ifs:
+                            eval_expr(cond, comp_env)
+                    if isinstance(expr, ast.DictComp):
+                        eval_expr(expr.key, comp_env)
+                        eval_expr(expr.value, comp_env)
+                    else:
+                        eval_expr(expr.elt, comp_env)
+                    return
+                for child in ast.iter_child_nodes(expr):
+                    if isinstance(child, ast.expr):
+                        eval_expr(child, cur_env)
+
+            def exec_stmts(stmts, cur_env):
+                for stmt in stmts:
+                    if isinstance(stmt, ast.Assign):
+                        all_names = all(isinstance(target, ast.Name) for target in stmt.targets)
+                        is_pure_alias = all_names and isinstance(stmt.value, (ast.Name, ast.Lambda))
+                        eval_expr(stmt.value, cur_env, pure_alias_rhs=is_pure_alias)
+                        binding = self._eval_binding(stmt.value, cur_env)
+                        for target in stmt.targets:
+                            if isinstance(target, ast.Name):
+                                self._set_env_binding(cur_env, target.id, binding)
+                            else:
+                                eval_target_subexprs(target, cur_env)
+                                for target_name in self._assign_target_names(target):
+                                    self._clear_env_name(cur_env, target_name)
+                    elif isinstance(stmt, ast.AnnAssign):
+                        if stmt.value is not None:
+                            is_pure_alias = (
+                                isinstance(stmt.target, ast.Name)
+                                and isinstance(stmt.value, (ast.Name, ast.Lambda))
+                            )
+                            eval_expr(stmt.value, cur_env, pure_alias_rhs=is_pure_alias)
+                            if isinstance(stmt.target, ast.Name):
+                                binding = self._eval_binding(stmt.value, cur_env)
+                                self._set_env_binding(cur_env, stmt.target.id, binding)
+                            else:
+                                eval_target_subexprs(stmt.target, cur_env)
+                        elif not isinstance(stmt.target, ast.Name):
+                            eval_target_subexprs(stmt.target, cur_env)
+                    elif isinstance(stmt, ast.AugAssign):
+                        eval_expr(stmt.value, cur_env)
+                        if isinstance(stmt.target, ast.Name):
+                            markers = set(cur_env["paths"].get(stmt.target.id, ())) | self._api_path_markers(
+                                stmt.value, cur_env["paths"]
+                            )
+                            self._clear_env_name(cur_env, stmt.target.id)
+                            if markers:
+                                cur_env["paths"][stmt.target.id] = markers
+                        else:
+                            eval_target_subexprs(stmt.target, cur_env)
+                    elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for dec in stmt.decorator_list:
+                            eval_expr(dec, cur_env)
+                        for default in stmt.args.defaults:
+                            eval_expr(default, cur_env)
+                        for default in stmt.args.kw_defaults:
+                            eval_expr(default, cur_env)
+                        record_def(stmt, cur_env, scope_id)
+                        self._clear_env_name(cur_env, stmt.name)
+                        cur_env["funcs"][stmt.name] = {stmt}
+                        if stmt.decorator_list:
+                            record_escape(stmt, cur_env, scope_id, ancestors)
+                    elif isinstance(stmt, ast.ClassDef):
+                        for dec in stmt.decorator_list:
+                            eval_expr(dec, cur_env)
+                        for base in stmt.bases:
+                            eval_expr(base, cur_env)
+                        for kw in stmt.keywords:
+                            eval_expr(kw.value, cur_env)
+                        self._clear_env_name(cur_env, stmt.name)
+                    elif isinstance(stmt, ast.Delete):
+                        for target in stmt.targets:
+                            if isinstance(target, ast.Name):
+                                self._clear_env_name(cur_env, target.id)
+                            else:
+                                eval_target_subexprs(target, cur_env)
+                    elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                        for alias in stmt.names:
+                            self._clear_env_name(cur_env, alias.asname or alias.name.split(".")[0])
+                    elif isinstance(stmt, ast.Expr):
+                        eval_expr(stmt.value, cur_env)
+                    elif isinstance(stmt, ast.Return):
+                        eval_expr(stmt.value, cur_env)
+                        return cur_env, True
+                    elif isinstance(stmt, ast.Raise):
+                        eval_expr(stmt.exc, cur_env)
+                        eval_expr(stmt.cause, cur_env)
+                        return cur_env, True
+                    elif isinstance(stmt, ast.Assert):
+                        eval_expr(stmt.test, cur_env)
+                        eval_expr(stmt.msg, cur_env)
+                    elif isinstance(stmt, ast.If):
+                        eval_expr(stmt.test, cur_env)
+                        env_a, term_a = exec_stmts(stmt.body, self._copy_env(cur_env))
+                        env_b, term_b = exec_stmts(stmt.orelse, self._copy_env(cur_env))
+                        if term_a and term_b:
+                            return cur_env, True
+                        if term_a:
+                            cur_env = env_b
+                        elif term_b:
+                            cur_env = env_a
+                        else:
+                            cur_env = self._join_env(env_a, env_b)
+                    elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                        eval_expr(stmt.iter, cur_env)
+                        loop_env = self._copy_env(cur_env)
+                        while True:
+                            body_env = self._copy_env(loop_env)
+                            eval_target_subexprs(stmt.target, body_env)
+                            for target_name in self._assign_target_names(stmt.target):
+                                self._clear_env_name(body_env, target_name)
+                            after_body, body_term = exec_stmts(stmt.body, body_env)
+                            if body_term or not self._merge_env_into(loop_env, after_body):
+                                break
+                        else_env, else_term = exec_stmts(stmt.orelse, self._copy_env(loop_env))
+                        cur_env = loop_env if else_term else self._join_env(loop_env, else_env)
+                    elif isinstance(stmt, ast.While):
+                        loop_env = self._copy_env(cur_env)
+                        while True:
+                            body_env = self._copy_env(loop_env)
+                            eval_expr(stmt.test, body_env)
+                            after_body, body_term = exec_stmts(stmt.body, body_env)
+                            if body_term or not self._merge_env_into(loop_env, after_body):
+                                break
+                        eval_expr(stmt.test, loop_env)
+                        else_env, else_term = exec_stmts(stmt.orelse, self._copy_env(loop_env))
+                        cur_env = loop_env if else_term else self._join_env(loop_env, else_env)
+                    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                        for item in stmt.items:
+                            eval_expr(item.context_expr, cur_env)
+                            if item.optional_vars is not None:
+                                eval_target_subexprs(item.optional_vars, cur_env)
+                                for target_name in self._assign_target_names(item.optional_vars):
+                                    self._clear_env_name(cur_env, target_name)
+                        cur_env, body_term = exec_stmts(stmt.body, cur_env)
+                        if body_term:
+                            return cur_env, True
+                    elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                        try_join = self._copy_env(cur_env)
+                        body_env = self._copy_env(cur_env)
+                        body_term = False
+                        for body_stmt in stmt.body:
+                            body_env, body_term = exec_stmts([body_stmt], body_env)
+                            self._merge_env_into(try_join, body_env)
+                            if body_term:
+                                break
+                        branch_envs = []
+                        if not body_term:
+                            orelse_env, orelse_term = exec_stmts(stmt.orelse, body_env)
+                            if not orelse_term:
+                                branch_envs.append(orelse_env)
+                        for handler in stmt.handlers:
+                            handler_env = self._copy_env(try_join)
+                            eval_expr(handler.type, handler_env)
+                            if handler.name:
+                                self._clear_env_name(handler_env, handler.name)
+                            handler_env, handler_term = exec_stmts(handler.body, handler_env)
+                            if not handler_term:
+                                branch_envs.append(handler_env)
+                        if branch_envs:
+                            merged = branch_envs[0]
+                            for extra in branch_envs[1:]:
+                                merged = self._join_env(merged, extra)
+                            cur_env, final_term = exec_stmts(stmt.finalbody, merged)
+                            if final_term:
+                                return cur_env, True
+                        else:
+                            exec_stmts(stmt.finalbody, self._copy_env(try_join))
+                            return cur_env, True
+                    elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                        eval_expr(stmt.subject, cur_env)
+                        branch_envs = []
+                        has_wildcard = False
+                        for case in stmt.cases:
+                            case_env = self._copy_env(cur_env)
+                            for target_name in self._pattern_names(case.pattern):
+                                self._clear_env_name(case_env, target_name)
+                            if case.guard is not None:
+                                eval_expr(case.guard, case_env)
+                            elif (hasattr(ast, "MatchAs")
+                                    and isinstance(case.pattern, ast.MatchAs)
+                                    and case.pattern.pattern is None):
+                                has_wildcard = True
+                            case_env, case_term = exec_stmts(case.body, case_env)
+                            if not case_term:
+                                branch_envs.append(case_env)
+                        if not has_wildcard:
+                            branch_envs.append(cur_env)
+                        if not branch_envs:
+                            return cur_env, True
+                        cur_env = branch_envs[0]
+                        for extra in branch_envs[1:]:
+                            cur_env = self._join_env(cur_env, extra)
+                return cur_env, False
+
+            if isinstance(scope_node, ast.Lambda):
+                eval_expr(scope_node.body, env)
+                exit_env = env
+            else:
+                exit_env, _ = exec_stmts(scope_node.body, env)
+
+            if scope_id not in scope_exit_envs:
+                scope_exit_envs[scope_id] = self._copy_env(exit_env)
+            else:
+                self._merge_env_into(scope_exit_envs[scope_id], exit_env)
+
+            for event in events:
+                yield event
+
+            if not pending:
+                for fn_id, (escape_parent_env, escape_ancestors) in list(escaped_envs.items()):
+                    if fn_id in def_info:
+                        nested, def_default_env, parent_id = def_info[fn_id]
+                        merged_parent = self._copy_env(escape_parent_env)
+                        if parent_id in scope_exit_envs:
+                            self._merge_env_into(merged_parent, scope_exit_envs[parent_id])
                         nested_params = self._param_names(nested)
-                        enqueue(
-                            nested,
-                            (def_fetchers - nested_params) | bound,
-                            {k: set(v) for k, v in def_paths.items() if k not in nested_params},
-                            def_dispatched - nested_params,
-                            {k: set(v) for k, v in def_funcs.items() if k not in nested_params},
-                            {k: set(v) for k, v in def_private_funcs.items() if k not in nested_params},
-                        )
-                    elif isinstance(sub.func, ast.Name) and sub.func.id in local_funcs:
-                        call_func_names.add(id(sub.func))
-                        for nested in local_funcs[sub.func.id]:
-                            called_funcs.add(id(nested))
-                            (
-                                _,
-                                def_fetchers,
-                                def_paths,
-                                def_dispatched,
-                                def_funcs,
-                                def_private_funcs,
-                            ) = def_envs[id(nested)]
-                            bound = self._bound_fetcher_params(
-                                sub, nested, local_fetchers, default_fetchers=def_fetchers
-                            )
-                            nested_params = self._param_names(nested)
-                            enqueue(
-                                nested,
-                                (def_fetchers - nested_params) | bound,
-                                {k: set(v) for k, v in def_paths.items() if k not in nested_params},
-                                def_dispatched - nested_params,
-                                {k: set(v) for k, v in def_funcs.items() if k not in nested_params},
-                                {k: set(v) for k, v in def_private_funcs.items() if k not in nested_params},
-                            )
-            for sub in scope_nodes:
-                if (isinstance(sub, ast.Name)
-                        and isinstance(sub.ctx, ast.Load)
-                        and sub.id in local_funcs
-                        and id(sub) not in call_func_names
-                        and id(sub) not in alias_rhs_ids):
-                    for nested in local_funcs[sub.id]:
-                        escaped_funcs.add(id(nested))
-                elif (isinstance(sub, ast.Lambda)
-                        and id(sub) not in direct_lambda_calls
-                        and id(sub) not in assigned_lambdas):
-                    escaped_funcs.add(id(sub))
-            if not pending:
-                for fn_id in list(escaped_funcs):
-                    if fn_id in def_envs:
-                        enqueue_with_defaults(fn_id)
-            if not pending:
-                for fn_id in list(def_envs):
-                    if fn_id not in called_funcs:
-                        enqueue_with_defaults(fn_id)
+                        default_bound = self._default_fetcher_params(nested, def_default_env["fetchers"])
+                        nested_env = self._filter_env(merged_parent, nested_params)
+                        nested_env["fetchers"].update(default_bound)
+                        enqueue(nested, nested_env, escape_ancestors)
+
+    def _module_private_funcs(self, tree):
+        def copy_state(state):
+            return {k: set(v) for k, v in state.items()}
+
+        def merge_into(target, source):
+            changed = False
+            for k, v in source.items():
+                if not v.issubset(target.get(k, set())):
+                    target.setdefault(k, set()).update(v)
+                    changed = True
+            return changed
+
+        def join_state(state_a, state_b):
+            joined = copy_state(state_a)
+            merge_into(joined, state_b)
+            return joined
+
+        def exec_module_stmts(stmts, state):
+            for stmt in stmts:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if stmt.name.startswith("_"):
+                        state[stmt.name] = {stmt.name}
+                    else:
+                        state.pop(stmt.name, None)
+                elif isinstance(stmt, ast.Assign):
+                    rhs = set(state[stmt.value.id]) if isinstance(stmt.value, ast.Name) and stmt.value.id in state else set()
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            if rhs:
+                                state[target.id] = set(rhs)
+                            else:
+                                state.pop(target.id, None)
+                        else:
+                            for target_name in self._assign_target_names(target):
+                                state.pop(target_name, None)
+                elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                    if isinstance(stmt.target, ast.Name):
+                        rhs = set(state[stmt.value.id]) if isinstance(stmt.value, ast.Name) and stmt.value.id in state else set()
+                        if rhs:
+                            state[stmt.target.id] = set(rhs)
+                        else:
+                            state.pop(stmt.target.id, None)
+                elif isinstance(stmt, ast.Delete):
+                    for target in stmt.targets:
+                        for target_name in self._assign_target_names(target):
+                            state.pop(target_name, None)
+                elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    for alias in stmt.names:
+                        state.pop(alias.asname or alias.name.split(".")[0], None)
+                elif isinstance(stmt, ast.ClassDef):
+                    state.pop(stmt.name, None)
+                elif isinstance(stmt, ast.If):
+                    state = join_state(
+                        exec_module_stmts(stmt.body, copy_state(state)),
+                        exec_module_stmts(stmt.orelse, copy_state(state)),
+                    )
+                elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                    loop_state = copy_state(state)
+                    while True:
+                        body_state = copy_state(loop_state)
+                        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                            for target_name in self._assign_target_names(stmt.target):
+                                body_state.pop(target_name, None)
+                        after_body = exec_module_stmts(stmt.body, body_state)
+                        if not merge_into(loop_state, after_body):
+                            break
+                    else_state = exec_module_stmts(stmt.orelse, copy_state(loop_state))
+                    state = join_state(loop_state, else_state)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        if item.optional_vars is not None:
+                            for target_name in self._assign_target_names(item.optional_vars):
+                                state.pop(target_name, None)
+                    state = exec_module_stmts(stmt.body, state)
+                elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                    try_join = copy_state(state)
+                    body_state = copy_state(state)
+                    for body_stmt in stmt.body:
+                        body_state = exec_module_stmts([body_stmt], body_state)
+                        merge_into(try_join, body_state)
+                    merged = exec_module_stmts(stmt.orelse, body_state)
+                    for handler in stmt.handlers:
+                        handler_state = copy_state(try_join)
+                        if handler.name:
+                            handler_state.pop(handler.name, None)
+                        merged = join_state(merged, exec_module_stmts(handler.body, handler_state))
+                    state = exec_module_stmts(stmt.finalbody, merged)
+                elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                    branches = []
+                    has_wildcard = False
+                    for case in stmt.cases:
+                        case_state = copy_state(state)
+                        for target_name in self._pattern_names(case.pattern):
+                            case_state.pop(target_name, None)
+                        if (case.guard is None
+                                and hasattr(ast, "MatchAs")
+                                and isinstance(case.pattern, ast.MatchAs)
+                                and case.pattern.pattern is None):
+                            has_wildcard = True
+                        branches.append(exec_module_stmts(case.body, case_state))
+                    if not has_wildcard:
+                        branches.append(state)
+                    state = branches[0]
+                    for extra in branches[1:]:
+                        state = join_state(state, extra)
+            return state
+
+        return exec_module_stmts(tree.body, {})
 
     def _is_extracted_ci_control_helper(self, node, fetchers):
-        for _, scope_nodes, path_bindings, dispatched_vars, local_fetchers, _, _, _ in self._iter_function_scopes(
-            node, fetchers
-        ):
-            for sub in scope_nodes:
-                if isinstance(sub, ast.Call):
-                    if isinstance(sub.func, ast.Name) and sub.func.id in local_fetchers:
-                        call_args = list(sub.args) + [kw.value for kw in sub.keywords]
-                        if any(self._api_path_markers(arg, path_bindings) for arg in call_args):
-                            return True
-                    if self._is_dispatched_path(sub, dispatched_vars):
+        for event in self._iter_function_events(node, fetchers):
+            kind, sub, env = event[0], event[1], event[2]
+            if kind == "call":
+                if isinstance(sub.func, ast.Name) and sub.func.id in env["fetchers"]:
+                    call_args = list(sub.args) + [kw.value for kw in sub.keywords]
+                    if any(self._api_path_markers(arg, env["paths"]) for arg in call_args):
                         return True
-                    if (isinstance(sub.func, ast.Attribute)
-                            and sub.func.attr in ("mkdir", "touch", "exists")
-                            and self._is_dispatched_path(sub.func.value, dispatched_vars)):
-                        return True
-                elif isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div):
-                    if self._is_dispatched_path(sub, dispatched_vars):
-                        return True
+                if self._is_dispatched_path(sub, env["dispatched"]):
+                    return True
+                if (isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr in ("mkdir", "touch", "exists")
+                        and self._is_dispatched_path(sub.func.value, env["dispatched"])):
+                    return True
+            elif kind == "div":
+                if self._is_dispatched_path(sub, env["dispatched"]):
+                    return True
         return False
 
     def _extracted_ci_control_helpers(self, source):
@@ -839,24 +1219,7 @@ class Managed(unittest.TestCase):
             node.name: node for node in tree.body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
-        private_defs = {name for name in defs if name.startswith("_")}
-        module_private_funcs = {name: {name} for name in private_defs}
-        module_assignments = []
-        for stmt in tree.body:
-            if isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        module_assignments.append((target.id, stmt.value))
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-                module_assignments.append((stmt.target.id, stmt.value))
-        changed = True
-        while changed:
-            changed = False
-            for target_name, value in module_assignments:
-                if isinstance(value, ast.Name) and value.id in module_private_funcs:
-                    if not module_private_funcs[value.id].issubset(module_private_funcs.get(target_name, set())):
-                        module_private_funcs.setdefault(target_name, set()).update(module_private_funcs[value.id])
-                        changed = True
+        module_private_funcs = self._module_private_funcs(tree)
         controls = {
             "decide": {"api", "get"},
             "process": {"api"},
@@ -870,46 +1233,29 @@ class Managed(unittest.TestCase):
             pending = [(defs[name], set(initial_fetchers))]
             while pending:
                 current_node, current_fetchers = pending.pop()
-                for (
-                    _,
-                    scope_nodes,
-                    _,
-                    _,
-                    local_fetchers,
-                    _,
-                    local_private_funcs,
-                    alias_rhs_ids,
-                ) in self._iter_function_scopes(
+                for event in self._iter_function_events(
                     current_node, current_fetchers, module_private_funcs
                 ):
-                    call_func_names = set()
-                    for sub in scope_nodes:
-                        if (isinstance(sub, ast.Call)
-                                and isinstance(sub.func, ast.Name)
-                                and sub.func.id in local_private_funcs):
-                            call_func_names.add(id(sub.func))
-                            for callee in local_private_funcs[sub.func.id]:
+                    if event[0] == "call":
+                        sub, env = event[1], event[2]
+                        if isinstance(sub.func, ast.Name) and sub.func.id in env["private_funcs"]:
+                            for callee in env["private_funcs"][sub.func.id]:
                                 callee_def = defs[callee]
                                 bound = self._global_fetchers(callee_def) | self._bound_fetcher_params(
-                                    sub, callee_def, local_fetchers
+                                    sub, callee_def, env["fetchers"]
                                 )
                                 if callee not in seen_fetchers or not bound.issubset(seen_fetchers[callee]):
                                     seen_fetchers.setdefault(callee, set()).update(bound)
                                     pending.append((callee_def, set(seen_fetchers[callee])))
-                    for sub in scope_nodes:
-                        if (isinstance(sub, ast.Name)
-                                and isinstance(sub.ctx, ast.Load)
-                                and id(sub) not in call_func_names
-                                and id(sub) not in alias_rhs_ids
-                                and sub.id in local_private_funcs):
-                            for callee in local_private_funcs[sub.id]:
-                                callee_def = defs[callee]
-                                default_fetchers = self._global_fetchers(callee_def) | self._default_fetcher_params(
-                                    callee_def, {"api"}
-                                )
-                                if callee not in seen_fetchers or not default_fetchers.issubset(seen_fetchers[callee]):
-                                    seen_fetchers.setdefault(callee, set()).update(default_fetchers)
-                                    pending.append((callee_def, set(seen_fetchers[callee])))
+                    elif event[0] == "escape_private":
+                        for callee in event[2]:
+                            callee_def = defs[callee]
+                            default_fetchers = self._global_fetchers(callee_def) | self._default_fetcher_params(
+                                callee_def, {"api"}
+                            )
+                            if callee not in seen_fetchers or not default_fetchers.issubset(seen_fetchers[callee]):
+                                seen_fetchers.setdefault(callee, set()).update(default_fetchers)
+                                pending.append((callee_def, set(seen_fetchers[callee])))
             used = sorted(
                 helper for helper, helper_fetchers in seen_fetchers.items()
                 if self._is_extracted_ci_control_helper(defs[helper], helper_fetchers)
@@ -1280,6 +1626,233 @@ class Managed(unittest.TestCase):
             + custom_fetch_helper
         )
         self.assertEqual(self._extracted_ci_control_helpers(custom_alias_fetcher), {"decide": ["_trace_custom"]})
+
+        reassigned_helpers = (
+            '\n\ndef _query_api(q):\n'
+            '    api(q["repo"], "/pulls/%d" % q["pr"])\n'
+            '    return q["repo"]\n'
+            '\n\ndef _log_only(q):\n'
+            '    print("/pulls/%d" % q["pr"])\n'
+            '    return q["repo"]\n'
+        )
+        local_reassigned_to_log = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _query_api\n    handler = _log_only\n    repo = handler(q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(local_reassigned_to_log), {})
+
+        local_reassigned_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _log_only\n    handler = _query_api\n    repo = handler(q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(local_reassigned_to_api), {"decide": ["_query_api"]})
+
+        local_reassigned_to_print = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _query_api\n    handler = print\n    handler(q)\n    repo = q["repo"]\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(local_reassigned_to_print), {})
+
+        local_reassigned_from_print = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = print\n    handler = _query_api\n    repo = handler(q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(local_reassigned_from_print), {"decide": ["_query_api"]})
+
+        call_before_reassign_to_log = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _query_api\n    repo = handler(q)\n    handler = _log_only\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(call_before_reassign_to_log), {"decide": ["_query_api"]})
+
+        call_before_reassign_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _log_only\n    repo = handler(q)\n    handler = _query_api\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(call_before_reassign_to_api), {})
+
+        module_reassigned_to_log = (
+            source.replace('    repo = q["repo"]\n', '    repo = _handler(q)\n', 1)
+            + reassigned_helpers
+            + '\n_handler = _query_api\n_handler = _log_only\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(module_reassigned_to_log), {})
+
+        module_reassigned_to_api = (
+            source.replace('    repo = q["repo"]\n', '    repo = _handler(q)\n', 1)
+            + reassigned_helpers
+            + '\n_handler = _log_only\n_handler = _query_api\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(module_reassigned_to_api), {"decide": ["_query_api"]})
+
+        module_reassigned_to_print = (
+            source.replace('    repo = q["repo"]\n', '    _handler(q)\n    repo = q["repo"]\n', 1)
+            + reassigned_helpers
+            + '\n_handler = _query_api\n_handler = print\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(module_reassigned_to_print), {})
+
+        chained_reassigned_target = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    first = _query_api\n    second = first\n    second = _log_only\n    repo = second(q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(chained_reassigned_target), {})
+
+        chained_reassigned_source = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    first = _query_api\n    second = first\n    first = _log_only\n    repo = second(q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(chained_reassigned_source), {"decide": ["_query_api"]})
+
+        conditional_branch_alias = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    if q.get("flag"):\n        handler = _query_api\n    else:\n        handler = _log_only\n    repo = handler(q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(conditional_branch_alias), {"decide": ["_query_api"]})
+
+        conditional_then_overwrite = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    if q.get("flag"):\n        handler = _query_api\n    handler = _log_only\n    repo = handler(q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(conditional_then_overwrite), {})
+
+        nested_reassigned_to_log = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_reassigned_nested(q)\n', 1)
+            + '\n\ndef _trace_reassigned_nested(q):\n'
+              '    def _query():\n'
+              '        api("/pulls/%d" % q["pr"])\n'
+              '    def _log():\n'
+              '        print("/pulls/%d" % q["pr"])\n'
+              '    handler = _query\n'
+              '    handler = _log\n'
+              '    handler()\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(nested_reassigned_to_log), {})
+
+        nested_reassigned_to_api = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_reassigned_nested_api(q)\n', 1)
+            + '\n\ndef _trace_reassigned_nested_api(q):\n'
+              '    def _query():\n'
+              '        api("/pulls/%d" % q["pr"])\n'
+              '    def _log():\n'
+              '        print("/pulls/%d" % q["pr"])\n'
+              '    handler = _log\n'
+              '    handler = _query\n'
+              '    handler()\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(nested_reassigned_to_api), {"decide": ["_trace_reassigned_nested_api"]})
+
+        closure_reassigned_to_log = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _query_api\n    def _run():\n        return handler(q)\n    handler = _log_only\n    repo = _run()\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(closure_reassigned_to_log), {})
+
+        closure_reassigned_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _log_only\n    def _run():\n        return handler(q)\n    handler = _query_api\n    repo = _run()\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(closure_reassigned_to_api), {"decide": ["_query_api"]})
+
+        escaped_after_reassign_to_log = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _query_api\n    handler = _log_only\n    callbacks = [handler]\n    repo = q["repo"]\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(escaped_after_reassign_to_log), {})
+
+        escaped_before_reassign_to_log = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _query_api\n    callbacks = [handler]\n    handler = _log_only\n    repo = q["repo"]\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(escaped_before_reassign_to_log), {"decide": ["_query_api"]})
+
+        loop_reassigned_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _log_only\n    for _ in range(2):\n        repo = handler(q)\n        handler = _query_api\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(loop_reassigned_to_api), {"decide": ["_query_api"]})
+
+        fetcher_reassigned_to_print = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_reassigned_fetcher(q)\n', 1)
+            + '\n\ndef _trace_reassigned_fetcher(q):\n'
+              '    fetch = api\n'
+              '    fetch = print\n'
+              '    fetch("/pulls/%d" % q["pr"])\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(fetcher_reassigned_to_print), {})
+
+        fetcher_reassigned_to_api = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_reassigned_fetcher_api(q)\n', 1)
+            + '\n\ndef _trace_reassigned_fetcher_api(q):\n'
+              '    fetch = print\n'
+              '    fetch = api\n'
+              '    fetch("/pulls/%d" % q["pr"])\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(fetcher_reassigned_to_api), {"decide": ["_trace_reassigned_fetcher_api"]})
 
         regressed = (
             'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
