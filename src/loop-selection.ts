@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { routineCommit } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, selectionAPI } from "./github";
-import { delay, type LoopEffects } from "./loop-effects";
+import { type LoopEffects, nextRetryAt } from "./loop-effects";
 import { routineCredentials } from "./loop-routine";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
@@ -34,9 +34,30 @@ export function parseDecision(value: unknown, count: number): Decision {
   return { action, choice: value.choice, reason: value.reason.trim() };
 }
 
+export function selectionAnswer(body: string, count: number) {
+  const value = JSON.parse(body);
+  const decision = parseDecision(value, count);
+  if (
+    value.action !== decision.action ||
+    sensitivePatch(decision.reason) ||
+    /[<>\x60\p{Cc}]|https?:/iu.test(value.reason)
+  )
+    throw Error("Invalid selection reply");
+  return decision;
+}
+
+export function safeSelection(input: string) {
+  return (
+    input.length <= 32000 &&
+    !sensitivePatch(input.replaceAll('\\"', '"')) &&
+    !/<\/?routine-fire-payload/i.test(input)
+  );
+}
 const kind = "routine-selection";
-export type Selection = { revision: string; poll: boolean };
+export type Selection = { revision: string; poll: boolean; lastAsked?: number };
 type Session = {
+  provider?: string;
+  failed?: boolean;
   id: string;
   session: string;
   started: number;
@@ -51,11 +72,22 @@ export function selectionPlan(
   revision: string,
   input: string,
   now: number,
-): { reason: string; selection: Selection } | { decision: Decision } | { reason: string } {
+  trigger: string,
+):
+  | { reason: string; selection: Selection }
+  | { decision: Decision; codex: boolean }
+  | { reason: string } {
   const prior = effects.receipt(repo, kind, key, revision);
   if (prior?.state === "sent" && prior.result) {
     const session: Session = JSON.parse(prior.result);
-    if (session.decision) return { decision: session.decision };
+    const codex = session.provider === "codex";
+    if (session.decision) return { decision: session.decision, codex };
+    if (codex)
+      return {
+        reason: session.failed
+          ? "Selección de Codex sin confirmar. No se repetirá."
+          : "Esperando la selección de Codex en la PC.",
+      };
     return {
       selection: { revision, poll: true },
       reason:
@@ -66,17 +98,22 @@ export function selectionPlan(
   }
   if (prior?.state === "unknown")
     return { reason: "Envío a Claude sin confirmar. No se repetirá." };
-  if (prior?.state === "retry" && now < prior.created + delay(prior.attempts))
-    return { reason: "Claude rechazó el pedido. Se reintentará automáticamente." };
-  if (
-    input.length > 32000 ||
-    sensitivePatch(input.replaceAll('\\"', '"')) ||
-    /<\/?routine-fire-payload/i.test(input)
-  )
-    return { reason: "Contexto sensible o demasiado extenso para la rutina de Claude." };
-  const wait = effects.routineDelay(repo, key, now, true);
+  const codex = effects.prefersCodex(repo, "selection");
+  if (prior?.state === "retry" && now < nextRetryAt(prior))
+    return {
+      reason: prior.result
+        ? "En cola para Codex en la PC."
+        : "Se reintentará la selección automáticamente.",
+    };
+  if (!safeSelection(input))
+    return { reason: "Contexto sensible o demasiado extenso para seleccionar." };
+  const wait = !codex && effects.routineDelay(repo, key, now, true, trigger);
   if (wait) return { reason: wait.note };
-  return { selection: { revision, poll: false }, reason: "Pendiente de la rutina de Claude." };
+  const lastAsked = effects.latest(repo, kind, key)?.created;
+  return {
+    selection: { revision, poll: false, lastAsked },
+    reason: codex ? "En cola para Codex en la PC." : "En cola para la rutina de Claude.",
+  };
 }
 
 export async function selectWithRoutine(
@@ -98,51 +135,68 @@ export async function selectWithRoutine(
   } = query;
   const { env, request, client = selectionAPI } = transport;
   try {
-    const api = client(repo);
     if (!poll) {
       const config = routineCredentials(repo, env);
-      const parent = (await api("branches/develop")).commit?.sha;
-      if (typeof parent !== "string" || !oid.test(parent) || !current()) return;
+      if (!safeSelection(input) || !current()) return;
+      const codex = effects.prefersCodex(repo, "selection");
+      const parent = codex ? undefined : (await client(repo)("branches/develop")).commit?.sha;
+      if ((!codex && (typeof parent !== "string" || !oid.test(parent))) || !current()) return;
+      if (codex !== effects.prefersCodex(repo, "selection")) return;
       // develop anchors only the empty response commit. The choice depends
       // on the Stitch alternatives and related work, never on a code diff.
-      await effects.once(repo, kind, key, revision, async () => {
-        const id = randomBytes(16).toString("hex");
-        const payload = JSON.stringify({
-          mode: "loop-select",
-          repository: fullName(repo),
-          id,
-          base: "develop",
-          base_sha: parent,
-          branch: "claude/select-" + id,
-          context: JSON.parse(input),
-        });
-        const started = Date.now();
-        const session = await fireRoutine(config.id, config.token, payload, request);
-        if (!session) throw Error("Unconfirmed selection trigger");
-        return JSON.stringify({ id, session, started, parent });
-      });
+      await effects.once(
+        repo,
+        kind,
+        key,
+        revision,
+        async () => {
+          if (!parent) throw Error("Selection provider changed");
+          const id = randomBytes(16).toString("hex");
+          const payload = JSON.stringify({
+            mode: "loop-select",
+            repository: fullName(repo),
+            id,
+            base: "develop",
+            base_sha: parent,
+            branch: "claude/select-" + id,
+            context: JSON.parse(input),
+          });
+          const started = Date.now();
+          const session = await fireRoutine(
+            effects.budget,
+            config.id,
+            config.token,
+            payload,
+            request,
+          );
+          if (!session) throw Error("Unconfirmed selection trigger");
+          return JSON.stringify({ id, session, started, parent });
+        },
+        {
+          trigger: config.id,
+          codexOffer: JSON.stringify({
+            provider: "codex",
+            purpose: "selection",
+            count,
+            input: JSON.parse(input),
+          }),
+        },
+      );
       return;
     }
     const prior = effects.receipt(repo, kind, key, revision);
     if (prior?.state !== "sent" || !prior.result) return;
     const task: Session = JSON.parse(prior.result);
-    if (task.decision) return;
+    if (task.decision || task.provider === "codex") return;
     const reply = await routineCommit(
-      api,
+      client(repo),
       task.parent,
       task,
       "select",
       "Stitch-Selection: " + task.id,
     );
     if (!reply?.body || !current()) return;
-    const value = JSON.parse(reply.body);
-    const decision = parseDecision(value, count);
-    if (
-      value.action !== decision.action ||
-      sensitivePatch(decision.reason) ||
-      /[<>\x60\p{Cc}]|https?:/iu.test(value.reason)
-    )
-      throw Error("Invalid selection reply");
+    const decision = selectionAnswer(reply.body, count);
     if (
       effects.confirm(
         repo,

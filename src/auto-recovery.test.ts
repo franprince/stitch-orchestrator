@@ -6,7 +6,7 @@ import { ApprovedWorker } from "./fixtures/approved-worker";
 import { batchSummaries } from "./metrics";
 import { fullName, Queue } from "./queue";
 import { classifyReview } from "./review-model";
-import { blockedReview, mismatchedSession } from "./review-report";
+import { blockedReview, mismatchedSession, remoteReviewTimeout } from "./review-report";
 import { reviewTarget } from "./review-requests";
 import type { Batch, Worker } from "./worker";
 
@@ -1216,6 +1216,63 @@ test("a failed integration can be replaced only if the same untouched PR is stil
   }
 });
 
+test("only one confirmed timeout retry survives restart and consumes the remaining attempt", async () => {
+  const s = sandbox();
+  s.source(3, "a").additions = 500;
+  s.original([3], "expired", "No result after 1h");
+  await s.worker.tick([repo]);
+  const b = s.worker.all()[0];
+  expect(s.worker.recoveryEligibility(b)).toEqual({ eligible: true, timeout: true });
+  expect((await s.worker.retryTimeout(b.id, () => false)).ok).toBeFalse();
+  const result = await Promise.all([1, 2].map(() => s.worker.retryTimeout(b.id, () => true)));
+  expect(result.filter((x) => x.ok).map((x) => x.code)).toEqual(["timeout-queued"]);
+  expect(s.calls).toHaveLength(0);
+  await s.boot().tick([repo]);
+  expect(s.worker.findById(b.id)?.state).toBe("superseded");
+  expect(s.worker.all().find((r) => r.recoveredFrom === b.id)).toMatchObject({
+    attempt: 2,
+    session: "cse_new",
+    base_sha: s.base.sha,
+  });
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+});
+test("a timeout never overrides a changed source, a pause, a late result or an uncertain dispatch", async () => {
+  for (const mode of ["moved", "late", "after", "changes", "newer"]) {
+    const s = sandbox();
+    const p = s.source(3, "a");
+    const b = s.original([3], "old", "No result after 1h");
+    const expired = s.worker.findById(b.id)!;
+    for (const patch of [
+      { session: undefined },
+      { pr: 12 },
+      { attempt: 2 },
+      { reviewVerdict: "blocked" as const },
+    ])
+      expect(s.worker.recoveryEligibility({ ...expired, ...patch }).eligible).toBeFalse();
+    expect(s.worker.recoveryEligibility(expired, { paused: true }).eligible).toBeFalse();
+    const retry = () => s.worker.retryTimeout(b.id, () => true);
+    if (mode === "after") expect((await retry()).ok).toBeTrue();
+    if (mode === "late" || mode === "after") {
+      const api = s.worker.client(repo);
+      s.worker.client =
+        () =>
+        async (path, ...args) =>
+          path.startsWith("git/matching-refs/")
+            ? [{ ref: "refs/heads/claude/stitch-old" }]
+            : api(path, ...args);
+      if (mode === "late") expect((await retry()).code).toBe("late-result");
+      else await s.worker.tick([repo]);
+      expect(s.worker.findById(b.id)?.state).toBe("waiting");
+    } else {
+      if (mode === "moved") p.head.sha = hash("f");
+      if (mode === "changes") s.changes.add(3);
+      if (mode === "newer") s.original([3], "new");
+      expect((await retry()).ok).toBeFalse();
+    }
+    expect(s.calls).toHaveLength(0);
+  }
+});
 test("a late routine result is checked using the original session without a second dispatch", async () => {
   const { worker, source, original, calls } = sandbox();
   source(3, "a");
@@ -1926,4 +1983,30 @@ test("a verified Loop handoff releases one idle job atomically and cannot overri
   s.worker.save(c, "observing", reason);
   expect(s.worker.resumeLoop(c, 1, p.head.sha)).toBeFalse();
   expect(s.q.list()[0].state).toBe("observing");
+});
+
+test("a shared review timeout releases only the approved source even after its sibling advances", () => {
+  const s = sandbox();
+  const a = s.source(1, "a");
+  const b = s.source(2, "b");
+  const prior = s.original([1, 2]);
+  delete prior.session;
+  prior.cloud = { phase: "review", jobs: [] };
+  prior.recovery = prior.items.map((i) => ({
+    pr: i.pr,
+    sha: i.head_sha,
+    status: "waiting",
+    reason: "timeout",
+  }));
+  s.worker.save(prior, "waiting", remoteReviewTimeout);
+  expect(s.worker.resumeLoop(prior, 1, a.head.sha)).toBeTrue();
+  expect(s.worker.resumeLoop(prior, 2, b.head.sha)).toBeFalse();
+  expect(s.q.list().find((j) => j.num === 2)?.state).toBe("waiting");
+  const next = s.original([1], "next");
+  s.worker.save(next, "awaiting");
+  const w = s.boot();
+  const updated = w.findById(prior.id)!;
+  expect(w.resumeLoop(updated, 2, b.head.sha)).toBeTrue();
+  expect(w.findById(next.id)?.state).toBe("awaiting");
+  expect(w.findById(prior.id)?.recovery?.map((r) => r.loopHead)).toEqual([a.head.sha, b.head.sha]);
 });

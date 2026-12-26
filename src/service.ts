@@ -2,13 +2,15 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
-
+import { ServiceLifecycle } from "./lifecycle";
+import { ownRepo, WrongProject } from "./loop-api";
 import { LoopApps } from "./loop-apps";
+import { wireLoopCoordination } from "./loop-targets";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
-import { notifyPolicy } from "./policy";
-import { maintainPulls } from "./pr-maintenance";
+import { notifyPolicy, syncPolicies } from "./policy";
+import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
@@ -61,6 +63,8 @@ if (cmd === "refresh-release") {
     })),
   );
 } else if (cmd === "serve") {
+  const lifecycle = new ServiceLifecycle();
+  worker.onBackground = (job) => lifecycle.track(job);
   const panel = new Dashboard(
     worker,
     releases,
@@ -72,6 +76,7 @@ if (cmd === "refresh-release") {
       owner: process.env.DASHBOARD_OWNER_ID || "",
     }),
     batches,
+    { bindWorker: false },
   );
   const configured = Boolean(
     process.env.GITHUB_TOKEN &&
@@ -82,10 +87,10 @@ if (cmd === "refresh-release") {
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
+  const canRefreshGitHub = Boolean(process.env.GITHUB_TOKEN && panel.login.ready);
   if (token && panel.login.ready) {
     const apps = new LoopApps(worker.q.db, enabled, workspace, stopped, token);
-    panel.loopApps = apps;
-    panel.loops = new Loops(
+    const loops = new Loops(
       worker.q.db,
       apps.repos,
       apps.api,
@@ -98,9 +103,12 @@ if (cmd === "refresh-release") {
         cycle: {
           google: apps.api,
           batches: requested,
+          batchSize: () => worker.controls.read().batchSize,
           env: process.env,
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
-          currentHold: (batch) => worker.currentLoopHold(batch),
+          resumeStranded: (batch, num, sha, base, current) =>
+            resumeStranded(worker, batch, num, sha, base, current),
+          currentHold: (batch, queuedPR) => worker.currentLoopHold(batch, queuedPR),
         },
         env: process.env,
         ready: (repo) => {
@@ -109,114 +117,171 @@ if (cmd === "refresh-release") {
         },
       },
     );
-    worker.loopAdmission = (r, num, sha, base) => panel.loops!.allowsReview(r, num, sha, base);
-    panel.loops.poll();
+    wireLoopCoordination({
+      worker,
+      dashboard: panel,
+      loops,
+      loopApps: apps,
+      stopped,
+      refreshGitHub: canRefreshGitHub,
+    });
+    loops.poll();
+  } else {
+    wireLoopCoordination({
+      worker,
+      dashboard: panel,
+      stopped,
+      refreshGitHub: false,
+    });
   }
   const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
-  async function maintainDependencies() {
-    try {
-      await dependencies.tick(
-        (r) =>
-          releases.listActive().some((x) => x.repo === r && publishing(x)) ||
-          worker.findActive().some((b) => b.repo === r) ||
-          !!worker.projectCIWait(r),
-      );
-    } catch {
-      console.warn("Dependabot scan deferred");
-    } finally {
-      setTimeout(maintainDependencies, 45000);
-    }
-  }
-  if (configured) void maintainDependencies();
-  async function refreshPostMerge() {
-    try {
+  const dependenciesTask = lifecycle.schedule({
+    name: "dependencies",
+    intervalMs: 45_000,
+    run: async () => {
+      try {
+        await dependencies.tick(
+          (r) =>
+            releases.listActive().some((x) => x.repo === r && publishing(x)) ||
+            worker.findActive().some((b) => b.repo === r) ||
+            !!worker.projectCIWait(r),
+        );
+      } catch {
+        console.warn("Dependabot scan deferred");
+      }
+    },
+  });
+  if (configured) void dependenciesTask.start();
+  const postMergeTask = lifecycle.schedule({
+    name: "post-merge",
+    intervalMs: 180_000,
+    run: async () => {
       await panel.postMerge.refresh(panel.scopes, releaseRepos);
-    } finally {
-      setTimeout(refreshPostMerge, 180000);
-    }
-  }
-  if (configured && panel.login.ready) void refreshPostMerge();
+    },
+  });
+  if (configured && panel.login.ready) void postMergeTask.start();
   // Background work is independent from the release/CI cycle.
   const prepared = new Map<string, number>();
-  async function onboard() {
-    for (const r of additions) {
-      if (stopped(r)) continue;
-      try {
-        if (!prepared.has(r)) {
-          register(r);
-          const moved = await prepareRepository(r, worker.client(r));
-          prepared.set(r, moved.length);
-          console.log("Onboarded", r, moved);
+  const onboardTask = lifecycle.schedule({
+    name: "onboard",
+    intervalMs: 600_000,
+    run: async () => {
+      for (const r of additions) {
+        if (lifecycle.isStopping) return;
+        if (stopped(r)) continue;
+        try {
+          if (!prepared.has(r)) {
+            register(r);
+            const moved = await prepareRepository(r, worker.client(r));
+            prepared.set(r, moved.length);
+            console.log("Onboarded", r, moved);
+          }
+          const ready = routinesReady(r, process.env);
+          if (ready && !batches.includes(r)) batches.push(r);
+          if (lifecycle.isStopping || stopped(r)) continue;
+          const delivery = await notifyPolicy(worker.q.db, r, workspace(r), token);
+          panel.onboarding[r] = {
+            status: "ok",
+            routinesReady: ready,
+            redirectedPRs: prepared.get(r) ?? 0,
+            policyDelivery: delivery as PolicyDeliveryState,
+          };
+        } catch (e) {
+          const raw = e instanceof Error ? e.message : "unknown";
+          panel.onboarding[r] = {
+            status: "error",
+            errorCode: classifyOnboardingError(e),
+          };
+          console.warn("Onboarding", r, raw);
         }
-        const ready = routinesReady(r, process.env);
-        if (ready && !batches.includes(r)) batches.push(r);
-        if (stopped(r)) continue;
-        const delivery = await notifyPolicy(worker.q.db, r, workspace(r), token);
-        panel.onboarding[r] = {
-          status: "ok",
-          routinesReady: ready,
-          redirectedPRs: prepared.get(r) ?? 0,
-          policyDelivery: delivery as PolicyDeliveryState,
-        };
-      } catch (e) {
-        const raw = e instanceof Error ? e.message : "unknown";
-        panel.onboarding[r] = {
-          status: "error",
-          errorCode: classifyOnboardingError(e),
-        };
-        console.warn("Onboarding", r, raw);
       }
-    }
-    setTimeout(onboard, 600000);
-  }
-  async function reconcilePulls() {
-    for (const r of [...batches]) {
-      try {
-        if (stopped(r)) continue;
-        const moved = await retarget(r, worker.client(r));
-        if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
-      } catch (e) {
-        console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
+    },
+  });
+  const reconcileTask = lifecycle.schedule({
+    name: "reconcile-pulls",
+    intervalMs: 300_000,
+    run: async () => {
+      for (const r of [...batches]) {
+        if (lifecycle.isStopping) return;
+        try {
+          if (stopped(r)) continue;
+          const moved = await retarget(r, worker.client(r));
+          if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
+        } catch (e) {
+          console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
+        }
+        try {
+          if (lifecycle.isStopping) return;
+          const closed = await maintainPulls(worker, r);
+          if (closed.length) console.log("Retired superseded integrations", r, closed);
+        } catch {
+          console.warn("PR maintenance deferred", r);
+        }
       }
-      try {
-        const closed = await maintainPulls(worker, r);
-        if (closed.length) console.log("Retired superseded integrations", r, closed);
-      } catch {
-        console.warn("PR maintenance deferred", r);
+      for (const r of releaseRepos) {
+        if (lifecycle.isStopping) return;
+        try {
+          if (
+            stopped(r) ||
+            worker.projectCIWait(r) ||
+            worker.findActive().some((b) => b.repo === r)
+          )
+            continue;
+          if (await releases.maintain(r)) panel.wake();
+        } catch {
+          console.warn("Release maintenance deferred", r);
+        }
       }
-    }
-    for (const r of releaseRepos) {
-      try {
-        if (stopped(r) || worker.projectCIWait(r) || worker.findActive().some((b) => b.repo === r))
-          continue;
-        if (await releases.maintain(r)) panel.wake();
-      } catch {
-        console.warn("Release maintenance deferred", r);
-      }
-    }
-    setTimeout(reconcilePulls, 300000);
-  }
+    },
+  });
+  const resolvedWorkspace = (repo: string) =>
+    workspace(repo) || panel.loopApps?.workspaceFor(repo) || "";
   initFeedbackTable(worker.q.db);
-  async function sendFeedback() {
-    try {
-      await sweepFeedback(worker.q.db, enabled, workspace, token, {
-        request: fetch,
-        stopped,
+  const feedbackTask = lifecycle.schedule({
+    name: "feedback",
+    intervalMs: 300_000,
+    run: async () => {
+      const policyRepos = [...new Set([...enabled, ...(panel.loopApps?.repos ?? [])])].filter(
+        (r) => r !== ownRepo,
+      );
+      await syncPolicies({
+        db: worker.q.db,
+        repos: policyRepos,
+        configuredWorkspace: workspace,
+        importedWorkspace: (r) => panel.loopApps?.workspaceFor(r) || "",
+        verifyImportedWritable: async (r, ws) =>
+          !!panel.loopApps && (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop",
+        token,
+        stopped: (r) => lifecycle.isStopping || stopped(r),
       });
-    } finally {
-      setTimeout(sendFeedback, 300000);
-    }
-  }
-  if (process.env.GITHUB_TOKEN && additions.length) void onboard();
-  if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length)) void reconcilePulls();
-  if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
+      if (lifecycle.isStopping) return;
+      await sweepFeedback(worker.q.db, enabled, resolvedWorkspace, token, {
+        request: fetch,
+        stopped: (r) => lifecycle.isStopping || stopped(r),
+        verifyWritable: async (r, ws) => {
+          if (workspace(r)) return workspace(r) === ws;
+          if (!panel.loopApps || panel.loopApps.workspaceFor(r) !== ws) return false;
+          try {
+            return (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop";
+          } catch (err) {
+            if (err instanceof WrongProject) return false;
+            throw err;
+          }
+        },
+      });
+    },
+  });
+  if (process.env.GITHUB_TOKEN && additions.length) void onboardTask.start();
+  if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length))
+    void reconcileTask.start();
+  if (process.env.GITHUB_TOKEN && token && (enabled.length || panel.loopApps))
+    void feedbackTask.start();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
-    if (panel.loops) panel.loops.refreshGitHub = () => panel.metrics.refresh(panel.scopes, stopped);
     void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
-    void releases.loadHistory(releaseRepos);
+    void lifecycle.track(releases.loadHistory(releaseRepos));
   }
-  Bun.serve({
+  const server = Bun.serve({
     maxRequestBodySize: 4096,
     hostname: "0.0.0.0",
     port: 3180,
@@ -234,60 +299,74 @@ if (cmd === "refresh-release") {
     "Nightly 23:00 America/Argentina/Buenos_Aires",
     releaseRepos.join(","),
   );
-  let running = false,
-    requestedWake = false;
-  let timer: ReturnType<typeof setTimeout>;
-  panel.wake = () => {
-    if (running) {
-      requestedWake = true;
-      return;
-    }
-    clearTimeout(timer);
-    void run();
-  };
-  worker.onWake = () => panel.wake();
-  async function run() {
-    running = true;
-    let delay = 120_000;
-    try {
-      if (!configured) {
-        console.log("Paused: credentials or enabled repositories missing");
-      } else if (worker.controls.stopped("*")) {
-        console.log("Worker tick skipped: global pause active");
-      } else {
-        void panel.advanceLoopPRs().catch(() => console.warn("Loop PR review unavailable"));
-        await releases.tick(releaseRepos);
-        const current = releases.listActive();
-        const releasePending = current.some(
-          (x) =>
-            ["queued", "creating", "checking", "merging", "monitoring"].includes(x.state) &&
-            releaseRepos.includes(x.repo) &&
-            !stopped(x.repo),
-        );
-        const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
-        await worker.tick(
-          batches.filter(
-            (r) =>
-              !publishingRepos.has(r) &&
-              (!dependencies.busy(r) || worker.findActive().some((b) => b.repo === r)),
-          ),
-          batches,
-        );
-        if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
-        const budget = worker.budget(batches);
-        delay = worker.delayMs(batches, releasePending, budget);
-        console.log(
-          "Worker tick complete",
-          JSON.stringify({ ...budget, nextDelayMs: requestedWake ? 0 : delay }),
-        );
+  const mainTask = lifecycle.schedule({
+    name: "worker",
+    intervalMs: 120_000,
+    run: async () => {
+      let delay = 120_000;
+      try {
+        if (!configured) {
+          console.log("Paused: credentials or enabled repositories missing");
+        } else if (worker.controls.stopped("*")) {
+          console.log("Worker tick skipped: global pause active");
+        } else {
+          void lifecycle.track(
+            panel.advanceLoopPRs().catch(() => console.warn("Loop PR review unavailable")),
+          );
+          await releases.tick(releaseRepos);
+          if (lifecycle.isStopping) return delay;
+          const current = releases.listActive();
+          const releasePending = current.some(
+            (x) =>
+              ["queued", "creating", "checking", "merging", "monitoring"].includes(x.state) &&
+              releaseRepos.includes(x.repo) &&
+              !stopped(x.repo),
+          );
+          const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
+          await worker.tick(
+            batches.filter(
+              (r) =>
+                !publishingRepos.has(r) &&
+                (!dependencies.busy(r) || worker.findActive().some((b) => b.repo === r)),
+            ),
+            batches,
+          );
+          if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
+          const budget = worker.budget(batches);
+          delay = worker.delayMs(batches, releasePending, budget);
+          console.log(
+            "Worker tick complete",
+            JSON.stringify({ ...budget, nextDelayMs: mainTask.isWakeRequested() ? 0 : delay }),
+          );
+        }
+      } catch (e) {
+        console.error(e instanceof Error ? e.message : "worker error");
       }
-    } catch (e) {
-      console.error(e instanceof Error ? e.message : "worker error");
-    } finally {
-      running = false;
-      timer = setTimeout(run, requestedWake ? 0 : delay);
-      requestedWake = false;
-    }
-  }
-  await run();
+      return delay;
+    },
+  });
+  panel.wake = () => mainTask.wake();
+  worker.onWake = () => panel.wake();
+  lifecycle.onShutdown(() => server.stop(false));
+  if (panel.loops) lifecycle.onShutdown(() => panel.loops!.stop());
+  lifecycle.onShutdown(() => panel.metrics.stop());
+  const handleSignal = (signal: NodeJS.Signals) => {
+    if (lifecycle.isStopping) return;
+    console.log("Shutting down", signal);
+    void lifecycle.shutdown().then((drained) => {
+      if (drained) {
+        try {
+          worker.q.db.close();
+        } catch {
+          console.warn("Failed to close SQLite cleanly");
+        }
+      } else {
+        console.warn("Shutdown timeout reached with active tasks");
+      }
+      process.exit(drained ? 0 : 1);
+    });
+  };
+  process.on("SIGTERM", handleSignal);
+  process.on("SIGINT", handleSignal);
+  await mainTask.start();
 } else throw Error("Unknown command");

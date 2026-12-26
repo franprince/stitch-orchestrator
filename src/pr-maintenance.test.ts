@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import type { API } from "./github";
 import { GitHubLogin } from "./oauth";
-import { maintainPulls } from "./pr-maintenance";
+import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { type Batch, Worker } from "./worker";
@@ -411,4 +411,43 @@ test("modified integration PR preserves originating batch link without inflating
   const integrationList = panel.listPRs(new URLSearchParams("state=integration"));
   expect(integrationList.items.map((r) => r.num)).toEqual([3]);
   expect(integrationList.batches[id]?.id).toBe(id);
+});
+
+test("only a verified stranded source from a conflicting superseded integration returns to planning", async () => {
+  for (const mode of ["safe", "changed", "review", "clean", "newer", "paused", "base"]) {
+    const s = setup();
+    const worker = s.boot();
+    const source = { ...s.live, number: 1 };
+    s.q.replace(repo, [source]);
+    worker.save(s.batch, "superseded");
+    if (mode === "newer") s.mergedReplacement();
+    s.config.changed = mode === "changed";
+    s.config.review = mode === "review";
+    Object.assign(s.integration, {
+      mergeable: mode === "clean",
+      mergeable_state: mode === "clean" ? "clean" : "dirty",
+    });
+    const resume = () =>
+      resumeStranded(
+        worker,
+        s.batch,
+        1,
+        source.head.sha,
+        s.batch.base_sha,
+        () => mode !== "paused",
+      );
+    Object.assign(s.sources[0], source);
+    const client = worker.client(repo);
+    worker.client = () => async (path, method, data) => {
+      if (path === "branches/develop")
+        return { commit: { sha: mode === "base" ? head : s.batch.base_sha } };
+      if (path.startsWith("pulls/1/reviews?")) return [];
+      return client(path, method, data);
+    };
+    expect(await resume()).toBe(mode === "safe");
+    expect(s.q.list()[0].state).toBe(
+      mode === "safe" ? "queued" : mode === "newer" ? "done" : "superseded",
+    );
+    expect(s.writes).toEqual([]);
+  }
 });

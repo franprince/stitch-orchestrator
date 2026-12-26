@@ -91,6 +91,25 @@ export const held = (b: Batch) => ["hold", "recovering", "waiting", "observing"]
 // Only idle machine decisions may go back to the linked task. In
 // particular, an operator observation or uncertain close stays reserved.
 export function autonomousHold(b: Batch, pr: number) {
+  if (b.items.length > 1) {
+    const row = b.recovery?.find((r) => r.pr === pr);
+    return (
+      b.state === "waiting" &&
+      b.message === remoteReviewTimeout &&
+      b.cloud?.phase === "review" &&
+      !b.session &&
+      !b.manual &&
+      !b.pr &&
+      !b.previous_pr &&
+      !b.direct &&
+      !b.scopeRepair &&
+      !b.reviewVerdict &&
+      !deferredReviews(b) &&
+      row?.status === "waiting" &&
+      !row.next &&
+      b.items.some((i) => i.pr === pr && i.head_sha === row.sha && !i.queuedReview?.manual)
+    );
+  }
   if (
     b.pr ||
     (b.previous_pr && b.previous_pr !== pr) ||
@@ -195,6 +214,9 @@ export function recoveryState(rows: Resolution[]) {
   return "superseded";
 }
 
+export function resultTimedOut(b: Batch) {
+  return b.reason ? b.reason.code === "result_timeout" : b.message === "No result after 1h";
+}
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
@@ -204,12 +226,7 @@ export function recheckExisting(b: Batch) {
     (!b.reason && b.message === "Review required")
   )
     return !!(b.pr || b.session);
-  if (
-    !b.pr &&
-    b.session &&
-    (b.reason?.code === "result_timeout" || (!b.reason && b.message === "No result after 1h"))
-  )
-    return true;
+  if (!b.pr && b.session && resultTimedOut(b)) return true;
   if (!b.pr) return false;
   if (b.reason)
     return [

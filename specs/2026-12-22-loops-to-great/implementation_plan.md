@@ -53,3 +53,55 @@ For 20–22 use the existing SQLite claims to admit full reviews under shared ca
 31. Separate assessment selection from the task status in LoopCycle. Reuse the existing workspace, goal, insight and receipt checks. Exercise blocked PRs, reserved suggestions, restarts and Great in the offline cycle fixture. After release, verify assessment receipts separately from starts and score changes.
 
 For the manual switch to the attested worker image, retain deployment reporting by accepting its pinned GHCR digest in the host collector. Keep the existing identity checks and the GitHub requirement for Bookmark Save.
+
+## Batch progress
+
+- 32. After confirming the direct CI failure in Worker.step, signal an unavailable Loop review to dispatch. Exclude the reserved PR during planning and keep all quota, CI and final admission checks. Exercise the retry across restarts and allow one base refresh when the original retry lacks approval.
+- 33. Let LoopCycle verify a queued recovery with matching task, PR, head and current reservation. Apply the same restrictions as for CI retries in LoopReview, but check the current develop tip for recovery. Verify approvals, rejected decisions and changed heads offline.
+- 34. Pass the queued PR number through LoopCycle to the worker for reservation checks before review and handoff. Keep whole-batch checks for idle holds and all writes.
+
+35. Extend Python hunk inspection in loop-regression.ts. Keep original assertion fingerprints stable, record the added evidence on new defects and reconstruct missing evidence from the pinned rejection for older records. Verify the routine context, the Bookmark Save #105 comparison and negative cases without executing PR code.
+
+## Stalled PRs
+
+- 36. Recognize only idle review timeouts before publication. Check the exact parent and latest source attempt, release the verified job atomically and preserve every sibling and the per-head retry marker across restarts.
+- 37. Check the original source separately from develop. Use a generic narrowing message and the existing per-head delivery receipt after validating fresh task, workspace, PR, head and base. Preserve the patch validator intact.
+- 38. Reuse integration ownership and conversation checks. Recheck the current task, superseded record, live conflict and source reservation before returning the exact job to ordinary planning.
+- 39. Share planner overlap and size checks with LoopCycle. Use the live configured batch size within the existing per-project and global caps. Keep sequential and isolated recovery paths at one refresh and wait for pending work from earlier polls.
+- 40. Recheck the original task, goals, etags and workspace. Use a durable one-time request for a status update in the same task. Keep explicit or uncertain decisions, stops and archived work protected.
+
+## Agent decisions for pending suggestions
+
+- 41. Use the classified GitHub rows in Loops to prepare selection context. Prioritize the cited PR and active work within the ten-item bound in LoopDecisions. Test a long history and dashboard labels.
+- 42. Use existing routine receipts to order pending consultations within each project. Separate subscription admission from Stitch task capacity in automate. Exercise saturated slots, restart, changed evidence, fairness and direct API limits.
+
+- 43. Require a verified current task, live unique suggestion owner, branch, PR and SHA. Use a separate durable clarification receipt after the publication window. Preserve all regression and CI requirements when a new revision arrives.
+
+- 44. Resolve both immutable commit trees. Restrict recovery to unchanged regular paths or one omitted concurrent modification. Check blob identity, size and encoding, isolate Git from repository config and reject mismatched hunks. Exercise both production shapes with read-only comparisons.
+
+## Worker stability
+
+- 45. Use the dependency review project set before inspection and inside the immediate Codex claim transaction. Test removal during the final GitHub read and pickup after reauthorization.
+- 46. Share connection setup in queue.ts. Track periodic tasks and detached work in ServiceLifecycle, stop the HTTP server and pollers, then drain through the last pending job. Test busy timeouts, signals, late work, cancellation and the deadline. Verify the attested worker separately after merge.
+
+47. Pass live membership and linked PR callbacks to the target selector. Bind the worker once on service startup and keep default dashboard construction compatible.
+
+48. Parse Claude's refusal at the trigger boundary and store the latest deadline in the existing SQLite provider cooldown table. Check admission before reserving Loop and batch work. Preserve review time while waiting on a refusal. Show subscription waits in Loops and test reset parsing, restarts, independent work, PC claims and revalidation.
+
+## Stitch integration hardening
+
+49. Use shared `loop_backoff` helpers in `src/stitch.ts` with response-time `Retry-After` parsing (`clock()` after `await request(...)`), `fields` projection, truncation safety, and `repoAliases`. Gate imported workspace policy writes in `src/policy.ts` (`syncPolicies`) and feedback sweeps in `src/stitch.ts` (`sweepFeedback`) / `src/service.ts` on verified `develop` writability after checking already-sent policy rows, rechecking cooldown, pause, and active workspace membership immediately before sending. Propagate HTTP 429 from `missingTitleIds` lookups to halt the batch and record `loop_backoff`, classify all permanent 4xx writes (except 408 and 429) as `Refused`, and validate JSON/collection envelopes with `StitchContractError`. Persist `retry_at` in `loop_effect_retries` (keeping `loop_effects` at 8 columns for compatibility) and `loop_dismissals`, halt `Loops.run()`/`Loops.sync()` while `loop_backoff` is active, and display terminal `refused` receipts consistently in `LoopCycle` and `LoopReview`. Persist Loop approvals in `loop_approvals` via `LoopCycle.advance()` and cover the real handoff path, read-only policy guards, polling halt, `Retry-After`, persistent dismissals, response-time anchoring, and dashboard help.
+
+For the review follow-up, enforce shared cooldowns at the Stitch transport boundary and before claiming work. Preserve per-suggestion dismissal waits. Revalidate feedback after scanning tasks, validate nested responses, and cover races with controlled transports and SQLite.
+
+## Project review preferences
+
+Use the project controls from the dashboard follow-up inside the existing LoopEffects immediate transaction. Reuse the PC lease and receipt, check the rolling budget before new Claude claims, and keep polling existing sessions. Exercise both providers, concurrency, expiry and restart behavior.
+
+## Loop providers by role
+
+Use the existing LoopEffects transaction and Codex queue. Validate proposals before pickup, strip selection/task text on claim, validate the first answer, then recheck live inputs before acting. Test paused projects, bad answers, both directions of provider changes and quota isolation.
+
+## Recovery from stalled reviews
+
+Pin the handoff to the current revision using a separate durable PC receipt. Handle late replies before transferring. Prioritize CI completion and manual refreshes through the normal Loop scheduler without erasing earlier requests.

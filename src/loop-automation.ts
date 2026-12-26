@@ -14,7 +14,7 @@ import {
   modelFailure,
   preferFable,
 } from "./loop-model";
-import { selectionReady, usesReviewRoutine } from "./loop-routine";
+import { routineCredentials, usesReviewRoutine } from "./loop-routine";
 import {
   type Decision,
   parseDecision,
@@ -32,6 +32,7 @@ export type LoopAutomation = {
   request?: typeof fetch;
 };
 
+export type SelectionTask = LoopTask & { openPRTitle?: string };
 type Option = Solution & { advice: LoopAdvice };
 type Question = {
   routine?: Selection;
@@ -86,18 +87,28 @@ function question(
   key: string,
   repo: string,
   board: Board,
-  tasks: LoopTask[],
+  tasks: SelectionTask[],
   options: Option[],
 ): Question {
   const goals = options[0].goals;
+  // A completed Stitch task can still have an open PR. Keep the one
+  // cited by the advisor in view even on a goal with a long history.
+  const cited = new Set(options.flatMap((o) => (o.advice.pr ? [o.advice.pr] : [])));
+  const priority = (t: SelectionTask) =>
+    t.pr && !t.ambiguousPR && cited.has(t.pr)
+      ? 0
+      : !terminal.has(t.state) || t.openPRTitle !== undefined
+        ? 1
+        : 2;
   const related = tasks
     .filter(
       (t) =>
         t.goals.some((g) => goals.includes(g)) &&
         (!terminal.has(t.state) || t.pr || t.state === "FAILED"),
     )
+    .sort((a, b) => priority(a) - priority(b))
     .slice(0, 10)
-    .map(({ title, state, pr }) => ({ title, state, pr }));
+    .map(({ title, state, pr, openPRTitle }) => ({ title, state, pr, openPRTitle }));
   const input = JSON.stringify({
     repo,
     goals: board.goals.filter((g) => goals.includes(g.id)).map((g) => g.title),
@@ -148,6 +159,7 @@ export class LoopDecisions {
         workspace TEXT NOT NULL, insight TEXT NOT NULL, repo TEXT NOT NULL,
         reason TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
         title TEXT NOT NULL DEFAULT '', goals TEXT NOT NULL DEFAULT '[]',
+        retry_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(workspace, insight)
       );
     `);
@@ -161,6 +173,8 @@ export class LoopDecisions {
       db.run("ALTER TABLE loop_dismissals ADD COLUMN title TEXT NOT NULL DEFAULT ''");
     if (!columns.has("goals"))
       db.run("ALTER TABLE loop_dismissals ADD COLUMN goals TEXT NOT NULL DEFAULT '[]'");
+    if (!columns.has("retry_at"))
+      db.run("ALTER TABLE loop_dismissals ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0");
     this.retryCooldownStmt = db.query<{ count: number; earliest: number | null }, [number]>(
       "SELECT COUNT(*) AS count, MIN(created) AS earliest FROM loop_decisions WHERE (key LIKE 'strong:%' OR result LIKE '%http_429%') AND result IS NOT NULL AND created > ?",
     );
@@ -176,7 +190,7 @@ export class LoopDecisions {
   }
 
   subscription(repo: string) {
-    return usesReviewRoutine(repo, this.routineEnv);
+    return this.effects.prefersCodex(repo, "selection") || usesReviewRoutine(repo, this.routineEnv);
   }
 
   available(repo: string) {
@@ -191,12 +205,35 @@ export class LoopDecisions {
     title = "",
     goals: readonly string[] = [],
   ) {
+    const now = Date.now();
+    const goalsJson = JSON.stringify(goals);
+    if (
+      this.db.run(
+        "INSERT OR IGNORE INTO loop_dismissals(workspace,insight,repo,reason,created,state,title,goals,retry_at) VALUES(?,?,?,?,?,'UNKNOWN',?,?,0)",
+        [workspace, insight, repo, reason, now, title, goalsJson],
+      ).changes > 0
+    ) {
+      return true;
+    }
     return (
       this.db.run(
-        "INSERT OR IGNORE INTO loop_dismissals(workspace,insight,repo,reason,created,state,title,goals) VALUES(?,?,?,?,?,'UNKNOWN',?,?)",
-        [workspace, insight, repo, reason, Date.now(), title, JSON.stringify(goals)],
+        "UPDATE loop_dismissals SET repo=?,reason=?,created=?,state='UNKNOWN',title=?,goals=?,retry_at=0 WHERE workspace=? AND insight=? AND state='RETRY' AND retry_at<=?",
+        [repo, reason, now, title, goalsJson, workspace, insight, now],
       ).changes > 0
     );
+  }
+
+  dismissalRetryAt(workspace: string, insight: string): number {
+    const row = this.db
+      .query<{ retry_at: number }, [string, string]>(
+        "SELECT retry_at FROM loop_dismissals WHERE workspace=? AND insight=? AND state='RETRY'",
+      )
+      .get(workspace, insight);
+    return row?.retry_at ?? 0;
+  }
+
+  clearDismissalRetries(repo: string) {
+    this.db.run("DELETE FROM loop_dismissals WHERE repo=? AND state='RETRY'", [repo]);
   }
 
   allDismissals(): Map<string, DismissalRecord[]> {
@@ -215,7 +252,7 @@ export class LoopDecisions {
         },
         []
       >(
-        "SELECT workspace,insight,repo,reason,created,state,title,goals FROM loop_dismissals ORDER BY created DESC,rowid DESC",
+        "SELECT workspace,insight,repo,reason,created,state,title,goals FROM loop_dismissals WHERE state != 'RETRY' ORDER BY created DESC,rowid DESC",
       )
       .all();
     for (const row of rows) {
@@ -244,15 +281,20 @@ export class LoopDecisions {
     return grouped;
   }
 
-  finishDismissal(workspace: string, insight: string, state: "SENT" | "REFUSED" | "RETRY") {
+  finishDismissal(
+    workspace: string,
+    insight: string,
+    state: "SENT" | "REFUSED" | "RETRY",
+    retryAt = 0,
+  ) {
     if (state === "RETRY") {
       this.db.run(
-        "DELETE FROM loop_dismissals WHERE workspace=? AND insight=? AND state='UNKNOWN'",
-        [workspace, insight],
+        "UPDATE loop_dismissals SET state='RETRY',retry_at=? WHERE workspace=? AND insight=? AND state='UNKNOWN'",
+        [retryAt, workspace, insight],
       );
       return;
     }
-    this.db.run("UPDATE loop_dismissals SET state=? WHERE workspace=? AND insight=?", [
+    this.db.run("UPDATE loop_dismissals SET state=?,retry_at=0 WHERE workspace=? AND insight=?", [
       state,
       workspace,
       insight,
@@ -261,18 +303,30 @@ export class LoopDecisions {
 
   // One choice per suggestion, in the same order as the dashboard. Never offer
   // a known duplicate for starting. A dismissal still needs a model verdict.
-  plan(repo: string, board: Board, tasks: LoopTask[], options: Option[], now = Date.now()): Plan {
+  plan(
+    repo: string,
+    board: Board,
+    tasks: SelectionTask[],
+    options: Option[],
+    now = Date.now(),
+  ): Plan {
     const wait = (reason: string, retryable = false): Plan =>
       retryable
         ? { options, action: "wait", reason, retryable: true }
         : { options, action: "wait", reason };
     for (const insight of options[0].insights) {
       const receipt = this.db
-        .query<{ state: string }, [string, string]>(
-          "SELECT state FROM loop_dismissals WHERE workspace=? AND insight=?",
+        .query<{ state: string; retry_at: number }, [string, string]>(
+          "SELECT state,retry_at FROM loop_dismissals WHERE workspace=? AND insight=?",
         )
         .get(board.workspace, insight);
       if (receipt) {
+        if (receipt.state === "RETRY") {
+          if (receipt.retry_at > now) {
+            return wait("Stitch limitó los pedidos. Se volverá a verificar el descarte.");
+          }
+          continue;
+        }
         if (receipt.state === "REFUSED") return wait("Stitch rechazó el descarte.");
         return wait(
           receipt.state === "SENT"
@@ -380,8 +434,12 @@ export class LoopDecisions {
     };
     if (cached && cached.action !== "defer") return apply(cached, recorded.label ?? "Astra");
     if (subscription) {
-      if (!selectionReady(repo, this.routineEnv))
+      let trigger: string;
+      try {
+        trigger = routineCredentials(repo, this.routineEnv).id;
+      } catch {
         return wait("Configuración de la rutina de Claude incompleta.");
+      }
       // Bind the decision to all alternatives (including excluded duplicates),
       // insight versions and goals, even when their display text is unchanged.
       const revision = fingerprint(
@@ -390,8 +448,9 @@ export class LoopDecisions {
         options[0].insights.map((id) => board.etags?.get(id)),
         options[0].goals.map((id) => board.goals.find((g) => g.id === id)?.updated),
       );
-      const state = selectionPlan(this.effects, repo, key, revision, q.input, now);
-      if ("decision" in state) return apply(state.decision, "Claude · rutina");
+      const state = selectionPlan(this.effects, repo, key, revision, q.input, now, trigger);
+      if ("decision" in state)
+        return apply(state.decision, state.codex ? "Codex · PC" : "Claude · rutina");
       if (!("selection" in state)) return wait(state.reason);
       q.routine = state.selection;
       return { options, action: "ask", question: q, reason: state.reason };

@@ -16,13 +16,14 @@ import { LoopBudget, loopBudget } from "./loop-budget";
 import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
-import { fingerprint, LoopEffects } from "./loop-effects";
+import { fingerprint, LoopEffects, routineActivity } from "./loop-effects";
 import { routineReview } from "./loop-routine";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
 import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
+import { ReviewControls } from "./quota";
 import { fromGitHub } from "./review-patch";
 import { remoteReviewTimeout } from "./review-report";
 import type { Batch } from "./worker";
@@ -307,6 +308,7 @@ function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "ap
   const s = fixture();
   s.loops.saveLimit(2, 0, 0);
   s.cycle.env = {
+    ENABLED_REPOS: repo,
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "token",
   };
@@ -747,6 +749,7 @@ test("a lost assessment cannot hide a later retry or cause another send after re
   await s.boot().tick();
   expect(s.events).toEqual(["lost", "refused"]);
   s.db.run("UPDATE loop_effects SET created=0 WHERE kind='assess'");
+  s.db.run("UPDATE loop_backoff SET until=0");
   await s.boot().tick();
   expect(s.events).toEqual(["lost", "refused", "refused"]);
 });
@@ -937,6 +940,7 @@ test("an explicit archive refusal waits and then retries before dismissal and ge
   await s.boot().tick();
   expect(s.events).toEqual(["loop_review", "close", "limited"]);
   s.db.run("UPDATE loop_effects SET created=0 WHERE kind='archive'");
+  s.db.run("UPDATE loop_backoff SET until=0");
   await s.boot().tick();
   expect(s.events.slice(-2)).toEqual(["archive", "dismiss"]);
 });
@@ -1183,6 +1187,7 @@ test("only an explicit trigger refusal can be retried after cooldown, even if an
     await s.boot().tick();
     expect(s.events).toHaveLength(1);
     s.db.run("UPDATE loop_effects SET created=created-310000");
+    s.db.run("UPDATE loop_provider_cooldown SET until=until-310000");
     await s.boot().tick();
     expect(s.events).toHaveLength(expected);
     expect(s.events.every((url) => url.endsWith("/trig_scoped/fire"))).toBeTrue();
@@ -1488,6 +1493,32 @@ test("a queued CI retry can regain exact admission on restart without repeating 
   expect(s.events).toHaveLength(1);
 });
 
+test("queued recovery renews only exact Loop admission on current develop without taking over writes", async () => {
+  for (const verdict of ["approve", "repair", "obsolete"] as const) {
+    const s = reviewFixture(verdict);
+    s.cycle.batches = [repo];
+    const b = reviewBatch("recovering");
+    b.base_sha = "f".repeat(40);
+    b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
+    s.history.push(b);
+    s.cycle.currentHold = (batch, num) => batch.id === b.id && num === 8;
+    await s.loops.tick();
+    s.sign("verified");
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
+    expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
+    expect(s.messages).toEqual([]);
+    expect(s.pr.state).toBe("open");
+    expect(s.events).toHaveLength(1);
+    expect(b.recovery[0].status).toBe("queued");
+    s.pr.head.sha = "c".repeat(40);
+    s.sync();
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+  }
+});
+
 test("a retry reservation never authorizes independent Loop repairs or closure", async () => {
   for (const verdict of ["repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
@@ -1700,6 +1731,32 @@ test("a delayed base refresh across polls and restarts leaves slots for new work
   expect(s.fired).toHaveLength(6);
 });
 
+test("a direct retry without admission leaves a base refresh available for another PR", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.loops.tick();
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "other",
+    state: "FAILED",
+    pr: 9,
+    insights: [],
+  });
+  s.history.push({
+    ...reviewBatch("retryQueued"),
+    pr: 9,
+    head,
+    direct: { branch: "stitch/other", tree: head, result: head },
+    items: [{ pr: 9, head_sha: head, paths: ["other.ts"] }],
+  });
+  s.pr.base.sha = "d".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+});
+
 test("an active batch postpones base-only refreshes but not material findings", async () => {
   const s = reviewFixture();
   s.cycle.batches = [repo];
@@ -1816,7 +1873,11 @@ function selectionFixture() {
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_select",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "routine-token",
   };
-  const payloads: { id: string; branch: string; context: { options: { title: string }[] } }[] = [];
+  const payloads: {
+    id: string;
+    branch: string;
+    context: { options: { title: string }[]; related: unknown[] };
+  }[] = [];
   const response = {
     session: "session_selected",
     parent: base,
@@ -1907,6 +1968,95 @@ test("Claude selects an alternative once across restarts with no direct API or w
   }
 });
 
+test("selection includes the open PR behind the advice even after ten completed tasks", async () => {
+  const s = selectionFixture();
+  s.board.tasks = Array.from({ length: 12 }, (_, i) => ({
+    ...s.task,
+    id: "old" + i,
+    title: "History " + i,
+    insights: [],
+    assessment: "other" + i,
+    pr: 100 + i,
+  }));
+  s.board.tasks.push({ ...s.task, insights: [], assessment: "existing" });
+  await s.loops.tick();
+  expect(s.loops.view().projects[0].solutions[0]).toMatchObject({
+    advice: { verdict: "review", pr: 8 },
+    sharedGoalPR: true,
+  });
+  const context = s.payloads[0].context;
+  expect(context.related).toHaveLength(10);
+  expect(context.related[0]).toMatchObject({ pr: 8, title: "Calculate", openPRTitle: "Calculate" });
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+});
+
+test("Claude can decide with full Stitch slots and the verified choice waits for a free slot", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(1, 1, 0);
+  s.board.tasks = [
+    { ...s.task, state: "ACTIVE", assessment: "busy", insights: [], goals: [], pr: undefined },
+  ];
+  await s.loops.tick();
+  expect(s.payloads).toHaveLength(1);
+  const next = s.boot();
+  await next.tick();
+  expect(next.view().projects[0].solutions[0].automatic).toContain("Espera turno de Stitch");
+  expect(s.events).toHaveLength(1);
+  expect(next.capacity()).toMatchObject({ active: 1, pending: 0 });
+  s.board.tasks = [];
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+  expect(s.payloads).toHaveLength(1);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("a decision waiting for capacity cannot start after the related PR changes", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(1, 1, 0);
+  s.board.tasks = [
+    { ...s.task, insights: [], assessment: "existing" },
+    {
+      ...s.task,
+      id: "busy",
+      state: "BLOCKED",
+      goals: [],
+      insights: [],
+      assessment: "other",
+      pr: undefined,
+    },
+  ];
+  await s.loops.tick();
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.board.tasks.pop();
+  s.pr.state = "closed";
+  s.sync();
+  await s.boot().tick();
+  expect(s.payloads).toHaveLength(2);
+  expect(s.events).not.toContain("start");
+});
+
+test("untouched groups get a selection turn before a changed goal consumes another session", async () => {
+  const s = selectionFixture();
+  s.board.solutions.push({
+    ...s.board.solutions[0],
+    id: "b",
+    key: "k2",
+    title: "Second",
+    insights: ["j"],
+  });
+  await s.loops.tick();
+  expect(s.payloads).toHaveLength(1);
+  const [first, second] = s.loops.view().projects[0].solutions;
+  expect(first.automatic).toContain("En evaluación");
+  expect(second.automatic).toContain("Por evaluar");
+  s.board.goals[0].updated = "2026-12-25T20:10:23Z";
+  await s.boot().tick();
+  expect(s.payloads.map((p) => p.context.options[0].title)).toEqual(["Improve", "Second"]);
+  expect(s.events).toHaveLength(2);
+});
+
 test("a malformed, mismatched or unsafe selection never authorizes work or another fire", async () => {
   const s = selectionFixture();
   await s.loops.tick();
@@ -1993,6 +2143,7 @@ test("subscription selection shares hourly review limits, retries a refusal and 
   await s.boot().tick();
   await s.boot().tick();
   expect(s.events).toEqual(["trigger"]);
+  s.db.run("UPDATE loop_provider_cooldown SET until=0");
   s.db.run("UPDATE loop_effects SET created=0");
   await s.boot().tick();
   s.db.run("UPDATE loop_effects SET created=0");
@@ -2139,7 +2290,7 @@ test("Codex claims respect pauses, current PR, exact patch, current task and con
   file.patch = patch;
   s.task.assessment = "another";
   await s.boot().tick();
-  expect(s.events).toHaveLength(2);
+  expect(s.events).toHaveLength(1);
   const job = await s.take();
   expect(job).toBeTruthy();
   expect(await s.take()).toBeNull();
@@ -2189,9 +2340,9 @@ test("a Codex approval covers scope once but never gives an independent opinion 
     });
   expect(await check("scope")).toMatchObject({ codex: true, vote: { verdict: "approve" } });
   expect(s.events).toHaveLength(1);
-  expect((await check("opinion")).vote).toBeUndefined();
+  expect(await check("opinion")).toMatchObject({ queued: true });
   expect(await s.take()).toBeNull();
-  expect(s.events).toHaveLength(2);
+  expect(s.events).toHaveLength(1);
 });
 
 test("a limited scope review can use Codex but cannot close a PR", async () => {
@@ -3201,16 +3352,534 @@ for (const priorRepair of [false, true]) {
     const [check] = pendingChecks(s.db, [repo]);
     expect(check).toMatchObject({ pr: 8, run: 24, job: 25, head, base });
     expect(confirmChecks(s.db, check.id)).toBeTrue();
-    await s.boot().tick();
-    await s.boot().tick();
+    const waiting = s.boot();
+    await waiting.tick();
+    expect(waiting.pendingReview(repo, 8, head)).toMatchObject({ progress: true });
+    expect(waiting.recheck(repo, 8, head)).toBeTrue();
+    await waiting.tick();
+    expect(waiting.pendingReview(repo, 8, head)).toMatchObject({ progress: true });
     expect(s.messages).toHaveLength(1);
     expect(s.messages[0]).toContain("sin modificar");
     expect(s.pr.merged).toBeFalse();
     s.task.state = "COMPLETED";
     s.task.updated = Date.now() + 100;
+    s.db.run("UPDATE loop_checks SET confirmed=confirmed-181000");
+    const live = s.cycle.client;
+    s.cycle.client = (...args) => Object.assign(live(...args), { confirmGreen: async () => true });
     await s.boot().tick();
     expect(s.pr.merged).toBeFalse();
+    await s.boot().tick();
+    expect(s.pr.merged).toBeFalse();
+    expect(confirmChecks(s.db, check.id)).toBeTrue();
     await s.boot().tick();
     expect(s.pr.merged).toBeTrue();
   });
 }
+
+test("a reminder uses the original rejected snapshot to identify Python evidence for a fresh routine review", async () => {
+  for (const mode of ["same", "added", "truncated", "unavailable"]) {
+    const s = reviewFixture();
+    const first = "e".repeat(40),
+      reminder = "f".repeat(40);
+    const code = [
+      "def test_schema(db):",
+      "    with pytest.raises(AssertionError):",
+      "        _check(db)",
+    ];
+    s.addCheck();
+    const file = s.files[1];
+    file.filename = "tests/test_archive.py";
+    file.additions = code.length;
+    file.patch = "@@ -0,0 +1,3 @@\n+" + code.join("\n+");
+    s.pr.additions = 4;
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(repo, "w", "t", "a", 8),
+      reminder,
+      JSON.stringify({ head: first, reason: "schema", baseline: [], reminded: true }),
+    ]);
+    const mock = s.cycle.client!(repo, 8, head);
+    let read = false;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "compare/" + base + "..." + first + "?per_page=1") {
+        read = true;
+        if (mode === "unavailable") throw Error("unavailable");
+        return {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          files: [
+            s.files[0],
+            ...(mode === "added"
+              ? []
+              : [{ ...file, patch: mode === "truncated" ? "@@ -0,0 +1,3 @@\n+pass" : file.patch }]),
+          ],
+        };
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    expect(read).toBeTrue();
+    if (mode === "unavailable" || mode === "truncated") expect(s.body()).toBeUndefined();
+    else
+      expect(s.body()).toMatchObject({
+        context: { regression: { head: first, checks: mode === "same" ? [] : [file.filename] } },
+      });
+    expect(s.messages).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("screened source requests one safe reduction without sending the patch or authorizing a merge", async () => {
+  for (const mode of ["source", "changed", "concurrent", "reserved", "lost"]) {
+    const s = reviewFixture();
+    const previous = s.cycle.client!(repo, 8, head);
+    const secret = 'password = "example-only-canary"';
+    const screened = { ...s.files[0], patch: "@@ -1 +1 @@\n-return x;\n+" + secret };
+    const fork = "d".repeat(40);
+    s.cycle.client = () => async (path, method, data) => {
+      if (path.startsWith("compare/")) {
+        if (mode === "changed") s.pr.head.sha = fork;
+        if (mode === "concurrent" && !path.startsWith("compare/" + fork))
+          return { base_commit: s.pr.base, merge_base_commit: { sha: fork }, files: s.files };
+        return {
+          base_commit: { sha: mode === "concurrent" ? fork : base },
+          merge_base_commit: s.pr.base,
+          files: [screened],
+        };
+      }
+      return previous(path, method, data);
+    };
+    if (mode === "reserved") {
+      s.cycle.batches = [repo];
+      s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
+    }
+    if (mode === "lost") {
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("unknown");
+      };
+    }
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toEqual(mode === "source" ? ["fix t"] : mode === "lost" ? ["lost"] : []);
+    expect(s.messages.join("")).not.toContain("canary");
+    expect(s.messages.join("")).not.toContain("calc.ts");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+  }
+});
+
+test("base refresh groups only compatible sources up to the configured batch size", async () => {
+  const s = parallelFixture(4);
+  s.cycle.batchSize = () => 2;
+  const client = s.cycle.client!;
+  s.cycle.client = (r, num, sha) => {
+    const api = client(r, num, sha);
+    return async (path, method, data) => {
+      const result = await api(path, method, data);
+      const patch = { ...s.files[0], filename: "src/calc" + (num === 9 ? 8 : num) + ".ts" };
+      if (path.includes("/files?")) return [patch];
+      if (path.startsWith("compare/")) return { ...result, files: [patch] };
+      return result;
+    };
+  };
+  await s.loops.tick();
+  for (const n of s.fired)
+    s.replies.set(n, JSON.stringify({ verdict: "approve", path: "", reason: "Bien." }));
+  await s.loops.tick();
+  s.pr.base.sha = "d".repeat(40);
+  s.replies.clear();
+  const next = s.boot();
+  await next.tick();
+  expect(s.fired.slice(4)).toEqual([8, 10]);
+  expect(next.allowsReview(repo, 8, head, s.pr.base.sha)).toBeFalse();
+  await s.boot().tick();
+  expect(s.fired.slice(4)).toEqual([8, 10]);
+});
+
+test("a stalled task without a PR gets one status request in the same task and retains its reservation", async () => {
+  for (const mode of [
+    "idle",
+    "failed",
+    "fresh",
+    "great",
+    "changed",
+    "shared",
+    "archived",
+    "lost",
+  ]) {
+    const s = reviewFixture();
+    delete s.task.pr;
+    s.task.state = mode === "failed" ? "FAILED" : "ACTIVE";
+    s.task.updated = Date.now() - (mode === "fresh" ? 60000 : 90_000_000);
+    if (mode === "great") s.goal.health = 3;
+    if (mode === "archived") s.task.remoteArchived = true;
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, pr: 99 });
+    if (mode === "shared") s.board.tasks.push({ ...s.task, id: "sibling" });
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("lost");
+      };
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toEqual(
+      mode === "lost" ? ["lost"] : ["idle", "failed"].includes(mode) ? ["fix t"] : [],
+    );
+    expect(s.task.state).toBe(mode === "failed" ? "FAILED" : "ACTIVE");
+  }
+});
+
+test("a stranded original needs both a fresh approval and a verified integration before handoff", async () => {
+  for (const mode of ["ready", "blocked", "repair", "obsolete"] as const) {
+    const s = reviewFixture(mode === "repair" || mode === "obsolete" ? mode : "approve");
+    s.cycle.batches = [repo];
+    const b = { ...reviewBatch("superseded"), pr: 9, reviewVerdict: "ok" as const };
+    s.history.push(b);
+    s.cycle.resumeStranded = async (batch, num, sha, tip, current) => {
+      expect([batch.id, num, sha, tip, current()]).toEqual([b.id, 8, head, base, true]);
+      s.events.push("verified");
+      return mode === "ready";
+    };
+    await s.loops.tick();
+    s.sign("verified");
+    const next = s.boot();
+    await next.tick();
+    expect(next.allowsReview(repo, 8, head, base)).toBe(mode === "ready");
+    expect(s.events.slice(1)).toEqual(mode === "ready" || mode === "blocked" ? ["verified"] : []);
+    expect(s.pr.state).toBe("open");
+    expect(s.messages).toHaveLength(0);
+  }
+});
+
+test("a confirmed terminal repair response without a commit gets one clarification, never approval", async () => {
+  for (const mode of [
+    "regression",
+    "protected",
+    "unknown",
+    "lost",
+    "recent",
+    "earlier",
+    "changed",
+    "archived",
+    "pushed",
+    "other",
+    "reserved",
+    "shared",
+  ]) {
+    const s = reviewFixture();
+    s.cycle.batches = [repo];
+    const prior = Date.now() - 3600000;
+    const key = fingerprint(repo, "fix", "w/t", fingerprint(8, head));
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,?,NULL)", [
+      key,
+      repo,
+      "fix",
+      "w/t",
+      prior,
+      mode === "unknown" ? "unknown" : "sent",
+    ]);
+    s.task.updated =
+      mode === "recent" ? Date.now() : mode === "earlier" ? prior - 1 : prior + 60000;
+    s.task.outcome = "done-canary";
+    if (mode === "protected") {
+      s.task.state = "FAILED";
+      s.files[0].filename = "compose.yaml";
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.scope.status','sensitive')");
+    } else if (mode !== "other")
+      s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+        fingerprint(repo, "w", "t", "a", 8),
+        head,
+        JSON.stringify({ head, baseline: [], reason: "defect" }),
+      ]);
+    if (mode === "reserved") s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
+    if (mode === "shared")
+      s.board.tasks.push({ ...s.task, id: "other", state: "ACTIVE", pr: undefined });
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, pr: 15 });
+    if (mode === "archived") s.google.readTask = async () => ({ ...s.task, remoteArchived: true });
+    if (mode === "pushed")
+      s.google.readTask = async () => {
+        s.pr.head.sha = "b".repeat(40);
+        return s.task;
+      };
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("lost");
+      };
+    await s.loops.tick();
+    s.task.outcome = "different-canary";
+    s.task.updated++;
+    await s.boot().tick();
+    expect(s.events).toEqual(
+      mode === "lost" ? ["lost"] : ["regression", "protected"].includes(mode) ? ["fix t"] : [],
+    );
+    if (mode === "regression" || mode === "protected") {
+      expect(s.messages[0]).toContain(head);
+      expect(s.messages[0]).toContain(mode === "protected" ? "protegidos" : "regresión");
+    }
+    expect(s.messages.join("")).not.toContain("canary");
+    expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+    expect(s.pr.state).toBe("open");
+  }
+});
+
+test("the subscription wait survives restart and new evidence without replaying a trigger", async () => {
+  const s = reviewFixture();
+  const accepted = s.cycle.request;
+  s.cycle.request = (async (_url: string) => {
+    s.events.push("limited");
+    return Response.json({ error: { message: "You've hit your 5-hour limit" } }, { status: 429 });
+  }) as typeof fetch;
+  await s.loops.tick();
+  const until = s.loops.view().claudeRetryAt!;
+  expect(until).toBeGreaterThan(Date.now() + 4 * 3600_000);
+  s.cycle.request = accepted;
+  s.cycle.env!.SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID = "trig_other";
+  s.pr.base.sha = "c".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toEqual(["limited"]);
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  s.db.run("UPDATE loop_effects SET created=created-310000");
+  await s.boot().tick();
+  const offer = new LoopEffects(s.db).latest(repo, "routine-review", repo + "/8");
+  expect(offer?.attempts).toBe(1);
+  expect(offer?.created).toBeGreaterThan(Date.now() - 300_000);
+  expect(s.events).toEqual(["limited"]);
+  s.db.run("UPDATE loop_effects SET created=0");
+  s.db.run("UPDATE loop_provider_cooldown SET until=0");
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+  expect(s.body()?.branch).toBeTruthy();
+  loopBudget(s.db).limitRoutine(undefined, until);
+  s.sign("verified", s.pr.base.sha);
+  await s.boot().tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+function setPolicy(controls: ReviewControls, reviewer: string, claudeLimit = "") {
+  const form = new URLSearchParams({
+    repo,
+    action: "project",
+    reviewer,
+    ci: "auto",
+    claudeLimit,
+    revision: String(controls.read().revision),
+  });
+  expect(controls.changeProject(form, [repo], [], () => true)).toBe("project");
+}
+
+test("Codex primary waits for pickup across restart, never replays a claimed review and leaves CI intact", async () => {
+  const s = overflowFixture();
+  const controls = new ReviewControls(s.db);
+  setPolicy(controls, "codex", "0");
+  await s.loops.tick();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  s.db.run("UPDATE loop_effects SET created=created-301000 WHERE kind='routine-review'");
+  await s.boot().tick();
+  const job = await s.take();
+  expect(job?.purpose).toBe("review");
+  expect(routineActivity(s.db).size).toBe(0);
+  setPolicy(controls, "claude");
+  await s.boot().tick();
+  expect(await s.take()).toBeNull();
+  expect(s.events).toEqual([]);
+  expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+  s.control.ci = true;
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("an expired confirmed Claude review transfers once only after checking for late evidence", async () => {
+  for (const mode of ["absent", "ambiguous", "invalid", "late"]) {
+    const s = reviewFixture();
+    await s.loops.tick();
+    s.db.run(
+      "update loop_effects set created=created-3700000,result=json_set(result,'$.started',json_extract(result,'$.started')-3700000) where kind='routine-review'",
+    );
+    if (mode === "ambiguous")
+      s.db.run("update loop_effects set state='unknown' where kind='routine-review'");
+    if (mode === "absent" || mode === "ambiguous")
+      s.cycle.client =
+        () =>
+        async (path, ...args) =>
+          path.startsWith("git/matching-refs/") ? [] : s.api(path, ...args);
+    if (mode === "late") s.sign("verified");
+    setPolicy(new ReviewControls(s.db), "codex");
+    await s.boot().tick();
+    const take = () => claimCodex(s.db, s.cycle.env!, () => s.api);
+    if (mode === "absent") {
+      const job = await take();
+      expect(job?.purpose).toBe("review");
+      expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+      await s.boot().tick();
+      expect(
+        s.db
+          .query("select count(*) n from loop_effects where kind='routine-review' and state='sent'")
+          .get(),
+      ).toEqual({ n: 2 });
+    }
+    expect(await take()).toBeNull();
+    expect(s.events.filter((x) => x.includes("/fire"))).toHaveLength(1);
+  }
+});
+test("switching to Codex preserves a sent or ambiguous Claude session", async () => {
+  for (const s of [reviewFixture(), overflowFixture(0)]) {
+    await s.loops.tick();
+    setPolicy(new ReviewControls(s.db), "codex");
+    await s.boot().tick();
+    expect(await claimCodex(s.db, s.cycle.env!, () => s.api)).toBeNull();
+    expect(s.events).toHaveLength(1);
+    expect(routineActivity(s.db).get(repo)).toMatchObject({ reviews: 1, recent: 1, total: 1 });
+  }
+});
+
+test("Codex preference includes scope, excludes independent opinions and does not send unsafe evidence to Claude", async () => {
+  const s = reviewFixture();
+  setPolicy(new ReviewControls(s.db), "codex");
+  const send = (purpose: "review" | "scope" | "opinion") =>
+    routineReview(new LoopEffects(s.db), s.api, s.cycle.env!, s.cycle.request!, {
+      repo,
+      purpose,
+      base,
+      item: { pr: 8, head_sha: head, paths: ["src/calc.ts"] },
+      evidence: "f".repeat(64),
+    });
+  expect((await send("scope")).queued).toBeTrue();
+  expect((await send("review")).note).toContain("segura");
+  expect(s.events).toEqual([]);
+  await send("opinion");
+  expect(s.events).toHaveLength(1);
+  expect(routineActivity(s.db).get(repo)).toMatchObject({ total: 1, reviews: 0 });
+});
+
+test("Claude ceiling counts concurrent reservations, selections and unconfirmed sends for five hours per project", async () => {
+  const { db } = new Queue();
+  const effects = new LoopEffects(db);
+  const controls = new ReviewControls(db);
+  setPolicy(controls, "claude", "2");
+  let sent = 0;
+  const fire = (project: string, kind: string) =>
+    effects.once(
+      project,
+      kind,
+      "task",
+      "rev",
+      async () => {
+        sent++;
+        return "{}";
+      },
+      { trigger: "trig_" + project },
+    );
+  await Promise.all([
+    fire(repo, "routine-selection"),
+    fire(repo, "routine-review"),
+    fire(repo, "routine-scope"),
+    fire("other", "routine-review"),
+  ]);
+  expect(sent).toBe(3);
+  expect(routineActivity(db).get(repo)).toMatchObject({
+    total: 2,
+    selections: 1,
+    reviews: 1,
+    recent: 2,
+  });
+  db.run(
+    "UPDATE loop_effects SET created=created-601000,state='unknown',result=NULL WHERE kind='routine-selection'",
+  );
+  expect((await fire(repo, "routine-opinion")).state).toBe("deferred");
+  expect(routineActivity(db).get(repo)).toMatchObject({ total: 2, unknown: 1, recent: 1 });
+  db.run("UPDATE loop_effects SET created=created-18000000 WHERE kind='routine-selection'");
+  expect((await fire(repo, "routine-opinion")).state).toBe("sent");
+  setPolicy(controls, "claude", "0");
+  expect((await fire(repo, "routine-dependency")).state).toBe("deferred");
+  setPolicy(controls, "claude");
+  expect((await fire(repo, "routine-dependency")).state).toBe("sent");
+});
+
+function loopProviders(db: Parameters<typeof routineActivity>[0], provider = "codex") {
+  const controls = new ReviewControls(db);
+  expect(
+    controls.changeReviewers(
+      new URLSearchParams({
+        action: "reviewers",
+        repo: "*",
+        targets: repo,
+        revision: String(controls.read().revision),
+        reviewer: provider,
+        selection: provider,
+        opinion: provider,
+      }),
+      [repo],
+    ),
+  ).toBe("reviewers");
+}
+test("Codex selects the exact alternative across restarts without Claude, even during cooldown", async () => {
+  const s = selectionFixture();
+  loopProviders(s.db);
+  loopBudget(s.db).limitRoutine(undefined, Date.now() + 3600000);
+  s.board.solutions.push({ ...s.board.solutions[0], key: "k2", id: "b", title: "Second" });
+  s.google.start = async (_repo, _board, item) => {
+    s.events.push("start " + item.id);
+    return { ...s.task, state: "ACTIVE", assessment: item.id };
+  };
+  await s.loops.tick();
+  const take = () => claimCodex(s.db, { ...s.cycle.env, ENABLED_REPOS: repo });
+  expect(s.events).toEqual([]);
+  const job = await take();
+  expect(job?.purpose).toBe("selection");
+  expect(job?.change.options).toHaveLength(2);
+  expect(await take()).toBeNull();
+  await s.boot().tick();
+  expect(s.events).toEqual([]);
+  const reply = {
+    ...job!,
+    review: JSON.stringify({ action: "start", choice: 2, reason: "Útil." }),
+  };
+  expect(completeCodex(s.db, reply)).toBeTrue();
+  expect(completeCodex(s.db, reply)).toBeTrue();
+  expect(completeCodex(s.db, { ...reply, review: approval })).toBeFalse();
+  loopProviders(s.db, "claude");
+  await s.boot().tick();
+  expect(s.events).toEqual(["start b"]);
+  expect(routineActivity(s.db).size).toBe(0);
+});
+test("Codex never replays a malformed selection or starts a changed proposal", async () => {
+  for (const choice of [1, 2]) {
+    const s = selectionFixture();
+    loopProviders(s.db);
+    await s.loops.tick();
+    const job = await claimCodex(s.db, { ...s.cycle.env, ENABLED_REPOS: repo });
+    expect(
+      completeCodex(s.db, {
+        ...job!,
+        review: JSON.stringify({ action: "start", choice, reason: "Útil." }),
+      }),
+    ).toBe(choice === 1);
+    if (choice === 1) s.board.etags?.set("i", "different");
+    await s.boot().tick();
+    expect(s.events).toEqual([]);
+    if (choice === 2)
+      expect(await claimCodex(s.db, { ...s.cycle.env, ENABLED_REPOS: repo })).toBeNull();
+  }
+});
+test("Codex handles tasks without PRs without direct model calls", async () => {
+  const s = overflowFixture();
+  loopProviders(s.db);
+  delete s.task.pr;
+  s.task.outcome = "Informe terminado";
+  await s.loops.tick();
+  const job = await s.take();
+  expect(job?.purpose).toBe("task");
+  expect(
+    completeCodex(s.db, {
+      ...job!,
+      review: JSON.stringify({ verdict: "wait", reason: "Faltan datos.", path: "" }),
+    }),
+  ).toBeTrue();
+  await s.boot().tick();
+  expect(await s.take()).toBeNull();
+  expect(s.events).toEqual([]);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});

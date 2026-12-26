@@ -16,8 +16,8 @@ import { canAdoptCI, loopFallback, managedWorkflow, trustedCI } from "./managed-
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
-import { inspectionOnly } from "./review-model";
-import { fromGitHub, oid } from "./review-patch";
+import { inspectionOnly, type ReviewInput } from "./review-model";
+import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
 
 export type ReviewConfig = {
   env?: Record<string, string | undefined>;
@@ -49,11 +49,12 @@ const schema = {
   additionalProperties: false,
 };
 type ReviewResult = {
-  action: "complete" | "hold" | "handoff" | "resume" | "repair" | "obsolete" | "merged";
+  action: "complete" | "hold" | "handoff" | "resume" | "clarify" | "repair" | "obsolete" | "merged";
   note: string;
   path?: string;
   pending?: boolean;
   queued?: boolean;
+  progress?: boolean;
   revision?: string;
   base?: string;
   regression?: Regression;
@@ -78,34 +79,53 @@ export class LoopReview {
     current: () => boolean,
   ) {
     const env = this.config.env ?? {};
-    if (input.length > 300_000 || !loopModelAvailable(repo, env)) return;
+    if (input.length > 300_000) return;
+    const pc = this.effects.prefersCodex(repo, "reviewer");
+    if (!pc && !loopModelAvailable(repo, env)) return;
+    const task =
+      !paths.length && input.length <= 32000 && !sensitivePatch(input.replaceAll('\\"', '"'));
     const key = fingerprint(input);
 
-    const result = await this.effects.once(repo, "review", subject, key, async () => {
-      if (!current()) throw Error("Stale");
-      const reply = await loopOpinion(
-        repo,
-        env,
-        this.budget.meter(this.config.request ?? fetch, repo, "review"),
-        preferFable(repo, env, this.budget),
-        {
-          instructions,
-          input,
-          schemaName: "loop_review",
-          schema,
-          maxOutputTokens: 4096,
-        },
-      );
-      const value = decision(reply.text, verdicts, paths);
-      if (
-        value.reason.length > 500 ||
-        sensitivePatch(value.reason) ||
-        /[<>\x60]|https?:|[\r\n]/i.test(value.reason)
-      )
-        throw Error("Unsafe verdict");
-      return JSON.stringify(value);
-    });
-    if (result.state === "sent" && result.result) return JSON.parse(result.result) as Verdict;
+    const result = await this.effects.once(
+      repo,
+      "review",
+      subject,
+      key,
+      async () => {
+        if (!current() || this.effects.prefersCodex(repo, "reviewer")) throw Error("Stale");
+        const reply = await loopOpinion(
+          repo,
+          env,
+          this.budget.meter(this.config.request ?? fetch, repo, "review"),
+          preferFable(repo, env, this.budget),
+          {
+            instructions,
+            input,
+            schemaName: "loop_review",
+            schema,
+            maxOutputTokens: 4096,
+          },
+        );
+        const value = decision(reply.text, verdicts, paths);
+        if (
+          value.reason.length > 500 ||
+          sensitivePatch(value.reason) ||
+          /[<>\x60]|https?:|[\r\n]/i.test(value.reason)
+        )
+          throw Error("Unsafe verdict");
+        return JSON.stringify(value);
+      },
+      {
+        trigger: "",
+        codexOffer: task
+          ? JSON.stringify({ provider: "codex", purpose: "task", input: JSON.parse(input) })
+          : undefined,
+      },
+    );
+    if (result.state === "sent" && result.result) {
+      const answer = JSON.parse(result.result);
+      return (answer.provider === "codex" ? answer.vote : answer) as Verdict | undefined;
+    }
   }
 
   private approvedBeforeRequest(repo: string, num: number, sha: string, created: number) {
@@ -131,12 +151,12 @@ export class LoopReview {
       recovery,
       priorRegression,
       claimRefresh,
-      retryBase,
+      admissionOnly,
     }: {
       recovery?: string;
       priorRegression?: Regression;
-      claimRefresh: () => boolean;
-      retryBase?: string;
+      claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
+      admissionOnly?: { base?: string };
     },
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
@@ -160,8 +180,9 @@ export class LoopReview {
           : "Cupo de modelos agotado.",
       );
     const env = this.config.env ?? {};
-    const routine = row?.state === "OPEN" && usesReviewRoutine(repo, env);
-    if (!routine) {
+    const pc = this.effects.prefersCodex(repo, "reviewer");
+    const routine = row?.state === "OPEN" && (pc || usesReviewRoutine(repo, env));
+    if (!routine && !pc) {
       if (!loopModelAvailable(repo, env)) return hold("Falta configurar Astra o Fable.");
       if (!this.budget.usage().remaining) return noVote();
     }
@@ -175,7 +196,7 @@ export class LoopReview {
         [],
         current,
       );
-      if (!vote) return noVote();
+      if (!vote) return pc ? hold("Sin dictamen confirmado de Codex en la PC.") : noVote();
       if (vote.verdict === "complete" && t.state === "COMPLETED" && t.outcome && !t.pr)
         return { action: "complete", note: vote.reason };
       if (vote.verdict === "repair" || vote.verdict === "obsolete")
@@ -212,11 +233,21 @@ export class LoopReview {
     const resume = this.effects.receipt(repo, "ci-completion", subject, requestKey);
     const requested = resume ?? this.effects.receipt(repo, "fix", subject, requestKey);
     if (resume && resume.state !== "retry" && t.state !== "COMPLETED")
-      return hold(
-        resume.state === "sent"
-          ? "Esperando que Stitch confirme la finalización de la tarea."
-          : "Pedido de finalización sin confirmar.",
-      );
+      return {
+        progress: resume.state === "sent",
+        ...hold(
+          resume.state === "sent"
+            ? "Esperando que Stitch confirme la finalización de la tarea."
+            : resume.state === "refused"
+              ? "Stitch rechazó la solicitud."
+              : "Pedido de finalización sin confirmar.",
+        ),
+      };
+    const requirement =
+      requested &&
+      this.db
+        .query("SELECT 1 FROM loop_regressions WHERE subject=? AND sha=?")
+        .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), sha);
     // Stitch can finish a blocked task on the same head after reporting
     // a billing refusal. Revisit an approval, never a repair or lost send.
     const revisit =
@@ -227,25 +258,87 @@ export class LoopReview {
       !this.config.batches.includes(repo) &&
       (t.state === "COMPLETED" || billing) &&
       t.updated > requested.created &&
-      !this.db
-        .query("SELECT 1 FROM loop_regressions WHERE subject=? AND sha=?")
-        .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), sha) &&
+      !requirement &&
       this.approvedBeforeRequest(repo, num, sha, requested.created);
-    if (!inactive && requested && requested.state !== "retry" && !revisit)
+    // A response alone cannot clear a finding. Give the original task
+    // one chance to publish the requested change after the push window.
+    const clarify =
+      !inactive &&
+      routine &&
+      !admissionOnly &&
+      !resume &&
+      !priorBlock &&
+      !billing &&
+      !row.rejected &&
+      !t.remoteArchived &&
+      t.assessment &&
+      t.insights.length &&
+      requested?.state === "sent" &&
+      (t.state === "COMPLETED" || t.state === "FAILED") &&
+      t.outcome?.trim() &&
+      t.updated > requested.created &&
+      Date.now() - t.updated >= 15 * 60_000 &&
+      (requirement || row.scope?.status === "sensitive") &&
+      t.insights.every((k) => board.activeInsights?.some((i) => i.id === k)) &&
+      !board.tasks.some(
+        (other) =>
+          other.id !== t.id &&
+          !other.remoteArchived &&
+          other.insights.some((k) => t.insights.includes(k)),
+      );
+    if (clarify) {
+      const prior = this.effects.receipt(repo, "repair-followup", subject, "once");
+      if (prior && prior.state !== "retry")
+        return hold(
+          prior.state === "sent"
+            ? "Aclaración enviada. Esperando otro commit."
+            : prior.state === "refused"
+              ? "Stitch rechazó la solicitud."
+              : "Aclaración sin confirmar.",
+        );
+    }
+    if (!inactive && requested && requested.state !== "retry" && !revisit && !clarify)
       return hold(
         requested.state === "sent"
           ? "Corrección solicitada. Esperando otro commit."
-          : "Corrección sin confirmar. Esperando otro commit.",
+          : requested.state === "refused"
+            ? "Stitch rechazó la solicitud."
+            : "Corrección sin confirmar. Esperando otro commit.",
       );
     const api = (this.config.client ?? loopPullAPI)(repo, num, sha);
     const path = "pulls/" + num;
     const source = await inspectSource(api, repo, num, sha);
-    if (
-      !source.item &&
-      retryBase === undefined &&
-      routine &&
-      source.status === "sensitive" &&
+    const protectedChange =
       row.scope?.status === "sensitive" &&
+      (source.item ? !!source.item.exampleBlobs : source.status === "sensitive");
+    if (clarify) {
+      const regression =
+        requirement && row.scope?.status === "ok" && source.item && !source.item.exampleBlobs;
+      if (
+        !(protectedChange || regression) ||
+        !current() ||
+        !(await verified()) ||
+        !current() ||
+        !writablePR(await api(path), repo, num, sha) ||
+        !current()
+      )
+        return hold("Falta confirmar la corrección pendiente.");
+      return {
+        action: "clarify",
+        note:
+          "GitHub aún muestra el mismo commit " +
+          sha +
+          " después de la respuesta. En la rama original, " +
+          (protectedChange
+            ? "buscá una alternativa limitada al código de aplicación y pruebas permitidos. Revertí solo los cambios propios en archivos protegidos."
+            : "publicá la corrección con una aserción de regresión nueva o reforzada que falle con el defecto y pase tras corregirlo. Citar una prueba existente no cambia el parche.") +
+          " Si no es viable, dejá la rama intacta y explicá el impedimento. No crees PRs ni commits vacíos, no modifiques protecciones ni integres cambios.",
+      };
+    }
+    if (
+      !admissionOnly &&
+      routine &&
+      protectedChange &&
       !inactive &&
       !row.rejected &&
       current() &&
@@ -323,13 +416,51 @@ export class LoopReview {
     if (!baseResult.value) return hold("Falta verificar el historial de develop.");
     if (proposalResult.status === "rejected") throw proposalResult.reason;
     const proposal = proposalResult.value;
+    // Never forward a screened patch, including its context. Only the
+    // submitted change can justify a request to narrow the original PR.
+    if (
+      proposal.files.some((file) => typeof file.patch === "string" && sensitivePatch(file.patch))
+    ) {
+      if (
+        !routine ||
+        admissionOnly ||
+        inactive ||
+        row.rejected ||
+        (requested && requested.state !== "retry") ||
+        feedback.requested ||
+        !current() ||
+        proposal.files.length !== item.paths.length ||
+        new Set(proposal.files.map((f) => f.filename)).size !== item.paths.length ||
+        !proposal.files.every(
+          (f) =>
+            item.paths.includes(f.filename) &&
+            !f.previous_filename &&
+            typeof f.patch === "string" &&
+            ["added", "removed", "modified"].includes(f.status),
+        ) ||
+        !(await verified()) ||
+        !current() ||
+        (await api("branches/develop")).commit.sha !== base ||
+        !current() ||
+        !valid(await api(path)) ||
+        !current()
+      )
+        return hold("Inspección protegida del cambio.");
+      return {
+        action: "repair",
+        note: "El parche contiene texto que podría incluir credenciales. Retirá los datos sensibles y usá datos de prueba sintéticos. Si el texto ya existía, aislá el cambio sin tocarlo. No muestres valores ni alteres las protecciones.",
+        revision: requestKey,
+        verified: true,
+      };
+    }
     const { evidence, sha256 } = prepareReview(proposal);
-    if (retryBase !== undefined && base !== retryBase)
+    if (admissionOnly?.base !== undefined && base !== admissionOnly.base)
       return hold("Cambió la base del reintento de CI.");
     const { context: regression, defect } = await regressionReview(
       proposal.files,
       sha,
       priorRegression,
+      (rejected) => rejectedPythonFiles(api, base, rejected),
     );
     const finding =
       feedback.verdict === "block" ||
@@ -369,7 +500,7 @@ export class LoopReview {
         item,
         base,
         purpose: "review",
-        claimRefresh,
+        claimRefresh: () => claimRefresh(base, item, !!admissionOnly || !!recovery || !!blocked),
         evidence: fingerprint(board.workspace, JSON.stringify(stable), t.assessment),
         legacyEvidence:
           task.summary === undefined
@@ -432,13 +563,13 @@ export class LoopReview {
       return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
     if (
-      retryBase !== undefined &&
+      admissionOnly &&
       (vote.verdict !== "approve" ||
         blocked ||
         repairOnly ||
         (priorRegression && !regression?.checks.length))
     )
-      return hold("El reintento de CI requiere una revisión aprobada del cambio actual.");
+      return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
       if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
         return stale();
@@ -508,6 +639,8 @@ export class LoopReview {
         await save("scope", sha256);
         if (
           repo === ownRepo &&
+          !codex &&
+          !this.effects.prefersCodex(repo, "opinion") &&
           feedback.verdict === "uncertain" &&
           routineProof.opinion === sha256 + feedback.digest
         )
@@ -586,9 +719,17 @@ export class LoopReview {
     }
     if (billing && (target !== base || !(await trustedCI(api, base, sha))))
       return hold("Falta verificar el workflow de CI.");
-    const ci = await loopCI(api, repo, num, sha, base, item.branch!, fallback, billing).catch(
-      () => "blocked",
-    );
+    // A completion message alone cannot replace fresh proof of the PC job.
+    const ci = await loopCI(
+      api,
+      repo,
+      num,
+      sha,
+      base,
+      item.branch!,
+      fallback,
+      billing || (revisit && !!resume),
+    ).catch(() => "blocked");
     if (billing && ci === "blocked")
       return hold("Esperando verificación del CI de respaldo en la PC.");
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
