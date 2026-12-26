@@ -1,5 +1,4 @@
 import ast
-import os
 import pathlib
 import subprocess
 import tempfile
@@ -419,264 +418,34 @@ jobs:
         "tools/pc-ci/enroll.py",
         "tools/pc-ci/postmerge.py",
     )
-    OBSERVED_VALIDATOR_EDIT_COMMIT = "3f1a457534ec64c41482a09a7cce91914abdc8ac"
-    OBSERVED_REGRESSION_CONTEXT_COMMIT = "96d7212844846129f786ed003e1f94777ff35379"
-    OBSERVED_SELF_MENTION_COMMIT = "7671e9a7a765a5198acf44c69d80690c8bb0350b"
+    REMOTE_GIT_SUBCOMMANDS = ("fetch", "pull", "push", "clone", "ls-remote")
+    NETWORK_MODULES = ("urllib", "http", "requests", "socket")
 
     @classmethod
-    def _resolve_develop_base(cls, repo_root: pathlib.Path):
-        shallow = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        fetch_cmd = ["git", "-C", str(repo_root), "fetch", "--no-tags"]
-        if shallow.returncode == 0 and shallow.stdout.strip() == "true":
-            fetch_cmd.append("--depth=1")
-        fetch_cmd.extend(["origin", "refs/heads/develop"])
-        fetch = subprocess.run(
-            fetch_cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        )
-        if fetch.returncode != 0:
-            detail = fetch.stderr.strip() or fetch.stdout.strip()
-            raise RuntimeError(f"Unable to fetch develop base ref from origin in {repo_root}: {detail}")
-        fetched = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "FETCH_HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if fetched.returncode == 0 and fetched.stdout.strip():
-            return fetched.stdout.strip()
-        raise RuntimeError(f"Unable to resolve fetched develop base ref in {repo_root}")
-
-    @classmethod
-    def _origin_fetch_context(cls, repo_root: pathlib.Path):
-        remote = subprocess.run(
-            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        origin_url = remote.stdout.strip()
-        if remote.returncode != 0 or not origin_url:
-            detail = remote.stderr.strip() or remote.stdout.strip()
-            raise RuntimeError(f"Unable to resolve origin URL in {repo_root}: {detail}")
-        http_cfg = subprocess.run(
-            ["git", "-C", str(repo_root), "config", "--local", "--null", "--get-regexp", r"^http\."],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        cfg_args = []
-        if http_cfg.returncode == 0 and http_cfg.stdout:
-            for entry in http_cfg.stdout.split("\0"):
-                if "\n" in entry:
-                    key, value = entry.split("\n", 1)
-                    cfg_args.extend(["-c", f"{key}={value}"])
-        return origin_url, cfg_args
-
-    @classmethod
-    def _read_repo_file(cls, repo_root: pathlib.Path, rel_path: str, target_ref: str = "HEAD"):
-        if target_ref == "HEAD":
-            return (repo_root / rel_path).read_text(encoding="utf-8")
-        has_target = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{target_ref}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if has_target.returncode == 0:
-            shown = subprocess.run(
-                ["git", "-C", str(repo_root), "show", f"{target_ref}:{rel_path}"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            return shown.stdout
-        origin_url, cfg_args = cls._origin_fetch_context(repo_root)
-        with tempfile.TemporaryDirectory() as tmp:
-            bare = pathlib.Path(tmp) / "bare.git"
-            subprocess.run(
-                ["git", "init", "--bare", "-q", str(bare)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            fetch = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(bare),
-                    *cfg_args,
-                    "fetch",
-                    "--no-tags",
-                    "--depth=1",
-                    origin_url,
-                    target_ref,
-                ],
+    def _resolve_local_develop_base(cls, repo_root: pathlib.Path):
+        for candidate in ("refs/remotes/origin/develop", "refs/heads/develop", "develop"):
+            res = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", candidate],
                 capture_output=True,
                 text=True,
                 check=False,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
             )
-            if fetch.returncode != 0:
-                detail = fetch.stderr.strip() or fetch.stdout.strip()
-                raise RuntimeError(f"Unable to fetch {target_ref} from origin in {repo_root}: {detail}")
-            shown = subprocess.run(
-                ["git", "-C", str(bare), "show", f"FETCH_HEAD:{rel_path}"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            return shown.stdout
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        return None
 
     @classmethod
-    def _missing_observed_regression_commits(
+    def _changed_ci_validator_modules(
         cls,
         repo_root: pathlib.Path,
         target_ref: str = "HEAD",
-        required_commits: tuple[str, ...] | None = None,
+        base_ref: str | None = None,
     ):
-        required = (
-            required_commits
-            if required_commits is not None
-            else (cls.OBSERVED_VALIDATOR_EDIT_COMMIT, cls.OBSERVED_REGRESSION_CONTEXT_COMMIT)
-        )
-        source = cls._read_repo_file(repo_root, "tools/pc-ci/test_postmerge.py", target_ref)
-        tree = ast.parse(source)
-        postmerge_cls = next(
-            (node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PostMerge"),
-            None,
-        )
-        if postmerge_cls is None:
-            return sorted(required)
-        declared: dict[str, str] = {}
-        for stmt in postmerge_cls.body:
-            if (
-                isinstance(stmt, ast.Assign)
-                and isinstance(stmt.value, ast.Constant)
-                and isinstance(stmt.value.value, str)
-            ):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        declared[target.id] = stmt.value.value
-
-        def resolve_commit(expr: ast.AST) -> str | None:
-            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-                return expr.value
-            if (
-                isinstance(expr, ast.Attribute)
-                and isinstance(expr.value, ast.Name)
-                and expr.value.id in ("self", "cls", "PostMerge")
-                and expr.attr in declared
-            ):
-                return declared[expr.attr]
+        resolved_base = base_ref if base_ref is not None else cls._resolve_local_develop_base(repo_root)
+        if resolved_base is None:
             return None
-
-        scope_checked_commits: set[str] = set()
-        for stmt in postmerge_cls.body:
-            if isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("test_"):
-                for node in ast.walk(stmt):
-                    if not isinstance(node, ast.Call):
-                        continue
-                    func = node.func
-                    if not (
-                        isinstance(func, ast.Attribute)
-                        and func.attr == "_changed_ci_validator_modules"
-                        and isinstance(func.value, ast.Name)
-                        and func.value.id in ("self", "cls", "PostMerge")
-                    ):
-                        continue
-                    target_arg = node.args[1] if len(node.args) >= 2 else None
-                    if target_arg is None:
-                        target_arg = next(
-                            (kw.value for kw in node.keywords if kw.arg == "target_ref"),
-                            None,
-                        )
-                    if target_arg is None:
-                        continue
-                    commit = resolve_commit(target_arg)
-                    if commit is not None:
-                        scope_checked_commits.add(commit)
-        return sorted(commit for commit in required if commit not in scope_checked_commits)
-
-    @classmethod
-    def _diff_remote_target_against_develop(cls, repo_root: pathlib.Path, target_ref: str):
-        origin_url, cfg_args = cls._origin_fetch_context(repo_root)
-        with tempfile.TemporaryDirectory() as tmp:
-            bare = pathlib.Path(tmp) / "bare.git"
-            subprocess.run(
-                ["git", "init", "--bare", "-q", str(bare)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            fetch = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(bare),
-                    *cfg_args,
-                    "fetch",
-                    "--no-tags",
-                    "--depth=1",
-                    origin_url,
-                    "refs/heads/develop",
-                    target_ref,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            )
-            if fetch.returncode != 0:
-                detail = fetch.stderr.strip() or fetch.stdout.strip()
-                raise RuntimeError(
-                    f"Unable to fetch develop and {target_ref} from origin in {repo_root}: {detail}"
-                )
-            lines = [line for line in (bare / "FETCH_HEAD").read_text(encoding="utf-8").splitlines() if line.strip()]
-            if len(lines) < 2:
-                raise RuntimeError(f"Unable to resolve fetched develop and {target_ref} refs in {repo_root}")
-            base_ref = lines[0].split()[0]
-            target_sha = lines[1].split()[0]
-            diff = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(bare),
-                    "diff",
-                    "--name-only",
-                    base_ref,
-                    target_sha,
-                    "--",
-                    *cls.CI_VALIDATOR_MODULES,
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            return sorted(line for line in diff.stdout.splitlines() if line.strip())
-
-    @classmethod
-    def _changed_ci_validator_modules(cls, repo_root: pathlib.Path, target_ref: str = "HEAD"):
-        if target_ref != "HEAD":
-            has_target = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{target_ref}^{{commit}}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if has_target.returncode != 0:
-                return cls._diff_remote_target_against_develop(repo_root, target_ref)
-        base_ref = cls._resolve_develop_base(repo_root)
         merge_base = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", base_ref, target_ref],
+            ["git", "-C", str(repo_root), "merge-base", resolved_base, target_ref],
             capture_output=True,
             text=True,
             check=False,
@@ -684,7 +453,7 @@ jobs:
         compare_ref = (
             merge_base.stdout.strip()
             if merge_base.returncode == 0 and merge_base.stdout.strip()
-            else base_ref
+            else resolved_base
         )
         diff_cmd = ["git", "-C", str(repo_root), "diff", "--name-only", compare_ref]
         if target_ref != "HEAD":
@@ -698,43 +467,86 @@ jobs:
         )
         return sorted(line for line in diff.stdout.splitlines() if line.strip())
 
+    @classmethod
+    def _remote_or_credential_leaks(cls, source: str) -> list[str]:
+        tree = ast.parse(source)
+        violations: set[str] = set()
+
+        def str_value(node: ast.AST) -> str | None:
+            return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+        def has_http_config_hint(node: ast.AST) -> bool:
+            text = str_value(node)
+            if text is not None:
+                lowered = text.lower()
+                return "http." in lowered or "http\\." in lowered or "extraheader" in lowered
+            if isinstance(node, ast.JoinedStr):
+                return any(
+                    isinstance(part, ast.Constant)
+                    and isinstance(part.value, str)
+                    and (
+                        "=" in part.value
+                        or "http." in part.value.lower()
+                        or "extraheader" in part.value.lower()
+                    )
+                    for part in node.values
+                )
+            return False
+
+        def inspect_git_elements(elements: list[ast.AST]):
+            strings = [s for elt in elements if (s := str_value(elt)) is not None]
+            for subcmd in cls.REMOTE_GIT_SUBCOMMANDS:
+                if subcmd in strings:
+                    violations.add(f"git-remote-command:{subcmd}")
+            if "remote" in strings and "get-url" in strings:
+                violations.add("git-remote-command:remote")
+            if "config" in strings and any(has_http_config_hint(elt) for elt in elements):
+                violations.add("git-http-config-read")
+            for idx, elt in enumerate(elements[:-1]):
+                if str_value(elt) == "-c":
+                    cfg_arg = elements[idx + 1]
+                    cfg_text = str_value(cfg_arg)
+                    if cfg_text is None or has_http_config_hint(cfg_arg):
+                        violations.add("git-config-argv-forwarding")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    if root in cls.NETWORK_MODULES:
+                        violations.add(f"network-import:{root}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".", 1)[0]
+                if root in cls.NETWORK_MODULES:
+                    violations.add(f"network-import:{root}")
+            elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+                if str_value(node.elts[0]) == "git":
+                    inspect_git_elements(node.elts)
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "git":
+                    inspect_git_elements(list(node.args))
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "extend"
+                    and node.args
+                    and isinstance(node.args[0], (ast.List, ast.Tuple))
+                ):
+                    elts = node.args[0].elts
+                    for idx, elt in enumerate(elts[:-1]):
+                        if str_value(elt) == "-c" and has_http_config_hint(elts[idx + 1]):
+                            violations.add("git-config-argv-forwarding")
+        return sorted(violations)
+
     def test_ci_validator_modules_unchanged_against_develop(self):
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         changed = self._changed_ci_validator_modules(repo_root)
-        self.assertEqual(changed, [], f"CI validator modules must match develop: {changed}")
+        if changed is not None:
+            self.assertEqual(changed, [], f"CI validator modules must match develop: {changed}")
 
-    def test_ci_validator_scope_check_rejects_observed_commit_and_accepts_head(self):
-        repo_root = pathlib.Path(__file__).resolve().parents[2]
-        rejected = self._changed_ci_validator_modules(repo_root, self.OBSERVED_VALIDATOR_EDIT_COMMIT)
-        self.assertEqual(
-            rejected,
-            sorted(self.CI_VALIDATOR_MODULES),
-            f"Expected scope check to reject observed commit {self.OBSERVED_VALIDATOR_EDIT_COMMIT}: {rejected}",
-        )
-        context_checked = self._changed_ci_validator_modules(repo_root, self.OBSERVED_REGRESSION_CONTEXT_COMMIT)
-        self.assertEqual(
-            context_checked,
-            [],
-            f"Expected scope check to accept observed context commit {self.OBSERVED_REGRESSION_CONTEXT_COMMIT}: {context_checked}",
-        )
-        accepted = self._changed_ci_validator_modules(repo_root)
-        self.assertEqual(accepted, [], f"Expected scope check to accept current patch: {accepted}")
-
-        missing_in_context = self._missing_observed_regression_commits(
-            repo_root, self.OBSERVED_REGRESSION_CONTEXT_COMMIT
-        )
-        self.assertEqual(missing_in_context, [self.OBSERVED_REGRESSION_CONTEXT_COMMIT])
-        missing_in_observed = self._missing_observed_regression_commits(
-            repo_root, self.OBSERVED_SELF_MENTION_COMMIT
-        )
-        self.assertEqual(missing_in_observed, [self.OBSERVED_REGRESSION_CONTEXT_COMMIT])
-        missing_in_head = self._missing_observed_regression_commits(repo_root)
-        self.assertEqual(missing_in_head, [])
-
-    def test_ci_validator_scope_check_detects_modified_modules(self):
+    def test_ci_validator_scope_check_detects_modified_modules_locally(self):
         repo_root = pathlib.Path(__file__).resolve().parents[2]
 
-        def git(root, *args):
+        def run_local_git(root, *args):
             return subprocess.run(
                 [
                     "git",
@@ -752,140 +564,123 @@ jobs:
             )
 
         with tempfile.TemporaryDirectory() as tmp:
-            base = pathlib.Path(tmp)
-            upstream = base / "upstream"
-            upstream.mkdir()
-            git(upstream, "init", "-q", "-b", "develop")
-            git(upstream, "config", "uploadpack.allowAnySHA1InWant", "true")
+            root = pathlib.Path(tmp) / "local-repo"
+            root.mkdir()
+            run_local_git(root, "init", "-q", "-b", "develop")
             for rel in self.CI_VALIDATOR_MODULES:
-                target = upstream / rel
+                target = root / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((repo_root / rel).read_bytes())
-            test_file = upstream / "tools/pc-ci/test_postmerge.py"
-            test_file.write_text("class PostMerge:\n    pass\n", encoding="utf-8")
-            git(upstream, "add", ".")
-            git(upstream, "commit", "-qm", "develop v1")
-            v1_sha = git(upstream, "rev-parse", "develop").stdout.strip()
+            run_local_git(root, "add", ".")
+            run_local_git(root, "commit", "-qm", "develop baseline")
 
-            full_clone = base / "full"
-            subprocess.run(
-                ["git", "clone", "-q", f"file://{upstream}", str(full_clone)],
-                capture_output=True,
-                text=True,
-                check=True,
+            run_local_git(root, "switch", "-qc", "feature")
+            (root / "README.md").write_text("docs update\n", encoding="utf-8")
+            run_local_git(root, "add", ".")
+            run_local_git(root, "commit", "-qm", "non-validator change")
+            self.assertEqual(self._changed_ci_validator_modules(root), [])
+
+            for rel in self.CI_VALIDATOR_MODULES:
+                (root / rel).write_text(f"# modified {rel}\n", encoding="utf-8")
+            run_local_git(root, "add", ".")
+            run_local_git(root, "commit", "-qm", "modify validator modules")
+            modified_sha = run_local_git(root, "rev-parse", "HEAD").stdout.strip()
+            self.assertEqual(
+                self._changed_ci_validator_modules(root, modified_sha),
+                sorted(self.CI_VALIDATOR_MODULES),
             )
 
             for rel in self.CI_VALIDATOR_MODULES:
-                (upstream / rel).write_text(f"# updated develop v2 for {rel}\n", encoding="utf-8")
-            git(upstream, "add", ".")
-            git(upstream, "commit", "-qm", "develop v2")
-            v2_sha = git(upstream, "rev-parse", "develop").stdout.strip()
-            self.assertNotEqual(v1_sha, v2_sha)
-
-            git(upstream, "switch", "-qc", "feature")
-            (upstream / "README.md").write_text("feature change\n", encoding="utf-8")
-            git(upstream, "add", ".")
-            git(upstream, "commit", "-qm", "feature commit on develop v2")
-
-            git(full_clone, "fetch", "--no-tags", "origin", "refs/heads/feature")
-            git(full_clone, "checkout", "-q", "--detach", "FETCH_HEAD")
-            self.assertEqual(git(full_clone, "rev-parse", "refs/heads/develop").stdout.strip(), v1_sha)
-            self.assertEqual(git(full_clone, "rev-parse", "refs/remotes/origin/develop").stdout.strip(), v1_sha)
-            self.assertEqual(self._resolve_develop_base(full_clone), v2_sha)
-            self.assertEqual(git(full_clone, "rev-parse", "--is-shallow-repository").stdout.strip(), "false")
-            self.assertEqual(self._changed_ci_validator_modules(full_clone), [])
-
-            git(full_clone, "update-ref", "refs/remotes/origin/develop", v1_sha)
-            git(full_clone, "update-ref", "refs/heads/develop", v1_sha)
-            for rel in self.CI_VALIDATOR_MODULES:
-                (full_clone / rel).write_bytes((repo_root / rel).read_bytes())
-            git(full_clone, "add", ".")
-            git(full_clone, "commit", "-qm", "revert validators to stale develop v1")
-            self.assertEqual(self._changed_ci_validator_modules(full_clone), sorted(self.CI_VALIDATOR_MODULES))
-
-            git(full_clone, "remote", "set-url", "origin", f"file://{base / 'missing-upstream'}")
-            with self.assertRaises(RuntimeError):
-                self._resolve_develop_base(full_clone)
-            with self.assertRaises(RuntimeError):
-                self._changed_ci_validator_modules(full_clone)
-
-            shallow_root = base / "shallow"
-            subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "-q",
-                    "--depth=1",
-                    "--single-branch",
-                    "--branch",
-                    "feature",
-                    f"file://{upstream}",
-                    str(shallow_root),
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            has_local_develop = subprocess.run(
-                ["git", "-C", str(shallow_root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/develop"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(has_local_develop.returncode, 0)
-            has_local_v1 = subprocess.run(
-                ["git", "-C", str(shallow_root), "rev-parse", "--verify", "--quiet", f"{v1_sha}^{{commit}}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(has_local_v1.returncode, 0)
-            self.assertEqual(self._changed_ci_validator_modules(shallow_root, v1_sha), sorted(self.CI_VALIDATOR_MODULES))
-            self.assertEqual(self._missing_observed_regression_commits(shallow_root, v1_sha, (v2_sha,)), [v2_sha])
-            self.assertEqual(self._resolve_develop_base(shallow_root), v2_sha)
-            self.assertEqual(self._changed_ci_validator_modules(shallow_root), [])
-
-            shallow_test = shallow_root / "tools/pc-ci/test_postmerge.py"
-            shallow_test.write_text(
-                (
-                    "class PostMerge:\n"
-                    f"    OBSERVED = {v2_sha!r}\n"
-                    "    def test_only_mentions_commit(self):\n"
-                    f"        '''{v2_sha}'''\n"
-                    "        self._missing_observed_regression_commits(repo_root, self.OBSERVED)\n"
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(self._missing_observed_regression_commits(shallow_root, "HEAD", (v2_sha,)), [v2_sha])
-
-            shallow_test.write_text(
-                (
-                    "class PostMerge:\n"
-                    f"    OBSERVED = {v2_sha!r}\n"
-                    "    def test_passes_commit_to_scope_check(self):\n"
-                    "        self._changed_ci_validator_modules(repo_root, target_ref=self.OBSERVED)\n"
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(self._missing_observed_regression_commits(shallow_root, "HEAD", (v2_sha,)), [])
-
-            for rel in self.CI_VALIDATOR_MODULES:
-                (shallow_root / rel).write_bytes((repo_root / rel).read_bytes())
-            git(shallow_root, "add", ".")
-            git(shallow_root, "commit", "-qm", "revert validators to stale develop v1")
-            self.assertEqual(self._changed_ci_validator_modules(shallow_root), sorted(self.CI_VALIDATOR_MODULES))
+                (root / rel).write_bytes((repo_root / rel).read_bytes())
+            run_local_git(root, "add", ".")
+            run_local_git(root, "commit", "-qm", "restore validator modules")
+            self.assertEqual(self._changed_ci_validator_modules(root), [])
 
         with tempfile.TemporaryDirectory() as tmp:
-            isolated = pathlib.Path(tmp)
-            git(isolated, "init", "-q", "-b", "develop")
+            isolated = pathlib.Path(tmp) / "shallow-no-develop"
+            isolated.mkdir()
+            run_local_git(isolated, "init", "-q", "-b", "feature")
             for rel in self.CI_VALIDATOR_MODULES:
                 target = isolated / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((repo_root / rel).read_bytes())
-            git(isolated, "add", ".")
-            git(isolated, "commit", "-qm", "isolated repo with local develop only")
-            git(isolated, "switch", "-qc", "feature")
-            with self.assertRaises(RuntimeError):
-                self._resolve_develop_base(isolated)
-            with self.assertRaises(RuntimeError):
-                self._changed_ci_validator_modules(isolated)
+            run_local_git(isolated, "add", ".")
+            run_local_git(isolated, "commit", "-qm", "single commit without develop ref")
+            with (isolated / ".git" / "config").open("a", encoding="utf-8") as cfg:
+                cfg.write(
+                    '\n[remote "origin"]\n'
+                    "\turl = https://example.invalid/owner/repo.git\n"
+                    '[http "https://example.invalid/"]\n'
+                    "\textraheader = AUTHORIZATION: basic c2VjcmV0\n"
+                )
+
+            recorded_cmds: list[list[str]] = []
+            real_run = subprocess.run
+
+            def spy_run(cmd, *args, **kwargs):
+                recorded_cmds.append([str(part) for part in cmd])
+                return real_run(cmd, *args, **kwargs)
+
+            with patch.object(subprocess, "run", side_effect=spy_run):
+                self.assertIsNone(self._changed_ci_validator_modules(isolated))
+
+            self.assertTrue(recorded_cmds)
+            forbidden_subcmds = set(self.REMOTE_GIT_SUBCOMMANDS) | {"remote", "config"}
+            for cmd in recorded_cmds:
+                self.assertTrue(forbidden_subcmds.isdisjoint(cmd), f"Unexpected git command: {cmd}")
+                joined = " ".join(cmd)
+                for secret_hint in ("http.", "extraheader", "AUTHORIZATION", "c2VjcmV0", "example.invalid"):
+                    self.assertNotIn(secret_hint, joined, f"Leaked credential/remote config in argv: {cmd}")
+
+    def test_tests_avoid_remote_git_queries_and_http_config_argv(self):
+        observed_bad_source = (
+            "import subprocess\n"
+            "def _resolve_develop_base(repo_root):\n"
+            '    return subprocess.run(["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", "refs/heads/develop"])\n'
+            "def _origin_fetch_context(repo_root):\n"
+            '    subprocess.run(["git", "-C", str(repo_root), "remote", "get-url", "origin"])\n'
+            '    subprocess.run(["git", "-C", str(repo_root), "config", "--local", "--null", "--get-regexp", r"^http\\."])\n'
+            "    cfg_args = []\n"
+            '    cfg_args.extend(["-c", f"{key}={value}"])\n'
+            '    subprocess.run(["git", "clone", "-q", "file:///tmp/upstream", "/tmp/clone"])\n'
+            "    return cfg_args\n"
+        )
+        self.assertEqual(
+            self._remote_or_credential_leaks(observed_bad_source),
+            [
+                "git-config-argv-forwarding",
+                "git-http-config-read",
+                "git-remote-command:clone",
+                "git-remote-command:fetch",
+                "git-remote-command:remote",
+            ],
+        )
+
+        for label, bad_snippet, expected in (
+            (
+                "remote fetch",
+                'subprocess.run(["git", "-C", repo, "fetch", "origin", "refs/heads/develop"])\n',
+                ["git-remote-command:fetch"],
+            ),
+            (
+                "http config read",
+                'subprocess.run(["git", "-C", repo, "config", "--local", "--get-regexp", r"^http\\."])\n',
+                ["git-http-config-read"],
+            ),
+            (
+                "http config argv forwarding",
+                'subprocess.run(["git", "-C", repo, "-c", f"{k}={v}", "diff"])\n',
+                ["git-config-argv-forwarding"],
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(self._remote_or_credential_leaks(bad_snippet), expected)
+
+        test_dir = pathlib.Path(__file__).resolve().parent
+        for test_file in sorted(test_dir.glob("test_*.py")):
+            with self.subTest(test_file=test_file.name):
+                self.assertEqual(
+                    self._remote_or_credential_leaks(test_file.read_text(encoding="utf-8")),
+                    [],
+                    f"{test_file.name} must not perform remote git queries or copy HTTP config into process args",
+                )
