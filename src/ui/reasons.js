@@ -186,8 +186,10 @@ const releaseReasons = {
     "No se pudo reconciliar main con la rama de release por conflictos. Resolvelos manualmente antes de publicar.",
   branches_moved_preparing_notes:
     "Las ramas cambiaron mientras se preparaban las notas de la release. Volvé a encolar la release cuando se estabilicen.",
-  creation_interrupted:
-    "La creación de la release se interrumpió a mitad del proceso. Inspeccioná la rama en GitHub y creá una nueva release.",
+  creation_interrupted: (p) =>
+    p?.recoverable
+      ? "La creación de la release se interrumpió a mitad del proceso. Inspeccioná la rama o el PR en GitHub antes de continuar."
+      : "La creación de la release se interrumpió a mitad del proceso. Inspeccioná la rama en GitHub y creá una nueva release.",
   production_deployment: (p) =>
     p?.detail
       ? p.detail
@@ -269,9 +271,17 @@ const legacyReleaseMessages = {
   "Merge rejected": "merge_rejected",
 };
 
+function isRecoverableRelease(x) {
+  return Boolean(x && (x.merge || x.pr || x.write || x.resumeCreation));
+}
+
 function formatReleaseReason(x) {
   if (x?.reason?.code) {
-    const text = formatReason(releaseReasons, x.reason.code, x.reason.params);
+    const params =
+      x.reason.code === "creation_interrupted"
+        ? { ...x.reason.params, recoverable: isRecoverableRelease(x) }
+        : x.reason.params;
+    const text = formatReason(releaseReasons, x.reason.code, params);
     if (text) return text;
   }
   const msg = x?.message;
@@ -284,7 +294,12 @@ function formatReleaseReason(x) {
       state: msg.slice("Production deployment ".length),
     });
   const legacy = Object.hasOwn(legacyReleaseMessages, msg) ? legacyReleaseMessages[msg] : undefined;
-  if (legacy) return formatReason(releaseReasons, legacy);
+  if (legacy)
+    return formatReason(
+      releaseReasons,
+      legacy,
+      legacy === "creation_interrupted" ? { recoverable: isRecoverableRelease(x) } : undefined,
+    );
   return msg;
 }
 

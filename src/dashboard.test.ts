@@ -24059,6 +24059,9 @@ test("creation_interrupted releases render Nueva release… CTA, block open retr
     h.api.getData().stopped = [];
     h.api.getData().releases = [rel];
     h.api.releaseDetail(rel);
+    const recoverableDetailText = textOf(detailContent);
+    expect(recoverableDetailText).toContain("La creación de la release se interrumpió");
+    expect(recoverableDetailText).not.toContain("nueva release");
     expect(
       walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…"),
     ).toBeUndefined();

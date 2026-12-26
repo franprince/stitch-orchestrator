@@ -162,10 +162,20 @@ export type ReleaseReason = {
   params?: ReleaseReasonParams;
 };
 
+type FormatReleaseReasonInput = {
+  state?: string;
+  reason?: ReleaseReason;
+  message?: string;
+  pr?: number;
+  merge?: string;
+  write?: unknown;
+  resumeCreation?: unknown;
+};
+
 type SharedReasonsModule = {
   formatKnownBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
   formatBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
-  formatReleaseReason: (x: { state?: string; reason?: ReleaseReason; message?: string }) => string;
+  formatReleaseReason: (x: FormatReleaseReasonInput) => string;
 };
 
 const sharedReasons = (() => {
@@ -182,11 +192,7 @@ export function formatBatchReason(b: { reason?: BatchReason; message?: string })
   return sharedReasons.formatBatchReason(b);
 }
 
-export function formatReleaseReason(x: {
-  state?: string;
-  reason?: ReleaseReason;
-  message?: string;
-}): string {
+export function formatReleaseReason(x: FormatReleaseReasonInput): string {
   return sharedReasons.formatReleaseReason(x);
 }
 
