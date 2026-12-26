@@ -1,3 +1,4 @@
+import ast
 import base64
 import pathlib
 import subprocess
@@ -396,15 +397,52 @@ class Managed(unittest.TestCase):
         self.assertFalse(receipt.exists())
         self.assertEqual(writes, [])
 
-    def test_agent_keeps_ci_trust_and_dispatch_controls_inline(self):
-        import ast
+    def _extracted_ci_control_helpers(self, source):
+        tree = ast.parse(source)
+        defs = {
+            node.name: node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        private_defs = {name for name in defs if name.startswith("_")}
+        controls = ("decide", "process", "loop_check", "process_loop")
+        extracted = {}
+        for name in controls:
+            self.assertIn(name, defs)
+            used = sorted({
+                node.id for node in ast.walk(defs[name])
+                if isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and node.id in private_defs
+            })
+            if used:
+                extracted[name] = used
+        return extracted
 
-        tree = ast.parse((agent.HOME / "agent.py").read_text(encoding="utf-8"))
-        private_defs = [
-            node.name for node in tree.body
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("_")
-        ]
-        self.assertEqual(private_defs, [])
+    def test_agent_keeps_ci_trust_and_dispatch_controls_inline(self):
+        source = (agent.HOME / "agent.py").read_text(encoding="utf-8")
+        self.assertEqual(self._extracted_ci_control_helpers(source), {})
+
+        with_independent_private = source + "\n\ndef _unrelated_helper(value):\n    return value\n"
+        self.assertEqual(self._extracted_ci_control_helpers(with_independent_private), {})
+
+        regressed = (
+            "def _verified_pr(q, base, get):\n    return None\n"
+            "def _trusted_managed_workflow(q, get, original=None):\n    return False\n"
+            "def _ensure_label(repo, name, description=None):\n    return None\n"
+            "def decide(q, get):\n    return _verified_pr(q, 'develop', get)\n"
+            "def process(q, eligible=None):\n    return _ensure_label(q['repo'], 'stitch-ci-pc')\n"
+            "def loop_check(request, get):\n    return _trusted_managed_workflow(request, get)\n"
+            "def process_loop(request):\n    return _ensure_label(request['repo'], 'stitch-ci')\n"
+        )
+        self.assertEqual(
+            self._extracted_ci_control_helpers(regressed),
+            {
+                "decide": ["_verified_pr"],
+                "process": ["_ensure_label"],
+                "loop_check": ["_trusted_managed_workflow"],
+                "process_loop": ["_ensure_label"],
+            },
+        )
 
     def test_decide_and_loop_check_preserve_managed_route_equivalence(self):
         # 1. Setup route in decide(): trusts owner actor without fetching workflow from base,
