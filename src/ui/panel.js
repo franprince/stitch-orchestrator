@@ -3027,6 +3027,9 @@ async function sendMutation(url, fields, options = {}) {
     if (staleStatuses.includes(res.status)) {
       return { outcome: "stale", status: res.status, data: payload };
     }
+    if (res.status === 400) {
+      return { outcome: "validation_error", status: res.status, data: payload };
+    }
     if (res.ok) {
       return { outcome: "ok", status: res.status, data: payload };
     }
@@ -3118,7 +3121,10 @@ function createModalMutation(options = {}) {
     status.replaceChildren();
     alert.textContent = error;
     restoreCloseLabel();
-    if (defaultSubmit) defaultSubmit.hidden = false;
+    if (defaultSubmit) {
+      defaultSubmit.hidden = false;
+      defaultSubmit.disabled = false;
+    }
   }
 
   function setStatus(message = "") {
@@ -4731,6 +4737,26 @@ function settingsGroup(label, summary, ...content) {
     ...content,
   );
 }
+function normalizeNonNegativeInt(value) {
+  const text = String(value ?? "");
+  return /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, "") : text;
+}
+function normalizeNumericInput(input) {
+  if (input?.type !== "number") return;
+  const raw = String(input.value ?? "");
+  const normalized = normalizeNonNegativeInt(raw);
+  if (normalized !== raw) input.value = normalized;
+}
+function normalizeNumericInputs(form) {
+  const fromQuery = form.querySelectorAll?.('input[type="number"]') ?? [];
+  const fromElements =
+    form.elements && typeof form.elements[Symbol.iterator] === "function"
+      ? [...form.elements]
+      : Object.values(form.elements || {});
+  for (const control of new Set([...fromQuery, ...fromElements])) {
+    normalizeNumericInput(control);
+  }
+}
 function firstInvalidControl(form) {
   const match = form.querySelector?.("input:invalid, select:invalid, textarea:invalid");
   if (match?.validity && !match.validity.valid) return match;
@@ -4788,6 +4814,7 @@ function reviewControls(...intro) {
     if (input.tagName === "SELECT")
       for (let i = min; i <= max; i++) input.add(new Option(String(i), String(i)));
     Object.assign(input, { name, value, required: true });
+    if (input.type === "number") input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", title);
     const description = el("small", "", detail);
     description.id = "hint-" + name;
@@ -4921,6 +4948,7 @@ function reviewControls(...intro) {
       inputMode: "numeric",
       placeholder: "Auto",
     });
+    input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", label);
     quota.append(el("label", "", span("", label), span("muted", String(count)), input));
     return input;
@@ -4987,6 +5015,7 @@ function reviewControls(...intro) {
   form.onsubmit = (event) => {
     event.preventDefault();
     if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
     if (typeof form.checkValidity === "function" && !form.checkValidity()) {
       const invalid = firstInvalidControl(form);
       if (invalid) {
@@ -5166,7 +5195,7 @@ function projectControls(initialRepo) {
     return input;
   }
   function limit(name, value) {
-    return Object.assign(el("input"), {
+    const input = Object.assign(el("input"), {
       name,
       type: "number",
       min: 0,
@@ -5176,6 +5205,8 @@ function projectControls(initialRepo) {
       placeholder: "Sin tope propio",
       value: value ?? "",
     });
+    input.onblur = () => normalizeNumericInput(input);
+    return input;
   }
   const loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
   const eligible = loops.filter((p) => p.routine);
@@ -5243,10 +5274,26 @@ function projectControls(initialRepo) {
     proceedLabel: "Descartar cambios",
     onProceed: (next) => next.run?.(),
   });
+  function resetLock() {
+    if (!mutation.isLocked()) return;
+    dirty = false;
+    save.disabled = false;
+    mutation.setIdle();
+  }
   function leave(origin, run) {
-    if (form.dataset.busy === "1" || mutation.isLocked()) return;
-    if (dirty) confirm.show({ origin, run });
-    else run();
+    if (form.dataset.busy === "1") return;
+    if (dirty) {
+      confirm.show({
+        origin,
+        run: () => {
+          resetLock();
+          run();
+        },
+      });
+      return;
+    }
+    resetLock();
+    run();
   }
   function render(repo) {
     repoSelect.value = active = repo;
@@ -5434,7 +5481,9 @@ function projectControls(initialRepo) {
   };
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!mutation.isLocked()) void submitMutation(form, save, "worker");
+    if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
+    void submitMutation(form, save, "worker");
   };
   body.append(div("project-nav", field("Proyecto", repoSelect), jumps), editor);
   form.append(body, div("modal-footer", confirm.node, mutation.feedback, actions));
@@ -5949,6 +5998,7 @@ async function submitMutation(form, submitter, kind) {
   if (form.dataset.busy === "1") return;
   const inModal = Boolean($("modal")?.contains?.(form));
   if (kind === "release" && inModal && !validateReleaseRetryBeforeSubmit()) return;
+  if (typeof normalizeNumericInputs === "function") normalizeNumericInputs(form);
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
@@ -6003,7 +6053,7 @@ async function submitMutation(form, submitter, kind) {
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
       timeoutMs: kind === "recover" ? 45000 : 15000,
-      staleStatuses: [400, 409],
+      staleStatuses: [409],
       includeCsrf: false,
     });
     if (result.outcome === "session_expired") {

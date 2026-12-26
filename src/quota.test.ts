@@ -140,7 +140,7 @@ test("four-digit limit validation and empty cap deletion work consistently in ch
   const repos = ["alpha", "beta"];
 
   // Reject invalid four-digit limits for global limit, per-repo caps, batchLimit, and claudeLimit.
-  for (const bad of ["01", "10000", "-1", "1.5", "abc"]) {
+  for (const bad of ["10000", "-1", "1.5", "abc"]) {
     expect(
       controls.change(new URLSearchParams({ action: "save", revision: "0", limit: bad }), repos),
     ).toBe("invalid");
