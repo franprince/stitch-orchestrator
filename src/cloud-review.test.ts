@@ -1204,31 +1204,66 @@ test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, 
     const s = sandbox(batchItems);
     let inputsReads = 0;
     let headChanged = false;
+    let interrupted = false;
+    const startedBefore: string[] = [];
+    const startedAfter: string[] = [];
+    const commentReads = new Map<number, number>();
+    let onSecondPostStarted!: () => void;
+    const secondPostStarted = new Promise<void>((resolve) => {
+      onSecondPostStarted = resolve;
+    });
+    let onInterrupted!: () => void;
+    const interruptionApplied = new Promise<void>((resolve) => {
+      onInterrupted = resolve;
+    });
     const baseApi = s.api;
     s.worker.client =
       () =>
       async (p, m = "GET", body) => {
         if (p === "branches/develop") inputsReads++;
+        if (m === "GET") {
+          const match = /^issues\/(\d+)\/comments\?per_page=100$/.exec(p);
+          if (match) {
+            const pr = Number(match[1]);
+            const count = (commentReads.get(pr) ?? 0) + 1;
+            commentReads.set(pr, count);
+            // Hold PRs 13..15 before their per-PR beforeSend so they evaluate after the interruption.
+            if (pr >= 13 && count === 2) await interruptionApplied;
+          }
+        }
+        if (m === "POST") {
+          if (interrupted) startedAfter.push(p);
+          else startedBefore.push(p);
+          if (p === "issues/12/comments") {
+            // Keep PR #12's already-started send in-flight across the interruption so it can finish.
+            onSecondPostStarted();
+            await interruptionApplied;
+          } else if (p === "issues/11/comments") {
+            await secondPostStarted;
+            interrupted = true;
+            if (trigger === "pause") {
+              s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+            } else if (trigger === "stale") {
+              s.signals.stale = true;
+            } else if (trigger === "head") {
+              headChanged = true;
+            } else {
+              s.env.NIHONGO_RENSHUU_REVIEW_MODE = "cli";
+            }
+            onInterrupted();
+          }
+        }
         const res = await baseApi(p, m, body);
         if (trigger === "head" && headChanged && m === "GET" && /^pulls\/\d+$/.test(p)) {
           return { ...res, head: { ...res.head, sha: "f".repeat(40) } };
-        }
-        if (m === "POST" && p === "issues/11/comments") {
-          if (trigger === "pause") {
-            s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
-          } else if (trigger === "stale") {
-            s.signals.stale = true;
-          } else if (trigger === "head") {
-            headChanged = true;
-          } else {
-            s.env.NIHONGO_RENSHUU_REVIEW_MODE = "cli";
-          }
         }
         return res;
       };
     await s.start();
     expect(inputsReads).toBeGreaterThan(1);
-    expect(s.posts.length).toBeLessThan(batchItems.length);
+    expect([...startedBefore].sort()).toEqual(["issues/11/comments", "issues/12/comments"]);
+    expect(startedAfter).toEqual([]);
+    expect(s.posts.map((p) => p.p).sort()).toEqual([...startedBefore].sort());
     expect(s.current().state).toBe("hold");
     if (trigger === "pause") {
       expect(s.current().message).toBe("Revisión interrumpida por una pausa.");

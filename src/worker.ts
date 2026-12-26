@@ -1739,7 +1739,7 @@ export class Worker {
             request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
             beforeSend,
-            stopped,
+            stopped: () => stopped() || reviewMode(b.repo, this.env) !== "github",
             save: () => {
               if (b.state === "awaiting") checkpoint("awaiting");
             },
