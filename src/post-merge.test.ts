@@ -197,10 +197,16 @@ test("post-merge access cannot read arbitrary paths, logs or write to a project"
 test("refresh classifies errors into bounded codes, preserves prior readings, and records error-only entries", async () => {
   const errors: Record<string, () => never> = {
     "repo-429": () => {
-      throw new GitHubError(429, "GET", "branches/main?secret=tok_123");
+      throw new GitHubError(429, "GET", "branches/main?opaque=raw-query-detail");
+    },
+    "repo-401": () => {
+      throw new GitHubError(401, "GET", "branches/main");
     },
     "repo-403": () => {
       throw new GitHubError(403, "GET", "branches/main");
+    },
+    "repo-missing-auth": () => {
+      throw Error("Missing GITHUB_TOKEN");
     },
     "repo-404": () => {
       throw new GitHubError(404, "GET", "branches/main");
@@ -209,7 +215,7 @@ test("refresh classifies errors into bounded codes, preserves prior readings, an
       throw Error("unused");
     },
     "repo-upstream": () => {
-      throw Error("raw upstream failure ghp_secret_token_value");
+      throw Error("raw upstream failure internal-error-detail");
     },
   };
   let failPrior = false;
@@ -228,7 +234,9 @@ test("refresh classifies errors into bounded codes, preserves prior readings, an
 
   const repos = [
     "repo-429",
+    "repo-401",
     "repo-403",
+    "repo-missing-auth",
     "repo-404",
     "repo-incomplete",
     "repo-upstream",
@@ -247,12 +255,15 @@ test("refresh classifies errors into bounded codes, preserves prior readings, an
     error: { code: "rate_limited" },
   });
   expect(first["repo-429"].error?.at).toBeGreaterThan(0);
+  expect(first["repo-401"].error?.code).toBe("unauthorized");
   expect(first["repo-403"].error?.code).toBe("unauthorized");
+  expect(first["repo-missing-auth"].error?.code).toBe("unauthorized");
   expect(first["repo-404"].error?.code).toBe("branch_missing");
   expect(first["repo-incomplete"].error?.code).toBe("incomplete_evidence");
   expect(first["repo-upstream"].error?.code).toBe("upstream_error");
-  expect(JSON.stringify(first)).not.toContain("ghp_secret_token_value");
-  expect(JSON.stringify(first)).not.toContain("tok_123");
+  expect(JSON.stringify(first)).not.toContain("internal-error-detail");
+  expect(JSON.stringify(first)).not.toContain("raw-query-detail");
+  expect(JSON.stringify(first)).not.toContain("raw upstream failure");
 
   // Prior failing reading becomes stale with error metadata when subsequent refresh fails
   expect(first["repo-prior"].stale).toBeUndefined();
