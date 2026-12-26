@@ -578,6 +578,30 @@ jobs:
         git_var_elements: dict[tuple[ast.AST, str], list[ast.AST]] = {}
         seen_git_lists: set[int] = set()
         flow_nodes: list[tuple[ast.AST, ast.AST]] = []
+        var_bindings: dict[tuple[ast.AST, str], ast.AST | None] = {}
+        mutated_in_scope: list[tuple[ast.AST, str]] = []
+        container_mutations: list[tuple[ast.AST, str, ast.AST]] = []
+        MUTATING_CONTAINER_METHODS = {
+            "append",
+            "extend",
+            "insert",
+            "pop",
+            "remove",
+            "clear",
+            "reverse",
+            "sort",
+            "update",
+            "setdefault",
+            "popitem",
+        }
+        TAINTING_CONTAINER_METHODS = {"append", "extend", "insert", "update", "setdefault"}
+
+        def record_binding(scope: ast.AST, name: str, value: ast.AST | None):
+            key = (scope, name)
+            if key not in var_bindings:
+                var_bindings[key] = value
+            else:
+                var_bindings[key] = None
 
         def target_names(target: ast.AST) -> list[str]:
             if isinstance(target, ast.Name):
@@ -597,6 +621,14 @@ jobs:
                 next_scope = node
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     flow_nodes.append((node, node))
+                    for arg in (
+                        list(node.args.posonlyargs)
+                        + list(node.args.args)
+                        + list(node.args.kwonlyargs)
+                        + ([node.args.vararg] if node.args.vararg else [])
+                        + ([node.args.kwarg] if node.args.kwarg else [])
+                    ):
+                        record_binding(node, arg.arg, None)
             else:
                 next_scope = scope
 
@@ -611,6 +643,16 @@ jobs:
                             violations.add("validator-digest-freeze")
             elif isinstance(node, ast.Assign):
                 flow_nodes.append((next_scope, node))
+                shared_mutable = len(node.targets) > 1 and isinstance(node.value, (ast.List, ast.Dict))
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        record_binding(next_scope, target.id, None if shared_mutable else node.value)
+                    elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                        mutated_in_scope.append((next_scope, target.value.id))
+                        container_mutations.append((next_scope, target.value.id, node.value))
+                    else:
+                        for name in target_names(target):
+                            record_binding(next_scope, name, None)
                 if (
                     isinstance(node.value, (ast.List, ast.Tuple))
                     and node.value.elts
@@ -622,8 +664,35 @@ jobs:
                     for target in node.targets:
                         for name in target_names(target):
                             git_var_elements[(next_scope, name)] = elems
-            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor, ast.comprehension, ast.Return)):
+            elif isinstance(node, ast.AnnAssign):
                 flow_nodes.append((next_scope, node))
+                if isinstance(node.target, ast.Name):
+                    record_binding(next_scope, node.target.id, node.value)
+                elif isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name):
+                    mutated_in_scope.append((next_scope, node.target.value.id))
+                    if node.value is not None:
+                        container_mutations.append((next_scope, node.target.value.id, node.value))
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name):
+                    record_binding(next_scope, node.target.id, None)
+                    mutated_in_scope.append((next_scope, node.target.id))
+                    container_mutations.append((next_scope, node.target.id, node.value))
+                elif isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name):
+                    mutated_in_scope.append((next_scope, node.target.value.id))
+                    container_mutations.append((next_scope, node.target.value.id, node.value))
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                        mutated_in_scope.append((next_scope, target.value.id))
+                    elif isinstance(target, ast.Name):
+                        record_binding(next_scope, target.id, None)
+            elif isinstance(node, (ast.NamedExpr, ast.For, ast.AsyncFor, ast.comprehension, ast.Return)):
+                flow_nodes.append((next_scope, node))
+                if isinstance(node, ast.NamedExpr):
+                    record_binding(next_scope, node.target.id, None)
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                    for name in target_names(node.target):
+                        record_binding(next_scope, name, None)
             elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
                 if str_value(node.elts[0]) == "git" and id(node) not in seen_git_lists:
                     seen_git_lists.add(id(node))
@@ -641,9 +710,10 @@ jobs:
                         violations.add(f"network-call:{callee}")
                 if isinstance(node.func, ast.Name) and node.func.id == "git":
                     git_invocations.append((next_scope, list(node.args)))
-                elif isinstance(node.func, ast.Attribute) and node.args:
+                elif isinstance(node.func, ast.Attribute):
                     if (
-                        node.func.attr == "extend"
+                        node.args
+                        and node.func.attr == "extend"
                         and isinstance(node.args[0], (ast.List, ast.Tuple))
                     ):
                         elts = node.args[0].elts
@@ -651,8 +721,15 @@ jobs:
                             if str_value(elt) == "-c" and is_risky_config_arg(elts[idx + 1]):
                                 violations.add("git-config-argv-forwarding")
                     if isinstance(node.func.value, ast.Name):
+                        if node.func.attr in MUTATING_CONTAINER_METHODS:
+                            mutated_in_scope.append((next_scope, node.func.value.id))
+                            if node.func.attr in TAINTING_CONTAINER_METHODS:
+                                for arg in node.args:
+                                    container_mutations.append((next_scope, node.func.value.id, arg))
+                                for kw in node.keywords:
+                                    container_mutations.append((next_scope, node.func.value.id, kw.value))
                         git_elems = git_var_elements.get((next_scope, node.func.value.id))
-                        if git_elems is not None:
+                        if git_elems is not None and node.args:
                             if node.func.attr == "append":
                                 git_elems.append(node.args[0])
                             elif node.func.attr == "extend":
@@ -664,6 +741,116 @@ jobs:
                 visit(child, next_scope)
 
         visit(tree, tree)
+
+        def invalidate_binding(
+            m_scope: ast.AST, m_name: str, seen_inv: set[tuple[ast.AST, str]] | None = None
+        ):
+            if seen_inv is None:
+                seen_inv = set()
+            cur: ast.AST | None = m_scope
+            while cur is not None:
+                key = (cur, m_name)
+                if key in var_bindings:
+                    if key in seen_inv:
+                        return
+                    seen_inv.add(key)
+                    prev = var_bindings[key]
+                    var_bindings[key] = None
+                    if isinstance(prev, ast.Name):
+                        invalidate_binding(cur, prev.id, seen_inv)
+                    return
+                cur = parent_scope.get(cur)
+
+        for m_scope, m_name in mutated_in_scope:
+            invalidate_binding(m_scope, m_name)
+
+        def resolve_binding_scope(name: str, scope: ast.AST) -> ast.AST:
+            cur: ast.AST | None = scope
+            while cur is not None:
+                if (cur, name) in var_bindings:
+                    return cur
+                cur = parent_scope.get(cur)
+            return scope
+
+        def resolve_static_expr(
+            expr: ast.AST, scope: ast.AST, seen: set[tuple[ast.AST, str]] | None = None
+        ) -> tuple[ast.AST, ast.AST]:
+            if seen is None:
+                seen = set()
+            if isinstance(expr, ast.Name):
+                cur: ast.AST | None = scope
+                while cur is not None:
+                    key = (cur, expr.id)
+                    if key in var_bindings:
+                        bound = var_bindings[key]
+                        if bound is None or key in seen:
+                            return expr, scope
+                        return resolve_static_expr(bound, cur, seen | {key})
+                    cur = parent_scope.get(cur)
+                return expr, scope
+            if isinstance(expr, ast.Subscript) and not isinstance(expr.slice, ast.Slice):
+                selected = resolve_subscript_elements(expr, scope, seen)
+                if selected is not None and len(selected) == 1:
+                    elem_node, elem_scope = selected[0]
+                    return resolve_static_expr(elem_node, elem_scope, seen)
+            return expr, scope
+
+        def const_int(
+            node: ast.AST, scope: ast.AST, seen: set[tuple[ast.AST, str]] | None = None
+        ) -> int | None:
+            resolved, resolved_scope = resolve_static_expr(node, scope, seen)
+            if (
+                isinstance(resolved, ast.Constant)
+                and isinstance(resolved.value, int)
+                and not isinstance(resolved.value, bool)
+            ):
+                return resolved.value
+            if isinstance(resolved, ast.UnaryOp) and isinstance(resolved.op, (ast.UAdd, ast.USub)):
+                operand = const_int(resolved.operand, resolved_scope, seen)
+                if operand is not None:
+                    return operand if isinstance(resolved.op, ast.UAdd) else -operand
+            return None
+
+        def resolve_subscript_elements(
+            expr: ast.Subscript, scope: ast.AST, seen: set[tuple[ast.AST, str]] | None = None
+        ) -> list[tuple[ast.AST, ast.AST]] | None:
+            container, container_scope = resolve_static_expr(expr.value, scope, seen)
+            if isinstance(container, (ast.Tuple, ast.List)):
+                if any(isinstance(elt, ast.Starred) for elt in container.elts):
+                    return None
+                if isinstance(expr.slice, ast.Slice):
+                    lower = None if expr.slice.lower is None else const_int(expr.slice.lower, scope, seen)
+                    upper = None if expr.slice.upper is None else const_int(expr.slice.upper, scope, seen)
+                    step = None if expr.slice.step is None else const_int(expr.slice.step, scope, seen)
+                    if (
+                        (expr.slice.lower is not None and lower is None)
+                        or (expr.slice.upper is not None and upper is None)
+                        or (expr.slice.step is not None and (step is None or step == 0))
+                    ):
+                        return None
+                    return [(elt, container_scope) for elt in container.elts[slice(lower, upper, step)]]
+                idx = const_int(expr.slice, scope, seen)
+                if idx is None:
+                    return None
+                if -len(container.elts) <= idx < len(container.elts):
+                    return [(container.elts[idx], container_scope)]
+                return None
+            if isinstance(container, ast.Dict):
+                if any(k is None for k in container.keys):
+                    return None
+                key_node, _ = resolve_static_expr(expr.slice, scope, seen)
+                if not isinstance(key_node, ast.Constant):
+                    return None
+                matched: list[tuple[ast.AST, ast.AST]] = []
+                for k, v in zip(container.keys, container.values):
+                    if not isinstance(k, ast.Constant):
+                        return None
+                    if k.value == key_node.value and type(k.value) is type(key_node.value):
+                        matched.append((v, container_scope))
+                if len(matched) == 1:
+                    return matched
+                return None
+            return None
 
         tainted_names: dict[ast.AST, set[str]] = {}
         tainted_attrs: set[str] = set()
@@ -691,7 +878,12 @@ jobs:
                 if isinstance(expr.value, ast.Name) and expr.value.id in ("self", "cls") and expr.attr in tainted_attrs:
                     return True
                 return is_develop_expr(expr.value, scope)
-            if isinstance(expr, (ast.Subscript, ast.Starred)):
+            if isinstance(expr, ast.Subscript):
+                selected = resolve_subscript_elements(expr, scope)
+                if selected is not None:
+                    return any(is_develop_expr(elt, elt_scope) for elt, elt_scope in selected)
+                return is_develop_expr(expr.value, scope)
+            if isinstance(expr, ast.Starred):
                 return is_develop_expr(expr.value, scope)
             if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
                 if isinstance(expr, (ast.Tuple, ast.List)) and expr.elts and str_value(expr.elts[0]) == "git":
@@ -769,6 +961,25 @@ jobs:
                 changed = True
             return changed
 
+        def taint_from_value(scope: ast.AST, target: ast.AST, value: ast.AST, value_scope: ast.AST) -> bool:
+            if isinstance(target, (ast.Tuple, ast.List)) and not any(
+                isinstance(elt, ast.Starred) for elt in target.elts
+            ):
+                resolved_val, resolved_scope = resolve_static_expr(value, value_scope)
+                if (
+                    isinstance(resolved_val, (ast.Tuple, ast.List))
+                    and not any(isinstance(elt, ast.Starred) for elt in resolved_val.elts)
+                    and len(resolved_val.elts) == len(target.elts)
+                ):
+                    changed_local = False
+                    for t_elt, v_elt in zip(target.elts, resolved_val.elts):
+                        if taint_from_value(scope, t_elt, v_elt, resolved_scope):
+                            changed_local = True
+                    return changed_local
+            if is_develop_expr(value, value_scope):
+                return taint_target(scope, target)
+            return False
+
         changed = True
         while changed:
             changed = False
@@ -784,6 +995,10 @@ jobs:
             for (scope, name), elements in git_var_elements.items():
                 if is_tainted_git_cmd(elements, scope) and add_taint(scope, name):
                     changed = True
+            for m_scope, m_name, m_val in container_mutations:
+                if is_develop_expr(m_val, m_scope):
+                    if add_taint(resolve_binding_scope(m_name, m_scope), m_name):
+                        changed = True
             for scope, node in flow_nodes:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     pos_args = list(node.args.posonlyargs) + list(node.args.args)
@@ -803,15 +1018,14 @@ jobs:
                     if is_develop_expr(node.iter, scope) and taint_target(scope, node.target):
                         changed = True
                 elif isinstance(node, ast.Assign):
-                    if is_develop_expr(node.value, scope):
-                        for target in node.targets:
-                            if taint_target(scope, target):
-                                changed = True
+                    for target in node.targets:
+                        if taint_from_value(scope, target, node.value, scope):
+                            changed = True
                 elif isinstance(node, ast.AnnAssign):
-                    if node.value is not None and is_develop_expr(node.value, scope) and taint_target(scope, node.target):
+                    if node.value is not None and taint_from_value(scope, node.target, node.value, scope):
                         changed = True
                 elif isinstance(node, ast.NamedExpr):
-                    if is_develop_expr(node.value, scope) and taint_target(scope, node.target):
+                    if taint_from_value(scope, node.target, node.value, scope):
                         changed = True
                 elif isinstance(node, ast.Return):
                     if (
@@ -1084,6 +1298,60 @@ jobs:
             "git-history-freeze:merge-base",
         ]
         self.assertEqual(self._remote_or_credential_leaks(branch_list_feeding_operations), expected_fed_violations)
+
+    def test_constant_index_selection_from_branch_list_allows_main_and_rejects_develop(self):
+        main_from_list_const_idx = (
+            "import subprocess\n"
+            "def compare_main_from_list(tmp_repo, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            '    target = branches[1]\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", branches[1]])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", target, rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-1], rev_b, "--", "tools/pc-ci/native.py"])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", ("develop", "main")[1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(main_from_list_const_idx), [])
+
+        develop_from_same_list_const_idx = (
+            "import subprocess\n"
+            "def compare_develop_from_list(tmp_repo, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            '    target = branches[0]\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", branches[0]])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", target, rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-2], rev_b, "--", "tools/pc-ci/native.py"])\n'
+        )
+        expected_develop_list_violations = [
+            "git-develop-ref-dependency",
+            "git-history-freeze:diff",
+            "git-history-freeze:merge-base",
+        ]
+        self.assertEqual(self._remote_or_credential_leaks(develop_from_same_list_const_idx), expected_develop_list_violations)
+
+        develop_from_inline_tuple_idx = (
+            "import subprocess\n"
+            "def compare_inline_tuple_develop(tmp_repo, rev_b):\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", ("develop", "main")[0], rev_b])\n'
+        )
+        expected_diff_violations = ["git-develop-ref-dependency", "git-history-freeze:diff"]
+        self.assertEqual(self._remote_or_credential_leaks(develop_from_inline_tuple_idx), expected_diff_violations)
+
+        dynamic_index_from_branch_list = (
+            "import subprocess\n"
+            "def compare_dynamic_idx(tmp_repo, idx, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[idx], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(dynamic_index_from_branch_list), expected_diff_violations)
+
+        mutated_branch_list_const_idx = (
+            "import subprocess\n"
+            "def compare_mutated_list(tmp_repo, rev_b):\n"
+            '    branches = ["develop", "main"]\n'
+            "    branches.reverse()\n"
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(mutated_branch_list_const_idx), expected_diff_violations)
 
     def test_private_requires_fork_flag_and_rejects_forks(self):
         repo = self.merge.repo
