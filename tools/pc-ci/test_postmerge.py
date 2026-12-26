@@ -560,31 +560,46 @@ jobs:
                     return ".".join([module_aliases[prefix], *parts[prefix_len:]])
             return None
 
-        def scope_has_develop_ref_candidates(scope: ast.AST) -> bool:
-            for sub in ast.walk(scope):
-                if isinstance(sub, (ast.Tuple, ast.List, ast.Set)):
-                    if isinstance(sub, (ast.Tuple, ast.List)) and sub.elts and str_value(sub.elts[0]) == "git":
-                        continue
-                    for elt in sub.elts:
-                        text = str_value(elt)
-                        if text is not None and (is_remote_ref_literal(text) or text in ("develop", refs_heads_develop)):
-                            return True
-                elif isinstance(sub, ast.Assign):
-                    val_text = str_value(sub.value)
-                    if val_text is not None and (
-                        is_remote_ref_literal(val_text) or val_text in ("develop", refs_heads_develop)
-                    ):
-                        for target in sub.targets:
-                            if isinstance(target, ast.Name) and any(
-                                hint in target.id.lower() for hint in ("develop", "base", "ref", "branch")
-                            ):
-                                return True
-            return False
+        DEVELOP_QUERY_GIT_SUBCOMMANDS = {
+            "rev-parse",
+            "merge-base",
+            "diff",
+            "log",
+            "show",
+            "fetch",
+            "pull",
+            "ls-remote",
+            "for-each-ref",
+            "show-ref",
+        }
 
+        parent_scope: dict[ast.AST, ast.AST] = {}
         git_invocations: list[tuple[ast.AST, list[ast.AST]]] = []
+        git_var_elements: dict[tuple[ast.AST, str], list[ast.AST]] = {}
+        seen_git_lists: set[int] = set()
+        flow_nodes: list[tuple[ast.AST, ast.AST]] = []
+
+        def target_names(target: ast.AST) -> list[str]:
+            if isinstance(target, ast.Name):
+                return [target.id]
+            if isinstance(target, (ast.Tuple, ast.List)):
+                names: list[str] = []
+                for elt in target.elts:
+                    names.extend(target_names(elt))
+                return names
+            if isinstance(target, ast.Starred):
+                return target_names(target.value)
+            return []
 
         def visit(node: ast.AST, scope: ast.AST):
-            next_scope = node if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                parent_scope[node] = scope
+                next_scope = node
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    flow_nodes.append((node, node))
+            else:
+                next_scope = scope
+
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 if is_remote_ref_literal(node.value):
                     violations.add("git-develop-ref-dependency")
@@ -594,8 +609,24 @@ jobs:
                         val_text = str_value(value)
                         if val_text is not None and is_sha256_hex(val_text):
                             violations.add("validator-digest-freeze")
+            elif isinstance(node, ast.Assign):
+                flow_nodes.append((next_scope, node))
+                if (
+                    isinstance(node.value, (ast.List, ast.Tuple))
+                    and node.value.elts
+                    and str_value(node.value.elts[0]) == "git"
+                ):
+                    elems = list(node.value.elts)
+                    seen_git_lists.add(id(node.value))
+                    git_invocations.append((next_scope, elems))
+                    for target in node.targets:
+                        for name in target_names(target):
+                            git_var_elements[(next_scope, name)] = elems
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor, ast.comprehension, ast.Return)):
+                flow_nodes.append((next_scope, node))
             elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
-                if str_value(node.elts[0]) == "git":
+                if str_value(node.elts[0]) == "git" and id(node) not in seen_git_lists:
+                    seen_git_lists.add(id(node))
                     git_invocations.append((next_scope, list(node.elts)))
             elif isinstance(node, ast.Call):
                 callee = resolve_callee(node.func)
@@ -610,33 +641,187 @@ jobs:
                         violations.add(f"network-call:{callee}")
                 if isinstance(node.func, ast.Name) and node.func.id == "git":
                     git_invocations.append((next_scope, list(node.args)))
-                elif (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "extend"
-                    and node.args
-                    and isinstance(node.args[0], (ast.List, ast.Tuple))
-                ):
-                    elts = node.args[0].elts
-                    for idx, elt in enumerate(elts[:-1]):
-                        if str_value(elt) == "-c" and is_risky_config_arg(elts[idx + 1]):
-                            violations.add("git-config-argv-forwarding")
+                elif isinstance(node.func, ast.Attribute) and node.args:
+                    if (
+                        node.func.attr == "extend"
+                        and isinstance(node.args[0], (ast.List, ast.Tuple))
+                    ):
+                        elts = node.args[0].elts
+                        for idx, elt in enumerate(elts[:-1]):
+                            if str_value(elt) == "-c" and is_risky_config_arg(elts[idx + 1]):
+                                violations.add("git-config-argv-forwarding")
+                    if isinstance(node.func.value, ast.Name):
+                        git_elems = git_var_elements.get((next_scope, node.func.value.id))
+                        if git_elems is not None:
+                            if node.func.attr == "append":
+                                git_elems.append(node.args[0])
+                            elif node.func.attr == "extend":
+                                if isinstance(node.args[0], (ast.List, ast.Tuple)):
+                                    git_elems.extend(node.args[0].elts)
+                                else:
+                                    git_elems.append(node.args[0])
             for child in ast.iter_child_nodes(node):
                 visit(child, next_scope)
 
         visit(tree, tree)
 
-        DEVELOP_QUERY_GIT_SUBCOMMANDS = {
-            "rev-parse",
-            "merge-base",
-            "diff",
-            "log",
-            "show",
-            "fetch",
-            "pull",
-            "ls-remote",
-            "for-each-ref",
-            "show-ref",
-        }
+        tainted_names: dict[ast.AST, set[str]] = {}
+        tainted_attrs: set[str] = set()
+        tainted_funcs: set[str] = set()
+        fetch_head_tainted_scopes: set[ast.AST] = set()
+
+        def is_tainted_git_cmd(elements: list[ast.AST], scope: ast.AST) -> bool:
+            strings = [s for elt in elements if (s := str_value(elt)) is not None]
+            if not any(s in DEVELOP_QUERY_GIT_SUBCOMMANDS for s in strings):
+                return False
+            return any(is_develop_expr(elt, scope) for elt in elements)
+
+        def is_develop_expr(expr: ast.AST, scope: ast.AST) -> bool:
+            text = str_value(expr)
+            if text is not None:
+                return is_develop_git_arg(text) or (text == "FETCH_HEAD" and scope in fetch_head_tainted_scopes)
+            if isinstance(expr, ast.Name):
+                cur: ast.AST | None = scope
+                while cur is not None:
+                    if expr.id in tainted_names.get(cur, ()):
+                        return True
+                    cur = parent_scope.get(cur)
+                return False
+            if isinstance(expr, ast.Attribute):
+                if isinstance(expr.value, ast.Name) and expr.value.id in ("self", "cls") and expr.attr in tainted_attrs:
+                    return True
+                return is_develop_expr(expr.value, scope)
+            if isinstance(expr, (ast.Subscript, ast.Starred)):
+                return is_develop_expr(expr.value, scope)
+            if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+                if isinstance(expr, (ast.Tuple, ast.List)) and expr.elts and str_value(expr.elts[0]) == "git":
+                    return is_tainted_git_cmd(list(expr.elts), scope)
+                return any(is_develop_expr(elt, scope) for elt in expr.elts)
+            if isinstance(expr, ast.Dict):
+                return any(v is not None and is_develop_expr(v, scope) for v in expr.values)
+            if isinstance(expr, ast.JoinedStr):
+                joined_static = "".join(s for part in expr.values if (s := str_value(part)) is not None)
+                if is_develop_git_arg(joined_static):
+                    return True
+                return any(
+                    is_develop_expr(part.value if isinstance(part, ast.FormattedValue) else part, scope)
+                    for part in expr.values
+                )
+            if isinstance(expr, ast.BinOp):
+                return is_develop_expr(expr.left, scope) or is_develop_expr(expr.right, scope)
+            if isinstance(expr, ast.IfExp):
+                return is_develop_expr(expr.body, scope) or is_develop_expr(expr.orelse, scope)
+            if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+                return any(is_develop_expr(gen.iter, scope) for gen in expr.generators) or is_develop_expr(
+                    expr.elt, scope
+                )
+            if isinstance(expr, ast.Call):
+                if isinstance(expr.func, ast.Name):
+                    if expr.func.id in tainted_funcs:
+                        return True
+                    if expr.func.id == "git":
+                        return is_tainted_git_cmd(list(expr.args), scope)
+                    if expr.func.id in ("str", "next", "iter", "list", "tuple", "set"):
+                        return any(is_develop_expr(arg, scope) for arg in expr.args)
+                elif isinstance(expr.func, ast.Attribute):
+                    if (
+                        isinstance(expr.func.value, ast.Name)
+                        and expr.func.value.id in ("self", "cls")
+                        and expr.func.attr in tainted_funcs
+                    ):
+                        return True
+                    if is_develop_expr(expr.func.value, scope):
+                        return True
+                    if expr.func.attr in ("run", "check_output", "check_call", "Popen"):
+                        if expr.args and is_develop_expr(expr.args[0], scope):
+                            return True
+                        for kw in expr.keywords:
+                            if kw.arg == "args" and is_develop_expr(kw.value, scope):
+                                return True
+                    if expr.func.attr in ("format", "join"):
+                        return any(is_develop_expr(arg, scope) for arg in expr.args) or any(
+                            is_develop_expr(kw.value, scope) for kw in expr.keywords
+                        )
+            return False
+
+        def add_taint(scope: ast.AST, name: str) -> bool:
+            bucket = tainted_names.setdefault(scope, set())
+            if name not in bucket:
+                bucket.add(name)
+                return True
+            return False
+
+        def taint_target(scope: ast.AST, target: ast.AST) -> bool:
+            changed = False
+            for name in target_names(target):
+                if add_taint(scope, name):
+                    changed = True
+                if isinstance(scope, ast.ClassDef) and name not in tainted_attrs:
+                    tainted_attrs.add(name)
+                    changed = True
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in ("self", "cls")
+                and target.attr not in tainted_attrs
+            ):
+                tainted_attrs.add(target.attr)
+                changed = True
+            return changed
+
+        changed = True
+        while changed:
+            changed = False
+            for scope, elements in git_invocations:
+                strings = [s for elt in elements if (s := str_value(elt)) is not None]
+                if (
+                    "fetch" in strings
+                    and scope not in fetch_head_tainted_scopes
+                    and any(is_develop_expr(elt, scope) for elt in elements)
+                ):
+                    fetch_head_tainted_scopes.add(scope)
+                    changed = True
+            for (scope, name), elements in git_var_elements.items():
+                if is_tainted_git_cmd(elements, scope) and add_taint(scope, name):
+                    changed = True
+            for scope, node in flow_nodes:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    pos_args = list(node.args.posonlyargs) + list(node.args.args)
+                    for arg, default in zip(
+                        pos_args[len(pos_args) - len(node.args.defaults) :], node.args.defaults
+                    ):
+                        if is_develop_expr(default, parent_scope.get(node, tree)) and add_taint(node, arg.arg):
+                            changed = True
+                    for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                        if (
+                            default is not None
+                            and is_develop_expr(default, parent_scope.get(node, tree))
+                            and add_taint(node, arg.arg)
+                        ):
+                            changed = True
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                    if is_develop_expr(node.iter, scope) and taint_target(scope, node.target):
+                        changed = True
+                elif isinstance(node, ast.Assign):
+                    if is_develop_expr(node.value, scope):
+                        for target in node.targets:
+                            if taint_target(scope, target):
+                                changed = True
+                elif isinstance(node, ast.AnnAssign):
+                    if node.value is not None and is_develop_expr(node.value, scope) and taint_target(scope, node.target):
+                        changed = True
+                elif isinstance(node, ast.NamedExpr):
+                    if is_develop_expr(node.value, scope) and taint_target(scope, node.target):
+                        changed = True
+                elif isinstance(node, ast.Return):
+                    if (
+                        isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and node.value is not None
+                        and is_develop_expr(node.value, scope)
+                        and scope.name not in tainted_funcs
+                    ):
+                        tainted_funcs.add(scope.name)
+                        changed = True
 
         for scope, elements in git_invocations:
             strings = [s for elt in elements if (s := str_value(elt)) is not None]
@@ -644,10 +829,12 @@ jobs:
                 if subcmd in strings:
                     violations.add(f"git-remote-command:{subcmd}")
             is_query_cmd = any(s in DEVELOP_QUERY_GIT_SUBCOMMANDS for s in strings)
-            if (is_query_cmd and any(is_develop_git_arg(s) for s in strings)) or (
-                "rev-parse" in strings and "--verify" in strings and scope_has_develop_ref_candidates(scope)
-            ):
+            feeds_develop = any(is_develop_expr(elt, scope) for elt in elements)
+            if is_query_cmd and feeds_develop:
                 violations.add("git-develop-ref-dependency")
+            for subcmd in cls.HISTORY_FREEZE_GIT_SUBCOMMANDS:
+                if subcmd in strings and feeds_develop:
+                    violations.add(f"git-history-freeze:{subcmd}")
             if "remote" in strings and "get-url" in strings:
                 violations.add("git-remote-command:remote")
             if "config" in strings and any(
@@ -657,17 +844,6 @@ jobs:
             for idx, elt in enumerate(elements[:-1]):
                 if str_value(elt) == "-c" and is_risky_config_arg(elements[idx + 1]):
                     violations.add("git-config-argv-forwarding")
-
-        has_develop_ref_dep = "git-develop-ref-dependency" in violations
-        for scope, elements in git_invocations:
-            strings = [s for elt in elements if (s := str_value(elt)) is not None]
-            for subcmd in cls.HISTORY_FREEZE_GIT_SUBCOMMANDS:
-                if subcmd in strings and (
-                    has_develop_ref_dep
-                    or any(is_develop_git_arg(s) for s in strings)
-                    or scope_has_develop_ref_candidates(scope)
-                ):
-                    violations.add(f"git-history-freeze:{subcmd}")
 
         return sorted(violations)
 
@@ -869,6 +1045,45 @@ jobs:
         )
         expected_develop_violations = ["git-develop-ref-dependency", "git-history-freeze:diff"]
         self.assertEqual(self._remote_or_credential_leaks(develop_validator_diff), expected_develop_violations)
+
+    def test_local_git_comparison_ignores_unrelated_develop_branch_list(self):
+        branch_list_without_local_ref = (
+            "import subprocess\n"
+            "def compare_with_branch_list(tmp_repo, rev_a, rev_b):\n"
+            '    branches = ("develop", "main")\n'
+            '    assert "develop" in branches\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", rev_a])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", rev_a, rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", rev_a, rev_b, "--", "tools/pc-ci/native.py"])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(branch_list_without_local_ref), [])
+
+        branch_list_with_local_develop_ref = (
+            "import subprocess\n"
+            "def compare_with_local_develop_ref_list(tmp_repo, rev_a, rev_b):\n"
+            '    local_refs = ("refs/heads/develop", "develop", "main")\n'
+            '    assert "refs/heads/develop" in local_refs\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", rev_a])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "merge-base", rev_a, rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", rev_a, rev_b, "--", "tools/pc-ci/native.py"])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(branch_list_with_local_develop_ref), [])
+
+        branch_list_feeding_operations = (
+            "import subprocess\n"
+            "def compare_using_develop_list(tmp_repo, rev_b):\n"
+            '    for ref in ("refs/heads/develop", "develop"):\n'
+            '        res = subprocess.run(["git", "-C", str(tmp_repo), "rev-parse", "--verify", ref])\n'
+            "        base = res.stdout.strip()\n"
+            '        subprocess.run(["git", "-C", str(tmp_repo), "merge-base", base, rev_b])\n'
+            '        subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", base, rev_b, "--", "tools/pc-ci/native.py"])\n'
+        )
+        expected_fed_violations = [
+            "git-develop-ref-dependency",
+            "git-history-freeze:diff",
+            "git-history-freeze:merge-base",
+        ]
+        self.assertEqual(self._remote_or_credential_leaks(branch_list_feeding_operations), expected_fed_violations)
 
     def test_private_requires_fork_flag_and_rejects_forks(self):
         repo = self.merge.repo
