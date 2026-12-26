@@ -34,7 +34,9 @@ export type BatchReasonCode =
   | "merge_declined"
   | "requeued_equivalent_test"
   | "superseded_equivalent_test"
-  | "recovery_inputs_changed";
+  | "recovery_inputs_changed"
+  | "routine_dispatch_rejected"
+  | "routine_retry_exhausted";
 
 export const BATCH_REASON_CODES: readonly BatchReasonCode[] = [
   "result_timeout",
@@ -71,6 +73,8 @@ export const BATCH_REASON_CODES: readonly BatchReasonCode[] = [
   "requeued_equivalent_test",
   "superseded_equivalent_test",
   "recovery_inputs_changed",
+  "routine_dispatch_rejected",
+  "routine_retry_exhausted",
 ] as const;
 
 type BatchReasonParams = {

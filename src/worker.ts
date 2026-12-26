@@ -55,7 +55,14 @@ import {
   sourceCI,
 } from "./ci";
 import { retryable, retryRun, retryWait } from "./ci-retry";
-import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
+import {
+  advanceCloud,
+  type CloudBatch,
+  type CloudState,
+  MAX_ROUTINE_DISPATCH_RETRIES,
+  reviewsUnchanged,
+  routineDispatchRetryAt,
+} from "./cloud-review";
 import { createLimiter, mapWithConcurrency, runOrderedWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { ConflictModels } from "./conflict-model";
@@ -121,7 +128,7 @@ import {
 } from "./review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
 import { astraKey, ReviewSelectors } from "./review-selector";
-import { fireRoutine, isRejected } from "./routine";
+import { fireRoutine, isRejected, routineLimited } from "./routine";
 import { ensureWorkerSchema } from "./schema";
 export type Batch = {
   id: string;
@@ -133,6 +140,8 @@ export type Batch = {
   primaryReviews?: PrimaryReview[];
   localDispatchPending?: boolean;
   dispatchRejected?: boolean;
+  dispatchRetryAt?: number;
+  dispatchFailures?: number;
   routineWait?: { until: number; elapsed: number };
   cloud?: CloudState;
   reviewFix?: boolean;
@@ -394,16 +403,56 @@ export class Worker {
     return { ...budget, activeRepos };
   }
 
+  private deferredRetryAt(b: Batch, now: number): number | undefined {
+    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+    const dispatchUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
+    if (
+      dispatchUntil > now &&
+      (b.dispatchRejected ||
+        b.dispatchRetryAt !== undefined ||
+        (!b.session && b.primaryReviews?.length === b.items.length))
+    )
+      return dispatchUntil;
+    if (b.cloud && b.cloud.phase === "review" && !b.reviewFix && b.cloud.jobs.length) {
+      const reviewed = b.primaryReviews ?? [];
+      const unfinished = b.cloud.jobs.filter(
+        (job) => !reviewed.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
+      );
+      if (unfinished.length && unfinished.every((job) => (job.retryAt ?? 0) > now))
+        return Math.min(...unfinished.map((job) => job.retryAt!));
+    }
+    return undefined;
+  }
+
   delayMs(repos: Repo[], publishing = false, budget = this.budget(repos)) {
-    const { busySeconds, idleSeconds, order, activeRepos } = budget;
+    const now = Date.now();
+    const { busySeconds, idleSeconds, order } = budget;
     const ready = new Set(order);
+    const active = this.findActive().filter(
+      (b) => repos.includes(b.repo) && !this.controls.stopped(b.repo),
+    );
+    let hasImmediateActive = false;
+    let earliestRetryAt = Number.POSITIVE_INFINITY;
+    for (const b of active) {
+      const retryAt = this.deferredRetryAt(b, now);
+      if (retryAt === undefined) {
+        hasImmediateActive = true;
+        break;
+      }
+      if (retryAt < earliestRetryAt) earliestRetryAt = retryAt;
+    }
     const busy =
       publishing ||
-      activeRepos.some((r) => repos.includes(r) && !this.controls.stopped(r)) ||
+      hasImmediateActive ||
       order.some((r) => this.requests.pending(r).length) ||
       this.hasPendingOrRecovering(order) ||
       this.q.list().some((j) => ready.has(j.repo) && !j.draft && j.state === "queued");
-    return (busy ? busySeconds : idleSeconds) * 1000;
+    if (busy) return busySeconds * 1000;
+    const idleMs = idleSeconds * 1000;
+    if (Number.isFinite(earliestRetryAt)) {
+      return Math.min(idleMs, Math.max(busySeconds * 1000, earliestRetryAt - now));
+    }
+    return idleMs;
   }
 
   private hasSlot(repo: Repo, budget = this.budget([])) {
@@ -1720,6 +1769,14 @@ export class Worker {
       if (stopped()) return false;
       checkDeadline();
       if (b.cloud) {
+        if (b.cloud.phase === "review" && b.cloud.jobs.length) {
+          const now = Date.now();
+          const unfinished = b.cloud.jobs.filter(
+            (job) => !reviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
+          );
+          if (unfinished.length && unfinished.every((job) => (job.retryAt ?? 0) > now))
+            return false;
+        }
         const beforeSend = async (item?: Item) => {
           if (reviewMode(b.repo, this.env) !== "github" || stopped())
             throw Error("Revisión interrumpida");
@@ -1741,6 +1798,10 @@ export class Worker {
             api,
             budget: loopBudget(this.q.db),
             deferRoutine: (until) => this.deferRoutine(b, until),
+            hold: (message, reason) => {
+              checkpoint("hold", message, reason);
+              throw superseded;
+            },
             request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
             beforeSend,
@@ -2556,17 +2617,45 @@ export class Worker {
       if (isRejected(error)) {
         console.warn("Routine dispatch rejected", b.repo, b.id, error.message);
         delete b.localDispatchPending;
+        if (!routineLimited(error)) {
+          delete b.dispatchRejected;
+          delete b.dispatchRetryAt;
+          delete b.dispatchFailures;
+          if (b.cloud) b.cloud.phase = "review";
+          return this.save(
+            b,
+            "hold",
+            "Claude rechazó el envío (" +
+              error.message +
+              "). Revisá credenciales o configuración de la rutina.",
+            { code: "routine_dispatch_rejected", params: { detail: error.message } },
+          );
+        }
+        const failures = (b.dispatchFailures ?? 0) + 1;
+        if (failures > MAX_ROUTINE_DISPATCH_RETRIES) {
+          delete b.dispatchRejected;
+          delete b.dispatchRetryAt;
+          b.dispatchFailures = failures;
+          if (b.cloud) b.cloud.phase = "review";
+          return this.save(
+            b,
+            "hold",
+            "Se agotaron los reintentos de rutina (" + error.message + ").",
+            { code: "routine_retry_exhausted", params: { detail: error.message } },
+          );
+        }
+        const retryAt = routineDispatchRetryAt(failures, Date.now(), error.retryAt);
+        b.dispatchFailures = failures;
+        b.dispatchRetryAt = retryAt;
         // Reviewed batches resume through reviewSources. The others need a marker.
         if (b.primaryReviews && !b.reviewFix) {
           if (b.cloud) b.cloud.phase = "review";
         } else b.dispatchRejected = true;
-        if (error.retryAt) this.deferRoutine(b, error.retryAt);
+        this.deferRoutine(b, retryAt);
         return this.save(
           b,
           "awaiting",
-          error.retryAt
-            ? "Cupo de Claude agotado hasta " + new Date(error.retryAt).toUTCString() + "."
-            : "Claude rechazó el envío. Se reintentará en el próximo ciclo.",
+          "Cupo de Claude agotado hasta " + new Date(retryAt).toUTCString() + ".",
         );
       }
       if (!b.localDispatchPending) throw error;
@@ -2574,6 +2663,9 @@ export class Worker {
     }
     if (session) {
       delete b.localDispatchPending;
+      delete b.dispatchRejected;
+      delete b.dispatchRetryAt;
+      delete b.dispatchFailures;
       b.session = session;
       if (b.cloud) b.cloud.phase = b.reviewFix ? "review" : "integration";
       this.save(b, "awaiting");
@@ -2598,6 +2690,7 @@ export class Worker {
   // Claude rejected the previous request, so no session exists. Clear the
   // marker before sending again: a lost response must not be repeated.
   private async retryRejected(b: Batch, api: API) {
+    if (Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0) > Date.now()) return;
     const { superseded, checkpoint, stopped, checkDeadline } = this.reviewSession(b);
     try {
       if (stopped()) return;
@@ -2922,10 +3015,12 @@ export class Worker {
     // A repair session has no path to integration, CI dispatch, or merge.
     if (b.scopeRepair) return this.stepScopeRepair(b, api, b.scopeRepair);
     if (b.state === "awaiting") {
+      const deferredUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
       if (
-        b.routineWait &&
-        b.routineWait.until > Date.now() &&
-        (b.dispatchRejected || (!b.session && b.primaryReviews?.length === b.items.length))
+        deferredUntil > Date.now() &&
+        (b.dispatchRejected ||
+          b.dispatchRetryAt !== undefined ||
+          (!b.session && b.primaryReviews?.length === b.items.length))
       )
         return;
       if (b.dispatchRejected) return this.retryRejected(b, api);

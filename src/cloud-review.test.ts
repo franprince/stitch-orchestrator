@@ -1264,11 +1264,14 @@ test("successful Loop reassessments promote only the inconclusive tier of future
   }
 });
 
-test("rate-limited cloud reviews wait across restarts and ordinary refusals retry next cycle", async () => {
+test("rate-limited cloud reviews wait across restarts and permanent 4xx holds immediately", async () => {
   const s = sandbox([css]);
   s.signals.rejected = 429;
   await s.start();
   expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "review" } });
+  expect(s.current().cloud?.jobs[0].failures).toBe(1);
+  expect(s.current().cloud?.jobs[0].retryAt).toBeGreaterThan(Date.now());
+  expect(s.worker.delayMs([repo])).toBe(120000);
   expect(s.calls).toHaveLength(0);
   s.signals.rejected = 0;
   await s.poll();
@@ -1277,15 +1280,73 @@ test("rate-limited cloud reviews wait across restarts and ordinary refusals retr
   try {
     await s.poll();
     expect(s.calls).toHaveLength(1);
+    expect(s.current().cloud?.jobs[0].retryAt).toBeUndefined();
+    expect(s.current().cloud?.jobs[0].failures).toBeUndefined();
     s.answer("ok");
     s.signals.rejected = 401;
-    await s.poll();
-    expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "review" } });
+    await s.worker.step(s.current());
+    expect(s.current()).toMatchObject({
+      state: "hold",
+      cloud: { phase: "review" },
+      reason: { code: "routine_dispatch_rejected", params: { detail: "Routine HTTP 401" } },
+    });
     expect(s.current().session).toBeUndefined();
+    expect(s.worker.findActive()).toHaveLength(0);
     s.signals.rejected = 0;
     await s.poll();
-    expect(s.calls.map((c) => c.mode)).toEqual(["haiku-review", "batch"]);
-    expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "integration" } });
+    expect(s.calls.map((c) => c.mode)).toEqual(["haiku-review"]);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("permanent HTTP 400, 401, 403, and 404 rejections in cloud-review send() hold immediately", async () => {
+  for (const status of [400, 401, 403, 404]) {
+    const s = sandbox([css]);
+    s.signals.rejected = status;
+    await s.start();
+    expect(s.current()).toMatchObject({
+      state: "hold",
+      cloud: { phase: "review" },
+      reason: { code: "routine_dispatch_rejected", params: { detail: `Routine HTTP ${status}` } },
+    });
+    expect(s.current().message).toContain(`Routine HTTP ${status}`);
+    expect(s.worker.findActive()).toHaveLength(0);
+    expect(s.worker.budget([repo]).activeRepos).toEqual([]);
+    expect(s.calls).toHaveLength(0);
+    s.signals.rejected = 0;
+    await s.poll();
+    expect(s.calls).toHaveLength(0);
+  }
+});
+
+test("cloud-review HTTP 429 backs off and holds once the 5-retry cap is exceeded", async () => {
+  const s = sandbox([css]);
+  let now = Date.parse("2026-12-25T12:00:00Z");
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  s.signals.rejected = 429;
+  try {
+    await s.start();
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const job = s.current().cloud!.jobs[0];
+      expect(s.current().state).toBe("awaiting");
+      expect(job.failures).toBe(attempt);
+      expect(job.retryAt).toBeGreaterThan(now);
+      expect(s.worker.delayMs([repo])).toBe(120000);
+      now = job.retryAt! - 1;
+      await s.poll();
+      expect(s.current().cloud!.jobs[0].failures).toBe(attempt);
+      now = job.retryAt!;
+      await s.worker.step(s.current());
+    }
+    expect(s.current()).toMatchObject({
+      state: "hold",
+      cloud: { phase: "review" },
+      reason: { code: "routine_retry_exhausted", params: { detail: "Routine HTTP 429" } },
+    });
+    expect(s.current().cloud!.jobs[0].failures).toBe(6);
+    expect(s.current().cloud!.jobs[0].retryAt).toBeUndefined();
+    expect(s.worker.findActive()).toHaveLength(0);
   } finally {
     clock.mockRestore();
   }
@@ -1296,12 +1357,18 @@ test("a rejected cloud repair stops when the original CI failure clears", async 
   await s.start();
   s.signals.red = true;
   await s.poll();
-  s.signals.rejected = 401;
+  s.signals.rejected = 429;
   await s.poll();
-  expect(s.worker.all().find((b) => b.reviewFix)?.dispatchRejected).toBe(true);
+  const repair = s.worker.all().find((b) => b.reviewFix)!;
+  expect(repair.dispatchRejected).toBe(true);
   s.signals.red = false;
   s.signals.rejected = 0;
-  await s.poll();
+  const clock = spyOn(Date, "now").mockReturnValue(repair.dispatchRetryAt!);
+  try {
+    await s.poll();
+  } finally {
+    clock.mockRestore();
+  }
   expect(s.calls).toHaveLength(0);
   expect(s.worker.all().find((b) => b.reviewFix)).toMatchObject({
     state: "waiting",
@@ -1309,22 +1376,33 @@ test("a rejected cloud repair stops when the original CI failure clears", async 
   });
 });
 
-test("a rejected cloud repair is sent again in the next cycle", async () => {
+test("a rejected cloud repair is sent again after backoff expires", async () => {
   const s = sandbox();
   await s.start();
   s.signals.red = true;
   await s.poll();
   expect(s.current().state).toBe("retryQueued");
-  s.signals.rejected = 401;
+  s.signals.rejected = 429;
   await s.poll();
   expect(s.calls).toHaveLength(0);
   const repair = () => s.worker.all().find((b) => b.reviewFix)!;
-  expect(repair()).toMatchObject({ state: "awaiting", dispatchRejected: true });
+  expect(repair()).toMatchObject({
+    state: "awaiting",
+    dispatchRejected: true,
+    dispatchFailures: 1,
+  });
   s.signals.rejected = 0;
-  await s.poll();
+  const clock = spyOn(Date, "now").mockReturnValue(repair().dispatchRetryAt!);
+  try {
+    await s.poll();
+  } finally {
+    clock.mockRestore();
+  }
   expect(s.calls).toHaveLength(1);
   expect(repair()).toMatchObject({ state: "awaiting", session: "session_r0" });
   expect(repair().dispatchRejected).toBeUndefined();
+  expect(repair().dispatchRetryAt).toBeUndefined();
+  expect(repair().dispatchFailures).toBeUndefined();
 });
 
 test("confirmed Astra throttling frees the project and lets reviewed siblings advance", async () => {

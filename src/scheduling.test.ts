@@ -750,3 +750,84 @@ test("large UI and test changes get their own review without swallowing another 
     expect(worker.all()[0].review?.model).toBe("opus");
   }
 });
+
+test("delayMs returns idleSeconds when active batches only wait on future routine retries", () => {
+  const { worker } = projects();
+  const baseNow = Date.now();
+  const baseBatch = {
+    id: "deferred-1",
+    repo: repos[0],
+    base_sha: "b".repeat(40),
+    items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["app.ts"] }],
+    attempt: 1,
+    started: baseNow,
+    state: "awaiting",
+    dispatchRejected: true,
+    dispatchFailures: 1,
+    dispatchRetryAt: baseNow + 300_000,
+  };
+  worker.save(baseBatch, "awaiting");
+  expect(worker.delayMs(repos)).toBe(120_000);
+
+  // Respect an earlier due retry between busySeconds and idleSeconds.
+  worker.save({ ...baseBatch, dispatchRetryAt: baseNow + 60_000 }, "awaiting");
+  const soon = worker.delayMs(repos);
+  expect(soon).toBeGreaterThanOrEqual(55_000);
+  expect(soon).toBeLessThanOrEqual(60_000);
+
+  // A cloud-review batch whose only unfinished job has a future retryAt also stays idle.
+  worker.save(
+    {
+      id: "deferred-1",
+      repo: repos[0],
+      base_sha: "b".repeat(40),
+      items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["app.ts"] }],
+      attempt: 1,
+      started: baseNow,
+      state: "awaiting",
+      primaryReviews: [],
+      cloud: {
+        phase: "review",
+        jobs: [
+          {
+            pr: 1,
+            head_sha: "a".repeat(40),
+            reviewer: "haiku",
+            reasons: [],
+            sha256: "0".repeat(64),
+            requestCodex: false,
+            feedback: {
+              requested: false,
+              summary: { id: 0, state: undefined },
+              digest: "d",
+              ids: [],
+              comments: [],
+              path: "",
+              verdict: undefined,
+            },
+            retryAt: baseNow + 300_000,
+            failures: 1,
+          },
+        ],
+      },
+    },
+    "awaiting",
+  );
+  expect(worker.delayMs(repos)).toBe(120_000);
+
+  // Another active non-deferred batch still requires busySeconds polling.
+  worker.save(
+    {
+      id: "active-2",
+      repo: repos[1],
+      base_sha: "b".repeat(40),
+      items: [{ pr: 2, head_sha: "c".repeat(40), paths: ["app.ts"] }],
+      attempt: 1,
+      started: baseNow,
+      state: "awaiting",
+      session: "cse_running",
+    },
+    "awaiting",
+  );
+  expect(worker.delayMs(repos)).toBe(30_000);
+});
