@@ -327,7 +327,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       skipped.push({ repo: job.repo, num: job.num, sha: job.sha, reason: blockedReason });
       return;
     }
-    if (q.inFlightCount() >= maxConcurrent) return;
+    if (q.hasUnknown() || q.inFlightCount() >= maxConcurrent) return;
     let creds: { id: string; token: string };
     try {
       creds = getCredentials(job.repo);

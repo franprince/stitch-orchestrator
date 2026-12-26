@@ -524,6 +524,7 @@ test("claim enforces configurable global concurrency cap across repos using cove
     q.db,
     `UPDATE jobs SET state='starting'
      WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state='queued'
+     AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('starting','running','unknown') AND state='unknown')
      AND (SELECT COUNT(*) FROM jobs WHERE state IN ('starting','running','unknown')) < ?`,
     repo,
     1,
@@ -542,6 +543,47 @@ test("claim enforces configurable global concurrency cap across repos using cove
   expect(q.inFlightCount()).toBe(1);
   q.claim(repo, 2, sha2, 2);
   expect(q.inFlightCount()).toBe(2);
+});
+
+test("unknown dispatch outcome blocks other PRs globally even when maxConcurrent > 1 until manually resolved", async () => {
+  const q = new Queue();
+  const sha1 = "1".repeat(40);
+  const sha2 = "2".repeat(40);
+  const pr1: Pull = { ...p, number: 1, head: { ...p.head, sha: sha1 } };
+  const pr2: Pull = { ...p, number: 2, head: { ...p.head, sha: sha2 } };
+  q.replace(repo, [pr1, pr2]);
+
+  const timeoutFetch = (async () => {
+    throw Error("timeout");
+  }) as unknown as typeof fetch;
+  await expect(dispatch(q, repo, 1, sha1, "trig_test", "mock", timeoutFetch, 2)).rejects.toThrow(
+    "timeout",
+  );
+  expect(q.list().find((j) => j.num === 1)?.state).toBe("unknown");
+  expect(q.list().find((j) => j.num === 2)?.state).toBe("queued");
+
+  let secondFetchCalls = 0;
+  const okFetch = (async () => {
+    secondFetchCalls++;
+    return Response.json({ claude_code_session_id: "session_pr2" });
+  }) as unknown as typeof fetch;
+
+  // With maxConcurrent = 2, the second PR must still be blocked while the first is unknown.
+  expect(() => q.claim(repo, 2, sha2, 2)).toThrow("Busy, draft, stale or already dispatched");
+  await expect(dispatch(q, repo, 2, sha2, "trig_test", "mock", okFetch, 2)).rejects.toThrow(
+    "Busy, draft, stale or already dispatched",
+  );
+  expect(secondFetchCalls).toBe(0);
+  expect(q.list().find((j) => j.num === 2)?.state).toBe("queued");
+
+  // Manual resolution of PR #1 lifts the global block so PR #2 can be dispatched.
+  q.finish(repo, 1, sha1, "done");
+  expect(await dispatch(q, repo, 2, sha2, "trig_test", "mock", okFetch, 2)).toBe("session_pr2");
+  expect(secondFetchCalls).toBe(1);
+  expect(q.list().find((j) => j.num === 2)).toMatchObject({
+    state: "running",
+    session: "session_pr2",
+  });
 });
 
 test("openDatabase configures busy_timeout for memory, readwrite, and readonly connections", () => {
