@@ -4943,7 +4943,7 @@ test("a failed tab and project change keeps the selected tab and filters with an
   expect(h.listRebuilds).toBe(renders + 2);
 });
 
-test("displayList preserves search, repo, order, and filters on error and provides a working Reintentar action", async () => {
+test("displayList rolls back search, repo, order, filters, chips, and URL on error and provides a working Reintentar action", async () => {
   const initial = sampleSnapshot();
   const example = initial._allRows[0];
   const rows = Array.from({ length: 15 }, (_, i) => ({
@@ -4993,13 +4993,14 @@ test("displayList preserves search, repo, order, and filters on error and provid
   h.api.setPage(1);
   await h.api.displayList();
 
-  // Toolbar inputs and active filter chips remain intact while pagination reflects the kept rows.
-  expect(h.elements.get("search").value).toBe("205");
-  expect(h.elements.get("repo").value).toBe(repo);
-  expect(h.elements.get("order").value).toBe("old");
-  expect(h.elements.get("state").value).toBe("open");
-  expect(h.elements.get("filter-bar").hidden).toBeFalse();
-  expect(h.elements.get("filter-chips").children).toHaveLength(1);
+  // Toolbar inputs, filter chips, and URL roll back to committedListState while pagination reflects the kept rows.
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("repo").value).toBe("");
+  expect(h.elements.get("order").value).toBe("");
+  expect(h.elements.get("state").value).toBe("");
+  expect(h.elements.get("filter-bar").hidden).toBeTrue();
+  expect(h.elements.get("filter-chips").children).toHaveLength(0);
+  expect(h.location.search).toBe("");
   expect(h.listRebuilds).toBe(renders);
   expect(h.api.getPage()).toBe(0);
   expect(h.elements.get("prev").disabled).toBeTrue();
@@ -23815,4 +23816,374 @@ test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, s
   h.window.onhashchange();
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("failed list fetch with keepRows rolls back filters, mode, chips, and URL, and Reintentar reapplies attempted query", async () => {
+  const initial = sampleSnapshot();
+  const extraRepo = "other-repo";
+  initial.repos = [repo, extraRepo];
+  initial.prRepos = [repo, extraRepo];
+  initial.batchRepos = [repo, extraRepo];
+
+  let failFetch = false;
+  const seenUrls: string[] = [];
+  const h = createPanelHarness(initial, {
+    hash: "#resumen",
+    fetchImpl: async (url) => {
+      seenUrls.push(String(url));
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs" || u.pathname === "/dashboard/batches") {
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(
+          u.pathname === "/dashboard/batches"
+            ? queryBatches(initial._allBatches, initial._allRows, u.searchParams)
+            : queryPRs(initial._allRows, initial._allBatches, u.searchParams),
+        );
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Initial committed state on #resumen is groups mode (loose=false) with empty filters and URL.
+  expect(h.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(h.elements.get("loose").getAttribute("aria-pressed")).toBe("false");
+  expect(h.location.search).toBe("");
+
+  // Switch to loose mode + apply repo, search, and order while backend fails.
+  failFetch = true;
+  h.elements.get("repo").value = repo;
+  h.elements.get("search").value = "kanji";
+  h.elements.get("order").value = "old";
+  h.elements.get("loose").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Controls, mode buttons, and URL must roll back to committedListState.
+  expect(h.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(h.elements.get("loose").getAttribute("aria-pressed")).toBe("false");
+  expect(h.elements.get("repo").value).toBe("");
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("order").value).toBe("");
+  expect(h.elements.get("filter-chips").children).toHaveLength(0);
+  expect(h.elements.get("filter-bar").hidden).toBeTrue();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  expect(h.location.search).toBe("");
+
+  const noticeEl = h.elements.get("notice");
+  expect(noticeEl.hidden).toBeFalse();
+  expect(noticeEl.firstElementChild.textContent).toBe(
+    "No se pudo actualizar la lista. Se muestran los últimos datos disponibles.",
+  );
+  const retryBtn = noticeEl.querySelector(".notice-action");
+  expect(retryBtn).not.toBeNull();
+
+  // Clicking Reintentar reapplies attemptedState and commits it once the backend recovers.
+  failFetch = false;
+  retryBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const retriedUrl = new URL(seenUrls.at(-1) ?? "", origin);
+  expect(retriedUrl.pathname).toBe("/dashboard/prs");
+  expect(retriedUrl.searchParams.get("loose")).toBe("1");
+  expect(retriedUrl.searchParams.get("repo")).toBe(repo);
+  expect(retriedUrl.searchParams.get("q")).toBe("kanji");
+  expect(retriedUrl.searchParams.get("order")).toBe("old");
+
+  expect(h.elements.get("groups").getAttribute("aria-pressed")).toBe("false");
+  expect(h.elements.get("loose").getAttribute("aria-pressed")).toBe("true");
+  expect(h.elements.get("repo").value).toBe(repo);
+  expect(h.elements.get("search").value).toBe("kanji");
+  expect(h.elements.get("order").value).toBe("old");
+  const committedSearch = new URLSearchParams(h.location.search);
+  expect(committedSearch.get("loose")).toBe("1");
+  expect(committedSearch.get("repo")).toBe(repo);
+  expect(committedSearch.get("q")).toBe("kanji");
+  expect(committedSearch.get("order")).toBe("old");
+  expect(noticeEl.hidden).toBeTrue();
+
+  // Applying filterKeys selects on top of committed loose mode rolls back on error and retries cleanly.
+  failFetch = true;
+  h.elements.get("state").value = "open";
+  h.elements.get("level").value = "complex";
+  await h.api.displayList();
+
+  expect(h.elements.get("state").value).toBe("");
+  expect(h.elements.get("level").value).toBe("");
+  expect(h.elements.get("filter-chips").children).toHaveLength(0);
+  expect(h.elements.get("filter-bar").hidden).toBeTrue();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  const rolledBackLooseSearch = new URLSearchParams(h.location.search);
+  expect(rolledBackLooseSearch.get("loose")).toBe("1");
+  expect(rolledBackLooseSearch.has("state")).toBeFalse();
+  expect(rolledBackLooseSearch.has("level")).toBeFalse();
+
+  failFetch = false;
+  noticeEl.querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+  const retriedFilterUrl = new URL(seenUrls.at(-1) ?? "", origin);
+  expect(retriedFilterUrl.searchParams.get("state")).toBe("open");
+  expect(retriedFilterUrl.searchParams.get("level")).toBe("complex");
+  expect(h.elements.get("state").value).toBe("open");
+  expect(h.elements.get("level").value).toBe("complex");
+  expect(h.elements.get("filter-bar").hidden).toBeFalse();
+  expect(h.elements.get("filter-chips").children.length).toBeGreaterThanOrEqual(2);
+  const committedFilterSearch = new URLSearchParams(h.location.search);
+  expect(committedFilterSearch.get("state")).toBe("open");
+  expect(committedFilterSearch.get("level")).toBe("complex");
+  expect(noticeEl.hidden).toBeTrue();
+
+  // Category rollback on #prs restores pressed metric card, chips, and URL.
+  const prsHarness = createPanelHarness(initial, {
+    hash: "#prs",
+    search: "?category=open",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(queryPRs(initial._allRows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const metricButtons = prsHarness.elements.get("metrics").children;
+  const openBtn = metricButtons.find((b: any) => b.dataset?.filter === "open");
+  const reviewedBtn = metricButtons.find((b: any) => b.dataset?.filter === "reviewed");
+  expect(openBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(new URLSearchParams(prsHarness.location.search).get("category")).toBe("open");
+
+  failFetch = true;
+  reviewedBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(openBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(reviewedBtn.getAttribute("aria-pressed")).toBe("false");
+  expect(collectText(prsHarness.elements.get("filter-chips"))).toContain("Categoría: Abiertos");
+  expect(collectText(prsHarness.elements.get("filter-chips"))).not.toContain("Revisados");
+  const rolledBackParams = new URLSearchParams(prsHarness.location.search);
+  expect(rolledBackParams.get("category")).toBe("open");
+
+  failFetch = false;
+  prsHarness.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(reviewedBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(openBtn.getAttribute("aria-pressed")).toBe("false");
+  const retriedParams = new URLSearchParams(prsHarness.location.search);
+  expect(retriedParams.get("category")).toBe("reviewed");
+});
+
+test("batchDetail renders warning callout with role=alert and working Reintentar button on fetch failure for cached and non-cached modals", async () => {
+  const snapshot = sampleSnapshot();
+  let failFetch = true;
+  const batchUrls: string[] = [];
+  const h = createPanelHarness(snapshot, {
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/batch") {
+        batchUrls.push(String(url));
+        if (failFetch) return new Response("Internal Server Error", { status: 500 });
+        return Response.json(batchDetailData("batch-1", snapshot._allBatches, snapshot._allRows));
+      }
+      return Response.json(snapshot);
+    },
+  });
+
+  // 1. Cached batch object failure prepends warning callout with role="alert" and Reintentar
+  await h.api.batchDetail(snapshot.batches[0]);
+  expect(batchUrls).toEqual(["/dashboard/batch?id=batch-1"]);
+  const cachedCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) =>
+      typeof n.className === "string" &&
+      n.className.includes("callout") &&
+      n.className.includes("orange") &&
+      n.getAttribute?.("role") === "alert",
+  );
+  expect(cachedCallouts).toHaveLength(1);
+  expect(collectText(cachedCallouts[0])).toContain("enlaces de recuperación");
+  const cachedRetry = collectNodes(
+    cachedCallouts[0],
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Reintentar",
+  );
+  expect(cachedRetry).toHaveLength(1);
+  expect(cachedRetry[0].type).toBe("button");
+
+  // Cached summary content is still rendered below the warning callout
+  const cachedMapPrs = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(cachedMapPrs).toHaveLength(1);
+
+  // Clicking Reintentar re-fetches /dashboard/batch and clears the warning banner on success
+  failFetch = false;
+  cachedRetry[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(batchUrls).toEqual(["/dashboard/batch?id=batch-1", "/dashboard/batch?id=batch-1"]);
+  const afterCachedRetryCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+  );
+  expect(afterCachedRetryCallouts).toHaveLength(0);
+
+  // 2. Non-cached batch ID failure renders warning callout with role="alert" and working Reintentar
+  failFetch = true;
+  await h.api.batchDetail("batch-1");
+  const nonCachedCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) =>
+      typeof n.className === "string" &&
+      n.className.includes("callout") &&
+      n.className.includes("orange") &&
+      n.getAttribute?.("role") === "alert",
+  );
+  expect(nonCachedCallouts).toHaveLength(1);
+  expect(collectText(nonCachedCallouts[0])).toContain("No se pudo cargar el detalle del lote.");
+  const nonCachedRetry = collectNodes(
+    nonCachedCallouts[0],
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Reintentar",
+  );
+  expect(nonCachedRetry).toHaveLength(1);
+
+  failFetch = false;
+  nonCachedRetry[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(batchUrls).toHaveLength(4);
+  expect(
+    collectNodes(
+      h.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+    ),
+  ).toHaveLength(0);
+  expect(
+    collectNodes(
+      h.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+    ),
+  ).toHaveLength(1);
+});
+
+test("prDetail renders warning callout with role=alert and working Reintentar button on fetch failure for cached and non-cached modals", async () => {
+  const snapshot = sampleSnapshot();
+  const row = snapshot._allRows[0];
+  let failFetch = true;
+  const prUrls: string[] = [];
+  const h = createPanelHarness(snapshot, {
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/pr") {
+        prUrls.push(String(url));
+        if (failFetch) return new Response("Internal Server Error", { status: 500 });
+        return Response.json({
+          pr: row,
+          batch: snapshot._allBatches[0],
+          history: [snapshot._allBatches[0]],
+        });
+      }
+      return Response.json(snapshot);
+    },
+  });
+
+  // 1. Cached PR row failure prepends warning callout with role="alert" and Reintentar
+  await h.api.prDetail(row);
+  expect(prUrls).toEqual(["/dashboard/pr?repo=" + row.repo + "&num=" + row.num]);
+  const cachedCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) =>
+      typeof n.className === "string" &&
+      n.className.includes("callout") &&
+      n.className.includes("orange") &&
+      n.getAttribute?.("role") === "alert",
+  );
+  expect(cachedCallouts).toHaveLength(1);
+  expect(collectText(cachedCallouts[0])).toContain("decisiones de alcance");
+  expect(collectText(cachedCallouts[0])).toContain("historial de lotes");
+  const cachedRetry = collectNodes(
+    cachedCallouts[0],
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Reintentar",
+  );
+  expect(cachedRetry).toHaveLength(1);
+  expect(cachedRetry[0].type).toBe("button");
+  expect(collectText(h.elements.get("detail-content"))).toContain(row.title);
+
+  // Clicking Reintentar re-fetches /dashboard/pr and clears warning banner on recovery
+  failFetch = false;
+  cachedRetry[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(prUrls).toHaveLength(2);
+  expect(
+    collectNodes(
+      h.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+    ),
+  ).toHaveLength(0);
+  expect(collectText(h.elements.get("detail-content"))).toContain("Lote · batch-1");
+
+  // 2. Non-cached PR reference failure (no r.sha) renders warning callout with role="alert" and Reintentar
+  failFetch = true;
+  await h.api.prDetail({ repo: row.repo, num: row.num });
+  const nonCachedCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) =>
+      typeof n.className === "string" &&
+      n.className.includes("callout") &&
+      n.className.includes("orange") &&
+      n.getAttribute?.("role") === "alert",
+  );
+  expect(nonCachedCallouts).toHaveLength(1);
+  expect(collectText(nonCachedCallouts[0])).toContain("No se pudo cargar el detalle del PR.");
+  expect(collectText(h.elements.get("detail-content"))).toContain("Ver #" + row.num + " en GitHub");
+  const nonCachedRetry = collectNodes(
+    nonCachedCallouts[0],
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Reintentar",
+  );
+  expect(nonCachedRetry).toHaveLength(1);
+
+  failFetch = false;
+  nonCachedRetry[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(prUrls).toHaveLength(4);
+  expect(
+    collectNodes(
+      h.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+    ),
+  ).toHaveLength(0);
+  expect(collectText(h.elements.get("detail-content"))).toContain(row.title);
+
+  // 3. Aborted/superseded prDetail request stays silent
+  let resolveFirst!: (res: Response) => void;
+  let calls = 0;
+  const abortHarness = createPanelHarness(snapshot, {
+    fetchImpl: async (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          resolveFirst = resolve;
+          init?.signal?.addEventListener?.("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return Response.json({
+        pr: row,
+        batch: snapshot._allBatches[0],
+        history: [snapshot._allBatches[0]],
+      });
+    },
+  });
+  const first = abortHarness.api.prDetail({ repo: row.repo, num: 999 });
+  const second = abortHarness.api.prDetail(row);
+  await second;
+  resolveFirst(new Response("error", { status: 500 }));
+  await first;
+  expect(
+    collectNodes(
+      abortHarness.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+    ),
+  ).toHaveLength(0);
+  expect(collectText(abortHarness.elements.get("detail-content"))).toContain(row.title);
 });
