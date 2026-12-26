@@ -440,15 +440,14 @@ function createLoopPanel() {
       () => {
         pollScheduled = false;
         timer = undefined;
-        if (
-          location.hash === "#loops" &&
-          !document.hidden &&
-          !document.querySelector("dialog[open]")
-        ) {
-          void load().then((changed) => {
-            if (changed !== false) display();
-          });
+        if (location.hash !== "#loops" || document.hidden) return;
+        if (document.querySelector("dialog[open]")) {
+          schedulePoll();
+          return;
         }
+        void load().then((changed) => {
+          if (changed !== false) display();
+        });
       },
       pending || syncPoll ? 4000 : 20_000,
     );

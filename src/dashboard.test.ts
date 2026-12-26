@@ -2806,8 +2806,10 @@ function createPanelHarness(
     querySelector(selector: string) {
       if (selector === "dialog[open]") {
         if (opts.hasDialog?.()) return makeElement("", "dialog");
-        const detailEl = elements.get("detail");
-        if (detailEl?.open) return detailEl;
+        for (const id of ["detail", "help", "modal"]) {
+          const dialogEl = elements.get(id);
+          if (dialogEl?.open) return dialogEl;
+        }
         return null;
       }
       if (/^\[(data-focus-key|aria-label|href)="[^"]*"\]$/.test(selector)) {
@@ -17962,6 +17964,152 @@ test("src/ui/loops.js sends If-None-Match, skips DOM rebuild on 304, clears ETag
   h.api.loopPanel.invalidate();
   await h.api.loopPanel.load();
   expect(loopGets[loopGets.length - 1]).toBeNull();
+});
+
+test("src/ui/loops.js reschedules 4s syncPoll and 20s steady polls while a dialog is open and stops when hidden or off #loops", async () => {
+  const t0 = Date.now() - 120_000;
+  const snap = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-dialog-poll-1" });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    syncCycle: 1,
+    githubSyncing: false,
+    projects: [
+      {
+        repo,
+        at: t0,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g1", title: "Foco" }],
+        solutions: [],
+      },
+    ],
+  };
+  let loopGets = 0;
+  let csrfSeq = 1;
+  const h = createPanelHarness(snap, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/dashboard/loops" && method === "POST") {
+        csrfSeq++;
+        return Response.json({
+          result: "syncing",
+          status: "syncing",
+          board: structuredClone(board),
+          csrf: "csrf-dialog-poll-" + csrfSeq,
+        });
+      }
+      if (url === "/dashboard/loops") {
+        loopGets++;
+        return Response.json(structuredClone(board));
+      }
+      return Response.json({ ...snap, csrf: "csrf-dialog-poll-" + csrfSeq });
+    },
+  });
+  const get = (id: string) => h.document.getElementById(id);
+  await h.api.refresh();
+  expect(loopGets).toBe(1);
+  expect(h.api.loopPanel.polling()).toBeTrue();
+  expect([...h.timers.values()].some((t) => t.ms === 20_000)).toBeTrue();
+
+  // 1. Opening #detail, #help, or #modal during a 4s syncPoll window skips network calls,
+  // keeps polling() true, reschedules at 4000ms, and recovers after the dialog closes.
+  h.timers.clear();
+  await get("refresh").onclick();
+  expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+  expect(h.api.loopPanel.polling()).toBeTrue();
+
+  for (const dialogId of ["detail", "help", "modal"] as const) {
+    get(dialogId).open = true;
+    const poll4 = [...h.timers.values()].find((t) => t.ms === 4000);
+    expect(poll4).toBeDefined();
+    const getsBefore = loopGets;
+    h.timers.clear();
+    poll4!.fn();
+    await Bun.sleep(0);
+    expect(loopGets).toBe(getsBefore);
+    expect(h.api.loopPanel.polling()).toBeTrue();
+    expect([...h.timers.values()].some((t) => t.ms === 4000)).toBeTrue();
+    expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+    get(dialogId).open = false;
+  }
+
+  // While the rescheduled 4s timer is still pending after dialog close, 60s auto-refresh
+  // does not issue a duplicate /dashboard/loops fetch.
+  const getsBeforeAuto = loopGets;
+  await h.api.refresh({ auto: true });
+  expect(loopGets).toBe(getsBeforeAuto);
+
+  // Next 4s tick after closing the dialog fetches fresh state and clears the syncing stamp.
+  board.projects[0].at = Date.now();
+  board.syncCycle = 2;
+  const resumeSyncPoll = [...h.timers.values()].find((t) => t.ms === 4000);
+  expect(resumeSyncPoll).toBeDefined();
+  h.timers.clear();
+  resumeSyncPoll!.fn();
+  await Bun.sleep(0);
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeAuto + 1);
+  expect(get("stamp").textContent).toContain("Stitch actualizado");
+  expect([...h.timers.values()].some((t) => t.ms === 20_000)).toBeTrue();
+  expect([...h.timers.values()].some((t) => t.ms === 4000)).toBeFalse();
+
+  // 2. Opening a dialog during 20s steady-state polling skips /dashboard/loops, keeps
+  // polling() true at 20000ms, and resumes load() on the next tick after closing.
+  get("detail").open = true;
+  const steadyWhileOpen = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(steadyWhileOpen).toBeDefined();
+  const getsBeforeSteadyOpen = loopGets;
+  h.timers.clear();
+  steadyWhileOpen!.fn();
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeSteadyOpen);
+  expect(h.api.loopPanel.polling()).toBeTrue();
+  const steadyAfterOpen = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(steadyAfterOpen).toBeDefined();
+
+  get("detail").open = false;
+  h.timers.clear();
+  steadyAfterOpen!.fn();
+  await Bun.sleep(0);
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeSteadyOpen + 1);
+  expect(h.api.loopPanel.polling()).toBeTrue();
+
+  // 3. Hiding the tab stops rescheduling even when a dialog is open.
+  get("modal").open = true;
+  h.document.hidden = true;
+  const hiddenTick = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(hiddenTick).toBeDefined();
+  const getsBeforeHidden = loopGets;
+  h.timers.clear();
+  hiddenTick!.fn();
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeHidden);
+  expect(h.api.loopPanel.polling()).toBeFalse();
+  expect(h.timers.size).toBe(0);
+
+  // Restore visibility and restart polling via refresh, then verify leaving #loops stops rescheduling.
+  get("modal").open = false;
+  h.document.hidden = false;
+  await h.api.refresh();
+  expect(h.api.loopPanel.polling()).toBeTrue();
+
+  get("help").open = true;
+  h.location.hash = "#prs";
+  const awayTick = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(awayTick).toBeDefined();
+  const getsBeforeAway = loopGets;
+  h.timers.clear();
+  awayTick!.fn();
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeAway);
+  expect(h.api.loopPanel.polling()).toBeFalse();
+  expect(h.timers.size).toBe(0);
 });
 
 test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fresh planning entries, and transitions cleanly on retryAstraScope", () => {
