@@ -1643,9 +1643,9 @@ function createLoopPanel() {
       const active = p.goals.some((g) => loop === p.repo + "/" + g.id);
       const header = el(
         "summary",
-        "flex",
+        "",
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
-        span("", p.repo),
+        Object.assign(span("loop-group-name", p.repo), { title: p.repo }),
         ...(blockedCount
           ? [
               span(
