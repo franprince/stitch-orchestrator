@@ -21,3 +21,14 @@
 - [x] Run repository gates and record results separately from deployment.
 
 Validated hosted jobs in four projects and PC jobs in Asaichi and Bookmark Save with read-only Actions queries. Checked the preview at 11 widths from 320 to 1440 px, including keyboard focus after closing the detail dialog. The two-image Docker smoke test preserved the worker session and finished a batch once across UI replacement. Local gates cover Biome, TypeScript, Bun tests and offline agent tests. Production rollout requires updating the worker before the separate UI.
+
+## Slim Resumen strips
+
+- [x] Hide `#publication` and `#batch-capacity` / `#turns` on `#resumen` (and empty hash `""`) while keeping `#publication` intact on `#releases`.
+- [x] Add `#overview-schedule` (`Próxima ventana`) with earliest non-paused ART window, multi-repo summary, `En pausa` / `Sin horario` fallbacks, and `Ver releases` link to `#releases`.
+- [x] Add `#wait-summary` in `Lotes` mode combining `turnExplanation(data.turns)` with global free-slot counts and hiding cleanly when empty, idle-only, or in `Sin lote` / `#prs`.
+- [x] Synchronize in-app help copy, `README.md` (including Dokploy card placement under Releases), unit tests, and Chōwa specification records.
+
+Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`), TypeScript (`bun run typecheck`), and the full Bun test suite (`bun test`, 990 passing tests across 58 files, including unit coverage for `#resumen`/empty hash visibility, `#overview-schedule` scheduled/paused/unscheduled/hidden-outside-Resumen states, `#wait-summary` populated/empty/idle states, `#releases` continuity, and `README.md` Dokploy card placement). Checked the preview in headless Chromium at desktop (`1280x800`) and mobile (`390x844`) widths confirming zero horizontal overflow, hidden `#publication` and `#batch-capacity` on Resumen, visible slim strips, and `Ver releases` navigation to `#releases`. Local verification is distinct from production rollout, which remains a separate step after merge to `develop`.
+
+- [x] Verify rollback, concurrent recovery, note keys and browser field access with the shared schema.

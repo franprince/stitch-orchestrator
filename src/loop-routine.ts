@@ -143,7 +143,7 @@ export async function routineReview(
         prior.proof?.hold === proof.hold &&
         prior.proof.patch !== proof.patch
       ) {
-        if (claimRefresh?.() === false || effects.pendingRefresh(repo, base))
+        if (claimRefresh ? !claimRefresh() : effects.pendingRefresh(repo, base))
           return { queued: true, note: "Esperando turno para revisar la nueva base de develop." };
         refreshBase = base;
       }
@@ -210,7 +210,7 @@ export async function routineReview(
       if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
       fired = true;
       const started = Date.now();
-      const session = await fireRoutine(config.id, config.token, payload, request);
+      const session = await fireRoutine(effects.budget, config.id, config.token, payload, request);
       if (!session) throw Error("Unconfirmed trigger");
       return JSON.stringify({
         id,
@@ -223,7 +223,7 @@ export async function routineReview(
         autonomous: true,
       });
     },
-    offer,
+    { trigger: config.id, codexOffer: offer },
   );
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry" && receipt.result)

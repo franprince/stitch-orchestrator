@@ -18,3 +18,4 @@ See [Loops to Great](2026-12-22-loops-to-great/spec.md).
 3. [Custom CI](2026-12-24-custom-ci/spec.md) validates native jobs and setup PRs before deploying the worker and installing the matching dispatcher.
 4. [Asaichi production checks](2026-12-23-release-pc-ci/spec.md) extend the release PC service to #353 after merge. Verify the isolated jobs before enabling completion on the active worker.
 5. [Private post-merge verification](2026-12-24-custom-ci/spec.md) uses the existing active registry on the PC. Verified on the first private managed merge with a linked Actions result.
+6. The [queue schema](2026-12-24-custom-ci/spec.md#queue-storage) in #271 provides shared batch state predicates for #272. Integrate Loop coordination in #270 and tenant configuration in #273 before verifying the combined release.

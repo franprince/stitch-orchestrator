@@ -31,7 +31,7 @@ const diagnosisInstruction = [
   responseFormat.replace("approve, ", ""),
 ].join("\n");
 
-export async function assess(evidence: { purpose: string; context?: unknown; change: unknown }) {
+async function assess(evidence: { purpose: string; context?: unknown; change: unknown }) {
   const prompt =
     evidence.purpose === "dependency-ci"
       ? diagnosisInstruction

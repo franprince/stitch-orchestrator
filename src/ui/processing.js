@@ -61,6 +61,14 @@ function turnExplanation(turns) {
     if (n) reasons.push(n + " " + label);
   }
   if (reasons.length) return "PRs elegibles · " + reasons.join(" · ");
+  const pc = turns.filter((turn) => turn.status === "pc").length;
+  if (pc)
+    return (
+      pc +
+      plural(pc, " proyecto", " proyectos") +
+      " en CI de respaldo · " +
+      (data.quota?.paused ? "Revisiones nuevas en pausa" : "Sin otros PRs elegibles")
+    );
   return data.quota?.paused ? "Revisiones nuevas en pausa" : "Sin PRs elegibles";
 }
 
@@ -125,20 +133,61 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
   return entry;
 }
 
+function hasTurnWaits(turns) {
+  if (!turns?.length) return false;
+  for (const { status, eligible } of turns) {
+    if (status === "pc") return true;
+    if (eligible > 0 && ["active", "full", "waiting", "planning", "pending"].includes(status))
+      return true;
+  }
+  return false;
+}
+
+function waitSummaryText(turns) {
+  if (!hasTurnWaits(turns)) return "";
+  const explanation = turnExplanation(turns);
+  const parts = [explanation];
+  if (data.quota) {
+    const { parallelBatches = 0, activeRepos = [] } = data.quota;
+    const free = parallelBatches - activeRepos.length;
+    parts.push(
+      free < 0
+        ? "Se espera que terminen los lotes en curso"
+        : free
+          ? free + plural(free, " turno libre", " turnos libres")
+          : "Sin turnos libres",
+    );
+  }
+  const pc = turns.filter((turn) => turn.status === "pc").length;
+  if (pc && !explanation.includes("en CI de respaldo")) {
+    parts.push(pc + " en CI de respaldo");
+  }
+  return parts.join(" · ");
+}
+
+function renderWaitSummary(groups) {
+  const note = $("wait-summary");
+  if (!note) return;
+  const text = groups ? waitSummaryText(data.turns) : "";
+  note.textContent = text;
+  note.hidden = !text;
+}
+
 // Capacity belongs to the whole worker, independent of map filters and pagination.
 function renderTurns() {
   const { parallelBatches = 0, activeRepos = [] } = data.quota ?? {};
   const used = activeRepos.length;
   const free = parallelBatches - used;
+  const pc = data.turns.filter((turn) => turn.status === "pc").length;
   $("turn-meter").replaceChildren(
     ...Array.from({ length: parallelBatches }, (_, i) => span(i < used ? "occupied" : "")),
   );
   $("turn-count").textContent = "Global · " + used + "/" + parallelBatches + " lotes activos";
   $("turn-free").textContent =
-    free < 0
+    (free < 0
       ? "Se espera que terminen los lotes en curso"
       : (free ? free + plural(free, " turno libre", " turnos libres") : "Sin turnos libres") +
-        " · 1 por proyecto";
+        " · 1 por proyecto") + (pc ? " · " + pc + " en CI de respaldo" : "");
   $("turn-explanation").textContent = turnExplanation(data.turns);
   $("turns").replaceChildren(...data.turns.map(projectTurn));
 }
@@ -196,4 +245,5 @@ function processingOptions(source, groups, visible) {
 globalThis.processingInfo = processingInfo;
 globalThis.processingOptions = processingOptions;
 globalThis.renderTurns = renderTurns;
+globalThis.renderWaitSummary = renderWaitSummary;
 void requestedProcessing;

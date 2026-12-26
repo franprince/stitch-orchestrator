@@ -55,3 +55,52 @@
 
 - [x] 29. Verify base-only refresh scheduling, restart behavior and material changes in `src/loop-cycle.test.ts`.
 - [x] 30. Verify that a second timeout waits for evidence and a failed replacement preserves the CI retry in `src/loop-cycle.test.ts` and `src/worker.test.ts`.
+
+- [x] 31. Reproduce a busy goal starving independent suggestions, verify the guarded assessment path, and run the repository checks.
+
+- [x] 32. Verify a blocked original retry does not monopolize unrelated work or lose its reservation.
+- [x] 33. Verify queued recovery admission, protected actions and project checks.
+- [x] 34. Reproduce an already replaced sibling, check supersession of the queued PR and recheck the full parent.
+- [x] 35. Reproduce #105, exercise new and legacy regression records and run repository checks.
+  - Local verification on top of #258 passed strict checks, typecheck, lint, formatting, 1,033 Bun tests and 55 PC CI tests. With the saved baseline from bookmark-save #105, replay identified tests/test_archive.py only on the repaired revision.
+  - Production verification requires a separate worker and dashboard rollout after merge.
+- [x] 36. Test independent recovery after a shared timeout, restart and stale reservations.
+- [x] 37. Verify screened source recovery, no disclosure, concurrent changes and changed PRs.
+- [x] 38. Test orphaned source admission, supersession, human review and drift.
+- [x] 39. Verify fresh group reviews, overlap and size limits, active batches and restarts.
+- [x] 40. Verify no-PR follow-up once, restart safety, task changes, shared suggestions and Great.
+  - Local checks on d10eec1 passed the frozen install, strict Biome checks, typecheck, 1,039 Bun tests and 55 dispatcher tests. Production verification follows the checked worker rollout. The separate UI rollout is independent.
+
+## Agent decisions for pending suggestions
+
+- [x] 41. Verify the agent sees the cited PR and the dashboard distinguishes its status from a block.
+- [x] 42. Verify subscription decisions under saturation, rotation, restart and the final capacity check. Run local quality gates.
+
+Local verification for 41–42 on b2cd60a passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,043 Bun tests and 55 PC CI tests. The browser tests required a local listener outside the sandbox. Verify both images after the checked release and confirm new selection receipts in production.
+
+- [x] 43. Verify exact no-change follow-up, lost delivery, stale snapshots, unrelated updates, protected scope and no additional approval.
+
+Local verification for 43 on c80f5e1 passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,044 Bun tests and 55 PC CI tests. Check the separate follow-up receipt after deploying the verified worker.
+
+- [x] 44. Verify recovery for capped target comparisons and omitted concurrent patches, including malformed trees, changed paths, corrupt blobs, unexpected totals and screened text.
+
+Local verification for 44 on e955ead passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,046 Bun tests and 55 PC CI tests. Read-only comparison checks passed on a 300-file target and on an omitted 1,289-addition, 150-deletion test patch. Check live reviews after deployment.
+
+- [x] 45. Verify current project membership and exclusive pickup with a concurrent import removal.
+- [x] 46. Verify CLI timeouts, worker shutdown, pending reviews and refreshes, and run the repository gates.
+
+Local verification for 45–46 passed on Bun 1.4.5 with a frozen install, Biome, typecheck, 1,058 Bun tests and 55 PC CI tests. A clean worker exited successfully on each signal and both temporary databases passed integrity checks. Verify the published image, replica and first tick separately in production.
+
+- [x] 47. Test removal and restoration of the batch list with an already bound selector.
+
+- [x] 48. Verify shared subscription waits, per-trigger backoff, safe recovery and dashboard guidance. Run repository checks.
+
+Local verification for 48 passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,070 Bun tests and 55 PC CI tests. A temporary copy including PR #274 at 5b80b7e also passed typecheck and 321 focused tests. The provider responses were simulated. No live trigger or deployment was performed.
+
+- [x] 49. Verify Stitch integration hardening fixes (read-only policy guard, polling halt on shared cooldown, `Retry-After` persistence in `loop_effect_retries` and `loop_dismissals`, response-time cooldown anchors, terminal `refused` messages across `LoopCycle` and `LoopReview`, real `LoopCycle.advance()` approval persistence, specs, and dashboard help). Run repository checks.
+
+Local verification for 49 passed with Bun 1.4.5, Biome (`247` files clean), `tsc --noEmit`, `1,106` Bun tests across `65` files, and `56` PC CI Python tests. Provider responses were simulated; no live trigger or deployment was performed.
+
+- [x] 49 follow-up. Exercise concurrent errors, preflight and pagination cooldowns, changed import branches, malformed responses and dismissal controls. Verify operator guidance and run repository checks.
+
+Local verification for the follow-up passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,113 Bun tests and 56 PC CI tests. The full Bun suite ran in an isolated checkout. Stitch requests used simulated responses. No production rollout.

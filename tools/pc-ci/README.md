@@ -4,17 +4,27 @@ El worker comprueba los jobs de GitHub Actions tras la revisión. Si un job obli
 
 El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesión local de `gh` para confirmar la anotación de facturación de cada fallo, el workflow, la rama, la base y la punta. Solo entonces agrega `stitch-ci-pc`. Un fallo real conserva la corrección habitual. Cada job de la nueva ejecución usa una VM descartable, de a una, con una etiqueta exclusiva para esa ejecución y registro JIT del repositorio. Cada lote nuevo empieza en GitHub.
 
+## Cuenta del agente
+
+El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor predeterminado `franprince`. Debe coincidir con la cuenta personal configurada en el worker y en la sesión de GitHub de la PC. Una cuenta inválida impide el arranque. Los proyectos de otro propietario se descartan. No compartas el directorio de reservas entre cuentas. Para actualizar, instalá juntos `agent.py`, `enroll.py`, `native.py` y `postmerge.py` entre jobs y reiniciá `stitch-ci.service`. La verificación especial de producción de Asaichi sigue limitada a la cuenta original.
+
 ## Proyectos importados
 
 La PC consulta `bun src/pc-queue.ts managed` en la réplica activa. Esa lista reúne los proyectos adicionales habilitados y las importaciones de Loops. Excluye al orquestador, los proyectos con integración propia y las pausas. El servicio atiende primero la cola normal y revisa cada proyecto nuevo o sin configurar aproximadamente cada 15 minutos mientras está libre.
 
-Para repositorios de `franprince` con `develop`, sin CI de PR y con archivos de proyecto reconocidos, `enroll.py` propone únicamente `.github/workflows/stitch-ci.yml` desde `codex/managed-dependency-ci`. No toma ramas existentes, forks ni repositorios archivados. Conserva los workflows de publicación y programación. Si no puede determinar los eventos de un workflow, deja el repositorio intacto. La sesión local de `gh` necesita permiso para escribir workflows y gestionar PRs. Instalá PyYAML para distinguir los workflows ajenos al PR.
+Para repositorios del propietario configurado con `develop`, sin CI de PR y con archivos de proyecto reconocidos, `enroll.py` propone únicamente `.github/workflows/stitch-ci.yml` desde `codex/managed-dependency-ci`. No toma ramas existentes, forks ni repositorios archivados. Conserva los workflows de publicación y programación. Si no puede determinar los eventos de un workflow, deja el repositorio intacto. La sesión local de `gh` necesita permiso para escribir workflows y gestionar PRs. Instalá PyYAML para distinguir los workflows ajenos al PR.
 
 La PC guarda una reserva en `enrollment/PROYECTO.json` antes de crear la rama y otra en `enrollment/PROYECTO.merge` antes de integrar. Si se pierde la respuesta, inspeccioná GitHub y las reservas antes de intervenir. Para integrar exige que sigan vigentes la autorización, el único cambio, la base, la punta y el resultado de `Run project checks`. Una revisión pendiente, una modificación del PR o una base nueva detienen esa propuesta.
 
 El respaldo privado funciona con la plantilla verificada de Bookmark Save y las nuevas instalaciones. Admite la instalación, PRs de Dependabot y ramas `stitch/` de Loops aprobadas. El worker y la PC comprueban la plantilla en la base y la punta para los PRs posteriores. Cambiar la plantilla requiere actualizar las versiones admitidas en `src/managed-ci.ts` y `agent.py` y comprobar las instalaciones existentes.
 
 La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cuando el repositorio los necesita. Instala las herramientas que falten dentro del runner descartable. Si un proyecto requiere otra versión o bibliotecas adicionales, la instalación queda pendiente hasta que pase su CI.
+
+### PRs de Loop anteriores a la instalación
+
+Para actualizar una rama anterior al alta, el worker exige una aprobación contra la punta vigente, un ancestro verificado y la incorporación de la plantilla conocida en `develop`. Comprueba que el archivo esté ausente en el commit revisado, que la plantilla sea el único workflow y esté activo, y que no haya ejecuciones de PR para ese commit o haya una sola rechazada sin empezar en la base anterior. La actualización queda reservada por PR, base y commit. No inicia una VM ni transfiere la aprobación al commit nuevo.
+
+Si Stitch informa que una tarea falló por facturación de GitHub Actions, la PC sigue exigiendo la anotación de GitHub para despachar. Para solicitar la finalización de la tarea, el worker exige la confirmación de la PC sobre el reemplazo y los demás checks. Un pedido de corrección ya enviado o sin confirmar no se repite. La tarea debe pasar a completada y el worker vuelve a comprobar la revisión y el CI antes de integrar.
 
 ## Workflows propios
 
@@ -58,7 +68,7 @@ Para actualizar, desplegá el worker y, entre jobs, instalá `production.py` jun
 
 ## Instalar en Linux x86-64
 
-Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3 con PyYAML, gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
+Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3 con `venv` y las dependencias de `tools/pc-ci/requirements.txt` (`PyYAML`), gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
 
 Desde la raíz del orquestador, prepará un directorio privado. El checksum de Ubuntu corresponde a la imagen Noble del 15 de diciembre de 2026. Si la imagen o la versión del runner cambian, verificá los nuevos hashes antes de actualizar `checksums` y el tamaño del archivo de runner en `user-data`.
 
@@ -85,13 +95,13 @@ El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que mont
 
 Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en la consulta `bun src/pc-queue.ts managed`.
 
-Si el resumen de GitHub no confirma un respaldo de **Stitch verify**, la PC lee todos los checks y estados del commit, las anotaciones de facturación y los pasos reales. Confirma por SSH con `bun src/loop-checks.ts ID` solo el pedido vigente, ligado al PR, rama, base, punta, ejecución y job. El comprobante dura tres minutos. El worker vuelve a verificar la aprobación, los jobs y el estado de merge. Un check adicional fallido o pendiente impide la confirmación. Buscá **Loop CI** en el registro del servicio.
+Si el resumen de GitHub no confirma un respaldo de **Stitch verify**, la PC lee todos los checks y estados del commit, las anotaciones de facturación y los pasos reales. Confirma por SSH con `bun src/loop-checks.ts ID` solo el pedido vigente, ligado al PR, rama, base, punta, ejecución y job. La lectura de un job ya terminado puede esperar hasta 30 minutos si la VM está ocupada. El comprobante dura tres minutos y tiene prioridad en el próximo ciclo. Los pedidos de ejecución y de etiquetas siguen venciendo a los tres minutos. El worker vuelve a verificar la aprobación, los jobs y el estado de merge. Un check adicional fallido o pendiente impide la confirmación. Buscá **Loop CI** en el registro del servicio.
 
-Si solo hay ejecuciones de otra base, la PC pide una ejecución normal con `stitch-ci` una vez por pedido. Ante una respuesta incierta revisá la reserva `dispatched/refresh-ID` y Actions antes de intervenir. El respaldo sigue requiriendo un rechazo de facturación para la nueva base.
+Si el propio PR conserva la base de un respaldo anterior, el worker puede pedir a GitHub actualizar la rama de Stitch después de verificar la aprobación contra la base vigente. Una respuesta incierta queda reservada en `loop_effects` como `loop-update-branch`. Si el PR ya está actualizado pero solo hay ejecuciones de otra base, la PC pide una ejecución normal con `stitch-ci` una vez por pedido. Ante una respuesta incierta revisá la reserva `dispatched/refresh-ID` y Actions antes de intervenir. El respaldo sigue requiriendo un rechazo de facturación para la nueva base. Si una corrección llegó con la base anterior y todavía no se registró su respaldo, el worker comprueba que GitHub no inició el job de ese PR y ese par de commits. Solo usa esa evidencia para actualizar la rama.
 
 ## Operación
 
 - Verificá el servicio con `systemctl --user status stitch-ci.service` y `journalctl --user -u stitch-ci.service -n 30`. Revisá en Actions el run y cada job. El worker vuelve a comprobar los resultados antes del merge.
 - Si hay una interrupción al poner la etiqueta, consultá el historial del PR y el archivo `dispatched/ID-INTENTO`. Se reserva antes del POST. No vuelvas a pedir el intento si GitHub ya registró la solicitud. Un job en cola en GitHub puede expirar si la PC se desconecta tras solicitarlo.
 - Para desactivar el servicio, esperá a que termine el job y ejecutá `systemctl --user disable --now stitch-ci.service`. GitHub sigue siendo el primer destino. Para actualizar el runner, reconstruí la imagen en otro directorio y reemplazá el disco base con el servicio detenido.
-- Ejecutá `bun --no-env-file test src/pc-ci.test.ts src/original-pr.test.ts` y `python3 -B -m unittest discover -s tools/pc-ci` para probar sin conexión ni cambios externos.
+- Ejecutá `bun --no-env-file test src/pc-ci.test.ts src/original-pr.test.ts` y, con un entorno virtual temporal donde instalaste `tools/pc-ci/requirements.txt` (`python3 -m venv "$VENV" && "$VENV/bin/python" -m pip install -r tools/pc-ci/requirements.txt`), corré `PATH="$VENV/bin:$PATH" bun run test:pc-ci` (o `"$VENV/bin/python" -B -m unittest discover -s tools/pc-ci`) para probar sin conexión ni cambios externos.

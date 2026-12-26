@@ -91,6 +91,25 @@ export const held = (b: Batch) => ["hold", "recovering", "waiting", "observing"]
 // Only idle machine decisions may go back to the linked task. In
 // particular, an operator observation or uncertain close stays reserved.
 export function autonomousHold(b: Batch, pr: number) {
+  if (b.items.length > 1) {
+    const row = b.recovery?.find((r) => r.pr === pr);
+    return (
+      b.state === "waiting" &&
+      b.message === remoteReviewTimeout &&
+      b.cloud?.phase === "review" &&
+      !b.session &&
+      !b.manual &&
+      !b.pr &&
+      !b.previous_pr &&
+      !b.direct &&
+      !b.scopeRepair &&
+      !b.reviewVerdict &&
+      !deferredReviews(b) &&
+      row?.status === "waiting" &&
+      !row.next &&
+      b.items.some((i) => i.pr === pr && i.head_sha === row.sha && !i.queuedReview?.manual)
+    );
+  }
   if (
     b.pr ||
     (b.previous_pr && b.previous_pr !== pr) ||

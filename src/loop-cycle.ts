@@ -1,25 +1,37 @@
 import type { Database } from "bun:sqlite";
 import { autonomousHold, reservations } from "./auto-recovery";
+import { mapWithConcurrency } from "./concurrency";
 import { githubRetryAt, loopPullAPI } from "./github";
 import {
   accepting,
   type Board,
+  type Generation,
   type Goal,
   type LoopTask,
   type StitchLoops,
   terminal,
 } from "./loop-api";
 import { loopBudget } from "./loop-budget";
-import { delay, fingerprint, LoopEffects, reviewSlots } from "./loop-effects";
+import { freshChecks } from "./loop-checks";
+import { delay, fingerprint, LoopEffects, nextRetryAt, reviewSlots } from "./loop-effects";
 import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { selectionReady, usesReviewRoutine } from "./loop-routine";
 import { classify, type Row } from "./metrics";
+import { batchExclusion, inspectionOnly, largeChange, type ReviewInput } from "./review-model";
 import type { Batch } from "./worker";
 
 export type CycleConfig = ReviewConfig & {
+  batchSize?: () => number;
   resume?: (batch: Batch, num: number, sha: string) => boolean;
-  currentHold?: (batch: Batch) => boolean;
+  resumeStranded?: (
+    batch: Batch,
+    num: number,
+    sha: string,
+    base: string,
+    current: () => boolean,
+  ) => Promise<boolean>;
+  currentHold?: (batch: Batch, queuedPR?: number) => boolean;
   google: Pick<
     StitchLoops,
     | "read"
@@ -47,8 +59,13 @@ type Context = {
 };
 
 const unknown = "Envío sin confirmar. Esperando a Stitch.";
+const refused = "Stitch rechazó la solicitud.";
+const deliveryNote = (state: string, sent: string) =>
+  state === "sent" ? sent : state === "refused" ? refused : unknown;
 const syncing = "Esperando la sincronización con Stitch.";
 const credits = "Cupo de modelos agotado.";
+const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
+const GOAL_CONCURRENCY = 4;
 const noWork = (b: Board, id: string) =>
   !(b.activeInsights ?? []).some((i) => !i.goals.length || i.goals.includes(id)) &&
   !b.solutions.some((s) => s.goals.includes(id)) &&
@@ -68,10 +85,10 @@ export class LoopCycle {
   private budget;
   private api;
   private config;
-  private approved = new Map<string, { base: string; at: number; task: string }>();
   private recent = new Map<string, number>();
   private pending = new Map<string, Map<string, string>>();
   private holds = new Map<string, { sha: string; reason: string }>();
+  private approvals;
   held(repo: string, id: string, sha: string) {
     const entry = this.holds.get(repo + "/" + id);
     return entry?.sha === sha ? entry.reason : undefined;
@@ -83,10 +100,21 @@ export class LoopCycle {
     return this.pending.get(repo)?.get(id) === sha;
   }
   private readonly streak;
-  constructor(db: Database, config: CycleConfig) {
+  constructor(
+    private db: Database,
+    config: CycleConfig,
+  ) {
     db.run(
-      "CREATE TABLE IF NOT EXISTS loop_streaks(subject TEXT PRIMARY KEY,evidence TEXT NOT NULL,attempts INTEGER NOT NULL, execution TEXT NOT NULL)",
+      `CREATE TABLE IF NOT EXISTS loop_streaks(subject TEXT PRIMARY KEY,evidence TEXT NOT NULL,attempts INTEGER NOT NULL, execution TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS loop_approvals(key TEXT PRIMARY KEY,base TEXT NOT NULL,task TEXT NOT NULL,at INTEGER NOT NULL);`,
     );
+    this.approvals = {
+      read: db.query<{ base: string; task: string; at: number }, [string]>(
+        "SELECT base,task,at FROM loop_approvals WHERE key=?",
+      ),
+      save: db.query("INSERT OR REPLACE INTO loop_approvals(key,base,task,at) VALUES(?,?,?,?)"),
+      clear: db.query("DELETE FROM loop_approvals WHERE key=?"),
+    };
     this.streak = {
       read: db.query<{ evidence: string; attempts: number; execution: string }, [string]>(
         "SELECT evidence,attempts,execution FROM loop_streaks WHERE subject=?",
@@ -116,8 +144,18 @@ export class LoopCycle {
       t.insights.map((id) => [id, board.etags?.get(id)]),
     );
   }
+  private getApproved(key: string) {
+    return this.approvals.read.get(key);
+  }
+  private setApproved(key: string, value: { base: string; task: string; at: number }) {
+    this.approvals.save.run(key, value.base, value.task, value.at);
+  }
+  private deleteApproved(key: string) {
+    this.approvals.clear.run(key);
+  }
   admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
-    const value = this.approved.get(repo + "/" + num + "/" + sha);
+    const key = repo + "/" + num + "/" + sha;
+    const value = this.getApproved(key);
     if (!value || Date.now() - value.at >= 900000 || (base && base !== value.base)) return false;
     const matches = board.tasks.filter((t) => t.pr === num);
     return (
@@ -184,25 +222,52 @@ export class LoopCycle {
         (job && rows.get(job.pr)?.sha === job.sha ? job.created : 0)
       );
     };
-    const priority = (t: LoopTask) => Number(pending.has(t.id));
+    // Give a verified PC response a chance before it expires. inspect()
+    // still checks the live base, approval and jobs before any merge.
+    const ready = freshChecks(this.db, repo);
+    const priority = (t: LoopTask) =>
+      t.pr && ready.has(t.pr) && ready.get(t.pr) === rows.get(t.pr)?.sha
+        ? 2
+        : Number(pending.has(t.id));
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;
     let direct = false;
     let reviewed = 0;
     // Renew stale approvals at the pace of integration. New evidence and
     // collection of existing sessions still have all the parallel slots.
-    let refreshAvailable = !history.some(
-      (b) =>
-        b.repo === repo &&
-        ["awaiting", "checking", "merging", "closing", "retryQueued", "requeued"].includes(b.state),
-    );
-    const claimRefresh = () => {
+    let refreshAvailable = !history.some((b) => {
+      if (b.repo !== repo) return false;
+      if (b.state !== "retryQueued")
+        return ["awaiting", "checking", "merging", "closing", "requeued"].includes(b.state);
+      // An original retry awaiting Loop admission leaves the project free
+      // for independent approved PRs, which may need a fresh base review.
+      if (b.direct && !b.manual && b.pr && b.head && board.tasks.some((t) => t.pr === b.pr))
+        return this.admitted(board, repo, b.pr, b.head, b.base_sha);
+      return true;
+    });
+    const refreshGroup: ReviewInput[] = [];
+    let refreshBase: string | undefined;
+    const claimRefresh = (base: string, item: ReviewInput, isolated: boolean) => {
       if (!refreshAvailable) return false;
-      refreshAvailable = false;
+      if (refreshBase === undefined) {
+        if (this.effects.pendingRefresh(repo, base)) return false;
+        refreshBase = base;
+      }
+      const size = this.config.batches.includes(repo) ? (this.config.batchSize?.() ?? 1) : 1;
+      const single =
+        isolated || item.conflict || item.incomplete || inspectionOnly(item) || largeChange(item);
+      if (
+        base !== refreshBase ||
+        refreshGroup.length >= size ||
+        (refreshGroup.length && (single || batchExclusion(refreshGroup, item)))
+      )
+        return false;
+      refreshGroup.push(item);
+      if (single || refreshGroup.length >= size) refreshAvailable = false;
       return true;
     };
     const holdReview = (t: LoopTask, row: Row, reason: string) => {
-      this.approved.delete(repo + "/" + row.num + "/" + row.sha);
+      this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
       this.holds.set(repo + "/" + t.id, { sha: row.sha, reason });
       pending.delete(t.id);
       waiting(t, reason);
@@ -225,15 +290,37 @@ export class LoopCycle {
         waiting(t, "Falta confirmar el PR a develop.");
         continue;
       }
-      if (
-        !terminal.has(t.state) &&
-        stopped(t) &&
-        this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state !== "retry"
-      ) {
-        waiting(t, "Detención solicitada sin confirmar. Se conserva el turno.");
-        continue;
+      if (!terminal.has(t.state) && stopped(t)) {
+        const stopState = this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state;
+        if (stopState !== "retry") {
+          waiting(
+            t,
+            stopState === "refused"
+              ? refused
+              : "Detención solicitada sin confirmar. Se conserva el turno.",
+          );
+          continue;
+        }
       }
+      const subject = board.workspace + "/" + t.id;
+      const stalled =
+        subscription &&
+        !t.pr &&
+        t.assessment &&
+        !t.remoteArchived &&
+        t.insights.length &&
+        t.insights.every((k) => active.has(k)) &&
+        t.goals.length &&
+        !stopped(t) &&
+        !this.effects.latest(repo, "fix", subject) &&
+        ((t.state === "ACTIVE" && t.updated > 0 && Date.now() - t.updated >= 86400000) ||
+          (t.state === "FAILED" &&
+            (!this.budget.usage().remaining || this.effects.latest(repo, "progress", subject)) &&
+            !["sent", "unknown"].includes(
+              this.effects.latest(repo, "review", subject)?.state ?? "",
+            )));
       if (
+        !stalled &&
         !terminal.has(t.state) &&
         !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state) &&
         (!t.insights.length || isLive(t))
@@ -264,12 +351,37 @@ export class LoopCycle {
           this.config.resume &&
           usesReviewRoutine(repo, this.config.env ?? {}) &&
           autonomousHold(reservation, row.num) &&
-          this.config.currentHold?.(reservation) &&
+          (reservation.items.length === 1 ||
+            reservation.items.some((i) => i.pr === row.num && i.head_sha === row.sha)) &&
+          this.config.currentHold?.(
+            reservation,
+            reservation.items.length > 1 ? row.num : undefined,
+          ) &&
           history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id ===
             reservation.id
             ? reservation
             : undefined;
-        const eligible = () => current() && (!idle || this.config.currentHold?.(idle) === true);
+        const queuedRecovery =
+          row?.state === "OPEN" &&
+          t.state === "COMPLETED" &&
+          this.config.batches.includes(repo) &&
+          reservation?.state === "recovering" &&
+          !reservation.manual &&
+          (!batch || batch.id === reservation.id) &&
+          reservation.recovery?.some(
+            (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
+          ) &&
+          this.config.currentHold?.(reservation, row.num)
+            ? reservation
+            : undefined;
+        const held = idle ?? queuedRecovery;
+        const eligible = () =>
+          current() &&
+          (!held ||
+            this.config.currentHold?.(
+              held,
+              queuedRecovery || held.items.length > 1 ? row?.num : undefined,
+            ) === true);
         // A queued CI reconstruction still needs current Loop admission.
         // The existing attempt retains exclusive control of writes.
         const retry =
@@ -285,7 +397,9 @@ export class LoopCycle {
           !idle &&
           !closing &&
           !retry &&
-          ((reservation?.state === "observing" && row?.state === "OPEN") ||
+          !queuedRecovery &&
+          (((reservation?.state === "observing" || reservation?.state === "recovering") &&
+            row?.state === "OPEN") ||
             (batch &&
               (!["hold", "discarded", "superseded"].includes(batch.state) ||
                 batch.recovery?.some(
@@ -318,9 +432,14 @@ export class LoopCycle {
           return (
             current() &&
             sameTaskSnapshot(live, t) &&
+            (!live.remoteArchived || t.remoteArchived === true) &&
             (!live.insights.length || live.insights.every((k) => t.insights.includes(k)))
           );
         };
+        if (stalled) {
+          waiting(t, await this.followUp(ctx, t, verified));
+          continue;
+        }
         if (closing) {
           waiting(t, await this.retire(ctx, t, verified));
           continue;
@@ -337,18 +456,33 @@ export class LoopCycle {
           continue;
         }
         // Older workers could supersede an integration before creating
-        // its successor. The planner cannot consume approvals for that job.
-        if (
+        // its successor. Only allow a verified return to ordinary planning.
+        const stranded =
           row?.state === "OPEN" &&
           batch?.state === "superseded" &&
           batch.pr &&
           !batch.recovery?.length &&
           (!t.insights.length || isLive(t))
+            ? batch
+            : undefined;
+        if (
+          stranded &&
+          row &&
+          (!this.config.resumeStranded ||
+            !subscription ||
+            !this.config.batches.includes(repo) ||
+            t.state !== "COMPLETED" ||
+            reservation ||
+            stranded.manual ||
+            stranded.direct ||
+            stranded.reviewVerdict !== "ok" ||
+            history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id !==
+              stranded.id)
         ) {
           holdReview(
             t,
             row,
-            "Falta confirmar el reemplazo de la integración #" + batch.pr + " para este commit.",
+            "Falta confirmar el reemplazo de la integración #" + stranded.pr + " para este commit.",
           );
           continue;
         }
@@ -407,14 +541,14 @@ export class LoopCycle {
           }
           if (!eligible()) return;
         }
-        if (row) this.approved.delete(repo + "/" + row.num + "/" + row.sha);
+        if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
         const result = await this.review.inspect(
           repo,
           board,
           t,
           row,
-          batch?.reviewVerdict === "blocked" || t.state !== "COMPLETED",
+          batch?.reviewVerdict === "blocked",
           eligible,
           verified,
           {
@@ -424,7 +558,11 @@ export class LoopCycle {
             priorRegression:
               row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
             claimRefresh,
-            retryBase: retry?.base_sha,
+            admissionOnly: retry
+              ? { base: retry.base_sha }
+              : queuedRecovery || stranded
+                ? {}
+                : undefined,
           },
         );
         if (!eligible()) return;
@@ -437,11 +575,19 @@ export class LoopCycle {
         else if (!result.queued && row && result.action === "hold" && subscription)
           this.holds.set(reviewKey, { sha: row.sha, reason: result.note });
         if (result.action === "handoff" && row && result.base) {
+          if (
+            stranded &&
+            !(await this.config.resumeStranded?.(stranded, row.num, row.sha, result.base, eligible))
+          ) {
+            waiting(t, "Falta confirmar el reemplazo de la integración.");
+            continue;
+          }
+          if (!eligible()) return;
           if (idle && !this.config.resume?.(idle, row.num, row.sha)) {
             waiting(t, syncing);
             continue;
           }
-          this.approved.set(repo + "/" + row.num + "/" + row.sha, {
+          this.setApproved(repo + "/" + row.num + "/" + row.sha, {
             base: result.base,
             task: this.association(board, t),
             at: Date.now(),
@@ -451,7 +597,22 @@ export class LoopCycle {
           waiting(t, await this.finish(ctx, t, true));
           continue;
         }
-        if (result.action === "repair") {
+        if (result.action === "clarify" && row) {
+          if (stopped(t) || !eligible()) {
+            waiting(t, syncing);
+            continue;
+          }
+          const receipt = await this.effects.once(repo, "repair-followup", subject, "once", () =>
+            this.api.message(repo, board, t.id, result.note),
+          );
+          holdReview(
+            t,
+            row,
+            deliveryNote(receipt.state, "Aclaración enviada. Esperando otro commit."),
+          );
+          continue;
+        }
+        if (result.action === "repair" || result.action === "resume") {
           // inspect already metered this verdict. A repair message to
           // Stitch does not require a second direct model request.
           if ((!result.verified && !(await verified())) || !eligible()) {
@@ -461,10 +622,12 @@ export class LoopCycle {
           const subject = board.workspace + "/" + t.id;
           const receipt = await this.effects.once(
             repo,
-            "fix",
+            result.action === "resume" ? "ci-completion" : "fix",
             subject,
             row ? fingerprint(row.num, row.sha) : result.revision!,
             () => {
+              if (result.action === "resume")
+                return this.api.message(repo, board, t.id, result.note);
               // Record the requirement before the send. A lost response
               // must neither replay the repair nor waive the next check.
               if (row && result.regression)
@@ -484,12 +647,14 @@ export class LoopCycle {
               );
             },
           );
-          const note =
-            receipt.state !== "sent"
-              ? unknown
+          const note = deliveryNote(
+            receipt.state,
+            result.action === "resume"
+              ? "Se pidió a Stitch que confirme la finalización tras verificar el CI."
               : result.regression
                 ? "Se solicitó una corrección con control de regresión."
-                : "Corrección solicitada. Esperando otro commit.";
+                : "Corrección solicitada. Esperando otro commit.",
+          );
           if (row) this.holds.set(reviewKey, { sha: row.sha, reason: note });
           waiting(t, note);
         } else if (result.action === "obsolete") {
@@ -499,10 +664,18 @@ export class LoopCycle {
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
       }
     }
+    const toAssess: Array<{ goal: Goal; issue: string }> = [];
+    const toRegenerate: Goal[] = [];
+    // The remote waiting list can lag behind a locally reserved task.
+    const reservedInsights = new Set(tasks.flatMap((t) => t.insights));
+    const waitingInsights = board.waiting?.filter(
+      (i) => !reservedInsights.has(i.id) && board.etags?.get(i.id),
+    );
     for (const g of board.goals) {
       if (!current()) return;
       try {
         const status = statuses.get(g.id);
+        const issues = waitingInsights?.filter((i) => i.goals.includes(g.id)) ?? [];
         if (status || g.health === 3 || !noWork(board, g.id))
           this.streak.clear.run(board.workspace + "/" + g.id);
         if (g.blocked) {
@@ -514,7 +687,7 @@ export class LoopCycle {
         } else if (!accepting(g)) {
           g.progress = "Stitch está analizando el objetivo.";
           g.progressTone = "info";
-        } else if (status) {
+        } else if (status && !issues.length) {
           g.progress = status;
           g.progressTone = "info";
         } else if (!this.canSelect(repo)) {
@@ -522,27 +695,71 @@ export class LoopCycle {
           g.progress = routine ? "Configuración de la rutina de Claude incompleta." : credits;
           g.progressTone = routine ? "error" : "info";
         } else if (!noWork(board, g.id)) {
-          const issues = board.waiting?.filter((i) => i.goals.includes(g.id)) ?? [];
-          const issue =
-            issues.find(
-              (i) =>
-                !this.effects.receipt(
-                  repo,
-                  "assess",
-                  board.workspace + "/" + i.id,
-                  board.etags?.get(i.id) ?? "",
-                ),
-            ) ?? issues[0];
-          g.progress = issue ? await this.assess(ctx, g, issue.id) : "Evaluando sugerencias.";
-          g.progressTone = "info";
+          let progress = "Evaluando sugerencias.";
+          let progressTone: Goal["progressTone"] = "info";
+          const issue = issues.find((i) => {
+            const prior = this.effects.receipt(
+              repo,
+              "assess",
+              board.workspace + "/" + i.id,
+              board.etags?.get(i.id) ?? "",
+            );
+            if (!prior) return true;
+            if (prior.state === "refused") {
+              if (progress !== unknown) {
+                progress = refused;
+                progressTone = "error";
+              }
+              return false;
+            }
+            if (prior.state === "unknown") {
+              progress = unknown;
+              progressTone = "info";
+            } else if (progress !== unknown && progress !== refused) {
+              progress = "Esperando soluciones de Stitch.";
+            }
+            return prior.state === "retry" && Date.now() >= nextRetryAt(prior);
+          });
+          if (issue) {
+            toAssess.push({ goal: g, issue: issue.id });
+          } else {
+            g.progress = progress;
+            g.progressTone = progressTone;
+          }
         } else {
-          g.progress = await this.regenerate(ctx, g);
-          g.progressTone = "info";
+          toRegenerate.push(g);
         }
       } catch {
-        g.progress = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
+        g.progress = goalError;
         g.progressTone = "error";
       }
+    }
+    let workspaceCheck: Promise<boolean> | undefined;
+    const workspaceOk = async () => {
+      if (!current() || board.readOnly) return false;
+      workspaceCheck ??= this.workspace(ctx);
+      return (await workspaceCheck) && current();
+    };
+    if (toAssess.length && current()) {
+      await mapWithConcurrency(
+        toAssess,
+        GOAL_CONCURRENCY,
+        async ({ goal, issue }) => {
+          if (!current()) return;
+          try {
+            const note = await this.assess(ctx, goal, issue, workspaceOk);
+            goal.progress = note;
+            goal.progressTone = note === refused ? "error" : "info";
+          } catch {
+            goal.progress = goalError;
+            goal.progressTone = "error";
+          }
+        },
+        () => !current(),
+      );
+    }
+    if (toRegenerate.length && current()) {
+      await this.regenerateGoals(ctx, toRegenerate);
     }
   }
 
@@ -555,17 +772,60 @@ export class LoopCycle {
     );
   }
 
-  private async stop({ repo, board }: Context, t: LoopTask, verified: () => Promise<boolean>) {
-    if (!(await verified())) return syncing;
-    await this.effects.once(repo, "stop", board.workspace + "/" + t.id, "stop", () =>
+  private async followUp(
+    { repo, board, current }: Context,
+    t: LoopTask,
+    verified: () => Promise<boolean>,
+  ) {
+    const key = board.workspace + "/" + t.id;
+    const sent = "Se pidió una actualización en la tarea original.";
+    const prior = this.effects.latest(repo, "progress", key);
+    if (prior && prior.state !== "retry") return deliveryNote(prior.state, sent);
+    if (
+      board.tasks.some(
+        (other) =>
+          other.id !== t.id &&
+          !other.remoteArchived &&
+          other.insights.some((id) => t.insights.includes(id)),
+      )
+    )
+      return syncing;
+    for (const id of t.goals) {
+      const g = board.goals.find((goal) => goal.id === id);
+      if (!current() || !g || !accepting(g)) return syncing;
+      const fresh = await this.api.readGoal(repo, board, id);
+      if (!accepting(fresh) || fresh.updated !== g.updated) return syncing;
+    }
+    if (!current() || !(await verified()) || !current()) return syncing;
+    const receipt = await this.effects.once(repo, "progress", key, "once", () =>
       this.api.message(
         repo,
         board,
         t.id,
-        "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
+        "Actualizá el estado de esta tarea. Si sigue pendiente y es seguro, retomá únicamente el trabajo original en la misma rama. Si ya existe un PR, vinculalo. Indicá cualquier bloqueo. No dupliques tareas ni PRs, no omitas controles ni integres cambios.",
       ),
     );
-    return "Detención solicitada sin confirmar. Se conserva el turno.";
+    return deliveryNote(receipt.state, sent);
+  }
+
+  private async stop({ repo, board }: Context, t: LoopTask, verified: () => Promise<boolean>) {
+    if (!(await verified())) return syncing;
+    const receipt = await this.effects.once(
+      repo,
+      "stop",
+      board.workspace + "/" + t.id,
+      "stop",
+      () =>
+        this.api.message(
+          repo,
+          board,
+          t.id,
+          "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
+        ),
+    );
+    return receipt.state === "refused"
+      ? refused
+      : "Detención solicitada sin confirmar. Se conserva el turno.";
   }
 
   private retire(ctx: Context, t: LoopTask, verified: () => Promise<boolean>) {
@@ -613,7 +873,7 @@ export class LoopCycle {
         "archive",
         () => this.api.archiveTask(repo, board, t.id),
       );
-      if (result.state !== "sent") return unknown;
+      if (result.state !== "sent") return result.state === "refused" ? refused : unknown;
       etags = await Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key)));
     }
     // Never resolve a shared issue based on one of several owners.
@@ -636,92 +896,214 @@ export class LoopCycle {
               )
             : this.api.dismiss(repo, board, key, "Trabajo descartado sin integrar."),
       );
-      if (receipt.state !== "sent") return unknown;
+      if (receipt.state !== "sent") return receipt.state === "refused" ? refused : unknown;
     }
 
     return syncing;
   }
 
-  private async assess(ctx: Context, g: Goal, key: string) {
+  private async assess(
+    ctx: Context,
+    g: Goal,
+    key: string,
+    workspaceOk: () => Promise<boolean> = () => this.workspace(ctx),
+  ) {
     const { repo, board, current } = ctx;
-    if (!(await this.workspace(ctx))) return syncing;
-    const fresh = await this.api.readGoal(repo, board, g.id);
-    if (!current() || !accepting(fresh) || fresh.updated !== g.updated) return syncing;
-    const etag = await this.activeInsightEtag(ctx, key);
-    if (!current() || !etag || !this.canSelect(repo)) return syncing;
-    const receipt = await this.effects.once(repo, "assess", board.workspace + "/" + key, etag, () =>
-      this.api.assess(repo, board, key),
-    );
-    return receipt.state === "sent" ? "Esperando soluciones de Stitch." : unknown;
-  }
-
-  private async regenerate(ctx: Context, g: Goal) {
-    const { repo, board, current } = ctx;
-    const subject = board.workspace + "/" + g.id;
-    const prior = this.effects.latest(repo, "generate", subject);
-    const generation = await this.api.generation(repo, board, g.id);
-    if (generation?.state === "PROCESSING") return "Análisis en curso.";
-    if (prior?.state === "unknown" && !generation) return unknown;
-    if (prior?.state === "sent" && !generation) return syncing;
-    // A generation already requested against this exact execution cannot
-    // advance until Stitch reports a different execution. Avoid another full
-    // inventory read on every poll while the request is still outstanding.
-    if (generation) {
-      const pending = this.effects.receipt(repo, "generate", subject, generation.executionId);
-      if (pending?.state === "unknown") return unknown;
-      if (pending?.state === "sent") return syncing;
-    }
-    const evidence = fingerprint(
-      g.health,
-      board.tasks
-        .filter((t) => t.goals.includes(g.id))
-        .map((t) => t.id)
-        .sort(),
-    );
-    const streak = this.streak.read.get(subject);
-    const attempts = streak?.evidence === evidence ? streak.attempts : 0;
-    if (prior && attempts && Date.now() - prior.created < delay(attempts))
-      return "Esperando el próximo análisis.";
-    if (!(await this.workspace(ctx))) return syncing;
-    // Close the read/write gap with a new, complete inventory. An insight
-    // or task can appear while another repository is being reviewed.
-    const next = await this.api.read(repo);
-    const goal = next.goals.find((v) => v.id === g.id);
+    if (!current() || board.readOnly) return syncing;
+    const [ok, fresh, etag] = await Promise.all([
+      workspaceOk(),
+      this.api.readGoal(repo, board, g.id),
+      this.activeInsightEtag(ctx, key),
+    ]);
     if (
+      !ok ||
       !current() ||
-      next.workspace !== board.workspace ||
-      next.readOnly ||
-      !goal ||
-      !accepting(goal) ||
-      goal.updated !== g.updated ||
-      !noWork(next, g.id) ||
-      next.tasks.some(
-        (t) =>
-          t.goals.includes(g.id) &&
-          (!terminal.has(t.state) ||
-            !board.tasks.some(
-              (old) => old.id === t.id && old.updated === t.updated && t.pr === old.pr,
-            )),
-      )
-    )
-      return syncing;
-    const latest = await this.api.generation(repo, next, g.id);
-    if (
-      !current() ||
-      generation?.executionId !== latest?.executionId ||
-      latest?.state === "PROCESSING" ||
+      !accepting(fresh) ||
+      fresh.updated !== g.updated ||
+      !etag ||
       !this.canSelect(repo)
     )
       return syncing;
-    const receipt = await this.effects.once(
-      repo,
-      "generate",
-      subject,
-      latest?.executionId ?? "initial",
-      () => this.api.generate(repo, next, g.id),
+    const receipt = await this.effects.once(repo, "assess", board.workspace + "/" + key, etag, () =>
+      this.api.assess(repo, board, key),
     );
-    if (receipt.state === "sent" && receipt.result && streak?.execution !== receipt.result)
-      this.streak.save.run(subject, evidence, attempts + 1, receipt.result);
-    return receipt.state === "sent" ? "Nuevo análisis solicitado." : unknown;
+    return deliveryNote(receipt.state, "Esperando soluciones de Stitch.");
+  }
+
+  private async regenerateGoals(ctx: Context, goals: Goal[]) {
+    const { repo, board, current } = ctx;
+    type Candidate = {
+      goal: Goal;
+      subject: string;
+      generation: Generation | undefined;
+      evidence: string;
+      streak: { evidence: string; attempts: number; execution: string } | null;
+      attempts: number;
+    };
+    const checked = await mapWithConcurrency(
+      goals,
+      GOAL_CONCURRENCY,
+      async (g): Promise<Candidate | undefined> => {
+        if (!current()) return undefined;
+        try {
+          const subject = board.workspace + "/" + g.id;
+          const prior = this.effects.latest(repo, "generate", subject);
+          const generation = await this.api.generation(repo, board, g.id);
+          if (!current()) return undefined;
+          if (generation?.state === "PROCESSING") {
+            g.progress = "Análisis en curso.";
+            g.progressTone = "info";
+            return undefined;
+          }
+          if (prior?.state === "refused" && !generation) {
+            g.progress = refused;
+            g.progressTone = "error";
+            return undefined;
+          }
+          if (prior?.state === "unknown" && !generation) {
+            g.progress = unknown;
+            g.progressTone = "info";
+            return undefined;
+          }
+          if (prior?.state === "sent" && !generation) {
+            g.progress = syncing;
+            g.progressTone = "info";
+            return undefined;
+          }
+          // A generation already requested against this exact execution cannot
+          // advance until Stitch reports a different execution. Avoid another full
+          // inventory read on every poll while the request is still outstanding.
+          if (generation) {
+            const pending = this.effects.receipt(repo, "generate", subject, generation.executionId);
+            if (pending?.state === "refused") {
+              g.progress = refused;
+              g.progressTone = "error";
+              return undefined;
+            }
+            if (pending?.state === "unknown") {
+              g.progress = unknown;
+              g.progressTone = "info";
+              return undefined;
+            }
+            if (pending?.state === "sent") {
+              g.progress = syncing;
+              g.progressTone = "info";
+              return undefined;
+            }
+          }
+          const evidence = fingerprint(
+            g.health,
+            board.tasks
+              .filter((t) => t.goals.includes(g.id))
+              .map((t) => t.id)
+              .sort(),
+          );
+          const streak = this.streak.read.get(subject);
+          const attempts = streak?.evidence === evidence ? streak.attempts : 0;
+          if (prior && attempts && Date.now() - prior.created < delay(attempts)) {
+            g.progress = "Esperando el próximo análisis.";
+            g.progressTone = "info";
+            return undefined;
+          }
+          return { goal: g, subject, generation, evidence, streak, attempts };
+        } catch {
+          g.progress = goalError;
+          g.progressTone = "error";
+          return undefined;
+        }
+      },
+      () => !current(),
+    );
+    const candidates = checked.filter((c): c is Candidate => !!c);
+    if (!candidates.length || !current()) return;
+    if (board.readOnly) {
+      for (const c of candidates) {
+        c.goal.progress = syncing;
+        c.goal.progressTone = "info";
+      }
+      return;
+    }
+    // Close the read/write gap with one shared, complete inventory for all
+    // eligible idle goals. StitchLoops.read(repo) already verifies the workspace.
+    let next: Board;
+    try {
+      next = await this.api.read(repo);
+    } catch {
+      for (const c of candidates) {
+        c.goal.progress = goalError;
+        c.goal.progressTone = "error";
+      }
+      return;
+    }
+    if (!current()) return;
+    const ready: Candidate[] = [];
+    for (const c of candidates) {
+      if (!current()) return;
+      const g = c.goal;
+      const goal = next.goals.find((v) => v.id === g.id);
+      if (
+        next.workspace !== board.workspace ||
+        next.readOnly ||
+        !goal ||
+        !accepting(goal) ||
+        goal.updated !== g.updated ||
+        !noWork(next, g.id) ||
+        next.tasks.some(
+          (t) =>
+            t.goals.includes(g.id) &&
+            (!terminal.has(t.state) ||
+              !board.tasks.some(
+                (old) => old.id === t.id && old.updated === t.updated && t.pr === old.pr,
+              )),
+        ) ||
+        !this.canSelect(repo)
+      ) {
+        g.progress = syncing;
+        g.progressTone = "info";
+        continue;
+      }
+      ready.push(c);
+    }
+    if (!ready.length || !current()) return;
+    await mapWithConcurrency(
+      ready,
+      GOAL_CONCURRENCY,
+      async ({ goal: g, subject, generation, evidence, streak, attempts }) => {
+        if (!current()) return;
+        if (!this.canSelect(repo)) {
+          g.progress = syncing;
+          g.progressTone = "info";
+          return;
+        }
+        try {
+          const latest = await this.api.generation(repo, next, g.id);
+          if (!current()) return;
+          if (
+            generation?.executionId !== latest?.executionId ||
+            latest?.state === "PROCESSING" ||
+            !this.canSelect(repo)
+          ) {
+            g.progress = syncing;
+            g.progressTone = "info";
+            return;
+          }
+          const receipt = await this.effects.once(
+            repo,
+            "generate",
+            subject,
+            latest?.executionId ?? "initial",
+            () => this.api.generate(repo, next, g.id),
+          );
+          if (receipt.state === "sent" && receipt.result && streak?.execution !== receipt.result)
+            this.streak.save.run(subject, evidence, attempts + 1, receipt.result);
+          g.progress = deliveryNote(receipt.state, "Nuevo análisis solicitado.");
+          g.progressTone = receipt.state === "refused" ? "error" : "info";
+        } catch {
+          g.progress = goalError;
+          g.progressTone = "error";
+        }
+      },
+      () => !current(),
+    );
   }
 }

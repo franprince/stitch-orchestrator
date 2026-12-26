@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { blobHash } from "./equivalence";
 import { type ReviewCall, reviewMode, reviewPR } from "./primary-review";
 import { claudeResult, reviewer } from "./review-cli";
 import { fromGitHub, route, type Source } from "./review-patch";
@@ -203,5 +204,113 @@ test("unstructured, mismatched and malformed decisions fail closed", async () =>
     await expect(
       reviewPR(code, async (model) => ({ model, durationMs: 1, review })),
     ).rejects.toThrow();
+  }
+});
+
+test("pinned trees cover capped target comparisons or one omitted concurrent text patch", async () => {
+  const fork = "c".repeat(40);
+  const file = code.files[0];
+  for (const mode of [
+    "same",
+    "changed",
+    "truncated",
+    "duplicate",
+    "mode",
+    "missing",
+    "corrupt",
+    "totals",
+    "screened",
+    "source",
+    "wrongTree",
+    "binary",
+    "oversize",
+    "renamed",
+  ]) {
+    const capped = [
+      "same",
+      "changed",
+      "truncated",
+      "duplicate",
+      "mode",
+      "source",
+      "wrongTree",
+    ].includes(mode);
+    const before = Buffer.from("return 1\n");
+    const after =
+      mode === "binary"
+        ? Buffer.from([0, 3])
+        : Buffer.from(
+            mode === "screened" ? 'token = "ghp_' + "z".repeat(40) + '"\n' : "return 3\n",
+          );
+    const a = blobHash(before),
+      z = blobHash(after);
+    const cap = Array.from({ length: 300 }, (_, n) => ({
+      ...file,
+      filename: "src/other" + n + ".ts",
+    }));
+    const api = async (path: string) => {
+      const onBase = path.includes(base);
+      if (path.startsWith("compare/")) {
+        const first = path.includes(head);
+        return {
+          base_commit: { sha: first ? base : fork },
+          merge_base_commit: { sha: fork },
+          files: first
+            ? mode === "source"
+              ? cap
+              : [file]
+            : capped
+              ? cap
+              : [
+                  {
+                    ...file,
+                    patch: undefined,
+                    sha: z,
+                    additions: mode === "totals" ? 2 : 1,
+                    previous_filename: mode === "renamed" ? "other.ts" : undefined,
+                  },
+                ],
+        };
+      }
+      if (path.startsWith("git/commits/"))
+        return {
+          sha: onBase ? base : fork,
+          tree: { sha: onBase ? "d".repeat(40) : "e".repeat(40) },
+        };
+      if (path.startsWith("git/trees/")) {
+        const target = path.includes("d".repeat(40));
+        const changed = target && (!capped || mode === "changed");
+        const entry = {
+          path: file.filename,
+          type: "blob",
+          mode: mode === "mode" && target ? "120000" : "100644",
+          sha: changed ? z : a,
+          size: mode === "oversize" ? 300001 : changed ? after.length : before.length,
+        };
+        return {
+          truncated: mode === "truncated",
+          sha: mode === "wrongTree" ? head : path.split("/")[2].split("?")[0],
+          tree: mode === "duplicate" ? [entry, entry] : [entry],
+        };
+      }
+      if (path.startsWith("git/blobs/")) {
+        const raw = path.endsWith(a) ? before : after;
+        return {
+          encoding: "base64",
+          size: raw.length,
+          sha: path.split("/")[2],
+          content: (mode === "corrupt" ? Buffer.from("bad data\n") : raw).toString("base64"),
+        };
+      }
+      throw Error(path);
+    };
+    const check = async () => {
+      const source = await fromGitHub(api, code.repo, base, code.item);
+      route(source);
+      return source.concurrent;
+    };
+    if (mode === "same") expect(await check()).toEqual([]);
+    else if (mode === "missing") expect((await check())[0].patch).toContain("-return 1\n+return 3");
+    else await expect(check()).rejects.toThrow();
   }
 });

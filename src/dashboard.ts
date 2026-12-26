@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
+import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
 import { ConflictFixes } from "./conflict-fixes";
 import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
 import {
@@ -18,11 +19,13 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { dependencyStatus } from "./dependabot";
 import { directDeployments } from "./deployments";
 import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
+import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
@@ -33,6 +36,7 @@ import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
 import type { OnboardingStatus } from "./reasons";
+import type { Release } from "./release-recovery";
 import { publishing, type Releases } from "./releases";
 import { oid } from "./review-patch";
 import { preliminaryWith } from "./review-report";
@@ -44,8 +48,53 @@ import {
 } from "./review-requests";
 import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "./worker";
 
-const origin = "https://stitch.franprince.dev";
+const origin = DASHBOARD_ORIGIN;
 const random = () => randomBytes(32).toString("hex");
+
+export type DashboardRelease = Pick<
+  Release,
+  | "repo"
+  | "version"
+  | "state"
+  | "start"
+  | "main"
+  | "sha"
+  | "pr"
+  | "merge"
+  | "message"
+  | "ciUrl"
+  | "reason"
+  | "sourceVersion"
+  | "refreshed"
+  | "blocker"
+  | "onlyPR"
+  | "failures"
+  | "retryAt"
+  | "lastError"
+>;
+
+export function dashboardRelease(x: Release): DashboardRelease {
+  return {
+    repo: x.repo,
+    version: x.version,
+    state: x.state,
+    start: x.start,
+    ...(x.main !== undefined ? { main: x.main } : {}),
+    ...(x.sha !== undefined ? { sha: x.sha } : {}),
+    ...(x.pr !== undefined ? { pr: x.pr } : {}),
+    ...(x.merge !== undefined ? { merge: x.merge } : {}),
+    ...(x.message !== undefined ? { message: x.message } : {}),
+    ...(x.ciUrl !== undefined ? { ciUrl: x.ciUrl } : {}),
+    ...(x.reason !== undefined ? { reason: x.reason } : {}),
+    ...(x.sourceVersion !== undefined ? { sourceVersion: x.sourceVersion } : {}),
+    ...(x.refreshed !== undefined ? { refreshed: x.refreshed } : {}),
+    ...(x.blocker !== undefined ? { blocker: x.blocker } : {}),
+    ...(x.onlyPR !== undefined ? { onlyPR: x.onlyPR } : {}),
+    ...(x.failures !== undefined ? { failures: x.failures } : {}),
+    ...(x.retryAt !== undefined ? { retryAt: x.retryAt } : {}),
+    ...(x.lastError !== undefined ? { lastError: x.lastError } : {}),
+  };
+}
 
 function weakEtag(...parts: string[]) {
   const hash = createHash("sha256");
@@ -105,6 +154,10 @@ function actionResponse(
   return Response.json({ ...body, csrf: session.csrf }, { headers });
 }
 
+export interface DashboardOptions {
+  bindWorker?: boolean;
+}
+
 export class Dashboard {
   sessions = new Map<string, Session>();
   lastTick = 0;
@@ -140,75 +193,15 @@ export class Dashboard {
     public publish: Repo[],
     public login: GitHubLogin,
     public batchRepos: Repo[] = repos,
+    options: DashboardOptions = {},
   ) {
     this.metrics = new Metrics(worker.q.db);
     this.resolutions = new BlockResolutions(worker, this.metrics);
-    worker.loopTargets = (repo, conflictRepair) => {
-      if (!this.configured || !this.batchRepos.includes(repo) || repo === ownRepo) return [];
-      const linked = this.loops?.automaticPRs(repo);
-      if (!linked?.size) return [];
-      if (conflictRepair && !linked.has(conflictRepair.num)) return [];
-      const open = this.metrics
-        .openPullRows(repo, conflictRepair ? [conflictRepair.num] : linked)
-        .filter(
-          (r) =>
-            linked.has(r.num) &&
-            r.state === "OPEN" &&
-            !r.draft &&
-            r.base === "develop" &&
-            !r.rejected &&
-            // An isolated repair needs the Loop link even when the dashboard
-            // already knows about the conflict. Ordinary reviews still wait.
-            (conflictRepair
-              ? conflictRepair.num === r.num &&
-                conflictRepair.sha === r.sha &&
-                r.reviewDecision !== "CHANGES_REQUESTED" &&
-                this.conflicts.status(r).result === "ready"
-              : !r.conflict) &&
-            r.scope?.status === "ok",
-        );
-      if (!open.length) return [];
-      const history = worker.listForPRs(
-        repo,
-        open.map((r) => r.num),
-      );
-      const active = classify(open, history).filter((r) => !r.integrated);
-      if (!active.length) return [];
-      const needsReassessCheck = active.some((r) => !r.conflict);
-      const historyIndex = needsReassessCheck ? indexHistory(history) : undefined;
-      const controlState = needsReassessCheck ? worker.controls.read() : undefined;
-      const stopped = needsReassessCheck ? worker.controls.stopped(repo) : false;
-      const emptyRequests: ReviewRequestMap = new Map();
-      const resolutionContext =
-        historyIndex && controlState
-          ? {
-              historyIndex,
-              requests: emptyRequests,
-              controls: controlState,
-              isStopped: () => stopped,
-            }
-          : undefined;
-      return active.map((row) => {
-        let loopReassess = false;
-        if (!row.conflict && resolutionContext && !worker.requests.get(row)) {
-          const resolution = this.resolutions.action(history, row, resolutionContext);
-          loopReassess =
-            resolution?.status === "manual" &&
-            resolution.reassess === "manual" &&
-            !resolution.error &&
-            !resolution.astra &&
-            !historyIndex?.byId.get(resolution.batch)?.astra;
-        }
-        return {
-          repo,
-          num: row.num,
-          sha: row.sha,
-          astraBatch: loopReassess ? row.batchId : undefined,
-        };
-      });
-    };
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);
+    if (options.bindWorker !== false) {
+      worker.loopTargets = createLoopTargets(this.loopTargetsDeps());
+    }
     this.dataVersionStmt = worker.q.db.query<{ data_version: number }, []>("PRAGMA data_version");
     this.oldestEligibilityStmt = worker.q.db.query<{ oldest: number | null }, [number]>(
       "SELECT MIN(updated) AS oldest FROM pr_eligibility WHERE updated >= ?",
@@ -216,6 +209,17 @@ export class Dashboard {
     this.totalChangesStmt = worker.q.db.query<{ changes: number }, []>(
       "SELECT total_changes() AS changes",
     );
+  }
+  loopTargetsDeps(): LoopTargetsDeps {
+    return {
+      isConfigured: () => this.configured,
+      acceptsBatches: (repo) => this.batchRepos.includes(repo),
+      automaticPRs: (repo) => this.loops?.automaticPRs(repo),
+      metrics: this.metrics,
+      worker: this.worker,
+      conflicts: this.conflicts,
+      resolutions: this.resolutions,
+    };
   }
   private reviewRows(
     history: Batch[],
@@ -908,7 +912,8 @@ export class Dashboard {
     // A busy project should not hide another project's most recent release.
     const releases = this.releases
       .listRecentPerRepo(this.repos, 12)
-      .sort((a, b) => b.start - a.start);
+      .sort((a, b) => b.start - a.start)
+      .map(dashboardRelease);
     const currentBatches = queryBatches(
       batches,
       rows,
@@ -974,6 +979,7 @@ export class Dashboard {
       ...this.stateVersionInfo(),
       deployments: directDeployments(this.scopes, this.deploymentSource),
       postMerge: this.postMerge.snapshot(this.scopes),
+      dependabot: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos),
     };
   }
   snapshot(csrf: string, state = this.snapshotState()) {
@@ -987,8 +993,11 @@ export class Dashboard {
     }
     return {
       ...base,
+      githubOwner: GITHUB_OWNER,
+      repoSlugs: REPO_SLUGS,
       deployments: state.deployments,
       postMerge: Object.keys(state.postMerge).length ? state.postMerge : undefined,
+      dependabot: state.dependabot,
       apiQuotas: apiQuotas.snapshot(),
       githubRetryAt: githubRetryAt(),
       csrf,
@@ -1106,6 +1115,7 @@ export class Dashboard {
           state.version,
           JSON.stringify(state.deployments ?? null),
           JSON.stringify(state.postMerge),
+          JSON.stringify(state.dependabot),
           String(apiQuotas.revision),
           String(githubRetryAt()),
           session.csrf,

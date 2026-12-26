@@ -1,7 +1,7 @@
-import type { Dashboard } from "./dashboard";
 import { antenna, avatar, rocket } from "./ui/art";
 import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
+import type { DashboardSnapshot } from "./ui/snapshot";
 
 const css =
   uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
@@ -89,6 +89,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     <div class="flex">
       <h2 id="heading" tabindex="-1">Mapa de lotes</h2>
       <button class="quiet" data-help aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
+      <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
       <button id="groups">Lotes</button>
@@ -140,6 +141,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             </select>
           </label>
           <div id="pr-filter">
+            <h3 class="filter-group-title">Pull request</h3>
             <label>Estado del PR
               <select id="state">
                 <option value="">Todos</option><option value="open">Abierto</option>
@@ -166,6 +168,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             </label>
           </div>
           <div id="review-filters">
+            <h3 class="filter-group-title">Revisión</h3>
             <label>Clasificación del PR
               <select id="level">
                 <option value="">Todas</option><option value="simple">Simple</option><option value="standard">Estándar</option>
@@ -199,6 +202,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       </details>
     </div>
   </div>
+  <div id="wait-summary" hidden></div>
   <section id="processing" aria-labelledby="processing-title" hidden>
     <div class="processing-overview">
       <strong id="processing-title">PRs sin integrar</strong>
@@ -263,9 +267,11 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
   <div class="dialog-body">
   <h3>Actividad por proyecto</h3>
-  <p>Cuando el panel se despliega por separado, los lotes siguen en curso durante una actualización de la interfaz. Recargá la página para ver los cambios. La sesión depende del worker.</p>
+  <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker. Para importar una app, elegí un repositorio de esa cuenta. La dirección del perfil por sí sola no identifica un repositorio.</p>
+  <p><strong>Actualizar panel</strong> renueva los datos de los proyectos y los lotes. Para ver cambios en la interfaz, como íconos nuevos, recargá la pestaña del navegador.</p>
+  <p>Con el despliegue automático activo, los cambios exclusivos del panel se publican tras verificar el merge a <code>develop</code>. Si falla el despliegue, se restaura la versión anterior. Los lotes siguen en curso y la sesión depende del worker, que se actualiza manualmente.</p>
   <p>En <strong>Resumen</strong>, elegí un proyecto para ver sus PRs abiertos o un contador para ir a esa cola. La búsqueda, los filtros y la página del mapa solo afectan la lista inferior. <strong>Global</strong> abre los límites compartidos de tareas, lotes y revisiones.</p>
-  <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones de a una por proyecto. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección.</p>
+  <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si GitHub omite datos de <code>develop</code>, el worker puede comprobar archivos idénticos o reconstruir un parche de texto a partir de versiones verificadas. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones compatibles en un mismo grupo por proyecto. Si vence la revisión del lote, puede retomar cada PR por separado. Para cambios protegidos puede pedir una versión acotada. Si Stitch responde sin cambiar el commit y persiste un problema de regresión o de archivos protegidos, puede pedir una sola aclaración por tarea tras 15 minutos. Tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización en esa tarea. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección. Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora). Pausa los sondeos, inicios, políticas y envíos de feedback. Si Stitch limita el descarte de una sugerencia, solo espera esa sugerencia. El plazo se conserva tras un reinicio y la consulta al modelo sigue vigente. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos. Las políticas y el feedback solo se escriben en workspaces configurados o en workspaces importados cuya rama base se confirma como <code>develop</code> antes de cada envío. Las aprobaciones de Loop persisten 15 minutos ante reinicios.</p>
   <p><strong>Post-merge</strong> muestra el resultado de los checks de la rama publicada y dónde se ejecutaron. Abrí el detalle para ver el commit, los jobs en GitHub o en la PC y el intento original. «Sin ejecutar» indica que el job todavía no tuvo un runner o no llegó a arrancar.</p>
   <p>En <strong>Revisión y CI</strong> podés abrir el lote en curso. El CI en la PC libera el turno global y espera resultados para el mismo commit. <strong>Última publicación</strong> abre la release o el estado del despliegue directo en Dokploy.</p>
   <p>El contador <strong>con acciones de lote</strong> reúne PRs de varias colas. Por ejemplo, un PR elegible puede tener conflictos y uno bloqueado puede esperar un reintento automático. Abrí el contador para revisar cuáles admiten acciones.</p>
@@ -286,9 +292,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
     </li>
   </ol>
   <h3>Procesamiento de los PRs</h3>
-  <p>En <strong>Lotes → Por proyecto</strong>, los turnos son globales aunque filtres el mapa. Si todos los PRs elegibles pertenecen a proyectos con un lote activo, los demás turnos quedan libres. Abrí el lote para ver su progreso o tocá el número de elegibles para ver qué espera cada PR.</p>
+  <p>En <strong>Resumen</strong>, los turnos son globales aunque filtres el mapa. Si todos los PRs elegibles pertenecen a proyectos con un lote activo, los demás turnos quedan libres. El resumen de esperas sobre el mapa explica qué esperan los PRs elegibles; abrí un lote o tocá el número de elegibles en el tablero para ver el detalle.</p>
   <p>En proyectos privados con verificaciones compatibles, buscá <strong>Stitch post-merge</strong> en el commit de GitHub para ver el resultado del respaldo después del merge. Asaichi muestra su verificación en Releases.</p>
-  <p>En los PRs de Loops con <strong>Stitch verify</strong>, GitHub puede mostrar un rechazo de facturación junto al reintento aprobado. La PC comprueba ambos jobs y los demás checks. Si cambia <code>develop</code>, se vuelve a pedir CI.</p>
+  <p>En los PRs de Loops con <strong>Stitch verify</strong>, GitHub puede mostrar un rechazo de facturación junto al reintento aprobado. La PC comprueba ambos jobs y los demás checks. Si cambia <code>develop</code>, se vuelve a pedir CI. Si el PR aprobado es anterior a la instalación de ese workflow, el worker puede actualizar la rama y pedir otra revisión. Ante un fallo de facturación, Stitch debe confirmar que la tarea terminó antes del merge.</p>
+  <p>Tras corregir un defecto de Loop, el PR necesita un control de regresión nuevo o reforzado. En pruebas de Python, el worker también reconoce elementos nuevos de conjuntos <code>EXPECTED_*</code> usados en aserciones de igualdad y llamadas dentro de <code>pytest.raises</code>. La revisión debe confirmar que el control cubre el defecto.</p>
   <p>El CI de respaldo en la PC libera el turno. Para un PR original, el proyecto espera el resultado hasta dos horas desde el pedido de CI, sin contar las pausas. La hora indicada marca el límite de esa espera. Antes de iniciar el siguiente lote, el worker vuelve a comprobar la cola y el cupo.</p>
   <p>En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores de PRs sin integrar filtran la lista en el lugar. Cada PR aparece en un solo grupo según su versión actual.</p>
   <dl class="guide">
@@ -310,10 +317,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p><strong>Desbloquear en lote</strong> reúne los PRs de todas las páginas que coinciden con los filtros. Si hay conflictos, revisá las propuestas antes de aplicarlas. Para los bloqueos de revisión, podés pedir una corrección a Astra y Opus o confirmar el cierre en GitHub. Consultá los descartados en <strong>Cerrados</strong>.</p>
   <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
   <h3>Cómo se cuentan los PRs</h3>
-  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>, y los PRs de integración abiertos registrados por el worker. Las integraciones se cuentan por separado de sus PRs de origen y son de solo lectura. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
+  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>, y los PRs de integración abiertos registrados por el worker. Las integraciones son de solo lectura y se cuentan aparte en <strong>Integraciones abiertas</strong> (filtrables por <strong>Estado del PR → Integraciones del worker</strong>): quedan excluidas de <strong>PRs abiertos</strong>, <strong>Sin lote</strong>, la métrica <strong>Abiertos</strong> y los filtros de estado <strong>Abierto</strong> y <strong>Borrador</strong>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
   <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>
   <dl class="guide">
-    <dt>Abiertos</dt><dd>Abiertos en GitHub y sin integrar, incluidos los borradores.</dd>
+    <dt>Abiertos</dt><dd>PRs de origen abiertos en GitHub y sin integrar, incluidos los borradores; excluye los PRs de integración del worker.</dd>
     <dt>Revisados</dt><dd>Con revisión en GitHub o resultado de lote validado.</dd>
     <dt>Modificados</dt><dd>Con varios commits o un cambio de SHA observado.</dd>
     <dt>Rechazados</dt><dd>Con etiqueta de rechazo o cambios solicitados vigentes.</dd>
@@ -322,11 +329,11 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
 </dialog>`;
 
-export function dashboardPage(
-  data: ReturnType<Dashboard["snapshot"]>,
-  nonce: string,
-  preview = false,
-) {
+export function dashboardPage(data: DashboardSnapshot, nonce: string, preview = false) {
+  // Older workers omit the tenant fields until their first coordinated rollout.
+  const owner = data.githubOwner ?? "franprince";
+  if (typeof owner !== "string" || !/^[a-zA-Z0-9-]{1,39}$/.test(owner))
+    throw Error("Invalid dashboard owner");
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
   return frame(
     "Panel",
@@ -342,7 +349,7 @@ export function dashboardPage(
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
-          <strong>franprince</strong>
+          <strong>${owner}</strong>
           <button type="button" id="account-service" aria-haspopup="dialog">${icon("pulse")}Estado del servicio</button>
           <a href="/">${icon("pulse")}<span>Salud pública</span>${icon("external")}</a>
           <form action="/dashboard/logout" method="post">${csrf}<button>${icon("logout")}Salir</button></form>
@@ -391,6 +398,14 @@ export function dashboardPage(
         <button id="integrated-batches" title="Ver lotes integrados"></button>
       </div>
       <button id="actionable-pr" class="flex" title="Ver PRs con acciones disponibles en Desbloquear en lote"></button>
+    </div>
+    <div id="overview-schedule" class="flex" hidden>
+      <div class="schedule-summary flex">
+        ${icon("clock")}
+        <span class="schedule-label">Próxima ventana</span>
+        <strong id="overview-next-release"></strong>
+      </div>
+      <a class="text-link" id="overview-releases-link" href="#releases">Ver releases ${icon("arrow")}</a>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests"></section>

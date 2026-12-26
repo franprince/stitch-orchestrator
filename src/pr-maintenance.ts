@@ -1,3 +1,4 @@
+import { writablePR } from "./candidate";
 import type { ClassifiedRow } from "./dashboard-query";
 import { type API, changesRequested, isGitHubRefusal } from "./github";
 import { approvedBatch, batchBranch } from "./pc-ci";
@@ -135,6 +136,72 @@ async function delivered(b: Batch, history: Batch[], api: API) {
 
 const manual = (reason: string): Processing => ({ status: "manual", reason });
 const blocked = (reason: string): Processing => ({ status: "blocked", reason });
+
+// Older workers could mark an integration superseded before reserving
+// its replacement. Only an approved original source can leave that state.
+export async function resumeStranded(
+  worker: Worker,
+  b: Batch,
+  num: number,
+  sha: string,
+  base: string,
+  current: () => boolean,
+) {
+  const repo = b.repo;
+  const item = b.items.find((i) => i.pr === num && i.head_sha === sha);
+  if (
+    !item ||
+    !approvedBatch(b) ||
+    b.state !== "superseded" ||
+    b.recovery?.length ||
+    b.direct ||
+    b.manual ||
+    item.queuedReview?.manual ||
+    !oid.test(base)
+  )
+    return false;
+  const eligible = () =>
+    current() &&
+    !worker.controls.stopped(repo) &&
+    !worker.requests.pending(repo).some((r) => r.num === num) &&
+    JSON.stringify(worker.findById(b.id)) === JSON.stringify(b) &&
+    worker.listForPRs(repo, [num])[0]?.id === b.id &&
+    !worker.q.db
+      .query("SELECT 1 FROM pr_retirements WHERE repo=? AND pr=? AND head=?")
+      .get(repo, b.pr, b.head);
+  if (!eligible()) return false;
+  const api = worker.client(repo);
+  const path = "pulls/" + b.pr;
+  const conflict = (p: any) =>
+    untouched(b, p) && p.mergeable === false && p.mergeable_state === "dirty";
+  const p = await api(path);
+  if (
+    !conflict(p) ||
+    !(await quiet(api, b.pr, p.comments)) ||
+    (await changesRequested(api, b.pr)) ||
+    (await changesRequested(api, num))
+  )
+    return false;
+  const source = await api("pulls/" + num);
+  if (
+    !writablePR(source, repo, num, sha) ||
+    (item.branch && source.head.ref !== item.branch) ||
+    (await api("branches/develop")).commit.sha !== base
+  )
+    return false;
+  const latest = await api(path);
+  if (!conflict(latest) || latest.body !== p.body || latest.comments !== p.comments) return false;
+  return worker.q.db
+    .transaction(
+      () =>
+        eligible() &&
+        worker.q.db.run(
+          "UPDATE jobs SET state='queued',session=NULL WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state IN ('superseded','queued')",
+          [repo, num, sha],
+        ).changes === 1,
+    )
+    .immediate();
+}
 
 async function retire(worker: Worker, b: Batch, api: API): Promise<Processing | "closed"> {
   const { db } = worker.q;
@@ -275,6 +342,7 @@ export async function maintainPulls(worker: Worker, repo: Repo) {
       conflict: false,
       integrated: false,
       batchId: changed ? undefined : b.id,
+      originBatchId: b.id,
       batch: undefined,
       preliminary: undefined,
       eligibility: undefined,

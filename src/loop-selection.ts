@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { routineCommit } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, selectionAPI } from "./github";
-import { delay, type LoopEffects } from "./loop-effects";
+import { type LoopEffects, nextRetryAt } from "./loop-effects";
 import { routineCredentials } from "./loop-routine";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
@@ -35,7 +35,7 @@ export function parseDecision(value: unknown, count: number): Decision {
 }
 
 const kind = "routine-selection";
-export type Selection = { revision: string; poll: boolean };
+export type Selection = { revision: string; poll: boolean; lastAsked?: number };
 type Session = {
   id: string;
   session: string;
@@ -51,6 +51,7 @@ export function selectionPlan(
   revision: string,
   input: string,
   now: number,
+  trigger: string,
 ): { reason: string; selection: Selection } | { decision: Decision } | { reason: string } {
   const prior = effects.receipt(repo, kind, key, revision);
   if (prior?.state === "sent" && prior.result) {
@@ -66,7 +67,7 @@ export function selectionPlan(
   }
   if (prior?.state === "unknown")
     return { reason: "Envío a Claude sin confirmar. No se repetirá." };
-  if (prior?.state === "retry" && now < prior.created + delay(prior.attempts))
+  if (prior?.state === "retry" && now < nextRetryAt(prior))
     return { reason: "Claude rechazó el pedido. Se reintentará automáticamente." };
   if (
     input.length > 32000 ||
@@ -74,9 +75,13 @@ export function selectionPlan(
     /<\/?routine-fire-payload/i.test(input)
   )
     return { reason: "Contexto sensible o demasiado extenso para la rutina de Claude." };
-  const wait = effects.routineDelay(repo, key, now, true);
+  const wait = effects.routineDelay(repo, key, now, true, trigger);
   if (wait) return { reason: wait.note };
-  return { selection: { revision, poll: false }, reason: "Pendiente de la rutina de Claude." };
+  const lastAsked = effects.latest(repo, kind, key)?.created;
+  return {
+    selection: { revision, poll: false, lastAsked },
+    reason: "En cola para la rutina de Claude.",
+  };
 }
 
 export async function selectWithRoutine(
@@ -105,22 +110,35 @@ export async function selectWithRoutine(
       if (typeof parent !== "string" || !oid.test(parent) || !current()) return;
       // develop anchors only the empty response commit. The choice depends
       // on the Stitch alternatives and related work, never on a code diff.
-      await effects.once(repo, kind, key, revision, async () => {
-        const id = randomBytes(16).toString("hex");
-        const payload = JSON.stringify({
-          mode: "loop-select",
-          repository: fullName(repo),
-          id,
-          base: "develop",
-          base_sha: parent,
-          branch: "claude/select-" + id,
-          context: JSON.parse(input),
-        });
-        const started = Date.now();
-        const session = await fireRoutine(config.id, config.token, payload, request);
-        if (!session) throw Error("Unconfirmed selection trigger");
-        return JSON.stringify({ id, session, started, parent });
-      });
+      await effects.once(
+        repo,
+        kind,
+        key,
+        revision,
+        async () => {
+          const id = randomBytes(16).toString("hex");
+          const payload = JSON.stringify({
+            mode: "loop-select",
+            repository: fullName(repo),
+            id,
+            base: "develop",
+            base_sha: parent,
+            branch: "claude/select-" + id,
+            context: JSON.parse(input),
+          });
+          const started = Date.now();
+          const session = await fireRoutine(
+            effects.budget,
+            config.id,
+            config.token,
+            payload,
+            request,
+          );
+          if (!session) throw Error("Unconfirmed selection trigger");
+          return JSON.stringify({ id, session, started, parent });
+        },
+        { trigger: config.id },
+      );
       return;
     }
     const prior = effects.receipt(repo, kind, key, revision);

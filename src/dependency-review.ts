@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { GITHUB_OWNER } from "./config";
 import { dependencyCI, type FailedJob } from "./dependency-ci";
 import { type DependencyFile, diagnosis, failureKey } from "./dependency-diagnosis";
 import { sensitivePatch } from "./eligibility";
@@ -23,7 +24,10 @@ export function projects(db: Database, enabled: string[]) {
         .all()
         .map((x) => x.repo)
     : [];
-  return new Set([ownRepo, ...[...enabled, ...imports].filter(Boolean).map(projectName)]);
+  return new Set([
+    ownRepo,
+    ...[...enabled, ...imports].filter((r) => r && r !== ownRepo).map(projectName),
+  ]);
 }
 export function active(controls: ReviewControls, repo: string) {
   const settings = controls.read();
@@ -128,7 +132,7 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     )
       return;
     if (!bot(c.author) || c.parents?.length !== 1) {
-      if (!previous || c.author?.login !== "franprince" || c.parents?.[0]?.sha !== previous) return;
+      if (!previous || c.author?.login !== GITHUB_OWNER || c.parents?.[0]?.sha !== previous) return;
       if (c.parents.length === 1) {
         const recorded = ["dependency-lock", "dependency-fix"].some((kind) => {
           const receipt = effects.receipt(x.repo, kind, subject(x), "once");

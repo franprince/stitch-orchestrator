@@ -4,6 +4,8 @@ El temporizador del VPS consulta cada minuto la base local de Dokploy en modo de
 
 ## Instalación manual en el VPS
 
+Antes de pasar el worker de GitHub a GHCR, actualizá también el recolector. Para el worker admite la imagen `ghcr.io/franprince/stitch-orchestrator@sha256:<digest>` con la rama `develop` conservada y el despliegue automático apagado. Bookmark Save sigue requiriendo GitHub.
+
 Revisá el script y las dos unidades. Verificá los IDs de producción en Dokploy y el nombre del servicio de Docker Swarm que tiene montado `stitch-orchestrator-state`. Guardá estos tres valores en `/etc/stitch-deployments.conf`, propiedad de root con permisos 0600.
 
 ```ini
