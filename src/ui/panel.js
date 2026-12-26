@@ -5274,17 +5274,25 @@ function projectControls(initialRepo) {
     proceedLabel: "Descartar cambios",
     onProceed: (next) => next.run?.(),
   });
+  function resetLock() {
+    if (!mutation.isLocked()) return;
+    dirty = false;
+    save.disabled = false;
+    mutation.setIdle();
+  }
   function leave(origin, run) {
     if (form.dataset.busy === "1") return;
-    if (dirty && !mutation.isLocked()) {
-      confirm.show({ origin, run });
+    if (dirty) {
+      confirm.show({
+        origin,
+        run: () => {
+          resetLock();
+          run();
+        },
+      });
       return;
     }
-    if (mutation.isLocked()) {
-      dirty = false;
-      save.disabled = false;
-      mutation.setIdle();
-    }
+    resetLock();
     run();
   }
   function render(repo) {
