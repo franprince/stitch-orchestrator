@@ -551,12 +551,12 @@ export class LoopReview {
     const repair = async (
       note: string,
       regression?: Regression,
-      repairPath?: string,
+      extra?: { path?: string },
     ): Promise<ReviewResult> => {
       if (!(await check())) return stale();
       return {
         action: "repair",
-        ...(repairPath !== undefined && { path: repairPath }),
+        ...(extra ? { path: extra.path } : {}),
         note,
         regression,
         revision,
@@ -600,7 +600,7 @@ export class LoopReview {
         "Falta el control de regresión. Usá una aserción en un archivo de pruebas, una regla de lint con nivel de error o un validador que falle al detectar el problema. " +
           priorRegression.reason,
         { ...priorRegression, reminded: true },
-        priorRegression.path,
+        { path: priorRegression.path },
       );
     }
     if (vote.verdict === "repair" || blocked || repairOnly) {
@@ -613,7 +613,7 @@ export class LoopReview {
       const path =
         item.paths.includes(location) && !sensitivePatch(location) ? location : undefined;
       const requirement = required ? await defect(note, path) : undefined;
-      return repair(note, requirement, path);
+      return repair(note, requirement, { path });
     }
     if (feedback.verdict === "pending") return hold("Revisión de GitHub pendiente.");
     if (repo === ownRepo || this.config.batches.includes(repo)) {

@@ -3957,7 +3957,12 @@ test("LoopReview.inspect preserves wait/complete ordering before admissionOnly d
 });
 
 test("LoopReview.inspect returns verified repair results and falls back to stale across all three repair paths", async () => {
-  for (const branch of ["missingRegression", "reviewRepair", "failedCI"] as const) {
+  for (const branch of [
+    "missingRegressionWithPath",
+    "missingRegressionWithoutPath",
+    "reviewRepair",
+    "failedCI",
+  ] as const) {
     for (const staleCheck of [false, true]) {
       const s = fixture();
       s.control.verdict = branch === "reviewRepair" ? "repair" : "approve";
@@ -4023,9 +4028,11 @@ test("LoopReview.inspect returns verified repair results and falls back to stale
         {
           claimRefresh: () => true,
           priorRegression:
-            branch === "missingRegression"
+            branch === "missingRegressionWithPath"
               ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba.", path: "src/calc.ts" }
-              : undefined,
+              : branch === "missingRegressionWithoutPath"
+                ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba." }
+                : undefined,
         },
       );
       if (staleCheck) {
@@ -4039,11 +4046,21 @@ test("LoopReview.inspect returns verified repair results and falls back to stale
           revision: fingerprint(8, head, base),
           verified: true,
         });
-        if (branch === "missingRegression") {
+        if (branch === "missingRegressionWithPath") {
+          expect(Object.hasOwn(result, "path")).toBeTrue();
           expect(result.path).toBe("src/calc.ts");
           expect(result.regression?.reminded).toBeTrue();
+        } else if (branch === "missingRegressionWithoutPath") {
+          expect(Object.hasOwn(result, "path")).toBeTrue();
+          expect(result.path).toBeUndefined();
+          expect(result.regression?.reminded).toBeTrue();
+        } else if (branch === "reviewRepair") {
+          expect(Object.hasOwn(result, "path")).toBeTrue();
+          expect(result.path).toBeUndefined();
+          expect(result.regression).toBeDefined();
         } else {
-          expect("path" in result).toBeFalse();
+          expect(Object.hasOwn(result, "path")).toBeFalse();
+          expect(result.path).toBeUndefined();
           expect(result.regression).toBeDefined();
         }
       }
