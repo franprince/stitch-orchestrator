@@ -971,8 +971,9 @@ export class Releases {
       uniqueRepos,
       concurrency,
       async (r) => {
-        if (options?.shouldStop?.() || options?.shouldSkip?.(r)) return;
+        if (options?.shouldStop?.()) return;
         try {
+          if (options?.shouldSkip?.(r)) return;
           if (await this.maintain(r, now)) options?.onEnqueued?.(r);
         } catch (error) {
           options?.onError?.(r, error);

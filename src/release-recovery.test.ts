@@ -936,3 +936,33 @@ test("reconcile blocks with write_unconfirmed without retries when main changed 
     expect(s.writes.filter((w) => w === "git/refs")).toHaveLength(1);
   }
 });
+
+test("maintainRepos reports shouldSkip errors via onError and continues maintaining remaining repos", async () => {
+  const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
+  const fixtures = Object.fromEntries(repos.map((name) => [name, fixture(name)]));
+  const db = new Queue().db;
+  const runner = new Releases(db, (name) => fixtures[name].api, 2);
+  for (const name of repos) {
+    runner.enqueue(name, "original", new Date(start));
+    await runner.tick([name], new Date(start));
+    const latest = runner.list().find((item) => item.repo === name)!;
+    runner.save(latest, "skipped", "verified", { code: "prepared" });
+    fixtures[name].control.head = dev;
+    expect(await runner.maintain(name, new Date(start + minute))).toBeFalse();
+  }
+  const skipFailure = new Error("exclusion check failed");
+  const errors: Array<{ repo: string; error: unknown }> = [];
+  const enqueued: string[] = [];
+  await runner.maintainRepos(repos, {
+    now: new Date(start + 17 * minute),
+    concurrency: 2,
+    shouldSkip: (name) => {
+      if (name === "nihongo-renshuu") throw skipFailure;
+      return name === "asaichi-coffee";
+    },
+    onEnqueued: (name) => enqueued.push(name),
+    onError: (name, error) => errors.push({ repo: name, error }),
+  });
+  expect(errors).toEqual([{ repo: "nihongo-renshuu", error: skipFailure }]);
+  expect(enqueued.sort()).toEqual(["brave-video-downloader", "spoty-stats"]);
+});
