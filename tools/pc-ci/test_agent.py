@@ -1,4 +1,8 @@
+import os
+import subprocess
+import sys
 import unittest
+from unittest.mock import Mock
 import agent as a
 
 
@@ -44,6 +48,20 @@ class Fallback(unittest.TestCase):
         if path.startswith("/actions/runs?"):
             return dict(workflow_runs=self.runs, total_count=len(self.runs))
         return self.data[path]
+
+    def test_owner_only_accepts_its_own_projects(self):
+        script = """import agent, native, postmerge
+name = "team-1/demo"
+assert agent.projects({"projects": [name, "franprince/demo", "team-1/../demo"]}) == {name}
+assert native.PROJECT.fullmatch(name) and postmerge.PROJECT.fullmatch(name)
+assert not agent.production_step({})
+"""
+        subprocess.run([sys.executable, "-B", "-c", script], cwd=a.HOME,
+                       env={**os.environ, "GITHUB_OWNER": "team-1"}, check=True)
+        invalid = subprocess.run([sys.executable, "-B", "-c", "import enroll"], cwd=a.HOME,
+                                 env={**os.environ, "GITHUB_OWNER": "team/other"}, capture_output=True)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn(b"Invalid GITHUB_OWNER", invalid.stderr)
 
     def test_one_retry_only(self):
         self.assertEqual(a.decide(self.q, self.get), "label")
@@ -1102,3 +1120,36 @@ class Fallback(unittest.TestCase):
             self.assertTrue(source.endswith("\n"), f"{path.name} must end with a single newline")
             self.assertFalse(source.endswith("\n\n"), f"{path.name} must not have trailing blank lines at EOF")
             self.assertEqual(trailing_ws, [], f"{path.name} must not have trailing whitespace on lines {trailing_ws}")
+
+    def test_rejected_label_lists_and_short_circuit_annotation_reads(self):
+        job = dict(self.job, labels=["ubuntu-24.04"])
+        get = Mock(return_value=[{"annotation_level": "failure", "message": a.BILLING + " today."}])
+
+        self.assertTrue(a.rejected(self.q, self.run, [job], get))
+        get.assert_called_once_with("/check-runs/50/annotations")
+
+        for changes in (
+            {"conclusion": "cancelled"},
+            {"runner_id": 1},
+            {"runner_name": "stitch-1234"},
+            {"steps": [{"name": "checkout"}]},
+            {"labels": ["self-hosted"]},
+        ):
+            with self.subTest(changes=changes):
+                get.reset_mock()
+                self.assertFalse(a.rejected(self.q, self.run, [dict(job, **changes)], get))
+                get.assert_not_called()
+
+        for bad_notes in (
+            [],
+            [{"annotation_level": "warning", "message": a.BILLING}],
+            [{"annotation_level": "failure", "message": "Tests failed"}],
+            [
+                {"annotation_level": "failure", "message": a.BILLING},
+                {"annotation_level": "failure", "message": a.BILLING},
+            ],
+        ):
+            with self.subTest(bad_notes=bad_notes):
+                get = Mock(return_value=bad_notes)
+                self.assertFalse(a.rejected(self.q, self.run, [job], get))
+                get.assert_called_once_with("/check-runs/50/annotations")

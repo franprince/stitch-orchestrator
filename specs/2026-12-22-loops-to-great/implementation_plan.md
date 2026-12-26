@@ -83,3 +83,25 @@ For the manual switch to the attested worker image, retain deployment reporting 
 
 - 45. Use the dependency review project set before inspection and inside the immediate Codex claim transaction. Test removal during the final GitHub read and pickup after reauthorization.
 - 46. Share connection setup in queue.ts. Track periodic tasks and detached work in ServiceLifecycle, stop the HTTP server and pollers, then drain through the last pending job. Test busy timeouts, signals, late work, cancellation and the deadline. Verify the attested worker separately after merge.
+
+47. Pass live membership and linked PR callbacks to the target selector. Bind the worker once on service startup and keep default dashboard construction compatible.
+
+48. Parse Claude's refusal at the trigger boundary and store the latest deadline in the existing SQLite provider cooldown table. Check admission before reserving Loop and batch work. Preserve review time while waiting on a refusal. Show subscription waits in Loops and test reset parsing, restarts, independent work, PC claims and revalidation.
+
+## Stitch integration hardening
+
+49. Use shared `loop_backoff` helpers in `src/stitch.ts` with response-time `Retry-After` parsing (`clock()` after `await request(...)`), `fields` projection, truncation safety, and `repoAliases`. Gate imported workspace policy writes in `src/policy.ts` (`syncPolicies`) and feedback sweeps in `src/stitch.ts` (`sweepFeedback`) / `src/service.ts` on verified `develop` writability after checking already-sent policy rows, rechecking cooldown, pause, and active workspace membership immediately before sending. Propagate HTTP 429 from `missingTitleIds` lookups to halt the batch and record `loop_backoff`, classify all permanent 4xx writes (except 408 and 429) as `Refused`, and validate JSON/collection envelopes with `StitchContractError`. Persist `retry_at` in `loop_effect_retries` (keeping `loop_effects` at 8 columns for compatibility) and `loop_dismissals`, halt `Loops.run()`/`Loops.sync()` while `loop_backoff` is active, and display terminal `refused` receipts consistently in `LoopCycle` and `LoopReview`. Persist Loop approvals in `loop_approvals` via `LoopCycle.advance()` and cover the real handoff path, read-only policy guards, polling halt, `Retry-After`, persistent dismissals, response-time anchoring, and dashboard help.
+
+For the review follow-up, enforce shared cooldowns at the Stitch transport boundary and before claiming work. Preserve per-suggestion dismissal waits. Revalidate feedback after scanning tasks, validate nested responses, and cover races with controlled transports and SQLite.
+
+## Project review preferences
+
+Use the project controls from the dashboard follow-up inside the existing LoopEffects immediate transaction. Reuse the PC lease and receipt, check the rolling budget before new Claude claims, and keep polling existing sessions. Exercise both providers, concurrency, expiry and restart behavior.
+
+## Loop providers by role
+
+Use the existing LoopEffects transaction and Codex queue. Validate proposals before pickup, strip selection/task text on claim, validate the first answer, then recheck live inputs before acting. Test paused projects, bad answers, both directions of provider changes and quota isolation.
+
+## Recovery from stalled reviews
+
+Pin the handoff to the current revision using a separate durable PC receipt. Handle late replies before transferring. Prioritize CI completion and manual refreshes through the normal Loop scheduler without erasing earlier requests.

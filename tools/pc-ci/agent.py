@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 import native
 import production
 import postmerge
-from enroll import OWNER, SETUP, VERIFY, WORKFLOW, green, reconcile
+from enroll import OWNER, PROJECT, SETUP, VERIFY, WORKFLOW, green, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
 LABEL = "stitch-ci-pc"
@@ -153,7 +153,7 @@ def projects(result=None, key="projects"):
     if not isinstance(result, dict):
         return set()
     return {name for name in result.get(key, [])
-            if isinstance(name, str) and re.fullmatch("franprince/[a-z0-9][a-z0-9-]{0,99}", name)
+            if isinstance(name, str) and PROJECT.fullmatch(name)
             and (key == "fallback" or (name not in REPOS and name != OWNER + "/stitch-orchestrator"))}
 
 
@@ -375,6 +375,9 @@ def process(q, eligible=None):
 
 
 def production_step(q):
+    # The pinned Asaichi workflows are specific to the original deployment.
+    if production.REPO != OWNER + "/asaichi-coffee":
+        return False
     return production.process(q, HOME, api, BILLING,
                               lambda: queue(managed=True).get("production"), run_vm,
                               lambda request, head, run: queue(completion=(request["merge"], head, run)))
