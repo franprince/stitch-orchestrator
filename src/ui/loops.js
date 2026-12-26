@@ -1815,7 +1815,7 @@ function createLoopPanel() {
             (credit.nextAt
               ? " Próxima consulta a partir de " + date(credit.nextAt).replace(/\.$/, "") + "."
               : "") +
-            " La selección de tareas y la revisión de PRs con rutinas de Claude usan el cupo de la suscripción.",
+            " Las etapas con Claude usan su cupo de suscripción. Codex usa ChatGPT en la PC.",
         );
         globalAlerts.push(warning);
       }
@@ -1824,7 +1824,7 @@ function createLoopPanel() {
           el(
             "p",
             "",
-            "Cupo de Claude agotado. Las nuevas rutinas esperan hasta " +
+            "Cupo de Claude agotado. Las nuevas rutinas de Claude esperan hasta " +
               date(board.claudeRetryAt) +
               ".",
           ),

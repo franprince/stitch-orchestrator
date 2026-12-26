@@ -154,3 +154,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 For projects with a configured Loop routine, extend criterion 26 with an explicit Codex PC preference for review and scope. Default to the existing Claude path with quota fallback. Never dispatch to Claude when the PC is preferred but unavailable. Keep independent opinions, task selection, integration, authentication and proof checks intact. Reuse existing receipts across changes and restarts.
 
 Count sent and unconfirmed subscription routine reservations over rolling five-hour and ten-minute windows. Allow an optional per-project five-hour ceiling, including selection and independent opinions, excluding batches, Codex and paid APIs. Zero stops new Claude routine reservations in this group. This is a local count, independent of provider tokens and reset times.
+
+## Loop providers by role
+
+Extend the project preference to separate selection, PR and task review including scope, and a fresh second opinion. In Codex mode queue screened evidence for the signed-in PC even during Claude cooldowns. Never fall back to Claude, reuse a Codex approval as a second opinion or replay an accepted/uncertain request. Bind choices to the exact alternatives and opinions to the patch, feedback and commits. Preserve unrelated batch and dependency settings.

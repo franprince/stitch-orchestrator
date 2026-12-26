@@ -97,3 +97,7 @@ For the review follow-up, enforce shared cooldowns at the Stitch transport bound
 ## Project review preferences
 
 Use the project controls from the dashboard follow-up inside the existing LoopEffects immediate transaction. Reuse the PC lease and receipt, check the rolling budget before new Claude claims, and keep polling existing sessions. Exercise both providers, concurrency, expiry and restart behavior.
+
+## Loop providers by role
+
+Use the existing LoopEffects transaction and Codex queue. Validate proposals before pickup, strip selection/task text on claim, validate the first answer, then recheck live inputs before acting. Test paused projects, bad answers, both directions of provider changes and quota isolation.
