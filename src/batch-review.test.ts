@@ -71,9 +71,25 @@ test("15-PR batch dispatches across concurrency slots without chunk barriers and
 
   let inFlight = 0;
   let maxInFlight = 0;
+  let peakQueueInFlight = 0;
   let pr1Done = false;
-  let startedWhilePr1Slow = 0;
+  let startedWhilePr1Pending = 0;
   const dispatchedPrs: number[] = [];
+  let releasePr1!: () => void;
+  const pr1Gate = new Promise<void>((resolve) => {
+    releasePr1 = resolve;
+  });
+
+  const q = new Queue();
+  const origFinish = q.finish.bind(q);
+  q.finish = (r, num, sha, state, session = null) => {
+    origFinish(r, num, sha, state, session);
+    // Simulate completed reviews for fast PRs (> 1) freeing their concurrency slot
+    // while PR #1's initial dispatch is still pending.
+    if (state === "running" && num > 1) {
+      origFinish(r, num, sha, "done");
+    }
+  };
 
   const request = (async (_url: string, init?: RequestInit) => {
     phase = "dispatch";
@@ -81,39 +97,48 @@ test("15-PR batch dispatches across concurrency slots without chunk barriers and
     dispatchedPrs.push(payload.pr);
     inFlight++;
     if (inFlight > maxInFlight) maxInFlight = inFlight;
-    if (payload.pr > maxConcurrent && !pr1Done) startedWhilePr1Slow++;
-    // PR #1 is intentionally slow; with barrier-free dispatch, other slots keep advancing.
-    await new Promise((r) => setTimeout(r, payload.pr === 1 ? 60 : 5));
-    if (payload.pr === 1) pr1Done = true;
+    const queueInFlight = q.inFlightCount();
+    if (queueInFlight > peakQueueInFlight) peakQueueInFlight = queueInFlight;
+    if (payload.pr > maxConcurrent && !pr1Done) {
+      startedWhilePr1Pending++;
+    }
+    if (dispatchedPrs.length === N) {
+      releasePr1();
+    }
+    if (payload.pr === 1) {
+      // Keep PR #1 pending while the remaining slots advance through the queue,
+      // with a short fallback timeout so a chunk-barrier regression fails the assertion
+      // instead of hanging the test.
+      await Promise.race([pr1Gate, new Promise((r) => setTimeout(r, 150))]);
+      pr1Done = true;
+    } else {
+      await new Promise((r) => setTimeout(r, 5));
+    }
     inFlight--;
     return Response.json({ claude_code_session_id: `session_pr_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  const q = new Queue();
-  // Use maxConcurrent = 15 with sync/dispatch worker pool width tested by holding a slow PR #1
-  // when 5 slots are available across 15 queued PRs:
-  // First verify barrier-free behavior when 15 PRs can all run with concurrency 5 (by marking
-  // completed reviews or using maxConcurrent = 15 for full launch).
   const res = await runBatchReviewCycle({
     q,
     repos: [repo],
-    maxConcurrent: N,
+    maxConcurrent,
     client: () => api,
     credentials: () => ({ id: "trig_test", token: "tok" }),
     request,
   });
 
   expect(res.ok).toBeTrue();
+  // Later PRs (> maxConcurrent) started while PR #1 was still pending (no chunk barrier).
+  expect(startedWhilePr1Pending).toBeGreaterThan(0);
+  expect(maxInFlight).toBeGreaterThan(1);
+  expect(maxInFlight).toBeLessThanOrEqual(maxConcurrent);
+  expect(peakQueueInFlight).toBeLessThanOrEqual(maxConcurrent);
   expect(res.dispatched).toHaveLength(N);
   expect(postPrefetchGitHubCalls).toBe(0);
   // Every PR had feedback prefetched at most once (zero duplicate feedback calls).
   for (const p of pulls) {
     expect(feedbackCalls.get(p.number)).toBe(1);
   }
-  expect(maxInFlight).toBeGreaterThan(1);
-  expect(maxInFlight).toBeLessThanOrEqual(N);
-  // Later PRs started while slow PR #1 was still running (no chunk barrier).
-  expect(startedWhilePr1Slow).toBeGreaterThan(0);
 });
 
 test("concurrent active reviews across all repositories never exceed configured concurrency limit", async () => {
