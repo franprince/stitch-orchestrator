@@ -20,7 +20,7 @@ import { ownRepo } from "./loop-api";
 import { fingerprint, LoopEffects } from "./loop-effects";
 import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
-import type { DependabotReasonCode } from "./reasons";
+import { DEPENDABOT_REASON_CODES, type DependabotReasonCode } from "./reasons";
 import { oid } from "./review-patch";
 
 type Status =
@@ -33,13 +33,46 @@ type Status =
   | "blocked"
   | "closed"
   | "merged";
-type Row = Dependency & {
-  status: Status;
-  started: number;
-  updated: number;
-  pc: string | null;
-  reason: DependabotReasonCode | null;
+type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
+type StoredPC = {
+  run?: unknown;
+  attempt?: unknown;
+  checkIds?: unknown;
+  custom?: PCRequest["custom"];
+  inactive?: unknown;
+  reason?: unknown;
 };
+const reasonCodes = new Set<string>(DEPENDABOT_REASON_CODES);
+function parseMeta(raw: string | null | undefined): {
+  pc?: PCRequest;
+  reason?: DependabotReasonCode;
+} {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as StoredPC | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const reason =
+      typeof parsed.reason === "string" && reasonCodes.has(parsed.reason)
+        ? (parsed.reason as DependabotReasonCode)
+        : undefined;
+    const pc =
+      typeof parsed.run === "number" &&
+      Number.isSafeInteger(parsed.run) &&
+      typeof parsed.attempt === "number" &&
+      Number.isSafeInteger(parsed.attempt) &&
+      Array.isArray(parsed.checkIds)
+        ? ({
+            run: parsed.run,
+            attempt: parsed.attempt,
+            checkIds: parsed.checkIds as number[],
+            ...(parsed.custom ? { custom: parsed.custom } : {}),
+          } satisfies PCRequest)
+        : undefined;
+    return { ...(pc ? { pc } : {}), ...(reason ? { reason } : {}) };
+  } catch {
+    return {};
+  }
+}
 type DependencyStatusItem = {
   repo: string;
   pr: number;
@@ -72,26 +105,18 @@ export function dependencyStatus(
   } catch {
     return { active: [], recent: [], deferredRepos: [] };
   }
-  const hasReason = db
-    .query<{ name: string }, []>("PRAGMA table_info(dependency_prs)")
-    .all()
-    .some((c) => c.name === "reason");
-  const reasonCol = hasReason ? "reason" : "NULL AS reason";
   const allowed = [...projects(db, enabled)];
   const placeholders = allowed.map(() => "?").join(",");
   const rows = db
-    .query<
-      Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated" | "reason">,
-      string[]
-    >(
-      `SELECT repo,pr,branch,status,started,updated,${reasonCol} FROM dependency_prs
+    .query<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated" | "pc">, string[]>(
+      `SELECT repo,pr,branch,status,started,updated,pc FROM dependency_prs
        WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
        UNION ALL
-       SELECT repo,pr,branch,status,started,updated,${reasonCol} FROM dependency_prs
+       SELECT repo,pr,branch,status,started,updated,pc FROM dependency_prs
        WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
        UNION ALL
-       SELECT repo,pr,branch,status,started,updated,reason FROM (
-         SELECT repo,pr,branch,status,started,updated,${reasonCol} FROM dependency_prs
+       SELECT repo,pr,branch,status,started,updated,pc FROM (
+         SELECT repo,pr,branch,status,started,updated,pc FROM dependency_prs
          WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
          ORDER BY updated DESC LIMIT 10
        )`,
@@ -117,6 +142,7 @@ export function dependencyStatus(
       });
       if (busy) deferred.add(row.repo);
     } else {
+      const reason = attention(row.status) ? parseMeta(row.pc).reason : undefined;
       recent.push({
         repo: row.repo,
         pr: row.pr,
@@ -124,7 +150,7 @@ export function dependencyStatus(
         status: row.status,
         started: row.started,
         updated: row.updated,
-        ...(row.reason ? { reason: row.reason } : {}),
+        ...(reason ? { reason } : {}),
       });
     }
   }
@@ -145,11 +171,7 @@ export class Dependencies {
     private request: typeof fetch = fetch,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
-    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,reason TEXT,PRIMARY KEY(repo,pr))`);
-    const cols = db.query<{ name: string }, []>("PRAGMA table_info(dependency_prs)").all();
-    if (!cols.some((c) => c.name === "reason")) {
-      db.run("ALTER TABLE dependency_prs ADD COLUMN reason TEXT");
-    }
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
     this.effects = new LoopEffects(db);
     this.controls = new ReviewControls(db);
   }
@@ -165,41 +187,43 @@ export class Dependencies {
       old && old.base === x.base && old.head === x.head && running(old.status) ? old.started : now;
     const timedOut = running(status) && now - start > 35 * minute;
     const state = timedOut ? "blocked" : status;
-    const storedReason: DependabotReasonCode | null =
-      state === "blocked" || state === "unresolved"
-        ? timedOut
-          ? "timeout"
-          : (reason ?? null)
-        : null;
+    const storedReason: DependabotReasonCode | undefined =
+      state === "blocked" || state === "unresolved" ? (timedOut ? "timeout" : reason) : undefined;
     // A rollup or diagnosis can take another tick after the runners finish.
     // Retain evidence separately from eligibility for dispatch.
+    const oldPC = parseMeta(old?.pc).pc;
     const held =
-      old?.pc &&
+      oldPC &&
+      old &&
       old.branch === x.branch &&
       old.head === x.head &&
       old.base === x.base &&
       !["merged", "closed", "sync", "repair"].includes(state)
-        ? JSON.parse(old.pc)
+        ? oldPC
         : undefined;
-    this.db.run(
-      "INSERT OR REPLACE INTO dependency_prs(repo,pr,branch,base,head,status,started,updated,pc,reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
-      [
-        x.repo,
-        x.pr,
-        x.branch,
-        x.base,
-        x.head,
-        state,
-        start,
-        now,
-        state === "waiting" && pc
-          ? JSON.stringify(pc)
-          : held?.custom
-            ? JSON.stringify({ ...held, inactive: true })
-            : null,
-        storedReason,
-      ],
-    );
+    const pcValue =
+      state === "waiting" && pc
+        ? JSON.stringify(pc)
+        : held?.custom
+          ? JSON.stringify({
+              ...held,
+              inactive: true,
+              ...(storedReason ? { reason: storedReason } : {}),
+            })
+          : storedReason
+            ? JSON.stringify({ inactive: true, reason: storedReason })
+            : null;
+    this.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      x.repo,
+      x.pr,
+      x.branch,
+      x.base,
+      x.head,
+      state,
+      start,
+      now,
+      pcValue,
+    ]);
     if (old?.status !== state || old.head !== x.head)
       console.log("Dependabot", x.repo, x.pr, x.head.slice(0, 8), state);
     return state;
@@ -401,8 +425,7 @@ export class Dependencies {
     if (vote.verdict !== "approve") return stop("review_blocked");
     if (p.mergeable === false) return stop("merge_conflict");
     if (p.mergeable !== true) return stop("merge_blocked");
-    const prior =
-      old?.head === head && old.base === base && old.pc ? JSON.parse(old.pc) : undefined;
+    const prior = old?.head === head && old.base === base ? parseMeta(old.pc).pc : undefined;
     const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
     if (gate.state === "failed") {
       const seen = await observeFailure(api, this.effects, x, patch, change.files, gate.failures);

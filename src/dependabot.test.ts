@@ -1656,9 +1656,81 @@ test("imported non-enabled apps stay in Dependabot scope, preserve dependency_pr
   expect(snap.recent.at(-1)?.pr).toBe(201);
 });
 
+test("Dependencies preserves existing 9-column dependency_prs schema without migration while exposing legacy and structured alerts", async () => {
+  const f = fixture();
+  const existingCols = [
+    "repo",
+    "pr",
+    "branch",
+    "base",
+    "head",
+    "status",
+    "started",
+    "updated",
+    "pc",
+  ];
+  f.db.run("DROP TABLE IF EXISTS dependency_prs");
+  f.db.run(`CREATE TABLE dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  const now = Date.now();
+  f.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    101,
+    "dependabot/npm_and_yarn/legacy-1",
+    base,
+    head,
+    "blocked",
+    now - 60 * 60_000,
+    now - 55 * 60_000,
+    null,
+  ]);
+
+  // Instantiating Dependencies must NOT alter the existing dependency_prs schema.
+  const worker = new Dependencies(f.db, [store], (r) => (r === store ? f.api : async () => []));
+  const colsAfter = f.db
+    .query<{ name: string }, []>("PRAGMA table_info(dependency_prs)")
+    .all()
+    .map((c) => c.name);
+  expect(colsAfter).toEqual(existingCols);
+
+  // Pre-existing legacy record is preserved and still surfaces as an alert without reason.
+  const beforeTick = dependencyStatus(f.db, [store], [store], now);
+  expect(beforeTick.recent.find((r) => r.pr === 101)).toMatchObject({
+    repo: store,
+    pr: 101,
+    status: "blocked",
+  });
+  expect(beforeTick.recent.find((r) => r.pr === 101)?.reason).toBeUndefined();
+
+  // Recording a new blocked PR persists its closed-vocabulary reason without altering the table
+  // and without leaking reason-only metadata into pc-queue requests.
+  f.pr.mergeable_state = "blocked";
+  await f.vote("approve");
+  await worker.tick();
+  expect(
+    f.db
+      .query<{ name: string }, []>("PRAGMA table_info(dependency_prs)")
+      .all()
+      .map((c) => c.name),
+  ).toEqual(existingCols);
+  expect(requests(f.db, [store])).toEqual([]);
+  const afterTick = dependencyStatus(f.db, [store], [store]);
+  expect(afterTick.recent.find((r) => r.pr === 101)).toMatchObject({
+    repo: store,
+    pr: 101,
+    status: "blocked",
+  });
+  expect(afterTick.recent.find((r) => r.pr === 12)).toMatchObject({
+    repo: store,
+    pr: 12,
+    status: "blocked",
+    reason: "merge_blocked",
+  });
+});
+
 test("dependencyStatus exposes reason codes and keeps all blocked/unresolved rows even with >10 newer merges", () => {
   const db = new Worker(new Queue()).q.db;
-  // Start with a legacy 9-column dependency_prs table (no reason column).
+  // Use the existing 9-column dependency_prs table without any schema migration.
   db.run(`CREATE TABLE dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
   const now = Date.now();
@@ -1673,18 +1745,31 @@ test("dependencyStatus exposes reason codes and keeps all blocked/unresolved row
     now - 55 * 60_000,
     null,
   ]);
-  // Pre-migration read must work safely and omit reason when null.
-  const preMigration = dependencyStatus(db, [store], [store], now);
-  expect(preMigration.recent).toHaveLength(1);
-  expect(preMigration.recent[0]).toMatchObject({ repo: store, pr: 101, status: "blocked" });
-  expect(preMigration.recent[0]?.reason).toBeUndefined();
+  // Legacy row with pc=NULL works safely and omits reason.
+  const legacySnap = dependencyStatus(db, [store], [store], now);
+  expect(legacySnap.recent).toHaveLength(1);
+  expect(legacySnap.recent[0]).toMatchObject({ repo: store, pr: 101, status: "blocked" });
+  expect(legacySnap.recent[0]?.reason).toBeUndefined();
 
-  // Startup migration adds nullable reason column without losing existing rows.
+  // Instantiating Dependencies must keep the 9-column table intact without losing existing rows.
   new Dependencies(db, [store]);
-  const cols = db.query<{ name: string }, []>("PRAGMA table_info(dependency_prs)").all();
-  expect(cols.some((c) => c.name === "reason")).toBe(true);
+  const cols = db
+    .query<{ name: string }, []>("PRAGMA table_info(dependency_prs)")
+    .all()
+    .map((c) => c.name);
+  expect(cols).toEqual([
+    "repo",
+    "pr",
+    "branch",
+    "base",
+    "head",
+    "status",
+    "started",
+    "updated",
+    "pc",
+  ]);
 
-  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
     store,
     102,
     "dependabot/docker/alpine-3.21",
@@ -1693,12 +1778,15 @@ test("dependencyStatus exposes reason codes and keeps all blocked/unresolved row
     "unresolved",
     now - 50 * 60_000,
     now - 45 * 60_000,
-    null,
-    "retry_exhausted",
+    JSON.stringify({ inactive: true, reason: "retry_exhausted" }),
   ]);
-  db.run("UPDATE dependency_prs SET reason='merge_conflict' WHERE repo=? AND pr=?", [store, 101]);
+  db.run("UPDATE dependency_prs SET pc=? WHERE repo=? AND pr=?", [
+    JSON.stringify({ inactive: true, reason: "merge_conflict" }),
+    store,
+    101,
+  ]);
   for (let i = 1; i <= 12; i++) {
-    db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+    db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       store,
       300 + i,
       `dependabot/npm_and_yarn/merged-${i}`,
@@ -1707,7 +1795,6 @@ test("dependencyStatus exposes reason codes and keeps all blocked/unresolved row
       i === 1 ? "closed" : "merged",
       now - (20 - i) * 60_000,
       now - (20 - i) * 60_000,
-      null,
       null,
     ]);
   }
@@ -1730,12 +1817,16 @@ test("dependencyStatus exposes reason codes and keeps all blocked/unresolved row
 });
 
 test("Dependencies records closed-vocabulary failure reasons and clears them on active commits, close, and merge", async () => {
-  const reasonOf = (f: ReturnType<typeof fixture>, pr = 12) =>
-    f.db
-      .query<{ status: string; reason: string | null }, [string, number]>(
-        "SELECT status, reason FROM dependency_prs WHERE repo=? AND pr=?",
+  const reasonOf = (f: ReturnType<typeof fixture>, pr = 12) => {
+    const row = f.db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
       )
       .get(store, pr);
+    if (!row) return null;
+    const parsed = row.pc ? (JSON.parse(row.pc) as { reason?: string }) : null;
+    return { status: row.status, reason: parsed?.reason ?? null };
+  };
 
   // 1. Timeout (> 35 minutes) -> blocked / timeout, then cleared on new commit active state.
   {
@@ -1776,7 +1867,7 @@ test("Dependencies records closed-vocabulary failure reasons and clears them on 
   {
     const f = fixture();
     await f.vote("obsolete");
-    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       store,
       12,
       f.pr.head.ref,
@@ -1785,8 +1876,7 @@ test("Dependencies records closed-vocabulary failure reasons and clears them on 
       "blocked",
       0,
       0,
-      null,
-      "ci_failed",
+      JSON.stringify({ inactive: true, reason: "ci_failed" }),
     ]);
     await f.worker.tick();
     expect(reasonOf(f)).toEqual({ status: "closed", reason: null });
@@ -1843,7 +1933,7 @@ test("Dependencies records closed-vocabulary failure reasons and clears them on 
   {
     const f = fixture();
     await f.vote("approve");
-    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       store,
       12,
       f.pr.head.ref,
@@ -1852,8 +1942,7 @@ test("Dependencies records closed-vocabulary failure reasons and clears them on 
       "blocked",
       0,
       0,
-      null,
-      "ci_failed",
+      JSON.stringify({ inactive: true, reason: "ci_failed" }),
     ]);
     await f.worker.tick();
     expect(reasonOf(f)).toEqual({ status: "merged", reason: null });
@@ -1880,12 +1969,16 @@ test("Dependencies reconciles externally closed or merged blocked/unresolved PRs
     dependencyStatus(db, [store], [store]).recent.filter(
       (r) => r.status === "blocked" || r.status === "unresolved",
     );
-  const rowOf = (db: ReturnType<typeof fixture>["db"], pr = 12) =>
-    db
-      .query<{ status: string; reason: string | null }, [string, number]>(
-        "SELECT status, reason FROM dependency_prs WHERE repo=? AND pr=?",
+  const rowOf = (db: ReturnType<typeof fixture>["db"], pr = 12) => {
+    const row = db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
       )
       .get(store, pr);
+    if (!row) return null;
+    const parsed = row.pc ? (JSON.parse(row.pc) as { reason?: string }) : null;
+    return { status: row.status, reason: parsed?.reason ?? null };
+  };
 
   // 1. Blocked PR closed externally on GitHub -> reconciled to closed, cleared from alerts.
   {
