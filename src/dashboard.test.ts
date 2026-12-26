@@ -24219,3 +24219,169 @@ test("POST /dashboard/release returns 409 unretryable for creation_interrupted (
   expect(bodyRecoverable.result).toBe("queued");
   expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("checking");
 });
+
+test("Loops taskDetail renders Stitch outcome callout for FAILED and PR-less COMPLETED tasks, omits empty outcomes, and keeps plain-text safety", async () => {
+  const now = Date.now();
+  const failedOutcome =
+    "Build failed on step 3:\n<script>alert('xss')</script> & <b>details</b> " + "x".repeat(940);
+  const completedOutcome =
+    "Se revisó el repositorio y el cambio ya estaba cubierto.\nNo hizo falta abrir un pull request.";
+  const board = {
+    configured: true,
+    synced: now,
+    error: null,
+    limit: 5,
+    used: 0,
+    left: 5,
+    csrf: "csrf-outcome-1",
+    projects: [
+      {
+        repo,
+        workspace: "workspaces/w1",
+        goals: [{ id: "g1", title: "Calidad", health: 2 }],
+        solutions: [],
+        tasks: [
+          {
+            id: "t-failed-outcome",
+            state: "FAILED",
+            title: "Fallida con motivo",
+            problem: "Error al ejecutar tests",
+            goals: ["g1"],
+            insights: ["i-failed"],
+            updated: now - 1000,
+            archiveKey: "arch-failed",
+            archived: false,
+            outcome: failedOutcome,
+          },
+          {
+            id: "t-completed-no-pr",
+            state: "COMPLETED",
+            title: "Completada sin PR",
+            problem: "Auditoría sin cambios",
+            goals: ["g1"],
+            insights: ["i-completed"],
+            updated: now - 2000,
+            archiveKey: "arch-completed",
+            archived: false,
+            outcome: completedOutcome,
+          },
+          {
+            id: "t-no-outcome",
+            state: "FAILED",
+            title: "Fallida sin resumen",
+            problem: "Fallo silencioso",
+            goals: ["g1"],
+            insights: ["i-empty"],
+            updated: now - 3000,
+            archiveKey: "arch-empty",
+            archived: false,
+          },
+          {
+            id: "t-blank-outcome",
+            state: "REFUSED",
+            title: "Rechazada con espacios",
+            problem: "Pedido rechazado",
+            goals: ["g1"],
+            insights: ["i-blank"],
+            updated: now - 4000,
+            outcome: "   \n\t  ",
+          },
+        ],
+        dismissals: [],
+        counts: { pending: 0, active: 0, review: 0, history: 4 },
+      },
+    ],
+  };
+  const h = createPanelHarness(sampleSnapshot({ loopRepos: [repo] }), {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops") return Response.json(board);
+      return Response.json(sampleSnapshot({ loopRepos: [repo] }));
+    },
+  });
+  await h.api.refresh();
+
+  // Switch to Historial tab (index 3) and inspect all 4 tasks.
+  h.elements.get("loop-tabs").children[3].click();
+  const rows = h.elements.get("loop-list").children;
+  expect(rows).toHaveLength(4);
+
+  const openRow = (index: number) => {
+    const titleBtn = collectNodes(rows[index], (n) => n.className === "loop-name")[0];
+    expect(titleBtn).toBeDefined();
+    titleBtn.onclick();
+    return h.elements.get("detail-content");
+  };
+
+  // 1. FAILED task with outcome: error tone, "Motivo del fallo", literal plain text (no HTML parsing),
+  //    placed below metadata <dl> and above archive + Stitch link.
+  const failedDetail = openRow(0);
+  const failedBody = failedDetail.children[0];
+  const failedOutcomeSection = collectNodes(failedDetail, (n) =>
+    n.className?.includes("loop-task-outcome"),
+  )[0];
+  expect(failedOutcomeSection).toBeDefined();
+  expect(failedOutcomeSection.tagName).toBe("SECTION");
+  expect(failedOutcomeSection.className).toContain("loop-task-outcome-error");
+  const failedTitle = collectNodes(failedOutcomeSection, (n) =>
+    n.className?.includes("loop-task-outcome-title"),
+  )[0];
+  const failedText = collectNodes(failedOutcomeSection, (n) =>
+    n.className?.includes("loop-task-outcome-text"),
+  )[0];
+  expect(collectText(failedTitle)).toBe("Motivo del fallo");
+  expect(failedText.children).toEqual([failedOutcome]);
+  expect(collectNodes(failedText, (n) => n.tagName === "SCRIPT" || n.tagName === "B")).toHaveLength(
+    0,
+  );
+  const dlIdx = failedBody.children.findIndex((c: any) => c.tagName === "DL");
+  const outcomeIdx = failedBody.children.indexOf(failedOutcomeSection);
+  const archiveIdx = failedBody.children.findIndex(
+    (c: any) => c.tagName === "BUTTON" && collectText(c) === "Archivar tarea",
+  );
+  const stitchIdx = failedBody.children.findIndex(
+    (c: any) => c.tagName === "A" && collectText(c).includes("Ver sugerencia en Stitch"),
+  );
+  expect(dlIdx).toBeGreaterThanOrEqual(0);
+  expect(outcomeIdx).toBeGreaterThan(dlIdx);
+  expect(archiveIdx).toBeGreaterThan(outcomeIdx);
+  expect(stitchIdx).toBeGreaterThan(archiveIdx);
+
+  // 2. COMPLETED task without PR and with outcome: neutral tone, "Resumen de Stitch", exact text.
+  const completedDetail = openRow(1);
+  expect(collectText(completedDetail)).toContain("Sin PR asociado");
+  const completedOutcomeSection = collectNodes(completedDetail, (n) =>
+    n.className?.includes("loop-task-outcome"),
+  )[0];
+  expect(completedOutcomeSection).toBeDefined();
+  expect(completedOutcomeSection.className).toBe("loop-task-outcome");
+  expect(
+    collectText(
+      collectNodes(completedOutcomeSection, (n) =>
+        n.className?.includes("loop-task-outcome-title"),
+      )[0],
+    ),
+  ).toBe("Resumen de Stitch");
+  expect(
+    collectNodes(completedOutcomeSection, (n) => n.className?.includes("loop-task-outcome-text"))[0]
+      .children,
+  ).toEqual([completedOutcome]);
+
+  // 3. FAILED task without outcome: omits empty outcome container, preserves archive & Stitch link.
+  const emptyDetail = openRow(2);
+  expect(collectNodes(emptyDetail, (n) => n.className?.includes("loop-task-outcome"))).toHaveLength(
+    0,
+  );
+  expect(collectText(emptyDetail)).toContain("Archivar tarea");
+  expect(collectText(emptyDetail)).toContain("Ver sugerencia en Stitch");
+
+  // 4. REFUSED task with whitespace-only outcome: omits outcome container and preserves static note.
+  const blankDetail = openRow(3);
+  expect(collectNodes(blankDetail, (n) => n.className?.includes("loop-task-outcome"))).toHaveLength(
+    0,
+  );
+  expect(collectText(blankDetail)).toContain(
+    "Stitch rechazó el pedido. Revisá el acceso y el cupo en Stitch.",
+  );
+});
