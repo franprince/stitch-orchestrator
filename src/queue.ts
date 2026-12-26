@@ -32,19 +32,41 @@ export type Job = {
   active: number;
 };
 
+export function validPullIdentity(p: { number?: unknown; head?: { sha?: unknown } }) {
+  return (
+    typeof p.number === "number" &&
+    Number.isSafeInteger(p.number) &&
+    p.number > 0 &&
+    typeof p.head?.sha === "string" &&
+    /^[a-f0-9]{40}$/.test(p.head.sha)
+  );
+}
+
+export function isCandidatePull(
+  p: {
+    base?: { ref?: unknown };
+    head?: { ref?: unknown; repo?: { full_name?: unknown } | null };
+  },
+  repo: Repo,
+  base: string | undefined = targets[repo],
+) {
+  return (
+    Boolean(base) &&
+    p.head?.repo?.full_name === fullName(repo) &&
+    p.base?.ref === base &&
+    typeof p.head?.ref === "string" &&
+    p.head.ref.startsWith("stitch/")
+  );
+}
+
 export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) {
   const pulls: Pull[] = [];
   for (let n = 1; ; n++) {
     const rows = await page(n);
     if (!Array.isArray(rows)) throw Error("Invalid GitHub response");
     for (const p of rows) {
-      if (
-        p.head.repo?.full_name === fullName(repo) &&
-        p.base.ref === targets[repo] &&
-        p.head.ref.startsWith("stitch/")
-      ) {
-        if (!Number.isSafeInteger(p.number) || !/^[a-f0-9]{40}$/.test(p.head.sha))
-          throw Error("Invalid PR identity");
+      if (isCandidatePull(p, repo)) {
+        if (!validPullIdentity(p)) throw Error("Invalid PR identity");
         pulls.push(p);
       }
     }

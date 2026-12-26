@@ -3,12 +3,13 @@ import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
 import { ServiceLifecycle } from "./lifecycle";
+import { ownRepo, WrongProject } from "./loop-api";
 import { LoopApps } from "./loop-apps";
 import { wireLoopCoordination } from "./loop-targets";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
-import { notifyPolicy } from "./policy";
+import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
@@ -233,21 +234,48 @@ if (cmd === "refresh-release") {
       }
     },
   });
+  const resolvedWorkspace = (repo: string) =>
+    workspace(repo) || panel.loopApps?.workspaceFor(repo) || "";
   initFeedbackTable(worker.q.db);
   const feedbackTask = lifecycle.schedule({
     name: "feedback",
     intervalMs: 300_000,
     run: async () => {
-      await sweepFeedback(worker.q.db, enabled, workspace, token, {
+      const policyRepos = [...new Set([...enabled, ...(panel.loopApps?.repos ?? [])])].filter(
+        (r) => r !== ownRepo,
+      );
+      await syncPolicies({
+        db: worker.q.db,
+        repos: policyRepos,
+        configuredWorkspace: workspace,
+        importedWorkspace: (r) => panel.loopApps?.workspaceFor(r) || "",
+        verifyImportedWritable: async (r, ws) =>
+          !!panel.loopApps && (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop",
+        token,
+        stopped: (r) => lifecycle.isStopping || stopped(r),
+      });
+      if (lifecycle.isStopping) return;
+      await sweepFeedback(worker.q.db, enabled, resolvedWorkspace, token, {
         request: fetch,
         stopped: (r) => lifecycle.isStopping || stopped(r),
+        verifyWritable: async (r, ws) => {
+          if (workspace(r)) return workspace(r) === ws;
+          if (!panel.loopApps || panel.loopApps.workspaceFor(r) !== ws) return false;
+          try {
+            return (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop";
+          } catch (err) {
+            if (err instanceof WrongProject) return false;
+            throw err;
+          }
+        },
       });
     },
   });
   if (process.env.GITHUB_TOKEN && additions.length) void onboardTask.start();
   if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length))
     void reconcileTask.start();
-  if (process.env.GITHUB_TOKEN && token && enabled.length) void feedbackTask.start();
+  if (process.env.GITHUB_TOKEN && token && (enabled.length || panel.loopApps))
+    void feedbackTask.start();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
     void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);

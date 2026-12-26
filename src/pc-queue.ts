@@ -21,7 +21,7 @@ export function managedProjects(db: Database, enabled: string[]) {
   );
 }
 
-function activeProjects(db: Database, enabled: string[]) {
+function activeProjects(db: Database, enabled: string[], forPRs = false) {
   const settings = db
     .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
     .get();
@@ -30,7 +30,10 @@ function activeProjects(db: Database, enabled: string[]) {
   if (controls.paused) return [];
   const paused = db.query("SELECT 1 FROM pauses WHERE scope IN ('*',?) AND ended IS NULL");
   return [...projects(db, enabled)].filter(
-    (repo) => controls.caps[repo] !== 0 && !paused.get(repo),
+    (repo) =>
+      controls.caps[repo] !== 0 &&
+      !paused.get(repo) &&
+      (!forPRs || controls.projects?.[repo]?.ci !== "github"),
   );
 }
 
@@ -74,7 +77,9 @@ export function requests(
       .map((r) => r.scope),
   );
   if (paused.has("*")) return [];
-  const active = new Set(activeProjects(db, registered));
+  // This setting only controls new PR dispatches. Release and post-merge
+  // verification have independent authorization and must keep running.
+  const active = new Set(activeProjects(db, registered, true));
   const eligibleRepos = [...active].filter((r) => enabled.includes(r));
   if (eligibleRepos.length && hasTable(db, "batches")) {
     const rows = db
