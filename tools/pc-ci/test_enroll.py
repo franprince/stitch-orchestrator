@@ -433,12 +433,25 @@ class Managed(unittest.TestCase):
                         return True
         return isinstance(expr, ast.Name) and expr.id in dispatched_vars
 
+    def _param_names(self, func_def):
+        args = func_def.args
+        names = {p.arg for p in args.posonlyargs} | {p.arg for p in args.args} | {p.arg for p in args.kwonlyargs}
+        if args.vararg is not None:
+            names.add(args.vararg.arg)
+        if args.kwarg is not None:
+            names.add(args.kwarg.arg)
+        return names
+
+    def _global_fetchers(self, func_def):
+        return set() if "api" in self._param_names(func_def) else {"api"}
+
     def _is_fetcher_expr(self, expr, fetchers):
         if isinstance(expr, ast.Name) and expr.id in fetchers:
             return True
         if isinstance(expr, ast.Lambda):
+            inner_fetchers = fetchers - self._param_names(expr)
             return any(
-                isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in fetchers
+                isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in inner_fetchers
                 for sub in ast.walk(expr.body)
             )
         return False
@@ -546,16 +559,20 @@ class Managed(unittest.TestCase):
                             and isinstance(sub.func, ast.Name)
                             and sub.func.id in private_defs):
                         callee = sub.func.id
-                        bound = {"api"} | self._bound_fetcher_params(sub, defs[callee], local_fetchers)
+                        callee_def = defs[callee]
+                        bound = self._global_fetchers(callee_def) | self._bound_fetcher_params(
+                            sub, callee_def, local_fetchers
+                        )
                         if callee not in seen_fetchers or not bound.issubset(seen_fetchers[callee]):
                             seen_fetchers.setdefault(callee, set()).update(bound)
-                            pending.append((defs[callee], set(seen_fetchers[callee])))
+                            pending.append((callee_def, set(seen_fetchers[callee])))
                     elif (isinstance(sub, ast.Name)
                             and isinstance(sub.ctx, ast.Load)
                             and sub.id in private_defs
                             and sub.id not in seen_fetchers):
-                        seen_fetchers[sub.id] = {"api"}
-                        pending.append((defs[sub.id], {"api"}))
+                        default_fetchers = self._global_fetchers(defs[sub.id])
+                        seen_fetchers[sub.id] = default_fetchers
+                        pending.append((defs[sub.id], set(default_fetchers)))
             used = sorted(
                 helper for helper, helper_fetchers in seen_fetchers.items()
                 if self._is_extracted_ci_control_helper(defs[helper], helper_fetchers)
@@ -623,6 +640,52 @@ class Managed(unittest.TestCase):
             + kwonly_default_api_helper
         )
         self.assertEqual(self._extracted_ci_control_helpers(with_kwonly_default_call), {"decide": ["_trace_route_kw"]})
+
+        shadowed_api_helper = (
+            '\n\ndef _trace_shadow_api(q, api=api):\n'
+            '    api("/pulls/%d" % q["pr"])\n'
+            '    return q["repo"]\n'
+        )
+        with_shadowed_positional_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_shadow_api(q, print)\n', 1)
+            + shadowed_api_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_shadowed_positional_override), {})
+
+        with_shadowed_keyword_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_shadow_api(q, api=print)\n', 1)
+            + shadowed_api_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_shadowed_keyword_override), {})
+
+        with_shadowed_default_call = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_shadow_api(q)\n', 1)
+            + shadowed_api_helper
+        )
+        self.assertEqual(
+            self._extracted_ci_control_helpers(with_shadowed_default_call),
+            {"decide": ["_trace_shadow_api"]},
+        )
+
+        shadowed_kwonly_api_helper = (
+            '\n\ndef _trace_shadow_api_kw(q, *, api=api):\n'
+            '    api("/pulls/%d" % q["pr"])\n'
+            '    return q["repo"]\n'
+        )
+        with_shadowed_kwonly_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_shadow_api_kw(q, api=print)\n', 1)
+            + shadowed_kwonly_api_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_shadowed_kwonly_override), {})
+
+        with_shadowed_kwonly_default_call = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_shadow_api_kw(q)\n', 1)
+            + shadowed_kwonly_api_helper
+        )
+        self.assertEqual(
+            self._extracted_ci_control_helpers(with_shadowed_kwonly_default_call),
+            {"decide": ["_trace_shadow_api_kw"]},
+        )
 
         regressed = (
             'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
