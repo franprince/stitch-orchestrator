@@ -442,6 +442,16 @@ jobs:
                 )
             return False
 
+        origin_develop_ref = "/".join(("origin", "develop"))
+        refs_remotes_prefix = "/".join(("refs", "remotes", ""))
+        validator_paths = {f"tools/pc-ci/{name}.py" for name in ("native", "enroll", "postmerge")}
+
+        def is_remote_ref_literal(text: str) -> bool:
+            return text == origin_develop_ref or text.startswith(refs_remotes_prefix)
+
+        def is_sha256_hex(text: str) -> bool:
+            return len(text) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in text)
+
         def inspect_git_elements(elements: list[ast.AST]):
             strings = [s for elt in elements if (s := str_value(elt)) is not None]
             for subcmd in cls.REMOTE_GIT_SUBCOMMANDS:
@@ -450,9 +460,8 @@ jobs:
             for subcmd in cls.HISTORY_FREEZE_GIT_SUBCOMMANDS:
                 if subcmd in strings:
                     violations.add(f"git-history-freeze:{subcmd}")
-            if any(
-                s in ("origin/develop", "refs/remotes/origin/develop") or s.startswith("refs/remotes/")
-                for s in strings
+            if ("rev-parse" in strings and "--verify" in strings) or any(
+                is_remote_ref_literal(s) for s in strings
             ):
                 violations.add("git-develop-ref-dependency")
             if "remote" in strings and "get-url" in strings:
@@ -467,7 +476,16 @@ jobs:
                         violations.add("git-config-argv-forwarding")
 
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if is_remote_ref_literal(node.value):
+                    violations.add("git-develop-ref-dependency")
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    if key is not None and str_value(key) in validator_paths:
+                        val_text = str_value(value)
+                        if val_text is not None and is_sha256_hex(val_text):
+                            violations.add("validator-digest-freeze")
+            elif isinstance(node, ast.Import):
                 for alias in node.names:
                     root = alias.name.split(".", 1)[0]
                     if root in cls.NETWORK_MODULES:
@@ -520,10 +538,15 @@ jobs:
 
         observed_develop_freeze_source = (
             "import subprocess\n"
+            "def _resolve_local_develop_base(repo_root):\n"
+            '    for candidate in ("refs/remotes/origin/develop", "refs/heads/develop", "develop"):\n'
+            '        res = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", candidate])\n'
+            "        if res.returncode == 0:\n"
+            "            return res.stdout.strip()\n"
             "def _changed_ci_validator_modules(repo_root, target_ref='HEAD'):\n"
-            '    subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "refs/remotes/origin/develop"])\n'
-            '    subprocess.run(["git", "-C", str(repo_root), "merge-base", "develop", target_ref])\n'
-            '    subprocess.run(["git", "-C", str(repo_root), "diff", "--name-only", "develop", "--", "tools/pc-ci/native.py"])\n'
+            "    base = _resolve_local_develop_base(repo_root)\n"
+            '    subprocess.run(["git", "-C", str(repo_root), "merge-base", base, target_ref])\n'
+            '    subprocess.run(["git", "-C", str(repo_root), "diff", "--name-only", base, "--", "tools/pc-ci/native.py"])\n'
         )
         self.assertEqual(
             self._remote_or_credential_leaks(observed_develop_freeze_source),
@@ -556,9 +579,15 @@ jobs:
                 ["git-history-freeze:merge-base"],
             ),
             (
-                "origin develop ref dependency",
-                'subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "refs/remotes/origin/develop"])\n',
+                "indirect develop ref resolution",
+                'for ref in ("refs/remotes/origin/develop", "develop"):\n'
+                '    subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", ref])\n',
                 ["git-develop-ref-dependency"],
+            ),
+            (
+                "validator digest pinning",
+                f'PINNED = {{"tools/pc-ci/native.py": "{"a" * 64}"}}\n',
+                ["validator-digest-freeze"],
             ),
         ):
             with self.subTest(case=label):
@@ -572,3 +601,16 @@ jobs:
                     [],
                     f"{test_file.name} must not perform remote git queries, freeze files against develop, or copy HTTP config into process args",
                 )
+
+        postmerge_tree = ast.parse(pathlib.Path(__file__).resolve().read_text(encoding="utf-8"))
+        imported_roots = {
+            alias.name.split(".", 1)[0]
+            for node in ast.walk(postmerge_tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        } | {
+            node.module.split(".", 1)[0]
+            for node in ast.walk(postmerge_tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        self.assertNotIn("subprocess", imported_roots)
