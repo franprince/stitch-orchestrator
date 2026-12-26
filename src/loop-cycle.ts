@@ -67,6 +67,14 @@ const syncing = "Esperando la sincronización con Stitch.";
 const credits = "Cupo de modelos agotado.";
 const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
 const GOAL_CONCURRENCY = 4;
+const setGoalProgress = (
+  goal: Goal,
+  progress: string,
+  tone: NonNullable<Goal["progressTone"]> = "info",
+) => {
+  goal.progress = progress;
+  goal.progressTone = tone;
+};
 const noWork = (b: Board, id: string) =>
   !(b.activeInsights ?? []).some((i) => !i.goals.length || i.goals.includes(id)) &&
   !b.solutions.some((s) => s.goals.includes(id)) &&
@@ -716,24 +724,23 @@ export class LoopCycle {
         if (status || g.health === 3 || !noWork(board, g.id))
           this.streak.clear.run(board.workspace + "/" + g.id);
         if (g.blocked) {
-          g.progress = "Stitch solicita información.";
-          g.progressTone = "blocked";
+          setGoalProgress(g, "Stitch solicita información.", "blocked");
         } else if (g.health === 3) {
-          g.progress = status ? "Óptimo · " + status : "Óptimo";
-          g.progressTone = "healthy";
+          setGoalProgress(g, status ? "Óptimo · " + status : "Óptimo", "healthy");
         } else if (!accepting(g)) {
-          g.progress = "Stitch está analizando el objetivo.";
-          g.progressTone = "info";
+          setGoalProgress(g, "Stitch está analizando el objetivo.");
         } else if (status && !issues.length) {
-          g.progress = status;
-          g.progressTone = "info";
+          setGoalProgress(g, status);
         } else if (!this.canSelect(repo)) {
           const routine = usesReviewRoutine(repo, this.config.env ?? {});
-          g.progress = routine ? "Configuración de la rutina de Claude incompleta." : credits;
-          g.progressTone = routine ? "error" : "info";
+          setGoalProgress(
+            g,
+            routine ? "Configuración de la rutina de Claude incompleta." : credits,
+            routine ? "error" : "info",
+          );
         } else if (!noWork(board, g.id)) {
           let progress = "Evaluando sugerencias.";
-          let progressTone: Goal["progressTone"] = "info";
+          let progressTone: NonNullable<Goal["progressTone"]> = "info";
           const issue = issues.find((i) => {
             const prior = this.effects.receipt(
               repo,
@@ -760,16 +767,14 @@ export class LoopCycle {
           if (issue) {
             toAssess.push({ goal: g, issue: issue.id });
           } else {
-            g.progress = progress;
-            g.progressTone = progressTone;
+            setGoalProgress(g, progress, progressTone);
           }
         } else {
           toRegenerate.push(g);
         }
       } catch {
         if (signal?.aborted) return;
-        g.progress = goalError;
-        g.progressTone = "error";
+        setGoalProgress(g, goalError, "error");
       }
     }
     let workspaceCheck: Promise<boolean> | undefined;
@@ -786,12 +791,10 @@ export class LoopCycle {
           if (!current()) return;
           try {
             const note = await this.assess(ctx, goal, issue, workspaceOk);
-            goal.progress = note;
-            goal.progressTone = note === refused ? "error" : "info";
+            setGoalProgress(goal, note, note === refused ? "error" : "info");
           } catch {
             if (signal?.aborted) return;
-            goal.progress = goalError;
-            goal.progressTone = "error";
+            setGoalProgress(goal, goalError, "error");
           }
         },
         () => !current(),
@@ -990,45 +993,27 @@ export class LoopCycle {
           const generation = await this.api.generation(repo, board, g.id);
           if (!current()) return undefined;
           if (generation?.state === "PROCESSING") {
-            g.progress = "Análisis en curso.";
-            g.progressTone = "info";
+            setGoalProgress(g, "Análisis en curso.");
             return undefined;
           }
-          if (prior?.state === "refused" && !generation) {
-            g.progress = refused;
-            g.progressTone = "error";
+          // A generation already requested against this exact execution (or before
+          // the first execution is reported) cannot advance until Stitch reports a
+          // different execution. Avoid another full inventory read on every poll
+          // while the request is still outstanding.
+          const activeReceipt = generation
+            ? this.effects.receipt(repo, "generate", subject, generation.executionId)
+            : prior;
+          if (activeReceipt?.state === "refused") {
+            setGoalProgress(g, refused, "error");
             return undefined;
           }
-          if (prior?.state === "unknown" && !generation) {
-            g.progress = unknown;
-            g.progressTone = "info";
+          if (activeReceipt?.state === "unknown") {
+            setGoalProgress(g, unknown);
             return undefined;
           }
-          if (prior?.state === "sent" && !generation) {
-            g.progress = syncing;
-            g.progressTone = "info";
+          if (activeReceipt?.state === "sent") {
+            setGoalProgress(g, syncing);
             return undefined;
-          }
-          // A generation already requested against this exact execution cannot
-          // advance until Stitch reports a different execution. Avoid another full
-          // inventory read on every poll while the request is still outstanding.
-          if (generation) {
-            const pending = this.effects.receipt(repo, "generate", subject, generation.executionId);
-            if (pending?.state === "refused") {
-              g.progress = refused;
-              g.progressTone = "error";
-              return undefined;
-            }
-            if (pending?.state === "unknown") {
-              g.progress = unknown;
-              g.progressTone = "info";
-              return undefined;
-            }
-            if (pending?.state === "sent") {
-              g.progress = syncing;
-              g.progressTone = "info";
-              return undefined;
-            }
           }
           const evidence = fingerprint(
             g.health,
@@ -1040,15 +1025,13 @@ export class LoopCycle {
           const streak = this.streak.read.get(subject);
           const attempts = streak?.evidence === evidence ? streak.attempts : 0;
           if (prior && attempts && Date.now() - prior.created < delay(attempts)) {
-            g.progress = "Esperando el próximo análisis.";
-            g.progressTone = "info";
+            setGoalProgress(g, "Esperando el próximo análisis.");
             return undefined;
           }
           return { goal: g, subject, generation, evidence, streak, attempts };
         } catch {
           if (ctx.signal?.aborted) return undefined;
-          g.progress = goalError;
-          g.progressTone = "error";
+          setGoalProgress(g, goalError, "error");
           return undefined;
         }
       },
@@ -1058,8 +1041,7 @@ export class LoopCycle {
     if (!candidates.length || !current()) return;
     if (board.readOnly) {
       for (const c of candidates) {
-        c.goal.progress = syncing;
-        c.goal.progressTone = "info";
+        setGoalProgress(c.goal, syncing);
       }
       return;
     }
@@ -1071,8 +1053,7 @@ export class LoopCycle {
     } catch {
       if (ctx.signal?.aborted) return;
       for (const c of candidates) {
-        c.goal.progress = goalError;
-        c.goal.progressTone = "error";
+        setGoalProgress(c.goal, goalError, "error");
       }
       return;
     }
@@ -1099,8 +1080,7 @@ export class LoopCycle {
         ) ||
         !this.canSelect(repo)
       ) {
-        g.progress = syncing;
-        g.progressTone = "info";
+        setGoalProgress(g, syncing);
         continue;
       }
       ready.push(c);
@@ -1112,8 +1092,7 @@ export class LoopCycle {
       async ({ goal: g, subject, generation, evidence, streak, attempts }) => {
         if (!current()) return;
         if (!this.canSelect(repo)) {
-          g.progress = syncing;
-          g.progressTone = "info";
+          setGoalProgress(g, syncing);
           return;
         }
         try {
@@ -1124,8 +1103,7 @@ export class LoopCycle {
             latest?.state === "PROCESSING" ||
             !this.canSelect(repo)
           ) {
-            g.progress = syncing;
-            g.progressTone = "info";
+            setGoalProgress(g, syncing);
             return;
           }
           const receipt = await this.effects.once(
@@ -1137,12 +1115,14 @@ export class LoopCycle {
           );
           if (receipt.state === "sent" && receipt.result && streak?.execution !== receipt.result)
             this.streak.save.run(subject, evidence, attempts + 1, receipt.result);
-          g.progress = deliveryNote(receipt.state, "Nuevo análisis solicitado.");
-          g.progressTone = receipt.state === "refused" ? "error" : "info";
+          setGoalProgress(
+            g,
+            deliveryNote(receipt.state, "Nuevo análisis solicitado."),
+            receipt.state === "refused" ? "error" : "info",
+          );
         } catch {
           if (ctx.signal?.aborted) return;
-          g.progress = goalError;
-          g.progressTone = "error";
+          setGoalProgress(g, goalError, "error");
         }
       },
       () => !current(),
