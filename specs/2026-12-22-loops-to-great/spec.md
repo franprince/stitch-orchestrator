@@ -159,6 +159,10 @@ Count sent and unconfirmed subscription routine reservations over rolling five-h
 
 Extend the project preference to separate selection, PR and task review including scope, and a fresh second opinion. In Codex mode queue screened evidence for the signed-in PC even during Claude cooldowns. Never fall back to Claude, reuse a Codex approval as a second opinion or replay an accepted/uncertain request. Bind choices to the exact alternatives and opinions to the patch, feedback and commits. Preserve unrelated batch and dependency settings.
 
+## Recovery from stalled reviews
+
+After one hour, allow a confirmed Claude PR review with no result branch to transfer once to Codex if selected. Preserve the original receipt and refuse ambiguous sends, mismatched or malformed results, and stale evidence. Show confirmed CI completion requests as progress and let the operator prioritize a fresh check of a linked PR.
+
 ## Read-only inspection and base-branch advice
 
 50. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links. Keep the API advice verdict backward-compatible by emitting only pre-existing verdicts (`suggest`, `review`, `reject`, `stale`), returning `suggest` with the read-only base-branch reason when no conflict or high risk applies, and derive the neutral `Solo lectura` display, ordering, search label, and filter in `src/ui/loops.js` from `project.readOnly`.

@@ -120,6 +120,12 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,140 B
 
 Local checks covered 1,146 Bun tests and 56 PC CI tests. A Chromium preview verified switching all six projects, keeping one role unchanged, reloading and individual settings at widths from 320 to 1350 px. Production activation requires updating the PC service between jobs before selecting the new roles.
 
+## Recovery from stalled reviews
+
+- [x] Verified timeout consent, late results, restart safety, Codex handoff, CI expiry, linked PR actions and dashboard states. Local checks passed with 1,150 Bun tests, 56 PC CI tests, Biome and TypeScript.
+
+Production rollout is separate. Deploy worker and dashboard after CI and verify the existing batch without requesting a retry.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.

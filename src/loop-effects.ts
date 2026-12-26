@@ -80,6 +80,54 @@ export class LoopEffects {
       )
       .get(fingerprint(repo, kind, subject, revision));
   }
+  // Preserve the confirmed Claude receipt. Only the PC can take this second,
+  // revision-bound offer, even if the operator later switches back to Claude.
+  timeoutReview(
+    repo: string,
+    subject: string,
+    revision: string,
+    offer?: string,
+    expected?: string,
+  ) {
+    const kind = "routine-review";
+    const transfer = fingerprint("codex-timeout", revision);
+    const read = () => this.receipt(repo, kind, subject, transfer);
+    const existing = read();
+    if (!offer || (!expected && existing?.state !== "retry")) return existing;
+    return this.db
+      .transaction(() => {
+        const current = read();
+        if (!this.prefersCodex(repo, "reviewer")) return current;
+        const now = Date.now();
+        const id = fingerprint(repo, kind, subject, transfer);
+        if (current) {
+          if (current.state === "retry" && now >= nextRetryAt(current))
+            this.db.run("UPDATE loop_effects SET created=? WHERE id=? AND state='retry'", [
+              now,
+              id,
+            ]);
+          return current;
+        }
+        const prior = this.receipt(repo, kind, subject, revision);
+        if (
+          !expected ||
+          prior?.state !== "sent" ||
+          prior.result !== expected ||
+          now - prior.created < hour
+        )
+          return;
+        this.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'retry',?)", [
+          id,
+          repo,
+          kind,
+          subject,
+          now,
+          offer,
+        ]);
+        return read();
+      })
+      .immediate();
+  }
   latest(repo: string, kind: string, subject: string) {
     return this.db
       .query<Receipt, [string, string, string]>(
