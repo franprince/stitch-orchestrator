@@ -49,6 +49,14 @@ export const delay = (attempts: number) =>
 export const nextRetryAt = (receipt: Pick<Receipt, "created" | "attempts" | "retry_at">) =>
   Math.max(receipt.created + delay(receipt.attempts), receipt.retry_at ?? 0);
 
+export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (!signal?.aborted) return false;
+  if (error === signal.reason) return true;
+  return (
+    typeof error === "object" && error !== null && "name" in error && error.name === "AbortError"
+  );
+}
+
 // Remote effects and paid verdicts use a write-ahead receipt. Only an
 // explicit refusal permits another send. Reads may prove completion after
 // a crash without ever replaying an ambiguous write.
@@ -267,7 +275,9 @@ export class LoopEffects {
     revision: string,
     run: () => Promise<string> | Promise<void>,
     routine?: { trigger: string; codexOffer?: string },
+    signal?: AbortSignal,
   ) {
+    if (signal?.aborted) return { state: "aborted" as const, result: null };
     const id = fingerprint(repo, kind, subject, revision);
     const now = Date.now();
     const read = this.db.query<Receipt, [string]>(
@@ -341,6 +351,7 @@ export class LoopEffects {
           .immediate()
       : claim();
     if ("note" in claimed) return { state: "deferred" as const, result: null, note: claimed.note };
+    const isRoutine = Boolean(routine && kind !== "review");
     if (claimed.changes) {
       try {
         const result = await run();
@@ -350,6 +361,25 @@ export class LoopEffects {
         ]);
         this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
       } catch (error) {
+        // Routine triggers only check cancellation before sending; once claimed,
+        // an in-flight independent AbortError must preserve the unknown receipt.
+        if (!isRoutine && isAbortError(error, signal)) {
+          if (prior) {
+            this.db.run(
+              "UPDATE loop_effects SET state=?,result=?,created=?,attempts=? WHERE id=? AND state='unknown'",
+              [prior.state, prior.result, prior.created, prior.attempts, id],
+            );
+            if (prior.retry_at > 0) {
+              this.db.run("INSERT OR REPLACE INTO loop_effect_retries(id,retry_at) VALUES(?,?)", [
+                id,
+                prior.retry_at,
+              ]);
+            }
+          } else {
+            this.db.run("DELETE FROM loop_effects WHERE id=? AND state='unknown'", [id]);
+          }
+          return { state: "aborted" as const, result: null };
+        }
         if (error instanceof Refused && error.status !== 429) {
           this.db.run(
             "UPDATE loop_effects SET state='refused',result=? WHERE id=? AND state='unknown'",
