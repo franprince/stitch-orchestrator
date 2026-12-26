@@ -235,41 +235,58 @@
   padding-top: 0;
 }
 .loop-group summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 4px;
   padding: 9px 6px;
   color: var(--soft);
   font-weight: 560;
   font-size: 13px;
   border-radius: 8px;
-  overflow-wrap: anywhere;
+}
+.loop-group summary > .project-icon {
+  grid-column: 1;
+  grid-row: 1;
 }
 .loop-group-name {
+  grid-column: 2;
+  grid-row: 1;
   min-width: 0;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .loop-readonly-pill {
-  flex: none;
+  grid-column: 2 / -1;
+  grid-row: 2;
+  justify-self: start;
   font-size: 11px;
   padding: 2px 7px;
   white-space: nowrap;
 }
 .loop-group-blocked {
-  margin-left: auto;
+  grid-column: 2 / -1;
+  grid-row: 2;
+  justify-self: start;
 }
-.loop-group:not([open]) .loop-group-blocked + .loop-group-count {
-  margin-left: 0;
+.loop-readonly-pill ~ .loop-group-blocked {
+  grid-row: 3;
 }
 .loop-group[open] .loop-group-blocked {
   display: none;
 }
 .loop-group-count {
-  margin-left: auto;
-  flex: none;
+  grid-column: 3;
+  grid-row: 1;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--soft);
 }
 .loop-group summary > .icon {
-  flex: none;
+  grid-column: 4;
+  grid-row: 1;
 }
 .loop-group[open] summary > .icon {
   transform: rotate(180deg);
@@ -696,6 +713,37 @@
 }
 .loop-detail-pr {
   margin-top: 14px;
+}
+.loop-task-outcome {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--inset);
+}
+.loop-task-outcome-error {
+  border-color: color-mix(in srgb, var(--pink) 34%, var(--border));
+  background: color-mix(in srgb, var(--pink) 9%, var(--inset));
+}
+.loop-task-outcome-title {
+  margin: 0 0 6px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.loop-task-outcome-error .loop-task-outcome-title {
+  color: var(--pink);
+}
+.loop-task-outcome-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .loop-result a {
   font-size: 13px;
