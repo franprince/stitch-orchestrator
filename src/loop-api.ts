@@ -1,8 +1,10 @@
+import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
+import { mapWithConcurrency } from "./concurrency";
 import { repoAliases } from "./config";
 import { fullName } from "./queue";
-import { stitchHeaders } from "./stitch";
+import { parseRetryAfterMs, recordStitchLimit, stitchBackoffUntil, stitchHeaders } from "./stitch";
 
 export const ownRepo = "stitch-orchestrator";
 type GoalProgressTone = "healthy" | "info" | "blocked" | "error";
@@ -65,16 +67,41 @@ export type Board = {
   solutions: Solution[];
   tasks: LoopTask[];
 };
+type CooldownScope = "shared" | "suggestion";
 export interface LoopAPI {
+  bindBackoff?(db: Database): void;
   read(repo: string): Promise<Board>;
   check(repo: string, board: Board, item: Solution): Promise<boolean>;
   start(repo: string, board: Board, item: Solution): Promise<LoopTask>;
-  dismiss?(repo: string, board: Board, insight: string, reason: string): Promise<void>;
+  dismiss?(
+    repo: string,
+    board: Board,
+    insight: string,
+    reason: string,
+    cooldown?: CooldownScope,
+  ): Promise<void>;
 }
+export const ASSESSMENT_TITLE_CONCURRENCY = 4;
+export const MAX_ASSESSMENT_TITLES = 2000;
+export const STITCH_MAX_PAGES = 200;
+export const MAX_ETAG_CACHE = 256;
+const MAX_ETAG_BODY_BYTES = 512 * 1024;
+
+export class StitchContractError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export class Refused extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    readonly retryAfterMs?: number,
+    readonly receivedAt?: number,
   ) {
     super(message);
   }
@@ -91,25 +118,53 @@ const masks = {
     "name,title,assessment,goals,insights,state,archived,updateTime,artifacts(pullRequest(url),completedMessage(summary),userVisibleFailureInfo(summary))",
   workspaces: "name,repositories(url,config(baseBranch))",
 };
+const isRecord = (v: unknown): v is Record<string, any> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+function records(items: unknown = []) {
+  if (!Array.isArray(items) || !items.every(isRecord))
+    throw new StitchContractError("invalid_collection", "Invalid Stitch collection");
+  return items;
+}
+
+function parseEnvelope(raw: unknown): Record<string, any> {
+  if (!isRecord(raw)) throw new StitchContractError("invalid_response", "Invalid Stitch response");
+  return raw;
+}
+function parseJsonEnvelope(text: string): Record<string, any> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new StitchContractError("invalid_json", "Invalid Stitch JSON");
+  }
+  return parseEnvelope(parsed);
+}
 const hash = (...parts: unknown[]) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const valid = (s: unknown) => typeof s === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(s);
 // Task associations are short IDs in v2alpha. The other collections use names.
 function id(value: string, prefix: string): string {
   if (valid(value)) return value;
-  const short = value?.startsWith(prefix + "/") ? value.slice(prefix.length + 1) : "";
-  if (!valid(short)) throw Error("Invalid Stitch reference");
+  const short =
+    typeof value === "string" && value.startsWith(prefix + "/")
+      ? value.slice(prefix.length + 1)
+      : "";
+  if (!valid(short)) throw new StitchContractError("invalid_reference", "Invalid Stitch reference");
   return short;
 }
-const refs = (values: string[] = [], prefix: string) => [
-  ...new Set(values.map((v) => id(v, prefix))),
-];
-function matches(repo: string, ws: any) {
-  const url = ws.repositories?.[0]?.url;
-  return (
-    ws.repositories?.length === 1 &&
-    (url === fullName(repo) || url === "https://github.com/" + fullName(repo))
-  );
+const refs = (values: string[] = [], prefix: string) => {
+  if (!Array.isArray(values)) {
+    throw new StitchContractError("invalid_reference", "Invalid Stitch reference");
+  }
+  return [...new Set(values.map((v) => id(v, prefix)))];
+};
+function matches(repo: string, ws: unknown) {
+  if (!isRecord(ws) || !Array.isArray(ws.repositories) || ws.repositories.length !== 1)
+    return false;
+  const first = ws.repositories[0];
+  if (!isRecord(first)) return false;
+  const url = first.url;
+  return url === fullName(repo) || url === "https://github.com/" + fullName(repo);
 }
 
 function taskOutcome(
@@ -128,7 +183,7 @@ function taskOutcome(
 function goal(
   base: string,
   g: {
-    name: string;
+    name?: unknown;
     title?: string;
     objective?: string;
     health?: number;
@@ -137,9 +192,13 @@ function goal(
     updateTime?: string;
   },
 ): Goal {
+  if (typeof g.name !== "string") {
+    throw new StitchContractError("invalid_reference", "Invalid Stitch reference");
+  }
   if (g.health !== undefined && (!Number.isInteger(g.health) || g.health < -3 || g.health > 3))
-    throw Error("Invalid goal health");
-  if (g.states !== undefined && !Array.isArray(g.states)) throw Error("Invalid goal state");
+    throw new StitchContractError("invalid_goal_health", "Invalid goal health");
+  if (g.states !== undefined && !Array.isArray(g.states))
+    throw new StitchContractError("invalid_goal_state", "Invalid goal state");
   return {
     id: id(g.name, base + "/goals"),
     title: g.title || g.objective || "Loop",
@@ -154,9 +213,15 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
   const names = repoAliases(repo);
   let pr: number | undefined;
   let ambiguousPR = false;
-  for (const artifact of t.artifacts ?? []) {
+  const artifacts = records(t.artifacts);
+  for (const artifact of artifacts) {
     if (!artifact.pullRequest) continue;
-    const m = artifact.pullRequest?.url?.match(
+    if (
+      !isRecord(artifact.pullRequest) ||
+      (artifact.pullRequest.url !== undefined && typeof artifact.pullRequest.url !== "string")
+    )
+      throw new StitchContractError("invalid_artifact", "Invalid Stitch pull request");
+    const m = artifact.pullRequest.url?.match(
       /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)$/,
     );
     if (
@@ -179,7 +244,7 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
     pr,
     ambiguousPR: ambiguousPR || undefined,
     ...(t.archived === true && { remoteArchived: true }),
-    ...taskOutcome(t.artifacts),
+    ...taskOutcome(artifacts),
   };
 }
 
@@ -193,8 +258,8 @@ function solution(base: string, a: any, issues: Map<string, any>, goals: Goal[])
     base + "/goals",
   ).sort();
   if (!links.length || !links.every((g) => goals.some((v) => v.id === g))) return;
-  const axes = a.comparisonData?.axes ?? [];
-  const level = (name: string) => axes.find((axis: any) => axis[name])?.[name].level;
+  const axes = records(a.comparisonData?.axes);
+  const level = (name: string) => axes.find((axis) => axis[name])?.[name].level;
   const item = {
     id: assessment,
     goals: links,
@@ -211,8 +276,15 @@ function solution(base: string, a: any, issues: Map<string, any>, goals: Goal[])
 }
 
 export class StitchLoops implements LoopAPI {
+  private backoffDb?: Database;
+
+  bindBackoff(db: Database) {
+    this.backoffDb = db;
+  }
+
   private ownWorkspace = "";
   private assessmentTitles = new Map<string, string>();
+  private validators = new Map<string, { etag: string; body: string }>();
 
   constructor(
     private token: string,
@@ -222,36 +294,112 @@ export class StitchLoops implements LoopAPI {
     private imported: (repo: string) => string | undefined = () => undefined,
   ) {}
 
-  private async call(repo: string, path: string, body?: object, method = body ? "POST" : "GET") {
+  private rememberAssessmentTitle(key: string, title: string) {
+    if (this.assessmentTitles.has(key)) this.assessmentTitles.delete(key);
+    this.assessmentTitles.set(key, title);
+    while (this.assessmentTitles.size > MAX_ASSESSMENT_TITLES) {
+      const oldest = this.assessmentTitles.keys().next().value;
+      if (oldest === undefined) break;
+      this.assessmentTitles.delete(oldest);
+    }
+  }
+
+  private getAssessmentTitle(key: string): string | undefined {
+    const value = this.assessmentTitles.get(key);
+    if (value === undefined) return undefined;
+    this.assessmentTitles.delete(key);
+    this.assessmentTitles.set(key, value);
+    return value;
+  }
+
+  private rememberValidator(path: string, etag: string, body: string) {
+    if (Buffer.byteLength(body) > MAX_ETAG_BODY_BYTES) return;
+    if (this.validators.has(path)) this.validators.delete(path);
+    this.validators.set(path, { etag, body });
+    while (this.validators.size > MAX_ETAG_CACHE) {
+      const oldest = this.validators.keys().next().value;
+      if (oldest === undefined) break;
+      this.validators.delete(oldest);
+    }
+  }
+
+  private async call(
+    repo: string,
+    path: string,
+    body?: object,
+    method = body ? "POST" : "GET",
+    cooldown: CooldownScope = "shared",
+  ) {
     if (this.stopped(repo)) throw Error("Paused");
+    const now = Date.now();
+    const until = this.backoffDb && stitchBackoffUntil(this.backoffDb, now);
+    if (until) throw new Refused("Stitch 429", 429, until - now, now);
+    const isGet = method === "GET" && !body;
+    const headers = stitchHeaders(this.token, { json: Boolean(body) });
+    const cached = isGet ? this.validators.get(path) : undefined;
+    if (cached) headers["If-None-Match"] = cached.etag;
     const res = await this.request(root + path, {
-      headers: stitchHeaders(this.token),
+      headers,
       method,
       body: body && JSON.stringify(body),
       redirect: "error",
       signal: AbortSignal.timeout(15000),
     });
     apiQuotas.observe("Stitch", res);
-    if (body && [400, 401, 403, 404, 422, 429].includes(res.status))
+    if (isGet && res.status === 304 && cached) {
+      this.validators.delete(path);
+      this.validators.set(path, cached);
+      return parseJsonEnvelope(cached.body);
+    }
+    if (res.status === 429) {
+      const receivedAt = Date.now();
+      const err = new Refused(
+        "Stitch 429",
+        429,
+        parseRetryAfterMs(res.headers.get("retry-after"), receivedAt),
+        receivedAt,
+      );
+      if (this.backoffDb && cooldown === "shared") recordStitchLimit(this.backoffDb, err);
+      throw err;
+    }
+    if (body && res.status >= 400 && res.status < 500 && res.status !== 408) {
       throw new Refused("Stitch " + res.status, res.status);
+    }
     if (!res.ok) throw Error("Stitch " + res.status);
-    return res.json();
+    const etag = isGet ? res.headers.get("etag") : null;
+    if (etag) {
+      const text = await res.text();
+      const parsed = parseJsonEnvelope(text);
+      this.rememberValidator(path, etag, text);
+      return parsed;
+    }
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch {
+      throw new StitchContractError("invalid_json", "Invalid Stitch JSON");
+    }
+    return parseEnvelope(parsed);
   }
 
   private async list(repo: string, base: string, key: keyof typeof masks, filter = "") {
-    const rows: any[] = [];
+    const rows: Record<string, any>[] = [];
     const query = new URLSearchParams({
       pageSize: "100",
       fields: "nextPageToken," + key + "(" + masks[key] + ")",
     });
     if (filter) query.set("filter", filter);
-    for (let n = 0; n < 100; n++) {
+    for (let n = 0; n < STITCH_MAX_PAGES; n++) {
       const page = await this.call(repo, base + key + "?" + query);
-      rows.push(...(page[key] ?? []));
+      const items = records(page[key]);
+      if (page.nextPageToken !== undefined && typeof page.nextPageToken !== "string") {
+        throw new StitchContractError("invalid_page_token", "Invalid Stitch page token");
+      }
+      rows.push(...items);
       if (!page.nextPageToken) return rows;
       query.set("pageToken", page.nextPageToken);
     }
-    throw Error("Incomplete Stitch results");
+    throw new StitchContractError("incomplete_results", "Incomplete Stitch results");
   }
 
   async workspaces() {
@@ -325,7 +473,7 @@ export class StitchLoops implements LoopAPI {
     const goals = loops.map((g) => goal(base, g));
     const assessments = new Map(options.map((a) => [id(a.name, base + "/assessments"), a]));
     for (const [aid, a] of assessments) {
-      if (typeof a.title === "string") this.assessmentTitles.set(base + "/" + aid, a.title);
+      if (typeof a.title === "string") this.rememberAssessmentTitle(base + "/" + aid, a.title);
     }
     const extraAssessments = new Map<string, any>();
     const missingTitleIds = [
@@ -333,23 +481,32 @@ export class StitchLoops implements LoopAPI {
         jobs
           .filter((t) => !t.title && t.assessment)
           .map((t) => id(t.assessment, base + "/assessments"))
-          .filter((aid) => !assessments.has(aid) && !this.assessmentTitles.has(base + "/" + aid)),
+          .filter(
+            (aid) =>
+              !assessments.has(aid) && this.getAssessmentTitle(base + "/" + aid) === undefined,
+          ),
       ),
     ];
     if (missingTitleIds.length) {
-      await Promise.all(
-        missingTitleIds.map(async (aid) => {
+      await mapWithConcurrency(
+        missingTitleIds,
+        ASSESSMENT_TITLE_CONCURRENCY,
+        async (aid) => {
           try {
             const a = await this.call(
               repo,
               base + "/assessments/" + aid + "?fields=name,title,insights",
             );
             extraAssessments.set(aid, a);
-            this.assessmentTitles.set(base + "/" + aid, a.title || "");
+            this.rememberAssessmentTitle(
+              base + "/" + aid,
+              typeof a.title === "string" ? a.title : "",
+            );
           } catch (err) {
-            if (this.stopped(repo)) throw err;
+            if (this.stopped(repo) || (err instanceof Refused && err.status === 429)) throw err;
           }
-        }),
+        },
+        () => this.stopped(repo),
       );
     }
     const taken = new Set<string>();
@@ -361,11 +518,15 @@ export class StitchLoops implements LoopAPI {
         ? (assessments.get(row.assessment) ?? extraAssessments.get(row.assessment))
         : undefined;
       const fallbackTitle =
-        a?.title || (row.assessment ? this.assessmentTitles.get(base + "/" + row.assessment) : "");
+        a?.title ||
+        (row.assessment ? this.getAssessmentTitle(base + "/" + row.assessment) : "") ||
+        "";
       if (!t.title && fallbackTitle) row.title = fallbackTitle;
       row.insights = [...new Set([...row.insights, ...refs(a?.insights, base + "/insights")])];
       for (const k of row.insights) taken.add(k);
-      const active = row.insights.map((k) => issues.get(k)).filter((i) => i?.state === "ACTIVE");
+      const active = row.insights
+        .map((k) => issues.get(k))
+        .filter((i): i is Record<string, any> => i?.state === "ACTIVE");
       if (active.length) {
         row.problem = active
           .map((i) => i.title)
@@ -459,7 +620,7 @@ export class StitchLoops implements LoopAPI {
         (result.goalId && result.goalId !== key) ||
         !["PROCESSING", "COMPLETED", "FAILED", "CANCELLED"].includes(result.state)
       )
-        throw Error("Invalid generation");
+        throw new StitchContractError("invalid_generation", "Invalid generation");
       return { state: result.state, executionId: result.executionId };
     } catch (error) {
       if (error instanceof Error && error.message === "Stitch 404") return;
@@ -473,7 +634,7 @@ export class StitchLoops implements LoopAPI {
       goals: [name],
     });
     if (typeof result.executionId !== "string" || !result.executionId)
-      throw Error("Unconfirmed generation");
+      throw new StitchContractError("unconfirmed_generation", "Unconfirmed generation");
     return result.executionId;
   }
 
@@ -503,7 +664,8 @@ export class StitchLoops implements LoopAPI {
   async resolve(repo: string, board: Board, key: string, reason: string) {
     const name = this.resource(board, "insights", key);
     const value = await this.call(repo, name + ":resolve", { etag: board.etags?.get(key), reason });
-    if (value.name !== name || value.state !== "RESOLVED") throw Error("Unconfirmed resolution");
+    if (value.name !== name || value.state !== "RESOLVED")
+      throw new StitchContractError("unconfirmed_resolution", "Unconfirmed resolution");
   }
 
   async readTask(repo: string, board: Board, key: string) {
@@ -521,12 +683,13 @@ export class StitchLoops implements LoopAPI {
     const path = this.resource(board, "tasks", key) + "/activities";
     const result = await this.call(repo, path, { userMessaged: { userMessage: text } });
     if (
-      !result.name?.startsWith(path + "/") ||
+      typeof result.name !== "string" ||
+      !result.name.startsWith(path + "/") ||
       !valid(result.name.slice(path.length + 1)) ||
       result.state === "FAILED"
     )
-      throw Error("Unconfirmed activity");
-    return result.name as string;
+      throw new StitchContractError("unconfirmed_activity", "Unconfirmed activity");
+    return result.name;
   }
 
   async archiveTask(repo: string, board: Board, key: string) {
@@ -537,19 +700,33 @@ export class StitchLoops implements LoopAPI {
       { name, archived: true },
       "PATCH",
     );
-    if (result.name !== name || result.archived !== true) throw Error("Unconfirmed archive");
+    if (result.name !== name || result.archived !== true)
+      throw new StitchContractError("unconfirmed_archive", "Unconfirmed archive");
   }
 
-  async dismiss(repo: string, board: Board, insight: string, reason: string) {
+  async dismiss(
+    repo: string,
+    board: Board,
+    insight: string,
+    reason: string,
+    cooldown: CooldownScope = "shared",
+  ) {
     if (board.readOnly) throw new WrongProject();
     const etag = board.etags?.get(insight);
     if (!valid(insight) || !valid(board.workspace)) throw new WrongProject();
     const name = "workspaces/" + board.workspace + "/insights/" + insight;
-    const result = await this.call(repo, name + ":dismiss", {
-      ...(etag && { etag }),
-      dismissReason: reason,
-    });
-    if (result.name !== name || result.state !== "DISMISSED") throw Error("Unconfirmed dismissal");
+    const result = await this.call(
+      repo,
+      name + ":dismiss",
+      {
+        ...(etag && { etag }),
+        dismissReason: reason,
+      },
+      "POST",
+      cooldown,
+    );
+    if (result.name !== name || result.state !== "DISMISSED")
+      throw new StitchContractError("unconfirmed_dismissal", "Unconfirmed dismissal");
   }
 
   async start(repo: string, board: Board, item: Solution) {
@@ -569,7 +746,7 @@ export class StitchLoops implements LoopAPI {
       !item.insights.every((k) => row.insights.includes(k)) ||
       !item.goals.every((k) => row.goals.includes(k))
     )
-      throw Error("Unconfirmed association");
+      throw new StitchContractError("unconfirmed_association", "Unconfirmed association");
     return row;
   }
 }

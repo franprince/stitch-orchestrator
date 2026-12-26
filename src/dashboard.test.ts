@@ -18496,17 +18496,17 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
 
   for (const doc of [loopsSpec, loopsPlan, loopsTasks]) {
     expect(doc).not.toMatch(/^(<<<<<<<|=======|>>>>>>>)/m);
-    for (const num of [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50]) {
+    for (const num of [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51]) {
       const matches = doc.match(new RegExp(`^(?:-\\s+(?:\\[x\\]\\s+)?)?${num}\\.`, "gm")) ?? [];
       expect(matches).toHaveLength(1);
     }
   }
-  expect(loopsSpec).toMatch(/^49\.\s+Preserve the resolved workspace `baseBranch`/m);
-  expect(loopsSpec).toMatch(/^50\.\s+Keep task starts and automatic dispatch blocked/m);
-  expect(loopsPlan).toMatch(/^- 49\.\s+Preserve `baseBranch`/m);
-  expect(loopsPlan).toMatch(/^- 50\.\s+Replace disabled row checkboxes/m);
-  expect(loopsTasks).toMatch(/^- \[x\] 49\.\s+Verify `baseBranch` preservation/m);
-  expect(loopsTasks).toMatch(/^- \[x\] 50\.\s+Verify read-only `Solo lectura` derivation/m);
+  expect(loopsSpec).toMatch(/^50\.\s+Preserve the resolved workspace `baseBranch`/m);
+  expect(loopsSpec).toMatch(/^51\.\s+Keep task starts and automatic dispatch blocked/m);
+  expect(loopsPlan).toMatch(/^- 50\.\s+Preserve `baseBranch`/m);
+  expect(loopsPlan).toMatch(/^- 51\.\s+Replace disabled row checkboxes/m);
+  expect(loopsTasks).toMatch(/^- \[x\] 50\.\s+Verify `baseBranch` preservation/m);
+  expect(loopsTasks).toMatch(/^- \[x\] 51\.\s+Verify read-only `Solo lectura` derivation/m);
 });
 
 test("batchSummaries exposes sanitized scopeRepair metadata and omits it for standard batches", () => {

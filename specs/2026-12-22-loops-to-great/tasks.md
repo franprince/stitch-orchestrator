@@ -97,7 +97,15 @@ Local verification for 45–46 passed on Bun 1.4.5 with a frozen install, Biome,
 
 Local verification for 48 passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,070 Bun tests and 55 PC CI tests. A temporary copy including PR #274 at 5b80b7e also passed typecheck and 321 focused tests. The provider responses were simulated. No live trigger or deployment was performed.
 
+- [x] 49. Verify Stitch integration hardening fixes (read-only policy guard, polling halt on shared cooldown, `Retry-After` persistence in `loop_effect_retries` and `loop_dismissals`, response-time cooldown anchors, terminal `refused` messages across `LoopCycle` and `LoopReview`, real `LoopCycle.advance()` approval persistence, specs, and dashboard help). Run repository checks.
+
+Local verification for 49 passed with Bun 1.4.5, Biome (`247` files clean), `tsc --noEmit`, `1,106` Bun tests across `65` files, and `56` PC CI Python tests. Provider responses were simulated; no live trigger or deployment was performed.
+
+- [x] 49 follow-up. Exercise concurrent errors, preflight and pagination cooldowns, changed import branches, malformed responses and dismissal controls. Verify operator guidance and run repository checks.
+
+Local verification for the follow-up passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,113 Bun tests and 56 PC CI tests. The full Bun suite ran in an isolated checkout. Stitch requests used simulated responses. No production rollout.
+
 ## Read-only inspection and base-branch advice
 
-- [x] 49. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
-- [x] 50. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.
+- [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 51. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.

@@ -53,6 +53,10 @@ export class LoopApps {
     this.api = new StitchLoops(token, configured, stopped, request, (repo) => this.saved.get(repo));
   }
 
+  workspaceFor(repo: string): string {
+    return this.configured(repo) || this.saved.get(repo) || "";
+  }
+
   private async candidates() {
     const apps: Workspace[] = [];
     for (const ws of await this.api.workspaces()) {
