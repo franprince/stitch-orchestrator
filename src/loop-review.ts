@@ -77,9 +77,10 @@ export class LoopReview {
     input: string,
     paths: string[],
     current: () => boolean,
+    signal?: AbortSignal,
   ) {
     const env = this.config.env ?? {};
-    if (input.length > 300_000) return;
+    if (signal?.aborted || input.length > 300_000) return;
     const pc = this.effects.prefersCodex(repo, "reviewer");
     if (!pc && !loopModelAvailable(repo, env)) return;
     const task =
@@ -92,6 +93,7 @@ export class LoopReview {
       subject,
       key,
       async () => {
+        if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
         if (!current() || this.effects.prefersCodex(repo, "reviewer")) throw Error("Stale");
         const reply = await loopOpinion(
           repo,
@@ -104,6 +106,7 @@ export class LoopReview {
             schemaName: "loop_review",
             schema,
             maxOutputTokens: 4096,
+            signal,
           },
         );
         const value = decision(reply.text, verdicts, paths);
@@ -121,6 +124,7 @@ export class LoopReview {
           ? JSON.stringify({ provider: "codex", purpose: "task", input: JSON.parse(input) })
           : undefined,
       },
+      signal,
     );
     if (result.state === "sent" && result.result) {
       const answer = JSON.parse(result.result);
@@ -152,11 +156,13 @@ export class LoopReview {
       priorRegression,
       claimRefresh,
       admissionOnly,
+      signal,
     }: {
       recovery?: string;
       priorRegression?: Regression;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
       admissionOnly?: { base?: string };
+      signal?: AbortSignal;
     },
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
@@ -195,6 +201,7 @@ export class LoopReview {
         JSON.stringify({ task, closedPR: row?.num, head: row?.sha }),
         [],
         current,
+        signal,
       );
       if (!vote) return pc ? hold("Sin dictamen confirmado de Codex en la PC.") : noVote();
       if (vote.verdict === "complete" && t.state === "COMPLETED" && t.outcome && !t.pr)
@@ -525,13 +532,14 @@ export class LoopReview {
           regression,
           ...(repairOnly && { repairOnly }),
         },
+        signal,
       });
       if (!result.vote)
         return { ...hold(result.note), pending: result.pending, queued: result.queued };
       vote = result.vote;
       routineProof = result.proof;
       codex = !!result.codex;
-    } else vote = await this.opinion(repo, subject, input, item.paths, current);
+    } else vote = await this.opinion(repo, subject, input, item.paths, current, signal);
     if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");
