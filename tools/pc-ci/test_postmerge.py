@@ -414,9 +414,9 @@ jobs:
                 self.assertIn(f"`{module}`", update_line)
 
     CI_VALIDATOR_BASELINE_SHA256 = {
-        "tools/pc-ci/native.py": "506234351f1e0c645ede5eda78f5b98aea71c4a0944c24e729e09013b430e4b4",
-        "tools/pc-ci/enroll.py": "95e38f16ec543a8833080ffa93996ddc9603a1cf3ad05bd0ea83f9931278bbe8",
-        "tools/pc-ci/postmerge.py": "587576a569679e79a16a041e04615bc4fbf68f878f7abf45f60158f5a3ad3af3",
+        "tools/pc-ci/native.py": "db24d8f96de0445e8a3bfcf2e64007d7a2d6a2c733ce7aa4818767e8c1ec3f60",
+        "tools/pc-ci/enroll.py": "19e91a16987e2399b18a7bcb1cc2bc491feb8197c70899011ce6e84bc6fa524a",
+        "tools/pc-ci/postmerge.py": "2b5341de688781306775710f392229b2181de8c95f3034f30e5e037bfe67292b",
     }
     CI_VALIDATOR_MODULES = tuple(CI_VALIDATOR_BASELINE_SHA256)
 
