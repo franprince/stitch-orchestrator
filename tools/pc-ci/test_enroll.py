@@ -397,13 +397,118 @@ class Managed(unittest.TestCase):
         self.assertFalse(receipt.exists())
         self.assertEqual(writes, [])
 
-    def _is_extracted_ci_control_helper(self, node):
-        for sub in ast.walk(node):
+    def _api_path_markers(self, expr, bindings):
+        markers = set()
+        for sub in ast.walk(expr):
             if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                 value = sub.value
-                if (any(marker in value for marker in ("/pulls/", "/branches/", "/actions/runs?", "/contents/"))
-                        or value in ("dispatched", "/labels")
-                        or value.startswith("/labels?")):
+                for marker in ("/pulls/", "/branches/", "/actions/runs?", "/contents/"):
+                    if marker in value:
+                        markers.add(marker)
+                if value == "/labels" or value.startswith("/labels?"):
+                    markers.add("/labels")
+            elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in bindings:
+                markers.update(bindings[sub.id])
+        return markers
+
+    def _is_dispatched_path(self, expr, dispatched_vars):
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            for side in (expr.left, expr.right):
+                if (isinstance(side, ast.Constant) and side.value == "dispatched") or (
+                    isinstance(side, ast.Name) and side.id in dispatched_vars
+                ):
+                    return True
+                if self._is_dispatched_path(side, dispatched_vars):
+                    return True
+        if isinstance(expr, ast.Call):
+            callee = expr.func
+            name = callee.attr if isinstance(callee, ast.Attribute) else (
+                callee.id if isinstance(callee, ast.Name) else None
+            )
+            if name in ("joinpath", "join"):
+                for arg in expr.args:
+                    if (isinstance(arg, ast.Constant) and arg.value == "dispatched") or (
+                        isinstance(arg, ast.Name) and arg.id in dispatched_vars
+                    ):
+                        return True
+        return isinstance(expr, ast.Name) and expr.id in dispatched_vars
+
+    def _is_fetcher_expr(self, expr, fetchers):
+        if isinstance(expr, ast.Name) and expr.id in fetchers:
+            return True
+        if isinstance(expr, ast.Lambda):
+            return any(
+                isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in fetchers
+                for sub in ast.walk(expr.body)
+            )
+        return False
+
+    def _bound_fetcher_params(self, call, callee_def, caller_fetchers):
+        bound = set()
+        positional = list(callee_def.args.posonlyargs) + list(callee_def.args.args)
+        for index, arg in enumerate(call.args):
+            if index < len(positional) and self._is_fetcher_expr(arg, caller_fetchers):
+                bound.add(positional[index].arg)
+        known_params = {p.arg for p in positional} | {p.arg for p in callee_def.args.kwonlyargs}
+        for kw in call.keywords:
+            if kw.arg in known_params and self._is_fetcher_expr(kw.value, caller_fetchers):
+                bound.add(kw.arg)
+        defaults = callee_def.args.defaults
+        if defaults:
+            for param, default in zip(positional[-len(defaults):], defaults):
+                if self._is_fetcher_expr(default, {"api"}):
+                    bound.add(param.arg)
+        for param, default in zip(callee_def.args.kwonlyargs, callee_def.args.kw_defaults):
+            if default is not None and self._is_fetcher_expr(default, {"api"}):
+                bound.add(param.arg)
+        return bound
+
+    def _local_bindings(self, node, fetchers):
+        path_bindings = {}
+        dispatched_vars = set()
+        local_fetchers = set(fetchers)
+        assignments = []
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Assign):
+                for target in sub.targets:
+                    if isinstance(target, ast.Name):
+                        assignments.append((target.id, sub.value))
+            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.value is not None:
+                assignments.append((sub.target.id, sub.value))
+            elif isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                assignments.append((sub.target.id, sub.value))
+        changed = True
+        while changed:
+            changed = False
+            for name, value in assignments:
+                markers = self._api_path_markers(value, path_bindings)
+                if markers and not markers.issubset(path_bindings.get(name, set())):
+                    path_bindings.setdefault(name, set()).update(markers)
+                    changed = True
+                if name not in dispatched_vars and self._is_dispatched_path(value, dispatched_vars):
+                    dispatched_vars.add(name)
+                    changed = True
+                if name not in local_fetchers and self._is_fetcher_expr(value, local_fetchers):
+                    local_fetchers.add(name)
+                    changed = True
+        return path_bindings, dispatched_vars, local_fetchers
+
+    def _is_extracted_ci_control_helper(self, node, fetchers):
+        path_bindings, dispatched_vars, local_fetchers = self._local_bindings(node, fetchers)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Name) and sub.func.id in local_fetchers:
+                    call_args = list(sub.args) + [kw.value for kw in sub.keywords]
+                    if any(self._api_path_markers(arg, path_bindings) for arg in call_args):
+                        return True
+                if self._is_dispatched_path(sub, dispatched_vars):
+                    return True
+                if (isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr in ("mkdir", "touch", "exists")
+                        and self._is_dispatched_path(sub.func.value, dispatched_vars)):
+                    return True
+            elif isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div):
+                if self._is_dispatched_path(sub, dispatched_vars):
                     return True
         return False
 
@@ -414,24 +519,38 @@ class Managed(unittest.TestCase):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
         private_defs = {name for name in defs if name.startswith("_")}
-        controls = ("decide", "process", "loop_check", "process_loop")
+        controls = {
+            "decide": {"api", "get"},
+            "process": {"api"},
+            "loop_check": {"api", "get"},
+            "process_loop": {"api"},
+        }
         extracted = {}
-        for name in controls:
+        for name, initial_fetchers in controls.items():
             self.assertIn(name, defs)
-            seen = set()
-            pending = [defs[name]]
+            seen_fetchers = {}
+            pending = [(defs[name], set(initial_fetchers))]
             while pending:
-                current_node = pending.pop()
+                current_node, current_fetchers = pending.pop()
+                _, _, local_fetchers = self._local_bindings(current_node, current_fetchers)
                 for sub in ast.walk(current_node):
-                    if (isinstance(sub, ast.Name)
+                    if (isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Name)
+                            and sub.func.id in private_defs):
+                        callee = sub.func.id
+                        bound = {"api"} | self._bound_fetcher_params(sub, defs[callee], local_fetchers)
+                        if callee not in seen_fetchers or not bound.issubset(seen_fetchers[callee]):
+                            seen_fetchers.setdefault(callee, set()).update(bound)
+                            pending.append((defs[callee], set(seen_fetchers[callee])))
+                    elif (isinstance(sub, ast.Name)
                             and isinstance(sub.ctx, ast.Load)
                             and sub.id in private_defs
-                            and sub.id not in seen):
-                        seen.add(sub.id)
-                        pending.append(defs[sub.id])
+                            and sub.id not in seen_fetchers):
+                        seen_fetchers[sub.id] = {"api"}
+                        pending.append((defs[sub.id], {"api"}))
             used = sorted(
-                helper for helper in seen
-                if self._is_extracted_ci_control_helper(defs[helper])
+                helper for helper, helper_fetchers in seen_fetchers.items()
+                if self._is_extracted_ci_control_helper(defs[helper], helper_fetchers)
             )
             if used:
                 extracted[name] = used
@@ -447,6 +566,15 @@ class Managed(unittest.TestCase):
             + "\n\ndef _unrelated_helper(value):\n    return value\n"
         )
         self.assertEqual(self._extracted_ci_control_helpers(with_invoked_private), {})
+
+        with_logging_private = (
+            source.replace('    repo = q["repo"]\n', '    repo = _log_route(q)\n', 1)
+            + '\n\ndef _log_route(q):\n'
+              '    """Record the /pulls/ and /actions/runs? API path for diagnostics."""\n'
+              '    print("/pulls/%d" % q["pr"], "/contents/", "/labels?per_page=100", "dispatched")\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_logging_private), {})
 
         regressed = (
             'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
