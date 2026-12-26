@@ -351,6 +351,7 @@ export class LoopEffects {
           .immediate()
       : claim();
     if ("note" in claimed) return { state: "deferred" as const, result: null, note: claimed.note };
+    const isRoutine = Boolean(routine && kind !== "review");
     if (claimed.changes) {
       try {
         const result = await run();
@@ -360,7 +361,9 @@ export class LoopEffects {
         ]);
         this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
       } catch (error) {
-        if (isAbortError(error, signal)) {
+        // Routine triggers only check cancellation before sending; once claimed,
+        // an in-flight independent AbortError must preserve the unknown receipt.
+        if (!isRoutine && isAbortError(error, signal)) {
           if (prior) {
             this.db.run(
               "UPDATE loop_effects SET state=?,result=?,created=?,attempts=? WHERE id=? AND state='unknown'",
