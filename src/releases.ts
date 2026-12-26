@@ -35,6 +35,19 @@ import {
 
 export { nightly };
 
+export const LEGACY_CREATION_INTERRUPTED_MESSAGE =
+  "Creation interrupted. Inspect branch before retrying.";
+
+export function isCreationInterruptedRelease(
+  x: Pick<Release, "reason" | "message"> | null | undefined,
+): boolean {
+  return Boolean(
+    x &&
+      (x.reason?.code === "creation_interrupted" ||
+        x.message === LEGACY_CREATION_INTERRUPTED_MESSAGE),
+  );
+}
+
 class ConcurrentRelease extends Error {}
 type MonitorResult = {
   state: "monitoring" | "done" | "failed" | "blocked";
@@ -379,7 +392,7 @@ export class Releases {
               : x.write || x.resumeCreation
                 ? "creating"
                 : "queued";
-        if (next === "queued" && x.reason?.code === "creation_interrupted") return false;
+        if (next === "queued" && isCreationInterruptedRelease(x)) return false;
         this.save(x, next);
         return true;
       })

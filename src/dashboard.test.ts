@@ -2674,6 +2674,8 @@ function createPanelHarness(
           const idx = this._parent.children.indexOf(this);
           if (idx >= 0) this._parent.children.splice(idx, 1);
         }
+        this._parent = null;
+        setConnected(this, false);
       },
       replaceChildren(...nodes: any[]) {
         for (const prev of this.children) {
@@ -2944,6 +2946,8 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      releaseRetryBlockReason,
+      releaseForm,
       editReleasePolicy,
       showReleases,
       submitMutation,
@@ -23940,6 +23944,408 @@ test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, s
   h.window.onhashchange();
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("creation_interrupted releases render Nueva release… CTA, block open retry modals, and handle legacy message fallback", async () => {
+  const now = Date.UTC(2026, 11, 25, 18, 0, 0);
+  const legacyMessage = "Creation interrupted. Inspect branch before retrying.";
+  const interruptedByCode = {
+    repo,
+    version: "manual-20261225180000",
+    state: "blocked",
+    start: now,
+    sha: "a".repeat(40),
+    message: legacyMessage,
+    reason: { code: "creation_interrupted" },
+  };
+  const interruptedLegacyOnly = {
+    repo,
+    version: "manual-20261225180500",
+    state: "blocked",
+    start: now + 5 * 60_000,
+    sha: "b".repeat(40),
+    message: legacyMessage,
+  };
+  const retryableFailed = {
+    repo,
+    version: "manual-20261225175000",
+    state: "failed",
+    start: now - 10 * 60_000,
+    pr: 88,
+    message: "Release CI",
+  };
+
+  const requests: Array<{ url: string; body: URLSearchParams }> = [];
+  let nextFetch: (url: string, init?: any) => Promise<Response> = async (url, init) => {
+    const body = new URLSearchParams(String(init?.body ?? ""));
+    requests.push({ url, body });
+    return Response.json({
+      result: "queued",
+      snapshot: sampleSnapshot({
+        publish: [repo],
+        releases: [
+          {
+            repo,
+            version: "manual-20261225181000",
+            state: "queued",
+            start: now + 10 * 60_000,
+          },
+          interruptedByCode,
+        ],
+      }),
+    });
+  };
+
+  const h = createPanelHarness(
+    sampleSnapshot({
+      publish: [repo],
+      stopped: [],
+      releases: [interruptedByCode],
+    }),
+    {
+      manualTimers: true,
+      fetchImpl: (url: string, init?: any) => nextFetch(url, init),
+    },
+  );
+  const detailDialog = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  const modalDialog = h.document.getElementById("modal");
+  const modalForm = h.api.releaseForm;
+  modalForm.setAttribute("action", "/dashboard/release");
+  modalDialog.contains = (node: any) => node === modalForm;
+  const modalTarget = h.document.getElementById("target");
+  const modalConfirm = h.document.getElementById("confirmRepo");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  modalForm.append(modalTarget, modalConfirm);
+  const modalTitle = h.document.getElementById("create-title");
+  const modalSubmit = h.document.getElementById("submit");
+  const modalWarning = h.document.getElementById("warning");
+  const modalCancel = h.document.getElementById("cancel");
+
+  const walk = (node: any, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) walk(child, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  // 1. Both reason.code and legacy-only creation_interrupted render Nueva release… and updated copy
+  for (const rel of [interruptedByCode, interruptedLegacyOnly]) {
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    expect(detailDialog.open).toBeTrue();
+    const detailText = textOf(detailContent);
+    expect(detailText).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+    expect(detailText).not.toContain("antes de reintentar");
+    expect(
+      walk(detailContent).find(
+        (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+      ),
+    ).toBeUndefined();
+    const newBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+    );
+    expect(newBtn).toBeDefined();
+    expect(newBtn.disabled).toBeFalse();
+
+    // Clicking Nueva release… opens #modal without a retry input and submits without retry
+    newBtn.onclick();
+    expect(detailDialog.open).toBeFalse();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalTitle.textContent).toBe("Crear release manual");
+    expect(modalSubmit.textContent).toBe("Encolar release");
+    expect(modalSubmit.disabled).toBeFalse();
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput).toBeUndefined();
+
+    const countBefore = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(countBefore + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("repo")).toBe(repo);
+    expect(requests[requests.length - 1].body.get("retry")).toBeNull();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 2. Existing publishEnabled and paused guards remain enforced for Nueva release…
+  h.api.getData().publish = [];
+  h.api.getData().stopped = [];
+  h.api.getData().releases = [interruptedByCode];
+  h.api.releaseDetail(interruptedByCode);
+  const disabledPublishBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+  );
+  expect(disabledPublishBtn?.disabled).toBeTrue();
+  expect(disabledPublishBtn?.title).toBe("Releases no habilitadas");
+
+  h.api.getData().publish = [repo];
+  h.api.getData().stopped = [repo];
+  h.api.releaseDetail(interruptedByCode);
+  const pausedBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+  );
+  expect(pausedBtn?.disabled).toBeTrue();
+  expect(pausedBtn?.title).toBe("Proyecto en pausa");
+  expect(textOf(detailContent)).toContain(
+    "El proyecto está en pausa. Reanudalo para crear una nueva release.",
+  );
+
+  // 3. releaseRetryBlockReason blocks interrupted releases (both reason.code and legacy)
+  expect(h.api.releaseRetryBlockReason(interruptedByCode, interruptedByCode)).toContain(
+    "no se puede reintentar",
+  );
+  expect(h.api.releaseRetryBlockReason(interruptedLegacyOnly, interruptedLegacyOnly)).toContain(
+    "no se puede reintentar",
+  );
+  expect(h.api.releaseRetryBlockReason(interruptedByCode, null)).toContain(
+    "no se puede reintentar",
+  );
+  expect(
+    h.api.releaseRetryBlockReason(interruptedByCode, {
+      repo,
+      version: "v2.0.0",
+      state: "done",
+      start: now + 60_000,
+    }),
+  ).toContain("Ya existe una release posterior (v2.0.0 · Desplegada).");
+
+  const retryablePrePr = {
+    repo,
+    version: "manual-20261225174500",
+    state: "blocked",
+    start: now - 15 * 60_000,
+    message: "Existing branch",
+    reason: { code: "existing_branch" },
+  };
+
+  // 4. Open retry modal becomes blocked when poll updates latest to unretryable creation_interrupted (no pr/merge)
+  for (const transitioned of [
+    { ...retryablePrePr, state: "blocked", reason: { code: "creation_interrupted" } },
+    { ...retryablePrePr, state: "blocked", message: legacyMessage, reason: undefined },
+  ]) {
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [retryablePrePr];
+    h.api.releaseDetail(retryablePrePr);
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+    );
+    expect(retryBtn).toBeDefined();
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+
+    // Poll updates latest to unretryable creation_interrupted while modal is open
+    h.api.getData().releases = [transitioned];
+    h.api.display();
+    expect(modalSubmit.disabled).toBeTrue();
+    expect(modalWarning.textContent).toContain("no se puede reintentar");
+    const reqsBeforeBlocked = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeBlocked);
+    modalCancel.onclick();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 4b. Recoverable creation_interrupted releases (with pr or merge) keep retry enabled in detail and modal
+  for (const recoverable of [
+    {
+      ...retryableFailed,
+      state: "blocked",
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      message: legacyMessage,
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      merge: "c".repeat(40),
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Verificar producción…",
+    },
+  ]) {
+    const { expectedLabel, ...rel } = recoverable;
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    const recoverableDetailText = textOf(detailContent);
+    expect(recoverableDetailText).toContain("La creación de la release se interrumpió");
+    expect(recoverableDetailText).not.toContain("nueva release");
+    expect(
+      walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…"),
+    ).toBeUndefined();
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === expectedLabel,
+    );
+    expect(retryBtn).toBeDefined();
+    expect(retryBtn.disabled).toBeFalse();
+    expect(h.api.releaseRetryBlockReason(rel, rel)).toBe("");
+
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).toContain(rel.version);
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput?.value).toBe(rel.version);
+
+    // Poll keeps retry enabled when latest still has pr/merge
+    h.api.display();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const reqsBeforeRetry = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeRetry + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("retry")).toBe(rel.version);
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 5. submitMutation displays payload.error verbatim for HTTP 409 result: "unretryable"
+  const serverError =
+    "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.";
+  h.api.getData().publish = [repo];
+  h.api.getData().stopped = [];
+  h.api.getData().releases = [retryableFailed];
+  h.api.releaseDetail(retryableFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  nextFetch = async (url, init) => {
+    requests.push({ url, body: new URLSearchParams(String(init?.body ?? "")) });
+    return Response.json(
+      {
+        result: "unretryable",
+        error: serverError,
+        snapshot: sampleSnapshot({ publish: [repo], releases: [interruptedByCode] }),
+      },
+      { status: 409 },
+    );
+  };
+  await h.api.submitMutation(modalForm, modalSubmit, "release");
+  expect(modalDialog.open).toBeTrue();
+  expect(textOf(modalForm)).toContain(serverError);
+  modalCancel.onclick();
+});
+
+test("POST /dashboard/release returns 409 unretryable for creation_interrupted (code and legacy) vs 409 stale for genuine conflicts", async () => {
+  const { panel, send, login } = setup();
+  await login();
+
+  const postRetry = async (version: string) => {
+    const snap = await (await send("/data")).json();
+    return send("/release", { csrf: snap.csrf, repo, confirm: repo, retry: version }, origin, {
+      accept: "application/json",
+    });
+  };
+
+  // 1. Modern creation_interrupted record -> 409 unretryable
+  const interruptedVersion = "manual-20261225180000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    interruptedVersion,
+    JSON.stringify({
+      repo,
+      version: interruptedVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 0, 0),
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const resCode = await postRetry(interruptedVersion);
+  expect(resCode.status).toBe(409);
+  const bodyCode = await resCode.json();
+  expect(bodyCode.result).toBe("unretryable");
+  expect(bodyCode.error).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("blocked");
+
+  // 2. Legacy creation_interrupted record (no reason.code, only legacy message) -> 409 unretryable
+  const legacyVersion = "manual-20261225180500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    legacyVersion,
+    JSON.stringify({
+      repo,
+      version: legacyVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 5, 0),
+      message: "Creation interrupted. Inspect branch before retrying.",
+    }),
+  ]);
+  const resLegacy = await postRetry(legacyVersion);
+  expect(resLegacy.status).toBe(409);
+  const bodyLegacy = await resLegacy.json();
+  expect(bodyLegacy.result).toBe("unretryable");
+  expect(bodyLegacy.error).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("blocked");
+
+  // 3. Genuine stale conflict (retrying an older version when a newer release exists) -> 409 stale
+  const resStaleVersion = await postRetry(interruptedVersion);
+  expect(resStaleVersion.status).toBe(409);
+  const bodyStaleVersion = await resStaleVersion.json();
+  expect(bodyStaleVersion.result).toBe("stale");
+  expect(bodyStaleVersion.error).toBe(
+    "La release cambió o ya hay otra en curso. Actualizá el panel.",
+  );
+
+  // 4. Genuine stale conflict (target release already done) -> 409 stale
+  const doneVersion = "manual-20261225181000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    doneVersion,
+    JSON.stringify({
+      repo,
+      version: doneVersion,
+      state: "done",
+      start: Date.UTC(2026, 11, 25, 18, 10, 0),
+      message: "Production deployment done",
+    }),
+  ]);
+  const resStaleState = await postRetry(doneVersion);
+  expect(resStaleState.status).toBe(409);
+  const bodyStaleState = await resStaleState.json();
+  expect(bodyStaleState.result).toBe("stale");
+  expect(bodyStaleState.error).toBe(
+    "La release cambió o ya hay otra en curso. Actualizá el panel.",
+  );
+
+  // 5. Recoverable creation_interrupted with an existing PR is allowed to retry (transitions to checking)
+  const recoverableVersion = "manual-20261225181500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    recoverableVersion,
+    JSON.stringify({
+      repo,
+      version: recoverableVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 15, 0),
+      pr: 88,
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const resRecoverable = await postRetry(recoverableVersion);
+  expect(resRecoverable.status).toBe(200);
+  const bodyRecoverable = await resRecoverable.json();
+  expect(bodyRecoverable.result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("checking");
 });
 
 test("Loops taskDetail renders Stitch outcome callout for FAILED and PR-less COMPLETED tasks, omits empty outcomes, and keeps plain-text safety", async () => {
