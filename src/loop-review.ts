@@ -54,6 +54,7 @@ type ReviewResult = {
   path?: string;
   pending?: boolean;
   queued?: boolean;
+  progress?: boolean;
   revision?: string;
   base?: string;
   regression?: Regression;
@@ -239,13 +240,16 @@ export class LoopReview {
     const resume = this.effects.receipt(repo, "ci-completion", subject, requestKey);
     const requested = resume ?? this.effects.receipt(repo, "fix", subject, requestKey);
     if (resume && resume.state !== "retry" && t.state !== "COMPLETED")
-      return hold(
-        resume.state === "sent"
-          ? "Esperando que Stitch confirme la finalización de la tarea."
-          : resume.state === "refused"
-            ? "Stitch rechazó la solicitud."
-            : "Pedido de finalización sin confirmar.",
-      );
+      return {
+        progress: resume.state === "sent",
+        ...hold(
+          resume.state === "sent"
+            ? "Esperando que Stitch confirme la finalización de la tarea."
+            : resume.state === "refused"
+              ? "Stitch rechazó la solicitud."
+              : "Pedido de finalización sin confirmar.",
+        ),
+      };
     const requirement =
       requested &&
       this.db
@@ -723,9 +727,17 @@ export class LoopReview {
     }
     if (billing && (target !== base || !(await trustedCI(api, base, sha))))
       return hold("Falta verificar el workflow de CI.");
-    const ci = await loopCI(api, repo, num, sha, base, item.branch!, fallback, billing).catch(
-      () => "blocked",
-    );
+    // A completion message alone cannot replace fresh proof of the PC job.
+    const ci = await loopCI(
+      api,
+      repo,
+      num,
+      sha,
+      base,
+      item.branch!,
+      fallback,
+      billing || (revisit && !!resume),
+    ).catch(() => "blocked");
     if (billing && ci === "blocked")
       return hold("Esperando verificación del CI de respaldo en la PC.");
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");

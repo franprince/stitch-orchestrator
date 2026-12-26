@@ -97,6 +97,45 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("Loop refresh only wakes the linked current head with an authenticated request", async () => {
+  const repo = "bookmark-save";
+  const { panel, send, login } = setupWithLoops([repo]);
+  const sha = "a".repeat(40);
+  panel.metrics.pullRows = () => [
+    {
+      repo,
+      sha,
+      num: 134,
+      base: "develop",
+      state: "OPEN",
+      title: "Scan",
+      updated: new Date().toISOString(),
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      modified: false,
+      scope: { status: "ok" },
+    },
+  ];
+  const linked = new Set<number>();
+  panel.loops!.dashboardPRs = () => ({ linked });
+  let woke = 0;
+  panel.loops!.wake = () => {
+    woke++;
+  };
+  panel.loops!.recheck = (r, n, h) => r === repo && n === 134 && h === sha;
+  await login();
+  const { csrf } = await (await send("/data")).json();
+  const form = { repo, pr: "134", sha, csrf };
+  expect((await send("/recheck-loop", form)).status).toBe(409);
+  linked.add(134);
+  expect((await send("/recheck-loop", { ...form, sha: "b".repeat(40) })).status).toBe(409);
+  expect((await send("/recheck-loop", { ...form, csrf: "wrong" })).status).toBe(403);
+  expect(woke).toBe(0);
+  expect((await send("/recheck-loop", form)).status).toBe(200);
+  expect(woke).toBe(1);
+});
 test("Loop targets follow replacement of the batch repository list", () => {
   const { panel } = setupWithLoops([repo]);
   panel.configured = true;
@@ -11213,6 +11252,12 @@ test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility with
     session: "cse_secret_session_id",
     items: [{ pr: 11, head_sha: "sha11", paths: ["src/secret/path.ts"] }],
   };
+  panel.worker.save(
+    { ...baseBatch, id: "timeout", items: [{ ...baseBatch.items[0], pr: 15 }] },
+    "waiting",
+    "No result after 1h",
+    { code: "result_timeout" },
+  );
   panel.worker.save({ ...baseBatch, id: "eligible-hold" }, "hold", "", {
     code: "missing_files",
     params: { paths: ["src/secret/path.test.ts"] },
@@ -11256,6 +11301,7 @@ test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility with
   expect(serialized).not.toContain("src/secret/path.ts");
 
   const byId = new Map<string, any>(snap.currentBatches.map((b: any) => [b.id, b]));
+  expect(byId.get("timeout").recoveryEligibility).toEqual({ eligible: true, timeout: true });
   expect(byId.get("eligible-hold").recoveryEligibility).toEqual({ eligible: true });
   expect(byId.get("has-pr-hold").recoveryEligibility).toEqual({
     eligible: false,
@@ -11780,6 +11826,25 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     ),
   ).toBeTrue();
 
+  api.renderBatchDetail({
+    batch: {
+      ...ineligibleBatch,
+      pr: undefined,
+      state: "waiting",
+      recoveryEligibility: { eligible: true, timeout: true },
+    },
+    recoveryNext: {},
+  });
+  const nodes = walk(detailContent);
+  const timeoutForm = nodes.find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/batch-recover",
+  );
+  expect(nodes.some((n) => n.name === "retry" && n.value === "timeout")).toBeTrue();
+  timeoutForm.onsubmit({ preventDefault() {} });
+  expect(
+    nodes.some((n) => n.tagName === "BUTTON" && textOf(n) === "Confirmar reintento"),
+  ).toBeTrue();
+  expect(textOf(timeoutForm)).toContain("otra sesión de Claude");
   // 2. Eligible held batch renders active "Reintentar lote" and submits via JSON with 45s timeout
   const eligibleBatch = {
     id: "held-eligible",
@@ -16027,6 +16092,7 @@ test("PR table and detail modal show manual fallback controls and copy for hande
     repo: "stitch-orchestrator",
     num: 503,
     title: "Refreshing Loop PR",
+    canRecheckLoop: true,
     state: "OPEN",
     draft: false,
     base: "develop",
@@ -16151,7 +16217,8 @@ test("PR table and detail modal show manual fallback controls and copy for hande
   expect(transientDetail).toContain(
     "Esperando la actualización de la rama con develop y el nuevo CI.",
   );
-  expect(transientDetail).toContain("El worker verifica la revisión y los dos controles de CI");
+  expect(transientDetail).toContain("Loops verifica la tarea de Stitch");
+  expect(transientDetail).toContain("Volver a verificar");
   expect(transientDetail).not.toContain("El merge requiere tu confirmación.");
   expect(transientDetail).not.toContain("Pedir a Codex");
   expect(transientDetail).not.toContain("Mergear");
@@ -23529,4 +23596,223 @@ test("all Loop reviewers change together, preserving policy and rejecting stale 
   expect(save("3", "claude")).toBe("reviewers");
   expect(controls.read().projects?.["bookmark-save"].selection).toBe("codex");
   expect(controls.read().projects?.["bookmark-save"].reviewer).toBe("claude");
+});
+
+test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, scopes notices to loops, and preserves refresh icon", async () => {
+  const snap = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-retry-1" });
+  const makeBoard = (
+    revision: number,
+    {
+      reason = "Se agotó el tiempo de consulta.",
+      automatic = "Error al consultar el modelo automático.",
+      retryConsultation = true,
+    } = {},
+  ) => ({
+    active: 0,
+    limit: 5,
+    revision,
+    syncCycle: 1,
+    githubSyncing: false,
+    projects: [
+      {
+        repo,
+        at: Date.now() - 10_000,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g1", title: "Foco" }],
+        solutions: [
+          {
+            id: "s1",
+            key: "k1",
+            title: "Proposal 1",
+            problem: "Problema de prueba",
+            summary: "Summary",
+            goals: ["g1"],
+            insights: ["i1"],
+            rank: 1,
+            risk: "LOW",
+            size: "SMALL",
+            updated: Date.now(),
+            automatic,
+            retryConsultation,
+            advice: { verdict: "review", reason },
+          },
+        ],
+      },
+    ],
+  });
+
+  let etag = 'W/"loops-r1"';
+  let currentBoard = makeBoard(1);
+  const loopGets: Array<string | null> = [];
+  const postBodies: URLSearchParams[] = [];
+  let postMode: "stale409" | "stale400" | "ok" | "reject" = "stale409";
+  const deferredPost: { reject: ((err: Error) => void) | null } = { reject: null };
+
+  const h = createPanelHarness(snap, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const headers = new Headers(init?.headers as HeadersInit | undefined);
+      const inm = headers.get("if-none-match");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/dashboard/loops" && method === "POST") {
+        postBodies.push(new URLSearchParams(String(init?.body ?? "")));
+        if (postMode === "reject") {
+          return await new Promise<Response>((_resolve, reject) => {
+            deferredPost.reject = reject;
+          });
+        }
+        if (postMode === "stale409") {
+          currentBoard = makeBoard(2, { reason: "Revisión actualizada en el servidor." });
+          etag = 'W/"loops-r2"';
+          return new Response(null, { status: 409 });
+        }
+        if (postMode === "stale400") {
+          currentBoard = makeBoard(3, { reason: "Revisión 3 en el servidor." });
+          etag = 'W/"loops-r3"';
+          return new Response(null, { status: 400 });
+        }
+        currentBoard = makeBoard(currentBoard.revision + 1, {
+          reason: "Reencolada correctamente.",
+          automatic: "Consulta automática en cola.",
+          retryConsultation: false,
+        });
+        etag = 'W/"loops-ok"';
+        return Response.json({
+          result: "retried",
+          board: structuredClone(currentBoard),
+          csrf: "csrf-retry-2",
+        });
+      }
+      if (url === "/dashboard/loops") {
+        loopGets.push(inm);
+        if (inm && inm === etag) {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: etag, "Cache-Control": "private, no-cache" },
+          });
+        }
+        return Response.json(structuredClone(currentBoard), {
+          headers: { ETag: etag, "Cache-Control": "private, no-cache" },
+        });
+      }
+      return Response.json(snap);
+    },
+  });
+  // Ensure icon("refresh") resolves to #i-refresh in the fake DOM.
+  h.elements.set("i-refresh", h.document.createElement("symbol"));
+
+  const get = (id: string) => h.elements.get(id);
+  const findRetryBtn = () =>
+    collectNodes(
+      get("loop-list"),
+      (n) => typeof n.className === "string" && n.className.includes("loop-consult-retry"),
+    )[0];
+  const expectRefreshIcon = (btn: any) => {
+    const svgNode = collectNodes(btn, (n) => n.tagName === "SVG")[0];
+    expect(svgNode).toBeDefined();
+    const useNode = collectNodes(svgNode, (n) => n.tagName === "USE")[0];
+    expect(useNode?.getAttribute("href")).toBe("#i-refresh");
+  };
+
+  // Initial load caches W/"loops-r1" at revision 1.
+  await h.api.refresh();
+  expect(loopGets).toEqual([null]);
+  const initialBtn = findRetryBtn();
+  expect(initialBtn).toBeDefined();
+  expectRefreshIcon(initialBtn);
+  expect(collectText(initialBtn)).toBe("Reintentar consulta");
+
+  // 1. Stale 409 clears saving and boardEtag before calling refresh(), triggering an unconditional GET
+  //    and updating the board to revision 2 while keeping a loops-scoped conflict notice.
+  postMode = "stale409";
+  await initialBtn.onclick();
+  expect(postBodies[0]?.get("revision")).toBe("1");
+  expect(loopGets).toEqual([null, null]);
+  expect(collectText(get("loop-list"))).toContain("Revisión actualizada en el servidor.");
+  const noticeBox = get("notice");
+  expect(noticeBox.hidden).toBeFalse();
+  expect(noticeBox.firstElementChild.textContent).toBe(
+    "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
+  );
+  expect(noticeBox.dataset.scope).toBe("loops");
+
+  // Switching away from #loops clears the stale conflict notice automatically.
+  h.location.hash = "#prs";
+  h.window.onhashchange();
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.dataset.scope).toBeUndefined();
+
+  // Return to #loops for the remaining checks.
+  h.location.hash = "#loops";
+  h.window.onhashchange();
+  await h.api.refresh();
+
+  // 2. Stale 400 when refresh() does not replace the button (document.hidden = true) restores
+  //    the button with icon("refresh") and "Reintentar consulta".
+  const btnBefore400 = findRetryBtn();
+  expect(btnBefore400).toBeDefined();
+  h.document.hidden = true;
+  postMode = "stale400";
+  await btnBefore400.onclick();
+  expect(postBodies[1]?.get("revision")).toBe("2");
+  expect(btnBefore400.isConnected).toBeTrue();
+  expect(btnBefore400.disabled).toBeFalse();
+  expectRefreshIcon(btnBefore400);
+  expect(collectText(btnBefore400)).toBe("Reintentar consulta");
+  expect(noticeBox.dataset.scope).toBe("loops");
+  h.document.hidden = false;
+  await h.api.refresh();
+
+  // 3. Rejected postForm keeps icon("refresh") while disabled, restores icon("refresh") + label
+  //    on error, and scopes the error notice to loops so hash change clears it.
+  const btnBeforeErr = findRetryBtn();
+  expect(btnBeforeErr).toBeDefined();
+  postMode = "reject";
+  const pendingReject = btnBeforeErr.onclick();
+  expect(btnBeforeErr.disabled).toBeTrue();
+  expectRefreshIcon(btnBeforeErr);
+  expect(collectText(btnBeforeErr)).toBe("Reintentando…");
+  deferredPost.reject?.(new Error("network down"));
+  await pendingReject;
+  expect(btnBeforeErr.disabled).toBeFalse();
+  expectRefreshIcon(btnBeforeErr);
+  expect(collectText(btnBeforeErr)).toBe("Reintentar consulta");
+  expect(noticeBox.hidden).toBeFalse();
+  expect(noticeBox.firstElementChild.textContent).toBe(
+    "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
+  );
+  expect(noticeBox.dataset.scope).toBe("loops");
+  h.location.hash = "#prs";
+  h.window.onhashchange();
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.dataset.scope).toBeUndefined();
+
+  // 4. Successful retry resets boardEtag (so next load sends no If-None-Match), updates board,
+  //    and scopes the success notice to loops so hash change clears it.
+  h.location.hash = "#loops";
+  h.window.onhashchange();
+  await h.api.refresh();
+  const btnBeforeOk = findRetryBtn();
+  expect(btnBeforeOk).toBeDefined();
+  postMode = "ok";
+  await btnBeforeOk.onclick();
+  expect(postBodies[3]?.get("revision")).toBe("3");
+  expect(noticeBox.hidden).toBeFalse();
+  expect(noticeBox.firstElementChild.textContent).toBe(
+    "Consulta reencolada para " + repo + ". El worker volverá a evaluarla.",
+  );
+  expect(noticeBox.dataset.scope).toBe("loops");
+
+  const getsBeforeNextLoad = loopGets.length;
+  await h.api.loopPanel.load();
+  expect(loopGets.length).toBe(getsBeforeNextLoad + 1);
+  expect(loopGets[loopGets.length - 1]).toBeNull();
+
+  h.location.hash = "#prs";
+  h.window.onhashchange();
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.dataset.scope).toBeUndefined();
 });
