@@ -11,6 +11,7 @@ import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
+import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
 import { Worker } from "./worker";
 
 const base = "a".repeat(40),
@@ -1649,7 +1650,227 @@ test("imported non-enabled apps stay in Dependabot scope, preserve dependency_pr
     ["spoty-stats", 142, "review", true],
   ]);
   expect(snap.deferredRepos).toEqual(["spoty-stats"]);
-  expect(snap.recent).toHaveLength(10);
+  // All 6 blocked rows are preserved alongside all 6 merged rows without truncation.
+  expect(snap.recent).toHaveLength(12);
   expect(snap.recent[0]?.pr).toBe(212);
-  expect(snap.recent.at(-1)?.pr).toBe(203);
+  expect(snap.recent.at(-1)?.pr).toBe(201);
+});
+
+test("dependencyStatus exposes reason codes and keeps all blocked/unresolved rows even with >10 newer merges", () => {
+  const db = new Worker(new Queue()).q.db;
+  // Start with a legacy 9-column dependency_prs table (no reason column).
+  db.run(`CREATE TABLE dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  const now = Date.now();
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    101,
+    "dependabot/npm_and_yarn/legacy-1",
+    base,
+    head,
+    "blocked",
+    now - 60 * 60_000,
+    now - 55 * 60_000,
+    null,
+  ]);
+  // Pre-migration read must work safely and omit reason when null.
+  const preMigration = dependencyStatus(db, [store], [store], now);
+  expect(preMigration.recent).toHaveLength(1);
+  expect(preMigration.recent[0]).toMatchObject({ repo: store, pr: 101, status: "blocked" });
+  expect(preMigration.recent[0]?.reason).toBeUndefined();
+
+  // Startup migration adds nullable reason column without losing existing rows.
+  new Dependencies(db, [store]);
+  const cols = db.query<{ name: string }, []>("PRAGMA table_info(dependency_prs)").all();
+  expect(cols.some((c) => c.name === "reason")).toBe(true);
+
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+    store,
+    102,
+    "dependabot/docker/alpine-3.21",
+    base,
+    head,
+    "unresolved",
+    now - 50 * 60_000,
+    now - 45 * 60_000,
+    null,
+    "retry_exhausted",
+  ]);
+  db.run("UPDATE dependency_prs SET reason='merge_conflict' WHERE repo=? AND pr=?", [store, 101]);
+  for (let i = 1; i <= 12; i++) {
+    db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+      store,
+      300 + i,
+      `dependabot/npm_and_yarn/merged-${i}`,
+      base,
+      head,
+      i === 1 ? "closed" : "merged",
+      now - (20 - i) * 60_000,
+      now - (20 - i) * 60_000,
+      null,
+      null,
+    ]);
+  }
+
+  const snap = dependencyStatus(db, [store], [store], now);
+  // 2 attention rows (101, 102) + 10 most recent merged/closed rows (303..312) = 12.
+  expect(snap.recent).toHaveLength(12);
+  expect(snap.recent.find((r) => r.pr === 101)).toMatchObject({
+    status: "blocked",
+    reason: "merge_conflict",
+  });
+  expect(snap.recent.find((r) => r.pr === 102)).toMatchObject({
+    status: "unresolved",
+    reason: "retry_exhausted",
+  });
+  // Oldest non-attention rows (301, 302) are capped at 10 while attention rows remain intact.
+  expect(snap.recent.some((r) => r.pr === 301)).toBe(false);
+  expect(snap.recent.some((r) => r.pr === 302)).toBe(false);
+  expect(snap.recent.some((r) => r.pr === 312)).toBe(true);
+});
+
+test("Dependencies records closed-vocabulary failure reasons and clears them on active commits, close, and merge", async () => {
+  const reasonOf = (f: ReturnType<typeof fixture>, pr = 12) =>
+    f.db
+      .query<{ status: string; reason: string | null }, [string, number]>(
+        "SELECT status, reason FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, pr);
+
+  // 1. Timeout (> 35 minutes) -> blocked / timeout, then cleared on new commit active state.
+  {
+    const f = fixture();
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "review", reason: null });
+    f.db.run("UPDATE dependency_prs SET started=? WHERE repo=? AND pr=12", [
+      Date.now() - 40 * 60_000,
+      store,
+    ]);
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "timeout" });
+
+    // New commit moves PR back to review and clears the stored reason.
+    const nextHead = "d".repeat(40);
+    f.pr.head.sha = nextHead;
+    f.commits[0].sha = nextHead;
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "review", reason: null });
+  }
+
+  // 2. Blocked mergeability -> merge_blocked, and unresolved/wait -> review_unresolved.
+  {
+    const f = fixture();
+    f.pr.mergeable_state = "blocked";
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "merge_blocked" });
+  }
+  {
+    const f = fixture();
+    await f.vote("wait");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "unresolved", reason: "review_unresolved" });
+  }
+
+  // 2b. Obsolete close clears any previously stored failure reason.
+  {
+    const f = fixture();
+    await f.vote("obsolete");
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "blocked",
+      0,
+      0,
+      null,
+      "ci_failed",
+    ]);
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "closed", reason: null });
+  }
+
+  // 3. Merge conflict after exhausted rebase -> merge_conflict.
+  {
+    const f = fixture();
+    f.diff.merge_base_commit.sha = other;
+    f.pr.mergeable = false;
+    await f.worker.tick();
+    expect(reasonOf(f)?.status).toBe("repair");
+    f.db.run("UPDATE dependency_prs SET updated=0 WHERE repo=? AND pr=12", [store]);
+    f.db.run("UPDATE loop_effects SET created=0 WHERE kind='dependency-repair'");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "merge_conflict" });
+  }
+
+  // 4. Sync failure -> sync_failed.
+  {
+    const f = fixture();
+    f.diff.merge_base_commit.sha = other;
+    f.pr.mergeable = null as any;
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "sync_failed" });
+  }
+
+  // 5. .github/ workflow edit on transient CI failure -> workflow_edit.
+  {
+    const f = fixture();
+    f.file.filename = ".github/workflows/checks.yml";
+    f.file.patch =
+      "@@ -1 +1 @@\n-      - uses: actions/checkout@" +
+      "1".repeat(40) +
+      "\n+      - uses: actions/checkout@" +
+      "2".repeat(40);
+    f.run.conclusion = "failure";
+    f.jobs[0].conclusion = "failure";
+    f.jobs[0].steps = [failedStep];
+    f.hooks.logs = "2026-12-23T23:54:00Z ECONNRESET temporary failure";
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "workflow_edit" });
+  }
+
+  // 6. Unconfirmed merge -> merge_unconfirmed, then cleared on confirmed merge.
+  {
+    const f = fixture();
+    f.hooks.loseReply = true;
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "merge_unconfirmed" });
+  }
+  {
+    const f = fixture();
+    await f.vote("approve");
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "blocked",
+      0,
+      0,
+      null,
+      "ci_failed",
+    ]);
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "merged", reason: null });
+  }
+});
+
+test("formatDependabotReason covers every closed-vocabulary code in es-AR and never echoes raw input", () => {
+  for (const code of DEPENDABOT_REASON_CODES) {
+    const text = formatDependabotReason({ status: "blocked", reason: code });
+    expect(text.length).toBeGreaterThan(20);
+    expect(text).toContain(".");
+  }
+  expect(formatDependabotReason({ status: "blocked", reason: null })).toContain("GitHub");
+  expect(formatDependabotReason({ status: "unresolved", reason: null })).toContain("GitHub");
+  const rawLeak = "SECRET_TOKEN=ghp_12345 raw stderr";
+  const formatted = formatDependabotReason({ status: "blocked", reason: rawLeak });
+  expect(formatted).not.toContain(rawLeak);
+  expect(formatted).toContain("GitHub");
+  expect(formatDependabotReason({ status: "merged", reason: null })).toBe("");
 });

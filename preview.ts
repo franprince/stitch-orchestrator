@@ -46,8 +46,8 @@ const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
 queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
-  repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
-queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,reason TEXT,PRIMARY KEY(repo,pr))`);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
   "spoty-stats",
   142,
   "dependabot/npm_and_yarn/vite-6.3.5",
@@ -57,8 +57,9 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   now - 2 * minute,
   now - minute,
   null,
+  null,
 ]);
-queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
   "nihongo-renshuu",
   281,
   "dependabot/docker/alpine-3.21",
@@ -68,6 +69,19 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   now - 45 * minute,
   now - 35 * minute,
   null,
+  "merge_conflict",
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "dependabot/github_actions/actions/checkout-4",
+  "5".repeat(40),
+  "6".repeat(40),
+  "unresolved",
+  now - 25 * minute,
+  now - 12 * minute,
+  null,
+  "retry_exhausted",
 ]);
 panel.deploymentSource = () =>
   JSON.stringify({

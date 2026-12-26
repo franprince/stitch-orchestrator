@@ -20,6 +20,7 @@ import { ownRepo } from "./loop-api";
 import { fingerprint, LoopEffects } from "./loop-effects";
 import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
+import type { DependabotReasonCode } from "./reasons";
 import { oid } from "./review-patch";
 
 type Status =
@@ -32,7 +33,13 @@ type Status =
   | "blocked"
   | "closed"
   | "merged";
-type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
+type Row = Dependency & {
+  status: Status;
+  started: number;
+  updated: number;
+  pc: string | null;
+  reason: DependabotReasonCode | null;
+};
 type DependencyStatusItem = {
   repo: string;
   pr: number;
@@ -41,6 +48,7 @@ type DependencyStatusItem = {
   started: number;
   updated: number;
   busy?: boolean;
+  reason?: DependabotReasonCode;
 };
 type DependencyStatusSnapshot = {
   active: DependencyStatusItem[];
@@ -63,20 +71,31 @@ export function dependencyStatus(
   } catch {
     return { active: [], recent: [], deferredRepos: [] };
   }
+  const hasReason = db
+    .query<{ name: string }, []>("PRAGMA table_info(dependency_prs)")
+    .all()
+    .some((c) => c.name === "reason");
+  const reasonCol = hasReason ? "reason" : "NULL AS reason";
   const allowed = [...projects(db, enabled)];
   const placeholders = allowed.map(() => "?").join(",");
   const rows = db
-    .query<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated">, string[]>(
-      `SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+    .query<
+      Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated" | "reason">,
+      string[]
+    >(
+      `SELECT repo,pr,branch,status,started,updated,${reasonCol} FROM dependency_prs
        WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
        UNION ALL
-       SELECT repo,pr,branch,status,started,updated FROM (
-         SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-         WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing')
+       SELECT repo,pr,branch,status,started,updated,${reasonCol} FROM dependency_prs
+       WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
+       UNION ALL
+       SELECT repo,pr,branch,status,started,updated,reason FROM (
+         SELECT repo,pr,branch,status,started,updated,${reasonCol} FROM dependency_prs
+         WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
          ORDER BY updated DESC LIMIT 10
        )`,
     )
-    .all(...allowed, ...allowed);
+    .all(...allowed, ...allowed, ...allowed);
   const cutoff = now - 3 * minute;
   const enabledSet = new Set(enabled);
   const batchSet = new Set(batchRepos.filter((r) => r && r !== ownRepo && enabledSet.has(r)));
@@ -104,6 +123,7 @@ export function dependencyStatus(
         status: row.status,
         started: row.started,
         updated: row.updated,
+        ...(row.reason ? { reason: row.reason } : {}),
       });
     }
   }
@@ -124,7 +144,11 @@ export class Dependencies {
     private request: typeof fetch = fetch,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
-    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,reason TEXT,PRIMARY KEY(repo,pr))`);
+    const cols = db.query<{ name: string }, []>("PRAGMA table_info(dependency_prs)").all();
+    if (!cols.some((c) => c.name === "reason")) {
+      db.run("ALTER TABLE dependency_prs ADD COLUMN reason TEXT");
+    }
     this.effects = new LoopEffects(db);
     this.controls = new ReviewControls(db);
   }
@@ -133,12 +157,19 @@ export class Dependencies {
       .query<Row, [string, number]>("SELECT * FROM dependency_prs WHERE repo=? AND pr=?")
       .get(repo, pr);
   }
-  private save(x: Dependency, status: Status, pc?: PCRequest) {
+  private save(x: Dependency, status: Status, pc?: PCRequest, reason?: DependabotReasonCode) {
     const old = this.row(x.repo, x.pr);
     const now = Date.now();
     const start =
       old && old.base === x.base && old.head === x.head && running(old.status) ? old.started : now;
-    const state = running(status) && now - start > 35 * minute ? "blocked" : status;
+    const timedOut = running(status) && now - start > 35 * minute;
+    const state = timedOut ? "blocked" : status;
+    const storedReason: DependabotReasonCode | null =
+      state === "blocked" || state === "unresolved"
+        ? timedOut
+          ? "timeout"
+          : (reason ?? null)
+        : null;
     // A rollup or diagnosis can take another tick after the runners finish.
     // Retain evidence separately from eligibility for dispatch.
     const held =
@@ -149,21 +180,25 @@ export class Dependencies {
       !["merged", "closed", "sync", "repair"].includes(state)
         ? JSON.parse(old.pc)
         : undefined;
-    this.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
-      x.repo,
-      x.pr,
-      x.branch,
-      x.base,
-      x.head,
-      state,
-      start,
-      now,
-      state === "waiting" && pc
-        ? JSON.stringify(pc)
-        : held?.custom
-          ? JSON.stringify({ ...held, inactive: true })
-          : null,
-    ]);
+    this.db.run(
+      "INSERT OR REPLACE INTO dependency_prs(repo,pr,branch,base,head,status,started,updated,pc,reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      [
+        x.repo,
+        x.pr,
+        x.branch,
+        x.base,
+        x.head,
+        state,
+        start,
+        now,
+        state === "waiting" && pc
+          ? JSON.stringify(pc)
+          : held?.custom
+            ? JSON.stringify({ ...held, inactive: true })
+            : null,
+        storedReason,
+      ],
+    );
     if (old?.status !== state || old.head !== x.head)
       console.log("Dependabot", x.repo, x.pr, x.head.slice(0, 8), state);
     return state;
@@ -202,7 +237,8 @@ export class Dependencies {
       .query<Row, [string]>("SELECT * FROM dependency_prs WHERE repo=?")
       .all(repo);
     for (const prior of rows)
-      if (running(prior.status) && !open.has(prior.pr)) this.save(prior, "blocked");
+      if (running(prior.status) && !open.has(prior.pr))
+        this.save(prior, "blocked", undefined, "pr_unavailable");
     if (!open.size) return;
     const base = (await api("branches/develop")).commit?.sha;
     if (!oid.test(base)) return;
@@ -227,7 +263,12 @@ export class Dependencies {
         const state = await this.advance(api, x, old, busy);
         if (state !== "blocked" && state !== "unresolved") break;
       } catch (e) {
-        this.save(x, "blocked");
+        this.save(
+          x,
+          "blocked",
+          undefined,
+          e instanceof GitHubError ? "github_error" : "invalid_evidence",
+        );
         console.warn(
           "Dependabot deferred",
           repo,
@@ -242,8 +283,8 @@ export class Dependencies {
     const key = subject(x);
     const pull = "pulls/" + pr;
     const evidence = await inspect(api, this.effects, x);
-    const stop = () => this.save(x, "blocked");
-    if (!evidence) return stop();
+    const stop = (reason: DependabotReasonCode) => this.save(x, "blocked", undefined, reason);
+    if (!evidence) return stop("invalid_evidence");
     const { patch, p, change, stale } = evidence;
     const fresh = async (sync = false) => {
       const live = await current(api, x);
@@ -254,21 +295,25 @@ export class Dependencies {
         ? live
         : undefined;
     };
-    const repair = async (command: "rebase" | "recreate") => {
+    const repair = async (
+      command: "rebase" | "recreate",
+      exhaustedReason: DependabotReasonCode = "repair_exhausted",
+    ) => {
       // One regeneration per PR, including across restarts, new heads
       // and uncertain GitHub replies. Never post free-form reviewer output.
-      if (!(await fresh(command === "rebase"))) return stop();
+      if (!(await fresh(command === "rebase"))) return stop("pr_or_base_changed");
       const receipt = await this.effects.once(repo, "dependency-repair", key, "once", async () => {
         await api("issues/" + pr + "/comments", "POST", { body: "@dependabot " + command });
         return command;
       });
       return receipt.state === "sent" && Date.now() - receipt.created < 10 * minute
         ? this.save(x, "repair")
-        : stop();
+        : stop(exhaustedReason);
     };
     if (stale) {
-      if (p.mergeable === false) return repair("rebase");
-      if (p.mergeable !== true || !(await fresh(true))) return stop();
+      if (p.mergeable === false) return repair("rebase", "merge_conflict");
+      if (p.mergeable !== true) return stop("sync_failed");
+      if (!(await fresh(true))) return stop("pr_or_base_changed");
       const record = await this.effects.once(
         repo,
         "dependency-sync",
@@ -281,12 +326,12 @@ export class Dependencies {
       );
       // Only a definite refusal allows the bot to try its own rebase.
       // An ambiguous write keeps its receipt until the new head appears.
-      if (record.state === "retry" && record.attempts === 1) return repair("rebase");
+      if (record.state === "retry" && record.attempts === 1) return repair("rebase", "sync_failed");
       return record.state === "sent" && Date.now() - record.created < 5 * minute
         ? this.save(x, "sync")
-        : stop();
+        : stop("sync_failed");
     }
-    if (p.base.sha !== base) return stop();
+    if (p.base.sha !== base) return stop("pr_or_base_changed");
     const review = {
       db: this.db,
       effects: this.effects,
@@ -299,33 +344,36 @@ export class Dependencies {
     };
     const vote = await dependencyDecision({ ...review, fresh: async () => !!(await fresh()) });
     if (vote === "pending") return this.save(x, "review");
-    if (vote === "unresolved" || vote.verdict === "wait") return this.save(x, "unresolved");
+    if (vote === "unresolved" || vote.verdict === "wait")
+      return this.save(x, "unresolved", undefined, "review_unresolved");
     if (vote.verdict === "repair" && vote.path === "bun.lock") {
       const file = change.files.find((f) => f.filename === "bun.lock");
       const lock = file && (await lockRepair(api, x, file));
       if (lock) {
-        if (!(await fresh())) return stop();
+        if (!(await fresh())) return stop("pr_or_base_changed");
         const record = await this.effects.once(repo, "dependency-lock", key, "once", () =>
           this.commit(x, lock),
         );
         return record.state === "sent" && Date.now() - record.created < 5 * minute
           ? this.save(x, "repair")
-          : stop();
+          : stop("repair_exhausted");
       }
     }
-    if (vote.verdict === "repair") return repair("recreate");
+    if (vote.verdict === "repair") return repair("recreate", "repair_exhausted");
     const close = async () => {
       const live = await fresh();
-      if (!live || live.base.sha !== base) return stop();
+      if (!live || live.base.sha !== base) return stop("pr_or_base_changed");
       const closed = await this.effects.once(repo, "dependency-close", key, head, async () => {
         const response = await api(pull, "PATCH", { state: "closed" });
         if (response.state !== "closed" || response.merged) throw Error("Unconfirmed closure");
         return head;
       });
-      return closed.state === "sent" ? this.save(x, "closed") : stop();
+      return closed.state === "sent" ? this.save(x, "closed") : stop("close_unconfirmed");
     };
     if (vote.verdict === "obsolete") return close();
-    if (vote.verdict !== "approve" || p.mergeable !== true) return stop();
+    if (vote.verdict !== "approve") return stop("review_blocked");
+    if (p.mergeable === false) return stop("merge_conflict");
+    if (p.mergeable !== true) return stop("merge_blocked");
     const prior =
       old?.head === head && old.base === base && old.pc ? JSON.parse(old.pc) : undefined;
     const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
@@ -348,8 +396,9 @@ export class Dependencies {
         return evidence;
       };
       const retry = async () => {
-        if (change.files.some((f) => f.filename.startsWith(".github/"))) return stop();
-        const state = await retryDependency(
+        if (change.files.some((f) => f.filename.startsWith(".github/")))
+          return stop("workflow_edit");
+        const outcome = await retryDependency(
           api,
           this.effects,
           x,
@@ -361,7 +410,9 @@ export class Dependencies {
           },
           currentFailure,
         );
-        return this.save(x, state);
+        return outcome.state === "waiting"
+          ? this.save(x, "waiting")
+          : this.save(x, "unresolved", undefined, outcome.reason);
       };
       if (seen.transient) return retry();
       const decision = await dependencyDecision({
@@ -377,36 +428,35 @@ export class Dependencies {
       });
       if (decision === "pending") return this.save(x, "diagnosing");
       if (decision === "unresolved" || decision.verdict === "wait") return retry();
-      if (decision.verdict !== "repair" && decision.verdict !== "obsolete") return stop();
+      if (decision.verdict !== "repair" && decision.verdict !== "obsolete")
+        return stop("ci_failed");
       const evidence = await verify();
-      if (!(await currentFailure())) return stop();
-      if (decision.verdict === "obsolete") return evidence.context.canClose ? close() : stop();
-      if (!evidence.context.fix || decision.path !== evidence.context.fix.path) return stop();
-      if (evidence.context.fix.action === "regenerate") return repair("recreate");
+      if (!(await currentFailure())) return stop("pr_or_base_changed");
+      if (decision.verdict === "obsolete")
+        return evidence.context.canClose ? close() : stop("ci_failed");
+      if (!evidence.context.fix || decision.path !== evidence.context.fix.path)
+        return stop("ci_failed");
+      if (evidence.context.fix.action === "regenerate")
+        return repair("recreate", "repair_exhausted");
       const fix = evidence.fix;
-      if (!fix || !(await fresh())) return stop();
+      if (!fix) return stop("ci_failed");
+      if (!(await fresh())) return stop("pr_or_base_changed");
       const result = await this.effects.once(repo, "dependency-fix", key, "once", () =>
         this.commit(x, fix.contents, fix.path),
       );
-      return result.state === "sent" ? this.save(x, "repair") : stop();
+      return result.state === "sent" ? this.save(x, "repair") : stop("repair_exhausted");
     }
     if (gate.state === "waiting") {
-      if (
-        gate.pc &&
-        (change.files.some((f) => f.filename.startsWith(".github/")) || !(await fresh()))
-      )
-        return stop();
+      if (gate.pc && change.files.some((f) => f.filename.startsWith(".github/")))
+        return stop("workflow_edit");
+      if (gate.pc && !(await fresh())) return stop("pr_or_base_changed");
       return this.save(x, "waiting", gate.pc);
     }
-    if (gate.state !== "passed") return stop();
+    if (gate.state !== "passed") return stop("ci_blocked");
     const live = await fresh();
-    if (
-      !live ||
-      live.base.sha !== base ||
-      live.mergeable !== true ||
-      live.mergeable_state !== "clean"
-    )
-      return stop();
+    if (!live || live.base.sha !== base) return stop("pr_or_base_changed");
+    if (live.mergeable === false) return stop("merge_conflict");
+    if (live.mergeable !== true || live.mergeable_state !== "clean") return stop("merge_blocked");
     const merged = await this.effects.once(
       repo,
       "dependency-merge",
@@ -418,6 +468,6 @@ export class Dependencies {
         return response.sha;
       },
     );
-    return merged.state === "sent" ? this.save(x, "merged") : stop();
+    return merged.state === "sent" ? this.save(x, "merged") : stop("merge_unconfirmed");
   }
 }

@@ -22742,6 +22742,117 @@ test("Dashboard.snapshot exposes Dependabot active runs (including imported apps
   expect(rowText(repo, 281)).not.toContain("Difiere lotes");
 });
 
+test("Dependabot toolbar chip surfaces blocked/unresolved alerts across Mapa de lotes, Sin lote, and #prs filtered by repo and auto-expands causas", () => {
+  const now = Date.now();
+  const otherRepo = "spoty-stats";
+  const dependabot = {
+    active: [
+      {
+        repo,
+        pr: 142,
+        branch: "dependabot/npm_and_yarn/vite-6.3.5",
+        status: "review" as const,
+        started: now - 120_000,
+        updated: now - 30_000,
+        busy: true,
+      },
+    ],
+    recent: [
+      {
+        repo,
+        pr: 281,
+        branch: "dependabot/docker/alpine-3.21",
+        status: "blocked" as const,
+        started: now - 2_400_000,
+        updated: now - 2_100_000,
+        reason: "merge_conflict" as const,
+      },
+      {
+        repo: otherRepo,
+        pr: 282,
+        branch: "dependabot/github_actions/actions/checkout-4",
+        status: "unresolved" as const,
+        started: now - 1_800_000,
+        updated: now - 900_000,
+        reason: "retry_exhausted" as const,
+      },
+    ],
+    deferredRepos: [repo],
+  };
+
+  // 1. Mapa de lotes (all repos): chip prioritizes attention state and summarizes both counts.
+  const h = createPanelHarness({
+    ...sampleSnapshot(),
+    repos: [repo, otherRepo],
+    dependabot,
+  });
+  const chip = h.elements.get("dependabot-active");
+  const chipLabel = h.elements.get("dependabot-active-label");
+  expect(chip.hidden).toBeFalse();
+  expect(chip.classList.contains("attention")).toBeTrue();
+  expect(chipLabel.textContent).toBe("Dependabot · 2 alertas");
+  expect(chip.title).toContain("2 PRs requieren atención manual");
+  expect(chip.title).toContain("1 activo");
+  expect(chip.title).toContain(repo);
+
+  // 2. Sin lote view keeps the chip visible.
+  h.elements.get("loose").onclick();
+  expect(chip.hidden).toBeFalse();
+  expect(chipLabel.textContent).toBe("Dependabot · 2 alertas");
+
+  // 3. #prs view keeps the chip visible and respects repo filter.
+  const hPrs = createPanelHarness(
+    {
+      ...sampleSnapshot(),
+      repos: [repo, otherRepo],
+      dependabot,
+    },
+    { hash: "#prs" },
+  );
+  const prsChip = hPrs.elements.get("dependabot-active");
+  const prsLabel = hPrs.elements.get("dependabot-active-label");
+  expect(prsChip.hidden).toBeFalse();
+  expect(prsLabel.textContent).toBe("Dependabot · 2 alertas");
+
+  // Filtering to otherRepo shows only its 1 unresolved alert.
+  const repoSelect = hPrs.elements.get("repo");
+  repoSelect.value = otherRepo;
+  repoSelect.onchange();
+  expect(prsChip.hidden).toBeFalse();
+  expect(prsChip.classList.contains("attention")).toBeTrue();
+  expect(prsLabel.textContent).toBe("Dependabot · 1 alerta");
+
+  // Filtering to a repo with no deferred runs and no alerts hides the chip.
+  repoSelect.value = "unrelated-repo";
+  repoSelect.onchange();
+  expect(prsChip.hidden).toBeTrue();
+
+  // 4. Opening Estado del servicio with ONLY blocked/unresolved rows auto-expands Dependabot and shows inline es-AR causes.
+  const hOnlyBlocked = createPanelHarness({
+    ...sampleSnapshot(),
+    quota: setup().panel.snapshot("csrf-dep-blocked").quota,
+    repos: [repo, otherRepo],
+    dependabot: {
+      active: [],
+      recent: dependabot.recent,
+      deferredRepos: [],
+    },
+  });
+  expect(hOnlyBlocked.elements.get("dependabot-active").hidden).toBeFalse();
+  hOnlyBlocked.elements.get("worker").onclick();
+  const detailContent = hOnlyBlocked.elements.get("detail-content");
+  const depGroup = collectNodes(
+    detailContent,
+    (n) => typeof n.className === "string" && n.className.includes("dependabot-group"),
+  )[0];
+  expect(depGroup).toBeDefined();
+  expect(depGroup.open).toBeTrue();
+  const detailText = collectText(detailContent);
+  expect(detailText).toContain("2 requieren atención");
+  expect(detailText).toContain("conflictos con develop");
+  expect(detailText).toContain("Se agotaron los reintentos automáticos de CI");
+});
+
 test("README and Dependabot spec document panel labels and 3-minute hold expiry", async () => {
   const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
   const spec = await Bun.file(

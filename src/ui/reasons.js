@@ -293,6 +293,57 @@ function formatReleaseTechnicalDetail(x) {
   return typeof detail === "string" ? detail.trim() : "";
 }
 
+const dependabotReasons = {
+  timeout:
+    "El mantenimiento superó el límite de 35 minutos sin completarse. Revisá el PR y los workflows en GitHub.",
+  workflow_edit:
+    "El PR modifica archivos en .github/ y no admite reintentos ni respaldo automático. Revisá los cambios y ejecutá el CI en GitHub.",
+  merge_conflict:
+    "El PR tiene conflictos con develop que Dependabot no pudo resolver. Rebaseá la rama o resolvé los conflictos en GitHub.",
+  ci_failed:
+    "Falló el CI y no se pudo aplicar una corrección automática. Revisá los logs del PR en GitHub.",
+  ci_blocked:
+    "Faltan checks obligatorios de CI, fueron omitidos o el workflow está desactivado. Revisá los workflows y el PR en GitHub.",
+  retry_exhausted:
+    "Se agotaron los reintentos automáticos de CI para este commit. Revisá los checks en GitHub antes de reintentar.",
+  repair_exhausted:
+    "Ya se intentó la reparación o regeneración automática sin resolver el PR. Revisá el lockfile o el diff manualmente en GitHub.",
+  review_blocked:
+    "La revisión automática bloqueó esta actualización. Revisá el diff y las notas de compatibilidad en GitHub.",
+  review_unresolved:
+    "La revisión automática no pudo confirmar si la actualización es segura. Revisá el PR manualmente en GitHub.",
+  sync_failed:
+    "No se pudo sincronizar la rama del PR con develop. Actualizá la rama o ejecutá @dependabot rebase en GitHub.",
+  merge_blocked:
+    "GitHub no habilitó el merge automático por reglas de protección o estado de la rama. Revisá los requisitos del PR en GitHub.",
+  merge_unconfirmed:
+    "GitHub no confirmó el merge del PR. Verificá si quedó integrado en GitHub antes de intervenir.",
+  close_unconfirmed:
+    "GitHub no confirmó el cierre de este PR obsoleto. Verificá su estado en GitHub.",
+  pr_or_base_changed:
+    "Cambió el PR, la rama develop o el estado de revisión durante el proceso. Esperá el próximo ciclo o revisá el PR en GitHub.",
+  pr_unavailable:
+    "El PR dejó de estar abierto o elegible mientras estaba en curso. Verificá su estado, etiquetas o revisores en GitHub.",
+  invalid_evidence:
+    "El PR no pasó las validaciones de elegibilidad, firmas o archivos permitidos. Revisá los commits, comentarios y el diff en GitHub.",
+  github_error:
+    "GitHub devolvió un error al consultar o actualizar el PR. Esperá el próximo ciclo o revisá el PR en GitHub.",
+};
+
+function formatDependabotReason(x) {
+  if (typeof x?.reason === "string" && x.reason) {
+    const text = formatReason(dependabotReasons, x.reason);
+    if (text) return text;
+  }
+  if (x?.status === "blocked") {
+    return "La actualización quedó bloqueada y requiere intervención manual. Revisá el PR en GitHub.";
+  }
+  if (x?.status === "unresolved") {
+    return "No se pudo resolver automáticamente esta actualización. Revisá el PR y los checks en GitHub.";
+  }
+  return "";
+}
+
 globalThis.releaseStates = releaseStates;
 globalThis.batchReasons = batchReasons;
 globalThis.legacyBatchMessages = legacyBatchMessages;
@@ -302,3 +353,5 @@ globalThis.releaseReasons = releaseReasons;
 globalThis.legacyReleaseMessages = legacyReleaseMessages;
 globalThis.formatReleaseReason = formatReleaseReason;
 globalThis.formatReleaseTechnicalDetail = formatReleaseTechnicalDetail;
+globalThis.dependabotReasons = dependabotReasons;
+globalThis.formatDependabotReason = formatDependabotReason;
