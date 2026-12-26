@@ -22,3 +22,7 @@ Keep SQL in BatchStore, use shared schema predicates and let PlanningNotes own n
 ## Loop providers by role
 
 Extend project policy validation, snapshot and editor with backward compatible fields. Test mixed updates, stale revisions, the bulk editor and project detail.
+
+## Recovery from stalled reviews
+
+Reuse the protected recovery route and the worker queue, serializing with pollers. Add a confirmation in the batch footer, show the potential subscription cost and keep unrelated recovery guards. Provide a separate Loop verification action and display the current stage.
