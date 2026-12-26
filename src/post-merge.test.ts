@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { type API, GitHubError, postMergeAPI } from "./github";
+import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
 import { PostMergeChecks, readPostMerge } from "./post-merge";
 import { fullName } from "./queue";
 
@@ -186,4 +186,287 @@ test("post-merge access cannot read arbitrary paths, logs or write to a project"
   expect(() => api("actions/jobs/21/logs")).toThrow();
   expect(() => api("branches/../secrets")).toThrow();
   expect(() => postMergeAPI("../other")).toThrow();
+});
+
+test("refresh overlaps repos and workflow job fetches within bounded concurrency caps", async () => {
+  const repos = ["repo-1", "repo-2", "repo-3", "repo-4", "repo-5", "repo-6"];
+  const activeRepos = new Set<string>();
+  const activeJobsByRepo = new Map<string, number>();
+  let maxActiveRepos = 0;
+  let maxActiveJobsPerRepo = 0;
+  let totalInFlight = 0;
+  let maxTotalInFlight = 0;
+
+  const checks = new PostMergeChecks((repo) => {
+    const repoIndex = repos.indexOf(repo);
+    const repoRuns = Array.from({ length: 6 }, (_, i) => ({
+      ...run(repo, (repoIndex + 1) * 100 + i + 1, "develop"),
+      path: `.github/workflows/w-${i + 1}.yml`,
+    }));
+    const byId = new Map(repoRuns.map((r) => [r.id, r]));
+
+    return async (path) => {
+      activeRepos.add(repo);
+      maxActiveRepos = Math.max(maxActiveRepos, activeRepos.size);
+      totalInFlight++;
+      maxTotalInFlight = Math.max(maxTotalInFlight, totalInFlight);
+
+      const isJobs = path.includes("/jobs?per_page=100");
+      if (isJobs) {
+        const nextJobs = (activeJobsByRepo.get(repo) ?? 0) + 1;
+        activeJobsByRepo.set(repo, nextJobs);
+        maxActiveJobsPerRepo = Math.max(maxActiveJobsPerRepo, nextJobs);
+      }
+
+      try {
+        await Bun.sleep(15);
+        if (path === "branches/develop") return { commit: { sha } };
+        if (path === native) return runs(...repoRuns);
+        const match = /^actions\/runs\/(\d+)\/attempts\/\d+\/jobs/.exec(path);
+        if (match) return jobs(job(byId.get(Number(match[1]))!, `Job-${match[1]}`));
+        throw Error(path);
+      } finally {
+        totalInFlight--;
+        if (isJobs) {
+          const remaining = (activeJobsByRepo.get(repo) ?? 1) - 1;
+          activeJobsByRepo.set(repo, remaining);
+        }
+        // Only remove from activeRepos when no requests for this repo are in flight.
+        if ((activeJobsByRepo.get(repo) ?? 0) === 0) activeRepos.delete(repo);
+      }
+    };
+  });
+
+  await checks.refresh(repos, []);
+
+  expect(maxActiveRepos).toBeGreaterThan(1);
+  expect(maxActiveRepos).toBeLessThanOrEqual(3);
+  expect(maxActiveJobsPerRepo).toBeGreaterThan(1);
+  expect(maxActiveJobsPerRepo).toBeLessThanOrEqual(4);
+  expect(maxTotalInFlight).toBeLessThanOrEqual(12);
+
+  const snapshot = checks.snapshot(repos);
+  for (const repo of repos) {
+    expect(snapshot[repo]?.runs).toHaveLength(6);
+    expect(snapshot[repo]?.stale).toBeUndefined();
+  }
+});
+
+test("workflows preserves run.path ordering under out-of-order completion for Asaichi and managed PC retries", async () => {
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  // 1. Asaichi: checks.yml (id 21) resolves strictly after post-deploy-smoke.yml (id 22).
+  const a = { ...run(store, 21, "main"), conclusion: "failure", run_attempt: 2 };
+  const b = { ...run(store, 22, "main"), path: ".github/workflows/post-deploy-smoke.yml" };
+  const asaichiRef = "production-21-2-22-1";
+  const asaichiRetry = run(store, 23, "stitch-pc/" + asaichiRef, pcHead);
+  const gateA = deferred<void>();
+  const started: number[] = [];
+
+  const asaichiApi: API = async (path) => {
+    if (path === "branches/main") return { commit: { sha } };
+    if (path === native) return runs(b, a);
+    if (path.includes("/21/")) {
+      started.push(21);
+      await gateA.promise;
+      return jobs(refused(a));
+    }
+    if (path.includes("/22/")) {
+      started.push(22);
+      const res = jobs(job(b, "Smoke"));
+      gateA.resolve();
+      return res;
+    }
+    if (path === verification(asaichiRef)) return runs(asaichiRetry);
+    if (path === "git/commits/" + pcHead) return { sha: pcHead, parents: [{ sha }] };
+    if (path.includes("/23/")) return jobs(pc(asaichiRetry), pc(asaichiRetry, "Smoke"));
+    throw Error(path);
+  };
+
+  const asaichiResult = await readPostMerge(store, "main", asaichiApi);
+  expect(started).toEqual([21, 22]);
+  expect(asaichiResult.original.map((x) => x.id)).toEqual([21, 22]);
+  expect(asaichiResult.original.map((x) => x.jobs[0].runner)).toEqual([null, "GitHub"]);
+  expect(asaichiResult.runs[0].jobs.map((j) => j.runner)).toEqual(["PC", "PC"]);
+
+  // 2. Managed PC fallback: two runs resolving out of order produce the exact deterministic hash.
+  const ref = "post-develop-" + sha;
+  const r1 = {
+    ...run(bookmark, 41, "stitch-pc/" + ref, head),
+    path: ".github/workflows/a-checks.yml",
+    conclusion: "failure",
+  };
+  const r2 = {
+    ...run(bookmark, 42, "stitch-pc/" + ref, head),
+    path: ".github/workflows/z-smoke.yml",
+  };
+  const gateR1 = deferred<void>();
+  const seenVerificationBranches: string[] = [];
+
+  const makeManagedApi = (outOfOrder: boolean): API => {
+    let resolvedRef: string | undefined;
+    return async (path) => {
+      if (path === "branches/develop") return { commit: { sha } };
+      if (path === native) return runs();
+      if (path === verification(ref)) return runs(r2, r1);
+      if (path.startsWith("git/commits/")) return { sha: path.split("/")[2], parents: [{ sha }] };
+      if (path.includes("/41/")) {
+        if (outOfOrder) await gateR1.promise;
+        return jobs(refused(r1));
+      }
+      if (path.includes("/42/")) {
+        const res = jobs(job(r2, "Smoke"));
+        if (outOfOrder) gateR1.resolve();
+        return res;
+      }
+      if (path.startsWith("actions/runs?event=push&branch=stitch-pc%2F" + ref + "-")) {
+        resolvedRef = decodeURIComponent(path.split("branch=")[1].split("&")[0]);
+        seenVerificationBranches.push(resolvedRef);
+        return runs(run(bookmark, 43, resolvedRef, pcHead));
+      }
+      if (path.includes("/43/")) {
+        const retryRun = run(bookmark, 43, resolvedRef ?? "", pcHead);
+        return jobs(pc(retryRun), pc(retryRun, "Smoke"));
+      }
+      throw Error(path);
+    };
+  };
+
+  const serialSnapshot = await readPostMerge(bookmark, "develop", makeManagedApi(false), 1);
+  const parallelSnapshot = await readPostMerge(bookmark, "develop", makeManagedApi(true), 4);
+  expect(seenVerificationBranches).toHaveLength(2);
+  expect(seenVerificationBranches[0]).toBe(seenVerificationBranches[1]);
+  expect(parallelSnapshot.original).toEqual(serialSnapshot.original);
+  expect(parallelSnapshot.runs).toEqual(serialSnapshot.runs);
+});
+
+test("workflows validates all run ids and attempts before dispatching inspect requests", async () => {
+  const r1 = { ...run(bookmark, 10, "develop"), path: ".github/workflows/a.yml" };
+  const invalid = { ...run(bookmark, 0, "develop"), path: ".github/workflows/z.yml" };
+  const inspected: string[] = [];
+  const api: API = async (path) => {
+    if (path === "branches/develop") return { commit: { sha } };
+    if (path === native) return runs(r1, invalid);
+    inspected.push(path);
+    return jobs(job(r1));
+  };
+  await expect(readPostMerge(bookmark, "develop", api)).rejects.toThrow("Incomplete");
+  expect(inspected).toEqual([]);
+});
+
+test("githubRetryAt mid-refresh stops new repos and jobs without writing sparse or partial evidence", async () => {
+  const previousToken = process.env.GITHUB_TOKEN;
+  const triggerRateLimit = async () => {
+    const resetSec = Math.floor(Date.now() / 1000) + 900;
+    const limited = postMergeAPI(
+      "stitch-orchestrator",
+      (async () =>
+        new Response(null, {
+          status: 429,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+        })) as unknown as typeof fetch,
+    );
+    await limited("branches/main").catch(() => {});
+    expect(githubRetryAt()).toBeGreaterThan(Date.now());
+  };
+
+  try {
+    process.env.GITHUB_TOKEN = "post-merge-rate-limit-test-" + Date.now();
+    expect(githubRetryAt()).toBe(0);
+
+    const repos = ["repo-1", "repo-2", "repo-3", "repo-4", "repo-5", "repo-6"];
+    let phase = 1;
+    const startedPhase2Repos = new Set<string>();
+    const inspectedRepo1Phase2: number[] = [];
+
+    const checks = new PostMergeChecks((repo) => {
+      const repoIndex = repos.indexOf(repo);
+      const repoRuns = Array.from({ length: 8 }, (_, i) => ({
+        ...run(repo, (repoIndex + 1) * 100 + i + 1, "develop"),
+        path: `.github/workflows/w-${String(i + 1).padStart(2, "0")}.yml`,
+      }));
+      const byId = new Map(repoRuns.map((r) => [r.id, r]));
+
+      return async (path) => {
+        if (phase === 2) startedPhase2Repos.add(repo);
+        if (path === "branches/develop") {
+          if (phase === 2) await Bun.sleep(10);
+          return { commit: { sha } };
+        }
+        if (path === native) return runs(...repoRuns);
+        const match = /^actions\/runs\/(\d+)\/attempts\/\d+\/jobs/.exec(path);
+        if (match) {
+          const id = Number(match[1]);
+          if (phase === 2 && repo === "repo-1") {
+            inspectedRepo1Phase2.push(id);
+            if (inspectedRepo1Phase2.length === 1) await triggerRateLimit();
+          }
+          if (phase === 2) await Bun.sleep(10);
+          return jobs(job(byId.get(id)!, `Job-${id}`));
+        }
+        throw Error(path);
+      };
+    });
+
+    // Phase 1: seed complete cached entries for all 6 repos.
+    await checks.refresh(repos, []);
+    const initial = checks.snapshot(repos);
+    for (const repo of repos) {
+      expect(initial[repo]?.runs).toHaveLength(8);
+      expect(initial[repo]?.stale).toBeUndefined();
+    }
+
+    // Phase 2: trigger githubRetryAt() during repo-1's first job inspect.
+    phase = 2;
+    await checks.refresh(repos, []);
+
+    // PostMergeChecks.refresh must not start repos beyond the initial 3 concurrent workers.
+    expect(startedPhase2Repos.size).toBeLessThanOrEqual(3);
+    expect(startedPhase2Repos.has("repo-4")).toBeFalse();
+    expect(startedPhase2Repos.has("repo-5")).toBeFalse();
+    expect(startedPhase2Repos.has("repo-6")).toBeFalse();
+
+    // workflows must not dispatch jobs beyond the initial 4 concurrent workers for repo-1.
+    expect(inspectedRepo1Phase2.length).toBeLessThanOrEqual(4);
+
+    // Failed in-flight repo-1 is marked stale and retains complete prior evidence (no sparse holes).
+    const after = checks.snapshot(repos);
+    expect(after["repo-1"]?.stale).toBeTrue();
+    expect(after["repo-1"]?.runs).toHaveLength(8);
+    expect(after["repo-1"]?.runs.every((r) => r && r.jobs.length === 1)).toBeTrue();
+
+    // Untouched repos keep their prior cache without being marked stale.
+    for (const untouched of ["repo-4", "repo-5", "repo-6"]) {
+      expect(after[untouched]?.stale).toBeUndefined();
+      expect(after[untouched]?.runs).toHaveLength(8);
+    }
+
+    // Direct readPostMerge call rejects with GitHubError(429) when githubRetryAt() is active.
+    const directRuns = Array.from({ length: 6 }, (_, i) => ({
+      ...run(bookmark, 500 + i, "develop"),
+      path: `.github/workflows/w-${i}.yml`,
+    }));
+    let directInspected = 0;
+    const directApi: API = async (path) => {
+      if (path === "branches/develop") return { commit: { sha } };
+      if (path === native) return runs(...directRuns);
+      directInspected++;
+      throw Error("should not call inspect while rate limited");
+    };
+    await expect(readPostMerge(bookmark, "develop", directApi)).rejects.toMatchObject({
+      status: 429,
+    });
+    expect(directInspected).toBe(0);
+  } finally {
+    process.env.GITHUB_TOKEN = "post-merge-rate-limit-cleared-" + Date.now();
+    expect(githubRetryAt()).toBe(0);
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previousToken;
+  }
 });

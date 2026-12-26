@@ -1,3 +1,4 @@
+import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
 import { fullName } from "./queue";
@@ -41,6 +42,9 @@ type ActionsJob = Outcome & {
   labels: string[];
   steps?: unknown[];
 };
+
+const DEFAULT_REPO_CONCURRENCY = 3;
+const DEFAULT_JOB_CONCURRENCY = 4;
 
 const positive = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 function requireEvidence(ok: unknown): asserts ok {
@@ -88,10 +92,11 @@ function summarize(job: ActionsJob): Job {
 }
 
 type Evidence = { run: Run; workflow: Workflow; refused: number[] };
+function runJobsPath(run: Pick<Run, "id" | "run_attempt">) {
+  return "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100";
+}
 async function inspect(api: API, run: Run): Promise<Evidence> {
-  const result = await api(
-    "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-  );
+  const result = await api(runJobsPath(run));
   const rows: ActionsJob[] = result.jobs;
   requireEvidence(Array.isArray(rows) && rows.length === result.total_count);
   const refused: number[] = [];
@@ -156,7 +161,14 @@ function retryRef(repo: string, prefix: string, source: Evidence[]) {
   );
 }
 
-async function workflows(api: API, repo: string, sha: string, ref: string, verification: boolean) {
+async function workflows(
+  api: API,
+  repo: string,
+  sha: string,
+  ref: string,
+  verification: boolean,
+  jobConcurrency = DEFAULT_JOB_CONCURRENCY,
+) {
   const query = verification ? "branch=" + encodeURIComponent(ref) : "head_sha=" + sha;
   const response = await api("actions/runs?event=push&" + query + "&per_page=100");
   const rows: Run[] = response.workflow_runs;
@@ -186,21 +198,26 @@ async function workflows(api: API, repo: string, sha: string, ref: string, verif
       commit.sha === head && commit.parents.length === 1 && commit.parents[0].sha === sha,
     );
   }
-  const evidence: Evidence[] = [];
-  for (const run of matching.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
-    requireEvidence(positive(run.id) && positive(run.run_attempt));
-    evidence.push(await inspect(api, run));
-  }
-  return evidence;
+  const sorted = matching.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  for (const run of sorted) requireEvidence(positive(run.id) && positive(run.run_attempt));
+  return mapWithConcurrency(sorted, jobConcurrency, async (run) => {
+    if (githubRetryAt()) throw new GitHubError(429, "GET", runJobsPath(run));
+    return inspect(api, run);
+  });
 }
 
-export async function readPostMerge(repo: string, branch: Branch, api: API): Promise<PostMerge> {
+export async function readPostMerge(
+  repo: string,
+  branch: Branch,
+  api: API,
+  jobConcurrency = DEFAULT_JOB_CONCURRENCY,
+): Promise<PostMerge> {
   let tip: { commit: { sha: string; parents?: { sha: string }[]; commit?: { message?: string } } };
   try {
     tip = await api("branches/" + branch);
   } catch (error) {
     if (branch === "develop" && error instanceof GitHubError && error.status === 404)
-      return readPostMerge(repo, "main", api);
+      return readPostMerge(repo, "main", api, jobConcurrency);
     throw error;
   }
   const { commit } = tip;
@@ -213,11 +230,11 @@ export async function readPostMerge(repo: string, branch: Branch, api: API): Pro
   const sha = semantic ? commit.parents?.[0].sha : commit.sha;
   requireEvidence(validSha(sha));
   const prefix = "stitch-pc/post-" + branch + "-" + sha;
-  let source = await workflows(api, repo, sha, branch, false);
+  let source = await workflows(api, repo, sha, branch, false, jobConcurrency);
   if (!source.length && repo !== "asaichi-coffee")
-    source = await workflows(api, repo, sha, prefix, true);
+    source = await workflows(api, repo, sha, prefix, true, jobConcurrency);
   const ref = retryRef(repo, prefix, source);
-  const retry = ref ? await workflows(api, repo, sha, ref, true) : [];
+  const retry = ref ? await workflows(api, repo, sha, ref, true, jobConcurrency) : [];
   const original = source.map((x) => x.workflow);
   if (retry.length) {
     const jobs = retry.flatMap((x) => x.workflow.jobs);
@@ -240,20 +257,28 @@ export async function readPostMerge(repo: string, branch: Branch, api: API): Pro
 
 export class PostMergeChecks {
   private latest = new Map<string, PostMerge>();
-  constructor(private client: (repo: string) => API = postMergeAPI) {}
+  constructor(
+    private client: (repo: string) => API = postMergeAPI,
+    private repoConcurrency = DEFAULT_REPO_CONCURRENCY,
+    private jobConcurrency = DEFAULT_JOB_CONCURRENCY,
+  ) {}
   async refresh(repos: string[], publish: string[]) {
     for (const repo of this.latest.keys()) if (!repos.includes(repo)) this.latest.delete(repo);
-    for (const repo of repos) {
-      if (githubRetryAt()) break;
-      const branch = publish.includes(repo) ? "main" : "develop";
-      try {
-        const entry = await readPostMerge(repo, branch, this.client(repo));
-        this.latest.set(repo, entry);
-      } catch {
-        const previous = this.latest.get(repo);
-        if (previous) this.latest.set(repo, { ...previous, stale: true });
-      }
-    }
+    await mapWithConcurrency(
+      repos,
+      this.repoConcurrency,
+      async (repo) => {
+        const branch = publish.includes(repo) ? "main" : "develop";
+        try {
+          const entry = await readPostMerge(repo, branch, this.client(repo), this.jobConcurrency);
+          this.latest.set(repo, entry);
+        } catch {
+          const previous = this.latest.get(repo);
+          if (previous) this.latest.set(repo, { ...previous, stale: true });
+        }
+      },
+      () => Boolean(githubRetryAt()),
+    );
   }
   snapshot(repos: string[], now = Date.now()): Record<string, PostMerge> {
     return Object.fromEntries(
