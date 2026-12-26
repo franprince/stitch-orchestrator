@@ -22353,6 +22353,7 @@ test("open integration PRs render dedicated read-only detail metadata and link t
   let requestedBatchId = "";
   const h = createPanelHarness(snapshot, {
     hash: "#prs",
+    search: "?state=integration",
     fetchImpl: async (url) => {
       if (url.startsWith("/dashboard/pr?")) {
         const params = new URLSearchParams(url.split("?")[1]);
@@ -22610,6 +22611,130 @@ test("hydrating from URL with category=open and state=integration drops category
   const syncedParams = new URLSearchParams(h.location.search);
   expect(syncedParams.get("state")).toBe("integration");
   expect(syncedParams.get("category")).toBeNull();
+});
+
+test("computeProcessingCounts and default queryPRs exclude worker integration PRs while state=integration computes integration processingCounts", () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const activeRepo = "nihongo-renshuu";
+  const emptyRepo = "spoty-stats";
+  const activeSource: ClassifiedRow = {
+    ...base,
+    repo: activeRepo,
+    num: 101,
+    title: "Source PR 101",
+    batchId: "batch-active-1",
+    processing: { status: "active", reason: "El worker revisa el lote." },
+  };
+  const activeIntegration: ClassifiedRow = {
+    ...base,
+    repo: activeRepo,
+    num: 201,
+    title: "Integrar lote activo",
+    batchId: "batch-active-1",
+    originBatchId: "batch-active-1",
+    integration: true,
+    processing: {
+      status: "active",
+      reason: "El worker comprueba el CI y la integración del lote.",
+    },
+  };
+  const driftedIntegration: ClassifiedRow = {
+    ...base,
+    repo: emptyRepo,
+    num: 301,
+    title: "Integración modificada",
+    draft: true,
+    modified: true,
+    originBatchId: "batch-old-1",
+    integration: true,
+    processing: {
+      status: "manual",
+      reason: "La integración ya no coincide con el lote registrado.",
+    },
+  };
+  const blockedIntegration: ClassifiedRow = {
+    ...base,
+    repo: emptyRepo,
+    num: 302,
+    title: "Integración pendiente",
+    originBatchId: "batch-old-2",
+    integration: true,
+    processing: {
+      status: "blocked",
+      reason: "Falta confirmar que todos los PRs de origen llegaron a develop.",
+    },
+  };
+  const closedIntegration: ClassifiedRow = {
+    ...base,
+    repo: emptyRepo,
+    num: 303,
+    state: "CLOSED",
+    originBatchId: "batch-old-3",
+    integration: true,
+    processing: { status: "closed", reason: "Cerrado en GitHub." },
+  };
+  const rows = [
+    activeSource,
+    activeIntegration,
+    driftedIntegration,
+    blockedIntegration,
+    closedIntegration,
+  ];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+
+  expect(snapshot.summary[activeRepo]).toMatchObject({ open: 1, integrations: 1 });
+  expect(snapshot.processingCounts[activeRepo]).toEqual({
+    "": 1,
+    eligible: 0,
+    active: 1,
+    blocked: 0,
+    manual: 0,
+    closed: 0,
+  });
+
+  expect(snapshot.summary[emptyRepo]).toMatchObject({ open: 0, integrations: 2 });
+  expect(snapshot.processingCounts[emptyRepo]).toEqual({
+    "": 0,
+    eligible: 0,
+    active: 0,
+    blocked: 0,
+    manual: 0,
+    closed: 0,
+  });
+
+  const defaultResult = queryPRs(rows, [], new URLSearchParams("integrated=0&hideDiscarded=1"));
+  expect(defaultResult.items.map((r) => r.num)).toEqual([101]);
+  expect(defaultResult.unmergedTotal).toBe(1);
+  expect(defaultResult.processingCounts).toEqual(snapshot.processingCounts[""]);
+
+  expect(queryPRs(rows, [], new URLSearchParams("category=open")).items.map((r) => r.num)).toEqual([
+    101,
+  ]);
+  expect(queryPRs(rows, [], new URLSearchParams("state=open")).items.map((r) => r.num)).toEqual([
+    101,
+  ]);
+  expect(queryPRs(rows, [], new URLSearchParams("state=draft")).items).toEqual([]);
+  expect(queryPRs(rows, [], new URLSearchParams("loose=1")).items).toEqual([]);
+
+  const integrationResult = queryPRs(rows, [], new URLSearchParams("state=integration"));
+  expect(integrationResult.items.map((r) => r.num)).toEqual([201, 301, 302]);
+  expect(integrationResult.unmergedTotal).toBe(3);
+  expect(integrationResult.processingCounts).toEqual({
+    "": 3,
+    eligible: 0,
+    active: 1,
+    blocked: 1,
+    manual: 1,
+    closed: 0,
+  });
+
+  const manualIntegrations = queryPRs(
+    rows,
+    [],
+    new URLSearchParams("state=integration&processing=manual"),
+  );
+  expect(manualIntegrations.items.map((r) => r.num)).toEqual([301]);
+  expect(manualIntegrations.processingCounts).toEqual(integrationResult.processingCounts);
 });
 
 test("Dashboard.snapshot exposes Dependabot active runs (including imported apps), deferredRepos, and recent outcomes while UI renders diagnostics and Mapa de lotes indicator", () => {
@@ -23815,4 +23940,281 @@ test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, s
   h.window.onhashchange();
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("Loops taskDetail renders Stitch outcome callout for FAILED and PR-less COMPLETED tasks, omits empty outcomes, and keeps plain-text safety", async () => {
+  const now = Date.now();
+  const failedOutcome =
+    "Build failed on step 3:\n<script>alert('xss')</script> & <b>details</b> " + "x".repeat(940);
+  const completedOutcome =
+    "Se revisó el repositorio y el cambio ya estaba cubierto.\nNo hizo falta abrir un pull request.";
+  const board = {
+    configured: true,
+    synced: now,
+    error: null,
+    limit: 5,
+    used: 0,
+    left: 5,
+    csrf: "csrf-outcome-1",
+    projects: [
+      {
+        repo,
+        workspace: "workspaces/w1",
+        goals: [{ id: "g1", title: "Calidad", health: 2 }],
+        solutions: [],
+        tasks: [
+          {
+            id: "t-failed-outcome",
+            state: "FAILED",
+            title: "Fallida con motivo",
+            problem: "Error al ejecutar tests",
+            goals: ["g1"],
+            insights: ["i-failed"],
+            updated: now - 1000,
+            archiveKey: "arch-failed",
+            archived: false,
+            outcome: failedOutcome,
+          },
+          {
+            id: "t-completed-no-pr",
+            state: "COMPLETED",
+            title: "Completada sin PR",
+            problem: "Auditoría sin cambios",
+            goals: ["g1"],
+            insights: ["i-completed"],
+            updated: now - 2000,
+            archiveKey: "arch-completed",
+            archived: false,
+            outcome: completedOutcome,
+          },
+          {
+            id: "t-no-outcome",
+            state: "FAILED",
+            title: "Fallida sin resumen",
+            problem: "Fallo silencioso",
+            goals: ["g1"],
+            insights: ["i-empty"],
+            updated: now - 3000,
+            archiveKey: "arch-empty",
+            archived: false,
+          },
+          {
+            id: "t-blank-outcome",
+            state: "REFUSED",
+            title: "Rechazada con espacios",
+            problem: "Pedido rechazado",
+            goals: ["g1"],
+            insights: ["i-blank"],
+            updated: now - 4000,
+            outcome: "   \n\t  ",
+          },
+        ],
+        dismissals: [],
+        counts: { pending: 0, active: 0, review: 0, history: 4 },
+      },
+    ],
+  };
+  const h = createPanelHarness(sampleSnapshot({ loopRepos: [repo] }), {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops") return Response.json(board);
+      return Response.json(sampleSnapshot({ loopRepos: [repo] }));
+    },
+  });
+  await h.api.refresh();
+
+  // Switch to Historial tab (index 3) and inspect all 4 tasks.
+  h.elements.get("loop-tabs").children[3].click();
+  const rows = h.elements.get("loop-list").children;
+  expect(rows).toHaveLength(4);
+
+  const openRow = (index: number) => {
+    const titleBtn = collectNodes(rows[index], (n) => n.className === "loop-name")[0];
+    expect(titleBtn).toBeDefined();
+    titleBtn.onclick();
+    return h.elements.get("detail-content");
+  };
+
+  // 1. FAILED task with outcome: error tone, "Motivo del fallo", literal plain text (no HTML parsing),
+  //    placed below metadata <dl> and above archive + Stitch link.
+  const failedDetail = openRow(0);
+  const failedBody = failedDetail.children[0];
+  const failedOutcomeSection = collectNodes(failedDetail, (n) =>
+    n.className?.includes("loop-task-outcome"),
+  )[0];
+  expect(failedOutcomeSection).toBeDefined();
+  expect(failedOutcomeSection.tagName).toBe("SECTION");
+  expect(failedOutcomeSection.className).toContain("loop-task-outcome-error");
+  const failedTitle = collectNodes(failedOutcomeSection, (n) =>
+    n.className?.includes("loop-task-outcome-title"),
+  )[0];
+  const failedText = collectNodes(failedOutcomeSection, (n) =>
+    n.className?.includes("loop-task-outcome-text"),
+  )[0];
+  expect(collectText(failedTitle)).toBe("Motivo del fallo");
+  expect(failedText.children).toEqual([failedOutcome]);
+  expect(collectNodes(failedText, (n) => n.tagName === "SCRIPT" || n.tagName === "B")).toHaveLength(
+    0,
+  );
+  const dlIdx = failedBody.children.findIndex((c: any) => c.tagName === "DL");
+  const outcomeIdx = failedBody.children.indexOf(failedOutcomeSection);
+  const archiveIdx = failedBody.children.findIndex(
+    (c: any) => c.tagName === "BUTTON" && collectText(c) === "Archivar tarea",
+  );
+  const stitchIdx = failedBody.children.findIndex(
+    (c: any) => c.tagName === "A" && collectText(c).includes("Ver sugerencia en Stitch"),
+  );
+  expect(dlIdx).toBeGreaterThanOrEqual(0);
+  expect(outcomeIdx).toBeGreaterThan(dlIdx);
+  expect(archiveIdx).toBeGreaterThan(outcomeIdx);
+  expect(stitchIdx).toBeGreaterThan(archiveIdx);
+
+  // 2. COMPLETED task without PR and with outcome: neutral tone, "Resumen de Stitch", exact text.
+  const completedDetail = openRow(1);
+  expect(collectText(completedDetail)).toContain("Sin PR asociado");
+  const completedOutcomeSection = collectNodes(completedDetail, (n) =>
+    n.className?.includes("loop-task-outcome"),
+  )[0];
+  expect(completedOutcomeSection).toBeDefined();
+  expect(completedOutcomeSection.className).toBe("loop-task-outcome");
+  expect(
+    collectText(
+      collectNodes(completedOutcomeSection, (n) =>
+        n.className?.includes("loop-task-outcome-title"),
+      )[0],
+    ),
+  ).toBe("Resumen de Stitch");
+  expect(
+    collectNodes(completedOutcomeSection, (n) => n.className?.includes("loop-task-outcome-text"))[0]
+      .children,
+  ).toEqual([completedOutcome]);
+
+  // 3. FAILED task without outcome: omits empty outcome container, preserves archive & Stitch link.
+  const emptyDetail = openRow(2);
+  expect(collectNodes(emptyDetail, (n) => n.className?.includes("loop-task-outcome"))).toHaveLength(
+    0,
+  );
+  expect(collectText(emptyDetail)).toContain("Archivar tarea");
+  expect(collectText(emptyDetail)).toContain("Ver sugerencia en Stitch");
+
+  // 4. REFUSED task with whitespace-only outcome: omits outcome container and preserves static note.
+  const blankDetail = openRow(3);
+  expect(collectNodes(blankDetail, (n) => n.className?.includes("loop-task-outcome"))).toHaveLength(
+    0,
+  );
+  expect(collectText(blankDetail)).toContain(
+    "Stitch rechazó el pedido. Revisá el acceso y el cupo en Stitch.",
+  );
+});
+
+test("loops UI renders two-row grid sidebar headers with single-line truncated repo names", async () => {
+  const repoB = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ loopRepos: [repo, repoB] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: {
+      [repo]: { enabled: true, astra: true },
+      [repoB]: { enabled: true, astra: true },
+    },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [
+          {
+            id: "g-blk",
+            title: "Lectura",
+            health: 1,
+            blocked: true,
+          },
+        ],
+        solutions: [],
+        tasks: [],
+      },
+      {
+        repo: repoB,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [
+          {
+            id: "g-ok",
+            title: "Checkout",
+            health: 3,
+          },
+        ],
+        solutions: [],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const groups = h.elements
+    .get("loop-groups")
+    .children.filter((c: { tagName?: string }) => c.tagName === "DETAILS");
+  expect(groups).toHaveLength(2);
+
+  // Project with blocked goal: summary drops "flex" class, sets .loop-group-name + title, preserves child order
+  const blockedSummary = groups[0].children[0];
+  expect(blockedSummary.tagName).toBe("SUMMARY");
+  expect(blockedSummary.className).not.toContain("flex");
+  expect(blockedSummary.children).toHaveLength(5);
+  expect(blockedSummary.children[0].className).toContain("project-icon");
+  expect(blockedSummary.children[1].className).toBe("loop-group-name");
+  expect(blockedSummary.children[1].title).toBe(repo);
+  expect(blockedSummary.children[1].children).toEqual([repo]);
+  expect(blockedSummary.children[2].className).toBe("loop-group-blocked");
+  expect(blockedSummary.children[3].className).toBe("loop-group-count");
+  expect(blockedSummary.children[4].getAttribute("class")).toContain("icon");
+
+  // Project without blocked goals: 4 children in exact order
+  const cleanSummary = groups[1].children[0];
+  expect(cleanSummary.className).not.toContain("flex");
+  expect(cleanSummary.children).toHaveLength(4);
+  expect(cleanSummary.children[0].className).toContain("project-icon");
+  expect(cleanSummary.children[1].className).toBe("loop-group-name");
+  expect(cleanSummary.children[1].title).toBe(repoB);
+  expect(cleanSummary.children[1].children).toEqual([repoB]);
+  expect(cleanSummary.children[2].className).toBe("loop-group-count");
+  expect(cleanSummary.children[3].getAttribute("class")).toContain("icon");
+
+  // CSS rules enforce two-row grid, single-line ellipsis on .loop-group-name, and hide blocked badge when open
+  const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
+  const summaryRule = css.match(/\.loop-group summary\s*\{([^}]*)\}/s)?.[1] ?? "";
+  expect(summaryRule).toContain("display: grid;");
+  expect(summaryRule).toContain("grid-template-columns: auto minmax(0, 1fr) auto auto;");
+  expect(summaryRule).toContain("column-gap: 8px;");
+  expect(summaryRule).toContain("row-gap: 4px;");
+  expect(summaryRule).not.toContain("overflow-wrap: anywhere");
+
+  const nameRule = css.match(/\.loop-group-name\s*\{([^}]*)\}/s)?.[1] ?? "";
+  expect(nameRule).toContain("min-width: 0;");
+  expect(nameRule).toContain("white-space: nowrap;");
+  expect(nameRule).toContain("overflow: hidden;");
+  expect(nameRule).toContain("text-overflow: ellipsis;");
+
+  const blockedRule = css.match(/\}\n\.loop-group-blocked\s*\{([^}]*)\}/s)?.[1] ?? "";
+  expect(blockedRule).toContain("grid-column: 2 / -1;");
+  expect(blockedRule).toContain("grid-row: 2;");
+  expect(blockedRule).toContain("justify-self: start;");
+  expect(blockedRule).not.toContain("margin-left: auto");
+
+  expect(css).toMatch(/\.loop-group\[open\]\s+\.loop-group-blocked\s*\{[^}]*display:\s*none;/s);
 });
