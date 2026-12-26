@@ -23835,8 +23835,23 @@ test("leading-zero integers normalize cleanly on /dashboard/worker while bounds 
     NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_zero",
     NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
   });
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo],
+    new StitchLoops(
+      "test",
+      () => "",
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: panel.batchRepos },
+  );
+  panel.loops.wake = () => {};
   await login();
-  const { csrf, quota } = await (await send("/data")).json();
+  const { csrf, quota, loopCapacity } = await (await send("/data")).json();
 
   // Leading-zero values in claudeLimit and batchLimit save as normalized integers.
   const projectRes = await send(
@@ -23861,7 +23876,7 @@ test("leading-zero integers normalize cleanly on /dashboard/worker while bounds 
   expect(afterProject.projectSettings.find((p: any) => p.repo === repo)?.routine?.limit).toBe(5);
   expect(afterProject.quota.caps[repo]).toBe(5);
 
-  // Leading-zero values in global limit, cap.*, busySeconds, idleSeconds, singleMinutes save cleanly.
+  // Leading-zero values in global limit, cap.*, busySeconds, idleSeconds, singleMinutes, loopLimit, and loopCredit save cleanly.
   const saveRes = await send(
     "/worker",
     {
@@ -23872,6 +23887,9 @@ test("leading-zero integers normalize cleanly on /dashboard/worker while bounds 
       busySeconds: "030",
       idleSeconds: "060",
       singleMinutes: "00",
+      loopRevision: String(loopCapacity.revision),
+      loopLimit: "07",
+      loopCredit: "0048",
       csrf,
     },
     origin,
@@ -23886,6 +23904,57 @@ test("leading-zero integers normalize cleanly on /dashboard/worker while bounds 
     singleMinutes: 0,
     caps: { [repo]: 0 },
   });
+  expect(afterSave.loopCapacity).toMatchObject({
+    limit: 7,
+    credit: { limit: 48 },
+  });
+  expect(panel.loops.settings().limit).toBe(7);
+  expect(panel.loops.budget.limit).toBe(48);
+
+  // Boundary leading-zero values for loopLimit ([1, 20]) and loopCredit ([0, 9999]) normalize and persist.
+  const minLoopRes = await send(
+    "/worker",
+    {
+      action: "save",
+      revision: String(afterSave.quota.revision),
+      limit: "5",
+      loopRevision: String(afterSave.loopCapacity.revision),
+      loopLimit: "01",
+      loopCredit: "00",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(minLoopRes.status).toBe(200);
+  const afterMinLoop = (await minLoopRes.json()).snapshot;
+  expect(afterMinLoop.loopCapacity).toMatchObject({
+    limit: 1,
+    credit: { limit: 0 },
+  });
+
+  const maxLoopRes = await send(
+    "/worker",
+    {
+      action: "save",
+      revision: String(afterMinLoop.quota.revision),
+      limit: "5",
+      loopRevision: String(afterMinLoop.loopCapacity.revision),
+      loopLimit: "020",
+      loopCredit: "09999",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(maxLoopRes.status).toBe(200);
+  const afterMaxLoop = (await maxLoopRes.json()).snapshot;
+  expect(afterMaxLoop.loopCapacity).toMatchObject({
+    limit: 20,
+    credit: { limit: 9999 },
+  });
+  expect(panel.loops.settings().limit).toBe(20);
+  expect(panel.loops.budget.limit).toBe(9999);
 
   // Out-of-range and negative values still return HTTP 400 Límites inválidos.
   const invalidCases: Record<string, string>[] = [
@@ -23895,14 +23964,29 @@ test("leading-zero integers normalize cleanly on /dashboard/worker while bounds 
     { ["cap." + repo]: "-1" },
     { ["cap." + repo]: "10000" },
     { busySeconds: "014" },
+    { loopLimit: "0" },
+    { loopLimit: "00" },
+    { loopLimit: "21" },
+    { loopLimit: "021" },
+    { loopLimit: "-1" },
+    { loopLimit: "1.5" },
+    { loopLimit: "" },
+    { loopCredit: "-1" },
+    { loopCredit: "10000" },
+    { loopCredit: "010000" },
+    { loopCredit: "1.5" },
+    { loopCredit: "" },
   ];
   for (const bad of invalidCases) {
     const res = await send(
       "/worker",
       {
         action: "save",
-        revision: String(afterSave.quota.revision),
+        revision: String(afterMaxLoop.quota.revision),
         limit: "5",
+        loopRevision: String(afterMaxLoop.loopCapacity.revision),
+        loopLimit: "20",
+        loopCredit: "9999",
         csrf,
         ...bad,
       },
@@ -23913,6 +23997,8 @@ test("leading-zero integers normalize cleanly on /dashboard/worker while bounds 
     expect(await res.json()).toMatchObject({ result: "invalid", error: "Límites inválidos" });
   }
   expect(panel.worker.controls.read().limit).toBe(5);
+  expect(panel.loops.settings().limit).toBe(20);
+  expect(panel.loops.budget.limit).toBe(9999);
 });
 
 test("HTTP 400 validation errors keep settings forms recoverable and HTTP 409 does not block Proyectos navigation", async () => {
