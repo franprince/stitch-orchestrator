@@ -60,7 +60,6 @@ export function loopCandidate(row: Row) {
 
 type AutomaticMerge = { base: string; digest: string; branch: string };
 type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
-type InternalMergePreflight = { feedback?: Feedback; ciPassed?: boolean };
 type PreflightResult =
   { ok: true; api: API } | { ok: false; response: { result: string; retryAt?: number } };
 
@@ -183,11 +182,10 @@ export class OrchestratorReviews {
     sha: string,
     action: "review" | "merge",
     automatic?: AutomaticMerge,
-    verifiedFeedback?: Feedback,
   ) {
     if (githubRetryAt()) return "rate_limited";
     try {
-      const feedback = verifiedFeedback ?? (await githubFeedback(api, { pr: num, head_sha: sha }));
+      const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
       const expected = action === "merge" ? "ok" : undefined;
       if (feedback.requested || (automatic && automatic.digest !== feedback.digest)) return "stale";
       if (feedback.verdict !== expected) {
@@ -219,12 +217,11 @@ export class OrchestratorReviews {
     sha: string,
     action: "review" | "merge",
     automatic?: AutomaticMerge,
-    verified?: InternalMergePreflight,
   ): Promise<PreflightResult> {
     const limited = githubRetryAt();
     if (limited) return { ok: false, response: { result: "rate_limited", retryAt: limited } };
     const api = this.controls.guard(ownRepo, this.client(num));
-    if (automatic && !verified?.ciPassed) {
+    if (automatic) {
       const ci = await orchestratorCI(
         api,
         num,
@@ -235,7 +232,7 @@ export class OrchestratorReviews {
       );
       if (ci !== "passed") return { ok: false, response: { result: ci } };
     }
-    const error = await this.check(api, num, sha, action, automatic, verified?.feedback);
+    const error = await this.check(api, num, sha, action, automatic);
     if (error === "rate_limited")
       return { ok: false, response: { result: "rate_limited", retryAt: githubRetryAt() } };
     if (error) return { ok: false, response: { result: error } };
@@ -243,23 +240,13 @@ export class OrchestratorReviews {
   }
 
   async merge(num: number, sha: string, authorized: () => boolean, automatic?: AutomaticMerge) {
-    return this.mergeInternal(num, sha, authorized, automatic);
-  }
-
-  private async mergeInternal(
-    num: number,
-    sha: string,
-    authorized: () => boolean,
-    automatic?: AutomaticMerge,
-    verified?: InternalMergePreflight,
-  ) {
     if (this.merging.has(num) || this.paused() || !authorized()) return { result: "stale" };
     const limited = githubRetryAt();
     if (limited) return { result: "rate_limited", retryAt: limited };
     this.merging.add(num);
     let reserved = false;
     try {
-      const guard = await this.preflight(num, sha, "merge", automatic, verified);
+      const guard = await this.preflight(num, sha, "merge", automatic);
       if (!guard.ok) return guard.response;
       if (!authorized() || this.paused()) return { result: "stale" };
       const retryAt = githubRetryAt();
@@ -374,31 +361,9 @@ export class OrchestratorReviews {
     if (allowed !== "allow") return allowed === "manual" ? "sensitive" : allowed;
     if (pr.base.sha !== base) return this.refresh(api, row, base, current);
     if (action?.status === "ready") return (await this.send(num, sha, current)).result;
-    const existing = this.opinion(num, sha, base);
-    const canAutoMerge =
-      (row.codexReview === "CLEAN" ||
-        row.codexReview === "APPROVED" ||
-        existing?.verdict === "ok") &&
-      row.reviewDecision !== "REVIEW_REQUIRED" &&
-      pr.mergeable === true &&
-      pr.mergeable_state !== "unknown";
-    let ciPassed = false;
-    if (canAutoMerge && !this.merging.has(num)) {
-      if (githubRetryAt()) return "rate_limited";
-      const ci = await orchestratorCI(
-        api,
-        num,
-        sha,
-        base,
-        pr.head.ref,
-        loopFallback(this.db, ownRepo, num, pr.head.ref, sha, base),
-      );
-      if (ci !== "passed") return ci;
-      if (!current()) return "stale";
-      ciPassed = true;
-    }
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
     if (feedbackBlocked(feedback)) return "blocked";
+    const existing = this.opinion(num, sha, base);
     if (existing && existing.verdict !== "ok") return "inconclusive";
     if (feedback.verdict !== "ok") {
       // A confirmed, unanswered mention or a comment without findings can get
@@ -495,13 +460,7 @@ export class OrchestratorReviews {
     if (row.reviewDecision === "REVIEW_REQUIRED" || pr.mergeable === false) return "blocked";
     if (pr.mergeable !== true || pr.mergeable_state === "unknown") return "checking";
     return (
-      await this.mergeInternal(
-        num,
-        sha,
-        current,
-        { base, branch: pr.head.ref, digest: feedback.digest },
-        { feedback, ciPassed },
-      )
+      await this.merge(num, sha, current, { base, branch: pr.head.ref, digest: feedback.digest })
     ).result;
   }
 

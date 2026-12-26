@@ -967,7 +967,7 @@ test("Codex second opinion uses a fresh claim and rejects stale feedback before 
   expect(state.writes).toEqual([]);
 });
 
-test("advance reuses inspected PR data, deduplicates feedback, and parallelizes independent reads", async () => {
+test("advance reuses inspected PR data, revalidates feedback after CI, and parallelizes independent reads", async () => {
   const user = { login: "chatgpt-codex-connector[bot]", type: "Bot" };
   const cleanSummary = {
     id: 10,
@@ -1051,8 +1051,8 @@ test("advance reuses inspected PR data, deduplicates feedback, and parallelizes 
   expect(cleanTrace.result).toBe("merged");
   expect(cleanTrace.count("pulls/32")).toBe(2);
   expect(cleanTrace.count("branches/develop")).toBe(2);
-  expect(cleanTrace.count("issues/32/comments?per_page=100")).toBe(1);
-  expect(cleanTrace.count("pulls/32/reviews?per_page=100")).toBe(1);
+  expect(cleanTrace.count("issues/32/comments?per_page=100")).toBe(2);
+  expect(cleanTrace.count("pulls/32/reviews?per_page=100")).toBe(2);
   expect(cleanTrace.count("pulls/32/comments?per_page=100")).toBe(0);
   expect(cleanTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
   expect(
@@ -1063,9 +1063,9 @@ test("advance reuses inspected PR data, deduplicates feedback, and parallelizes 
   expect(approvedTrace.result).toBe("merged");
   expect(approvedTrace.count("pulls/32")).toBe(2);
   expect(approvedTrace.count("branches/develop")).toBe(2);
-  expect(approvedTrace.count("issues/32/comments?per_page=100")).toBe(1);
-  expect(approvedTrace.count("pulls/32/reviews?per_page=100")).toBe(1);
-  expect(approvedTrace.count("pulls/32/comments?per_page=100")).toBe(1);
+  expect(approvedTrace.count("issues/32/comments?per_page=100")).toBe(2);
+  expect(approvedTrace.count("pulls/32/reviews?per_page=100")).toBe(2);
+  expect(approvedTrace.count("pulls/32/comments?per_page=100")).toBe(2);
   expect(approvedTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
   expect(
     approvedTrace.overlapCount(
@@ -1144,4 +1144,20 @@ test("orchestratorCI validates all runs before fetching jobs and fetches workflo
   };
   expect(await orchestratorCI(api, num, sha, base, pr.head.ref)).toBe("passed");
   expect(concurrentJobs).toBe(true);
+});
+
+test("automatic merge re-reads feedback after CI and aborts when an objection arrives during verification", async () => {
+  for (const codexReview of ["COMMENTED", "CLEAN"] as const) {
+    const { manual, state, hooks } = automatic();
+    hooks.afterCI = () => {
+      state.reviews.push({ id: 4, state: "CHANGES_REQUESTED", user: { login: "owner" } });
+    };
+    const candidate: Row = { ...linked, codexReview };
+    const result = await manual.advance(candidate, authorized, allowScope);
+    expect({ codexReview, result, writes: state.writes }).toEqual({
+      codexReview,
+      result: "stale",
+      writes: [],
+    });
+  }
 });
