@@ -945,6 +945,70 @@ test("a changes request during the Astra call prevents integration", async () =>
   expect(s.current().state).toBe("hold");
 });
 
+test("a Codex review starting during a fresh Astra call waits instead of holding the batch", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  const request = s.worker.request;
+  s.worker.request = Object.assign(
+    async (...args: Parameters<typeof fetch>) => {
+      const response = await request(...args);
+      if (String(args[0]).includes("api.openai.com")) {
+        s.issues.push(summary(code, { status: "running" }));
+      }
+      return response;
+    },
+    { preconnect: fetch.preconnect },
+  );
+  await s.start();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.current().cloud?.jobs[0].primary?.verdict).toBe("ok");
+  expect(s.current().primaryReviews).toHaveLength(0);
+  expect(s.calls).toHaveLength(0);
+
+  await s.poll();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.current().primaryReviews).toHaveLength(0);
+  expect(s.calls).toHaveLength(0);
+
+  s.issues[0] = summary(code);
+  await s.poll();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.calls.map((call) => call.mode)).toEqual(["batch"]);
+});
+
+test("a Codex finding posted during a fresh Astra call requests Opus validation instead of holding the batch", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  const request = s.worker.request;
+  s.worker.request = Object.assign(
+    async (...args: Parameters<typeof fetch>) => {
+      const response = await request(...args);
+      if (String(args[0]).includes("api.openai.com")) {
+        s.submit("COMMENTED", code);
+      }
+      return response;
+    },
+    { preconnect: fetch.preconnect },
+  );
+  await s.start();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].mode).toBe("opus-validation");
+  expect(s.calls[0].codex_comments).toHaveLength(1);
+
+  s.answer("dismiss");
+  await s.poll();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.calls.map((call) => call.mode)).toEqual(["opus-validation", "batch"]);
+});
+
 test("a clean Astra response enters ordinary integration without a second review", async () => {
   const s = sandbox();
   s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
@@ -1094,15 +1158,16 @@ test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential n
     },
   );
 
-  // Launch tick: recheck each target before the serialized POST, keeping the call count linear.
+  // Launch tick: revalidate each target before concurrent dispatch without chunk barriers.
   stage = "launch";
   reset();
   await worker.launch({ repo, base_sha, items });
   expect(inputsReads).toBe(N + 1);
   expect(calls).toBe(11 * N + 1);
   expect(posts).toHaveLength(N);
-  expect(maxPostInFlight).toBe(1);
-  expect(waves).toBeLessThanOrEqual(6 * N + 30);
+  expect(maxPostInFlight).toBeGreaterThan(1);
+  expect(maxPostInFlight).toBeLessThanOrEqual(5);
+  expect(waves).toBeLessThanOrEqual(35);
   expect(worker.all()[0].state).toBe("awaiting");
 
   // Poll tick: 61 calls in bounded parallel waves (>= 75% wave reduction vs 61).
@@ -1125,38 +1190,333 @@ test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential n
   expect(routineCalls.map((c) => c.mode)).toEqual(["batch"]);
 });
 
-test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, mode or base change", async () => {
-  const batchItems = [
-    { pr: 11, paths: ["src/a.ts"], head_sha: "1".repeat(40), lines: 2 },
-    { pr: 12, paths: ["src/b.ts"], head_sha: "2".repeat(40), lines: 2 },
-    { pr: 13, paths: ["src/c.ts"], head_sha: "3".repeat(40), lines: 2 },
-  ];
-  for (const trigger of ["pause", "mode", "stale"] as const) {
+test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, mode, base or head change", async () => {
+  const batchItems = Array.from({ length: 7 }, (_, idx) => {
+    const pr = 11 + idx;
+    return {
+      pr,
+      paths: [`src/f${pr}.ts`],
+      head_sha: (idx + 1).toString(16).padStart(2, "0").repeat(20),
+      lines: 2,
+    };
+  });
+  for (const trigger of ["pause", "mode", "stale", "head"] as const) {
     const s = sandbox(batchItems);
     let inputsReads = 0;
+    let headChanged = false;
+    let interrupted = false;
+    const startedBefore: string[] = [];
+    const startedAfter: string[] = [];
+    const commentReads = new Map<number, number>();
+    let onSecondPostStarted!: () => void;
+    const secondPostStarted = new Promise<void>((resolve) => {
+      onSecondPostStarted = resolve;
+    });
+    let onInterrupted!: () => void;
+    const interruptionApplied = new Promise<void>((resolve) => {
+      onInterrupted = resolve;
+    });
     const baseApi = s.api;
     s.worker.client =
       () =>
       async (p, m = "GET", body) => {
         if (p === "branches/develop") inputsReads++;
-        const res = await baseApi(p, m, body);
-        if (m === "POST" && p === "issues/11/comments") {
-          if (trigger === "pause") {
-            s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
-          } else if (trigger === "stale") {
-            s.signals.stale = true;
-          } else {
-            s.env.NIHONGO_RENSHUU_REVIEW_MODE = "cli";
+        if (m === "GET") {
+          const match = /^issues\/(\d+)\/comments\?per_page=100$/.exec(p);
+          if (match) {
+            const pr = Number(match[1]);
+            const count = (commentReads.get(pr) ?? 0) + 1;
+            commentReads.set(pr, count);
+            // Hold PRs 13..15 before their per-PR beforeSend so they evaluate after the interruption.
+            if (pr >= 13 && count === 2) await interruptionApplied;
           }
+        }
+        if (m === "POST") {
+          if (interrupted) startedAfter.push(p);
+          else startedBefore.push(p);
+          if (p === "issues/12/comments") {
+            // Keep PR #12's already-started send in-flight across the interruption so it can finish.
+            onSecondPostStarted();
+            await interruptionApplied;
+          } else if (p === "issues/11/comments") {
+            await secondPostStarted;
+            interrupted = true;
+            if (trigger === "pause") {
+              s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+            } else if (trigger === "stale") {
+              s.signals.stale = true;
+            } else if (trigger === "head") {
+              headChanged = true;
+            } else {
+              s.env.NIHONGO_RENSHUU_REVIEW_MODE = "cli";
+            }
+            onInterrupted();
+          }
+        }
+        const res = await baseApi(p, m, body);
+        if (trigger === "head" && headChanged && m === "GET" && /^pulls\/\d+$/.test(p)) {
+          return { ...res, head: { ...res.head, sha: "f".repeat(40) } };
         }
         return res;
       };
     await s.start();
-    expect(inputsReads).toBe(trigger === "stale" ? 3 : 2);
-    expect(s.posts.map((p) => p.p)).toEqual(["issues/11/comments"]);
+    expect(inputsReads).toBeGreaterThan(1);
+    expect([...startedBefore].sort()).toEqual(["issues/11/comments", "issues/12/comments"]);
+    expect(startedAfter).toEqual([]);
+    expect(s.posts.map((p) => p.p).sort()).toEqual([...startedBefore].sort());
     expect(s.current().state).toBe("hold");
     if (trigger === "pause") {
       expect(s.current().message).toBe("Revisión interrumpida por una pausa.");
+    }
+  }
+});
+
+test("in-flight concurrent send finishing after queuing a CI fix does not overwrite retryQueued with awaiting", async () => {
+  const item1 = {
+    pr: 11,
+    paths: ["src/f11.ts"],
+    head_sha: "11".repeat(20),
+    lines: 2,
+  };
+  const item2 = {
+    pr: 12,
+    paths: ["src/f12.ts"],
+    head_sha: "12".repeat(20),
+    lines: 2,
+  };
+  const s = sandbox([item1, item2]);
+  const baseApi = s.api;
+  let firstSendStarted = false;
+  let onFirstSendStarted!: () => void;
+  const firstSendStartedGate = new Promise<void>((resolve) => {
+    onFirstSendStarted = resolve;
+  });
+  let releaseFirstSend!: () => void;
+  const firstSendGate = new Promise<void>((resolve) => {
+    releaseFirstSend = resolve;
+  });
+  let item2ActionsCalls = 0;
+  let secondBeforeSendQueuedFix = false;
+
+  s.worker.client =
+    () =>
+    async (p, m = "GET", body) => {
+      if (m === "POST" && p === "issues/11/comments") {
+        firstSendStarted = true;
+        onFirstSendStarted();
+        // Hold PR #11's outbound send open until PR #12's concurrent beforeSend queues the CI fix.
+        await firstSendGate;
+        return baseApi(p, m, body);
+      }
+      if (p.startsWith("actions/runs?") && p.includes(item2.head_sha)) {
+        item2ActionsCalls++;
+        // Call 1 is the batch-level beforeSend(); call 2 is item2's concurrent per-PR beforeSend().
+        if (item2ActionsCalls === 2) {
+          await firstSendStartedGate;
+          secondBeforeSendQueuedFix = true;
+          // Release PR #11's in-flight send right after beforeSend(item2) persists retryQueued.
+          setTimeout(() => releaseFirstSend(), 10);
+          return {
+            workflow_runs: [
+              {
+                id: 4321,
+                head_sha: item2.head_sha,
+                head_branch: "stitch/test",
+                path: ".github/workflows/ci.yml",
+                event: "pull_request",
+                status: "completed",
+                conclusion: "failure",
+              },
+            ],
+          };
+        }
+      }
+      return baseApi(p, m, body);
+    };
+
+  await s.start();
+  expect(firstSendStarted).toBeTrue();
+  expect(secondBeforeSendQueuedFix).toBeTrue();
+  expect(s.posts.map((p) => p.p)).toEqual(["issues/11/comments"]);
+  expect(s.current().state).toBe("retryQueued");
+  expect(s.current().message).toBe("Falló el CI de origen. Corrección con Opus en cola.");
+});
+
+test("ambiguous outbound send failure aborts sibling job waiting in beforeSend revalidation", async () => {
+  const item1 = {
+    pr: 11,
+    paths: ["src/f11.ts"],
+    head_sha: "11".repeat(20),
+    lines: 2,
+  };
+  const item2 = {
+    pr: 12,
+    paths: ["src/f12.ts"],
+    head_sha: "12".repeat(20),
+    lines: 2,
+  };
+  const s = sandbox([item1, item2]);
+  const baseApi = s.api;
+  let onFirstSendFailed!: () => void;
+  const firstSendFailed = new Promise<void>((resolve) => {
+    onFirstSendFailed = resolve;
+  });
+  let item2ActionsCalls = 0;
+  let item2BeforeSendResumedAfterFailure = false;
+
+  s.worker.client =
+    () =>
+    async (p, m = "GET", body) => {
+      if (m === "POST" && p === "issues/11/comments") {
+        // Trigger an ambiguous failure (not a documented rejection) on item1's outbound send.
+        queueMicrotask(() => onFirstSendFailed());
+        throw Error("GitHub 500: ambiguous upstream failure");
+      }
+      if (p.startsWith("actions/runs?") && p.includes(item2.head_sha)) {
+        item2ActionsCalls++;
+        // Call 1 is batch-level beforeSend(); call 2 is item2's per-PR beforeSend().
+        if (item2ActionsCalls === 2) {
+          await firstSendFailed;
+          // Yield a turn so item1's catch block has run before item2 finishes beforeSend().
+          await new Promise((r) => setTimeout(r, 10));
+          item2BeforeSendResumedAfterFailure = true;
+        }
+      }
+      return baseApi(p, m, body);
+    };
+
+  await s.start();
+  expect(item2BeforeSendResumedAfterFailure).toBeTrue();
+  // item2 was waiting in beforeSend when item1 failed ambiguously, so item2 must never send.
+  expect(s.posts).toHaveLength(0);
+  expect(s.current().state).toBe("hold");
+  expect(s.current().cloud?.phase).toBe("sending");
+});
+
+test("polling review read failure aborts sibling job waiting in beforeSend revalidation", async () => {
+  const item1 = {
+    pr: 11,
+    paths: ["src/f11.ts"],
+    head_sha: "11".repeat(20),
+    lines: 2,
+  };
+  const item2 = {
+    pr: 12,
+    paths: ["src/f12.ts"],
+    head_sha: "12".repeat(20),
+    lines: 2,
+  };
+  const s = sandbox([item1, item2]);
+  await s.start();
+  expect(s.posts.map((p) => p.p).sort()).toEqual(["issues/11/comments", "issues/12/comments"]);
+  expect(s.calls).toHaveLength(0);
+
+  // item2 now has a Codex finding that requires Opus validation during the poll tick.
+  s.submit("COMMENTED", item2);
+
+  const baseApi = s.api;
+  let onItem2Revalidating!: () => void;
+  const item2Revalidating = new Promise<void>((resolve) => {
+    onItem2Revalidating = resolve;
+  });
+  let onItem1ReadFailed!: () => void;
+  const item1ReadFailed = new Promise<void>((resolve) => {
+    onItem1ReadFailed = resolve;
+  });
+  let item2PollActionsCalls = 0;
+  let item2ResumedAfterReadFailure = false;
+
+  s.worker.client =
+    () =>
+    async (p, m = "GET", body) => {
+      if (m === "GET" && p === "pulls/11/reviews?per_page=100") {
+        // Wait until item2 is actively revalidating in beforeSend(), then fail item1's poll read.
+        await item2Revalidating;
+        queueMicrotask(() => onItem1ReadFailed());
+        throw new GitHubError(500, "GET", p);
+      }
+      if (m === "GET" && p.startsWith("actions/runs?") && p.includes(item2.head_sha)) {
+        item2PollActionsCalls++;
+        // Call 1 is the batch-level beforeSend(); call 2 is item2's per-PR beforeSend().
+        if (item2PollActionsCalls === 2) {
+          onItem2Revalidating();
+          await item1ReadFailed;
+          // Yield a turn so item1's read error propagates before item2 finishes beforeSend().
+          await new Promise((r) => setTimeout(r, 10));
+          item2ResumedAfterReadFailure = true;
+        }
+      }
+      return baseApi(p, m, body);
+    };
+
+  await s.worker.step(s.current());
+  expect(item2ResumedAfterReadFailure).toBeTrue();
+  // item2 was waiting in beforeSend when item1's review read failed, so Opus validation must not fire.
+  expect(s.calls).toHaveLength(0);
+  expect(s.current().cloud?.jobs.find((j) => j.pr === item2.pr)?.validating).toBeUndefined();
+  expect(s.current().cloud?.phase).toBe("review");
+  expect(s.current().state).toBe("hold");
+});
+
+test("rechecks Codex feedback before posting a mention when Codex starts or completes during prefetch", async () => {
+  const item1 = {
+    pr: 11,
+    paths: ["src/f11.ts"],
+    head_sha: "11".repeat(20),
+    lines: 2,
+  };
+  const item2 = {
+    pr: 12,
+    paths: ["src/f12.ts"],
+    head_sha: "12".repeat(20),
+    lines: 2,
+  };
+  for (const transition of ["started", "completed"] as const) {
+    const s = sandbox([item1, item2]);
+    const baseApi = s.api;
+    let item1CommentReads = 0;
+    s.worker.client =
+      () =>
+      async (p, m = "GET", body) => {
+        if (m === "GET" && p === "issues/11/comments?per_page=100") {
+          item1CommentReads++;
+          if (item1CommentReads === 1) {
+            // Simulate Codex starting or completing PR #11's review while other PRs are prefetched.
+            s.issues.push(
+              transition === "started"
+                ? summary(item1, {
+                    status: "running",
+                    has_any_findings: null,
+                    has_unresolved_findings: null,
+                  })
+                : summary(item1),
+            );
+            return [];
+          }
+        }
+        return baseApi(p, m, body);
+      };
+
+    await s.start();
+    expect(item1CommentReads).toBe(2);
+    expect(s.posts.map((p) => p.p)).toEqual(["issues/12/comments"]);
+    const batch = s.current();
+    const job1 = batch.cloud?.jobs.find((j) => j.pr === item1.pr);
+    const job2 = batch.cloud?.jobs.find((j) => j.pr === item2.pr);
+    expect(batch.state).toBe("awaiting");
+    expect(job1?.commentId).toBeUndefined();
+    expect(job2?.commentId).toBeNumber();
+    if (transition === "started") {
+      expect(job1?.feedback.verdict).toBe("pending");
+      expect(batch.primaryReviews).toHaveLength(0);
+    } else {
+      expect(job1?.feedback.verdict).toBe("ok");
+      expect(batch.primaryReviews).toHaveLength(1);
+      expect(batch.primaryReviews?.[0]).toMatchObject({
+        pr: item1.pr,
+        reviewer: "codex",
+        verdict: "ok",
+      });
     }
   }
 });

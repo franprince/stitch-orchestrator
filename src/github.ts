@@ -7,9 +7,15 @@ import { builtins, fullName, type Repo, slug, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
-export function github(repo: Repo): API {
+export type GitHubOptions = {
+  timeoutMs?: number;
+  request?: typeof fetch;
+  token?: string;
+};
+
+export function github(repo: Repo, options?: GitHubOptions): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
-  return repository(repo);
+  return repository(repo, options?.request, false, options?.timeoutMs, options?.token);
 }
 
 export const codexCommand = "@codex review";
@@ -162,8 +168,8 @@ let restToken: string | undefined;
 let retryAt = 0;
 const validators = new Map<string, { etag: string; json: string }>();
 
-export function githubRetryAt() {
-  return restToken === process.env.GITHUB_TOKEN && retryAt > Date.now() ? retryAt : 0;
+export function githubRetryAt(token = process.env.GITHUB_TOKEN) {
+  return restToken === token && retryAt > Date.now() ? retryAt : 0;
 }
 
 function observeQuota(res: Response) {
@@ -184,16 +190,22 @@ function observeQuota(res: Response) {
   }
 }
 
-function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API {
+function repository(
+  repo: Repo,
+  request?: typeof fetch,
+  cacheReads = false,
+  timeoutMs = 30000,
+  configuredToken?: string,
+): API {
   return async (path, method = "GET", body) => {
-    const token = process.env.GITHUB_TOKEN;
+    const token = configuredToken ?? process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
     if (restToken !== token) {
       restToken = token;
       retryAt = 0;
       validators.clear();
     }
-    if (githubRetryAt()) throw new GitHubError(429, method, path);
+    if (githubRetryAt(token)) throw new GitHubError(429, method, path);
     const log = method === "GET" && /^actions\/jobs\/[1-9]\d*\/logs$/.test(path);
     const key = repoPath(repo, path);
     const revalidate =
@@ -209,7 +221,7 @@ function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API
       },
       redirect: log ? "manual" : "error",
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     apiQuotas.observe("GitHub REST", res);
     if (restToken === token) observeQuota(res);

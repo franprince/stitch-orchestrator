@@ -238,6 +238,18 @@ export class BatchStore {
          WHERE json_extract(data, '$.started') > ?`,
       )
       .all(windowStart);
+    try {
+      const recentDispatches = this.db
+        .query<{ repo: Repo; started: number }, [number]>(
+          `SELECT repo, started
+           FROM batch_review_dispatches
+           WHERE started > ?`,
+        )
+        .all(windowStart);
+      recent.push(...recentDispatches);
+    } catch (err) {
+      if (!String(err).includes("no such table")) throw err;
+    }
     const seen = new Set(recent.map((x) => x.repo));
     if (repos) {
       const latest = this.db.prepare<{ started: number | null }, [string]>(

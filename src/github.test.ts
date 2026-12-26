@@ -449,6 +449,22 @@ test("dependency retries can only reapply stitch-ci and read the correlated rout
   ]);
 });
 
+test("github enforces configurable timeoutMs to abort stalled requests", async () => {
+  process.env.GITHUB_TOKEN = "timeout-test";
+  const stalled = (async (_url: string | URL | Request, init?: RequestInit) => {
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () =>
+        reject(init.signal?.reason ?? Error("aborted")),
+      );
+    });
+  }) as typeof fetch;
+
+  const api = github("spoty-stats", { request: stalled, timeoutMs: 50 });
+  const start = Date.now();
+  await expect(api("pulls?state=open")).rejects.toThrow();
+  expect(Date.now() - start).toBeLessThan(1000);
+});
+
 test("Loop only follows regular reviewed blobs from a pinned PR comparison", async () => {
   process.env.GITHUB_TOKEN = "test-only";
   const [head, base, fork, tree, blob, other, privateFile] = "abcdef0"

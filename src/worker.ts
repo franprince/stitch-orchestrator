@@ -384,8 +384,7 @@ export class Worker {
   routineReady(repo: string) {
     return selectionReady(repo, this.env);
   }
-  budget(repos: Repo[], controls = this.controls.read()) {
-    const now = Date.now();
+  budget(repos: Repo[], controls = this.controls.read(), now = Date.now()) {
     const stopped = this.controls.stops();
     const budget = quota(this.quotaInputs(now - 86_400_000, repos), repos, now, controls, stopped);
     const activeRepos = this.findActive()
@@ -1744,8 +1743,10 @@ export class Worker {
             request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
             beforeSend,
-            stopped,
-            save: () => checkpoint("awaiting"),
+            stopped: () => stopped() || reviewMode(b.repo, this.env) !== "github",
+            save: () => {
+              if (b.state === "awaiting") checkpoint("awaiting");
+            },
           }))
         ) {
           if (throttledReviews(b) && this.canReplanReview(b)) checkpoint("hold", astraReviewWait);

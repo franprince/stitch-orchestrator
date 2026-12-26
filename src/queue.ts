@@ -20,7 +20,7 @@ export type Pull = {
   base: { ref: string };
   head: { ref: string; sha: string; repo: { full_name: string } | null };
 };
-type Job = {
+export type Job = {
   repo: Repo;
   num: number;
   sha: string;
@@ -123,12 +123,31 @@ export class Queue {
       )
       .all();
   }
-  claim(repo: Repo, num: number, sha: string) {
+  inFlightCount() {
+    const row = this.db
+      .query<{ n: number }, []>(
+        "SELECT COUNT(*) AS n FROM jobs WHERE state IN ('starting','running','unknown')",
+      )
+      .get();
+    return row?.n ?? 0;
+  }
+  hasUnknown() {
+    return Boolean(
+      this.db
+        .query<{ 1: number }, []>(
+          "SELECT 1 FROM jobs WHERE state IN ('starting','running','unknown') AND state='unknown' LIMIT 1",
+        )
+        .get(),
+    );
+  }
+  claim(repo: Repo, num: number, sha: string, maxConcurrent = 1) {
+    const limit = Math.max(1, Math.floor(maxConcurrent) || 1);
     const result = this.db.run(
       `UPDATE jobs SET state='starting'
       WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state='queued'
-      AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('starting','running','unknown'))`,
-      [repo, num, sha],
+      AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('starting','running','unknown') AND state='unknown')
+      AND (SELECT COUNT(*) FROM jobs WHERE state IN ('starting','running','unknown')) < ?`,
+      [repo, num, sha, limit],
     );
     if (!result.changes) throw Error("Busy, draft, stale or already dispatched");
   }
