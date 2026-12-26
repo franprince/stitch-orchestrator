@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest.mock import Mock
 import agent as a
 
 
@@ -187,3 +188,36 @@ assert not agent.production_step({})
                 obj[field]=value
                 self.assertIsNone(a.decide(self.q,self.get))
                 obj[field]=original
+
+    def test_rejected_label_lists_and_short_circuit_annotation_reads(self):
+        job = dict(self.job, labels=["ubuntu-24.04"])
+        get = Mock(return_value=[{"annotation_level": "failure", "message": a.BILLING + " today."}])
+
+        self.assertTrue(a.rejected(self.q, self.run, [job], get))
+        get.assert_called_once_with("/check-runs/50/annotations")
+
+        for changes in (
+            {"conclusion": "cancelled"},
+            {"runner_id": 1},
+            {"runner_name": "stitch-1234"},
+            {"steps": [{"name": "checkout"}]},
+            {"labels": ["self-hosted"]},
+        ):
+            with self.subTest(changes=changes):
+                get.reset_mock()
+                self.assertFalse(a.rejected(self.q, self.run, [dict(job, **changes)], get))
+                get.assert_not_called()
+
+        for bad_notes in (
+            [],
+            [{"annotation_level": "warning", "message": a.BILLING}],
+            [{"annotation_level": "failure", "message": "Tests failed"}],
+            [
+                {"annotation_level": "failure", "message": a.BILLING},
+                {"annotation_level": "failure", "message": a.BILLING},
+            ],
+        ):
+            with self.subTest(bad_notes=bad_notes):
+                get = Mock(return_value=bad_notes)
+                self.assertFalse(a.rejected(self.q, self.run, [job], get))
+                get.assert_called_once_with("/check-runs/50/annotations")
