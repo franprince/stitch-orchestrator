@@ -42,3 +42,13 @@ Preserve atomic batch and job changes, conditional recovery and note expiry. Che
 
 10. For single and bulk proposals, let Git combine verified text files changed on both branches, including large files such as those in #256 and #248. Keep clean edits in the candidate. Show only actual conflicts to the model and operator. Bound local reads and reconstructed files separately from model input.
 11. Send complete conflict blocks with up to 12 surrounding lines per side and at most 300,000 serialized UTF-8 bytes overall. Shorten optional context first. Stop before inference if the conflicts alone exceed the budget. Keep proposal approval, revision checks, candidate verification and unrelated test equivalence limits intact.
+
+## Project settings (Fran's follow-up)
+
+12. Open Configuración from the project picker area or a specific overview row. Keep the repository selected across saves. Group its batch allowance, Claude activity and cap, Loop reviewer, CI policy, workflows and batch selector together. Distinguish shared limits and unavailable features. Preserve the existing worker controls and support older snapshots.
+13. Save only the named project with server-side scope, availability, field and revision checks. Keep GitHub checks mandatory. Allow suppressing new PC fallback requests for PRs independently of release and post-merge work. Keep workflow and job definitions under server control.
+14. Verify project isolation, keyboard and phone layouts, documentation and local gates. No production changes.
+
+## All Loop projects
+
+15. Fran requested a menu to switch Loop PR reviews across all projects. Show current reviewers and unconfigured projects. Save the exact eligible set in one transaction, including imported apps, independently of the visible filter. Reject changed membership or revision. Preserve all project limits, CI, pauses and ongoing claims. Support reverting to Claude and later single-project changes. Deploy the verified merge to both services.

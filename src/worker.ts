@@ -64,6 +64,7 @@ import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
 import { integrationBody, noteInstruction, type Proposal } from "./integration-notes";
 import { loopBudget } from "./loop-budget";
+import { selectionReady } from "./loop-routine";
 import { singlePRWorkflow } from "./onboard";
 import {
   checkOriginal,
@@ -376,6 +377,9 @@ export class Worker {
     return this.planNotes.get(source);
   }
 
+  routineReady(repo: string) {
+    return selectionReady(repo, this.env);
+  }
   budget(repos: Repo[], controls = this.controls.read()) {
     const now = Date.now();
     const stopped = this.controls.stops();

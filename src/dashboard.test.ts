@@ -23324,3 +23324,172 @@ test("classic scripts read only declared dashboard snapshot fields", () => {
   expect(keys.has("csrf")).toBeTrue();
   expect([...keys].filter((key) => !Object.hasOwn(snapshot, key))).toEqual([]);
 });
+
+test("project settings validate scope and revision, preserve global settings and never expose routine credentials", async () => {
+  const { panel, login, send } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_project",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
+  });
+  await login();
+  const snapshot = panel.snapshot("test");
+  expect(snapshot.projectSettings[0]).toMatchObject({
+    repo,
+    ci: "auto",
+    routine: { reviewer: "claude" },
+    workflows: [{ file: "ci.yml", jobs: ["Verify"] }],
+  });
+  expect(JSON.stringify(snapshot.projectSettings)).not.toMatch(/trig_project|private-token/);
+  const params = {
+    action: "project",
+    repo,
+    revision: String(snapshot.quota.revision),
+    ci: "github",
+    reviewer: "codex",
+    claudeLimit: "5",
+    batchLimit: "2",
+  };
+  const invalid: Record<string, string>[] = [
+    { repo: "other" },
+    { repo: "spoty-stats" },
+    { ci: "skip" },
+    { reviewer: "other" },
+    { batchLimit: "-1" },
+    { claudeLimit: "1.5" },
+    { limit: "0" },
+  ];
+  for (const bad of invalid) {
+    expect(panel.changeWorker(new URLSearchParams({ ...params, ...bad }))).toBe("invalid");
+  }
+  const duplicate = new URLSearchParams(params);
+  duplicate.append("repo", "spoty-stats");
+  expect(panel.changeWorker(duplicate)).toBe("invalid");
+  const csrf = (await (await send("/data")).json()).csrf;
+  const res = await send("/worker", { ...params, csrf }, origin, { accept: "application/json" });
+  expect(res.status).toBe(200);
+  const updated = (await res.json()).snapshot;
+  expect(updated.projectSettings[0]).toMatchObject({
+    repo,
+    ci: "github",
+    routine: { reviewer: "codex", limit: 5 },
+  });
+  expect(updated.projectSettings[1]).toEqual(
+    JSON.parse(JSON.stringify(snapshot.projectSettings[1])),
+  );
+  expect(updated.quota.limit).toBe(snapshot.quota.limit);
+  expect(updated.quota.caps).toEqual({ [repo]: 2 });
+  expect(panel.changeWorker(new URLSearchParams(params))).toBe("stale");
+  panel.batchRepos = [];
+  expect(
+    panel.changeWorker(
+      new URLSearchParams({ ...params, revision: String(updated.quota.revision) }),
+    ),
+  ).toBe("invalid");
+});
+
+test("Configurar opens the selected project with its own CI, reviewer, usage and allowance", () => {
+  const { panel } = setup("42", {
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_ID: "trig_sample",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
+  });
+  const settings = panel.snapshot("test");
+  const h = createPanelHarness(
+    sampleSnapshot({
+      quota: settings.quota,
+      projectSettings: settings.projectSettings,
+    }),
+  );
+  const get = (id: string) => h.elements.get(id);
+  expect(get("loop-settings").hidden).toBeFalse();
+  const jump = collectNodes(
+    get("project-board"),
+    (n) => n.dataset?.focusKey === "board:settings:spoty-stats",
+  )[0];
+  jump.click();
+  const content = get("detail-content");
+  const project = collectNodes(content, (n) => n.id === "service-panel-projects")[0];
+  expect(project.hidden).toBeFalse();
+  const input = (name: string) => collectNodes(project, (n) => n.name === name)[0];
+  expect(input("repo").value).toBe("spoty-stats");
+  expect(input("reviewer").value).toBe("claude");
+  expect(input("ci").value).toBe("auto");
+  expect(collectText(project)).toContain("deployment-persistence.yml");
+  expect(collectText(project)).toContain("en 10 min");
+  expect(input("batchLimit").value).toBe("");
+  input("repo").value = repo;
+  input("repo").onchange();
+  expect(input("reviewer")).toBeUndefined();
+  expect(collectText(project)).toContain("ci.yml");
+  expect(get("repo").value).toBe("");
+});
+
+test("all Loop reviewers change together, preserving policy and rejecting stale membership", () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_two",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_ID: "trig_three",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, "bookmark-save", ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  panel.loops.wake = () => {};
+  const controls = panel.worker.controls;
+  expect(
+    panel.changeWorker(
+      new URLSearchParams({
+        action: "project",
+        revision: "0",
+        repo,
+        ci: "github",
+        reviewer: "claude",
+        batchLimit: "2",
+        claudeLimit: "5",
+      }),
+    ),
+  ).toBe("project");
+  const before = controls.read();
+  const save = (revision: string, reviewer = "codex", targets = "bookmark-save," + repo) =>
+    panel.changeWorker(
+      new URLSearchParams({ action: "reviewers", revision, repo: "*", reviewer, targets }),
+    );
+  expect(save("1", "codex", repo)).toBe("stale");
+  expect(save("1", "codex", "bookmark-save," + repo + ",spoty-stats")).toBe("stale");
+  expect(save("1", "api")).toBe("invalid");
+  expect(controls.read()).toEqual(before);
+  expect(save("1")).toBe("reviewers");
+  expect(controls.read()).toEqual({
+    ...before,
+    revision: 2,
+    projects: {
+      [repo]: { reviewer: "codex", ci: "github", claudeLimit: 5 },
+      "bookmark-save": { reviewer: "codex", ci: "auto" },
+    },
+  });
+  expect(save("1", "claude")).toBe("stale");
+  const snapshot = panel.snapshot("test");
+  const h = createPanelHarness(
+    sampleSnapshot({
+      quota: snapshot.quota,
+      projectSettings: snapshot.projectSettings,
+      loopRepos: snapshot.loopRepos,
+    }),
+  );
+  h.elements.get("loop-settings").click();
+  const form = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => n.id === "service-panel-projects",
+  )[0];
+  expect(collectNodes(form, (n) => n.name === "repo")[0].value).toBe("*");
+  expect(collectNodes(form, (n) => n.name === "targets")[0].value).toBe("bookmark-save," + repo);
+  expect(collectText(form)).toContain("Sin rutina · se omite");
+  expect(collectNodes(form, (n) => n.name === "ci")).toHaveLength(0);
+  expect(save("2", "claude")).toBe("reviewers");
+  expect(controls.read().projects?.["bookmark-save"].reviewer).toBe("claude");
+});

@@ -42,3 +42,18 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`), TypeScri
 Replayed #256 (`da484c6`) and #248 (`9f74f28`) against `develop` at `aacf6ec` using local Git objects, simulated GitHub metadata and a stand-in model. Only `src/page.ts` (2,879 bytes of model input) and `src/worker.ts` (1,246 bytes) needed proposals, respectively. Clean merges of `src/dashboard.test.ts` and `src/queue.ts` matched `git merge-tree` byte for byte. No branch updates, paid requests or production deployment.
 
 Bun 1.4.5 passed the frozen install, Biome, type checking and 1,118 tests, including 22 resolver tests. The full suite required local listener and browser access. The offline PC CI suite passed 56 tests.
+
+## Project settings
+
+- [x] Add scoped mutations, CI dispatch filtering and the private project summary.
+- [x] Connect the overview, project form, limits and model selector.
+- [x] Check the preview, regressions, docs and repository gates.
+
+Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,140 Bun tests and 56 offline PC tests. Chromium preview covered project selection, section navigation, save and reload, switching back from the batch model selector, unsaved edits and widths from 320 to 1350 px. Provider calls were simulated. No deployment or production setting change.
+
+## All Loop projects
+
+- [x] Add the reviewer-only option and validate the full target set atomically.
+- [x] Exercise the menu and regression suite and update instructions.
+
+Validated 1,141 Bun tests, 56 PC tests, frozen install, type checking, Biome and the six-project preview in Chromium. Verified persistence after reload, unchanged CI and limits, reverting to Claude in tests and stale target rejection. Production rollout follows the verified merge.

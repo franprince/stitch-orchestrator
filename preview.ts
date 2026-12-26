@@ -30,6 +30,11 @@ for (const repo of repos) {
     previewEnv[key + "TOKEN"] = "fixture";
   }
 }
+for (const repo of loopRepos) {
+  const key = repo.toUpperCase().replaceAll("-", "_") + "_LOOP_REVIEW_ROUTINE_";
+  previewEnv[key + "ID"] = "trig_preview_" + repo;
+  previewEnv[key + "TOKEN"] = "fixture";
+}
 const panel = new Dashboard(
   new Worker(queue, undefined, undefined, previewEnv),
   new Releases(queue.db),
