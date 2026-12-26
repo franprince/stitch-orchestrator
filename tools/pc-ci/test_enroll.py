@@ -397,6 +397,16 @@ class Managed(unittest.TestCase):
         self.assertFalse(receipt.exists())
         self.assertEqual(writes, [])
 
+    def _is_extracted_ci_control_helper(self, node):
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                value = sub.value
+                if (any(marker in value for marker in ("/pulls/", "/branches/", "/actions/runs?", "/contents/"))
+                        or value in ("dispatched", "/labels")
+                        or value.startswith("/labels?")):
+                    return True
+        return False
+
     def _extracted_ci_control_helpers(self, source):
         tree = ast.parse(source)
         defs = {
@@ -408,12 +418,21 @@ class Managed(unittest.TestCase):
         extracted = {}
         for name in controls:
             self.assertIn(name, defs)
-            used = sorted({
-                node.id for node in ast.walk(defs[name])
-                if isinstance(node, ast.Name)
-                and isinstance(node.ctx, ast.Load)
-                and node.id in private_defs
-            })
+            seen = set()
+            pending = [defs[name]]
+            while pending:
+                current_node = pending.pop()
+                for sub in ast.walk(current_node):
+                    if (isinstance(sub, ast.Name)
+                            and isinstance(sub.ctx, ast.Load)
+                            and sub.id in private_defs
+                            and sub.id not in seen):
+                        seen.add(sub.id)
+                        pending.append(defs[sub.id])
+            used = sorted(
+                helper for helper in seen
+                if self._is_extracted_ci_control_helper(defs[helper])
+            )
             if used:
                 extracted[name] = used
         return extracted
@@ -422,25 +441,37 @@ class Managed(unittest.TestCase):
         source = (agent.HOME / "agent.py").read_text(encoding="utf-8")
         self.assertEqual(self._extracted_ci_control_helpers(source), {})
 
-        with_independent_private = source + "\n\ndef _unrelated_helper(value):\n    return value\n"
-        self.assertEqual(self._extracted_ci_control_helpers(with_independent_private), {})
+        self.assertIn('    repo = q["repo"]\n', source)
+        with_invoked_private = (
+            source.replace('    repo = q["repo"]\n', '    repo = _unrelated_helper(q["repo"])\n', 1)
+            + "\n\ndef _unrelated_helper(value):\n    return value\n"
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_invoked_private), {})
 
         regressed = (
-            "def _verified_pr(q, base, get):\n    return None\n"
-            "def _trusted_managed_workflow(q, get, original=None):\n    return False\n"
-            "def _ensure_label(repo, name, description=None):\n    return None\n"
-            "def decide(q, get):\n    return _verified_pr(q, 'develop', get)\n"
-            "def process(q, eligible=None):\n    return _ensure_label(q['repo'], 'stitch-ci-pc')\n"
-            "def loop_check(request, get):\n    return _trusted_managed_workflow(request, get)\n"
-            "def process_loop(request):\n    return _ensure_label(request['repo'], 'stitch-ci')\n"
+            'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
+            'def _workflow_runs(get, head, workflow):\n    return get("/actions/runs?" + head)\n'
+            'def _trusted_managed_workflow(q, get, original=None):\n    return get("/contents/" + q["head"])\n'
+            'def _receipt_path(name):\n    return HOME / "dispatched" / name\n'
+            'def _ensure_label(repo, name, description=None):\n    return api(repo, "/labels?per_page=100")\n'
+            "def decide(q, get):\n"
+            "    return _verified_pr(q, 'develop', get) and _workflow_runs(get, q['head'], q['workflow']) "
+            "and _trusted_managed_workflow(q, get)\n"
+            "def process(q, eligible=None):\n"
+            "    return _receipt_path('1-1') and _ensure_label(q['repo'], 'stitch-ci-pc')\n"
+            "def loop_check(request, get):\n"
+            "    return _verified_pr(request, 'develop', get) and _trusted_managed_workflow(request, get) "
+            "and _workflow_runs(get, request['head'], 'wf')\n"
+            "def process_loop(request):\n"
+            "    return _receipt_path('refresh-1') and _ensure_label(request['repo'], 'stitch-ci')\n"
         )
         self.assertEqual(
             self._extracted_ci_control_helpers(regressed),
             {
-                "decide": ["_verified_pr"],
-                "process": ["_ensure_label"],
-                "loop_check": ["_trusted_managed_workflow"],
-                "process_loop": ["_ensure_label"],
+                "decide": ["_trusted_managed_workflow", "_verified_pr", "_workflow_runs"],
+                "process": ["_ensure_label", "_receipt_path"],
+                "loop_check": ["_trusted_managed_workflow", "_verified_pr", "_workflow_runs"],
+                "process_loop": ["_ensure_label", "_receipt_path"],
             },
         )
 
