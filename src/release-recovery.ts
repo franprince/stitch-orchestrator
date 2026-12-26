@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { runWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import type { PCRequest } from "./pc-ci";
 import { fullName } from "./queue";
@@ -121,9 +122,24 @@ export function applyRefresh(x: Release, sha: string) {
   delete x.pc;
 }
 
+const defaultConcurrency = 4;
+
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+const settle = <T>(fn: () => Promise<T>): Promise<Settled<T>> =>
+  Promise.resolve()
+    .then(fn)
+    .then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error }),
+    );
+const unwrap = <T>(result: Settled<T>): T => {
+  if (!result.ok) throw result.error;
+  return result.value;
+};
+
 // Resolve only positive evidence. A missing ref, PR or merge can still be
 // an in-flight request. A restart must never turn it into a second write.
-export async function reconcile(x: Release, api: API) {
+export async function reconcile(x: Release, api: API, concurrency = defaultConcurrency) {
   const w = x.write;
   if (!w || !validSha(x.main) || !validSha(x.dev)) return;
   if (w.op === "merge") {
@@ -136,41 +152,72 @@ export async function reconcile(x: Release, api: API) {
     return "monitoring";
   }
   const branch = releaseBranch(x);
-  const tip = (await api("branches/" + branch)).commit.sha;
-  if (!validSha(tip) || (await api("branches/main")).commit.sha !== x.main) return;
   if (w.op === "refresh") {
+    const [branchResult, mainResult, pullResult] = await runWithConcurrency(concurrency, [
+      () => settle(() => api("branches/" + branch)),
+      () => settle(() => api("branches/main")),
+      () => settle(() => (x.pr ? api("pulls/" + x.pr) : Promise.resolve(undefined))),
+    ]);
+    const tip = unwrap(branchResult).commit.sha;
+    if (!validSha(tip) || unwrap(mainResult).commit.sha !== x.main) return;
     if (!w.target || !x.sha || tip === x.sha) return;
     if (tip !== w.target) {
       const commit = await api("commits/" + tip);
       if (commit.sha !== tip || !mergeOf(commit, x.sha, w.target)) return;
     } else if (!(await forward(api, x.sha, tip))) return;
-    if (!openCandidate({ ...x, sha: tip }, await api("pulls/" + x.pr))) return;
+    if (!openCandidate({ ...x, sha: tip }, unwrap(pullResult))) return;
     applyRefresh(x, tip);
     return "checking";
   }
-  if ((await api("branches/develop")).commit.sha !== x.dev) return;
-  if (w.op === "ref") {
-    if (tip !== x.dev) return;
-    x.sha = tip;
-    x.resumeCreation = w.sync ? "sync" : "pull";
-  } else if (w.op === "sync") {
-    const commit = await api("commits/" + tip);
-    if (commit.sha !== tip || !mergeOf(commit, x.dev, x.main)) return;
-    x.sha = tip;
-    x.resumeCreation = "pull";
-  } else {
-    if (tip !== x.sha || !w.body) return;
-    const open = await openReleases(api, x.repo);
-    if (open.length !== 1) return;
-    const pr = open[0].number;
-    if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;
-    const p = await api("pulls/" + pr);
-    if (!matchesCandidateDigest({ ...x, pr }, p, w.body)) return;
-    x.pr = pr;
-    delete x.notesFrom;
+  if (w.op === "ref" || w.op === "sync") {
+    const [branchResult, mainResult, devResult] = await runWithConcurrency(concurrency, [
+      () => settle(() => api("branches/" + branch)),
+      () => settle(() => api("branches/main")),
+      () => settle(() => api("branches/develop")),
+    ]);
+    const tip = unwrap(branchResult).commit.sha;
+    if (
+      !validSha(tip) ||
+      unwrap(mainResult).commit.sha !== x.main ||
+      unwrap(devResult).commit.sha !== x.dev
+    )
+      return;
+    if (w.op === "ref") {
+      if (tip !== x.dev) return;
+      x.sha = tip;
+      x.resumeCreation = w.sync ? "sync" : "pull";
+    } else {
+      const commit = await api("commits/" + tip);
+      if (commit.sha !== tip || !mergeOf(commit, x.dev, x.main)) return;
+      x.sha = tip;
+      x.resumeCreation = "pull";
+    }
     delete x.write;
-    return "checking";
+    return "creating";
   }
+  const [branchResult, mainResult, devResult, openResult] = await runWithConcurrency(concurrency, [
+    () => settle(() => api("branches/" + branch)),
+    () => settle(() => api("branches/main")),
+    () => settle(() => api("branches/develop")),
+    () => settle(() => (w.body ? openReleases(api, x.repo) : Promise.resolve(undefined))),
+  ]);
+  const tip = unwrap(branchResult).commit.sha;
+  if (
+    !validSha(tip) ||
+    unwrap(mainResult).commit.sha !== x.main ||
+    unwrap(devResult).commit.sha !== x.dev ||
+    tip !== x.sha ||
+    !w.body
+  )
+    return;
+  const open = unwrap(openResult) ?? [];
+  if (open.length !== 1) return;
+  const pr = open[0].number;
+  if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;
+  const p = await api("pulls/" + pr);
+  if (!matchesCandidateDigest({ ...x, pr }, p, w.body)) return;
+  x.pr = pr;
+  delete x.notesFrom;
   delete x.write;
-  return "creating";
+  return "checking";
 }

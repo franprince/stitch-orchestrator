@@ -225,25 +225,15 @@ if (cmd === "refresh-release") {
         () => lifecycle.isStopping,
       );
       if (lifecycle.isStopping) return;
-      await mapWithConcurrency(
-        releaseRepos,
-        3,
-        async (r) => {
-          if (lifecycle.isStopping) return;
-          try {
-            if (
-              stopped(r) ||
-              worker.projectCIWait(r) ||
-              worker.findActive().some((b) => b.repo === r)
-            )
-              return;
-            if (await releases.maintain(r)) panel.wake();
-          } catch {
-            console.warn("Release maintenance deferred", r);
-          }
-        },
-        () => lifecycle.isStopping,
-      );
+      await releases.maintainRepos(releaseRepos, {
+        shouldStop: () => lifecycle.isStopping,
+        shouldSkip: (r) =>
+          stopped(r) ||
+          Boolean(worker.projectCIWait(r)) ||
+          worker.findActive().some((b) => b.repo === r),
+        onEnqueued: () => panel.wake(),
+        onError: (r) => console.warn("Release maintenance deferred", r),
+      });
     },
   });
   const resolvedWorkspace = (repo: string) =>

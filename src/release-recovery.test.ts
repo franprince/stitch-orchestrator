@@ -9,6 +9,7 @@ import {
   matchesCandidateDigest,
   matchesCandidateTitle,
   type Release,
+  reconcile,
   releaseBranch,
   releaseTitle,
 } from "./release-recovery";
@@ -91,11 +92,11 @@ test("read retries and timeout are pinned at enqueue and survive restarts", asyn
   const tick = (minutes: number) => make().tick([repo], new Date(start + minutes * minute));
   await tick(0);
   await tick(1);
-  expect(calls).toBe(1);
+  expect(calls).toBe(2);
   expect(r.list()[0]).toMatchObject({ failures: 1, retryAt: start + 2 * minute });
   await tick(2);
   await tick(5);
-  expect(calls).toBe(2);
+  expect(calls).toBe(4);
   expect(r.list()[0].retryAt).toBe(start + 6 * minute);
   await tick(6);
   expect(r.list()[0]).toMatchObject({ state: "blocked", reason: { code: "retry_exhausted" } });
@@ -596,4 +597,422 @@ test("releaseTitle, matchesCandidateTitle and matchesCandidateDigest validate ti
   expect(
     matchesCandidateDigest(resumedRelease, { ...candidate, body: 123 }, bodyDigest),
   ).toBeFalse();
+});
+
+test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run independent reads concurrently", async () => {
+  const measure = (handler: API, delayMs = 8) => {
+    let active = 0;
+    let peak = 0;
+    const api: API = async (path, method, body) => {
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await Bun.sleep(delayMs);
+        return await handler(path, method, body);
+      } finally {
+        active--;
+      }
+    };
+    return { api, peak: () => peak };
+  };
+
+  // 1. refresh() runs independent checks in parallel within configured concurrency bound
+  {
+    const s = fixture();
+    await s.tick(0);
+    s.control.head = dev;
+    const m = measure(s.api);
+    const runner = new Releases(s.db, () => m.api, 3);
+    await runner.tick([repo], new Date(start + 2 * minute));
+    expect(m.peak()).toBe(3);
+    expect(s.latest()).toMatchObject({ state: "checking", sha: synced, refreshed: 1 });
+  }
+
+  // 2. checking -> merging runs entry reads and post-gate guards concurrently
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    const m = measure(s.api);
+    const runner = new Releases(s.db, () => m.api, 4);
+    await runner.tick([repo], new Date(start + 4 * minute));
+    expect(m.peak()).toBe(3);
+    expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
+  }
+
+  // 3. reconcile() runs independent branch + openReleases lookups concurrently for op="pull"
+  {
+    const s = fixture();
+    await s.tick(0);
+    const x: Release = {
+      repo,
+      version: "original",
+      state: "creating",
+      start,
+      main,
+      dev: before,
+      sha: before,
+      write: { op: "pull", at: start, body: digest(s.pr.body) },
+    };
+    const m = measure(s.api);
+    expect(await reconcile(x, m.api, 4)).toBe("checking");
+    expect(m.peak()).toBe(4);
+    expect(x.pr).toBe(353);
+  }
+
+  // 4. multi-repo maintainRepos() checks repos concurrently within configured bound
+  {
+    const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
+    const fixtures = Object.fromEntries(repos.map((r) => [r, fixture(r)]));
+    const db = new Queue().db;
+    const r = new Releases(db, (name) => fixtures[name].api, 2);
+    for (const name of repos) {
+      r.enqueue(name, "original", new Date(start));
+      await r.tick([name], new Date(start));
+      const latest = r.list().find((item) => item.repo === name)!;
+      r.save(latest, "skipped", "verified", { code: "prepared" });
+      fixtures[name].control.head = dev;
+      expect(await r.maintain(name, new Date(start + minute))).toBeFalse();
+    }
+    const activeRepos = new Map<string, number>();
+    let peakRepos = 0;
+    let peakCalls = 0;
+    let activeCalls = 0;
+    r.client = (name) =>
+      r.controls.guard(name, async (path, method, body) => {
+        activeCalls++;
+        peakCalls = Math.max(peakCalls, activeCalls);
+        activeRepos.set(name, (activeRepos.get(name) ?? 0) + 1);
+        peakRepos = Math.max(peakRepos, activeRepos.size);
+        try {
+          await Bun.sleep(10);
+          return await fixtures[name].api(path, method, body);
+        } finally {
+          activeCalls--;
+          const left = (activeRepos.get(name) ?? 1) - 1;
+          if (left <= 0) activeRepos.delete(name);
+          else activeRepos.set(name, left);
+        }
+      });
+    const enqueued: string[] = [];
+    await r.maintainRepos(repos, {
+      now: new Date(start + 17 * minute),
+      concurrency: 2,
+      onEnqueued: (name) => enqueued.push(name),
+    });
+    expect(peakRepos).toBe(2);
+    expect(peakCalls).toBeGreaterThan(2);
+    expect(enqueued.sort()).toEqual([...repos].sort());
+  }
+});
+
+test("refresh and checking->merging preserve exact guard priority when multiple parallel checks fail", async () => {
+  // refresh(): develop_changed > open_release > ci_disabled > review_requested > candidate_changed
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.forward = false;
+    s.control.extra = true;
+    s.control.requested = true;
+    s.pr.body += " edited";
+    await s.tick(2);
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "develop_changed" } });
+  }
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.extra = true;
+    s.control.requested = true;
+    s.pr.body += " edited";
+    await s.tick(2);
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "open_release" } });
+  }
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.requested = true;
+    s.pr.body += " edited";
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path.startsWith("actions/workflows/")) return { state: "disabled_manually" };
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 2 * minute));
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "ci_disabled" } });
+  }
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.requested = true;
+    s.pr.body += " edited";
+    await s.tick(2);
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "review_requested" } });
+  }
+
+  // checking -> merging: review_requested > branches_moved > candidate_changed
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    s.control.requested = true;
+    let pullCalls = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "pulls/353") {
+        pullCalls++;
+        if (pullCalls >= 2) return { ...s.pr, mergeable: false };
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "review_requested" } });
+  }
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    let pullCalls = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "pulls/353") {
+        pullCalls++;
+        if (pullCalls >= 2) return { ...s.pr, mergeable: false };
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
+  }
+});
+
+test("refresh and pre-merge preserve higher-priority blocks when secondary parallel reads fail with 502", async () => {
+  // 1. checking -> merging: review_requested prevails when branch lookups fail with 502
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    s.control.requested = true;
+    let devReads = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") throw new GitHubError(502, "GET", path);
+      if (path === "branches/develop") {
+        devReads++;
+        if (devReads >= 2) throw new GitHubError(502, "GET", path);
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "review_requested" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+  }
+
+  // 2. checking -> merging: branches_moved on main prevails when develop/pull reads fail with 502
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    let devReads = 0;
+    let pullReads = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "branches/develop") {
+        devReads++;
+        if (devReads >= 2) throw new GitHubError(502, "GET", path);
+      }
+      if (path === "pulls/353") {
+        pullReads++;
+        if (pullReads >= 2) throw new GitHubError(502, "GET", path);
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+  }
+
+  // 3. refresh(): review_requested prevails when secondary reads (latestRun / pulls) fail with 502
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.requested = true;
+    let pullReads = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path.startsWith("actions/runs?")) throw new GitHubError(502, "GET", path);
+      if (path === "pulls/353") {
+        pullReads++;
+        if (pullReads >= 2) throw new GitHubError(502, "GET", path);
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 2 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "review_requested" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+  }
+
+  // 4. refresh(): develop_changed prevails when secondary reads (openReleases / workflows) fail with 502
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.forward = false;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path.startsWith("pulls?") || path.startsWith("actions/workflows/"))
+        throw new GitHubError(502, "GET", path);
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 2 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "develop_changed" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+  }
+});
+
+test("reconcile blocks with write_unconfirmed without retries when main changed and secondary parallel reads fail with 502", async () => {
+  // 1. op="pull": main moved while openReleases (pulls?...) fails with 502 -> write_unconfirmed, no retries
+  {
+    const s = fixture();
+    s.control.lost = "pulls";
+    await s.tick(0);
+    expect(s.latest().write?.op).toBe("pull");
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path.startsWith("pulls?")) throw new GitHubError(502, "GET", path);
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "write_unconfirmed" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+    expect(s.writes.filter((w) => w === "pulls")).toHaveLength(1);
+  }
+
+  // 2. op="refresh": main moved while pulls/<pr> fails with 502 -> write_unconfirmed, no retries
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.lost = "merges";
+    await s.tick(2);
+    expect(s.latest().write?.op).toBe("refresh");
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "pulls/353") throw new GitHubError(502, "GET", path);
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 3 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "write_unconfirmed" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+    expect(s.writes.filter((w) => w === "merges")).toHaveLength(1);
+  }
+
+  // 3. op="ref": main moved while branches/develop fails with 502 -> write_unconfirmed, no retries
+  {
+    const s = fixture();
+    s.control.lost = "git/refs";
+    await s.tick(0);
+    expect(s.latest().write?.op).toBe("ref");
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "branches/develop") throw new GitHubError(502, "GET", path);
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "write_unconfirmed" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+    expect(s.writes.filter((w) => w === "git/refs")).toHaveLength(1);
+  }
+});
+
+test("maintainRepos reports shouldSkip errors via onError and continues maintaining remaining repos", async () => {
+  const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
+  const fixtures = Object.fromEntries(repos.map((name) => [name, fixture(name)]));
+  const db = new Queue().db;
+  const runner = new Releases(db, (name) => fixtures[name].api, 2);
+  for (const name of repos) {
+    runner.enqueue(name, "original", new Date(start));
+    await runner.tick([name], new Date(start));
+    const latest = runner.list().find((item) => item.repo === name)!;
+    runner.save(latest, "skipped", "verified", { code: "prepared" });
+    fixtures[name].control.head = dev;
+    expect(await runner.maintain(name, new Date(start + minute))).toBeFalse();
+  }
+  const skipFailure = new Error("exclusion check failed");
+  const errors: Array<{ repo: string; error: unknown }> = [];
+  const enqueued: string[] = [];
+  await runner.maintainRepos(repos, {
+    now: new Date(start + 17 * minute),
+    concurrency: 2,
+    shouldSkip: (name) => {
+      if (name === "nihongo-renshuu") throw skipFailure;
+      return name === "asaichi-coffee";
+    },
+    onEnqueued: (name) => enqueued.push(name),
+    onError: (name, error) => errors.push({ repo: name, error }),
+  });
+  expect(errors).toEqual([{ repo: "nihongo-renshuu", error: skipFailure }]);
+  expect(enqueued.sort()).toEqual(["brave-video-downloader", "spoty-stats"]);
+});
+
+test("checking->merging revalidates final candidate PR after the branch verification wave", async () => {
+  const s = fixture();
+  await s.stale();
+  await s.tick(2);
+  await s.tick(3);
+  let devReads = 0;
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (path === "branches/develop") {
+      devReads++;
+      if (devReads === 2) {
+        await Bun.sleep(10);
+        s.pr.base.sha = "f".repeat(40);
+      }
+    }
+    const res = await s.api(path, method, body);
+    return path === "pulls/353" ? structuredClone(res) : res;
+  });
+  await runner.tick([repo], new Date(start + 4 * minute));
+  expect(s.writes).not.toContain("pulls/353/merge");
+  expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "candidate_changed" } });
+});
+
+test("creating checks openReleases after the pre-PR branch verification wave", async () => {
+  const s = fixture();
+  let otherOpened = false;
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (path === "branches/release/original") {
+      await Bun.sleep(10);
+      otherOpened = true;
+    }
+    if (path.startsWith("pulls?") && otherOpened) {
+      return [
+        {
+          ...s.pr,
+          number: 999,
+          head: { ref: "release/other", sha: dev, repo: owner },
+        },
+      ];
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start));
+  expect(s.writes).not.toContain("pulls");
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    blocker: 999,
+    reason: { code: "open_release" },
+  });
 });

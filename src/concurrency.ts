@@ -117,6 +117,15 @@ export async function mapWithConcurrency<T, R>(
   return results;
 }
 
+export async function runWithConcurrency<const T extends readonly (() => Promise<unknown>)[]>(
+  concurrency: number,
+  tasks: T,
+): Promise<{ -readonly [K in keyof T]: Awaited<ReturnType<T[K]>> }> {
+  return (await mapWithConcurrency(tasks, concurrency, (task) => task())) as {
+    -readonly [K in keyof T]: Awaited<ReturnType<T[K]>>;
+  };
+}
+
 export type OrderedOutcome = "continue" | "stop" | undefined;
 
 export async function runOrderedWithConcurrency<T, R>(
