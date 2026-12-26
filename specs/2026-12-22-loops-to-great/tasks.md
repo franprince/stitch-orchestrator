@@ -133,3 +133,8 @@ Production rollout is separate. Deploy worker and dashboard after CI and verify 
 - [x] Update the Loops spec, implementation plan, spec index, README operator guide, and dashboard help (`#help`) to document preemption behavior, `loop_model_calls` accounting, and in-flight routine completion.
 
 Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript (`tsc --noEmit`), `1,167` Bun tests (`18,072` assertions across `66` files), and `56` PC CI Python tests. Provider responses were simulated; production worker and dashboard rollout is separate.
+
+## Read-only inspection and base-branch advice
+
+- [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 51. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.

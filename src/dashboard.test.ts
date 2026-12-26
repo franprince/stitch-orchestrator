@@ -7791,7 +7791,14 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
     }
   }
   expect(get("detail").open).toBeFalse();
-  expect(get("loop-list").querySelectorAll("input")[0].disabled).toBeTrue();
+  expect(get("loop-list").querySelectorAll("input")).toHaveLength(0);
+  const rowButtons = get("loop-list").querySelectorAll("button");
+  expect(
+    rowButtons.some((b: any) => b.getAttribute("aria-label")?.startsWith("Ver detalle de ")),
+  ).toBeTrue();
+  expect(
+    rowButtons.some((b: any) => b.getAttribute("aria-label")?.startsWith("Iniciar ")),
+  ).toBeFalse();
   expect(get("repo").children.some((o: { value: string }) => o.value === "new-app")).toBeTrue();
 });
 
@@ -18066,6 +18073,536 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
     source: "worker",
     reason: "astra-pending",
   });
+});
+
+test("Loops read-only projects unlock detail modal, replace row controls, add sidebar/capacity indicators, and consolidate alerts", async () => {
+  const roA = "asaichi-coffee";
+  const roB = "spoty-stats";
+  const snapshot = sampleSnapshot({ loopRepos: [repo, roA, roB] });
+  const now = Date.now();
+  const board = {
+    active: 1,
+    limit: 5,
+    revision: 0,
+    automation: { [repo]: { enabled: true, astra: true } },
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g-w", title: "Rendimiento" }],
+        solutions: [
+          {
+            key: "w-1",
+            rank: 1,
+            title: "Cachear consulta",
+            problem: "Consultas repetidas",
+            summary: "Guardar resultado en memoria.",
+            goals: ["g-w"],
+            insights: ["i-w1"],
+            updated: now,
+            risk: "LOW",
+            size: "SMALL",
+            advice: { verdict: "suggest", reason: "Sin coincidencias." },
+          },
+        ],
+        tasks: [],
+      },
+      {
+        repo: roA,
+        at: now,
+        ready: true,
+        readOnly: true,
+        baseBranch: "main",
+        goals: [{ id: "g-a", title: "Velocidad" }],
+        solutions: [
+          {
+            key: "ro-a-1",
+            rank: 1,
+            title: "Precargar mazo activo",
+            problem: "Optimizar carga inicial",
+            summary: "Resumen de la opción 1 para precarga.",
+            goals: ["g-a"],
+            insights: ["i-a1"],
+            updated: now,
+            risk: "LOW",
+            size: "MEDIUM",
+            advice: { verdict: "review", reason: "El título coincide con un PR abierto.", pr: 48 },
+          },
+          {
+            key: "ro-a-2",
+            rank: 2,
+            title: "Diferir mazos secundarios",
+            problem: "Optimizar carga inicial",
+            summary: "Resumen de la opción 2 diferida.",
+            goals: ["g-a"],
+            insights: ["i-a1"],
+            updated: now - 1000,
+            risk: "MEDIUM",
+            size: "SMALL",
+            advice: {
+              verdict: "suggest",
+              reason: "Sin tareas ni PRs coincidentes en main.",
+            },
+          },
+        ],
+        tasks: [],
+      },
+      {
+        repo: roB,
+        at: now,
+        ready: true,
+        readOnly: true,
+        baseBranch: "master",
+        goals: [{ id: "g-b", title: "Accesibilidad" }],
+        solutions: [
+          {
+            key: "ro-b-1",
+            rank: 1,
+            title: "Mejorar contraste",
+            problem: "Contraste bajo en filtros",
+            summary: "Aumentar contraste de badges.",
+            goals: ["g-b"],
+            insights: ["i-b1"],
+            updated: now - 2000,
+            risk: "LOW",
+            size: "SMALL",
+            advice: {
+              verdict: "suggest",
+              reason: "Sin tareas ni PRs coincidentes en master.",
+            },
+          },
+        ],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // Sidebar badges on read-only projects only
+  const summaries = nodes(get("loop-groups")).filter((n) => n.tagName === "SUMMARY");
+  const summaryFor = (name: string) => summaries.find((s) => text(s).includes(name));
+  expect(text(summaryFor(repo))).not.toContain("Solo lectura");
+  expect(text(summaryFor(roA))).toContain("Solo lectura");
+  expect(text(summaryFor(roB))).toContain("Solo lectura");
+
+  // Capacity summary includes read-only count in multi-project view
+  expect(get("loop-capacity").textContent).toContain("2 en solo lectura");
+
+  // Consolidated single read-only banner listing both repos
+  const alertNodes = get("loop-alerts").children;
+  expect(alertNodes).toHaveLength(1);
+  expect(text(alertNodes[0])).toContain(roA);
+  expect(text(alertNodes[0])).toContain(roB);
+  expect(text(alertNodes[0])).toContain("develop");
+
+  // Read-only pending rows: no checkboxes, no Iniciar, enabled title + Ver detalle
+  const rows = get("loop-list").children;
+  expect(rows).toHaveLength(3);
+  const roRowA = rows.find((r: any) => text(r).includes("Optimizar carga inicial"));
+  const roRowB = rows.find((r: any) => text(r).includes("Contraste bajo en filtros"));
+  const writableRow = rows.find((r: any) => text(r).includes("Consultas repetidas"));
+
+  expect(nodes(roRowA).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+  expect(nodes(roRowB).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+  expect(nodes(writableRow).filter((n) => n.tagName === "INPUT")).toHaveLength(1);
+  expect(text(roRowB)).toContain("Solo lectura");
+  expect(text(roRowB)).not.toContain("Sugerida");
+
+  const titleBtn = nodes(roRowA).find((n) => n.tagName === "BUTTON" && n.className === "loop-name");
+  const detailBtn = nodes(roRowA).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.getAttribute("aria-label") === "Ver detalle de Optimizar carga inicial",
+  );
+  expect(titleBtn.disabled).toBeFalse();
+  expect(detailBtn).toBeDefined();
+  expect(detailBtn.disabled).toBeFalse();
+  expect(
+    nodes(roRowA).some(
+      (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label")?.startsWith("Iniciar "),
+    ),
+  ).toBeFalse();
+
+  // Open read-only modal via title click and verify focus restoration on close
+  titleBtn.focus();
+  titleBtn.click();
+  expect(get("detail").open).toBeTrue();
+  const modal = get("detail-content");
+  expect(text(modal)).toContain("Detalle de solución");
+  expect(text(modal)).toContain("Solo lectura");
+  expect(text(modal)).toContain("main");
+  const summaryEl = nodes(modal).find((n) => n.className === "loop-choice-summary");
+  expect(summaryEl?.textContent).toBe("Resumen de la opción 2 diferida.");
+  expect(text(modal)).toContain("Opción 1 de 2");
+  expect(text(modal)).toContain("Ver sugerencia en Stitch");
+  expect(nodes(modal).filter((n) => n.tagName === "FORM")).toHaveLength(0);
+  expect(
+    nodes(modal).some((n) => n.tagName === "BUTTON" && text(n).includes("Quitar")),
+  ).toBeFalse();
+  expect(
+    nodes(modal).some((n) => n.tagName === "BUTTON" && text(n).includes("Iniciar")),
+  ).toBeFalse();
+
+  // Switch solution in dropdown and verify summary & advisor update
+  const select = nodes(modal).find((n) => n.tagName === "SELECT");
+  expect(select).toBeDefined();
+  select.value = "ro-a-1";
+  select.onchange();
+  expect(summaryEl?.textContent).toBe("Resumen de la opción 1 para precarga.");
+  expect(text(modal)).toContain("#48");
+  expect(text(modal)).toContain("Opción 2 de 2");
+
+  // Close modal via Cerrar button and confirm focus returns to triggering title button
+  const closeBtn = nodes(modal).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Cerrar",
+  );
+  expect(closeBtn).toBeDefined();
+  closeBtn.click();
+  expect(get("detail").open).toBeFalse();
+  h.api.restoreDetailFocus();
+  expect(h.document.activeElement).toBe(titleBtn);
+});
+
+test("Loops read-only suggestion with API suggest verdict derives Solo lectura in row, ordering, detail modal, search, and filters without enabling start", async () => {
+  const roRepo = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ loopRepos: [repo, roRepo] });
+  const now = Date.now();
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: { [repo]: { enabled: true, astra: true } },
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g-w", title: "Rendimiento" }],
+        solutions: [
+          {
+            key: "w-1",
+            rank: 1,
+            title: "Cachear consulta",
+            problem: "Consultas repetidas",
+            summary: "Guardar resultado en memoria.",
+            goals: ["g-w"],
+            insights: ["i-w1"],
+            updated: now,
+            risk: "LOW",
+            size: "SMALL",
+            advice: { verdict: "suggest", reason: "Sin coincidencias." },
+          },
+        ],
+        tasks: [],
+      },
+      {
+        repo: roRepo,
+        at: now,
+        ready: true,
+        readOnly: true,
+        baseBranch: "main",
+        goals: [{ id: "g-ro", title: "Velocidad" }],
+        solutions: [
+          {
+            key: "ro-dup",
+            rank: 1,
+            title: "Opción duplicada en PR",
+            problem: "Reducir latencia de inicio",
+            summary: "Resumen de la opción duplicada.",
+            goals: ["g-ro"],
+            insights: ["i-combo"],
+            updated: now,
+            risk: "LOW",
+            size: "MEDIUM",
+            advice: { verdict: "reject", reason: "El título coincide con un PR abierto.", pr: 91 },
+          },
+          {
+            key: "ro-clean",
+            rank: 2,
+            title: "Opción limpia alternativa",
+            problem: "Reducir latencia de inicio",
+            summary: "Resumen de la opción limpia.",
+            goals: ["g-ro"],
+            insights: ["i-combo"],
+            updated: now + 5000,
+            risk: "LOW",
+            size: "SMALL",
+            advice: {
+              verdict: "suggest",
+              reason:
+                "Sin tareas ni PRs coincidentes en main. Configurá develop como rama base en Stitch para iniciar tareas.",
+            },
+          },
+          {
+            key: "ro-only-dup",
+            rank: 1,
+            title: "PR ya integrado",
+            problem: "Duplicada sin alternativa limpia",
+            summary: "Resumen de la sugerencia duplicada.",
+            goals: ["g-ro"],
+            insights: ["i-dup-only"],
+            updated: now - 2000,
+            risk: "LOW",
+            size: "SMALL",
+            advice: {
+              verdict: "reject",
+              reason: "El título coincide con un PR integrado.",
+              pr: 92,
+            },
+          },
+        ],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // The combined suggestion row must be headed by the clean readonly option, not the duplicate reject option
+  const rows = get("loop-list").children;
+  expect(rows).toHaveLength(3);
+  expect(text(rows[0])).toContain("Consultas repetidas");
+  expect(text(rows[1])).toContain("Reducir latencia de inicio");
+  expect(text(rows[2])).toContain("Duplicada sin alternativa limpia");
+
+  const comboRow = rows[1];
+  expect(text(comboRow)).toContain("Opción limpia alternativa");
+  expect(text(comboRow)).toContain("Solo lectura");
+  expect(text(comboRow)).not.toContain("Descartar");
+  expect(nodes(comboRow).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+  expect(
+    nodes(comboRow).some(
+      (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label")?.startsWith("Iniciar "),
+    ),
+  ).toBeFalse();
+
+  // Opening the detail modal must select the clean readonly option first and preserve read-only protections
+  const detailBtn = nodes(comboRow).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.getAttribute("aria-label") === "Ver detalle de Reducir latencia de inicio",
+  );
+  expect(detailBtn).toBeDefined();
+  detailBtn.click();
+  expect(get("detail").open).toBeTrue();
+  const modal = get("detail-content");
+  const select = nodes(modal).find((n) => n.tagName === "SELECT");
+  const summaryEl = nodes(modal).find((n) => n.className === "loop-choice-summary");
+  expect(select?.value).toBe("ro-clean");
+  expect(summaryEl?.textContent).toBe("Resumen de la opción limpia.");
+  expect(text(modal)).toContain("Opción 1 de 2");
+  expect(nodes(modal).filter((n) => n.tagName === "FORM")).toHaveLength(0);
+  expect(
+    nodes(modal).some((n) => n.tagName === "BUTTON" && text(n).includes("Iniciar")),
+  ).toBeFalse();
+
+  // Switching to the second option exposes the duplicate reject option and its PR link
+  select.value = "ro-dup";
+  select.onchange();
+  expect(summaryEl?.textContent).toBe("Resumen de la opción duplicada.");
+  expect(text(modal)).toContain("Descartar");
+  expect(text(modal)).toContain("#91");
+  expect(text(modal)).toContain("Opción 2 de 2");
+
+  const closeBtn = nodes(modal).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Cerrar",
+  );
+  closeBtn.click();
+  expect(get("detail").open).toBeFalse();
+
+  // Filtering by Sugeridas must count and show only writable suggest rows, excluding read-only suggest rows
+  const suggestFilter = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-verdict:suggest",
+  );
+  expect(suggestFilter).toBeDefined();
+  expect(text(suggestFilter)).toContain("Sugeridas");
+  expect(text(suggestFilter)).toContain("1");
+  suggestFilter.click();
+  expect(get("loop-list").children).toHaveLength(1);
+  expect(text(get("loop-list").children[0])).toContain("Consultas repetidas");
+
+  // Filtering by Solo lectura must derive from readOnly + suggest and omit writable/reject rows
+  const readonlyFilter = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-verdict:readonly",
+  );
+  expect(readonlyFilter).toBeDefined();
+  expect(text(readonlyFilter)).toContain("Solo lectura");
+  expect(text(readonlyFilter)).toContain("1");
+  readonlyFilter.click();
+
+  const filteredRows = get("loop-list").children;
+  expect(filteredRows).toHaveLength(1);
+  expect(text(filteredRows[0])).toContain("Reducir latencia de inicio");
+  expect(text(filteredRows[0])).toContain("Opción limpia alternativa");
+  expect(nodes(filteredRows[0]).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+
+  // Searching for "solo lectura" matches the derived label on read-only suggest rows
+  const allFilter = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-verdict:all",
+  );
+  allFilter.click();
+  get("loop-search").value = "solo lectura";
+  get("loop-search").oninput();
+  const searchedRows = get("loop-list").children;
+  expect(searchedRows).toHaveLength(1);
+  expect(text(searchedRows[0])).toContain("Reducir latencia de inicio");
+});
+
+test("Loops advisorHelp, README operator guide, and Loops spec document base-branch matching, Solo lectura verdict, and Ver detalle inspection", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const now = Date.now();
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        readOnly: true,
+        baseBranch: "main",
+        goals: [{ id: "g-1", title: "Calidad" }],
+        solutions: [
+          {
+            key: "s-1",
+            rank: 1,
+            title: "Mejorar ayuda",
+            problem: "Ayuda incompleta",
+            summary: "Actualizar textos de ayuda.",
+            goals: ["g-1"],
+            insights: ["i-1"],
+            updated: now,
+            risk: "LOW",
+            size: "SMALL",
+            advice: {
+              verdict: "suggest",
+              reason:
+                "Sin tareas ni PRs coincidentes en main. Configurá develop como rama base en Stitch para iniciar tareas.",
+            },
+          },
+        ],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  const helpBtn = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-advisor-help",
+  );
+  expect(helpBtn).toBeDefined();
+  helpBtn.click();
+
+  const helpCopy = text(get("detail-content"));
+  expect(helpCopy).toContain("rama base");
+  expect(helpCopy).not.toContain("hacia develop");
+  expect(helpCopy).toContain("Solo lectura");
+  expect(helpCopy).toContain("Ver detalle");
+
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  const loopsSectionStart = readme.indexOf("### Loops del panel privado");
+  const loopsSectionEnd = readme.indexOf("## Panel privado", loopsSectionStart);
+  expect(loopsSectionStart).toBeGreaterThan(-1);
+  expect(loopsSectionEnd).toBeGreaterThan(loopsSectionStart);
+  const loopsGuide = readme.slice(loopsSectionStart, loopsSectionEnd);
+  expect(loopsGuide).toContain("**Solo lectura**");
+  expect(loopsGuide).toContain("**Ver detalle**");
+  expect(loopsGuide).toContain("**Detalle de solución**");
+  expect(loopsGuide).toContain("rama base del proyecto");
+  expect(loopsGuide).not.toContain("abierto o integrado en `develop`");
+
+  const loopsSpec = await Bun.file(
+    new URL("../specs/2026-12-22-loops-to-great/spec.md", import.meta.url),
+  ).text();
+  const loopsPlan = await Bun.file(
+    new URL("../specs/2026-12-22-loops-to-great/implementation_plan.md", import.meta.url),
+  ).text();
+  const loopsTasks = await Bun.file(
+    new URL("../specs/2026-12-22-loops-to-great/tasks.md", import.meta.url),
+  ).text();
+
+  expect(loopsSpec).toContain("baseBranch");
+  expect(loopsSpec).toContain("Solo lectura");
+  expect(loopsSpec).toContain("Ver detalle");
+  expect(loopsSpec).toContain("Detalle de solución");
+  expect(loopsSpec).toContain("suggest");
+  expect(loopsSpec).not.toContain("(`readonly`)");
+
+  for (const doc of [loopsSpec, loopsPlan, loopsTasks]) {
+    expect(doc).not.toMatch(/^(<<<<<<<|=======|>>>>>>>)/m);
+    for (const heading of [
+      "## Recovery from stalled reviews",
+      "## Read-only inspection and base-branch advice",
+    ]) {
+      const headingMatches = doc.match(new RegExp(`^${heading}$`, "gm")) ?? [];
+      expect(headingMatches).toHaveLength(1);
+    }
+    for (const num of [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51]) {
+      const matches = doc.match(new RegExp(`^(?:-\\s+(?:\\[x\\]\\s+)?)?${num}\\.`, "gm")) ?? [];
+      expect(matches).toHaveLength(1);
+    }
+  }
+  expect(loopsSpec).toMatch(/^50\.\s+Preserve the resolved workspace `baseBranch`/m);
+  expect(loopsSpec).toMatch(/^51\.\s+Keep task starts and automatic dispatch blocked/m);
+  expect(loopsPlan).toMatch(/^- 50\.\s+Preserve `baseBranch`/m);
+  expect(loopsPlan).toMatch(/^- 51\.\s+Replace disabled row checkboxes/m);
+  expect(loopsTasks).toMatch(/^- \[x\] 50\.\s+Verify `baseBranch` preservation/m);
+  expect(loopsTasks).toMatch(/^- \[x\] 51\.\s+Verify read-only `Solo lectura` derivation/m);
 });
 
 test("batchSummaries exposes sanitized scopeRepair metadata and omits it for standard batches", () => {

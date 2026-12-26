@@ -64,6 +64,7 @@ export const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
 export const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 export type Board = {
   workspace: string;
+  baseBranch?: string;
   readOnly?: boolean;
   etags?: Map<string, string>;
   activeInsights?: WaitingInsight[];
@@ -427,8 +428,8 @@ export class StitchLoops implements LoopAPI {
   }
 
   private async verify(repo: string, workspace: string, allowReadOnly = false) {
-    if ((await this.workspaceBranch(repo, workspace)) === "develop") return true;
-    if (allowReadOnly) return false;
+    const branch = await this.workspaceBranch(repo, workspace);
+    if (branch === "develop" || allowReadOnly) return branch;
     if (repo === ownRepo) this.ownWorkspace = "";
     throw new WrongProject();
   }
@@ -568,6 +569,7 @@ export class StitchLoops implements LoopAPI {
         if (!covered.has(key)) waiting.push(entry);
       }
     }
+    const baseBranch = verifyRes.value;
     return {
       workspace,
       goals,
@@ -576,7 +578,8 @@ export class StitchLoops implements LoopAPI {
       solutions,
       tasks,
       etags,
-      ...(!verifyRes.value && { readOnly: true }),
+      ...(baseBranch && { baseBranch }),
+      ...(baseBranch !== "develop" && { readOnly: true }),
     };
   }
 
