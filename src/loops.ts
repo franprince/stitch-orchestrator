@@ -90,7 +90,8 @@ type Order = {
 };
 type Settings = { limit: number; revision: number };
 const initial: Settings = { limit: 5, revision: 0 };
-export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
+export const validLoopLimit = (raw: string) =>
+  /^\d+$/.test(raw) && /^([1-9]|1[0-9]|20)$/.test(raw.replace(/^0+(?=\d)/, ""));
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>

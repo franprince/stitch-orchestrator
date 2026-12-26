@@ -21,6 +21,14 @@ const ranges: Record<Setting, [number, number]> = {
   singleMinutes: [0, 120],
 };
 const roles = ["reviewer", "selection", "opinion"] as const;
+export function parseNonNegativeInt(raw: string, min: number, max: number): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const normalized = raw.replace(/^0+(?=\d)/, "");
+  if (normalized.length > String(max).length) return null;
+  const value = Number(normalized);
+  if (!Number.isSafeInteger(value) || value < min || value > max) return null;
+  return value;
+}
 export type LoopRole = (typeof roles)[number];
 type Providers = Partial<Record<LoopRole, "claude" | "codex">>;
 function providers(form: URLSearchParams, bulk: boolean) {
@@ -167,11 +175,12 @@ export class ReviewControls {
         for (const field of ["batchLimit", "claudeLimit"]) {
           const raw = form.get(field);
           if (raw === null) continue;
-          if (raw !== "" && !/^(0|[1-9]\d{0,3})$/.test(raw)) return "invalid";
+          const parsed = raw === "" ? null : parseNonNegativeInt(raw, 0, 9999);
+          if (raw !== "" && parsed === null) return "invalid";
           if (field === "batchLimit") {
             if (raw === "") delete current.caps[repo];
-            else current.caps[repo] = Number(raw);
-          } else policy.claudeLimit = raw === "" ? undefined : Number(raw);
+            else current.caps[repo] = parsed!;
+          } else policy.claudeLimit = raw === "" ? undefined : parsed!;
         }
         current.projects = { ...current.projects, [repo]: policy };
         current.revision++;
@@ -196,16 +205,16 @@ export class ReviewControls {
           else
             this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, scope]);
         } else if (action !== "pause") {
-          const limit = form.get("limit") ?? "";
-          if (!/^(0|[1-9]\d{0,3})$/.test(limit)) return "invalid";
-          current.limit = Number(limit);
+          const limit = parseNonNegativeInt(form.get("limit") ?? "", 0, 9999);
+          if (limit === null) return "invalid";
+          current.limit = limit;
           for (const key of Object.keys(ranges) as Setting[]) {
             const raw = form.get(key);
             if (raw === null) continue;
             const [min, max] = ranges[key];
-            if (!/^(0|[1-9]\d*)$/.test(raw) || Number(raw) < min || Number(raw) > max)
-              return "invalid";
-            current[key] = Number(raw);
+            const parsed = parseNonNegativeInt(raw, min, max);
+            if (parsed === null) return "invalid";
+            current[key] = parsed;
           }
           if (current.busySeconds > current.idleSeconds) return "invalid";
           for (const k of form.keys())
@@ -214,8 +223,11 @@ export class ReviewControls {
             const raw = form.get("cap." + r);
             if (raw === null) continue;
             if (raw === "") delete current.caps[r];
-            else if (/^(0|[1-9]\d{0,3})$/.test(raw)) current.caps[r] = Number(raw);
-            else return "invalid";
+            else {
+              const parsed = parseNonNegativeInt(raw, 0, 9999);
+              if (parsed === null) return "invalid";
+              current.caps[r] = parsed;
+            }
           }
         }
         if (action === "pause" || action === "resume") current.paused = action === "pause";

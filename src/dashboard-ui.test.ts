@@ -143,3 +143,54 @@ test("invalid origins, missing snapshots and unsafe form values fail closed", as
     expect(await response.text()).not.toContain("private detail");
   }
 });
+
+test("bundled dashboard UI separates HTTP 400 validation errors from HTTP 409 stale locks and normalizes leading zeros", async () => {
+  const worker = new Worker(new Queue());
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    ["demo"],
+    [],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  panel.sessions.set(session, { csrf: token, expires: Date.now() + 60_000 });
+  const render = dashboardUI(origin, async (url, options) =>
+    panel.handle(new Request(url, options)),
+  );
+
+  const jsRes = await render(request(dashboardAssets.dashboardJs.queryPath));
+  expect(jsRes.status).toBe(200);
+  const js = await jsRes.text();
+  expect(js).toContain('outcome: "validation_error"');
+  expect(js).toContain("staleStatuses: [409]");
+  expect(js).not.toContain('if (form.dataset.busy === "1" || mutation.isLocked()) return;');
+
+  const postWorker = (fields: Record<string, string>) =>
+    panel.handle(
+      new Request("https://stitch.franprince.dev/dashboard/worker", {
+        method: "POST",
+        headers: {
+          cookie,
+          origin: "https://stitch.franprince.dev",
+          accept: "application/json",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ csrf: token, ...fields }),
+      }),
+    );
+
+  // Leading zero "05" normalizes cleanly to 5 without HTTP 400.
+  const okRes = await postWorker({ action: "save", revision: "0", limit: "05" });
+  expect(okRes.status).toBe(200);
+  expect((await okRes.json()).snapshot.quota.limit).toBe(5);
+
+  // Out-of-range value returns HTTP 400 with inline validation message.
+  const badRes = await postWorker({ action: "save", revision: "1", limit: "10000" });
+  expect(badRes.status).toBe(400);
+  expect(await badRes.json()).toMatchObject({ result: "invalid", error: "Límites inválidos" });
+
+  // Stale revision still returns HTTP 409.
+  const staleRes = await postWorker({ action: "save", revision: "0", limit: "6" });
+  expect(staleRes.status).toBe(409);
+  expect(await staleRes.json()).toMatchObject({ result: "stale" });
+});
