@@ -1,4 +1,5 @@
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -410,3 +411,87 @@ jobs:
         for module in ("postmerge.py", "native.py", "enroll.py", "agent.py"):
             with self.subTest(module=module):
                 self.assertIn(f"`{module}`", update_line)
+
+    CI_VALIDATOR_MODULES = (
+        "tools/pc-ci/native.py",
+        "tools/pc-ci/enroll.py",
+        "tools/pc-ci/postmerge.py",
+    )
+
+    @classmethod
+    def _changed_ci_validator_modules(cls, repo_root: pathlib.Path):
+        base_ref = None
+        for candidate in ("refs/remotes/origin/develop", "refs/heads/develop", "develop"):
+            res = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", candidate],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                base_ref = candidate
+                break
+        if base_ref is None:
+            return None
+        merge_base = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", base_ref, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        compare_ref = (
+            merge_base.stdout.strip()
+            if merge_base.returncode == 0 and merge_base.stdout.strip()
+            else base_ref
+        )
+        diff = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--name-only", compare_ref, "--", *cls.CI_VALIDATOR_MODULES],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [line for line in diff.stdout.splitlines() if line.strip()]
+
+    def test_ci_validator_modules_unchanged_against_develop(self):
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        changed = self._changed_ci_validator_modules(repo_root)
+        if changed is None:
+            self.skipTest("develop ref is not available in this checkout")
+        self.assertEqual(changed, [], f"CI validator modules must match develop: {changed}")
+
+    def test_ci_validator_scope_check_detects_modified_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            def git(*args):
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(root),
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.org",
+                        *args,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+
+            git("init", "-q", "-b", "develop")
+            for rel in self.CI_VALIDATOR_MODULES:
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("# baseline\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "baseline")
+            git("switch", "-qc", "feature")
+            self.assertEqual(self._changed_ci_validator_modules(root), [])
+
+            for rel in self.CI_VALIDATOR_MODULES:
+                (root / rel).write_text("# modified\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "modify validators")
+            self.assertEqual(sorted(self._changed_ci_validator_modules(root)), sorted(self.CI_VALIDATOR_MODULES))
