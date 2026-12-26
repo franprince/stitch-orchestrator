@@ -1,4 +1,6 @@
+import ast
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -93,3 +95,148 @@ class Production(unittest.TestCase):
             agent.queue(completion=("a"*40, "x;bad", 1))
         with self.assertRaises(ValueError):
             p.pending(dict(id=1, head_sha="a"*40), Mock(return_value=dict(total_count=2, jobs=[])))
+
+    def test_production_module_imports_only_stdlib(self):
+        path = pathlib.Path(p.__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".", 1)[0], sys.stdlib_module_names)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                self.assertIsNotNone(node.module)
+                self.assertIn(node.module.split(".", 1)[0], sys.stdlib_module_names)
+
+    def test_private_runs_matches_and_billing_short_circuit(self):
+        self.assertTrue(p.private({"full_name": p.REPO, "private": True}))
+        self.assertFalse(p.private({"full_name": p.REPO, "private": False}))
+        self.assertFalse(p.private({"full_name": "other/demo", "private": True}))
+
+        sha = "a" * 40
+        runs_get = Mock(return_value={"total_count": 1, "workflow_runs": [{"id": 10}]})
+        self.assertEqual(p.runs(sha, runs_get), [{"id": 10}])
+        runs_get.assert_called_once_with("/actions/runs?event=push&head_sha=" + sha + "&per_page=100")
+        with self.assertRaises(ValueError):
+            p.runs(sha, Mock(return_value={"total_count": 2, "workflow_runs": [{"id": 10}]}))
+
+        self.assertTrue(p.matches(self.runs[0], "main", sha))
+        self.assertFalse(p.matches(dict(self.runs[0], actor={"login": "other"}), "main", sha))
+        self.assertFalse(p.matches(dict(self.runs[0], triggering_actor={"login": "other"}), "main", sha))
+
+        for bad_run in ({"id": True}, {"run_attempt": True}):
+            with self.subTest(bad_run=bad_run), patch.dict(self.runs[0], bad_run), self.assertRaises(ValueError):
+                self.check()
+
+        ann_path = "/check-runs/1/annotations"
+        for changes in (
+            {"labels": ["ubuntu-24.04"]},
+            {"labels": ["self-hosted"]},
+            {"conclusion": "cancelled"},
+            {"runner_id": 1},
+            {"runner_name": "stitch-1234"},
+            {"steps": [{"name": "checkout"}]},
+        ):
+            get = Mock(side_effect=self.data.__getitem__)
+            with (
+                self.subTest(changes=changes),
+                patch.dict(self.jobs[0], changes),
+                self.assertRaises(ValueError),
+            ):
+                p.evidence(self.q, get, agent.BILLING)
+            self.assertNotIn(ann_path, [c.args[0] for c in get.call_args_list])
+
+        for bad_notes in (
+            [],
+            [{"annotation_level": "warning", "message": agent.BILLING}],
+            [{"annotation_level": "failure", "message": "Tests failed"}],
+            [
+                {"annotation_level": "failure", "message": agent.BILLING},
+                {"annotation_level": "failure", "message": agent.BILLING},
+            ],
+        ):
+            get = Mock(side_effect=self.data.__getitem__)
+            with (
+                self.subTest(bad_notes=bad_notes),
+                patch.dict(self.data, {ann_path: bad_notes}),
+                self.assertRaises(ValueError),
+            ):
+                p.evidence(self.q, get, agent.BILLING)
+            self.assertIn(ann_path, [c.args[0] for c in get.call_args_list])
+
+    def test_jobs_pending_prepare_process_order_and_parent_check(self):
+        sha = "b" * 40
+        run = {"id": 5, "run_attempt": 2, "head_sha": sha}
+        job_a = {"name": "Verify", "run_id": 5, "run_attempt": 2, "head_sha": sha}
+        jobs_get = Mock(return_value={"total_count": 1, "jobs": [job_a]})
+        self.assertEqual(p.jobs(run, {"Verify"}, jobs_get), [job_a])
+        jobs_get.assert_called_once_with("/actions/runs/5/attempts/2/jobs?per_page=100")
+        with self.assertRaises(ValueError):
+            p.jobs(run, {"Verify", "Security audit"}, jobs_get)
+
+        pending_job = {"name": "Verify", "run_id": 5, "run_attempt": 1, "head_sha": sha}
+        pending_get = Mock(return_value={"total_count": 1, "jobs": [pending_job]})
+        self.assertEqual(p.pending({"id": 5, "head_sha": sha}, pending_get), [pending_job])
+        pending_get.assert_called_once_with("/actions/runs/5/jobs?per_page=100")
+        for bad_job in (dict(pending_job, name="Unknown"), dict(pending_job, run_attempt=2)):
+            with self.subTest(bad_job=bad_job), self.assertRaises(ValueError):
+                p.pending({"id": 5, "head_sha": sha}, Mock(return_value={"total_count": 1, "jobs": [bad_job]}))
+
+        base = self.q["merge"]
+        head = "d" * 40
+        branch = "stitch-pc/production-1-2-2-2"
+        events = []
+
+        def api(repo, path, data=None, method="GET"):
+            if method == "POST":
+                events.append(("POST", path))
+                if path == "/git/trees":
+                    return {"sha": "e" * 40}
+                if path == "/git/commits":
+                    return {"sha": head}
+                if path == "/git/refs":
+                    return {"ref": data["ref"]}
+                raise KeyError(path)
+            if path == "/git/matching-refs/heads/" + branch:
+                events.append(("GET", path))
+                return []
+            if path == "/git/commits/" + base:
+                events.append(("GET", path))
+                return {"sha": base, "tree": {"sha": "f" * 40}}
+            return self.data[path]
+
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.object(p, "definition", return_value="workflow-yaml"),
+        ):
+            receipt = pathlib.Path(home) / "production" / branch.split("/")[1]
+            def live():
+                events.append(("LIVE", receipt.exists()))
+                return self.q
+
+            self.assertEqual(
+                p.process(self.q, pathlib.Path(home), api, agent.BILLING, live, self.fail, self.fail),
+                "submitted",
+            )
+            self.assertEqual(receipt.read_text(), head)
+            self.assertEqual(
+                events,
+                [
+                    ("GET", "/git/matching-refs/heads/" + branch),
+                    ("GET", "/git/commits/" + base),
+                    ("POST", "/git/trees"),
+                    ("POST", "/git/commits"),
+                    ("LIVE", False),
+                    ("POST", "/git/refs"),
+                ],
+            )
+
+        with self.assertRaises(ValueError):
+            p.inspect_run(self.q, branch, "not-a-sha", self.fail)
+        with self.assertRaises(ValueError):
+            p.inspect_run(
+                self.q,
+                branch,
+                head,
+                Mock(return_value={"sha": head, "parents": [{"sha": "f" * 40}]}),
+            )
