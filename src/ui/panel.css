@@ -2995,6 +2995,22 @@ dialog .pink {
   font-size: 13.5px;
   line-height: 1.55;
 }
+.detail-warning {
+  margin-bottom: 14px;
+  border-color: color-mix(in srgb, var(--orange) 35%, transparent);
+  background: color-mix(in srgb, var(--orange) 10%, var(--inset));
+}
+.detail-warning .icon {
+  color: var(--orange);
+}
+.detail-warning-body {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+.detail-retry {
+  font-size: 13px;
+}
 .detail-links {
   flex-wrap: wrap;
   gap: 10px 22px;
