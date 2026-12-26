@@ -37,3 +37,8 @@ Round 1 — Fran chose project activity first, separate counts and full workflow
 9. Handle empty, paused and non-`Lotes` states cleanly: hide `#overview-schedule` outside Resumen or when no projects are visible; show `En pausa` when publishable projects in scope are all paused and `Sin horario` when none have a scheduled window; keep `#wait-summary` visible when any project is running PC backup CI (`status === "pc"`) even with zero eligible PRs (showing the PC backup CI count and explanation alongside global free-slot counts), and hide `#wait-summary` when `data.turns` has neither waiting eligible entries nor active PC backup CI waits (empty or idle-only), in `Sin lote` mode, or outside Resumen (such as `#prs`). Keep both strips responsive without clipping or horizontal overflow at desktop and mobile widths.
 
 Preserve atomic batch and job changes, conditional recovery and note expiry. Check top-level snapshot fields read by classic scripts, including legacy pagination fallbacks.
+
+## Conflict proposals in Bloqueados
+
+10. For single and bulk proposals, let Git combine verified text files changed on both branches, including large files such as those in #256 and #248. Keep clean edits in the candidate. Show only actual conflicts to the model and operator. Bound local reads and reconstructed files separately from model input.
+11. Send complete conflict blocks with up to 12 surrounding lines per side and at most 300,000 serialized UTF-8 bytes overall. Shorten optional context first. Stop before inference if the conflicts alone exceed the budget. Keep proposal approval, revision checks, candidate verification and unrelated test equivalence limits intact.
