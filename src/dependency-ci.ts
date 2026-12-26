@@ -7,6 +7,7 @@ import {
   unrelatedWorkflow,
   workflows,
 } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
@@ -220,7 +221,7 @@ export async function dependencyCI(
           return blocked;
         const pc =
           j.labels[0] === "stitch-pc-" + r.id &&
-          r.actor?.login === "franprince" &&
+          r.actor?.login === GITHUB_OWNER &&
           r.run_attempt === 1 &&
           store;
         if (

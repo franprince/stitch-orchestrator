@@ -11,7 +11,7 @@ import re
 
 import yaml
 
-from enroll import OWNER, WORKFLOW, proposal
+from enroll import OWNER, PROJECT, WORKFLOW, proposal
 
 BRANCH = "codex/custom-pc-ci"
 PATH = re.compile(r"\.github/workflows/[\w.-]+\.ya?ml", re.ASCII)
@@ -362,7 +362,7 @@ def decision(q, get, labeled, rejected):
 
 def reconcile(repo, home, api, member, dispatch):
     """Commit only mechanical edits as one tree and verify the exact proposal on every pass."""
-    if not re.fullmatch(r"franprince/[a-z0-9][a-z0-9-]{0,99}", repo) or not member(repo):
+    if not PROJECT.fullmatch(repo) or not member(repo):
         return
 
     def get(path):

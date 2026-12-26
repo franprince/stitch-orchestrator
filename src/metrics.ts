@@ -3,6 +3,7 @@ import { apiQuotas } from "./api-quotas";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
 import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
+import { GITHUB_OWNER } from "./config";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
 import { codexBot, codexSummary } from "./github-review";
 import { waitingOnPC } from "./pc-ci";
@@ -13,10 +14,10 @@ import type { Batch } from "./worker";
 
 const filePage = "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
- repository(owner:"franprince",name:$repo){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
 const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after:String){
- repository(owner:"franprince",name:$repo){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{number title state updatedAt headRefName headRefOid baseRefName baseRefOid reviewDecision isDraft isCrossRepository

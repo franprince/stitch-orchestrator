@@ -97,6 +97,35 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("Loop targets follow replacement of the batch repository list", () => {
+  const { panel } = setupWithLoops([repo]);
+  panel.configured = true;
+  panel.loops!.automaticPRs = () => new Set([101]);
+  panel.metrics.openPullRows = () => [
+    {
+      repo,
+      num: 101,
+      title: "Linked",
+      sha: "a".repeat(40),
+      base: "develop",
+      updated: "2026-12-20T00:00:00Z",
+      state: "OPEN",
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      modified: false,
+      scope: { status: "ok" },
+    },
+  ];
+  const targets = panel.worker.loopTargets!;
+  expect(targets(repo)).toHaveLength(1);
+  panel.batchRepos = [];
+  expect(targets(repo)).toEqual([]);
+  panel.batchRepos = [repo];
+  expect(targets(repo)).toHaveLength(1);
+});
+
 test("private deployment cards refresh independently and never grant release access", async () => {
   const bookmark = "bookmark-save";
   const { panel, send, login } = setupWithLoops([ownRepo, bookmark]);
@@ -19888,7 +19917,7 @@ test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0
     "createModalMutation",
     "postForm",
     "displayList",
-    "githubRepo",
+    "githubBase",
     "showDetail",
     "refresh",
     "wirePrDialogTrigger",
@@ -19933,7 +19962,7 @@ test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0
       },
     }),
     () => {},
-    (repo: string) => repo,
+    (repo: string) => "https://github.com/franprince/" + repo,
     (_title: string, ...content: FakeNode[]) => {
       dialogBody.replaceChildren(...content);
       dialogBody.scrollTop = 0;
@@ -22847,6 +22876,12 @@ test("Loops groups multi-project stale sync notices below urgent alerts, preserv
   expect(nodes(tiered[4]).find((n) => n.tagName === "DETAILS")).toBeUndefined();
   expect(text(tiered[4])).toContain("asaichi-coffee · Stitch desactualizado (hace 9 min)");
 
+  board = { ...board, revision: 4, claudeRetryAt: Date.now() + 120_000 };
+  await h.api.refresh();
+  expect(text(get("loop-alerts"))).toContain(
+    "Cupo de Claude agotado. Las nuevas rutinas esperan hasta",
+  );
+
   // 5. CSS uses muted neutral surface (--inset) and muted text (--muted).
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
   expect(css).toMatch(
@@ -23221,6 +23256,25 @@ test("overview renders skip hidden #deploys rebuilds and opening #releases rende
   expect(deploysRebuildCount).toBe(3);
   expect(deploys.children).toHaveLength(12);
   expect(deploys.children[0].getAttribute("aria-label")).toContain("Falló");
+});
+
+test("dashboard links use the snapshot owner and repository aliases", () => {
+  const { panel } = setup();
+  const data = {
+    ...panel.snapshot("test"),
+    githubOwner: "demo-owner",
+    repoSlugs: { "old-name": "new-name" },
+  };
+  expect(dashboardPage(data, "nonce")).toContain("<strong>demo-owner</strong>");
+  const script = uiText("panel.js");
+  const links = new Function(
+    "data",
+    script.slice(script.indexOf("const githubRepo ="), script.indexOf("function externalLink")) +
+      "; return { githubBase, githubPath };",
+  )(data);
+  expect(links.githubBase("old-name")).toBe("https://github.com/demo-owner/new-name");
+  expect(links.githubPath("another")).toBe("demo-owner/another");
+  expect(() => dashboardPage({ ...data, githubOwner: "<unsafe>" }, "nonce")).toThrow();
 });
 
 test("classic scripts read only declared dashboard snapshot fields", () => {
