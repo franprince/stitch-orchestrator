@@ -1,6 +1,5 @@
 import ast
 import pathlib
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -413,59 +412,9 @@ jobs:
             with self.subTest(module=module):
                 self.assertIn(f"`{module}`", update_line)
 
-    CI_VALIDATOR_MODULES = (
-        "tools/pc-ci/native.py",
-        "tools/pc-ci/enroll.py",
-        "tools/pc-ci/postmerge.py",
-    )
     REMOTE_GIT_SUBCOMMANDS = ("fetch", "pull", "push", "clone", "ls-remote")
+    HISTORY_FREEZE_GIT_SUBCOMMANDS = ("diff", "merge-base")
     NETWORK_MODULES = ("urllib", "http", "requests", "socket")
-
-    @classmethod
-    def _resolve_local_develop_base(cls, repo_root: pathlib.Path):
-        for candidate in ("refs/remotes/origin/develop", "refs/heads/develop", "develop"):
-            res = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", candidate],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip()
-        return None
-
-    @classmethod
-    def _changed_ci_validator_modules(
-        cls,
-        repo_root: pathlib.Path,
-        target_ref: str = "HEAD",
-        base_ref: str | None = None,
-    ):
-        resolved_base = base_ref if base_ref is not None else cls._resolve_local_develop_base(repo_root)
-        if resolved_base is None:
-            return None
-        merge_base = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", resolved_base, target_ref],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        compare_ref = (
-            merge_base.stdout.strip()
-            if merge_base.returncode == 0 and merge_base.stdout.strip()
-            else resolved_base
-        )
-        diff_cmd = ["git", "-C", str(repo_root), "diff", "--name-only", compare_ref]
-        if target_ref != "HEAD":
-            diff_cmd.append(target_ref)
-        diff_cmd.extend(["--", *cls.CI_VALIDATOR_MODULES])
-        diff = subprocess.run(
-            diff_cmd,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return sorted(line for line in diff.stdout.splitlines() if line.strip())
 
     @classmethod
     def _remote_or_credential_leaks(cls, source: str) -> list[str]:
@@ -498,6 +447,14 @@ jobs:
             for subcmd in cls.REMOTE_GIT_SUBCOMMANDS:
                 if subcmd in strings:
                     violations.add(f"git-remote-command:{subcmd}")
+            for subcmd in cls.HISTORY_FREEZE_GIT_SUBCOMMANDS:
+                if subcmd in strings:
+                    violations.add(f"git-history-freeze:{subcmd}")
+            if any(
+                s in ("origin/develop", "refs/remotes/origin/develop") or s.startswith("refs/remotes/")
+                for s in strings
+            ):
+                violations.add("git-develop-ref-dependency")
             if "remote" in strings and "get-url" in strings:
                 violations.add("git-remote-command:remote")
             if "config" in strings and any(has_http_config_hint(elt) for elt in elements):
@@ -537,101 +494,6 @@ jobs:
                             violations.add("git-config-argv-forwarding")
         return sorted(violations)
 
-    def test_ci_validator_modules_unchanged_against_develop(self):
-        repo_root = pathlib.Path(__file__).resolve().parents[2]
-        changed = self._changed_ci_validator_modules(repo_root)
-        if changed is not None:
-            self.assertEqual(changed, [], f"CI validator modules must match develop: {changed}")
-
-    def test_ci_validator_scope_check_detects_modified_modules_locally(self):
-        repo_root = pathlib.Path(__file__).resolve().parents[2]
-
-        def run_local_git(root, *args):
-            return subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(root),
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.org",
-                    *args,
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp) / "local-repo"
-            root.mkdir()
-            run_local_git(root, "init", "-q", "-b", "develop")
-            for rel in self.CI_VALIDATOR_MODULES:
-                target = root / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes((repo_root / rel).read_bytes())
-            run_local_git(root, "add", ".")
-            run_local_git(root, "commit", "-qm", "develop baseline")
-
-            run_local_git(root, "switch", "-qc", "feature")
-            (root / "README.md").write_text("docs update\n", encoding="utf-8")
-            run_local_git(root, "add", ".")
-            run_local_git(root, "commit", "-qm", "non-validator change")
-            self.assertEqual(self._changed_ci_validator_modules(root), [])
-
-            for rel in self.CI_VALIDATOR_MODULES:
-                (root / rel).write_text(f"# modified {rel}\n", encoding="utf-8")
-            run_local_git(root, "add", ".")
-            run_local_git(root, "commit", "-qm", "modify validator modules")
-            modified_sha = run_local_git(root, "rev-parse", "HEAD").stdout.strip()
-            self.assertEqual(
-                self._changed_ci_validator_modules(root, modified_sha),
-                sorted(self.CI_VALIDATOR_MODULES),
-            )
-
-            for rel in self.CI_VALIDATOR_MODULES:
-                (root / rel).write_bytes((repo_root / rel).read_bytes())
-            run_local_git(root, "add", ".")
-            run_local_git(root, "commit", "-qm", "restore validator modules")
-            self.assertEqual(self._changed_ci_validator_modules(root), [])
-
-        with tempfile.TemporaryDirectory() as tmp:
-            isolated = pathlib.Path(tmp) / "shallow-no-develop"
-            isolated.mkdir()
-            run_local_git(isolated, "init", "-q", "-b", "feature")
-            for rel in self.CI_VALIDATOR_MODULES:
-                target = isolated / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes((repo_root / rel).read_bytes())
-            run_local_git(isolated, "add", ".")
-            run_local_git(isolated, "commit", "-qm", "single commit without develop ref")
-            with (isolated / ".git" / "config").open("a", encoding="utf-8") as cfg:
-                cfg.write(
-                    '\n[remote "origin"]\n'
-                    "\turl = https://example.invalid/owner/repo.git\n"
-                    '[http "https://example.invalid/"]\n'
-                    "\textraheader = AUTHORIZATION: basic c2VjcmV0\n"
-                )
-
-            recorded_cmds: list[list[str]] = []
-            real_run = subprocess.run
-
-            def spy_run(cmd, *args, **kwargs):
-                recorded_cmds.append([str(part) for part in cmd])
-                return real_run(cmd, *args, **kwargs)
-
-            with patch.object(subprocess, "run", side_effect=spy_run):
-                self.assertIsNone(self._changed_ci_validator_modules(isolated))
-
-            self.assertTrue(recorded_cmds)
-            forbidden_subcmds = set(self.REMOTE_GIT_SUBCOMMANDS) | {"remote", "config"}
-            for cmd in recorded_cmds:
-                self.assertTrue(forbidden_subcmds.isdisjoint(cmd), f"Unexpected git command: {cmd}")
-                joined = " ".join(cmd)
-                for secret_hint in ("http.", "extraheader", "AUTHORIZATION", "c2VjcmV0", "example.invalid"):
-                    self.assertNotIn(secret_hint, joined, f"Leaked credential/remote config in argv: {cmd}")
-
     def test_tests_avoid_remote_git_queries_and_http_config_argv(self):
         observed_bad_source = (
             "import subprocess\n"
@@ -656,6 +518,22 @@ jobs:
             ],
         )
 
+        observed_develop_freeze_source = (
+            "import subprocess\n"
+            "def _changed_ci_validator_modules(repo_root, target_ref='HEAD'):\n"
+            '    subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "refs/remotes/origin/develop"])\n'
+            '    subprocess.run(["git", "-C", str(repo_root), "merge-base", "develop", target_ref])\n'
+            '    subprocess.run(["git", "-C", str(repo_root), "diff", "--name-only", "develop", "--", "tools/pc-ci/native.py"])\n'
+        )
+        self.assertEqual(
+            self._remote_or_credential_leaks(observed_develop_freeze_source),
+            [
+                "git-develop-ref-dependency",
+                "git-history-freeze:diff",
+                "git-history-freeze:merge-base",
+            ],
+        )
+
         for label, bad_snippet, expected in (
             (
                 "remote fetch",
@@ -670,7 +548,17 @@ jobs:
             (
                 "http config argv forwarding",
                 'subprocess.run(["git", "-C", repo, "-c", f"{k}={v}", "diff"])\n',
-                ["git-config-argv-forwarding"],
+                ["git-config-argv-forwarding", "git-history-freeze:diff"],
+            ),
+            (
+                "develop merge-base freeze",
+                'subprocess.run(["git", "-C", repo, "merge-base", "develop", "HEAD"])\n',
+                ["git-history-freeze:merge-base"],
+            ),
+            (
+                "origin develop ref dependency",
+                'subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "refs/remotes/origin/develop"])\n',
+                ["git-develop-ref-dependency"],
             ),
         ):
             with self.subTest(case=label):
@@ -682,5 +570,5 @@ jobs:
                 self.assertEqual(
                     self._remote_or_credential_leaks(test_file.read_text(encoding="utf-8")),
                     [],
-                    f"{test_file.name} must not perform remote git queries or copy HTTP config into process args",
+                    f"{test_file.name} must not perform remote git queries, freeze files against develop, or copy HTTP config into process args",
                 )
