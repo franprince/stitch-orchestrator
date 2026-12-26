@@ -334,3 +334,35 @@ test("refresh records rate_limited without polling when githubRetryAt is active"
     else process.env.GITHUB_TOKEN = prevToken;
   }
 });
+
+test("refresh only classifies 404 as branch_missing when the branch lookup itself fails", async () => {
+  const checks = new PostMergeChecks((repo) => async (path) => {
+    if (repo === "branch-404") throw new GitHubError(404, "GET", path);
+    if (repo === "develop-and-main-404") throw new GitHubError(404, "GET", path);
+    if (repo === "runs-404") {
+      if (path === "branches/main") return { commit: { sha } };
+      throw new GitHubError(404, "GET", path);
+    }
+    if (repo === "jobs-404") {
+      if (path === "branches/main") return { commit: { sha } };
+      if (path === native) return runs(run(repo, 61, "main"));
+      throw new GitHubError(404, "GET", path);
+    }
+    if (repo === "fallback-runs-404") {
+      if (path === "branches/develop") throw new GitHubError(404, "GET", path);
+      if (path === "branches/main") return { commit: { sha } };
+      throw new GitHubError(404, "GET", path);
+    }
+    throw Error("unexpected repo " + repo);
+  });
+
+  const repos = ["branch-404", "develop-and-main-404", "runs-404", "jobs-404", "fallback-runs-404"];
+  await checks.refresh(repos, ["branch-404", "runs-404", "jobs-404"]);
+  const snap = checks.snapshot(repos);
+
+  expect(snap["branch-404"].error?.code).toBe("branch_missing");
+  expect(snap["develop-and-main-404"].error?.code).toBe("branch_missing");
+  expect(snap["runs-404"].error?.code).toBe("upstream_error");
+  expect(snap["jobs-404"].error?.code).toBe("upstream_error");
+  expect(snap["fallback-runs-404"].error?.code).toBe("upstream_error");
+});

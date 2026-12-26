@@ -59,6 +59,11 @@ class IncompleteEvidenceError extends Error {
     super("Incomplete post-merge evidence");
   }
 }
+class BranchMissingError extends Error {
+  constructor() {
+    super("Post-merge branch not found");
+  }
+}
 const positive = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 function requireEvidence(ok: unknown): asserts ok {
   if (!ok) throw new IncompleteEvidenceError();
@@ -72,7 +77,7 @@ function classifyError(error: unknown): PostMergeErrorCode {
     (error instanceof Error && error.message === "Missing GITHUB_TOKEN")
   )
     return "unauthorized";
-  if (error instanceof GitHubError && error.status === 404) return "branch_missing";
+  if (error instanceof BranchMissingError) return "branch_missing";
   if (error instanceof IncompleteEvidenceError) return "incomplete_evidence";
   return "upstream_error";
 }
@@ -234,8 +239,10 @@ export async function readPostMerge(repo: string, branch: Branch, api: API): Pro
   try {
     tip = await api("branches/" + branch);
   } catch (error) {
-    if (branch === "develop" && error instanceof GitHubError && error.status === 404)
-      return readPostMerge(repo, "main", api);
+    if (error instanceof GitHubError && error.status === 404) {
+      if (branch === "develop") return readPostMerge(repo, "main", api);
+      throw new BranchMissingError();
+    }
     throw error;
   }
   const { commit } = tip;
