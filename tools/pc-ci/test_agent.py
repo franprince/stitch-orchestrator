@@ -8,6 +8,8 @@ import agent as a
 
 class Fallback(unittest.TestCase):
     def setUp(self):
+        self._saved_managed = set(a.MANAGED)
+        self._saved_native = set(a.NATIVE)
         repo = {"full_name": "franprince/asaichi-coffee", "private": True}
         self.q = dict(repo=repo["full_name"], pr=9, head="abc", base="def",
                       workflow=".github/workflows/checks.yml", run=23, attempt=1,
@@ -28,6 +30,19 @@ class Fallback(unittest.TestCase):
                      "/actions/runs/23/attempts/1/jobs?per_page=100": dict(jobs=[self.job], total_count=1),
                      "/check-runs/50/annotations": self.notes,
                      "/actions/runs/24/jobs?per_page=100": dict(jobs=[self.queued])}
+
+    def tearDown(self):
+        actual_managed = set(a.MANAGED)
+        actual_native = set(a.NATIVE)
+        a.MANAGED.clear()
+        a.MANAGED.update(self._saved_managed)
+        a.NATIVE.clear()
+        a.NATIVE.update(self._saved_native)
+        self.assertEqual(
+            (actual_managed, actual_native),
+            (self._saved_managed, self._saved_native),
+            "test leaked global a.MANAGED / a.NATIVE state",
+        )
 
     def get(self, path):
         if path.startswith("/actions/runs?"):
@@ -188,6 +203,923 @@ assert not agent.production_step({})
                 obj[field]=value
                 self.assertIsNone(a.decide(self.q,self.get))
                 obj[field]=original
+
+    def test_process_prewrite_freshness_rejects_mutated_pr_and_revoked_eligibility(self):
+        import pathlib
+        import tempfile
+        from unittest.mock import patch
+
+        writes = []
+        pr_calls = 0
+        mutate_pr = True
+
+        def request(repo, path, data=None, method="GET"):
+            nonlocal pr_calls
+            if method != "GET":
+                writes.append((method, path))
+                return {}
+            if path == "/pulls/9":
+                pr_calls += 1
+                if mutate_pr and pr_calls >= 2:
+                    mutated = dict(self.pr, head=dict(self.pr["head"], sha="mutated"))
+                    return mutated
+                return self.pr
+            if path.startswith("/contents/"):
+                return {"content": a.base64.b64encode(b"format('stitch-pc-{0}', github.run_id)")}
+            if path.startswith("/labels?"):
+                return [{"name": a.LABEL}]
+            return self.get(path)
+
+        with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
+            a, "api", request
+        ), patch.object(a, "queue", lambda: [self.q]):
+            self.assertFalse(a.process(self.q))
+            self.assertEqual(writes, [])
+            self.assertFalse((pathlib.Path(d) / "dispatched" / "23-1").exists())
+
+        # Revoked queue eligibility also blocks writes.
+        pr_calls = 0
+        mutate_pr = False
+        with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
+            a, "api", request
+        ), patch.object(a, "queue", lambda: []):
+            self.assertFalse(a.process(self.q))
+            self.assertEqual(writes, [])
+
+    def test_poll_and_managed_pr_call_count_budgets(self):
+        import pathlib
+        import tempfile
+        from unittest.mock import patch
+        import enroll
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            # 1. Idle poll: 1 SSH snapshot call, 0 gh api subprocesses.
+            ssh_calls = []
+
+            def idle_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                return {"projects": [], "fallback": [], "requests": [], "loopChecks": []}
+
+            class StopLoop(BaseException):
+                pass
+
+            with patch.object(a, "queue", idle_queue), patch.object(
+                a.time, "sleep", side_effect=StopLoop()
+            ), patch.object(a.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+                with self.assertRaises(StopLoop):
+                    a.main()
+            self.assertEqual(ssh_calls, [dict(managed=False, snapshot=True)])
+
+            # 2. Active standard managed PR tick: 1 main() snapshot call + develop process() checks.
+            repo_name = "franprince/managed-demo"
+            base_sha, head_sha = "b" * 40, "a" * 40
+            repo_info = {"full_name": repo_name, "private": True}
+            pr = dict(
+                number=7, auto_merge=None, state="open", draft=False, merged=False, mergeable=True,
+                requested_reviewers=[], requested_teams=[],
+                head=dict(repo=repo_info, sha=head_sha, ref="stitch/feat"),
+                base=dict(repo=repo_info, sha=base_sha, ref="develop"),
+                labels=[dict(name="stitch-ci")],
+            )
+            run = dict(
+                id=100, status="completed", conclusion="failure", head_repository=repo_info,
+                event="pull_request", path=enroll.WORKFLOW, run_attempt=1,
+                head_sha=head_sha, head_branch="stitch/feat", pull_requests=[pr],
+                actor=dict(login=a.OWNER),
+            )
+            job = dict(
+                id=200, run_id=100, name=enroll.VERIFY[0], head_sha=head_sha, run_attempt=1,
+                conclusion="failure", runner_id=0, runner_name="", steps=[], labels=["ubuntu-24.04"],
+            )
+            q = dict(
+                repo=repo_name, pr=7, head=head_sha, base=base_sha, branch="stitch/feat",
+                workflow=enroll.WORKFLOW, jobs=enroll.VERIFY, run=100, attempt=1,
+                checkIds=[200], loop=True,
+            )
+            wf_obj = {"sha": "wf-sha", "content": a.base64.b64encode(enroll.TEMPLATE).decode()}
+            api_paths = []
+
+            def fake_api(repo, path="", data=None, method="GET"):
+                api_paths.append((method, path))
+                if method == "POST":
+                    return {}
+                if path == "":
+                    return repo_info
+                if path == "/pulls/7":
+                    return pr
+                if path == "/branches/develop":
+                    return {"commit": {"sha": base_sha}}
+                if path.startswith("/actions/runs?"):
+                    return {"total_count": 1, "workflow_runs": [run]}
+                if path.startswith("/contents/" + enroll.WORKFLOW + "?ref="):
+                    return wf_obj
+                if path == "/actions/runs/100/attempts/1/jobs?per_page=100":
+                    return {"total_count": 1, "jobs": [job]}
+                if path == "/check-runs/200/annotations":
+                    return [{"annotation_level": "failure", "message": a.BILLING}]
+                if path == "/labels?per_page=100":
+                    return [{"name": a.LABEL}]
+                raise AssertionError("unexpected path: " + path)
+
+            ssh_calls.clear()
+
+            def active_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if not managed and not snapshot:
+                    return [q]
+                return {
+                    "projects": [repo_name],
+                    "fallback": [repo_name],
+                    "requests": [q],
+                    "loopChecks": [],
+                }
+
+            with tempfile.TemporaryDirectory() as d, patch.object(a, "HOME", pathlib.Path(d)), patch.object(
+                a, "queue", active_queue
+            ), patch.object(a, "api", fake_api), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()), patch.object(
+                a.subprocess, "run", side_effect=AssertionError("unexpected subprocess")
+            ):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=False, snapshot=False),
+                    dict(managed=True, snapshot=False),
+                ],
+            )
+            self.assertIn(("POST", "/issues/7/labels"), api_paths)
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+    def test_legacy_worker_list_snapshot_falls_back_to_managed_and_preserves_state(self):
+        import pathlib
+        from unittest.mock import patch
+
+        managed_repo = "franprince/managed-demo"
+        native_repo = "franprince/native-demo"
+        prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
+        loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
+        queued_req = dict(self.q, repo=managed_repo)
+        ssh_calls = []
+
+        def legacy_queue(managed=False, completion=None, ack=None, snapshot=False):
+            ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+            if managed:
+                return {
+                    "projects": [managed_repo],
+                    "fallback": [managed_repo, native_repo],
+                    "production": prod_release,
+                    "loopChecks": [loop_req],
+                }
+            # Older worker ignores "snapshot" arg and returns the default requests list.
+            return [queued_req]
+
+        class StopLoop(BaseException):
+            pass
+
+        prod_calls = []
+        loop_calls = []
+        proc_calls = []
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            with patch.object(a, "queue", legacy_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: prod_calls.append(rel) or "waiting"
+            ), patch.object(
+                a, "process_loop", side_effect=lambda chk: loop_calls.append(chk) or True
+            ), patch.object(
+                a, "process", side_effect=lambda req: proc_calls.append(req) or True
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(a.MANAGED, {managed_repo})
+            self.assertEqual(a.NATIVE, {managed_repo, native_repo})
+            self.assertEqual(prod_calls, [prod_release])
+            self.assertEqual(loop_calls, [loop_req])
+            self.assertEqual(proc_calls, [queued_req])
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True), dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=True), dict(managed=True, snapshot=False),
+                ],
+            )
+
+            # Non-dict managed response fails closed rather than silently emptying projects.
+            with patch.object(a, "queue", lambda managed=False, snapshot=False: []):
+                with self.assertRaises(ValueError):
+                    a._read_snapshot()
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+    def test_main_refreshes_snapshot_after_production_or_loop_before_requests(self):
+        from unittest.mock import patch
+
+        managed_repo = "franprince/managed-demo"
+        prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
+        loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
+        arrived_req = dict(self.q, repo=managed_repo, pr=99, run=777)
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            # 1. Request arrives during production work: must be processed before postmerge and skip setup.
+            events = []
+            ssh_calls = []
+            requests = []
+
+            def prod_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                return {
+                    "projects": [managed_repo],
+                    "fallback": [managed_repo],
+                    "production": prod_release,
+                    "loopChecks": [],
+                    "requests": list(requests),
+                }
+
+            def fake_production(rel):
+                events.append("production")
+                requests.append(arrived_req)
+                return "vm"
+
+            with patch.object(a, "queue", prod_queue), patch.object(
+                a, "production_step", side_effect=fake_production
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["production", ("process", 99), "postmerge"])
+            self.assertEqual(
+                ssh_calls,
+                [dict(managed=False, snapshot=True), dict(managed=False, snapshot=True)],
+            )
+
+            # 2. Request arrives during a failing production VM run: still refreshed and processed first.
+            events.clear()
+            ssh_calls.clear()
+            requests.clear()
+
+            def failing_production(rel):
+                events.append("production_error")
+                requests.append(arrived_req)
+                raise RuntimeError("vm timeout")
+
+            with patch.object(a, "queue", prod_queue), patch.object(
+                a, "production_step", side_effect=failing_production
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["production_error", ("process", 99), "postmerge"])
+            self.assertEqual(len(ssh_calls), 2)
+
+            # 3. Request arrives while a Loop check does work: refreshed before requests.
+            events.clear()
+            ssh_calls.clear()
+            requests.clear()
+
+            def loop_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                return {
+                    "projects": [managed_repo],
+                    "fallback": [managed_repo],
+                    "production": None,
+                    "loopChecks": [loop_req],
+                    "requests": list(requests),
+                }
+
+            def fake_loop(chk):
+                events.append("loop")
+                requests.append(arrived_req)
+                return True
+
+            with patch.object(a, "queue", loop_queue), patch.object(
+                a, "process_loop", side_effect=fake_loop
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["loop", ("process", 99), "postmerge"])
+            self.assertEqual(len(ssh_calls), 2)
+
+            # 4. Request arrives during a failing Loop check: still refreshed and processed first.
+            events.clear()
+            ssh_calls.clear()
+            requests.clear()
+
+            def failing_loop(chk):
+                events.append("loop_error")
+                requests.append(arrived_req)
+                raise RuntimeError("loop api timeout")
+
+            with patch.object(a, "queue", loop_queue), patch.object(
+                a, "process_loop", side_effect=failing_loop
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["loop_error", ("process", 99), "postmerge"])
+            self.assertEqual(len(ssh_calls), 2)
+
+            # 5. Request arrives during a no-op Loop check: snapshot is still refreshed before setup.
+            events.clear()
+            ssh_calls.clear()
+            requests.clear()
+
+            def noop_loop(chk):
+                events.append("loop_noop")
+                requests.append(arrived_req)
+                return False
+
+            with patch.object(a, "queue", loop_queue), patch.object(
+                a, "process_loop", side_effect=noop_loop
+            ), patch.object(
+                a, "process", side_effect=lambda req: events.append(("process", req["pr"])) or True
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(events, ["loop_noop", ("process", 99), "postmerge"])
+            self.assertEqual(
+                ssh_calls,
+                [dict(managed=False, snapshot=True), dict(managed=False, snapshot=True)],
+            )
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+    def test_process_rejects_pr_mutation_during_queue_check_with_zero_vms_and_writes(self):
+        import pathlib
+        import tempfile
+        from unittest.mock import patch
+        import enroll
+
+        for mode in ("vm", "label"):
+            for mutation in ("head_sha", "closed", "draft"):
+                with self.subTest(mode=mode, mutation=mutation):
+                    pr = dict(
+                        self.pr,
+                        head=dict(self.pr["head"]),
+                        base=dict(self.pr["base"]),
+                        labels=[dict(x) for x in self.pr["labels"]],
+                    )
+                    runs = [dict(self.run)]
+                    if mode == "vm":
+                        pr["labels"].append(dict(name=a.LABEL))
+                        runs.append(dict(self.run, id=24, status="queued", actor=dict(login=a.OWNER)))
+                    writes = []
+                    vms = []
+                    queue_checked = False
+
+                    def fake_queue(managed=False, completion=None, ack=None, snapshot=False):
+                        nonlocal queue_checked
+                        queue_checked = True
+                        if mutation == "head_sha":
+                            pr["head"] = dict(pr["head"], sha="mutated")
+                        elif mutation == "closed":
+                            pr["state"] = "closed"
+                        elif mutation == "draft":
+                            pr["draft"] = True
+                        if snapshot or managed:
+                            return {"projects": [], "fallback": [], "requests": [self.q], "loopChecks": []}
+                        return [self.q]
+
+                    def fake_api(repo, path="", data=None, method="GET"):
+                        if method != "GET":
+                            writes.append((method, path))
+                            return {}
+                        if path == "/pulls/9":
+                            return pr
+                        if path.startswith("/actions/runs?"):
+                            return dict(workflow_runs=runs, total_count=len(runs))
+                        if path.startswith("/contents/"):
+                            return {"content": a.base64.b64encode(b"format('stitch-pc-{0}', github.run_id)")}
+                        if path.startswith("/labels?"):
+                            return [{"name": a.LABEL}]
+                        return self.get(path)
+
+                    with tempfile.TemporaryDirectory() as d, patch.object(
+                        a, "HOME", pathlib.Path(d)
+                    ), patch.object(a, "queue", fake_queue), patch.object(
+                        a, "api", fake_api
+                    ), patch.object(
+                        a, "run_vm", side_effect=lambda repo, target: vms.append((repo, target))
+                    ):
+                        self.assertFalse(a.process(self.q))
+                        self.assertTrue(queue_checked)
+                        self.assertEqual(vms, [])
+                        self.assertEqual(writes, [])
+                        self.assertFalse((pathlib.Path(d) / "dispatched" / "23-1").exists())
+
+        # Also verify a hold label added to a managed PR during the queue check blocks VM and writes.
+        repo_name = "franprince/managed-hold"
+        base_sha, head_sha = "b" * 40, "a" * 40
+        repo_info = {"full_name": repo_name, "private": True}
+        saved_managed = set(a.MANAGED)
+        try:
+            a.MANAGED.add(repo_name)
+            for mode in ("vm", "label"):
+                with self.subTest(mode=mode, mutation="hold"):
+                    pr = dict(
+                        number=12, auto_merge=None, state="open", draft=False, merged=False, mergeable=True,
+                        requested_reviewers=[], requested_teams=[],
+                        head=dict(repo=repo_info, sha=head_sha, ref="stitch/feat"),
+                        base=dict(repo=repo_info, sha=base_sha, ref="develop"),
+                        labels=[dict(name="stitch-ci")],
+                    )
+                    run = dict(
+                        id=300, status="completed", conclusion="failure", head_repository=repo_info,
+                        event="pull_request", path=enroll.WORKFLOW, run_attempt=1,
+                        head_sha=head_sha, head_branch="stitch/feat", pull_requests=[pr],
+                        actor=dict(login=a.OWNER),
+                    )
+                    runs = [run]
+                    if mode == "vm":
+                        pr["labels"].append(dict(name=a.LABEL))
+                        runs.append(dict(run, id=301, status="queued", actor=dict(login=a.OWNER)))
+                    job = dict(
+                        id=400, run_id=300, name=enroll.VERIFY[0], head_sha=head_sha, run_attempt=1,
+                        conclusion="failure", runner_id=0, runner_name="", steps=[], labels=["ubuntu-24.04"],
+                    )
+                    queued_job = dict(
+                        name=enroll.VERIFY[0], run_id=301, run_attempt=1,
+                        head_sha=head_sha, status="queued", labels=["stitch-pc-301"],
+                    )
+                    q = dict(
+                        repo=repo_name, pr=12, head=head_sha, base=base_sha, branch="stitch/feat",
+                        workflow=enroll.WORKFLOW, jobs=enroll.VERIFY, run=300, attempt=1,
+                        checkIds=[400], loop=True,
+                    )
+                    wf_obj = {"sha": "wf-sha", "content": a.base64.b64encode(enroll.TEMPLATE).decode()}
+                    writes = []
+                    vms = []
+                    queue_checked = False
+
+                    def managed_queue(managed=False, completion=None, ack=None, snapshot=False):
+                        nonlocal queue_checked
+                        queue_checked = True
+                        if not any(lbl["name"] == "hold" for lbl in pr["labels"]):
+                            pr["labels"] = pr["labels"] + [dict(name="hold")]
+                        if snapshot or managed:
+                            return {"projects": [repo_name], "fallback": [], "requests": [q], "loopChecks": []}
+                        return [q]
+
+                    def managed_api(repo, path="", data=None, method="GET"):
+                        if method != "GET":
+                            writes.append((method, path))
+                            return {}
+                        if path == "":
+                            return repo_info
+                        if path == "/pulls/12":
+                            return pr
+                        if path == "/branches/develop":
+                            return {"commit": {"sha": base_sha}}
+                        if path.startswith("/actions/runs?"):
+                            return {"total_count": len(runs), "workflow_runs": runs}
+                        if path.startswith("/contents/" + enroll.WORKFLOW + "?ref="):
+                            return wf_obj
+                        if path == "/actions/runs/300/attempts/1/jobs?per_page=100":
+                            return {"total_count": 1, "jobs": [job]}
+                        if path == "/actions/runs/301/jobs?per_page=100":
+                            return {"total_count": 1, "jobs": [queued_job]}
+                        if path == "/check-runs/400/annotations":
+                            return [{"annotation_level": "failure", "message": a.BILLING}]
+                        if path == "/labels?per_page=100":
+                            return [{"name": a.LABEL}]
+                        raise AssertionError("unexpected path: " + path)
+
+                    with tempfile.TemporaryDirectory() as d, patch.object(
+                        a, "HOME", pathlib.Path(d)
+                    ), patch.object(a, "queue", managed_queue), patch.object(
+                        a, "api", managed_api
+                    ), patch.object(
+                        a, "run_vm", side_effect=lambda repo, target: vms.append((repo, target))
+                    ):
+                        self.assertFalse(a.process(q))
+                        self.assertTrue(queue_checked)
+                        self.assertEqual(vms, [])
+                        self.assertEqual(writes, [])
+                        self.assertFalse((pathlib.Path(d) / "dispatched" / "300-1").exists())
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+
+        with patch.object(a, "queue", lambda: []):
+            with self.assertRaises(TypeError):
+                a._read_snapshot()
+
+    def test_main_falls_back_to_managed_and_separate_requests_on_snapshot_failure(self):
+        import subprocess
+        from unittest.mock import patch
+
+        managed_repo = "franprince/managed-demo"
+        native_repo = "franprince/native-demo"
+        prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
+        loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
+        queued_req = dict(self.q, repo=managed_repo, pr=99, run=777)
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            # 1. Snapshot and separate requests both fail while managed responds:
+            # production and Loop must still execute, with zero request dispatches.
+            events = []
+            ssh_calls = []
+            prod_calls = []
+            loop_calls = []
+            proc_calls = []
+
+            def failing_requests_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if snapshot:
+                    events.append("snapshot_error")
+                    raise subprocess.CalledProcessError(1, ["ssh"])
+                if managed:
+                    events.append("managed")
+                    return {
+                        "projects": [managed_repo],
+                        "fallback": [managed_repo, native_repo],
+                        "production": prod_release,
+                        "loopChecks": [loop_req],
+                    }
+                events.append("requests_error")
+                raise subprocess.CalledProcessError(1, ["ssh"])
+
+            with patch.object(a, "queue", failing_requests_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: (events.append("production"), prod_calls.append(rel), "waiting")[2]
+            ), patch.object(
+                a, "process_loop", side_effect=lambda chk: (events.append("loop"), loop_calls.append(chk), True)[2]
+            ), patch.object(
+                a, "process", side_effect=lambda req: (events.append("process"), proc_calls.append(req), True)[2]
+            ), patch.object(
+                a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+            ), patch.object(
+                a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(a.MANAGED, {managed_repo})
+            self.assertEqual(a.NATIVE, {managed_repo, native_repo})
+            self.assertEqual(prod_calls, [prod_release])
+            self.assertEqual(loop_calls, [loop_req])
+            self.assertEqual(proc_calls, [])
+            self.assertEqual(
+                events,
+                ["snapshot_error", "managed", "production", "loop", "requests_error"],
+            )
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=False),
+                ],
+            )
+
+            # 2. Snapshot fails while managed and separate requests succeed:
+            # production, Loop, and requests all run in order.
+            events.clear()
+            ssh_calls.clear()
+            prod_calls.clear()
+            loop_calls.clear()
+            proc_calls.clear()
+
+            def split_ok_queue(managed=False, completion=None, ack=None, snapshot=False):
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if snapshot:
+                    events.append("snapshot_error")
+                    raise subprocess.CalledProcessError(1, ["ssh"])
+                if managed:
+                    events.append("managed")
+                    return {
+                        "projects": [managed_repo],
+                        "fallback": [managed_repo, native_repo],
+                        "production": prod_release,
+                        "loopChecks": [loop_req],
+                    }
+                events.append("requests")
+                return [queued_req]
+
+            with patch.object(a, "queue", split_ok_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: (events.append("production"), prod_calls.append(rel), "waiting")[2]
+            ), patch.object(
+                a, "process_loop", side_effect=lambda chk: (events.append("loop"), loop_calls.append(chk), True)[2]
+            ), patch.object(
+                a, "process", side_effect=lambda req: (events.append("process"), proc_calls.append(req), True)[2]
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(prod_calls, [prod_release])
+            self.assertEqual(loop_calls, [loop_req])
+            self.assertEqual(proc_calls, [queued_req])
+            self.assertEqual(
+                events,
+                ["snapshot_error", "managed", "production", "loop", "requests", "process"],
+            )
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=False),
+                ],
+            )
+
+            # 3. Non-dict managed fallback response fails closed with zero dispatches.
+            events.clear()
+            prod_calls.clear()
+            loop_calls.clear()
+            proc_calls.clear()
+
+            def bad_managed_queue(managed=False, completion=None, ack=None, snapshot=False):
+                if snapshot:
+                    raise subprocess.CalledProcessError(1, ["ssh"])
+                if managed:
+                    return []
+                return [queued_req]
+
+            with patch.object(a, "queue", bad_managed_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: prod_calls.append(rel) or "waiting"
+            ), patch.object(
+                a, "process_loop", side_effect=lambda chk: loop_calls.append(chk) or True
+            ), patch.object(
+                a, "process", side_effect=lambda req: proc_calls.append(req) or True
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(prod_calls, [])
+            self.assertEqual(loop_calls, [])
+            self.assertEqual(proc_calls, [])
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+    def test_readme_documents_main_snapshot_query_and_fallbacks(self):
+        import os
+        import pathlib
+        from unittest.mock import patch
+
+        readme = (pathlib.Path(__file__).resolve().parent / "README.md").read_text(encoding="utf-8")
+        commands = []
+
+        def fake_check_output(cmd, timeout=None):
+            remote = cmd[-1]
+            marker = 'docker exec "$id" '
+            self.assertIn(marker, remote)
+            commands.append(remote.split(marker, 1)[1])
+            if remote.endswith("pc-queue.ts"):
+                return b"[]"
+            return b'{"projects":[],"fallback":[],"requests":[],"loopChecks":[]}'
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            with patch.dict(os.environ, {"STITCH_SSH": "ops@example.test"}, clear=False), patch.object(
+                a.subprocess, "check_output", fake_check_output
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+                main_query = commands[0]
+                a.queue(managed=True)
+                a.queue()
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+        self.assertEqual(
+            commands,
+            [
+                "bun src/pc-queue.ts snapshot",
+                "bun src/pc-queue.ts managed",
+                "bun src/pc-queue.ts",
+            ],
+        )
+        self.assertIn(f"`{main_query}`", readme, f"tools/pc-ci/README.md must document `{main_query}`")
+        self.assertIn("`bun src/pc-queue.ts managed`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts managed`")
+        self.assertIn("`bun src/pc-queue.ts`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts`")
+
+    def test_main_falls_back_to_separate_requests_when_stale_snapshot_refresh_fails(self):
+        import subprocess
+        from unittest.mock import patch
+
+        managed_repo = "franprince/managed-demo"
+        prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
+        loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
+        old_req = dict(self.q, repo=managed_repo, pr=91, run=701)
+        new_req = dict(self.q, repo=managed_repo, pr=99, run=777)
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            # 1. Initial snapshot succeeds, production or Loop runs, post-work snapshot refresh fails:
+            # must query separate queue() and process the new request, not the stale one.
+            for trigger in ("production", "loop"):
+                with self.subTest(trigger=trigger):
+                    events = []
+                    ssh_calls = []
+                    proc_calls = []
+                    snapshot_reads = 0
+
+                    def refresh_fail_queue(managed=False, completion=None, ack=None, snapshot=False):
+                        nonlocal snapshot_reads
+                        ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                        if snapshot:
+                            snapshot_reads += 1
+                            if snapshot_reads == 1:
+                                events.append("snapshot_ok")
+                                return {
+                                    "projects": [managed_repo],
+                                    "fallback": [managed_repo],
+                                    "production": prod_release if trigger == "production" else None,
+                                    "loopChecks": [loop_req] if trigger == "loop" else [],
+                                    "requests": [old_req],
+                                }
+                            events.append("snapshot_refresh_error")
+                            raise subprocess.CalledProcessError(1, ["ssh"])
+                        if managed:
+                            raise AssertionError("unexpected managed fallback after initial snapshot succeeded")
+                        events.append("requests_fallback")
+                        return [new_req]
+
+                    with patch.object(a, "queue", refresh_fail_queue), patch.object(
+                        a, "production_step", side_effect=lambda rel: (events.append("production"), "vm")[1]
+                    ), patch.object(
+                        a, "process_loop", side_effect=lambda chk: (events.append("loop"), True)[1]
+                    ), patch.object(
+                        a, "process", side_effect=lambda req: (events.append(("process", req["pr"])), proc_calls.append(req), True)[2]
+                    ), patch.object(
+                        a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+                    ), patch.object(
+                        a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+                    ), patch.object(
+                        a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+                    ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                        with self.assertRaises(StopLoop):
+                            a.main()
+
+                    self.assertEqual(proc_calls, [new_req])
+                    self.assertEqual(
+                        events,
+                        ["snapshot_ok", trigger, "snapshot_refresh_error", "requests_fallback", ("process", 99), "postmerge"],
+                    )
+                    self.assertEqual(
+                        ssh_calls,
+                        [
+                            dict(managed=False, snapshot=True),
+                            dict(managed=False, snapshot=True),
+                            dict(managed=False, snapshot=False),
+                        ],
+                    )
+
+            # 2. If both the stale snapshot refresh and separate queue() fail, fail closed
+            # without replaying the stale request from the initial snapshot.
+            events = []
+            ssh_calls = []
+            proc_calls = []
+            snapshot_reads = 0
+
+            def both_fail_queue(managed=False, completion=None, ack=None, snapshot=False):
+                nonlocal snapshot_reads
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if snapshot:
+                    snapshot_reads += 1
+                    if snapshot_reads == 1:
+                        events.append("snapshot_ok")
+                        return {
+                            "projects": [managed_repo],
+                            "fallback": [managed_repo],
+                            "production": prod_release,
+                            "loopChecks": [],
+                            "requests": [old_req],
+                        }
+                    events.append("snapshot_refresh_error")
+                    raise subprocess.CalledProcessError(1, ["ssh"])
+                events.append("requests_error")
+                raise subprocess.CalledProcessError(1, ["ssh"])
+
+            with patch.object(a, "queue", both_fail_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: (events.append("production"), "vm")[1]
+            ), patch.object(
+                a, "process", side_effect=lambda req: (events.append(("process", req["pr"])), proc_calls.append(req), True)[2]
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(proc_calls, [])
+            self.assertEqual(
+                events,
+                ["snapshot_ok", "production", "snapshot_refresh_error", "requests_error"],
+            )
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=False, snapshot=True),
+                    dict(managed=False, snapshot=False),
+                ],
+            )
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+    def test_pc_ci_python_files_have_clean_whitespace_and_eof(self):
+        import pathlib
+
+        pc_ci_dir = pathlib.Path(__file__).resolve().parent
+        for path in (pc_ci_dir / "agent.py", pc_ci_dir / "test_agent.py"):
+            source = path.read_text(encoding="utf-8")
+            trailing_ws = [i for i, line in enumerate(source.splitlines(), 1) if line != line.rstrip(" \t")]
+            self.assertTrue(source.endswith("\n"), f"{path.name} must end with a single newline")
+            self.assertFalse(source.endswith("\n\n"), f"{path.name} must not have trailing blank lines at EOF")
+            self.assertEqual(trailing_ws, [], f"{path.name} must not have trailing whitespace on lines {trailing_ws}")
 
     def test_rejected_label_lists_and_short_circuit_annotation_reads(self):
         job = dict(self.job, labels=["ubuntu-24.04"])

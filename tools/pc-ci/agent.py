@@ -108,7 +108,7 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False, completion=None, ack=None):
+def queue(managed=False, completion=None, ack=None, snapshot=False):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
@@ -122,6 +122,8 @@ def queue(managed=False, completion=None, ack=None):
         if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (merge, head)) or type(run) is not int or run <= 0:
             raise ValueError("Invalid production result")
         remote += "production-pc.ts %s %s %d" % completion
+    elif snapshot:
+        remote += "pc-queue.ts snapshot"
     else:
         remote += "pc-queue.ts managed" if managed else "pc-queue.ts"
     if not host:
@@ -131,6 +133,18 @@ def queue(managed=False, completion=None, ack=None):
          "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion else 25)
     if not completion and ack is None:
         return json.loads(output)
+
+
+def _read_snapshot():
+    data = queue(snapshot=True)
+    if isinstance(data, list):
+        managed = queue(managed=True)
+        if not isinstance(managed, dict):
+            raise ValueError("Invalid managed queue response")
+        return dict(managed, requests=data)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid queue snapshot")
+    return data
 
 
 def projects(result=None, key="projects"):
@@ -513,16 +527,35 @@ def main():
     while True:
         delay = 60
         try:
-            directory = queue(managed=True)
-            names = projects(directory)
-            MANAGED.clear()
-            MANAGED.update(names)
-            NATIVE.clear()
-            NATIVE.update(projects(directory, "fallback"))
+            def apply_directory(snap):
+                managed_names = projects(snap)
+                MANAGED.clear()
+                MANAGED.update(managed_names)
+                NATIVE.clear()
+                NATIVE.update(projects(snap, "fallback"))
+                return snap, managed_names
+
+            def refresh():
+                snap = _read_snapshot()
+                if not isinstance(snap.get("requests"), list):
+                    raise ValueError("Invalid queue snapshot")
+                return apply_directory(snap)
+
+            pending = None
+            try:
+                directory, names = refresh()
+                pending = directory["requests"]
+            except Exception:
+                directory = queue(managed=True)
+                if not isinstance(directory, dict):
+                    raise ValueError("Invalid managed queue response")
+                directory, names = apply_directory(directory)
             release = directory.get("production")
+            stale = False
             if release and next_check.get("production", 0) <= time.monotonic():
                 # Bound repeated checks for a real failure. Keep other queues moving.
                 next_check["production"] = time.monotonic() + 900
+                stale = True
                 try:
                     result = production_step(release)
                     print("Asaichi production", release["pr"], result, flush=True)
@@ -531,13 +564,24 @@ def main():
                 except Exception as exc:
                     print("Production verification deferred", type(exc).__name__, flush=True)
             for check in directory.get("loopChecks", []):
+                stale = True
                 try:
                     if process_loop(check):
                         print("Loop CI", check["repo"], check["pr"], flush=True)
                         delay = 8
                 except Exception as exc:
                     print("Loop verification deferred", type(exc).__name__, flush=True)
-            for q in queue():
+            if pending is None:
+                pending = queue()
+            elif stale:
+                try:
+                    directory, names = refresh()
+                    pending = directory["requests"]
+                except Exception:
+                    pending = queue()
+            if not isinstance(pending, list):
+                raise ValueError("Invalid requests queue response")
+            for q in pending:
                 try:
                     if process(q):
                         print("Processed", q["repo"], q["pr"], q["run"], flush=True)
