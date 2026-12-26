@@ -9,6 +9,7 @@ import {
   matchesCandidateDigest,
   matchesCandidateTitle,
   type Release,
+  reconcile,
   releaseBranch,
   releaseTitle,
 } from "./release-recovery";
@@ -91,11 +92,11 @@ test("read retries and timeout are pinned at enqueue and survive restarts", asyn
   const tick = (minutes: number) => make().tick([repo], new Date(start + minutes * minute));
   await tick(0);
   await tick(1);
-  expect(calls).toBe(1);
+  expect(calls).toBe(2);
   expect(r.list()[0]).toMatchObject({ failures: 1, retryAt: start + 2 * minute });
   await tick(2);
   await tick(5);
-  expect(calls).toBe(2);
+  expect(calls).toBe(4);
   expect(r.list()[0].retryAt).toBe(start + 6 * minute);
   await tick(6);
   expect(r.list()[0]).toMatchObject({ state: "blocked", reason: { code: "retry_exhausted" } });
@@ -596,4 +597,192 @@ test("releaseTitle, matchesCandidateTitle and matchesCandidateDigest validate ti
   expect(
     matchesCandidateDigest(resumedRelease, { ...candidate, body: 123 }, bodyDigest),
   ).toBeFalse();
+});
+
+test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run independent reads concurrently", async () => {
+  const measure = (handler: API, delayMs = 8) => {
+    let active = 0;
+    let peak = 0;
+    const api: API = async (path, method, body) => {
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await Bun.sleep(delayMs);
+        return await handler(path, method, body);
+      } finally {
+        active--;
+      }
+    };
+    return { api, peak: () => peak };
+  };
+
+  // 1. refresh() runs independent checks in parallel within configured concurrency bound
+  {
+    const s = fixture();
+    await s.tick(0);
+    s.control.head = dev;
+    const m = measure(s.api);
+    const runner = new Releases(s.db, () => m.api, 3);
+    await runner.tick([repo], new Date(start + 2 * minute));
+    expect(m.peak()).toBe(3);
+    expect(s.latest()).toMatchObject({ state: "checking", sha: synced, refreshed: 1 });
+  }
+
+  // 2. checking -> merging runs entry reads and post-gate guards concurrently
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    const m = measure(s.api);
+    const runner = new Releases(s.db, () => m.api, 4);
+    await runner.tick([repo], new Date(start + 4 * minute));
+    expect(m.peak()).toBe(4);
+    expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
+  }
+
+  // 3. reconcile() runs independent branch + openReleases lookups concurrently for op="pull"
+  {
+    const s = fixture();
+    await s.tick(0);
+    const x: Release = {
+      repo,
+      version: "original",
+      state: "creating",
+      start,
+      main,
+      dev: before,
+      sha: before,
+      write: { op: "pull", at: start, body: digest(s.pr.body) },
+    };
+    const m = measure(s.api);
+    expect(await reconcile(x, m.api, 4)).toBe("checking");
+    expect(m.peak()).toBe(4);
+    expect(x.pr).toBe(353);
+  }
+
+  // 4. multi-repo maintainRepos() checks repos concurrently within configured bound
+  {
+    const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
+    const fixtures = Object.fromEntries(repos.map((r) => [r, fixture(r)]));
+    const db = new Queue().db;
+    const r = new Releases(db, (name) => fixtures[name].api, 2);
+    for (const name of repos) {
+      r.enqueue(name, "original", new Date(start));
+      await r.tick([name], new Date(start));
+      const latest = r.list().find((item) => item.repo === name)!;
+      r.save(latest, "skipped", "verified", { code: "prepared" });
+      fixtures[name].control.head = dev;
+      expect(await r.maintain(name, new Date(start + minute))).toBeFalse();
+    }
+    const activeRepos = new Map<string, number>();
+    let peakRepos = 0;
+    let peakCalls = 0;
+    let activeCalls = 0;
+    r.client = (name) =>
+      r.controls.guard(name, async (path, method, body) => {
+        activeCalls++;
+        peakCalls = Math.max(peakCalls, activeCalls);
+        activeRepos.set(name, (activeRepos.get(name) ?? 0) + 1);
+        peakRepos = Math.max(peakRepos, activeRepos.size);
+        try {
+          await Bun.sleep(10);
+          return await fixtures[name].api(path, method, body);
+        } finally {
+          activeCalls--;
+          const left = (activeRepos.get(name) ?? 1) - 1;
+          if (left <= 0) activeRepos.delete(name);
+          else activeRepos.set(name, left);
+        }
+      });
+    const enqueued: string[] = [];
+    await r.maintainRepos(repos, {
+      now: new Date(start + 17 * minute),
+      concurrency: 2,
+      onEnqueued: (name) => enqueued.push(name),
+    });
+    expect(peakRepos).toBe(2);
+    expect(peakCalls).toBeGreaterThan(2);
+    expect(enqueued.sort()).toEqual([...repos].sort());
+  }
+});
+
+test("refresh and checking->merging preserve exact guard priority when multiple parallel checks fail", async () => {
+  // refresh(): develop_changed > open_release > ci_disabled > review_requested > candidate_changed
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.forward = false;
+    s.control.extra = true;
+    s.control.requested = true;
+    s.pr.body += " edited";
+    await s.tick(2);
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "develop_changed" } });
+  }
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.extra = true;
+    s.control.requested = true;
+    s.pr.body += " edited";
+    await s.tick(2);
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "open_release" } });
+  }
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.requested = true;
+    s.pr.body += " edited";
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path.startsWith("actions/workflows/")) return { state: "disabled_manually" };
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 2 * minute));
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "ci_disabled" } });
+  }
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.requested = true;
+    s.pr.body += " edited";
+    await s.tick(2);
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "review_requested" } });
+  }
+
+  // checking -> merging: review_requested > branches_moved > candidate_changed
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    s.control.requested = true;
+    let pullCalls = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "pulls/353") {
+        pullCalls++;
+        if (pullCalls >= 2) return { ...s.pr, mergeable: false };
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "review_requested" } });
+  }
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    let pullCalls = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "pulls/353") {
+        pullCalls++;
+        if (pullCalls >= 2) return { ...s.pr, mergeable: false };
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
+  }
 });

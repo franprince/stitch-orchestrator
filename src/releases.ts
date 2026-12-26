@@ -8,7 +8,7 @@ import {
   missingJobs,
   workflows,
 } from "./ci";
-import { mapWithConcurrency } from "./concurrency";
+import { mapWithConcurrency, runWithConcurrency } from "./concurrency";
 import { type API, changesRequested, GitHubError, github, githubRetryAt } from "./github";
 import { pcWait } from "./pc-ci";
 import { builtins, fullName, type Repo } from "./queue";
@@ -86,13 +86,30 @@ function findSuccessfulRun(runs: any[], file: string | undefined) {
 async function branchesMoved(
   api: API,
   expected: ReadonlyArray<readonly [string, string | undefined]>,
+  concurrency = defaultConcurrency,
 ) {
-  for (const [name, sha] of expected) {
-    if ((await api("branches/" + name)).commit.sha !== sha) return true;
-  }
-  return false;
+  let moved = false;
+  await mapWithConcurrency(
+    expected,
+    concurrency,
+    async ([name, sha]) => {
+      if ((await api("branches/" + name)).commit.sha !== sha) moved = true;
+    },
+    () => moved,
+  );
+  return moved;
 }
 const defaultConcurrency = 4;
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+const settle = <T>(fn: () => Promise<T>): Promise<Settled<T>> =>
+  fn().then(
+    (value) => ({ ok: true as const, value }),
+    (error) => ({ ok: false as const, error }),
+  );
+const unwrap = <T>(result: Settled<T>): T => {
+  if (!result.ok) throw result.error;
+  return result.value;
+};
 
 export async function gate(x: Release, api: API): Promise<GateResult> {
   if (!x.pr) return { state: "blocked" };
@@ -110,9 +127,19 @@ export async function gate(x: Release, api: API): Promise<GateResult> {
     api,
   );
 }
-export async function monitor(x: Release, api: API): Promise<MonitorResult> {
+export async function monitor(
+  x: Release,
+  api: API,
+  concurrency = defaultConcurrency,
+): Promise<MonitorResult> {
   const merged = x.merge!;
-  const list = await api("actions/runs?event=push&head_sha=" + merged + "&per_page=100");
+  const [list, tipResult] =
+    x.repo === "nihongo-renshuu"
+      ? await runWithConcurrency(concurrency, [
+          () => api("actions/runs?event=push&head_sha=" + merged + "&per_page=100"),
+          () => settle(() => api("commits/main")),
+        ])
+      : [await api("actions/runs?event=push&head_sha=" + merged + "&per_page=100"), undefined];
   const runs = list.workflow_runs.filter(
     (r: any) => r.head_sha === merged && r.event === "push" && r.head_branch === "main",
   );
@@ -162,7 +189,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     return { state: "done", runUrl };
   }
   if (x.repo !== "nihongo-renshuu") return { state: "monitoring" };
-  const tip = await api("commits/main");
+  const tip = unwrap(tipResult!);
   if (
     tip.sha !== merged &&
     !(
@@ -177,17 +204,22 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     };
     return monitorReasonResult("blocked", reason);
   }
-  const statuses = await api("commits/" + tip.sha + "/status");
-  const vercel = statuses.statuses.find((s: any) => s.context === "Vercel");
-  const vercelFailure = vercelFailureResult("status", vercel);
-  if (vercelFailure) return vercelFailure;
   const releaseRun = runs.find(
     (r: any) => r.path === ".github/workflows/release.yml" && r.conclusion === "success",
   );
-  if (!["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file)))
-    return { state: "monitoring" };
+  const workflowsGreen = ["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file));
+  const [statuses, deploymentsResult] = workflowsGreen
+    ? await runWithConcurrency(concurrency, [
+        () => api("commits/" + tip.sha + "/status"),
+        () => settle(() => api("deployments?environment=Production&sha=" + tip.sha)),
+      ])
+    : [await api("commits/" + tip.sha + "/status"), undefined];
+  const vercel = statuses.statuses.find((s: any) => s.context === "Vercel");
+  const vercelFailure = vercelFailureResult("status", vercel);
+  if (vercelFailure) return vercelFailure;
+  if (!workflowsGreen) return { state: "monitoring" };
   const runUrl = actionsRunUrl(x.repo, releaseRun);
-  const deployments = await api("deployments?environment=Production&sha=" + tip.sha);
+  const deployments = unwrap(deploymentsResult!);
   const prod = deployments.find((d: any) => d.sha === tip.sha && d.environment === "Production");
   if (!prod) return { state: "monitoring", runUrl };
   const [latest] = await api("deployments/" + prod.id + "/statuses");
@@ -457,41 +489,43 @@ export class Releases {
     this.save(x, "checking");
   }
   private async refresh(x: Release, api: API, dev: string, now: number) {
-    if (
-      !validSha(dev) ||
-      !validSha(x.dev) ||
-      !validSha(x.sha) ||
-      !validSha(x.main) ||
-      !x.pr ||
-      !(await forward(api, x.dev, dev))
-    )
+    if (!validSha(dev) || !validSha(x.dev) || !validSha(x.sha) || !validSha(x.main) || !x.pr)
       return this.stop(x, "develop_changed");
-    const open = await openReleases(api, x.repo);
-    if (open.length !== 1 || open[0].number !== x.pr) return this.stop(x, "open_release");
-    if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
-      return this.stop(x, "ci_disabled");
-    if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
-    const old = await this.renderReleaseNotes(x, api);
     const branch = releaseBranch(x);
-    // A fast-forward can reuse a SHA previously checked on this PR. Require
-    // a run newer than any already present on that prospective head.
-    const previous = await latestRun(
-      { repo: x.repo, pr: x.pr, base: "main", branch, sha: dev },
-      api,
+    const [isForward, open, workflow, requested, old, previous, p] = await runWithConcurrency(
+      this.concurrency,
+      [
+        () => forward(api, x.dev!, dev),
+        () => openReleases(api, x.repo),
+        () => api("actions/workflows/" + workflows[x.repo]),
+        () => changesRequested(api, x.pr!),
+        () => this.renderReleaseNotes(x, api),
+        // A fast-forward can reuse a SHA previously checked on this PR. Require
+        // a run newer than any already present on that prospective head.
+        () => latestRun({ repo: x.repo, pr: x.pr, base: "main", branch, sha: dev }, api),
+        () => api("pulls/" + x.pr),
+      ],
     );
+    if (!isForward) return this.stop(x, "develop_changed");
+    if (open.length !== 1 || open[0].number !== x.pr) return this.stop(x, "open_release");
+    if (workflow?.state !== "active") return this.stop(x, "ci_disabled");
+    if (requested) return this.stop(x, "review_requested");
     if (
       previous === "blocked" ||
       (previous && (!Number.isSafeInteger(previous.id) || previous.id < 1))
     )
       return this.stop(x, "release_ci");
-    const p = await api("pulls/" + x.pr);
     if (!matchesCandidateTitle(x, p) || p.body !== old) return this.stop(x, "candidate_changed");
     if (
-      await branchesMoved(api, [
-        ["main", x.main],
-        ["develop", dev],
-        [branch, x.sha],
-      ])
+      await branchesMoved(
+        api,
+        [
+          ["main", x.main],
+          ["develop", dev],
+          [branch, x.sha],
+        ],
+        this.concurrency,
+      )
     )
       return this.stop(x, "branches_moved");
     if (this.controls.stopped(x.repo)) return;
@@ -574,29 +608,37 @@ export class Releases {
       repo = fullName(x.repo);
     if (x.write) {
       if (now < x.write.at + 60000) return;
-      const next = await reconcile(x, api);
+      const next = await reconcile(x, api, this.concurrency);
       if (!next) return this.stop(x, "write_unconfirmed");
       return this.save(x, next);
     }
     let first: unknown;
     if (x.state === "queued") {
-      const dev = (await api("branches/develop")).commit.sha,
-        main = (await api("branches/main")).commit.sha;
+      const [devRes, mainRes] = await runWithConcurrency(this.concurrency, [
+        () => api("branches/develop"),
+        () => api("branches/main"),
+      ]);
+      const dev = devRes.commit.sha,
+        main = mainRes.commit.sha;
       const diff = await api(comparison(main, dev));
       if (!Number.isSafeInteger(diff.ahead_by) || diff.ahead_by < 0)
         throw Error("Invalid release comparison");
       if (!diff.behind_by) first = diff;
       if (diff.ahead_by === 0) return this.save(x, "skipped", "No changes", { code: "no_changes" });
-      const open = await openReleases(api, x.repo);
+      if (x.onlyPR) {
+        const open = await openReleases(api, x.repo);
+        if (open.length) return this.resumeOpen(x, api, open, main);
+        return this.stop(x, "candidate_changed");
+      }
+      const [open, workflowResult, refsResult] = await runWithConcurrency(this.concurrency, [
+        () => openReleases(api, x.repo),
+        () => settle(() => api("actions/workflows/" + workflows[x.repo])),
+        () => settle(() => api("git/matching-refs/heads/" + branch)),
+      ]);
       if (open.length) return this.resumeOpen(x, api, open, main);
-      if (x.onlyPR) return this.stop(x, "candidate_changed");
-      if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
+      if (unwrap(workflowResult)?.state !== "active")
         return this.save(x, "blocked", "CI disabled", { code: "ci_disabled" });
-      if (
-        (await api("git/matching-refs/heads/" + branch)).some(
-          (r: any) => r.ref === "refs/heads/" + branch,
-        )
-      )
+      if (unwrap(refsResult).some((r: any) => r.ref === "refs/heads/" + branch))
         return this.save(x, "blocked", "Existing branch", {
           code: "existing_branch",
         });
@@ -618,11 +660,15 @@ export class Releases {
       x.resumeCreation = diff.behind_by ? "sync" : "pull";
     } else if (x.state === "creating" && x.resumeCreation) {
       if (
-        await branchesMoved(api, [
-          ["develop", x.dev],
-          ["main", x.main],
-          [branch, x.sha],
-        ])
+        await branchesMoved(
+          api,
+          [
+            ["develop", x.dev],
+            ["main", x.main],
+            [branch, x.sha],
+          ],
+          this.concurrency,
+        )
       )
         return this.save(x, "blocked", "Branches moved during pause", {
           code: "branches_moved_during_pause",
@@ -660,19 +706,25 @@ export class Releases {
       if (this.controls.stopped(x.repo)) return;
       const body = this.formatReleaseNotes(x, notes);
       // Do not publish a description for a branch that moved during collection.
+      // Another release may have opened while this process was stopped.
+      const [mainBranch, devBranch, releaseRef, others] = await runWithConcurrency(
+        this.concurrency,
+        [
+          () => api("branches/main"),
+          () => api("branches/develop"),
+          () => api("branches/" + branch),
+          () => openReleases(api, x.repo),
+        ],
+      );
       if (
-        await branchesMoved(api, [
-          ["main", main],
-          ["develop", dev],
-          [branch, x.sha],
-        ])
+        mainBranch.commit.sha !== main ||
+        devBranch.commit.sha !== dev ||
+        releaseRef.commit.sha !== x.sha
       )
         return this.save(x, "blocked", "Branches moved while preparing notes", {
           code: "branches_moved_preparing_notes",
         });
       if (this.controls.stopped(x.repo)) return;
-      // Another release may have opened while this process was stopped.
-      const others = await openReleases(api, x.repo);
       if (others.length) {
         x.blocker = others[0].number;
         return this.stop(x, "open_release");
@@ -697,7 +749,7 @@ export class Releases {
         code: "creation_interrupted",
       });
     if (x.state === "monitoring") {
-      const res = await monitor(x, api);
+      const res = await monitor(x, api, this.concurrency);
       if (res.runUrl) x.ciUrl = res.runUrl;
       if (res.state !== "monitoring") {
         const reason: ReleaseReason = res.reason ?? {
@@ -722,7 +774,13 @@ export class Releases {
         code: "release_ci",
         params: { state: "blocked" },
       });
-    const p = await api("pulls/" + x.pr);
+    const [p, devResult] =
+      x.state !== "merging" && !x.notesFrom
+        ? await runWithConcurrency(this.concurrency, [
+            () => api("pulls/" + x.pr),
+            () => settle(() => api("branches/develop")),
+          ])
+        : [await api("pulls/" + x.pr), undefined];
     if (
       (p.number !== undefined && p.number !== x.pr) ||
       p.head.repo?.full_name !== repo ||
@@ -746,7 +804,7 @@ export class Releases {
       return this.stop(x, "candidate_changed");
     if (x.notesFrom) return this.updateNotes(x, api, now);
     if (p.number === x.pr) {
-      const dev = (await api("branches/develop")).commit.sha;
+      const dev = unwrap(devResult!).commit.sha;
       if (dev !== x.dev) return this.refresh(x, api, dev, now);
     }
     const verdict = await gate(x, api);
@@ -781,30 +839,28 @@ export class Releases {
         },
       });
     if (verdict.state !== "green" || p.mergeable !== true || p.mergeable_state !== "clean") return;
-    if (await changesRequested(api, x.pr!))
+    const checkFinalPull = Boolean((x.refreshed || x.sourceVersion || x.pc) && !x.onlyPR);
+    const [requested, mainBranch, devBranch, latest] = await runWithConcurrency(this.concurrency, [
+      () => changesRequested(api, x.pr!),
+      () => api("branches/main"),
+      () => api("branches/develop"),
+      () => (checkFinalPull ? api("pulls/" + x.pr) : Promise.resolve(undefined)),
+    ]);
+    if (requested)
       return this.save(x, "blocked", "Review requested", {
         code: "review_requested",
       });
-    if (
-      await branchesMoved(api, [
-        ["main", x.main],
-        ["develop", x.dev],
-      ])
-    )
+    if (mainBranch.commit.sha !== x.main || devBranch.commit.sha !== x.dev)
       return this.save(x, "blocked", "Branches moved", {
         code: "branches_moved",
       });
     if (x.onlyPR)
       return this.save(x, "skipped", "CI verificado sin publicar.", { code: "prepared" });
-    if (x.refreshed || x.sourceVersion || x.pc) {
-      const latest = await api("pulls/" + x.pr);
-      if (
-        !openCandidate(x, latest) ||
-        latest.mergeable !== true ||
-        latest.mergeable_state !== "clean"
-      )
-        return this.stop(x, "candidate_changed");
-    }
+    if (
+      checkFinalPull &&
+      (!openCandidate(x, latest) || latest.mergeable !== true || latest.mergeable_state !== "clean")
+    )
+      return this.stop(x, "candidate_changed");
     if (this.controls.stopped(x.repo)) return;
     x.write = { op: "merge", at: now };
     this.save(x, "merging");
@@ -859,8 +915,11 @@ export class Releases {
       return false;
     }
     if (+now - seen.since < 15 * 60000) return false;
-    const p = await api("pulls/" + prior.pr);
-    if (!openCandidate(prior, p) || (await changesRequested(api, prior.pr))) return false;
+    const [p, requested] = await runWithConcurrency(this.concurrency, [
+      () => api("pulls/" + prior.pr),
+      () => changesRequested(api, prior.pr!),
+    ]);
+    if (!openCandidate(prior, p) || requested) return false;
     const current = this.listRecentPerRepo([repo], 1)[0];
     if (
       JSON.stringify(current) !== JSON.stringify(prior) ||
@@ -868,6 +927,34 @@ export class Releases {
     )
       return false;
     return this.enqueue(repo, "maintain-" + prior.pr + "-" + sha, now, prior.pr);
+  }
+  async maintainRepos(
+    repos: readonly Repo[],
+    options?: {
+      now?: Date;
+      concurrency?: number;
+      shouldStop?: () => boolean;
+      shouldSkip?: (repo: Repo) => boolean;
+      onEnqueued?: (repo: Repo) => void;
+      onError?: (repo: Repo, error: unknown) => void;
+    },
+  ) {
+    const uniqueRepos = [...new Set(repos)];
+    const now = options?.now ?? new Date();
+    const concurrency = options?.concurrency ?? this.concurrency;
+    await mapWithConcurrency(
+      uniqueRepos,
+      concurrency,
+      async (r) => {
+        if (options?.shouldStop?.() || options?.shouldSkip?.(r)) return;
+        try {
+          if (await this.maintain(r, now)) options?.onEnqueued?.(r);
+        } catch (error) {
+          options?.onError?.(r, error);
+        }
+      },
+      options?.shouldStop,
+    );
   }
   async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
     const uniqueRepos = [...new Set(repos)];

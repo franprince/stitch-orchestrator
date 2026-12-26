@@ -218,20 +218,15 @@ if (cmd === "refresh-release") {
           console.warn("PR maintenance deferred", r);
         }
       }
-      for (const r of releaseRepos) {
-        if (lifecycle.isStopping) return;
-        try {
-          if (
-            stopped(r) ||
-            worker.projectCIWait(r) ||
-            worker.findActive().some((b) => b.repo === r)
-          )
-            continue;
-          if (await releases.maintain(r)) panel.wake();
-        } catch {
-          console.warn("Release maintenance deferred", r);
-        }
-      }
+      await releases.maintainRepos(releaseRepos, {
+        shouldStop: () => lifecycle.isStopping,
+        shouldSkip: (r) =>
+          stopped(r) ||
+          Boolean(worker.projectCIWait(r)) ||
+          worker.findActive().some((b) => b.repo === r),
+        onEnqueued: () => panel.wake(),
+        onError: (r) => console.warn("Release maintenance deferred", r),
+      });
     },
   });
   const resolvedWorkspace = (repo: string) =>

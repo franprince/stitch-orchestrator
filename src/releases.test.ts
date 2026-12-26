@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { failingJobs } from "./ci";
+import { type API, GitHubError } from "./github";
 import { Queue } from "./queue";
 import { gate, monitor, nightly, Releases } from "./releases";
 
@@ -570,8 +571,8 @@ test("releases persist structured reason codes and parameters for timeouts, CI, 
   });
 });
 
-test("resume and pre-PR transitions check branches sequentially in exact order and short-circuit", async () => {
-  // 1. Resume checks develop -> main -> release/<version>, then pre-PR checks main -> develop -> release/<version>.
+test("resume and pre-PR transitions check branches in bounded parallel waves and short-circuit at concurrency 1", async () => {
+  // 1. Resume checks develop, main, release/<version>, then pre-PR checks main, develop, release/<version>.
   const reads: string[] = [];
   const db = new Queue().db;
   const scheduler = new Releases(db, () => async (path, method) => {
@@ -605,14 +606,18 @@ test("resume and pre-PR transitions check branches sequentially in exact order a
   ]);
   expect(scheduler.list()[0].state).toBe("checking");
 
-  // 2. Resume short-circuits when develop moves without querying main or release branch.
+  // 2. Resume short-circuits when develop moves at concurrency 1, and blocks identically at default concurrency.
   const resumeShortCircuitReads: string[] = [];
-  const resumeScheduler = new Releases(new Queue().db, () => async (path, method) => {
-    if (method) throw Error("unexpected write");
-    if (path.startsWith("branches/")) resumeShortCircuitReads.push(path);
-    if (path === "branches/develop") return { commit: { sha: "e".repeat(40) } };
-    return { commit: { sha: path === "branches/main" ? base : dev } };
-  });
+  const resumeScheduler = new Releases(
+    new Queue().db,
+    () => async (path, method) => {
+      if (method) throw Error("unexpected write");
+      if (path.startsWith("branches/")) resumeShortCircuitReads.push(path);
+      if (path === "branches/develop") return { commit: { sha: "e".repeat(40) } };
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    },
+    1,
+  );
   resumeScheduler.enqueue(repo, x.version, date);
   resumeScheduler.save(
     {
@@ -632,7 +637,7 @@ test("resume and pre-PR transitions check branches sequentially in exact order a
     message: "Branches moved during pause",
   });
 
-  // 3. Pre-PR check short-circuits when main moves without querying develop or release branch.
+  // 3. Pre-PR check blocks when main moves without creating the PR.
   const prePrReads: string[] = [];
   let createdRef = false;
   const prePrScheduler = new Releases(new Queue().db, () => async (path, method) => {
@@ -651,7 +656,11 @@ test("resume and pre-PR transitions check branches sequentially in exact order a
     return [];
   });
   await prePrScheduler.tick([repo], date);
-  expect(prePrReads).toEqual(["branches/main"]);
+  expect(prePrReads).toEqual([
+    "branches/main",
+    "branches/develop",
+    "branches/release/" + x.version,
+  ]);
   expect(prePrScheduler.list()[0]).toMatchObject({
     state: "blocked",
     message: "Branches moved while preparing notes",
@@ -662,11 +671,15 @@ test("tick runs distinct repositories concurrently up to the configured bound", 
   const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
   const makeDelayedClient = (
     delays: Record<string, number>,
-    tracker: { active: number; peak: number; perRepo: Record<string, number> },
+    tracker: {
+      activeRepos: Map<string, number>;
+      peak: number;
+      perRepo: Record<string, number>;
+    },
   ) => {
     return (r: string) => async (path: string) => {
-      tracker.active++;
-      tracker.peak = Math.max(tracker.peak, tracker.active);
+      tracker.activeRepos.set(r, (tracker.activeRepos.get(r) ?? 0) + 1);
+      tracker.peak = Math.max(tracker.peak, tracker.activeRepos.size);
       tracker.perRepo[r] = (tracker.perRepo[r] ?? 0) + 1;
       try {
         await Bun.sleep(delays[r] ?? 15);
@@ -678,13 +691,19 @@ test("tick runs distinct repositories concurrently up to the configured bound", 
         if (path === "pulls") return { number: 77 };
         return [];
       } finally {
-        tracker.active--;
+        const remaining = (tracker.activeRepos.get(r) ?? 1) - 1;
+        if (remaining <= 0) tracker.activeRepos.delete(r);
+        else tracker.activeRepos.set(r, remaining);
       }
     };
   };
 
   // Default concurrency (4): all 4 repos overlap and finish near slowest single repo
-  const parallelTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const parallelTracker = {
+    activeRepos: new Map<string, number>(),
+    peak: 0,
+    perRepo: {} as Record<string, number>,
+  };
   const delays = {
     "nihongo-renshuu": 20,
     "asaichi-coffee": 15,
@@ -697,7 +716,11 @@ test("tick runs distinct repositories concurrently up to the configured bound", 
   const parallelMs = performance.now() - startParallel;
 
   // Serial baseline (concurrency = 1) for direct comparison
-  const serialTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const serialTracker = {
+    activeRepos: new Map<string, number>(),
+    peak: 0,
+    perRepo: {} as Record<string, number>,
+  };
   const serial = new Releases(new Queue().db, makeDelayedClient(delays, serialTracker), 1);
   const startSerial = performance.now();
   await serial.tick(repos, date);
@@ -715,7 +738,11 @@ test("tick runs distinct repositories concurrently up to the configured bound", 
   ]);
 
   // Explicit bound override (concurrency = 2): never exceeds 2 concurrent repos
-  const boundedTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const boundedTracker = {
+    activeRepos: new Map<string, number>(),
+    peak: 0,
+    perRepo: {} as Record<string, number>,
+  };
   const bounded = new Releases(new Queue().db, makeDelayedClient(delays, boundedTracker), 2);
   await bounded.tick(repos, date);
   expect(boundedTracker.peak).toBe(2);
@@ -762,20 +789,30 @@ test("a rejected GitHub call or active pause on one repository never blocks sibl
 });
 test("two active releases for the same repository never step concurrently in one tick", async () => {
   const db = new Queue().db;
-  let active = 0;
-  let peak = 0;
+  const events: string[] = [];
   const scheduler = new Releases(db, () => async (path: string) => {
-    active++;
-    peak = Math.max(peak, active);
+    events.push("start:" + path);
     try {
       await Bun.sleep(15);
       if (path.startsWith("branches/")) return { commit: { sha: base } };
       if (path.startsWith("compare/")) return { ahead_by: 0 };
       return [];
     } finally {
-      active--;
+      events.push("end:" + path);
     }
   });
+  let activeSteps = 0;
+  let peakSteps = 0;
+  const originalStep = scheduler.step.bind(scheduler);
+  scheduler.step = async (item, now) => {
+    activeSteps++;
+    peakSteps = Math.max(peakSteps, activeSteps);
+    try {
+      return await originalStep(item, now);
+    } finally {
+      activeSteps--;
+    }
+  };
   db.run("INSERT INTO releases VALUES(?,?,?)", [
     repo,
     "v1",
@@ -788,7 +825,14 @@ test("two active releases for the same repository never step concurrently in one
   ]);
 
   await scheduler.tick([repo], new Date(+date - 600000));
-  expect(peak).toBe(1);
+  expect(peakSteps).toBe(1);
+  // First release finishes its compare call before the second release starts its branch wave
+  const firstCompareEnd = events.indexOf(
+    "end:compare/" + base + "..." + base + "?per_page=100&page=1",
+  );
+  const secondBranchStart = events.indexOf("start:branches/develop", firstCompareEnd);
+  expect(firstCompareEnd).toBeGreaterThan(-1);
+  expect(secondBranchStart).toBeGreaterThan(firstCompareEnd);
   expect(scheduler.list().map((item) => item.state)).toEqual(["skipped", "skipped"]);
 });
 test("loadHistory warms multiple repositories concurrently while keeping per-repo order and honoring pauses", async () => {
@@ -1337,4 +1381,199 @@ test("failingJobs and monitor honor custom conclusions, missing run ids and API 
     },
     runUrl: undefined,
   });
+});
+
+function trackConcurrency(handler: API, delayMs = 8) {
+  let active = 0;
+  let maxConcurrency = 0;
+  const api: API = async (path, method, body) => {
+    active++;
+    maxConcurrency = Math.max(maxConcurrency, active);
+    try {
+      await Bun.sleep(delayMs);
+      return await handler(path, method, body);
+    } finally {
+      active--;
+    }
+  };
+  return { api, maxConcurrency: () => maxConcurrency };
+}
+
+test("parallel verification waves run independent reads concurrently within configured bounds", async () => {
+  // 1. branchesMoved() during resume checks all 3 branches concurrently
+  const branchTracker = trackConcurrency(async (path) => {
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path === "pulls") return { number: 15 };
+    return [];
+  });
+  const resumeBound = new Releases(new Queue().db, () => branchTracker.api, 2);
+  resumeBound.enqueue(repo, x.version, date);
+  resumeBound.save(
+    { ...x, state: "creating", dev, main: base, sha: dev, resumeCreation: "pull" },
+    "creating",
+  );
+  await resumeBound.tick([repo], date);
+  expect(branchTracker.maxConcurrency()).toBe(2);
+  expect(resumeBound.list()[0].state).toBe("checking");
+
+  // 2. queued creation runs branch reads and pre-write guards concurrently (fails if serial)
+  const queuedTracker = trackConcurrency(async (path) => {
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") return { object: { sha: dev } };
+    if (path === "pulls") return { number: 42 };
+    return [];
+  });
+  const queued = new Releases(new Queue().db, () => queuedTracker.api, 4);
+  queued.enqueue(repo, "parallel-queued", date);
+  await queued.tick([repo], date);
+  expect(queuedTracker.maxConcurrency()).toBe(4);
+  expect(queued.list()[0].state).toBe("checking");
+
+  // 3. monitor() for nihongo-renshuu fetches actions/runs + commits/main and status + deployments concurrently
+  const monitorTracker = trackConcurrency(async (path) => {
+    if (path.startsWith("actions/runs?"))
+      return {
+        workflow_runs: ["ci.yml", "release.yml"].map((file, idx) => ({
+          id: 50 + idx,
+          event: "push",
+          head_branch: "main",
+          head_sha: "merged",
+          path: ".github/workflows/" + file,
+          conclusion: "success",
+        })),
+      };
+    if (path === "commits/main")
+      return {
+        sha: "tagged",
+        parents: [{ sha: "merged" }],
+        commit: { message: "chore(release): 1.0" },
+      };
+    if (path === "commits/tagged/status") return { statuses: [] };
+    if (path.startsWith("deployments?"))
+      return [{ sha: "tagged", environment: "Production", id: 5 }];
+    if (path === "deployments/5/statuses")
+      return [{ state: "success", creator: { login: "vercel[bot]" } }];
+    throw Error("unexpected " + path);
+  });
+  expect((await monitor(x, monitorTracker.api, 4)).state).toBe("done");
+  expect(monitorTracker.maxConcurrency()).toBe(2);
+});
+
+test("queued and monitor preserve exact guard priority when multiple parallel checks fail", async () => {
+  // queued: open_release beats ci_disabled and existing_branch
+  const openBeatsAll = new Releases(new Queue().db, () => async (path) => {
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path.startsWith("pulls?"))
+      return [
+        {
+          number: 99,
+          head: { ref: "release/other", repo: { full_name: "franprince/" + repo } },
+        },
+      ];
+    if (path.startsWith("actions/workflows/")) return { state: "disabled_manually" };
+    if (path.startsWith("git/matching-refs/")) return [{ ref: "refs/heads/release/prio-open" }];
+    return [];
+  });
+  openBeatsAll.enqueue(repo, "prio-open", date);
+  await openBeatsAll.tick([repo], date);
+  expect(openBeatsAll.list()[0]).toMatchObject({
+    state: "blocked",
+    reason: { code: "open_release" },
+  });
+
+  // queued: ci_disabled beats existing_branch
+  const ciBeatsBranch = new Releases(new Queue().db, () => async (path) => {
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path.startsWith("actions/workflows/")) return { state: "disabled_manually" };
+    if (path.startsWith("git/matching-refs/")) return [{ ref: "refs/heads/release/prio-ci" }];
+    return [];
+  });
+  ciBeatsBranch.enqueue(repo, "prio-ci", date);
+  await ciBeatsBranch.tick([repo], date);
+  expect(ciBeatsBranch.list()[0]).toMatchObject({
+    state: "blocked",
+    reason: { code: "ci_disabled" },
+  });
+
+  // monitor: workflow failure beats unexpected main commit
+  const wfBeatsCommit = await monitor(x, async (path) => {
+    if (path.startsWith("actions/runs?"))
+      return {
+        workflow_runs: [
+          {
+            id: 77,
+            event: "push",
+            head_branch: "main",
+            head_sha: "merged",
+            path: ".github/workflows/ci.yml",
+            conclusion: "failure",
+          },
+        ],
+      };
+    if (path.includes("/jobs?")) return { jobs: [{ name: "Verify", conclusion: "failure" }] };
+    if (path === "commits/main")
+      return { sha: "unexpected", parents: [{ sha: "other" }], commit: { message: "other" } };
+    throw Error(path);
+  });
+  expect(wfBeatsCommit).toMatchObject({
+    state: "failed",
+    reason: { code: "production_workflow_failed" },
+  });
+});
+
+test("parallel wave errors classify 4xx as release_refused and 5xx as retry backoff without unhandled rejections", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // 4xx error in one parallel read -> release_refused
+    const refused = new Releases(new Queue().db, () => async (path) => {
+      await Bun.sleep(5);
+      if (path === "branches/main") throw new GitHubError(403, "GET", path);
+      return { commit: { sha: dev } };
+    });
+    refused.enqueue(repo, "err-4xx", date);
+    await refused.tick([repo], date);
+    expect(refused.list()[0]).toMatchObject({
+      state: "blocked",
+      reason: { code: "release_refused" },
+      lastError: "GitHub HTTP 403",
+    });
+
+    // 5xx error in one parallel read -> retry backoff
+    const transient = new Releases(new Queue().db, () => async (path) => {
+      await Bun.sleep(5);
+      if (path === "git/matching-refs/heads/release/err-5xx")
+        throw new GitHubError(502, "GET", path);
+      if (path.startsWith("branches/"))
+        return { commit: { sha: path === "branches/main" ? base : dev } };
+      if (path.startsWith("compare/")) return range;
+      if (path.startsWith("actions/workflows/")) return { state: "active" };
+      return [];
+    });
+    transient.enqueue(repo, "err-5xx", date);
+    await transient.tick([repo], date);
+    expect(transient.list()[0]).toMatchObject({
+      state: "queued",
+      failures: 1,
+      lastError: "GitHub HTTP 502",
+    });
+    expect(transient.list()[0].retryAt).toBeGreaterThan(date.getTime());
+
+    await Bun.sleep(10);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });
