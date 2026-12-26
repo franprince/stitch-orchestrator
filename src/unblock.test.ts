@@ -623,6 +623,11 @@ function dialogHarness(
     box.setAttribute("role", "status");
     return box;
   };
+  const githubManualPrCallout = (retryAt: number) =>
+    githubRestCallout(
+      retryAt,
+      "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+    );
   const githubRestQueuedNote = (retryAt: number) =>
     el(
       "p",
@@ -658,6 +663,7 @@ function dialogHarness(
     "syncGithubRetryAt",
     "githubRateLimitMessage",
     "githubRestCallout",
+    "githubManualPrCallout",
     "githubRestQueuedNote",
     "refresh",
     `
@@ -688,6 +694,7 @@ function dialogHarness(
     syncGithubRetryAt,
     githubRateLimitMessage,
     githubRestCallout,
+    githubManualPrCallout,
     githubRestQueuedNote,
     () => {
       refreshed++;

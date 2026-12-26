@@ -119,6 +119,12 @@ function githubRestCallout(retryAt, bodyText) {
   box.title = date(retryAt) + " · Buenos Aires";
   return box;
 }
+function githubManualPrCallout(retryAt) {
+  return githubRestCallout(
+    retryAt,
+    "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+  );
+}
 function githubRestQueuedNote(retryAt) {
   return el(
     "p",
@@ -3140,57 +3146,55 @@ function createModalMutation(options = {}) {
     status.replaceChildren(span("spinner"), span("", message));
   }
 
-  function setStale(message, opts = {}) {
+  function applyOutcome(
+    nextState,
+    message,
+    opts,
+    { isLocked, showRefresh, relabelClose, enableSubmit, clearWhenHidden },
+  ) {
     const actions = opts.actions || defaultActions;
     const closeBtn = opts.closeButton || defaultClose;
     const submitBtn = opts.submitButton || defaultSubmit;
-    const keepSubmit = Boolean(opts.keepSubmit);
-    const showRefresh = opts.showRefresh !== false;
-    state = "stale";
-    locked = !keepSubmit;
+    state = nextState;
+    locked = isLocked;
     status.replaceChildren();
     alert.textContent = message;
-    setCloseLabel(closeBtn);
+    if (relabelClose) setCloseLabel(closeBtn);
+    else if (closeBtn) closeBtn.disabled = false;
     if (submitBtn) {
-      if (keepSubmit) {
-        submitBtn.hidden = false;
-      } else {
+      if (locked) {
         submitBtn.disabled = true;
         submitBtn.hidden = true;
+      } else {
+        submitBtn.hidden = false;
+        if (enableSubmit) submitBtn.disabled = false;
       }
     }
     if (locked) onLock?.();
-    if (showRefresh) ensureRefresh(actions, !keepSubmit);
+    if (showRefresh) ensureRefresh(actions, locked);
+    else if (clearWhenHidden) clearRefresh();
+  }
+
+  function setStale(message, opts = {}) {
+    const keepSubmit = Boolean(opts.keepSubmit);
+    applyOutcome("stale", message, opts, {
+      isLocked: !keepSubmit,
+      showRefresh: opts.showRefresh !== false,
+      relabelClose: true,
+      enableSubmit: false,
+      clearWhenHidden: false,
+    });
   }
 
   function setError(message, opts = {}) {
-    const actions = opts.actions || defaultActions;
-    const closeBtn = opts.closeButton || defaultClose;
-    const submitBtn = opts.submitButton || defaultSubmit;
     const recoverable = Boolean(opts.recoverable);
-    const showRefresh = opts.showRefresh ?? !recoverable;
-    state = "error";
-    locked = !recoverable;
-    status.replaceChildren();
-    alert.textContent = message;
-    if (recoverable) {
-      if (closeBtn) closeBtn.disabled = false;
-      if (submitBtn) {
-        submitBtn.hidden = false;
-        submitBtn.disabled = false;
-      }
-      if (showRefresh) ensureRefresh(actions, false);
-      else clearRefresh();
-    } else {
-      setCloseLabel(closeBtn);
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.hidden = true;
-      }
-      onLock?.();
-      if (showRefresh) ensureRefresh(actions, true);
-      else clearRefresh();
-    }
+    applyOutcome("error", message, opts, {
+      isLocked: !recoverable,
+      showRefresh: opts.showRefresh ?? !recoverable,
+      relabelClose: !recoverable,
+      enableSubmit: true,
+      clearWhenHidden: true,
+    });
   }
 
   return {
@@ -3325,6 +3329,52 @@ function mergeAction(r) {
     r,
   );
 }
+function findCachedRowIndex(r) {
+  return data.rows
+    ? data.rows.findIndex((x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha)
+    : -1;
+}
+async function submitPrModalAction({
+  pr,
+  submitButton,
+  cancelButton,
+  mutation,
+  submittingMessage,
+  path,
+  params,
+  requestOptions = {},
+  staleMessage,
+  rateLimitDetail,
+  unknownErrorMessage,
+  onResponse,
+}) {
+  submitButton.disabled = cancelButton.disabled = true;
+  mutation.setSubmitting(submittingMessage);
+  const notifyDetached = createDetachedNotifier(submitButton, pr);
+  try {
+    const res = await postForm(path, params, {
+      staleStatuses: [400, 409],
+      ...requestOptions,
+    });
+    if (res.reloaded) return;
+    if (res.stale) {
+      mutation.setStale(staleMessage);
+      notifyDetached(staleMessage);
+      return;
+    }
+    if (res.data?.result === "rate_limited") {
+      syncGithubRetryAt(res.data.retryAt);
+      const message = githubRateLimitMessage(res.data.retryAt, rateLimitDetail);
+      mutation.setError(message, { recoverable: true });
+      notifyDetached(message);
+      return;
+    }
+    onResponse(res.data, notifyDetached);
+  } catch {
+    mutation.setError(unknownErrorMessage, { recoverable: false, showRefresh: true });
+    notifyDetached(unknownErrorMessage);
+  }
+}
 function confirmMerge(r) {
   const pr = r.repo + " #" + r.num;
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
@@ -3332,8 +3382,6 @@ function confirmMerge(r) {
     "btn primary",
     "Confirmar merge",
     async () => {
-      submit.disabled = cancel.disabled = true;
-      mutation.setSubmitting("Verificando el PR en GitHub…");
       const errors = {
         stale:
           "El PR, el veredicto o los permisos cambiaron. Actualizá el panel antes de continuar.",
@@ -3344,62 +3392,51 @@ function confirmMerge(r) {
         unknown:
           "GitHub no confirmó el resultado. Revisá Integrados tras la próxima sincronización antes de volver a intentarlo.",
       };
-      const notifyDetached = createDetachedNotifier(submit, pr);
-      try {
-        const res = await postForm(
-          "/dashboard/orchestrator-merge",
-          { repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base },
-          { timeoutMs: 60000, staleStatuses: [400, 409] },
-        );
-        if (res.reloaded) return;
-        if (res.stale) {
-          mutation.setStale(errors.stale);
-          notifyDetached(errors.stale);
-          return;
-        }
-        const { result, commit, retryAt } = res.data;
-        if (result !== "merged") {
-          if (result === "rate_limited") {
-            syncGithubRetryAt(retryAt);
-            const message = githubRateLimitMessage(retryAt, "No se envió el merge.");
-            mutation.setError(message, { recoverable: true });
+      await submitPrModalAction({
+        pr,
+        submitButton: submit,
+        cancelButton: cancel,
+        mutation,
+        submittingMessage: "Verificando el PR en GitHub…",
+        path: "/dashboard/orchestrator-merge",
+        params: { repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base },
+        requestOptions: { timeoutMs: 60000 },
+        staleMessage: errors.stale,
+        rateLimitDetail: "No se envió el merge.",
+        unknownErrorMessage: errors.unknown,
+        onResponse: (responseData, notifyDetached) => {
+          const { result, commit } = responseData;
+          if (result !== "merged") {
+            const message = errors[result] || errors.unknown;
+            mutation.setError(
+              message,
+              result === "unavailable"
+                ? { recoverable: true }
+                : { recoverable: false, showRefresh: true },
+            );
             notifyDetached(message);
             return;
           }
-          const message = errors[result] || errors.unknown;
-          if (result === "unavailable") {
-            mutation.setError(message, { recoverable: true });
-          } else {
-            mutation.setError(message, { recoverable: false, showRefresh: true });
-          }
-          notifyDetached(message);
-          return;
-        }
-        if (submit.isConnected) $("detail").close();
-        Object.assign(r, {
-          state: "MERGED",
-          integrated: true,
-          processing: undefined,
-          reviewAction: undefined,
-          canMerge: false,
-          updated: new Date().toISOString(),
-        });
-        if (data.rows) {
-          const idx = data.rows.findIndex(
-            (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
-          );
+          if (submit.isConnected) $("detail").close();
+          Object.assign(r, {
+            state: "MERGED",
+            integrated: true,
+            processing: undefined,
+            reviewAction: undefined,
+            canMerge: false,
+            updated: new Date().toISOString(),
+          });
+          const idx = findCachedRowIndex(r);
           if (idx >= 0) data.rows.splice(idx, 1);
-        }
-        if (typeof data.unmergedTotal === "number" && data.unmergedTotal > 0) data.unmergedTotal--;
-        if (typeof data.rowsTotal === "number" && data.rowsTotal > 0) data.rowsTotal--;
-        if (typeof data.integratedTotal === "number") data.integratedTotal++;
-        display();
-        void refresh();
-        notice(pr + " integrado en develop · " + commit.slice(0, 7));
-      } catch {
-        mutation.setError(errors.unknown, { recoverable: false, showRefresh: true });
-        notifyDetached(errors.unknown);
-      }
+          if (typeof data.unmergedTotal === "number" && data.unmergedTotal > 0)
+            data.unmergedTotal--;
+          if (typeof data.rowsTotal === "number" && data.rowsTotal > 0) data.rowsTotal--;
+          if (typeof data.integratedTotal === "number") data.integratedTotal++;
+          display();
+          void refresh();
+          notice(pr + " integrado en develop · " + commit.slice(0, 7));
+        },
+      });
     },
     icon("merge"),
     "Confirmar merge",
@@ -3419,14 +3456,7 @@ function confirmMerge(r) {
       ["Codex", codexStates[r.codexReview]],
       ["Destino", r.base],
     ),
-    ...(retryAt > 0
-      ? [
-          githubRestCallout(
-            retryAt,
-            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-          ),
-        ]
-      : []),
+    ...(retryAt > 0 ? [githubManualPrCallout(retryAt)] : []),
     el(
       "p",
       "",
@@ -3467,70 +3497,56 @@ function confirmReview(r) {
     "btn primary",
     submit,
     async () => {
-      send.disabled = cancel.disabled = true;
-      mutation.setSubmitting(codex ? "Enviando solicitud a Codex…" : "Encolando revisión…");
-      const notifyDetached = createDetachedNotifier(send, pr);
-      try {
-        const res = await postForm(
-          codex ? "/dashboard/codex-review" : "/dashboard/review",
-          { repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "" },
-          { timeoutMs: codex ? 45000 : 15000, staleStatuses: [400, 409], autoRotateCsrf: false },
-        );
-        if (res.reloaded) return;
-        if (res.stale) {
-          const message =
-            "Cambió el PR, la cola o la configuración. Actualizá el panel para ver el estado actual.";
-          mutation.setStale(message);
-          notifyDetached(message);
-          return;
-        }
-        const { csrf, result, commentId, retryAt } = res.data;
-        if (result === "rate_limited") {
-          syncGithubRetryAt(retryAt);
-          const message = githubRateLimitMessage(retryAt, "No se publicó ningún comentario.");
-          mutation.setError(message, { recoverable: true });
-          notifyDetached(message);
-          return;
-        }
-        if (result === "refused" || result === "unavailable") {
-          const message =
-            result === "refused"
-              ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
-              : "No se pudo verificar el PR en GitHub. No se publicó ningún comentario.";
-          mutation.setError(message, { recoverable: true });
-          notifyDetached(message);
-          return;
-        }
-        updateCsrf(csrf);
-        const nextAction = codex
-          ? { kind: "codex", status: result, commentId, requested: Date.now() }
-          : { status: "queued" };
-        r.reviewAction = nextAction;
-        const cached = data.rows?.find(
-          (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
-        );
-        if (cached) cached.reviewAction = nextAction;
-        if (send.isConnected) $("detail").close();
-        display();
-        void refresh();
-        if (result === "unknown")
-          notice(
-            "Envío sin confirmar para " +
-              pr +
-              ". Revisá el PR en GitHub. Stitch no repetirá el pedido.",
-            true,
-          );
-        else if (codex)
-          notice("Revisión solicitada a Codex para " + pr + ". El merge queda en tus manos.");
-        else
-          notice(
-            "Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.",
-          );
-      } catch {
-        const message = "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.";
-        mutation.setError(message, { recoverable: false, showRefresh: true });
-        notifyDetached(message);
-      }
+      await submitPrModalAction({
+        pr,
+        submitButton: send,
+        cancelButton: cancel,
+        mutation,
+        submittingMessage: codex ? "Enviando solicitud a Codex…" : "Encolando revisión…",
+        path: codex ? "/dashboard/codex-review" : "/dashboard/review",
+        params: { repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "" },
+        requestOptions: { timeoutMs: codex ? 45000 : 15000, autoRotateCsrf: false },
+        staleMessage:
+          "Cambió el PR, la cola o la configuración. Actualizá el panel para ver el estado actual.",
+        rateLimitDetail: "No se publicó ningún comentario.",
+        unknownErrorMessage:
+          "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.",
+        onResponse: (responseData, notifyDetached) => {
+          const { csrf, result, commentId } = responseData;
+          if (result === "refused" || result === "unavailable") {
+            const message =
+              result === "refused"
+                ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
+                : "No se pudo verificar el PR en GitHub. No se publicó ningún comentario.";
+            mutation.setError(message, { recoverable: true });
+            notifyDetached(message);
+            return;
+          }
+          updateCsrf(csrf);
+          const nextAction = codex
+            ? { kind: "codex", status: result, commentId, requested: Date.now() }
+            : { status: "queued" };
+          r.reviewAction = nextAction;
+          const idx = findCachedRowIndex(r);
+          if (idx >= 0) data.rows[idx].reviewAction = nextAction;
+          if (send.isConnected) $("detail").close();
+          display();
+          void refresh();
+          if (result === "unknown")
+            notice(
+              "Envío sin confirmar para " +
+                pr +
+                ". Revisá el PR en GitHub. Stitch no repetirá el pedido.",
+              true,
+            );
+          else if (codex)
+            notice("Revisión solicitada a Codex para " + pr + ". El merge queda en tus manos.");
+          else
+            notice(
+              "Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.",
+            );
+        },
+      });
     },
     icon("play"),
     submit,
@@ -3547,14 +3563,7 @@ function confirmReview(r) {
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
-    ...(retryAt > 0 && codex
-      ? [
-          githubRestCallout(
-            retryAt,
-            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-          ),
-        ]
-      : []),
+    ...(retryAt > 0 && codex ? [githubManualPrCallout(retryAt)] : []),
     ...(r.reviewAction.previous
       ? [
           el(
@@ -3622,9 +3631,8 @@ function retryScopeAction(r, loop = false) {
         const nextEligibility = { status: "waiting", source: "worker", reason: "astra-pending" };
         if (r.eligibility?.status === "excluded" && r.eligibility.reasons?.includes("astra-error"))
           r.eligibility = nextEligibility;
-        const cached = data.rows?.find(
-          (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
-        );
+        const idx = findCachedRowIndex(r);
+        const cached = idx >= 0 ? data.rows[idx] : null;
         if (
           cached?.eligibility?.status === "excluded" &&
           cached.eligibility.reasons?.includes("astra-error")
