@@ -445,21 +445,29 @@ class Managed(unittest.TestCase):
 
     def _bound_fetcher_params(self, call, callee_def, caller_fetchers):
         bound = set()
+        supplied = set()
         positional = list(callee_def.args.posonlyargs) + list(callee_def.args.args)
         for index, arg in enumerate(call.args):
-            if index < len(positional) and self._is_fetcher_expr(arg, caller_fetchers):
-                bound.add(positional[index].arg)
-        known_params = {p.arg for p in positional} | {p.arg for p in callee_def.args.kwonlyargs}
+            if isinstance(arg, ast.Starred):
+                break
+            if index < len(positional):
+                param_name = positional[index].arg
+                supplied.add(param_name)
+                if self._is_fetcher_expr(arg, caller_fetchers):
+                    bound.add(param_name)
+        kw_params = {p.arg for p in callee_def.args.args} | {p.arg for p in callee_def.args.kwonlyargs}
         for kw in call.keywords:
-            if kw.arg in known_params and self._is_fetcher_expr(kw.value, caller_fetchers):
-                bound.add(kw.arg)
+            if kw.arg in kw_params:
+                supplied.add(kw.arg)
+                if self._is_fetcher_expr(kw.value, caller_fetchers):
+                    bound.add(kw.arg)
         defaults = callee_def.args.defaults
         if defaults:
             for param, default in zip(positional[-len(defaults):], defaults):
-                if self._is_fetcher_expr(default, {"api"}):
+                if param.arg not in supplied and self._is_fetcher_expr(default, {"api"}):
                     bound.add(param.arg)
         for param, default in zip(callee_def.args.kwonlyargs, callee_def.args.kw_defaults):
-            if default is not None and self._is_fetcher_expr(default, {"api"}):
+            if param.arg not in supplied and default is not None and self._is_fetcher_expr(default, {"api"}):
                 bound.add(param.arg)
         return bound
 
@@ -575,6 +583,46 @@ class Managed(unittest.TestCase):
               '    return q["repo"]\n'
         )
         self.assertEqual(self._extracted_ci_control_helpers(with_logging_private), {})
+
+        default_api_helper = (
+            '\n\ndef _trace_route(q, fetch=api):\n'
+            '    fetch("/pulls/%d" % q["pr"])\n'
+            '    return q["repo"]\n'
+        )
+        with_positional_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_route(q, print)\n', 1)
+            + default_api_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_positional_override), {})
+
+        with_keyword_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_route(q, fetch=print)\n', 1)
+            + default_api_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_keyword_override), {})
+
+        with_default_api_call = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_route(q)\n', 1)
+            + default_api_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_default_api_call), {"decide": ["_trace_route"]})
+
+        kwonly_default_api_helper = (
+            '\n\ndef _trace_route_kw(q, *, fetch=api):\n'
+            '    fetch("/pulls/%d" % q["pr"])\n'
+            '    return q["repo"]\n'
+        )
+        with_kwonly_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_route_kw(q, fetch=print)\n', 1)
+            + kwonly_default_api_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_kwonly_override), {})
+
+        with_kwonly_default_call = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_route_kw(q)\n', 1)
+            + kwonly_default_api_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(with_kwonly_default_call), {"decide": ["_trace_route_kw"]})
 
         regressed = (
             'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
