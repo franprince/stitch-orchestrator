@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { AstraScope } from "./astra-scope";
 import { inspectSource } from "./candidate";
 import { claimCodex, completeCodex } from "./codex-queue";
+import { sensitivePatch } from "./eligibility";
 import { type API, GitHubError, selectionAPI } from "./github";
 import {
   type Board,
@@ -18,7 +19,8 @@ import { loopCI } from "./loop-ci";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
 import { fingerprint, LoopEffects, routineActivity } from "./loop-effects";
 import { LoopReview } from "./loop-review";
-import { routineReview } from "./loop-routine";
+import { confirmRoutine, routineReview, triggerRoutine } from "./loop-routine";
+import { selectWithRoutine } from "./loop-selection";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
@@ -2480,6 +2482,130 @@ test("context invalidation between insight validation and resumption suppresses 
       )
       .all(repo, "close");
     expect(effects).toEqual([]);
+  }
+});
+
+test("selectWithRoutine and triggerRoutine screen sensitive payloads inline before firing", async () => {
+  const { db } = new Queue();
+  const effects = new LoopEffects(db);
+  const syntheticSensitive = ["Bearer", "x".repeat(24)].join(" ");
+  expect(sensitivePatch(syntheticSensitive)).toBeTrue();
+  let calls = 0;
+  const request = (async () => {
+    calls++;
+    return new Response(JSON.stringify({ claude_code_session_id: "cse_should_not_fire" }));
+  }) as unknown as typeof fetch;
+  const env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_select",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
+  };
+  await selectWithRoutine(
+    effects,
+    repo,
+    {
+      key: "sel-key",
+      routine: { revision: "rev-sensitive", poll: false },
+      input: JSON.stringify({ note: syntheticSensitive }),
+      count: 1,
+    },
+    {
+      env,
+      request,
+      client: () => (async () => ({ commit: { sha: base } })) as API,
+    },
+    () => true,
+  );
+  expect(calls).toBe(0);
+  expect(effects.receipt(repo, "routine-selection", "sel-key", "rev-sensitive")).toBeNull();
+
+  const blocked = await triggerRoutine(effects, {
+    key: { repo, kind: "routine-review", subject: repo + "/99", revision: "rev-blocked" },
+    config: { id: "trig_select", token: "tok" },
+    request,
+    payload: { mode: "loop-review", context: { title: syntheticSensitive } },
+  });
+  expect(blocked.fired).toBeFalse();
+  expect(blocked.receipt.state).toBe("unknown");
+  expect(calls).toBe(0);
+});
+
+test("triggerRoutine and confirmRoutine persist trigger metadata and merge receipt updates", async () => {
+  const { db } = new Queue();
+  const effects = new LoopEffects(db);
+  const key = { repo, kind: "routine-selection", subject: "sel-ok", revision: "rev-ok" };
+  let sentBody = "";
+  const request = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sentBody = String(init?.body ?? "");
+    return new Response(JSON.stringify({ claude_code_session_id: "cse_ok" }));
+  }) as unknown as typeof fetch;
+
+  const { receipt, fired } = await triggerRoutine(effects, {
+    key,
+    config: { id: "trig_ok", token: "tok" },
+    request,
+    branchPrefix: "claude/select-",
+    payload: { mode: "loop-select", base_sha: base },
+    meta: { parent: base },
+  });
+  expect(fired).toBeTrue();
+  expect(receipt.state).toBe("sent");
+  const parsedBody = JSON.parse(JSON.parse(sentBody).text);
+  expect(parsedBody.branch.startsWith("claude/select-")).toBeTrue();
+  expect(parsedBody.base).toBe("develop");
+  expect(parsedBody.base_sha).toBe(base);
+
+  const prior = receipt.result ?? "";
+  expect(confirmRoutine(effects, key, prior, { decision: { action: "defer" } })).toBeTrue();
+  expect(confirmRoutine(effects, key, prior, { decision: { action: "start" } })).toBeFalse();
+  const updated = JSON.parse(effects.receipt(repo, key.kind, key.subject, key.revision)!.result!);
+  expect(updated.session).toBe("cse_ok");
+  expect(updated.parent).toBe(base);
+  expect(updated.decision).toEqual({ action: "defer" });
+});
+
+test("concurrent polls of an expired Claude review transfer once and respect late responses", async () => {
+  for (const mode of ["absent", "late"] as const) {
+    const s = reviewFixture();
+    await s.loops.tick();
+    s.db.run(
+      "update loop_effects set created=created-3700000,result=json_set(result,'$.started',json_extract(result,'$.started')-3700000) where kind='routine-review'",
+    );
+    if (mode === "absent")
+      s.cycle.client =
+        () =>
+        async (path, ...args) =>
+          path.startsWith("git/matching-refs/") ? [] : s.api(path, ...args);
+    if (mode === "late") s.sign("verified");
+    setPolicy(new ReviewControls(s.db), "codex");
+    await Promise.all([s.boot().tick(), s.boot().tick()]);
+    const take = () => claimCodex(s.db, s.cycle.env!, () => s.api);
+    if (mode === "absent") {
+      expect(
+        s.db
+          .query(
+            "select count(*) n from loop_effects where kind='routine-review' and state='retry'",
+          )
+          .get(),
+      ).toEqual({ n: 1 });
+      const job = await take();
+      expect(job?.purpose).toBe("review");
+      expect(await take()).toBeNull();
+      await s.boot().tick();
+      expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+      await s.boot().tick();
+      expect(
+        s.db
+          .query("select count(*) n from loop_effects where kind='routine-review' and state='sent'")
+          .get(),
+      ).toEqual({ n: 2 });
+    } else {
+      expect(await take()).toBeNull();
+      expect(
+        s.db.query("select count(*) n from loop_effects where kind='routine-review'").get(),
+      ).toEqual({ n: 1 });
+    }
+    expect(s.pr.merged).toBeTrue();
+    expect(s.events.filter((x) => x.includes("/fire"))).toHaveLength(1);
   }
 });
 
