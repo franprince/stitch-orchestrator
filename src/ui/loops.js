@@ -118,10 +118,16 @@ function createLoopPanel() {
   async function retryConsultation(p, s, btn) {
     if (saving || !board) return;
     saving = true;
+    let needsRefresh = false;
     const label = "Reintentar consulta";
+    const restoreButton = () => {
+      if (!btn?.isConnected) return;
+      btn.replaceChildren(icon("refresh"), label);
+      btn.disabled = false;
+    };
     if (btn) {
       btn.disabled = true;
-      btn.textContent = "Reintentando…";
+      btn.replaceChildren(icon("refresh"), "Reintentando…");
     }
     try {
       const body = new URLSearchParams({
@@ -136,24 +142,30 @@ function createLoopPanel() {
       });
       if (r.reloaded) return;
       if (r.stale) {
-        notice("Cambió el estado del panel. Actualizá los loops antes de volver a intentar.", true);
-        void refresh();
-        return;
+        boardEtag = null;
+        needsRefresh = true;
+        loopNotice(
+          "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
+          true,
+        );
+      } else {
+        boardEtag = null;
+        board = r.data.board;
+        loopNotice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
+        if (location.hash === "#loops") display();
       }
-      board = r.data.board;
-      notice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
-      if (location.hash === "#loops") display();
     } catch {
-      if (btn?.isConnected) {
-        btn.textContent = label;
-        btn.disabled = false;
-      }
-      notice(
+      restoreButton();
+      loopNotice(
         "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
         true,
       );
     } finally {
       saving = false;
+    }
+    if (needsRefresh) {
+      await refresh();
+      restoreButton();
     }
   }
   function recommendation(p, s, allowRetry = false) {
@@ -172,7 +184,7 @@ function createLoopPanel() {
         const retryBtn = button(
           "text-link loop-consult-retry",
           "Reintentar consulta de " + s.problem,
-          () => void retryConsultation(p, s, retryBtn),
+          () => retryConsultation(p, s, retryBtn),
           icon("refresh"),
           "Reintentar consulta",
         );
@@ -1251,6 +1263,18 @@ function createLoopPanel() {
       );
       body.push(viewPR);
     }
+    const outcome = typeof t.outcome === "string" ? t.outcome.trim() : "";
+    if (outcome) {
+      const failed = t.state === "FAILED";
+      body.push(
+        el(
+          "section",
+          "loop-task-outcome" + (failed ? " loop-task-outcome-error" : ""),
+          el("h3", "loop-task-outcome-title", failed ? "Motivo del fallo" : "Resumen de Stitch"),
+          el("p", "loop-task-outcome-text", outcome),
+        ),
+      );
+    }
     if (t.problem && t.title !== t.problem) body.push(el("p", "", t.title));
     if (t.progress) body.push(el("p", "", t.progress));
     if (t.automatic) body.push(el("p", "", "Inicio automático · " + t.automatic));
@@ -1619,9 +1643,9 @@ function createLoopPanel() {
       const active = p.goals.some((g) => loop === p.repo + "/" + g.id);
       const header = el(
         "summary",
-        "flex",
+        "",
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
-        span("", p.repo),
+        Object.assign(span("loop-group-name", p.repo), { title: p.repo }),
         ...(blockedCount
           ? [
               span(
