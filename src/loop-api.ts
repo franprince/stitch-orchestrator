@@ -577,28 +577,20 @@ export class StitchLoops implements LoopAPI {
   async check(repo: string, board: Board, item: Solution) {
     if (!valid(board.workspace)) throw new WrongProject();
     const base = "workspaces/" + board.workspace;
+    await this.verify(repo, board.workspace);
     const filter = item.insights.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
-    const [verifyRes, assessmentRes, tasksRes, ...insightResults] = await Promise.allSettled([
-      this.verify(repo, board.workspace),
+    const [a, tasks, ...issues] = await Promise.all([
       this.call(repo, base + "/assessments/" + item.id + "?fields=" + masks.assessments),
       this.list(repo, base + "/", "tasks", filter),
       ...item.insights.map((k) =>
         this.call(repo, base + "/insights/" + k + "?fields=" + masks.insights),
       ),
     ]);
-    if (verifyRes.status === "rejected") throw verifyRes.reason;
-    if (assessmentRes.status === "rejected") throw assessmentRes.reason;
-    const issues = [];
-    for (const res of insightResults) {
-      if (res.status === "rejected") throw res.reason;
-      issues.push(res.value);
-    }
-    if (tasksRes.status === "rejected") throw tasksRes.reason;
     const map = new Map(issues.map((i) => [id(i.name, base + "/insights"), i]));
     if (item.insights.some((k) => board.etags?.has(k) && board.etags.get(k) !== map.get(k)?.etag))
       return false;
-    if (solution(base, assessmentRes.value, map, board.goals)?.key !== item.key) return false;
-    return tasksRes.value.length === 0;
+    if (solution(base, a, map, board.goals)?.key !== item.key) return false;
+    return tasks.length === 0;
   }
 
   private resource(board: Board, kind: "tasks" | "insights" | "goals", key: string) {

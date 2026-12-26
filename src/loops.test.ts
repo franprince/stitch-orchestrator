@@ -4035,7 +4035,7 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
   }
 });
 
-test("StitchLoops.check runs workspace, assessment, insight, and task requests concurrently and throws WrongProject on workspace failure", async () => {
+test("StitchLoops.check verifies workspace before querying assessment, insights, and tasks concurrently", async () => {
   const workspace = {
     name: ws,
     repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
@@ -4101,8 +4101,10 @@ test("StitchLoops.check runs workspace, assessment, insight, and task requests c
     inFlight--;
   };
 
-  let failVerify = false;
-  let failOthers = false;
+  let recording = false;
+  let requestedPaths: string[] = [];
+  let verifyCompleted = false;
+  let workspaceOverride: Record<string, unknown> | undefined;
 
   const client = new StitchLoops(
     "AQ.test",
@@ -4111,37 +4113,34 @@ test("StitchLoops.check runs workspace, assessment, insight, and task requests c
     (async (url: string) => {
       const u = new URL(url);
       const path = u.pathname.slice("/v2alpha/".length);
+      if (recording) requestedPaths.push(path);
       if (path === ws) {
-        await waitAtGate(5);
-        if (failVerify) {
-          await new Promise((r) => setTimeout(r, 15));
-          return Response.json({
-            name: ws,
-            repositories: [{ url: "franprince/" + repo, config: { baseBranch: "main" } }],
-          });
-        }
+        if (recording) await new Promise((r) => setTimeout(r, 10));
+        if (workspaceOverride) return Response.json(workspaceOverride);
+        verifyCompleted = true;
         return Response.json(workspace);
       }
       if (path === ws + "/goals") return Response.json({ goals });
       if (path === ws + "/insights") return Response.json({ insights });
       if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
       if (path === ws + "/assessments/a1") {
-        await waitAtGate(5);
-        if (failOthers) return new Response("err", { status: 500 });
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
         return Response.json(assessment);
       }
       if (path === ws + "/insights/i1") {
-        await waitAtGate(5);
-        if (failOthers) return new Response("err", { status: 500 });
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
         return Response.json(insights[0]);
       }
       if (path === ws + "/insights/i2") {
-        await waitAtGate(5);
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
         return Response.json(insights[1]);
       }
       if (path === ws + "/tasks") {
-        await waitAtGate(5);
-        if (failOthers) return new Response("err", { status: 500 });
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
         return Response.json({ tasks: [] });
       }
       throw Error("Unexpected request: " + path);
@@ -4152,17 +4151,36 @@ test("StitchLoops.check runs workspace, assessment, insight, and task requests c
   expect(board.solutions).toHaveLength(1);
   const item = board.solutions[0];
 
-  // All 5 requests (workspace, assessment, 2 insights, tasks) must start concurrently.
-  resetGate(5);
+  // Workspace verification must finish first; then assessment, 2 insights, and tasks run concurrently.
+  recording = true;
+  requestedPaths = [];
+  verifyCompleted = false;
+  resetGate(4);
   expect(await client.check(repo, board, item)).toBeTrue();
-  expect(arrived).toBe(5);
-  expect(maxInFlight).toBe(5);
+  expect(requestedPaths[0]).toBe(ws);
+  expect(arrived).toBe(4);
+  expect(maxInFlight).toBe(4);
 
-  // Even when assessment/insight/tasks fail faster with HTTP 500, WrongProject from verify wins.
+  // Wrong repository must reject with WrongProject and issue zero resource queries.
   gateActive = false;
-  failVerify = true;
-  failOthers = true;
+  requestedPaths = [];
+  verifyCompleted = false;
+  workspaceOverride = {
+    name: ws,
+    repositories: [{ url: "franprince/other-repo", config: { baseBranch: "develop" } }],
+  };
   await expect(client.check(repo, board, item)).rejects.toThrow(WrongProject);
+  expect(requestedPaths).toEqual([ws]);
+
+  // Wrong base branch must also reject with WrongProject and issue zero resource queries.
+  requestedPaths = [];
+  verifyCompleted = false;
+  workspaceOverride = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "main" } }],
+  };
+  await expect(client.check(repo, board, item)).rejects.toThrow(WrongProject);
+  expect(requestedPaths).toEqual([ws]);
 });
 
 test("Loops.automate verifies multiple options and goals concurrently in a single wave across ask, dismiss, and start", async () => {
