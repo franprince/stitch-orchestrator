@@ -2,42 +2,90 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { isGitHubRefusal } from "./github";
 import { Refused } from "./loop-api";
+import { loopBudget } from "./loop-budget";
 import { ModelHTTPError } from "./openai-responses";
+import { type LoopRole, projectPolicies } from "./quota";
 import { isRejected, routineLimited } from "./routine";
+import { hasTable } from "./schema";
+import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "./stitch";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
 export const reviewSlots = { project: 4, worker: 12 };
 const hour = 3600_000;
-type Receipt = {
-  state: "sent" | "unknown" | "retry";
+const routineClaims = `kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','routine-dependency')
+  AND state IN ('sent','unknown') AND json_extract(result,'$.provider') IS NOT 'codex'`;
+type Activity = {
+  repo: string;
+  total: number;
+  recent: number;
+  selections: number;
+  reviews: number;
+  refreshes: number;
+  unknown: number;
+};
+export function routineActivity(db: Database, now = Date.now()) {
+  if (!hasTable(db, "loop_effects")) return new Map<string, Activity>();
+  const rows = db
+    .query<Activity, [number, number]>(`
+    SELECT repo,count(*) total,count(*) FILTER (WHERE created>?) recent,
+      count(*) FILTER (WHERE kind='routine-selection') selections,
+      count(*) FILTER (WHERE kind='routine-review') reviews,
+      count(*) FILTER (WHERE json_extract(result,'$.refreshBase') IS NOT NULL) refreshes,
+      count(*) FILTER (WHERE state='unknown') AS unknown
+    FROM loop_effects WHERE ${routineClaims} AND created>? GROUP BY repo`)
+    .all(now - 600000, now - 5 * hour);
+  return new Map(rows.map((row) => [row.repo, row]));
+}
+export type Receipt = {
+  state: "sent" | "unknown" | "retry" | "refused";
   result: string | null;
   created: number;
   attempts: number;
+  retry_at: number;
 };
 export const delay = (attempts: number) =>
   Math.min(60, 5 * 2 ** Math.min(4, attempts - 1)) * 60_000;
+export const nextRetryAt = (receipt: Pick<Receipt, "created" | "attempts" | "retry_at">) =>
+  Math.max(receipt.created + delay(receipt.attempts), receipt.retry_at ?? 0);
 
 // Remote effects and paid verdicts use a write-ahead receipt. Only an
 // explicit refusal permits another send. Reads may prove completion after
 // a crash without ever replaying an ambiguous write.
+export function loopRole(kind: string): LoopRole | undefined {
+  if (kind === "routine-selection") return "selection";
+  if (kind === "routine-opinion") return "opinion";
+  if (kind === "routine-review" || kind === "routine-scope" || kind === "review") return "reviewer";
+}
+
 export class LoopEffects {
+  prefersCodex(repo: string, role: LoopRole) {
+    return projectPolicies(this.db)[repo]?.[role] === "codex";
+  }
+  readonly budget;
   constructor(private db: Database) {
+    this.budget = loopBudget(db);
     db.run(`CREATE TABLE IF NOT EXISTS loop_effects(
       id TEXT PRIMARY KEY,repo TEXT NOT NULL,kind TEXT NOT NULL,subject TEXT NOT NULL,
       created INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,result TEXT
     );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created);
-    CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created)`);
+    CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created);
+    CREATE TABLE IF NOT EXISTS loop_effect_retries(id TEXT PRIMARY KEY,retry_at INTEGER NOT NULL)`);
   }
   receipt(repo: string, kind: string, subject: string, revision: string) {
     return this.db
-      .query<Receipt, [string]>("SELECT state,result,created,attempts FROM loop_effects WHERE id=?")
+      .query<Receipt, [string]>(
+        `SELECT e.state,e.result,e.created,e.attempts,coalesce(r.retry_at,0) AS retry_at
+         FROM loop_effects e LEFT JOIN loop_effect_retries r ON r.id=e.id WHERE e.id=?`,
+      )
       .get(fingerprint(repo, kind, subject, revision));
   }
   latest(repo: string, kind: string, subject: string) {
     return this.db
       .query<Receipt, [string, string, string]>(
-        "SELECT state,result,created,attempts FROM loop_effects WHERE repo=? AND kind=? AND subject=? ORDER BY created DESC,rowid DESC LIMIT 1",
+        `SELECT e.state,e.result,e.created,e.attempts,coalesce(r.retry_at,0) AS retry_at
+         FROM loop_effects e LEFT JOIN loop_effect_retries r ON r.id=e.id
+         WHERE e.repo=? AND e.kind=? AND e.subject=? ORDER BY e.created DESC,e.rowid DESC LIMIT 1`,
       )
       .get(repo, kind, subject);
   }
@@ -87,7 +135,34 @@ export class LoopEffects {
 
   // Count unconfirmed claims as occupied. Read and reserve under the same
   // SQLite write lock, including while a previous worker is draining.
-  routineDelay(repo: string, subject: string, now: number, skipSlots = false) {
+  routineDelay(
+    repo: string,
+    subject: string,
+    now: number,
+    skipSlots = false,
+    trigger?: string,
+    policy = projectPolicies(this.db)[repo] ?? null,
+  ) {
+    const cap = policy?.claudeLimit;
+    if (cap !== undefined) {
+      const used = this.db
+        .query<{ n: number }, [string, number]>(
+          `SELECT count(*) n FROM loop_effects WHERE repo=? AND created>? AND ${routineClaims}`,
+        )
+        .get(repo, now - 5 * hour)!.n;
+      if (used >= cap)
+        return {
+          limited: false,
+          note: "Se alcanzó el límite local de rutinas de Claude de este proyecto en 5 h.",
+        };
+    }
+    const retryAt = this.budget.routineRetryAt(trigger, now);
+    if (retryAt)
+      return {
+        limited: true,
+        retryAt,
+        note: "Cupo de Claude agotado hasta " + new Date(retryAt).toUTCString() + ".",
+      };
     const counts = this.db
       .query<
         { total: number; local: number; busy: number; active: number },
@@ -101,9 +176,7 @@ export class LoopEffects {
           AND (state='unknown' OR
           (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL)) running
         FROM loop_effects e
-        WHERE kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','routine-dependency')
-          AND state IN ('sent','unknown') AND created>?3
-          AND json_extract(result,'$.provider') IS NOT 'codex'
+        WHERE ${routineClaims} AND created>?3
       ) SELECT count(*) total,count(*) FILTER (WHERE repo=?1) local,
         count(*) FILTER (WHERE running) busy,
         count(*) FILTER (WHERE running AND repo=?1) active FROM recent`,
@@ -143,50 +216,80 @@ export class LoopEffects {
     subject: string,
     revision: string,
     run: () => Promise<string> | Promise<void>,
-    codexOffer?: string,
+    routine?: { trigger: string; codexOffer?: string },
   ) {
     const id = fingerprint(repo, kind, subject, revision);
     const now = Date.now();
     const read = this.db.query<Receipt, [string]>(
-      "SELECT state,result,created,attempts FROM loop_effects WHERE id=?",
+      `SELECT e.state,e.result,e.created,e.attempts,coalesce(r.retry_at,0) AS retry_at
+       FROM loop_effects e LEFT JOIN loop_effect_retries r ON r.id=e.id WHERE e.id=?`,
     );
     const prior = read.get(id);
-    if (prior && (prior.state !== "retry" || now < prior.created + delay(prior.attempts)))
-      return prior;
-    const claim = () =>
-      this.db.run(
+    if (prior && (prior.state !== "retry" || now < nextRetryAt(prior))) return prior;
+    const claim = () => {
+      const res = this.db.run(
         `INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'unknown',NULL)
       ON CONFLICT(id) DO UPDATE SET state='unknown',attempts=attempts+1,created=excluded.created,result=NULL
       WHERE state='retry' AND created=?`,
         [id, repo, kind, subject, now, prior?.created ?? -1],
       );
-    // Only an explicit quota refusal or a full hourly window can transfer
-    // an unsent request. The original receipt arbitrates both providers.
+      if (res.changes) this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
+      return res;
+    };
+    // The same write-ahead receipt arbitrates both providers, including
+    // when an operator changes the preference during a running review.
     const offer = (limited: boolean) =>
       this.db.run("UPDATE loop_effects SET state='retry',result=? WHERE id=? AND state='unknown'", [
-        limited ? (codexOffer ?? null) : null,
+        limited ? (routine?.codexOffer ?? null) : null,
         id,
       ]);
-    const claimed =
-      kind === "routine-review" ||
-      kind === "routine-dependency" ||
-      kind === "routine-selection" ||
-      kind === "routine-scope"
-        ? this.db
-            .transaction(() => {
-              const wait = this.routineDelay(
-                repo,
-                subject,
-                now,
-                kind !== "routine-review" && kind !== "routine-dependency",
-              );
-              if (!wait) return claim();
-              if (!wait.limited || !codexOffer) return wait;
-              if (claim().changes) offer(true);
+    const claimed = routine
+      ? this.db
+          .transaction(() => {
+            const policy = projectPolicies(this.db)[repo] ?? null;
+            const role = loopRole(kind);
+            if (role && policy?.[role] === "codex") {
+              if (!routine.codexOffer)
+                return {
+                  limited: false,
+                  note: "No se pudo preparar una revisión segura para Codex en la PC.",
+                };
+              // Keep an unclaimed offer fresh without increasing the retry
+              // delay. Never overwrite a claim taken by the PC.
+              if (prior?.result) {
+                this.db.run(
+                  "UPDATE loop_effects SET created=? WHERE id=? AND state='retry' AND created=?",
+                  [now, id, prior.created],
+                );
+              } else if (claim().changes) offer(true);
               return { changes: 0 };
-            })
-            .immediate()
-        : claim();
+            }
+            // Tasks without a PR normally use the direct API, outside routine quotas.
+            if (kind === "review") return claim();
+            const wait = this.routineDelay(
+              repo,
+              subject,
+              now,
+              kind !== "routine-review" && kind !== "routine-dependency",
+              routine.trigger,
+              policy,
+            );
+            if (!wait) return claim();
+            if (!wait.limited || !routine.codexOffer || role !== "reviewer") return wait;
+            // Renew an unclaimed PC offer after its five-minute lease without
+            // counting an attempt or moving Claude's retry past the reset.
+            if (wait.retryAt && prior?.result) {
+              this.db.run(
+                "UPDATE loop_effects SET created=? WHERE id=? AND state='retry' AND created=?",
+                [Math.min(now, wait.retryAt - delay(prior.attempts)), id, prior.created],
+              );
+              return { changes: 0 };
+            }
+            if (claim().changes) offer(true);
+            return { changes: 0 };
+          })
+          .immediate()
+      : claim();
     if ("note" in claimed) return { state: "deferred" as const, result: null, note: claimed.note };
     if (claimed.changes) {
       try {
@@ -195,14 +298,36 @@ export class LoopEffects {
           result ?? null,
           id,
         ]);
+        this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
       } catch (error) {
-        if (
-          error instanceof Refused ||
+        if (error instanceof Refused && error.status !== 429) {
+          this.db.run(
+            "UPDATE loop_effects SET state='refused',result=? WHERE id=? AND state='unknown'",
+            [JSON.stringify({ status: error.status ?? null }), id],
+          );
+          this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
+        } else if (error instanceof Refused && error.status === 429) {
+          const responseNow = error.receivedAt ?? Date.now();
+          const retryMs = error.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS;
+          recordStitchBackoff(this.db, responseNow, retryMs);
+          this.db.run(
+            "UPDATE loop_effects SET state='retry',result=NULL WHERE id=? AND state='unknown'",
+            [id],
+          );
+          if (error.retryAfterMs !== undefined) {
+            this.db.run("INSERT OR REPLACE INTO loop_effect_retries(id,retry_at) VALUES(?,?)", [
+              id,
+              responseNow + error.retryAfterMs,
+            ]);
+          } else {
+            this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
+          }
+        } else if (
           isRejected(error) ||
           isGitHubRefusal(error, [405, 409]) ||
           (error instanceof ModelHTTPError && [401, 403, 429].includes(error.status))
         )
-          offer(routineLimited(error));
+          offer(loopRole(kind) === "reviewer" && routineLimited(error));
         console.warn("Loop operation", repo, kind, read.get(id)?.state);
       }
     }

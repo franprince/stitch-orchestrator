@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { previewCloud } from "../tools/review-cloud";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
@@ -1264,7 +1264,7 @@ test("successful Loop reassessments promote only the inconclusive tier of future
   }
 });
 
-test("rejected cloud reviews and integrations are sent again in the next cycle", async () => {
+test("rate-limited cloud reviews wait across restarts and ordinary refusals retry next cycle", async () => {
   const s = sandbox([css]);
   s.signals.rejected = 429;
   await s.start();
@@ -1272,16 +1272,23 @@ test("rejected cloud reviews and integrations are sent again in the next cycle",
   expect(s.calls).toHaveLength(0);
   s.signals.rejected = 0;
   await s.poll();
-  expect(s.calls).toHaveLength(1);
-  s.answer("ok");
-  s.signals.rejected = 401;
-  await s.poll();
-  expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "review" } });
-  expect(s.current().session).toBeUndefined();
-  s.signals.rejected = 0;
-  await s.poll();
-  expect(s.calls.map((c) => c.mode)).toEqual(["haiku-review", "batch"]);
-  expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "integration" } });
+  expect(s.calls).toHaveLength(0);
+  const clock = spyOn(Date, "now").mockReturnValue(s.current().routineWait!.until);
+  try {
+    await s.poll();
+    expect(s.calls).toHaveLength(1);
+    s.answer("ok");
+    s.signals.rejected = 401;
+    await s.poll();
+    expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "review" } });
+    expect(s.current().session).toBeUndefined();
+    s.signals.rejected = 0;
+    await s.poll();
+    expect(s.calls.map((c) => c.mode)).toEqual(["haiku-review", "batch"]);
+    expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "integration" } });
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 test("a rejected cloud repair stops when the original CI failure clears", async () => {

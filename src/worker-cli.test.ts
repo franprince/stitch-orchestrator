@@ -565,7 +565,14 @@ test("a rejected handoff is retried until Claude accepts it", async () => {
     );
     await worker.launch(plan);
     await worker.waitForLocalReviews();
-    for (let i = 0; i < 4 && !worker.all()[0].session; i++) await worker.step(worker.all()[0]);
+    for (let i = 0; i < 4; i++) await worker.step(worker.all()[0]);
+    expect(sent).toBe(2);
+    const clock = spyOn(Date, "now").mockReturnValue(worker.all()[0].routineWait!.until);
+    try {
+      await worker.step(worker.all()[0]);
+    } finally {
+      clock.mockRestore();
+    }
     expect(sent).toBe(3);
     expect(worker.all()[0]).toMatchObject({ state: "awaiting", session: "cse_valid" });
     expect(worker.all()[0].dispatchRejected).toBeUndefined();
@@ -683,5 +690,35 @@ test("a rejected routine stops after an hour, changed inputs or an ambiguous ret
     await worker.step(worker.all()[0]);
     expect(worker.all()[0].state).toBe("hold");
     expect(sent).toBe(1);
+  }
+});
+
+test("midnight Claude reset preserves the review clock and rechecks inputs after a long wait", async () => {
+  const clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-25T20:15:00Z"));
+  try {
+    const reset = Date.parse("2026-12-26T00:00:00Z");
+    for (const changed of [false, true]) {
+      clock.mockReturnValue(Date.parse("2026-12-25T20:15:00Z"));
+      const { worker, plan, changes, routines } = setup([], 1, "routine");
+      const accepted = worker.request;
+      worker.request = Object.assign(
+        async () =>
+          new Response("You've hit your 5-hour limit · resets 12am (UTC)", { status: 429 }),
+        { preconnect: fetch.preconnect },
+      );
+      await worker.launch(plan);
+      expect(worker.all()[0].routineWait?.until).toBe(reset);
+      worker.request = accepted;
+      clock.mockReturnValue(reset - 1);
+      await worker.step(worker.all()[0]);
+      expect(routines).toHaveLength(0);
+      changes.head = changed;
+      clock.mockReturnValue(reset);
+      await worker.step(worker.all()[0]);
+      expect(routines).toHaveLength(changed ? 0 : 1);
+      expect(worker.all()[0].state).toBe(changed ? "hold" : "awaiting");
+    }
+  } finally {
+    clock.mockRestore();
   }
 });
