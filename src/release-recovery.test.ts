@@ -786,3 +786,93 @@ test("refresh and checking->merging preserve exact guard priority when multiple 
     expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
   }
 });
+
+test("refresh and pre-merge preserve higher-priority blocks when secondary parallel reads fail with 502", async () => {
+  // 1. checking -> merging: review_requested prevails when branch lookups fail with 502
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    s.control.requested = true;
+    let devReads = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") throw new GitHubError(502, "GET", path);
+      if (path === "branches/develop") {
+        devReads++;
+        if (devReads >= 2) throw new GitHubError(502, "GET", path);
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "review_requested" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+  }
+
+  // 2. checking -> merging: branches_moved on main prevails when develop/pull reads fail with 502
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    await s.tick(3);
+    let devReads = 0;
+    let pullReads = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path === "branches/main") return { commit: { sha: "f".repeat(40) } };
+      if (path === "branches/develop") {
+        devReads++;
+        if (devReads >= 2) throw new GitHubError(502, "GET", path);
+      }
+      if (path === "pulls/353") {
+        pullReads++;
+        if (pullReads >= 2) throw new GitHubError(502, "GET", path);
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+  }
+
+  // 3. refresh(): review_requested prevails when secondary reads (latestRun / pulls) fail with 502
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.requested = true;
+    let pullReads = 0;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path.startsWith("actions/runs?")) throw new GitHubError(502, "GET", path);
+      if (path === "pulls/353") {
+        pullReads++;
+        if (pullReads >= 2) throw new GitHubError(502, "GET", path);
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 2 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "review_requested" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+  }
+
+  // 4. refresh(): develop_changed prevails when secondary reads (openReleases / workflows) fail with 502
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.forward = false;
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path.startsWith("pulls?") || path.startsWith("actions/workflows/"))
+        throw new GitHubError(502, "GET", path);
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 2 * minute));
+    const latest = s.latest();
+    expect(latest).toMatchObject({ state: "blocked", reason: { code: "develop_changed" } });
+    expect(latest.failures).toBeUndefined();
+    expect(latest.retryAt).toBeUndefined();
+  }
+});
