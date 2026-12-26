@@ -185,6 +185,8 @@ function createLoopPanel() {
     return note;
   }
   const tabs = ["Pendientes", "En curso", "Por revisar", "Historial"];
+  const tabKeys = ["pending", "active", "review", "history"];
+  const historyViews = ["tasks", "archived", "dismissed"];
   const metrics = [
     "Sugerencias pendientes",
     "Tareas en curso",
@@ -210,6 +212,7 @@ function createLoopPanel() {
   let loop = "",
     verdict = "",
     tab,
+    tabExplicit = false,
     page = 0,
     historyView = "tasks",
     staleExpanded = false,
@@ -406,10 +409,61 @@ function createLoopPanel() {
     loop = "";
     verdict = "";
     tab = undefined;
+    tabExplicit = false;
     historyView = "tasks";
     picks.clear();
     $("loop-search").value = "";
     $("loop-search-clear").hidden = true;
+  }
+
+  function serializeUrl(next) {
+    const set = (k, v) => {
+      if (v) next.set(k, v);
+    };
+    set("loop", loop);
+    const includeHistoryTab = tab === 3 && historyView !== "tasks";
+    const tabIndex = includeHistoryTab ? 3 : tabExplicit ? tab : undefined;
+    if (tabIndex !== undefined && tabIndex > 0 && tabKeys[tabIndex]) {
+      next.set("tab", tabKeys[tabIndex]);
+    }
+    if ((tab === undefined || tab === 0) && verdict && Object.hasOwn(verdicts, verdict)) {
+      next.set("advice", verdict);
+    }
+    if (tab === 3 && historyView !== "tasks" && historyViews.includes(historyView)) {
+      next.set("history", historyView);
+    }
+    set("q", $("loop-search").value.trim());
+    if (page > 0) next.set("page", String(page));
+  }
+
+  function hydrateUrl(urlParams) {
+    const loopParam = (urlParams.get("loop") || "").trim();
+    if (loopParam) loop = loopParam;
+    const tabParam = urlParams.get("tab");
+    const tabIdx = tabParam ? tabKeys.indexOf(tabParam) : -1;
+    if (tabIdx >= 0) {
+      tab = tabIdx;
+      tabExplicit = true;
+    }
+    const adviceParam = urlParams.get("advice");
+    if ((tab === undefined || tab === 0) && adviceParam && Object.hasOwn(verdicts, adviceParam)) {
+      verdict = adviceParam;
+      if (tab === undefined) tab = 0;
+    }
+    const historyParam = urlParams.get("history");
+    if (tab === 3 && historyParam && historyViews.includes(historyParam)) {
+      historyView = historyParam;
+    }
+    const q = (urlParams.get("q") || "").trim();
+    if (q) {
+      $("loop-search").value = q;
+      $("loop-search-clear").hidden = false;
+    }
+    const rawPage = urlParams.get("page") || "";
+    if (/^\d+$/.test(rawPage)) {
+      const parsed = Number.parseInt(rawPage, 10);
+      if (Number.isSafeInteger(parsed) && parsed > 0) page = parsed;
+    }
   }
 
   function clearPoll() {
@@ -2132,6 +2186,7 @@ function createLoopPanel() {
             "",
             () => {
               tab = i;
+              tabExplicit = true;
               page = 0;
               verdict = "";
               historyView = "tasks";
@@ -2294,6 +2349,7 @@ function createLoopPanel() {
       }
       const pages = Math.max(1, Math.ceil(items.length / size));
       page = Math.min(page, pages - 1);
+      if (typeof syncUrl === "function") syncUrl();
       $("loop-count").textContent =
         items.length +
         (index === 0 || isDismissed
@@ -2391,6 +2447,8 @@ function createLoopPanel() {
     sync,
     reset,
     invalidate,
+    serializeUrl,
+    hydrateUrl,
     polling: () => pollScheduled || Boolean(loading),
   };
 }

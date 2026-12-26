@@ -7146,6 +7146,373 @@ test("URL sync persists dashboard filters and hydrates state while stripping tra
   expect(afterClear.searchParams.get("q")).toBe("kanji");
 });
 
+test("Loops URL sync serializes active filters with replaceState, omits defaults, and clears on repo or section change", async () => {
+  const repoB = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ prRepos: [repo, repoB], loopRepos: [repo, repoB] });
+  const now = Date.now();
+  const makeTask = (
+    id: string,
+    title: string,
+    goalId: string,
+    extra: Record<string, any> = {},
+  ) => ({
+    id,
+    key: id,
+    problem: title,
+    title,
+    goals: [goalId],
+    state: "ACTIVE",
+    updated: now - 1000,
+    ...extra,
+  });
+  const board = {
+    active: 10,
+    limit: 10,
+    revision: 1,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [
+          { id: "g1", title: "Loop A" },
+          { id: "g2", title: "Loop B" },
+        ],
+        solutions: [
+          {
+            key: "s1",
+            rank: 1,
+            title: "Fix auth token",
+            problem: "Auth bug",
+            goals: ["g1"],
+            insights: ["i1"],
+            advice: { verdict: "suggest", reason: "Clean" },
+          },
+          {
+            key: "s2",
+            rank: 2,
+            title: "Check auth cache",
+            problem: "Auth review",
+            goals: ["g1"],
+            insights: ["i2"],
+            advice: { verdict: "review", reason: "Overlap" },
+          },
+        ],
+        tasks: [
+          ...Array.from({ length: 10 }, (_, idx) =>
+            makeTask(`t-act-${idx}`, `Active item ${idx}`, "g1"),
+          ),
+          makeTask("t-rev-1", "Review PR", "g1", { readyForReview: true, pr: 55 }),
+          makeTask("t-done-1", "Finished task", "g1", { state: "COMPLETED" }),
+          makeTask("t-arch-1", "Archived task", "g1", {
+            state: "COMPLETED",
+            archived: true,
+            archiveKey: "arch-1",
+          }),
+        ],
+        dismissals: [
+          {
+            key: "d-1",
+            problem: "Dismissed idea",
+            title: "Dismissed idea",
+            insight: "Not needed",
+            reason: "Duplicate",
+            state: "SENT",
+            goals: ["g1"],
+            updated: now - 500,
+          },
+        ],
+      },
+      {
+        repo: repoB,
+        at: now,
+        ready: true,
+        goals: [{ id: "g9", title: "Loop C" }],
+        solutions: [],
+        tasks: [],
+        dismissals: [],
+      },
+    ],
+  };
+
+  let loopFetches = 0;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    fetchImpl: async (url: string) => {
+      if (url === "/dashboard/loops") {
+        loopFetches++;
+        return new Response(JSON.stringify(board), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [el, ...(el?.children ?? []).flatMap(nodes)];
+  const text = (el: any): string =>
+    typeof el === "string" ? el : (el?.textContent || "") + (el?.children ?? []).map(text).join("");
+  const currentUrl = () => new URL("/dashboard" + h.location.search + h.location.hash, origin);
+
+  // Unfiltered #loops keeps the URL clean without default query params.
+  expect(loopFetches).toBe(1);
+  expect(currentUrl().pathname + currentUrl().search + currentUrl().hash).toBe("/dashboard#loops");
+
+  // Loop selection, advice filter, and search update URL in place without extra network fetches.
+  get("loop-select").value = `${repo}/g1`;
+  get("loop-select").onchange({ target: get("loop-select") });
+  expect(currentUrl().searchParams.get("loop")).toBe(`${repo}/g1`);
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+
+  const reviewBtn = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Revisar"),
+  );
+  reviewBtn.click();
+  expect(currentUrl().searchParams.get("advice")).toBe("review");
+  expect(currentUrl().searchParams.has("verdict")).toBeFalse();
+
+  get("loop-search").value = "auth";
+  get("loop-search").oninput();
+  expect(currentUrl().searchParams.get("q")).toBe("auth");
+  get("loop-search-clear").click();
+  expect(currentUrl().searchParams.has("q")).toBeFalse();
+
+  // Switching to En curso clears advice, serializes tab=active, and pagination syncs page.
+  get("loop-tabs").children[1].click();
+  expect(currentUrl().searchParams.get("tab")).toBe("active");
+  expect(currentUrl().searchParams.has("advice")).toBeFalse();
+  expect(currentUrl().searchParams.has("page")).toBeFalse();
+
+  get("loop-next").click();
+  expect(currentUrl().searchParams.get("page")).toBe("1");
+  get("loop-prev").click();
+  expect(currentUrl().searchParams.has("page")).toBeFalse();
+
+  // Switching to Por revisar and Historial sub-views updates tab and history params.
+  get("loop-tabs").children[2].click();
+  expect(currentUrl().searchParams.get("tab")).toBe("review");
+
+  get("loop-tabs").children[3].click();
+  expect(currentUrl().searchParams.get("tab")).toBe("history");
+  expect(currentUrl().searchParams.has("history")).toBeFalse();
+
+  const archivedBtn = nodes(get("loop-history")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Archivadas"),
+  );
+  archivedBtn.click();
+  expect(currentUrl().searchParams.get("tab")).toBe("history");
+  expect(currentUrl().searchParams.get("history")).toBe("archived");
+
+  const dismissedBtn = nodes(get("loop-history")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Descartadas"),
+  );
+  dismissedBtn.click();
+  expect(currentUrl().searchParams.get("tab")).toBe("history");
+  expect(currentUrl().searchParams.get("history")).toBe("dismissed");
+
+  // Returning to default tab omits tab and history.
+  get("loop-tabs").children[0].click();
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+  expect(currentUrl().searchParams.has("history")).toBeFalse();
+  expect(loopFetches).toBe(1);
+
+  // Changing #repo clears Loops-specific params while preserving the selected repo.
+  get("loop-tabs").children[1].click();
+  get("loop-search").value = "Active";
+  get("loop-search").oninput();
+  get("repo").value = repoB;
+  get("repo").onchange();
+  expect(currentUrl().searchParams.get("repo")).toBe(repoB);
+  expect(currentUrl().searchParams.has("loop")).toBeFalse();
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+  expect(currentUrl().searchParams.has("advice")).toBeFalse();
+  expect(currentUrl().searchParams.has("history")).toBeFalse();
+  expect(currentUrl().searchParams.has("q")).toBeFalse();
+  expect(currentUrl().searchParams.has("page")).toBeFalse();
+
+  // Switching away from #loops to #prs and #resumen removes Loops query parameters.
+  get("repo").value = "";
+  get("repo").onchange();
+  get("loop-select").value = `${repo}/g1`;
+  get("loop-select").onchange({ target: get("loop-select") });
+  get("loop-tabs").children[3].click();
+  nodes(get("loop-history"))
+    .find((n) => n.tagName === "BUTTON" && text(n).includes("Archivadas"))
+    .click();
+  get("loop-search").value = "Archived";
+  get("loop-search").oninput();
+  expect(currentUrl().searchParams.get("loop")).toBe(`${repo}/g1`);
+
+  h.location.hash = "#prs";
+  h.window.onhashchange({ oldURL: origin + "/dashboard" + h.location.search + "#loops" });
+  await Promise.resolve();
+  expect(currentUrl().hash).toBe("#prs");
+  expect(currentUrl().searchParams.has("loop")).toBeFalse();
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+  expect(currentUrl().searchParams.has("advice")).toBeFalse();
+  expect(currentUrl().searchParams.has("history")).toBeFalse();
+  expect(currentUrl().searchParams.has("q")).toBeFalse();
+  expect(currentUrl().searchParams.has("page")).toBeFalse();
+});
+
+test("Loops URL hydration restores filters, ignores invalid params, cleans stale loop, and clamps page", async () => {
+  const repoB = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ prRepos: [repo, repoB], loopRepos: [repo, repoB] });
+  const now = Date.now();
+  const board = {
+    active: 10,
+    limit: 10,
+    revision: 2,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [
+          { id: "g1", title: "Loop A" },
+          { id: "g2", title: "Loop B" },
+        ],
+        solutions: Array.from({ length: 10 }, (_, idx) => ({
+          key: `s-rev-${idx}`,
+          rank: idx + 1,
+          title: `Auth review ${idx}`,
+          problem: `Auth issue ${idx}`,
+          goals: ["g1"],
+          insights: [`i-rev-${idx}`],
+          advice: { verdict: "review", reason: "Check PR" },
+        })),
+        tasks: [
+          ...Array.from({ length: 10 }, (_, idx) => ({
+            id: `t-act-${idx}`,
+            key: `t-act-${idx}`,
+            problem: `Active ${idx}`,
+            title: `Active ${idx}`,
+            goals: ["g1"],
+            state: "ACTIVE",
+            updated: now - idx * 1000,
+          })),
+          {
+            id: "t-arch-1",
+            key: "t-arch-1",
+            problem: "Archived migration",
+            title: "Archived migration",
+            goals: ["g2"],
+            state: "COMPLETED",
+            archived: true,
+            archiveKey: "arch-1",
+            updated: now - 500,
+          },
+        ],
+        dismissals: [],
+      },
+      {
+        repo: repoB,
+        at: now,
+        ready: true,
+        goals: [{ id: "g9", title: "Loop C" }],
+        solutions: [],
+        tasks: [],
+        dismissals: [],
+      },
+    ],
+  };
+
+  const makeHarness = async (search: string) => {
+    const h = createPanelHarness(snapshot, {
+      hash: "#loops",
+      search,
+      fetchImpl: async (url: string) => {
+        if (url === "/dashboard/loops") {
+          return new Response(JSON.stringify(board), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const url = new URL("/dashboard" + h.location.search + h.location.hash, origin);
+    return { h, url, get: (id: string) => h.elements.get(id) };
+  };
+
+  // 1. Full filtered hydration on Pendientes (repo, loop, advice, q, page)
+  {
+    const { url, get } = await makeHarness(
+      `?repo=${repo}&loop=${encodeURIComponent(`${repo}/g1`)}&advice=review&q=Auth&page=1`,
+    );
+    expect(get("repo").value).toBe(repo);
+    expect(get("loop-select").value).toBe(`${repo}/g1`);
+    expect(get("loop-search").value).toBe("Auth");
+    expect(get("loop-search-clear").hidden).toBeFalse();
+    expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-page").textContent).toBe("2 de 2");
+    expect(url.searchParams.get("repo")).toBe(repo);
+    expect(url.searchParams.get("loop")).toBe(`${repo}/g1`);
+    expect(url.searchParams.get("advice")).toBe("review");
+    expect(url.searchParams.get("q")).toBe("Auth");
+    expect(url.searchParams.get("page")).toBe("1");
+  }
+
+  // 2. Hydrating Historial + archived sub-view
+  {
+    const { url, get } = await makeHarness(
+      `?loop=${encodeURIComponent(`${repo}/g2`)}&tab=history&history=archived&q=migration`,
+    );
+    expect(get("loop-tabs").children[3].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-metric").textContent).toBe("Tareas archivadas");
+    expect(get("loop-count").textContent).toBe("1 tarea");
+    expect(url.searchParams.get("tab")).toBe("history");
+    expect(url.searchParams.get("history")).toBe("archived");
+    expect(url.searchParams.get("q")).toBe("migration");
+  }
+
+  // 3. Invalid parameters fall back to defaults without errors and are stripped from the URL
+  {
+    const { url, get } = await makeHarness("?tab=bogus&advice=invalid&history=nope&page=-2");
+    expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-page").textContent).toBe("1 de 2");
+    expect(url.search).toBe("");
+    expect(url.hash).toBe("#loops");
+  }
+
+  // 4. Cross-tab mismatched params and non-integer page are ignored safely
+  {
+    const { url, get } = await makeHarness("?tab=active&advice=suggest&history=archived&page=2abc");
+    expect(get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-page").textContent).toBe("1 de 2");
+    expect(url.searchParams.get("tab")).toBe("active");
+    expect(url.searchParams.has("advice")).toBeFalse();
+    expect(url.searchParams.has("history")).toBeFalse();
+    expect(url.searchParams.has("page")).toBeFalse();
+  }
+
+  // 5. Stale loop triggers existing info notice and removes stale loop + page from URL
+  {
+    const { url, get } = await makeHarness(`?loop=${encodeURIComponent(`${repo}/removed`)}&page=3`);
+    expect(get("loop-select").value).toBe("");
+    expect(get("loop-page").textContent).toBe("1 de 2");
+    expect(get("notice").hidden).toBeFalse();
+    expect(get("notice").firstElementChild.textContent).toContain(
+      "El filtro de loop anterior ya no existe",
+    );
+    expect(url.searchParams.has("loop")).toBeFalse();
+    expect(url.searchParams.has("page")).toBeFalse();
+  }
+
+  // 6. Out-of-bounds page clamps to last available page and updates URL
+  {
+    const { url, get } = await makeHarness("?tab=active&page=99");
+    expect(get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-page").textContent).toBe("2 de 2");
+    expect(url.searchParams.get("tab")).toBe("active");
+    expect(url.searchParams.get("page")).toBe("1");
+  }
+});
+
 test("#search input debounces displayList() by 150ms and cancels pending timers on reset, mode switch, and navigation", async () => {
   const h = createPanelHarness(sampleSnapshot(), {
     hash: "#resumen",
