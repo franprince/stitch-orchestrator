@@ -1682,7 +1682,7 @@ function createLoopPanel() {
     if (location.hash !== "#loops") return;
     withFocusPreserved($("loop-panel"), () => {
       $("loop-import").hidden = !data.canImportLoops;
-      $("loop-settings").disabled = !board || !!error;
+      $("loop-settings").disabled = !data.projectSettings?.length && (!board || !!error);
       applyRefreshCooldown();
       $("stamp").textContent = "Consultando Stitch…";
       if (!data.loopRepos.length || (!board && error)) {
@@ -2374,7 +2374,8 @@ function createLoopPanel() {
     display();
     $("loop-search").focus();
   };
-  $("loop-settings").onclick = () => healthDetail({ tab: "limits" });
+  $("loop-settings").onclick = () =>
+    healthDetail({ tab: data.projectSettings?.length ? "projects" : "limits" });
   $("loop-import").onclick = importApps;
   $("loop-prev").onclick = () => {
     page--;

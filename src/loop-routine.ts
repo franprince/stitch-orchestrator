@@ -271,7 +271,7 @@ export async function routineReview(
   });
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry" && receipt.result)
-    return { note: "Cupo de Claude agotado. En cola para Codex en la PC.", queued: true };
+    return { note: "En cola para Codex en la PC.", queued: true };
   if (receipt.state === "retry")
     return { note: "Claude rechazó el envío. Se reintentará automáticamente." };
   if (receipt.state !== "sent" || !receipt.result)

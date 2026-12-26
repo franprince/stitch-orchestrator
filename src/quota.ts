@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
 import type { API } from "./github";
 import type { Repo } from "./queue";
+import { hasTable } from "./schema";
 
 const windowMs = 86_400_000;
 const scheduleDefaults = {
@@ -19,7 +20,13 @@ const ranges: Record<Setting, [number, number]> = {
   idleSeconds: [30, 240],
   singleMinutes: [0, 120],
 };
+type ProjectPolicy = {
+  reviewer?: "claude" | "codex";
+  claudeLimit?: number;
+  ci: "auto" | "github";
+};
 type Controls = typeof scheduleDefaults & {
+  projects?: Record<string, ProjectPolicy>;
   limit: number;
   caps: Record<Repo, number>;
   paused: boolean;
@@ -32,6 +39,13 @@ const defaults: Controls = {
   paused: false,
   revision: 0,
 };
+
+// Queue readers and standalone Loop tools must not initialize a writer.
+export function projectPolicies(db: Database): Partial<Record<string, ProjectPolicy>> {
+  if (!hasTable(db, "review_controls")) return {};
+  const row = db.query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1").get();
+  return row ? (JSON.parse(row.data).projects ?? {}) : {};
+}
 
 export class ReviewControls {
   constructor(private db: Database) {
@@ -82,6 +96,73 @@ export class ReviewControls {
       cursor = Math.max(cursor, p.ended ?? now);
     }
     return total + Math.max(0, now - cursor);
+  }
+  changeReviewers(form: URLSearchParams, targets: string[]) {
+    return this.db
+      .transaction(() => {
+        const current = this.read();
+        if (form.get("revision") !== String(current.revision)) return "stale";
+        const allowed = ["action", "revision", "repo", "targets", "reviewer"];
+        const reviewer = form.get("reviewer");
+        if (
+          allowed.some((k) => form.getAll(k).length !== 1) ||
+          [...form.keys()].some((k) => k !== "csrf" && !allowed.includes(k)) ||
+          form.get("repo") !== "*" ||
+          (reviewer !== "codex" && reviewer !== "claude")
+        )
+          return "invalid";
+        if (!targets.length || form.get("targets") !== targets.toSorted().join(",")) return "stale";
+        current.projects ??= {};
+        for (const repo of targets)
+          current.projects[repo] = { ...(current.projects[repo] ?? { ci: "auto" }), reviewer };
+        current.revision++;
+        this.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(current)]);
+        return "reviewers";
+      })
+      .immediate();
+  }
+  changeProject(
+    form: URLSearchParams,
+    scopes: string[],
+    batches: string[],
+    ready: (repo: string) => boolean,
+  ) {
+    return this.db
+      .transaction(() => {
+        const current = this.read();
+        if (form.get("revision") !== String(current.revision)) return "stale";
+        const repo = form.get("repo");
+        const ci = form.get("ci");
+        if (!repo || !scopes.includes(repo) || (ci !== "auto" && ci !== "github")) return "invalid";
+        const allowed = ["csrf", "action", "revision", "repo", "ci"];
+        if (batches.includes(repo)) allowed.push("batchLimit");
+        if (ready(repo)) allowed.push("reviewer", "claudeLimit");
+        if (
+          allowed.some((k) => k !== "csrf" && form.getAll(k).length !== 1) ||
+          [...form.keys()].some((k) => !allowed.includes(k))
+        )
+          return "invalid";
+        const policy: ProjectPolicy = { ...current.projects?.[repo], ci };
+        if (form.has("reviewer")) {
+          const reviewer = form.get("reviewer");
+          if (reviewer !== "claude" && reviewer !== "codex") return "invalid";
+          policy.reviewer = reviewer;
+        }
+        for (const field of ["batchLimit", "claudeLimit"]) {
+          const raw = form.get(field);
+          if (raw === null) continue;
+          if (raw !== "" && !/^(0|[1-9]\d{0,3})$/.test(raw)) return "invalid";
+          if (field === "batchLimit") {
+            if (raw === "") delete current.caps[repo];
+            else current.caps[repo] = Number(raw);
+          } else policy.claudeLimit = raw === "" ? undefined : Number(raw);
+        }
+        current.projects = { ...current.projects, [repo]: policy };
+        current.revision++;
+        this.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(current)]);
+        return "project";
+      })
+      .immediate();
   }
   change(form: URLSearchParams, repos: Repo[], scopes = repos, now = Date.now()) {
     return this.db

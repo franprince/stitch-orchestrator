@@ -8,7 +8,7 @@ import {
   reviewable,
 } from "./eligibility";
 import type { API } from "./github";
-import { fullName as name, type Repo } from "./queue";
+import { isCandidatePull, type Repo, targets, validPullIdentity } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
 import { type classifyPR, rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
@@ -34,9 +34,7 @@ export function eligible(p: any, r: Repo, sha: string) {
   return (
     p.state === "open" &&
     !p.draft &&
-    p.base.ref === "develop" &&
-    p.head.repo?.full_name === name(r) &&
-    p.head.ref.startsWith("stitch/") &&
+    isCandidatePull(p, r, targets[r] ?? "develop") &&
     p.head.sha === sha
   );
 }
@@ -153,6 +151,17 @@ type Inspection =
       reason: string;
       eligibility?: EligibilityStatus;
     };
+export type PullCache = Map<string, Awaited<ReturnType<API>>>;
+
+export function pullCacheKey(repo: Repo, pr: number, sha: string) {
+  return `${repo}:${pr}:${sha}`;
+}
+
+export type InspectSourceOptions = {
+  pullCache?: PullCache;
+  signal?: AbortSignal;
+};
+
 // New work and recovered work must pass the same scope and size checks.
 // Recovery reads the latest revision instead of trusting the old job record.
 export async function inspectSource(
@@ -160,14 +169,25 @@ export async function inspectSource(
   r: Repo,
   pr: number,
   expected?: string,
+  options?: InspectSourceOptions,
 ): Promise<Inspection> {
-  const p = await api("pulls/" + pr);
+  const signal = options?.signal;
+  const pullCache = options?.pullCache;
+  if (signal?.aborted) {
+    return { status: "waiting", reason: "El PR no está listo para develop." };
+  }
+  const cached = expected ? pullCache?.get(pullCacheKey(r, pr, expected)) : undefined;
+  const p = cached ?? (await api("pulls/" + pr));
+  if (signal?.aborted) {
+    return { status: "waiting", reason: "El PR no está listo para develop." };
+  }
   const sha = p.head?.sha;
-  if (p.number !== pr || !sha?.match(/^[a-f0-9]{40}$/) || !eligible(p, r, expected ?? sha))
+  if (!validPullIdentity(p) || p.number !== pr || !eligible(p, r, expected ?? sha))
     return {
       status: p.state === "closed" ? "skipped" : "waiting",
       reason: "El PR no está listo para develop.",
     };
+  pullCache?.set(pullCacheKey(r, pr, sha), p);
   const lines = p.additions + p.deletions;
   const limit = sizeLimit(p.changed_files, lines);
   if (limit)
@@ -183,6 +203,9 @@ export async function inspectSource(
   const path = "pulls/" + pr + "/files?per_page=" + filePageSize;
   const files: ChangedFile[] = [];
   for (let start = 0; start < p.changed_files; start += filePageSize) {
+    if (signal?.aborted) {
+      return { status: "waiting", reason: "El PR no está listo para develop." };
+    }
     const page = await api(start ? path + "&page=" + (start / filePageSize + 1) : path);
     if (!Array.isArray(page) || page.length !== Math.min(filePageSize, p.changed_files - start))
       return {
@@ -198,6 +221,9 @@ export async function inspectSource(
   }
   let pull = p;
   if (p.changed_files > filePageSize) {
+    if (signal?.aborted) {
+      return { status: "waiting", reason: "El PR no está listo para develop." };
+    }
     const current = await api("pulls/" + pr);
     if (
       !eligible(current, r, sha) ||
@@ -210,6 +236,7 @@ export async function inspectSource(
         reason: "El PR cambió mientras se consultaban los archivos.",
       };
     pull = current;
+    pullCache?.set(pullCacheKey(r, pr, sha), pull);
   }
 
   const scope = sourceScope(p.changed_files, lines, files);
