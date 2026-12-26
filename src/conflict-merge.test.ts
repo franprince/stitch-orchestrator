@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { inspectConcurrency, maxBatchLines } from "./batch-limits";
 import { applyConflict, ConflictError, prepareConflict } from "./conflict-merge";
 import { type Conflict, ConflictModels } from "./conflict-model";
-import { blobLimit } from "./equivalence";
 import { type API, conflictAPI } from "./github";
 import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
 
+const MiB = 1024 * 1024;
 const fork = "1".repeat(40),
   base = "2".repeat(40),
   sha = "3".repeat(40);
@@ -26,7 +26,7 @@ const entry = (path: string, sha: string) => ({
 });
 
 function setup() {
-  const blobs = new Map<string, object>();
+  const blobs = new Map<string, { sha: string; size: number; encoding: string; content: string }>();
   function blob(content: string) {
     const size = Buffer.byteLength(content);
     const sha = createHash("sha1")
@@ -154,7 +154,8 @@ function setup() {
     }
     if (route.startsWith("git/trees/")) {
       const id = route.split("/")[2].split("?")[0];
-      return { sha: id, tree: trees[id], truncated: state.truncated };
+      const tree = trees[id].map((e) => ({ size: blobs.get(e.sha)?.size, ...e }));
+      return { sha: id, tree, truncated: state.truncated };
     }
     if (route.startsWith("git/blobs/")) return state.missing ? {} : blobs.get(route.split("/")[2]);
     throw Error("Unexpected " + route);
@@ -334,10 +335,8 @@ test("conflict diagnostics distinguish incomplete evidence, protected changes an
   await expect(large.prepare()).rejects.toThrow(`máximo por lote es ${maxBatchLines}`);
 
   const oversized = setup();
-  Object.assign(oversized.source, { size: blobLimit + 1 });
-  await expect(oversized.prepare()).rejects.toThrow(
-    `${path} supera el límite de ${blobLimit / 1024} KiB`,
-  );
+  Object.assign(oversized.source, { size: 2 * MiB + 1 });
+  await expect(oversized.prepare()).rejects.toThrow(`${path} supera el límite local de 2 MiB`);
 
   const deleted = setup();
   deleted.trees[base].shift();
@@ -568,6 +567,100 @@ function setupMultiFile(
   return { prepare, metrics, trees, conflictPaths, headEntries, baseEntries };
 }
 
+test("large compatible edits stay local and only a small conflict in another large file reaches the model", async () => {
+  const pad = "unchanged line\n".repeat(60000);
+  const { prepare, metrics, conflictPaths } = setupMultiFile(2, {
+    alterFile: (i) =>
+      i === 0
+        ? {
+            ancestor: "start\n" + pad + "end\n",
+            pr: "PR only\n" + pad + "end\n",
+            develop: "start\n" + pad + "develop only\n",
+          }
+        : {
+            ancestor: pad + "base\n" + pad,
+            pr: pad + "pr\n" + pad,
+            develop: pad + "dev\n" + pad,
+          },
+  });
+  const proposal = await prepare();
+  expect(metrics.blocks).toEqual([
+    {
+      id: 1,
+      path: conflictPaths[1],
+      before: "unchanged line\n".repeat(12),
+      pr: "pr\n",
+      ancestor: "base\n",
+      develop: "dev\n",
+      after: "unchanged line\n".repeat(12).trimEnd(),
+    },
+  ]);
+  expect(proposal.changes.slice(1)).toMatchObject([
+    { path: conflictPaths[0], content: "PR only\n" + pad + "develop only\n" },
+    { path: conflictPaths[1], content: pad + `resolved-1-${conflictPaths[1]}\n` + pad },
+  ]);
+});
+
+test("shortens oversized optional context without truncating the merged file", async () => {
+  const longLine = "字".repeat(105000) + "\n";
+  const { prepare, metrics } = setupMultiFile(1, {
+    alterFile: () => ({
+      ancestor: longLine + "base\n",
+      pr: longLine + "pr\n",
+      develop: longLine + "dev\n",
+    }),
+  });
+  const proposal = await prepare();
+  expect(metrics.blocks).toMatchObject([
+    { before: "", pr: "pr\n", ancestor: "base\n", develop: "dev\n" },
+  ]);
+  expect(proposal.changes[1]).toMatchObject({ content: longLine + "resolved-1-src/file-00.ts\n" });
+});
+
+test("rejects oversized conflicts across files before inference, counting UTF-8 bytes", async () => {
+  const { prepare, metrics } = setupMultiFile(2, {
+    alterFile: (_i, contents) => ({ ...contents, pr: "head\n" + "字".repeat(51000) + "\nend\n" }),
+  });
+  await expect(prepare()).rejects.toThrow("300000 bytes");
+  expect(metrics.blocks).toEqual([]);
+});
+
+test("rejects excess aggregate reads and mismatched tree sizes before inference", async () => {
+  const large = setupMultiFile(3);
+  for (const entries of Object.values(large.trees)) {
+    for (const file of entries) if (file.size !== undefined) file.size = 2 * MiB;
+  }
+  await expect(large.prepare()).rejects.toThrow("12 MiB");
+  expect(large.metrics.blobCalls).toBe(0);
+  const mismatch = setupMultiFile(1);
+  mismatch.headEntries[2].size = 1;
+  await expect(mismatch.prepare()).rejects.toThrow("src/file-00.ts");
+  expect(mismatch.metrics.blocks).toEqual([]);
+});
+
+test("bounds clean merge output before inference and reconstructed files after replacement", async () => {
+  const line = "x".repeat(1024 * 1024) + "\n";
+  const clean = setupMultiFile(2, {
+    alterFile: (i, contents) =>
+      i
+        ? contents
+        : {
+            ancestor: "start\nmiddle\nend\n",
+            pr: line + "middle\nend\n",
+            develop: "start\nmiddle\n" + line,
+          },
+  });
+  await expect(clean.prepare()).rejects.toThrow("src/file-00.ts supera el límite local");
+  expect(clean.metrics.blocks).toEqual([]);
+
+  const pad = "abc\n".repeat(MiB / 2 - 1);
+  const conflict = setupMultiFile(1, {
+    alterFile: () => ({ ancestor: pad + "a\n", pr: pad + "b\n", develop: pad + "c\n" }),
+  });
+  await expect(conflict.prepare()).rejects.toThrow("src/file-00.ts supera el límite local");
+  expect(conflict.metrics.blocks).toHaveLength(1);
+});
+
 test("prepareConflict bounds concurrency and preserves deterministic blocks and changes order when readBlob resolves out of order", async () => {
   const fileCount = inspectConcurrency + 3;
   // Reverse-staggered delays so later files finish fetching before earlier ones.
@@ -590,11 +683,11 @@ test("prepareConflict bounds concurrency and preserves deterministic blocks and 
   expect(proposal.changes.map((c) => c.path)).toEqual(["src/clean.ts", ...conflictPaths]);
 });
 
-test("prepareConflict validates modes, delete/modify and blobLimit before fetching any blobs", async () => {
+test("prepareConflict validates modes, delete/modify and local size limits before fetching any blobs", async () => {
   const oversized = setupMultiFile(3);
-  oversized.headEntries[oversized.headEntries.length - 1].size = blobLimit + 1;
+  oversized.headEntries[oversized.headEntries.length - 1].size = 2 * MiB + 1;
   await expect(oversized.prepare()).rejects.toThrow(
-    `src/file-02.ts supera el límite de ${blobLimit / 1024} KiB`,
+    `src/file-02.ts supera el límite local de 2 MiB`,
   );
   expect(oversized.metrics.blobCalls).toBe(0);
 

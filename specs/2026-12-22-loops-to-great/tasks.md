@@ -104,3 +104,24 @@ Local verification for 49 passed with Bun 1.4.5, Biome (`247` files clean), `tsc
 - [x] 49 follow-up. Exercise concurrent errors, preflight and pagination cooldowns, changed import branches, malformed responses and dismissal controls. Verify operator guidance and run repository checks.
 
 Local verification for the follow-up passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,113 Bun tests and 56 PC CI tests. The full Bun suite ran in an isolated checkout. Stitch requests used simulated responses. No production rollout.
+
+## Project review preferences
+
+- [x] Route review and scope through the saved preference without replay.
+- [x] Apply and verify the rolling local limit and usage counts.
+- [x] Document behavior and local validation.
+
+Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,140 Bun tests and 56 offline PC tests. Chromium preview covered project selection, section navigation, save and reload, switching back from the batch model selector, unsaved edits and widths from 320 to 1350 px. Provider calls were simulated. No deployment or production setting change.
+
+## Loop providers by role
+
+- [x] Implement and test provider controls.
+- [x] Verify documentation and local gates. Track rollout separately in the PR delivery.
+
+Local checks covered 1,146 Bun tests and 56 PC CI tests. A Chromium preview verified switching all six projects, keeping one role unchanged, reloading and individual settings at widths from 320 to 1350 px. Production activation requires updating the PC service between jobs before selecting the new roles.
+
+## Recovery from stalled reviews
+
+- [x] Verified timeout consent, late results, restart safety, Codex handoff, CI expiry, linked PR actions and dashboard states. Local checks passed with 1,150 Bun tests, 56 PC CI tests, Biome and TypeScript.
+
+Production rollout is separate. Deploy worker and dashboard after CI and verify the existing batch without requesting a retry.

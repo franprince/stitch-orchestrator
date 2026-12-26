@@ -37,3 +37,26 @@ Round 1 — Fran chose project activity first, separate counts and full workflow
 9. Handle empty, paused and non-`Lotes` states cleanly: hide `#overview-schedule` outside Resumen or when no projects are visible; show `En pausa` when publishable projects in scope are all paused and `Sin horario` when none have a scheduled window; keep `#wait-summary` visible when any project is running PC backup CI (`status === "pc"`) even with zero eligible PRs (showing the PC backup CI count and explanation alongside global free-slot counts), and hide `#wait-summary` when `data.turns` has neither waiting eligible entries nor active PC backup CI waits (empty or idle-only), in `Sin lote` mode, or outside Resumen (such as `#prs`). Keep both strips responsive without clipping or horizontal overflow at desktop and mobile widths.
 
 Preserve atomic batch and job changes, conditional recovery and note expiry. Check top-level snapshot fields read by classic scripts, including legacy pagination fallbacks.
+
+## Conflict proposals in Bloqueados
+
+10. For single and bulk proposals, let Git combine verified text files changed on both branches, including large files such as those in #256 and #248. Keep clean edits in the candidate. Show only actual conflicts to the model and operator. Bound local reads and reconstructed files separately from model input.
+11. Send complete conflict blocks with up to 12 surrounding lines per side and at most 300,000 serialized UTF-8 bytes overall. Shorten optional context first. Stop before inference if the conflicts alone exceed the budget. Keep proposal approval, revision checks, candidate verification and unrelated test equivalence limits intact.
+
+## Project settings (Fran's follow-up)
+
+12. Open Configuración from the project picker area or a specific overview row. Keep the repository selected across saves. Group its batch allowance, Claude activity and cap, Loop reviewer, CI policy, workflows and batch selector together. Distinguish shared limits and unavailable features. Preserve the existing worker controls and support older snapshots.
+13. Save only the named project with server-side scope, availability, field and revision checks. Keep GitHub checks mandatory. Allow suppressing new PC fallback requests for PRs independently of release and post-merge work. Keep workflow and job definitions under server control.
+14. Verify project isolation, keyboard and phone layouts, documentation and local gates. No production changes.
+
+## All Loop projects
+
+15. Fran requested a menu to switch Loop PR reviews across all projects. Show current reviewers and unconfigured projects. Save the exact eligible set in one transaction, including imported apps, independently of the visible filter. Reject changed membership or revision. Preserve all project limits, CI, pauses and ongoing claims. Support reverting to Claude and later single-project changes. Deploy the verified merge to both services.
+
+## Loop providers by role
+
+Offer per-project and bulk controls for each Loop role and shortcuts for all three. Leave unselected roles and unrelated settings unchanged. Show saved values and support a manual switch back after quota reset.
+
+## Recovery from stalled reviews
+
+Support an explicit, confirmed retry in the detail for a timed-out integration session without a PR. Never retry an uncertain dispatch. Recheck for late results, moved or superseded sources and pauses before enqueue and dispatch. Preserve history, approvals, CI and quotas. Show an actionable status for stalled Loop PRs.

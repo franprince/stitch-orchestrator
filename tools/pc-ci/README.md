@@ -4,6 +4,8 @@ El worker comprueba los jobs de GitHub Actions tras la revisión. Si un job obli
 
 El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesión local de `gh` para confirmar la anotación de facturación de cada fallo, el workflow, la rama, la base y la punta. Solo entonces agrega `stitch-ci-pc`. Un fallo real conserva la corrección habitual. Cada job de la nueva ejecución usa una VM descartable, de a una, con una etiqueta exclusiva para esa ejecución y registro JIT del repositorio. Cada lote nuevo empieza en GitHub.
 
+En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir los PRs de ese proyecto de la cola de respaldo. **GitHub con respaldo en la PC** vuelve a habilitar la consulta. El ajuste no cancela trabajos en curso ni altera los checks necesarios, la instalación de workflows, la revisión con Codex, las releases o el post-merge.
+
 ## Cuenta del agente
 
 El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor predeterminado `franprince`. Debe coincidir con la cuenta personal configurada en el worker y en la sesión de GitHub de la PC. Una cuenta inválida impide el arranque. Los proyectos de otro propietario se descartan. No compartas el directorio de reservas entre cuentas. Para actualizar, instalá juntos `agent.py`, `enroll.py`, `native.py` y `postmerge.py` entre jobs y reiniciá `stitch-ci.service`. La verificación especial de producción de Asaichi sigue limitada a la cuenta original.

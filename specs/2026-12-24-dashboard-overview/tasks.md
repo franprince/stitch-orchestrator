@@ -32,3 +32,41 @@ Validated hosted jobs in four projects and PC jobs in Asaichi and Bookmark Save 
 Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`), TypeScript (`bun run typecheck`), and the full Bun test suite (`bun test`, 990 passing tests across 58 files, including unit coverage for `#resumen`/empty hash visibility, `#overview-schedule` scheduled/paused/unscheduled/hidden-outside-Resumen states, `#wait-summary` populated/empty/idle states, `#releases` continuity, and `README.md` Dokploy card placement). Checked the preview in headless Chromium at desktop (`1280x800`) and mobile (`390x844`) widths confirming zero horizontal overflow, hidden `#publication` and `#batch-capacity` on Resumen, visible slim strips, and `Ver releases` navigation to `#releases`. Local verification is distinct from production rollout, which remains a separate step after merge to `develop`.
 
 - [x] Verify rollback, concurrent recovery, note keys and browser field access with the shared schema.
+
+## Conflict proposals in Bloqueados
+
+- [x] Reproduce the large clean merge and small conflict in large files with real Git.
+- [x] Separate local and model budgets and verify rejection paths.
+- [x] Replay #256 and #248 locally, check operator guidance and run the repository gates.
+
+Replayed #256 (`da484c6`) and #248 (`9f74f28`) against `develop` at `aacf6ec` using local Git objects, simulated GitHub metadata and a stand-in model. Only `src/page.ts` (2,879 bytes of model input) and `src/worker.ts` (1,246 bytes) needed proposals, respectively. Clean merges of `src/dashboard.test.ts` and `src/queue.ts` matched `git merge-tree` byte for byte. No branch updates, paid requests or production deployment.
+
+Bun 1.4.5 passed the frozen install, Biome, type checking and 1,118 tests, including 22 resolver tests. The full suite required local listener and browser access. The offline PC CI suite passed 56 tests.
+
+## Project settings
+
+- [x] Add scoped mutations, CI dispatch filtering and the private project summary.
+- [x] Connect the overview, project form, limits and model selector.
+- [x] Check the preview, regressions, docs and repository gates.
+
+Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,140 Bun tests and 56 offline PC tests. Chromium preview covered project selection, section navigation, save and reload, switching back from the batch model selector, unsaved edits and widths from 320 to 1350 px. Provider calls were simulated. No deployment or production setting change.
+
+## All Loop projects
+
+- [x] Add the reviewer-only option and validate the full target set atomically.
+- [x] Exercise the menu and regression suite and update instructions.
+
+Validated 1,141 Bun tests, 56 PC tests, frozen install, type checking, Biome and the six-project preview in Chromium. Verified persistence after reload, unchanged CI and limits, reverting to Claude in tests and stale target rejection. Production rollout follows the verified merge.
+
+## Loop providers by role
+
+- [x] Implement and test provider controls.
+- [x] Verify documentation and local gates. Track rollout separately in the PR delivery.
+
+Local checks covered 1,146 Bun tests and 56 PC CI tests. A Chromium preview verified switching all six projects, keeping one role unchanged, reloading and individual settings at widths from 320 to 1350 px. Production activation requires updating the PC service between jobs before selecting the new roles.
+
+## Recovery from stalled reviews
+
+- [x] Verified timeout consent, late results, restart safety, Codex handoff, CI expiry, linked PR actions and dashboard states. Local checks passed with 1,150 Bun tests, 56 PC CI tests, Biome and TypeScript.
+
+Production rollout is separate. Deploy worker and dashboard after CI and verify the existing batch without requesting a retry.
