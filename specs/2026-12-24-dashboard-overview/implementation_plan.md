@@ -18,3 +18,7 @@ Keep SQL in BatchStore, use shared schema predicates and let PlanningNotes own n
 10. For 12–14 extend ReviewControls and the dashboard snapshot and mutation. Filter PR pickup in pc-queue. Add a project form and scoped shortcuts to the existing accessible service dialog. Verify real preview saves and stale revisions, small viewports and legacy data.
 
 11. For criterion 15, extend the project menu with an explicit all-project choice and an independent reviewer-only action. Compare the listed targets against current Loop membership and routine availability. Test stale forms, persistence, isolation and preview interactions. Check the PR, merge to develop, verify both images and release worker before UI.
+
+## Loop providers by role
+
+Extend project policy validation, snapshot and editor with backward compatible fields. Test mixed updates, stale revisions, the bulk editor and project detail.

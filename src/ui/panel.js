@@ -4854,9 +4854,7 @@ function reviewControls(...intro) {
           el(
             "small",
             "muted",
-            data.projectSettings?.find((p) => p.repo === repo)?.routine?.reviewer === "codex"
-              ? "Selección con Claude · PRs con Codex en la PC"
-              : "Selección y PRs con rutina de Claude",
+            providerSummary(data.projectSettings?.find((p) => p.repo === repo)?.routine),
           ),
         );
       else if (!mode.astra)
@@ -5111,6 +5109,17 @@ function dependabotSection(expand = false) {
   if (expand || activeRows.length) group.open = true;
   return group;
 }
+const loopRoles = [
+  ["selection", "Selección de tareas", "Selección"],
+  ["reviewer", "Revisión y alcance", "Revisión"],
+  ["opinion", "Segundas opiniones", "Opiniones"],
+];
+function providerSummary(routine) {
+  const labels = loopRoles.map(([key]) => (routine?.[key] === "codex" ? "Codex" : "Claude"));
+  if (labels.every((label) => label === labels[0]))
+    return labels[0] === "Codex" ? "Todo con Codex · PC" : "Todo con Claude";
+  return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
+}
 function projectControls(initialRepo) {
   const projects = data.projectSettings;
   const form = workerForm("review-controls project-controls");
@@ -5147,10 +5156,47 @@ function projectControls(initialRepo) {
     choices.some(([key]) => key === initialRepo) ? initialRepo : choices[0][0],
     choices,
   );
-  const reviewers = [
-    ["claude", "Claude · Codex de respaldo"],
-    ["codex", "Codex · PC"],
-  ];
+  const providerFields = (routine, update) => {
+    const inputs = loopRoles.map(([key]) => {
+      const choices = [
+        ["claude", key === "reviewer" ? "Claude · Codex de respaldo" : "Claude"],
+        ["codex", "Codex · PC"],
+      ];
+      if (!routine) choices.unshift(["keep", "Sin cambios"]);
+      const picker = select(key, routine ? (routine[key] ?? "claude") : "keep", choices);
+      picker.disabled = !routine && !eligible.length;
+      picker.onchange = () => update(inputs);
+      return picker;
+    });
+    const shortcut = (value, label) => {
+      const control = button(
+        "btn",
+        label,
+        () => {
+          for (const input of inputs) input.value = value;
+          dirty = true;
+          update(inputs);
+        },
+        label,
+      );
+      control.disabled = inputs[0].disabled;
+      control.type = "button";
+      return control;
+    };
+    update(inputs);
+    return [
+      div(
+        "flex provider-shortcuts",
+        shortcut("codex", "Todo con Codex"),
+        shortcut("claude", "Todo con Claude"),
+      ),
+      div("project-fields", ...loopRoles.map(([, label], i) => field(label, inputs[i]))),
+      note(
+        "Codex espera a la PC con ChatGPT. La revisión incluye tareas sin PR. Si elegís Claude para revisión, Codex puede cubrir PRs y alcance cuando se agota el cupo. Los pedidos en curso conservan su proveedor.",
+      ),
+      note("Los lotes de integración y Dependabot se configuran por separado."),
+    ];
+  };
   const save = Object.assign(el("button", "btn primary", "Guardar proyecto"), {
     type: "submit",
     name: "action",
@@ -5187,39 +5233,31 @@ function projectControls(initialRepo) {
         .map((p) => p.repo)
         .sort()
         .join(",");
-      const picker = select("reviewer", "", [["", "Elegí un revisor"], ...reviewers]);
-      const update = () => {
-        const changed = eligible.filter((p) => p.routine.reviewer !== picker.value).length;
-        save.disabled = !picker.value || !changed;
+      const fields = providerFields(null, (inputs) => {
+        const chosen = inputs.filter((input) => input.value !== "keep");
+        const changed = eligible.filter((p) =>
+          chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
+        ).length;
+        save.disabled = !changed;
         save.textContent =
-          picker.value && !changed
+          chosen.length && !changed
             ? "Sin cambios"
             : "Aplicar a " + eligible.length + plural(eligible.length, " proyecto", " proyectos");
-      };
-      picker.onchange = update;
-      picker.disabled = !eligible.length;
-      update();
+      });
       editor.append(
         Object.assign(el("input"), { type: "hidden", name: "targets", value: targets }),
         div(
           "project-section",
-          el("h3", "settings-heading flex", icon("loops"), "Revisión de Loops"),
-          field("Revisor de PRs para todos los proyectos", picker),
-          note(
-            "Cambia la revisión y el alcance de los próximos PRs. Codex espera a la PC con ChatGPT. Se conservan la selección de tareas, los límites, el CI y las pausas.",
-          ),
-          el("h3", "settings-heading", "Revisores actuales"),
+          el("h3", "settings-heading flex", icon("loops"), "Proveedores de Loops"),
+          ...fields,
+          el("h3", "settings-heading", "Proveedores actuales"),
           ...loops.map((p) =>
             div(
               "reviewer-row flex",
               span("", p.repo),
               span(
                 p.routine ? "" : "muted",
-                !p.routine
-                  ? "Sin rutina · se omite"
-                  : p.routine.reviewer === "codex"
-                    ? "Codex · PC"
-                    : "Claude",
+                !p.routine ? "Sin rutina · se omite" : providerSummary(p.routine),
               ),
             ),
           ),
@@ -5249,16 +5287,6 @@ function projectControls(initialRepo) {
     };
     if (routine) {
       const { usage } = routine;
-      const reviewer = select("reviewer", routine.reviewer, reviewers);
-      const detail = note("");
-      const explain = () => {
-        detail.textContent =
-          reviewer.value === "codex"
-            ? "La revisión y el alcance esperan a la PC con ChatGPT. Claude sigue a cargo de la selección y las opiniones independientes."
-            : "Cuando se agota el cupo del proveedor, la PC puede revisar con Codex. La selección y las opiniones independientes siguen con Claude.";
-      };
-      reviewer.onchange = explain;
-      explain();
       const used = usage?.total ?? 0;
       const totals = projects.reduce(
         (s, p) => ({
@@ -5269,13 +5297,9 @@ function projectControls(initialRepo) {
       );
       section(
         "loops",
-        "Revisión de Loops",
-        div(
-          "project-fields",
-          field("Revisor de PRs", reviewer),
-          field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
-        ),
-        detail,
+        "Proveedores de Loops",
+        ...providerFields(routine, () => {}),
+        field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
         div(
           "routine-usage",
           el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
@@ -5304,7 +5328,7 @@ function projectControls(initialRepo) {
     } else
       section(
         "loops",
-        "Revisión de Loops",
+        "Proveedores de Loops",
         note(
           "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
         ),
@@ -5822,7 +5846,7 @@ function notice(message, bad = false, action = null) {
 }
 function workerFeedback(result, fallback = "") {
   const messages = {
-    reviewers: "Revisor de Loops guardado en todos los proyectos compatibles.",
+    reviewers: "Proveedores de Loops guardados en todos los proyectos compatibles.",
     project: "Configuración del proyecto guardada. Se aplica a los próximos pedidos.",
     save:
       "Configuración guardada. " +
