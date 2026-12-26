@@ -518,11 +518,14 @@ class Managed(unittest.TestCase):
                 bound.add(param.arg)
         return bound
 
-    def _local_bindings(self, scope_node, scope_nodes, fetchers, outer_paths=None, outer_dispatched=None):
+    def _local_bindings(
+        self, scope_node, scope_nodes, fetchers, outer_paths=None, outer_dispatched=None, outer_funcs=None
+    ):
         path_bindings = {k: set(v) for k, v in (outer_paths or {}).items()}
         dispatched_vars = set(outer_dispatched or ())
         local_fetchers = set(fetchers)
-        local_funcs = {}
+        local_funcs = {k: set(v) for k, v in (outer_funcs or {}).items()}
+        own_funcs = {}
         assignments = []
         assigned_names = set()
         global_names = set()
@@ -531,7 +534,7 @@ class Managed(unittest.TestCase):
         alias_rhs_ids = set()
         for sub in scope_nodes:
             if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                local_funcs.setdefault(sub.name, set()).add(sub)
+                own_funcs.setdefault(sub.name, set()).add(sub)
                 assigned_names.add(sub.name)
             elif isinstance(sub, ast.Global):
                 global_names.update(sub.names)
@@ -553,9 +556,12 @@ class Managed(unittest.TestCase):
         local_fetchers -= shadowed
         for shadowed_name in shadowed:
             path_bindings.pop(shadowed_name, None)
+            local_funcs.pop(shadowed_name, None)
         dispatched_vars -= shadowed
         if "api" in global_names and "api" not in params:
             local_fetchers.add("api")
+        for fn_name, fn_nodes in own_funcs.items():
+            local_funcs.setdefault(fn_name, set()).update(fn_nodes)
         changed = True
         while changed:
             changed = False
@@ -585,14 +591,22 @@ class Managed(unittest.TestCase):
     def _iter_function_scopes(self, root_node, initial_fetchers):
         seen = {}
         pending = []
+        def_envs = {}
+        called_funcs = set()
+        escaped_funcs = set()
 
-        def enqueue(fn_node, fetchers, paths, dispatched):
+        def enqueue(fn_node, fetchers, paths, dispatched, funcs):
             key = id(fn_node)
             if key not in seen:
-                seen[key] = (set(fetchers), {k: set(v) for k, v in paths.items()}, set(dispatched))
+                seen[key] = (
+                    set(fetchers),
+                    {k: set(v) for k, v in paths.items()},
+                    set(dispatched),
+                    {k: set(v) for k, v in funcs.items()},
+                )
                 pending.append(fn_node)
                 return
-            cur_fetchers, cur_paths, cur_dispatched = seen[key]
+            cur_fetchers, cur_paths, cur_dispatched, cur_funcs = seen[key]
             updated = False
             if not fetchers.issubset(cur_fetchers):
                 cur_fetchers.update(fetchers)
@@ -604,13 +618,48 @@ class Managed(unittest.TestCase):
             if not dispatched.issubset(cur_dispatched):
                 cur_dispatched.update(dispatched)
                 updated = True
+            for k, v in funcs.items():
+                if not v.issubset(cur_funcs.get(k, set())):
+                    cur_funcs.setdefault(k, set()).update(v)
+                    updated = True
             if updated:
                 pending.append(fn_node)
 
-        enqueue(root_node, set(initial_fetchers), {}, set())
+        def record_def_env(sub, fetchers, paths, dispatched, funcs):
+            key = id(sub)
+            if key not in def_envs:
+                def_envs[key] = (
+                    sub,
+                    set(fetchers),
+                    {k: set(v) for k, v in paths.items()},
+                    set(dispatched),
+                    {k: set(v) for k, v in funcs.items()},
+                )
+                return
+            _, cur_fetchers, cur_paths, cur_dispatched, cur_funcs = def_envs[key]
+            cur_fetchers.update(fetchers)
+            for k, v in paths.items():
+                cur_paths.setdefault(k, set()).update(v)
+            cur_dispatched.update(dispatched)
+            for k, v in funcs.items():
+                cur_funcs.setdefault(k, set()).update(v)
+
+        def enqueue_with_defaults(fn_id):
+            sub, def_fetchers, def_paths, def_dispatched, def_funcs = def_envs[fn_id]
+            nested_params = self._param_names(sub)
+            default_bound = self._default_fetcher_params(sub, def_fetchers)
+            enqueue(
+                sub,
+                (def_fetchers - nested_params) | default_bound,
+                {k: set(v) for k, v in def_paths.items() if k not in nested_params},
+                def_dispatched - nested_params,
+                {k: set(v) for k, v in def_funcs.items() if k not in nested_params},
+            )
+
+        enqueue(root_node, set(initial_fetchers), {}, set(), {})
         while pending:
             scope_node = pending.pop()
-            scope_fetchers, scope_paths, scope_dispatched = seen[id(scope_node)]
+            scope_fetchers, scope_paths, scope_dispatched, scope_funcs = seen[id(scope_node)]
             scope_nodes = self._scope_nodes(scope_node)
             (
                 path_bindings,
@@ -619,9 +668,13 @@ class Managed(unittest.TestCase):
                 local_funcs,
                 assigned_lambdas,
                 alias_rhs_ids,
-            ) = self._local_bindings(scope_node, scope_nodes, scope_fetchers, scope_paths, scope_dispatched)
+            ) = self._local_bindings(
+                scope_node, scope_nodes, scope_fetchers, scope_paths, scope_dispatched, scope_funcs
+            )
+            for sub in scope_nodes:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    record_def_env(sub, local_fetchers, path_bindings, dispatched_vars, local_funcs)
             yield scope_node, scope_nodes, path_bindings, dispatched_vars, local_fetchers, local_funcs
-            called_funcs = set()
             direct_lambda_calls = set()
             call_func_names = set()
             for sub in scope_nodes:
@@ -630,29 +683,32 @@ class Managed(unittest.TestCase):
                         nested = sub.func
                         direct_lambda_calls.add(id(nested))
                         called_funcs.add(id(nested))
-                        bound = self._bound_fetcher_params(sub, nested, local_fetchers, default_fetchers=local_fetchers)
+                        _, def_fetchers, def_paths, def_dispatched, def_funcs = def_envs[id(nested)]
+                        bound = self._bound_fetcher_params(sub, nested, local_fetchers, default_fetchers=def_fetchers)
                         nested_params = self._param_names(nested)
                         enqueue(
                             nested,
-                            (local_fetchers - nested_params) | bound,
-                            {k: set(v) for k, v in path_bindings.items() if k not in nested_params},
-                            dispatched_vars - nested_params,
+                            (def_fetchers - nested_params) | bound,
+                            {k: set(v) for k, v in def_paths.items() if k not in nested_params},
+                            def_dispatched - nested_params,
+                            {k: set(v) for k, v in def_funcs.items() if k not in nested_params},
                         )
                     elif isinstance(sub.func, ast.Name) and sub.func.id in local_funcs:
                         call_func_names.add(id(sub.func))
                         for nested in local_funcs[sub.func.id]:
                             called_funcs.add(id(nested))
+                            _, def_fetchers, def_paths, def_dispatched, def_funcs = def_envs[id(nested)]
                             bound = self._bound_fetcher_params(
-                                sub, nested, local_fetchers, default_fetchers=local_fetchers
+                                sub, nested, local_fetchers, default_fetchers=def_fetchers
                             )
                             nested_params = self._param_names(nested)
                             enqueue(
                                 nested,
-                                (local_fetchers - nested_params) | bound,
-                                {k: set(v) for k, v in path_bindings.items() if k not in nested_params},
-                                dispatched_vars - nested_params,
+                                (def_fetchers - nested_params) | bound,
+                                {k: set(v) for k, v in def_paths.items() if k not in nested_params},
+                                def_dispatched - nested_params,
+                                {k: set(v) for k, v in def_funcs.items() if k not in nested_params},
                             )
-            escaped_funcs = set()
             for sub in scope_nodes:
                 if (isinstance(sub, ast.Name)
                         and isinstance(sub.ctx, ast.Load)
@@ -661,22 +717,18 @@ class Managed(unittest.TestCase):
                         and id(sub) not in alias_rhs_ids):
                     for nested in local_funcs[sub.id]:
                         escaped_funcs.add(id(nested))
-            for sub in scope_nodes:
-                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                    escaped = id(sub) in escaped_funcs or (
-                        isinstance(sub, ast.Lambda)
+                elif (isinstance(sub, ast.Lambda)
                         and id(sub) not in direct_lambda_calls
-                        and id(sub) not in assigned_lambdas
-                    )
-                    if escaped or id(sub) not in called_funcs:
-                        nested_params = self._param_names(sub)
-                        default_bound = self._default_fetcher_params(sub, local_fetchers)
-                        enqueue(
-                            sub,
-                            (local_fetchers - nested_params) | default_bound,
-                            {k: set(v) for k, v in path_bindings.items() if k not in nested_params},
-                            dispatched_vars - nested_params,
-                        )
+                        and id(sub) not in assigned_lambdas):
+                    escaped_funcs.add(id(sub))
+            if not pending:
+                for fn_id in list(escaped_funcs):
+                    if fn_id in def_envs:
+                        enqueue_with_defaults(fn_id)
+            if not pending:
+                for fn_id in list(def_envs):
+                    if fn_id not in called_funcs:
+                        enqueue_with_defaults(fn_id)
 
     def _is_extracted_ci_control_helper(self, node, fetchers):
         for _, scope_nodes, path_bindings, dispatched_vars, local_fetchers, _ in self._iter_function_scopes(
@@ -940,6 +992,76 @@ class Managed(unittest.TestCase):
             + shadowed_api_helper
         )
         self.assertEqual(self._extracted_ci_control_helpers(caller_lambda_default), {"decide": ["_trace_shadow_api"]})
+
+        sibling_def_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_sibling_api(q)\n', 1)
+            + '\n\ndef _trace_sibling_api(q):\n'
+              '    def _record(api=api):\n'
+              '        api("/pulls/%d" % q["pr"])\n'
+              '    def _run():\n'
+              '        _record(print)\n'
+              '    _run()\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(sibling_def_override), {})
+
+        sibling_def_kw_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_sibling_api_kw(q)\n', 1)
+            + '\n\ndef _trace_sibling_api_kw(q):\n'
+              '    def _record(*, api=api):\n'
+              '        api("/pulls/%d" % q["pr"])\n'
+              '    def _run():\n'
+              '        _record(api=print)\n'
+              '    _run()\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(sibling_def_kw_override), {})
+
+        sibling_def_default = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_sibling_api_default(q)\n', 1)
+            + '\n\ndef _trace_sibling_api_default(q):\n'
+              '    def _record(api=api):\n'
+              '        api("/pulls/%d" % q["pr"])\n'
+              '    def _run():\n'
+              '        _record()\n'
+              '    _run()\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(sibling_def_default), {"decide": ["_trace_sibling_api_default"]})
+
+        sibling_def_shadowed_caller_default = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_sibling_shadowed_caller(q)\n', 1)
+            + '\n\ndef _trace_sibling_shadowed_caller(q):\n'
+              '    def _record(fetch=api):\n'
+              '        fetch("/pulls/%d" % q["pr"])\n'
+              '    def _run(api):\n'
+              '        _record()\n'
+              '    _run(print)\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(sibling_def_shadowed_caller_default), {"decide": ["_trace_sibling_shadowed_caller"]})
+
+        sibling_lambda_override = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_sibling_lambda(q)\n', 1)
+            + '\n\ndef _trace_sibling_lambda(q):\n'
+              '    record = lambda api=api: api("/pulls/%d" % q["pr"])\n'
+              '    def _run():\n'
+              '        record(print)\n'
+              '    _run()\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(sibling_lambda_override), {})
+
+        sibling_lambda_default = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_sibling_lambda_default(q)\n', 1)
+            + '\n\ndef _trace_sibling_lambda_default(q):\n'
+              '    record = lambda api=api: api("/pulls/%d" % q["pr"])\n'
+              '    def _run():\n'
+              '        record()\n'
+              '    _run()\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(sibling_lambda_default), {"decide": ["_trace_sibling_lambda_default"]})
 
         regressed = (
             'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
