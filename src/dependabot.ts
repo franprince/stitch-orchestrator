@@ -49,7 +49,7 @@ function parseMeta(raw: string | null | undefined): {
   reason?: DependabotReasonCode;
   invalid?: true;
 } {
-  if (raw == null || raw === "") return {};
+  if (raw == null) return {};
   try {
     const parsed = JSON.parse(raw) as StoredPC | null;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { invalid: true };

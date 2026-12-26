@@ -2228,6 +2228,7 @@ test("Dependencies preserves inactive flag on held PC evidence when re-processin
 
 test("Dependencies blocks corrupt PC evidence without merging or dispatching a new PC request", async () => {
   const corruptValues = [
+    "",
     "{corrupt-json",
     JSON.stringify({ run: "bad", attempt: 1, checkIds: [60] }),
     JSON.stringify([1, 2]),
