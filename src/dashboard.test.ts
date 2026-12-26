@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import ts from "typescript";
 import { Dashboard } from "./dashboard";
 import {
   batchDetailData,
@@ -20,14 +21,31 @@ import { dashboardPage } from "./page";
 import { Queue } from "./queue";
 import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
-import { uiText } from "./ui/frame";
+import { dashboardAssets, uiText } from "./ui/frame";
 import { symbols } from "./ui/icons";
+import type { DashboardSnapshot } from "./ui/snapshot";
 import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 
 import { GitHubLogin } from "./oauth";
+
+function extractDashboardData(html: string) {
+  const match = html.match(
+    /<script id="dashboard-data" type="application\/json">([\s\S]*?)<\/script>/,
+  );
+  if (!match) throw Error("Missing #dashboard-data JSON script");
+  return match[1];
+}
+
+function extractDashboardScript(html: string) {
+  const json = extractDashboardData(html);
+  return dashboardAssets.dashboardJs.content.replace(
+    /let data = JSON\.parse\([^;]+\);/,
+    `let data = ${json};`,
+  );
+}
 
 function setup(owner = "42", env?: Record<string, string>) {
   const q = new Queue();
@@ -79,6 +97,35 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("Loop targets follow replacement of the batch repository list", () => {
+  const { panel } = setupWithLoops([repo]);
+  panel.configured = true;
+  panel.loops!.automaticPRs = () => new Set([101]);
+  panel.metrics.openPullRows = () => [
+    {
+      repo,
+      num: 101,
+      title: "Linked",
+      sha: "a".repeat(40),
+      base: "develop",
+      updated: "2026-12-20T00:00:00Z",
+      state: "OPEN",
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      modified: false,
+      scope: { status: "ok" },
+    },
+  ];
+  const targets = panel.worker.loopTargets!;
+  expect(targets(repo)).toHaveLength(1);
+  panel.batchRepos = [];
+  expect(targets(repo)).toEqual([]);
+  panel.batchRepos = [repo];
+  expect(targets(repo)).toHaveLength(1);
+});
+
 test("private deployment cards refresh independently and never grant release access", async () => {
   const bookmark = "bookmark-save";
   const { panel, send, login } = setupWithLoops([ownRepo, bookmark]);
@@ -293,13 +340,13 @@ test("PR titles never break out of the script", async () => {
   await login();
   const page = await (await send("")).text();
   expect(page).not.toContain("</script><img");
-  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const code = extractDashboardScript(page);
   expect(() => new Function(code)).not.toThrow();
 });
 
 // Run the served script on #releases, including the shared GitHub sync status.
 function renderReleases(html: string) {
-  const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const code = extractDashboardScript(html);
   class Element {
     constructor(
       _label = "",
@@ -1308,7 +1355,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   expect(page).toContain('value="waiting">Esperando lote</option>');
 
   // Execute the panel script against a minimal DOM harness to verify rendering branches.
-  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const code = extractDashboardScript(page);
   const makeNode = (tag: string): any => {
     const node: any = {
       tagName: tag.toUpperCase(),
@@ -7145,11 +7192,11 @@ test("dashboard client assets harden release notes, refresh, and state fallbacks
   const page = await (await send("")).text();
 
   // Continuous spinner animation during slow refreshes
-  expect(page).toMatch(
+  expect(dashboardAssets.dashboardCss.content).toMatch(
     /#refresh\[aria-busy\] \.icon\s*\{\s*animation: spin 0?\.55s linear infinite;?\s*\}/,
   );
 
-  const script = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const script = extractDashboardScript(page);
   expect(() => new Function(script)).not.toThrow();
 
   const code = script.replace(/\s+/g, " ");
@@ -9735,7 +9782,7 @@ test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars
   }
 
   // Dynamic modal triggers and showDetail focus handling
-  const script = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const script = extractDashboardScript(page);
   expect(script).toContain('association.setAttribute("aria-haspopup", "dialog")');
   expect(script).toContain('more.setAttribute("aria-haspopup", "dialog")');
   expect(script).toContain('help.setAttribute("aria-haspopup", "dialog")');
@@ -9744,7 +9791,7 @@ test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars
   expect(script).toContain("heading.focus({ preventScroll: true })");
 
   // Desktop scrollbar stability and expandable batch-map source rows
-  const style = page.match(/<style>([\s\S]*?)<\/style>/)![1];
+  const style = dashboardAssets.dashboardCss.content;
   expect(style).toMatch(/:root\s*\{[^}]*scrollbar-gutter:\s*stable/);
   expect(style).toContain("grid-auto-rows: minmax(86px, 1fr)");
   expect(style).toMatch(/\.map-track \.join\s*\{[^}]*align-self:\s*stretch/);
@@ -16447,7 +16494,7 @@ test("POST /dashboard/retry-scope enforces auth, CSRF, SHA revision, protects co
 test("PR detail UI renders distinct copy and retry control for Astra provider errors vs confirmed manual reasons", async () => {
   const { panel } = setup();
   const html = dashboardPage(panel.snapshot("t"), "n");
-  const code = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1];
+  const code = extractDashboardScript(html);
   const makeNode = (tag: string): any => ({
     tagName: tag.toUpperCase(),
     children: [] as any[],
@@ -19870,7 +19917,7 @@ test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0
     "createModalMutation",
     "postForm",
     "displayList",
-    "githubRepo",
+    "githubBase",
     "showDetail",
     "refresh",
     "wirePrDialogTrigger",
@@ -19915,7 +19962,7 @@ test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0
       },
     }),
     () => {},
-    (repo: string) => repo,
+    (repo: string) => "https://github.com/franprince/" + repo,
     (_title: string, ...content: FakeNode[]) => {
       dialogBody.replaceChildren(...content);
       dialogBody.scrollTop = 0;
@@ -22829,6 +22876,12 @@ test("Loops groups multi-project stale sync notices below urgent alerts, preserv
   expect(nodes(tiered[4]).find((n) => n.tagName === "DETAILS")).toBeUndefined();
   expect(text(tiered[4])).toContain("asaichi-coffee · Stitch desactualizado (hace 9 min)");
 
+  board = { ...board, revision: 4, claudeRetryAt: Date.now() + 120_000 };
+  await h.api.refresh();
+  expect(text(get("loop-alerts"))).toContain(
+    "Cupo de Claude agotado. Las nuevas rutinas esperan hasta",
+  );
+
   // 5. CSS uses muted neutral surface (--inset) and muted text (--muted).
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
   expect(css).toMatch(
@@ -23040,11 +23093,9 @@ test("dashboard snapshots strip internal release fields across page loads, polls
 
   await login();
 
-  // 1. Page load: GET /dashboard embeds lean releases in inline snapshot.
+  // 1. Page load: GET /dashboard embeds lean releases in JSON data block.
   const pageHtml = await (await send("")).text();
-  const match = pageHtml.match(/let data = (\{.*?\});\n/s);
-  expect(match).not.toBeNull();
-  const pageSnapshot = JSON.parse(match![1]);
+  const pageSnapshot = JSON.parse(extractDashboardData(pageHtml));
   assertLeanReleases(pageSnapshot.releases);
 
   // 2. Poll: GET /dashboard/data returns lean releases.
@@ -23205,4 +23256,71 @@ test("overview renders skip hidden #deploys rebuilds and opening #releases rende
   expect(deploysRebuildCount).toBe(3);
   expect(deploys.children).toHaveLength(12);
   expect(deploys.children[0].getAttribute("aria-label")).toContain("Falló");
+});
+
+test("dashboard links use the snapshot owner and repository aliases", () => {
+  const { panel } = setup();
+  const data = {
+    ...panel.snapshot("test"),
+    githubOwner: "demo-owner",
+    repoSlugs: { "old-name": "new-name" },
+  };
+  expect(dashboardPage(data, "nonce")).toContain("<strong>demo-owner</strong>");
+  const script = uiText("panel.js");
+  const links = new Function(
+    "data",
+    script.slice(script.indexOf("const githubRepo ="), script.indexOf("function externalLink")) +
+      "; return { githubBase, githubPath };",
+  )(data);
+  expect(links.githubBase("old-name")).toBe("https://github.com/demo-owner/new-name");
+  expect(links.githubPath("another")).toBe("demo-owner/another");
+  expect(() => dashboardPage({ ...data, githubOwner: "<unsafe>" }, "nonce")).toThrow();
+});
+
+test("classic scripts read only declared dashboard snapshot fields", () => {
+  const { panel } = setup();
+  const snapshot: DashboardSnapshot = {
+    ...panel.snapshot("test"),
+    canImportLoops: true,
+    batches: [],
+    batchesTotal: 0,
+  };
+  const keys = new Set<string>();
+  function visit(node: ts.Node) {
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "data"
+    )
+      keys.add(node.name.text);
+    if (
+      ts.isElementAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "data" &&
+      ts.isStringLiteral(node.argumentExpression)
+    )
+      keys.add(node.argumentExpression.text);
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer &&
+      ts.isIdentifier(node.initializer) &&
+      node.initializer.text === "data" &&
+      ts.isObjectBindingPattern(node.name)
+    )
+      for (const field of node.name.elements)
+        keys.add((field.propertyName ?? field.name).getText());
+    ts.forEachChild(node, visit);
+  }
+  for (const file of new Bun.Glob("*.js").scanSync({ cwd: import.meta.dir + "/ui" }))
+    visit(
+      ts.createSourceFile(
+        file,
+        readFileSync(import.meta.dir + "/ui/" + file, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.JS,
+      ),
+    );
+  expect(keys.has("csrf")).toBeTrue();
+  expect([...keys].filter((key) => !Object.hasOwn(snapshot, key))).toEqual([]);
 });
