@@ -39,7 +39,6 @@ export async function orchestratorCI(
     fallback.save(pc);
     if (pc) return "checking";
   }
-  const targets: { run: any; name: string }[] = [];
   for (const [workflow, name] of orchestratorJobs) {
     const run = runs.workflow_runs
       .filter((r: { path?: string }) => r.path === ".github/workflows/" + workflow)
@@ -57,25 +56,21 @@ export async function orchestratorCI(
     if (["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status))
       return "checking";
     if (run.status !== "completed" || run.conclusion !== "success") return "ci_failed";
-    targets.push({ run, name });
+    const response = await api(runJobsPath(run.id));
+    if (!Array.isArray(response?.jobs) || response.jobs.length !== response.total_count)
+      return "ci_failed";
+    if (!(await nativeResult(api, x, run, response.jobs, fallback?.previous))) return "ci_failed";
+    const jobs = response.jobs.filter((j: { name?: string }) => j.name === name);
+    if (
+      jobs.length !== 1 ||
+      jobs[0].run_id !== run.id ||
+      jobs[0].head_sha !== head ||
+      jobs[0].status !== "completed" ||
+      jobs[0].conclusion !== "success"
+    )
+      return "ci_failed";
   }
-  const results = await Promise.all(
-    targets.map(async ({ run, name }) => {
-      const response = await api(runJobsPath(run.id));
-      if (!Array.isArray(response?.jobs) || response.jobs.length !== response.total_count)
-        return false;
-      if (!(await nativeResult(api, x, run, response.jobs, fallback?.previous))) return false;
-      const jobs = response.jobs.filter((j: { name?: string }) => j.name === name);
-      return (
-        jobs.length === 1 &&
-        jobs[0].run_id === run.id &&
-        jobs[0].head_sha === head &&
-        jobs[0].status === "completed" &&
-        jobs[0].conclusion === "success"
-      );
-    }),
-  );
-  return results.every(Boolean) ? "passed" : "ci_failed";
+  return "passed";
 }
 
 // Several browser scripts share global declarations. Compare both pinned

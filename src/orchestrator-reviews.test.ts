@@ -1057,7 +1057,7 @@ test("advance reuses inspected PR data, revalidates feedback after CI, and paral
   expect(cleanTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
   expect(
     cleanTrace.overlapCount("actions/runs/1/jobs?per_page=100", "actions/runs/2/jobs?per_page=100"),
-  ).toBe(1);
+  ).toBe(0);
 
   const approvedTrace = await trace("approved");
   expect(approvedTrace.result).toBe("merged");
@@ -1072,78 +1072,67 @@ test("advance reuses inspected PR data, revalidates feedback after CI, and paral
       "actions/runs/1/jobs?per_page=100",
       "actions/runs/2/jobs?per_page=100",
     ),
-  ).toBe(1);
+  ).toBe(0);
 });
 
-test("orchestratorCI validates all runs before fetching jobs and fetches workflow jobs concurrently", async () => {
+test("orchestratorCI detects a failed or skipped first workflow job before a pending second workflow", async () => {
   const base = "c".repeat(40);
-  const makeRuns = () =>
-    ["ci.yml", "container-release.yml"].map((name, i) => ({
-      id: i + 1,
+  const makeRuns = (secondStatus: string) => [
+    {
+      id: 1,
       head_sha: sha,
       head_branch: pr.head.ref,
       head_repository: pr.head.repo,
       event: "pull_request",
-      path: ".github/workflows/" + name,
+      path: ".github/workflows/ci.yml",
       status: "completed",
       conclusion: "success",
       pull_requests: [{ number: num, base: { ref: "develop", sha: base }, head: { sha } }],
-    }));
+    },
+    {
+      id: 2,
+      head_sha: sha,
+      head_branch: pr.head.ref,
+      head_repository: pr.head.repo,
+      event: "pull_request",
+      path: ".github/workflows/container-release.yml",
+      status: secondStatus,
+      conclusion: null,
+      pull_requests: [{ number: num, base: { ref: "develop", sha: base }, head: { sha } }],
+    },
+  ];
 
-  // If the second workflow fails or is still running, exit early with zero job fetches.
-  for (const [label, mutate, expected] of [
-    ["missing second workflow", (runs: ReturnType<typeof makeRuns>) => runs.pop(), "ci_failed"],
-    [
-      "pending second workflow",
-      (runs: ReturnType<typeof makeRuns>) => {
-        runs[1].status = "in_progress";
-      },
-      "checking",
-    ],
-    [
-      "failed second workflow",
-      (runs: ReturnType<typeof makeRuns>) => {
-        runs[1].conclusion = "failure";
-      },
-      "ci_failed",
-    ],
+  for (const [label, secondStatus, jobConclusion, expected] of [
+    ["skipped first job with in-progress second workflow", "in_progress", "skipped", "ci_failed"],
+    ["failed first job with queued second workflow", "queued", "failure", "ci_failed"],
+    ["passing first job with in-progress second workflow", "in_progress", "success", "checking"],
   ] as const) {
-    const runs = makeRuns();
-    mutate(runs);
+    const runs = makeRuns(secondStatus);
     const jobCalls: string[] = [];
     const api: API = async (path) => {
       if (path.startsWith("actions/runs?"))
         return { total_count: runs.length, workflow_runs: runs };
       jobCalls.push(path);
-      return { total_count: 0, jobs: [] };
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            name: "Verify",
+            run_id: 1,
+            head_sha: sha,
+            status: "completed",
+            conclusion: jobConclusion,
+          },
+        ],
+      };
     };
     const result = await orchestratorCI(api, num, sha, base, pr.head.ref);
-    expect({ label, result, jobCalls }).toEqual({ label, result: expected, jobCalls: [] });
+    expect({ label, result, jobCalls }).toEqual({
+      label,
+      result: expected,
+      jobCalls: ["actions/runs/1/jobs?per_page=100"],
+    });
   }
-
-  // When both workflows pass validation, fetch both job lists in the same wave.
-  const runs = makeRuns();
-  const inFlight = new Set<string>();
-  let concurrentJobs = false;
-  const api: API = async (path) => {
-    if (path.startsWith("actions/runs?")) return { total_count: runs.length, workflow_runs: runs };
-    inFlight.add(path);
-    if (
-      inFlight.has("actions/runs/1/jobs?per_page=100") &&
-      inFlight.has("actions/runs/2/jobs?per_page=100")
-    )
-      concurrentJobs = true;
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    inFlight.delete(path);
-    const id = path.includes("/1/") ? 1 : 2;
-    const name = id === 1 ? "Verify" : "Build and smoke test container";
-    return {
-      total_count: 1,
-      jobs: [{ name, run_id: id, head_sha: sha, status: "completed", conclusion: "success" }],
-    };
-  };
-  expect(await orchestratorCI(api, num, sha, base, pr.head.ref)).toBe("passed");
-  expect(concurrentJobs).toBe(true);
 });
 
 test("automatic merge re-reads feedback after CI and aborts when an objection arrives during verification", async () => {
