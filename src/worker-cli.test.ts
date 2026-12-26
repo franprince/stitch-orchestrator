@@ -552,7 +552,7 @@ test("an ambiguous local handoff never repeats the remote POST, including after 
 test("a rejected handoff is retried until Claude accepts it", async () => {
   for (const mode of ["codex", "routine"]) {
     const { worker, plan } = setup(["ok"], 1, mode);
-    const statuses = [401, 429, 200];
+    const statuses = [429, 429, 200];
     let sent = 0;
     worker.request = Object.assign(
       async () => {
@@ -566,9 +566,21 @@ test("a rejected handoff is retried until Claude accepts it", async () => {
     await worker.launch(plan);
     await worker.waitForLocalReviews();
     for (let i = 0; i < 4; i++) await worker.step(worker.all()[0]);
-    expect(sent).toBe(2);
-    const clock = spyOn(Date, "now").mockReturnValue(worker.all()[0].routineWait!.until);
+    expect(sent).toBe(1);
+    expect(worker.all()[0].dispatchFailures).toBe(1);
+    const firstRetry = worker.all()[0].dispatchRetryAt!;
+    expect(firstRetry).toBeGreaterThan(Date.now());
+    const clock = spyOn(Date, "now").mockReturnValue(firstRetry);
     try {
+      await worker.step(worker.all()[0]);
+      expect(sent).toBe(2);
+      expect(worker.all()[0].dispatchFailures).toBe(2);
+      const secondRetry = worker.all()[0].dispatchRetryAt!;
+      expect(secondRetry).toBeGreaterThan(firstRetry);
+      clock.mockReturnValue(secondRetry - 1);
+      await worker.step(worker.all()[0]);
+      expect(sent).toBe(2);
+      clock.mockReturnValue(secondRetry);
       await worker.step(worker.all()[0]);
     } finally {
       clock.mockRestore();
@@ -576,6 +588,8 @@ test("a rejected handoff is retried until Claude accepts it", async () => {
     expect(sent).toBe(3);
     expect(worker.all()[0]).toMatchObject({ state: "awaiting", session: "cse_valid" });
     expect(worker.all()[0].dispatchRejected).toBeUndefined();
+    expect(worker.all()[0].dispatchRetryAt).toBeUndefined();
+    expect(worker.all()[0].dispatchFailures).toBeUndefined();
   }
 });
 
@@ -583,44 +597,52 @@ async function rejectedRoutine(previous?: number) {
   const fixture = setup([], 1, "routine");
   const { worker, plan } = fixture;
   const accepted = worker.request;
-  worker.request = Object.assign(async () => new Response(null, { status: 401 }), {
+  worker.request = Object.assign(async () => new Response(null, { status: 429 }), {
     preconnect: fetch.preconnect,
   });
   await worker.launch(plan, previous);
   worker.request = accepted;
-  expect(worker.all()[0].dispatchRejected).toBe(true);
+  expect(worker.all()[0]).toMatchObject({ dispatchRejected: true, dispatchFailures: 1 });
+  expect(worker.all()[0].dispatchRetryAt).toBeGreaterThan(0);
   return fixture;
 }
 
 test("a rejected routine waits through a review pause and rechecks CI before resending", async () => {
   const { worker, plan, runs, routines } = await rejectedRoutine();
-  worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
-  await worker.step(worker.all()[0]);
-  expect(worker.all()[0].dispatchRejected).toBe(true);
-  worker.controls.change(new URLSearchParams("revision=1&action=resume&limit=6"), [repo]);
-  runs.push({
-    id: 42,
-    head_sha: plan.items[0].head_sha,
-    head_branch: "stitch/test",
-    event: "pull_request",
-    path: ".github/workflows/ci.yml",
-    status: "completed",
-    conclusion: "failure",
-  });
-  await worker.step(worker.all()[0]);
-  expect(worker.all()[0].state).toBe("retryQueued");
-  expect(routines).toHaveLength(0);
+  const retryAt = worker.all()[0].dispatchRetryAt!;
+  const clock = spyOn(Date, "now").mockReturnValue(retryAt);
+  try {
+    worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+    await worker.step(worker.all()[0]);
+    expect(worker.all()[0].dispatchRejected).toBe(true);
+    worker.controls.change(new URLSearchParams("revision=1&action=resume&limit=6"), [repo]);
+    runs.push({
+      id: 42,
+      head_sha: plan.items[0].head_sha,
+      head_branch: "stitch/test",
+      event: "pull_request",
+      path: ".github/workflows/ci.yml",
+      status: "completed",
+      conclusion: "failure",
+    });
+    await worker.step(worker.all()[0]);
+    expect(worker.all()[0].state).toBe("retryQueued");
+    expect(routines).toHaveLength(0);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 test("a rejected routine cannot cross the one-hour deadline during GitHub checks", async () => {
   const { worker, routines, api } = await rejectedRoutine();
   const [batch] = worker.all();
-  const clock = spyOn(Date, "now").mockReturnValue(batch.started + 3599999);
+  const origin = batch.routineWait?.until ?? batch.started;
+  const clock = spyOn(Date, "now").mockReturnValue(origin + 3599999);
   try {
     worker.client =
       () =>
       async (...args) => {
-        clock.mockReturnValue(batch.started + 3600001);
+        clock.mockReturnValue(origin + 3600001);
         return api(...args);
       };
     await worker.step(batch);
@@ -659,7 +681,12 @@ test("rejected integration repairs only retry against the same open, unopposed P
           return [{ state: "CHANGES_REQUESTED", author_association: "OWNER", user: { id: 1 } }];
         return api(path, ...rest);
       };
-    await worker.step(repair);
+    const clock = spyOn(Date, "now").mockReturnValue(repair.dispatchRetryAt!);
+    try {
+      await worker.step(repair);
+    } finally {
+      clock.mockRestore();
+    }
     expect(routines).toHaveLength(outcome === "current" ? 1 : 0);
     expect(worker.findById(repair.id)?.state).toBe(outcome === "current" ? "awaiting" : "hold");
   }
@@ -672,25 +699,156 @@ test("a rejected routine stops after an hour, changed inputs or an ambiguous ret
     worker.request = Object.assign(
       async () => {
         if (++sent > 1) throw Error("lost");
-        return Response.json({}, { status: 401 });
+        return Response.json({}, { status: 429 });
       },
       { preconnect: fetch.preconnect },
     );
     await worker.launch(plan);
     const [b] = worker.all();
-    expect(b).toMatchObject({ state: "awaiting", dispatchRejected: true });
-    if (outcome === "timeout") worker.save({ ...b, started: Date.now() - 3600001 }, "awaiting");
-    if (outcome === "stale") changes.base = "d".repeat(40);
-    if (outcome === "lost") {
-      await expect(worker.step(worker.all()[0])).rejects.toThrow("lost");
-      expect(worker.all()[0].dispatchRejected).toBeUndefined();
-      expect(sent).toBe(2);
-      continue;
+    expect(b).toMatchObject({ state: "awaiting", dispatchRejected: true, dispatchFailures: 1 });
+    const retryAt = b.dispatchRetryAt!;
+    const clock = spyOn(Date, "now").mockReturnValue(
+      outcome === "timeout" ? retryAt + 3600001 : retryAt,
+    );
+    try {
+      if (outcome === "stale") changes.base = "d".repeat(40);
+      if (outcome === "lost") {
+        await expect(worker.step(worker.all()[0])).rejects.toThrow("lost");
+        expect(worker.all()[0].dispatchRejected).toBeUndefined();
+        expect(sent).toBe(2);
+        continue;
+      }
+      await worker.step(worker.all()[0]);
+      expect(worker.all()[0].state).toBe("hold");
+      expect(sent).toBe(1);
+    } finally {
+      clock.mockRestore();
     }
-    await worker.step(worker.all()[0]);
-    expect(worker.all()[0].state).toBe("hold");
-    expect(sent).toBe(1);
   }
+});
+
+test("permanent HTTP 400, 401, 403, and 404 rejections hold immediately with 0 follow-up calls", async () => {
+  for (const status of [400, 401, 403, 404]) {
+    const { worker, plan, api } = setup([], 1, "routine");
+    let githubGets = 0;
+    let routinePosts = 0;
+    worker.client =
+      () =>
+      async (...args) => {
+        githubGets++;
+        return api(...args);
+      };
+    worker.request = Object.assign(
+      async () => {
+        routinePosts++;
+        return new Response(null, { status });
+      },
+      { preconnect: fetch.preconnect },
+    );
+    await worker.launch(plan);
+    const [b] = worker.all();
+    expect(b.state).toBe("hold");
+    expect(b.message).toContain(`Routine HTTP ${status}`);
+    expect(b.reason).toEqual({
+      code: "routine_dispatch_rejected",
+      params: { detail: `Routine HTTP ${status}` },
+    });
+    expect(b.dispatchRejected).toBeUndefined();
+    expect(b.dispatchRetryAt).toBeUndefined();
+    expect(b.dispatchFailures).toBeUndefined();
+    expect(worker.findActive()).toHaveLength(0);
+    expect(worker.budget([repo]).activeRepos).toEqual([]);
+    expect(worker.delayMs([repo])).toBe(120000);
+    const getsAfterLaunch = githubGets;
+    const postsAfterLaunch = routinePosts;
+    await worker.step(b);
+    expect(githubGets).toBe(getsAfterLaunch);
+    expect(routinePosts).toBe(postsAfterLaunch);
+  }
+});
+
+test("HTTP 429 applies capped exponential backoff, skips inputs before retryAt, and holds after 5 retries", async () => {
+  const { worker, plan, api } = setup([], 1, "routine");
+  let now = Date.parse("2026-12-25T12:00:00Z");
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  let githubGets = 0;
+  let routinePosts = 0;
+  worker.client =
+    () =>
+    async (...args) => {
+      githubGets++;
+      return api(...args);
+    };
+  worker.request = Object.assign(
+    async () => {
+      routinePosts++;
+      return new Response(null, { status: 429, headers: { "retry-after": "1" } });
+    },
+    { preconnect: fetch.preconnect },
+  );
+  try {
+    await worker.launch(plan);
+    expect(routinePosts).toBe(1);
+    const expectedMinutes = [2, 4, 8, 16, 30];
+    for (let i = 0; i < expectedMinutes.length; i++) {
+      const b = worker.all()[0];
+      expect(b.state).toBe("awaiting");
+      expect(b.dispatchRejected).toBe(true);
+      expect(b.dispatchFailures).toBe(i + 1);
+      expect(b.dispatchRetryAt).toBe(now + expectedMinutes[i] * 60_000);
+      if (expectedMinutes[i] * 60_000 >= 120_000) {
+        expect(worker.delayMs([repo])).toBe(120_000);
+      }
+      const getsBeforeWait = githubGets;
+      const postsBeforeWait = routinePosts;
+      now = b.dispatchRetryAt! - 1;
+      await worker.step(b);
+      expect(githubGets).toBe(getsBeforeWait);
+      expect(routinePosts).toBe(postsBeforeWait);
+      now = b.dispatchRetryAt!;
+      await worker.step(b);
+      expect(routinePosts).toBe(postsBeforeWait + 1);
+    }
+    const exhausted = worker.all()[0];
+    expect(exhausted.state).toBe("hold");
+    expect(exhausted.dispatchFailures).toBe(6);
+    expect(exhausted.dispatchRejected).toBeUndefined();
+    expect(exhausted.dispatchRetryAt).toBeUndefined();
+    expect(exhausted.reason).toEqual({
+      code: "routine_retry_exhausted",
+      params: { detail: "Routine HTTP 429" },
+    });
+    expect(worker.findActive()).toHaveLength(0);
+    expect(worker.budget([repo]).activeRepos).toEqual([]);
+    const getsAtHold = githubGets;
+    const postsAtHold = routinePosts;
+    now += 60 * 60_000;
+    await worker.step(exhausted);
+    expect(githubGets).toBe(getsAtHold);
+    expect(routinePosts).toBe(postsAtHold);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("legacy awaiting batches with dispatchRejected and no dispatchRetryAt retry cleanly", async () => {
+  const { worker, plan, routines } = setup([], 1, "routine");
+  worker.save(
+    {
+      ...plan,
+      id: "legacy-rejected",
+      attempt: 1,
+      started: Date.now(),
+      state: "awaiting",
+      review: { model: "sonnet", files: 1, lines: 2, reasons: [] },
+      dispatchRejected: true,
+    },
+    "awaiting",
+  );
+  await worker.step(worker.all()[0]);
+  expect(routines).toHaveLength(1);
+  expect(worker.all()[0]).toMatchObject({ state: "awaiting", session: "cse_valid" });
+  expect(worker.all()[0].dispatchRejected).toBeUndefined();
 });
 
 test("midnight Claude reset preserves the review clock and rechecks inputs after a long wait", async () => {

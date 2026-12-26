@@ -99,6 +99,16 @@ const batchReasons = {
     " sobre develop actualizado.",
   recovery_inputs_changed:
     "Cambió un PR de origen o el test verificado antes del reintento. Se requiere una nueva inspección.",
+  routine_dispatch_rejected: (p) =>
+    (p?.detail
+      ? "Claude rechazó el envío de la rutina (" + p.detail + ")."
+      : "Claude rechazó el envío de la rutina.") +
+    " Verificá las credenciales y el ID del trigger antes de reintentar.",
+  routine_retry_exhausted: (p) =>
+    (p?.detail
+      ? "Se agotaron los reintentos por límite de Claude (" + p.detail + ")."
+      : "Se agotaron los reintentos por límite de Claude.") +
+    " Reintentá el lote cuando se recupere el cupo.",
   blocked_or_unexpected:
     "El resultado original quedó bloqueado o fuera del alcance del lote. Revisá los PRs de origen.",
 };
