@@ -28,6 +28,7 @@ export type ClassifiedRow = ReturnType<typeof classify>[number] & {
   integration?: boolean;
   originBatchId?: string;
   loopPR?: boolean;
+  canRecheckLoop?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
   loopFailed?: boolean;

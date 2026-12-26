@@ -3353,15 +3353,25 @@ for (const priorRepair of [false, true]) {
     const [check] = pendingChecks(s.db, [repo]);
     expect(check).toMatchObject({ pr: 8, run: 24, job: 25, head, base });
     expect(confirmChecks(s.db, check.id)).toBeTrue();
-    await s.boot().tick();
-    await s.boot().tick();
+    const waiting = s.boot();
+    await waiting.tick();
+    expect(waiting.pendingReview(repo, 8, head)).toMatchObject({ progress: true });
+    expect(waiting.recheck(repo, 8, head)).toBeTrue();
+    await waiting.tick();
+    expect(waiting.pendingReview(repo, 8, head)).toMatchObject({ progress: true });
     expect(s.messages).toHaveLength(1);
     expect(s.messages[0]).toContain("sin modificar");
     expect(s.pr.merged).toBeFalse();
     s.task.state = "COMPLETED";
     s.task.updated = Date.now() + 100;
+    s.db.run("UPDATE loop_checks SET confirmed=confirmed-181000");
+    const live = s.cycle.client;
+    s.cycle.client = (...args) => Object.assign(live(...args), { confirmGreen: async () => true });
     await s.boot().tick();
     expect(s.pr.merged).toBeFalse();
+    await s.boot().tick();
+    expect(s.pr.merged).toBeFalse();
+    expect(confirmChecks(s.db, check.id)).toBeTrue();
     await s.boot().tick();
     expect(s.pr.merged).toBeTrue();
   });
@@ -3682,6 +3692,39 @@ test("Codex primary waits for pickup across restart, never replays a claimed rev
   expect(s.loops.capacity().credit.used).toBe(0);
 });
 
+test("an expired confirmed Claude review transfers once only after checking for late evidence", async () => {
+  for (const mode of ["absent", "ambiguous", "invalid", "late"]) {
+    const s = reviewFixture();
+    await s.loops.tick();
+    s.db.run(
+      "update loop_effects set created=created-3700000,result=json_set(result,'$.started',json_extract(result,'$.started')-3700000) where kind='routine-review'",
+    );
+    if (mode === "ambiguous")
+      s.db.run("update loop_effects set state='unknown' where kind='routine-review'");
+    if (mode === "absent" || mode === "ambiguous")
+      s.cycle.client =
+        () =>
+        async (path, ...args) =>
+          path.startsWith("git/matching-refs/") ? [] : s.api(path, ...args);
+    if (mode === "late") s.sign("verified");
+    setPolicy(new ReviewControls(s.db), "codex");
+    await s.boot().tick();
+    const take = () => claimCodex(s.db, s.cycle.env!, () => s.api);
+    if (mode === "absent") {
+      const job = await take();
+      expect(job?.purpose).toBe("review");
+      expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+      await s.boot().tick();
+      expect(
+        s.db
+          .query("select count(*) n from loop_effects where kind='routine-review' and state='sent'")
+          .get(),
+      ).toEqual({ n: 2 });
+    }
+    expect(await take()).toBeNull();
+    expect(s.events.filter((x) => x.includes("/fire"))).toHaveLength(1);
+  }
+});
 test("switching to Codex preserves a sent or ambiguous Claude session", async () => {
   for (const s of [reviewFixture(), overflowFixture(0)]) {
     await s.loops.tick();
