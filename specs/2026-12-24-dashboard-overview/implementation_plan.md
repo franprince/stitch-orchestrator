@@ -12,3 +12,5 @@
 8. Add `#wait-summary` below `.toolbar` in `src/page.ts` and `renderWaitSummary(groups)` in `src/ui/processing.js` (registered in `biome.json`), styling both slim strips in `src/ui/panel.css` and `src/ui/processing.css` for desktop and narrow viewports. Update in-app help, `README.md`, and `src/dashboard.test.ts` to cover Resumen/empty-hash visibility, paused and empty states, `#releases` continuity, and Dokploy card placement.
 
 Keep SQL in BatchStore, use shared schema predicates and let PlanningNotes own note keys. Derive the page contract from Dashboard.snapshot and compare script reads with a fixture.
+
+9. For criteria 10–11, separate local Git limits in `src/conflict-merge.ts` from test equivalence. Verify tree sizes and bounded blob reads, retain clean merges, trim surrounding context only when needed, and bound replacements and final files. Exercise both PR shapes and rejection paths in `src/conflict-merge.test.ts`. Update the operator guide and dashboard help.
