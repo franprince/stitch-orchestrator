@@ -294,23 +294,19 @@ test("a spoofed preview or a new human comment prevents cleanup", async () => {
     const worker = s.boot();
     const api = worker.client(repo);
     let reads = 0;
-    let sourceChecked = false;
     worker.client = () => async (path, method, body) => {
-      if (path === "pulls/1" || path === "pulls/2") sourceChecked = true;
       if (!path.startsWith("issues/3/comments?")) return api(path, method, body);
-      reads++;
       const user = {
         login: "vercel[bot]",
         type: change === "type" ? "User" : "Bot",
         id: change === "account" ? 1 : 35613825,
       };
       const preview = { user, body: change === "marker" ? "Other" : "[vc]: #preview" };
-      if (change === "discussion" && sourceChecked)
+      if (change === "discussion" && ++reads === 2)
         return [preview, { user: { login: "human" }, body: "Wait" }];
       return [preview];
     };
     await maintainPulls(worker, repo);
-    expect(reads).toBe(1);
     expect(s.writes).toEqual([]);
   }
 });
@@ -456,23 +452,42 @@ test("only a verified stranded source from a conflicting superseded integration 
   }
 });
 
-test("retire fetches issues/{pr}/comments at most once per retirement", async () => {
+test("retire blocks closing when an initial human comment is replaced by a valid preview without changing comment count", async () => {
   const s = setup();
   s.integration.comments = 1;
   const worker = s.boot();
   const api = worker.client(repo);
-  let commentFetches = 0;
+  let replacedWithPreview = false;
+  let commentReads = 0;
+  let sourceReads = 0;
   worker.client = () => async (path, method, body) => {
+    if (path === "pulls/1" || path === "pulls/2") {
+      sourceReads++;
+      replacedWithPreview = true;
+    }
     if (path === "issues/3/comments?per_page=100") {
-      commentFetches++;
-      return [
-        { user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" },
-      ];
+      commentReads++;
+      return replacedWithPreview
+        ? [{ user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" }]
+        : [{ user: { login: "human", id: 2, type: "User" }, body: "Wait" }];
     }
     return api(path, method, body);
   };
-  expect(await maintainPulls(worker, repo)).toEqual([3]);
-  expect(commentFetches).toBe(1);
+  expect(await maintainPulls(worker, repo)).toEqual([]);
+  expect(s.writes).toEqual([]);
+  expect(commentReads).toBe(1);
+  expect(sourceReads).toBe(0);
+  expect(
+    s.q.db
+      .query("SELECT 1 FROM pr_retirements WHERE repo=? AND pr=? AND head=?")
+      .get(repo, 3, head),
+  ).toBeNull();
+  const saved = s.q.db
+    .query<{ data: string }, [string]>("SELECT data FROM open_integrations WHERE repo=?")
+    .get(repo);
+  const [row] = JSON.parse(saved!.data);
+  expect(row.processing.status).toBe("manual");
+  expect(row.processing.reason).toContain("comentarios");
 });
 
 test("maintainPulls evaluates candidates concurrently with cap 3 and preserves candidate order", async () => {
@@ -712,9 +727,11 @@ test("pre-PATCH verification preserves precedence of changesRequested, quiet, an
     s.config.changed = true;
     const worker = s.boot();
     const api = worker.client(repo);
+    let commentReads = 0;
     worker.client = () => async (path, method, body) => {
       if (path === "issues/3/comments?per_page=100") {
-        return mode === "changed"
+        commentReads++;
+        return commentReads === 1 || mode === "changed"
           ? [{ user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" }]
           : [{ user: { login: "human", id: 2, type: "User" }, body: "Wait" }];
       }
@@ -746,6 +763,7 @@ test("retire re-reads the PR only after reviews and comments complete so mid-che
     const worker = s.boot();
     const api = worker.client(repo);
     let prReads = 0;
+    let commentReads = 0;
     let mutated = false;
     let pendingChecks = 0;
     let finalReadHadPendingChecks = false;
@@ -771,6 +789,12 @@ test("retire re-reads the PR only after reviews and comments complete so mid-che
         }
       }
       if (path === "issues/3/comments?per_page=100") {
+        commentReads++;
+        if (commentReads === 1) {
+          return [
+            { user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" },
+          ];
+        }
         pendingChecks++;
         try {
           if (pending === "comments") {

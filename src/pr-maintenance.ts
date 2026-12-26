@@ -230,7 +230,7 @@ async function retire(worker: Worker, b: Batch, api: API): Promise<Processing | 
     return manual("Ya se pidió el cierre. Verificá en GitHub si se reabrió el PR.");
   const path = "pulls/" + b.pr;
   const p = await api(path);
-  if (!untouched(b, p))
+  if (!untouched(b, p) || !(await quiet(api, b.pr!, p.comments)))
     return manual("La integración tiene cambios, comentarios o revisiones pendientes.");
   // The oldest records have no structured verdict. Recheck the original
   // result, including its session, parent and scope, before treating it as OK.
