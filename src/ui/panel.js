@@ -1,6 +1,7 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
 const depActiveBtn = $("dependabot-active");
+const depActiveLabel = $("dependabot-active-label");
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
   node.className = className;
@@ -2177,15 +2178,46 @@ function syncListToolbar(groups, integrated, unassigned) {
   $("pr-filter").hidden = groups;
   const repo = $("repo").value;
   if (depActiveBtn) {
-    const deferred = data.dependabot?.deferredRepos || [];
-    const matching = repo ? deferred.filter((r) => r === repo) : deferred;
-    const showDep = overview() && groups && matching.length > 0;
+    const dep = data.dependabot || { active: [], recent: [], deferredRepos: [] };
+    const deferred = (dep.deferredRepos || []).filter((r) => !repo || r === repo);
+    const activeItems = (dep.active || []).filter((r) => !repo || r.repo === repo);
+    const attentionItems = (dep.recent || []).filter(
+      (r) => (r.status === "blocked" || r.status === "unresolved") && (!repo || r.repo === repo),
+    );
+    const hasAttention = attentionItems.length > 0;
+    const showDep = deferred.length > 0 || hasAttention;
     depActiveBtn.hidden = !showDep;
+    depActiveBtn.classList.toggle("attention", hasAttention);
     if (showDep) {
-      depActiveBtn.title =
-        "Dependabot activo en " +
-        matching.join(", ") +
-        ". Abrí Estado del servicio para ver el detalle.";
+      if (hasAttention) {
+        if (depActiveLabel) {
+          depActiveLabel.textContent =
+            "Dependabot · " +
+            attentionItems.length +
+            " " +
+            plural(attentionItems.length, "alerta", "alertas");
+        }
+        const parts = [
+          attentionItems.length +
+            " " +
+            plural(attentionItems.length, "PR requiere", "PRs requieren") +
+            " atención manual",
+        ];
+        if (activeItems.length > 0) {
+          parts.push(activeItems.length + " " + plural(activeItems.length, "activo", "activos"));
+        }
+        if (deferred.length > 0) {
+          parts.push("difiere lotes en " + deferred.join(", "));
+        }
+        depActiveBtn.title =
+          "Dependabot: " + parts.join(" · ") + ". Abrí Estado del servicio para ver el detalle.";
+      } else {
+        if (depActiveLabel) depActiveLabel.textContent = "Dependabot activo";
+        depActiveBtn.title =
+          "Dependabot activo en " +
+          deferred.join(", ") +
+          ". Abrí Estado del servicio para ver el detalle.";
+      }
     }
   }
   modelEl.parentElement.hidden = verdictEl.parentElement.hidden = loose;
@@ -5062,7 +5094,7 @@ const dependabotStates = {
   waiting: ["Esperando CI", "purple"],
   diagnosing: ["Diagnosticando", "purple"],
   repair: ["Reparando", "orange"],
-  unresolved: ["Sin resolver", "muted"],
+  unresolved: ["Sin resolver", "orange"],
   blocked: ["Bloqueado", "pink"],
   closed: ["Cerrado", "muted"],
   merged: ["Integrado", "green"],
@@ -5080,6 +5112,12 @@ function dependabotSection(expand = false) {
   const activeRows = Array.isArray(dep.active) ? dep.active : [];
   const recentRows = Array.isArray(dep.recent) ? dep.recent : [];
   const deferredRepos = Array.isArray(dep.deferredRepos) ? dep.deferredRepos : [];
+  const attentionRows = recentRows.filter(
+    (r) => r.status === "blocked" || r.status === "unresolved",
+  );
+  const otherRecentRows = recentRows.filter(
+    (r) => r.status !== "blocked" && r.status !== "unresolved",
+  );
   const summaryParts = [];
   if (activeRows.length) {
     summaryParts.push(activeRows.length + " " + plural(activeRows.length, "activo", "activos"));
@@ -5087,6 +5125,13 @@ function dependabotSection(expand = false) {
   if (deferredRepos.length) {
     summaryParts.push(
       deferredRepos.length + " " + plural(deferredRepos.length, "lote diferido", "lotes diferidos"),
+    );
+  }
+  if (attentionRows.length) {
+    summaryParts.push(
+      attentionRows.length +
+        " " +
+        plural(attentionRows.length, "requiere atención", "requieren atención"),
     );
   }
   if (!summaryParts.length) {
@@ -5104,7 +5149,9 @@ function dependabotSection(expand = false) {
     const meta = [branchLabel, row.updated ? "actualizado " + ago(row.updated) : ""]
       .filter(Boolean)
       .join(" · ");
-    return div(
+    const reasonText =
+      row.status === "blocked" || row.status === "unresolved" ? formatDependabotReason(row) : "";
+    const rowEl = div(
       "dependabot-row",
       div(
         "dependabot-row-head flex",
@@ -5112,9 +5159,12 @@ function dependabotSection(expand = false) {
         ...badges,
       ),
       ...(meta ? [el("p", "dependabot-meta muted", meta)] : []),
+      ...(reasonText ? [el("p", "dependabot-reason", reasonText)] : []),
     );
+    if (row.status) rowEl.dataset.status = row.status;
+    return rowEl;
   };
-  const items = [...activeRows, ...recentRows].map(renderRow);
+  const items = [...activeRows, ...attentionRows, ...otherRecentRows].map(renderRow);
   const content = [
     el(
       "p",
@@ -5136,7 +5186,7 @@ function dependabotSection(expand = false) {
   ];
   const group = settingsGroup("Mantenimiento de Dependabot", summaryParts.join(" · "), ...content);
   group.className = "settings-group dependabot-group";
-  if (expand || activeRows.length) group.open = true;
+  if (expand || activeRows.length || attentionRows.length) group.open = true;
   return group;
 }
 const loopRoles = [

@@ -162,10 +162,53 @@ export type ReleaseReason = {
   params?: ReleaseReasonParams;
 };
 
+export type DependabotReasonCode =
+  | "timeout"
+  | "workflow_edit"
+  | "merge_conflict"
+  | "ci_failed"
+  | "ci_blocked"
+  | "retry_exhausted"
+  | "repair_exhausted"
+  | "review_blocked"
+  | "review_unresolved"
+  | "sync_failed"
+  | "merge_blocked"
+  | "merge_unconfirmed"
+  | "close_unconfirmed"
+  | "pr_or_base_changed"
+  | "pr_unavailable"
+  | "invalid_evidence"
+  | "github_error";
+
+export const DEPENDABOT_REASON_CODES: readonly DependabotReasonCode[] = [
+  "timeout",
+  "workflow_edit",
+  "merge_conflict",
+  "ci_failed",
+  "ci_blocked",
+  "retry_exhausted",
+  "repair_exhausted",
+  "review_blocked",
+  "review_unresolved",
+  "sync_failed",
+  "merge_blocked",
+  "merge_unconfirmed",
+  "close_unconfirmed",
+  "pr_or_base_changed",
+  "pr_unavailable",
+  "invalid_evidence",
+  "github_error",
+] as const;
+
 type SharedReasonsModule = {
   formatKnownBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
   formatBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
   formatReleaseReason: (x: { state?: string; reason?: ReleaseReason; message?: string }) => string;
+  formatDependabotReason: (x: {
+    status?: string;
+    reason?: DependabotReasonCode | string | null;
+  }) => string;
 };
 
 const sharedReasons = (() => {
@@ -188,6 +231,13 @@ export function formatReleaseReason(x: {
   message?: string;
 }): string {
   return sharedReasons.formatReleaseReason(x);
+}
+
+export function formatDependabotReason(x: {
+  status?: string;
+  reason?: DependabotReasonCode | string | null;
+}): string {
+  return sharedReasons.formatDependabotReason(x);
 }
 
 export type PolicyDeliveryState = "sent" | "pending" | "sending" | "retry" | "unknown";

@@ -325,6 +325,7 @@
           "data",
           "discardedSource",
           "formatBatchReason",
+          "formatDependabotReason",
           "formatReleaseReason",
           "formatReleaseTechnicalDetail",
           "fixingCI",

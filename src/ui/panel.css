@@ -2654,6 +2654,20 @@ dialog .settings-note {
   background: var(--orange);
   flex: none;
 }
+.dependabot-chip.attention {
+  color: var(--pink);
+  border-color: color-mix(in srgb, var(--pink) 34%, var(--border));
+  background: color-mix(in srgb, var(--pink) 12%, var(--inset));
+}
+.dependabot-chip.attention:hover,
+.dependabot-chip.attention:focus-visible {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--pink) 55%, var(--border));
+  background: color-mix(in srgb, var(--pink) 18%, var(--inset));
+}
+.dependabot-chip.attention .dot {
+  background: var(--pink);
+}
 .dependabot-group {
   margin-top: 14px;
 }
@@ -2676,6 +2690,12 @@ dialog .settings-note {
   border-radius: 10px;
   background: var(--inset);
   border: 1px solid var(--border);
+}
+.dependabot-row[data-status="blocked"] {
+  border-color: color-mix(in srgb, var(--pink) 30%, var(--border));
+}
+.dependabot-row[data-status="unresolved"] {
+  border-color: color-mix(in srgb, var(--orange) 30%, var(--border));
 }
 .dependabot-row-head {
   gap: 8px;
@@ -2700,6 +2720,12 @@ dialog .settings-note {
 .dependabot-meta {
   margin: 4px 0 0;
   font-size: 12px;
+}
+.dependabot-reason {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
 }
 .dependabot-empty {
   margin: 4px 0 0;

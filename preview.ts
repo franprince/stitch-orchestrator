@@ -67,7 +67,18 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   "blocked",
   now - 45 * minute,
   now - 35 * minute,
-  null,
+  JSON.stringify({ inactive: true, reason: "merge_conflict" }),
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "dependabot/github_actions/actions/checkout-4",
+  "5".repeat(40),
+  "6".repeat(40),
+  "unresolved",
+  now - 25 * minute,
+  now - 12 * minute,
+  JSON.stringify({ inactive: true, reason: "retry_exhausted" }),
 ]);
 panel.deploymentSource = () =>
   JSON.stringify({

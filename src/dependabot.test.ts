@@ -4,13 +4,16 @@ import { completeCodex } from "./codex-queue";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
 import { restorePlatforms } from "./dependency-lock";
+import { retryDependency } from "./dependency-retry";
 import { candidate, claimDependency, projects } from "./dependency-review";
 import type { API } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
+import { LoopEffects } from "./loop-effects";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
+import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
 import { Worker } from "./worker";
 
 const base = "a".repeat(40),
@@ -1649,7 +1652,664 @@ test("imported non-enabled apps stay in Dependabot scope, preserve dependency_pr
     ["spoty-stats", 142, "review", true],
   ]);
   expect(snap.deferredRepos).toEqual(["spoty-stats"]);
-  expect(snap.recent).toHaveLength(10);
+  // All 6 blocked rows are preserved alongside all 6 merged rows without truncation.
+  expect(snap.recent).toHaveLength(12);
   expect(snap.recent[0]?.pr).toBe(212);
-  expect(snap.recent.at(-1)?.pr).toBe(203);
+  expect(snap.recent.at(-1)?.pr).toBe(201);
+});
+
+test("Dependencies preserves existing 9-column dependency_prs schema without migration while exposing legacy and structured alerts", async () => {
+  const f = fixture();
+  const existingCols = [
+    "repo",
+    "pr",
+    "branch",
+    "base",
+    "head",
+    "status",
+    "started",
+    "updated",
+    "pc",
+  ];
+  f.db.run("DROP TABLE IF EXISTS dependency_prs");
+  f.db.run(`CREATE TABLE dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  const now = Date.now();
+  f.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    101,
+    "dependabot/npm_and_yarn/legacy-1",
+    base,
+    head,
+    "blocked",
+    now - 60 * 60_000,
+    now - 55 * 60_000,
+    null,
+  ]);
+
+  // Instantiating Dependencies must NOT alter the existing dependency_prs schema.
+  const worker = new Dependencies(f.db, [store], (r) => (r === store ? f.api : async () => []));
+  const colsAfter = f.db
+    .query<{ name: string }, []>("PRAGMA table_info(dependency_prs)")
+    .all()
+    .map((c) => c.name);
+  expect(colsAfter).toEqual(existingCols);
+
+  // Pre-existing legacy record is preserved and still surfaces as an alert without reason.
+  const beforeTick = dependencyStatus(f.db, [store], [store], now);
+  expect(beforeTick.recent.find((r) => r.pr === 101)).toMatchObject({
+    repo: store,
+    pr: 101,
+    status: "blocked",
+  });
+  expect(beforeTick.recent.find((r) => r.pr === 101)?.reason).toBeUndefined();
+
+  // Recording a new blocked PR persists its closed-vocabulary reason without altering the table
+  // and without leaking reason-only metadata into pc-queue requests.
+  f.pr.mergeable_state = "blocked";
+  await f.vote("approve");
+  await worker.tick();
+  expect(
+    f.db
+      .query<{ name: string }, []>("PRAGMA table_info(dependency_prs)")
+      .all()
+      .map((c) => c.name),
+  ).toEqual(existingCols);
+  expect(requests(f.db, [store])).toEqual([]);
+  const afterTick = dependencyStatus(f.db, [store], [store]);
+  expect(afterTick.recent.find((r) => r.pr === 101)).toMatchObject({
+    repo: store,
+    pr: 101,
+    status: "blocked",
+  });
+  expect(afterTick.recent.find((r) => r.pr === 12)).toMatchObject({
+    repo: store,
+    pr: 12,
+    status: "blocked",
+    reason: "merge_blocked",
+  });
+});
+
+test("dependencyStatus exposes reason codes and keeps all blocked/unresolved rows even with >10 newer merges", () => {
+  const db = new Worker(new Queue()).q.db;
+  // Use the existing 9-column dependency_prs table without any schema migration.
+  db.run(`CREATE TABLE dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  const now = Date.now();
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    101,
+    "dependabot/npm_and_yarn/legacy-1",
+    base,
+    head,
+    "blocked",
+    now - 60 * 60_000,
+    now - 55 * 60_000,
+    null,
+  ]);
+  // Legacy row with pc=NULL works safely and omits reason.
+  const legacySnap = dependencyStatus(db, [store], [store], now);
+  expect(legacySnap.recent).toHaveLength(1);
+  expect(legacySnap.recent[0]).toMatchObject({ repo: store, pr: 101, status: "blocked" });
+  expect(legacySnap.recent[0]?.reason).toBeUndefined();
+
+  // Instantiating Dependencies must keep the 9-column table intact without losing existing rows.
+  new Dependencies(db, [store]);
+  const cols = db
+    .query<{ name: string }, []>("PRAGMA table_info(dependency_prs)")
+    .all()
+    .map((c) => c.name);
+  expect(cols).toEqual([
+    "repo",
+    "pr",
+    "branch",
+    "base",
+    "head",
+    "status",
+    "started",
+    "updated",
+    "pc",
+  ]);
+
+  db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    102,
+    "dependabot/docker/alpine-3.21",
+    base,
+    head,
+    "unresolved",
+    now - 50 * 60_000,
+    now - 45 * 60_000,
+    JSON.stringify({ inactive: true, reason: "retry_exhausted" }),
+  ]);
+  db.run("UPDATE dependency_prs SET pc=? WHERE repo=? AND pr=?", [
+    JSON.stringify({ inactive: true, reason: "merge_conflict" }),
+    store,
+    101,
+  ]);
+  for (let i = 1; i <= 12; i++) {
+    db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      300 + i,
+      `dependabot/npm_and_yarn/merged-${i}`,
+      base,
+      head,
+      i === 1 ? "closed" : "merged",
+      now - (20 - i) * 60_000,
+      now - (20 - i) * 60_000,
+      null,
+    ]);
+  }
+
+  const snap = dependencyStatus(db, [store], [store], now);
+  // 2 attention rows (101, 102) + 10 most recent merged/closed rows (303..312) = 12.
+  expect(snap.recent).toHaveLength(12);
+  expect(snap.recent.find((r) => r.pr === 101)).toMatchObject({
+    status: "blocked",
+    reason: "merge_conflict",
+  });
+  expect(snap.recent.find((r) => r.pr === 102)).toMatchObject({
+    status: "unresolved",
+    reason: "retry_exhausted",
+  });
+  // Oldest non-attention rows (301, 302) are capped at 10 while attention rows remain intact.
+  expect(snap.recent.some((r) => r.pr === 301)).toBe(false);
+  expect(snap.recent.some((r) => r.pr === 302)).toBe(false);
+  expect(snap.recent.some((r) => r.pr === 312)).toBe(true);
+});
+
+test("Dependencies records closed-vocabulary failure reasons and clears them on active commits, close, and merge", async () => {
+  const reasonOf = (f: ReturnType<typeof fixture>, pr = 12) => {
+    const row = f.db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, pr);
+    if (!row) return null;
+    const parsed = row.pc ? (JSON.parse(row.pc) as { reason?: string }) : null;
+    return { status: row.status, reason: parsed?.reason ?? null };
+  };
+
+  // 1. Timeout (> 35 minutes) -> blocked / timeout, then cleared on new commit active state.
+  {
+    const f = fixture();
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "review", reason: null });
+    f.db.run("UPDATE dependency_prs SET started=? WHERE repo=? AND pr=12", [
+      Date.now() - 40 * 60_000,
+      store,
+    ]);
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "timeout" });
+
+    // New commit moves PR back to review and clears the stored reason.
+    const nextHead = "d".repeat(40);
+    f.pr.head.sha = nextHead;
+    f.commits[0].sha = nextHead;
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "review", reason: null });
+  }
+
+  // 2. Blocked mergeability -> merge_blocked, and unresolved/wait -> review_unresolved.
+  {
+    const f = fixture();
+    f.pr.mergeable_state = "blocked";
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "merge_blocked" });
+  }
+  {
+    const f = fixture();
+    await f.vote("wait");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "unresolved", reason: "review_unresolved" });
+  }
+
+  // 2b. Obsolete close clears any previously stored failure reason.
+  {
+    const f = fixture();
+    await f.vote("obsolete");
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "blocked",
+      0,
+      0,
+      JSON.stringify({ inactive: true, reason: "ci_failed" }),
+    ]);
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "closed", reason: null });
+  }
+
+  // 3. Merge conflict after exhausted rebase -> merge_conflict.
+  {
+    const f = fixture();
+    f.diff.merge_base_commit.sha = other;
+    f.pr.mergeable = false;
+    await f.worker.tick();
+    expect(reasonOf(f)?.status).toBe("repair");
+    f.db.run("UPDATE dependency_prs SET updated=0 WHERE repo=? AND pr=12", [store]);
+    f.db.run("UPDATE loop_effects SET created=0 WHERE kind='dependency-repair'");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "merge_conflict" });
+  }
+
+  // 4. Sync failure -> sync_failed.
+  {
+    const f = fixture();
+    f.diff.merge_base_commit.sha = other;
+    f.pr.mergeable = null as any;
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "sync_failed" });
+  }
+
+  // 5. .github/ workflow edit on transient CI failure -> workflow_edit.
+  {
+    const f = fixture();
+    f.file.filename = ".github/workflows/checks.yml";
+    f.file.patch =
+      "@@ -1 +1 @@\n-      - uses: actions/checkout@" +
+      "1".repeat(40) +
+      "\n+      - uses: actions/checkout@" +
+      "2".repeat(40);
+    f.run.conclusion = "failure";
+    f.jobs[0].conclusion = "failure";
+    f.jobs[0].steps = [failedStep];
+    f.hooks.logs = "2026-12-23T23:54:00Z ECONNRESET temporary failure";
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "workflow_edit" });
+  }
+
+  // 6. Unconfirmed merge -> merge_unconfirmed, then cleared on confirmed merge.
+  {
+    const f = fixture();
+    f.hooks.loseReply = true;
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "blocked", reason: "merge_unconfirmed" });
+  }
+  {
+    const f = fixture();
+    await f.vote("approve");
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "blocked",
+      0,
+      0,
+      JSON.stringify({ inactive: true, reason: "ci_failed" }),
+    ]);
+    await f.worker.tick();
+    expect(reasonOf(f)).toEqual({ status: "merged", reason: null });
+  }
+});
+
+test("formatDependabotReason covers every closed-vocabulary code in es-AR and never echoes raw input", () => {
+  for (const code of DEPENDABOT_REASON_CODES) {
+    const text = formatDependabotReason({ status: "blocked", reason: code });
+    expect(text.length).toBeGreaterThan(20);
+    expect(text).toContain(".");
+  }
+  expect(formatDependabotReason({ status: "blocked", reason: null })).toContain("GitHub");
+  expect(formatDependabotReason({ status: "unresolved", reason: null })).toContain("GitHub");
+  const rawLeak = "SECRET_TOKEN=ghp_12345 raw stderr";
+  const formatted = formatDependabotReason({ status: "blocked", reason: rawLeak });
+  expect(formatted).not.toContain(rawLeak);
+  expect(formatted).toContain("GitHub");
+  expect(formatDependabotReason({ status: "merged", reason: null })).toBe("");
+});
+
+test("Dependencies reconciles externally closed or merged blocked/unresolved PRs with GitHub and stops counting them as alerts", async () => {
+  const attentionOf = (db: ReturnType<typeof fixture>["db"]) =>
+    dependencyStatus(db, [store], [store]).recent.filter(
+      (r) => r.status === "blocked" || r.status === "unresolved",
+    );
+  const rowOf = (db: ReturnType<typeof fixture>["db"], pr = 12) => {
+    const row = db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, pr);
+    if (!row) return null;
+    const parsed = row.pc ? (JSON.parse(row.pc) as { reason?: string }) : null;
+    return { status: row.status, reason: parsed?.reason ?? null };
+  };
+
+  // 1. Blocked PR closed externally on GitHub -> reconciled to closed, cleared from alerts.
+  {
+    const f = fixture();
+    f.pr.mergeable_state = "blocked";
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "merge_blocked" });
+    expect(attentionOf(f.db)).toHaveLength(1);
+
+    // Externally closed on GitHub (no longer returned by pulls?state=open).
+    f.pr.state = "closed";
+    f.pr.merged = false;
+    const worker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => (path.startsWith("pulls?") ? [] : f.api(path, method, body))
+        : async () => [],
+    );
+    await worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "closed", reason: null });
+    expect(attentionOf(f.db)).toHaveLength(0);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "closed",
+    });
+    expect(
+      dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)?.reason,
+    ).toBeUndefined();
+  }
+
+  // 2. Unresolved PR merged externally on GitHub -> reconciled to merged, cleared from alerts.
+  {
+    const f = fixture();
+    await f.vote("wait");
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "unresolved", reason: "review_unresolved" });
+    expect(attentionOf(f.db)).toHaveLength(1);
+
+    // Externally merged on GitHub.
+    f.pr.state = "closed";
+    f.pr.merged = true;
+    const worker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => (path.startsWith("pulls?") ? [] : f.api(path, method, body))
+        : async () => [],
+    );
+    await worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "merged", reason: null });
+    expect(attentionOf(f.db)).toHaveLength(0);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "merged",
+    });
+    expect(
+      dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)?.reason,
+    ).toBeUndefined();
+  }
+
+  // 3. Blocked PR still open on GitHub (e.g. labeled hold) or failing lookup stays blocked.
+  {
+    const f = fixture();
+    f.pr.mergeable_state = "blocked";
+    await f.vote("approve");
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "merge_blocked" });
+
+    // Still open with a human hold label -> excluded from open candidates, not closed/merged.
+    f.pr.labels.push({ name: "hold" });
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "merge_blocked" });
+    expect(attentionOf(f.db)).toHaveLength(1);
+
+    // Transient GitHub error while checking pulls/12 must also keep blocked state intact.
+    const flakyWorker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => {
+            if (path.startsWith("pulls?")) return [];
+            if (path === "pulls/12") throw Error("GitHub 500");
+            return f.api(path, method, body);
+          }
+        : async () => [],
+    );
+    await flakyWorker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "merge_blocked" });
+    expect(attentionOf(f.db)).toHaveLength(1);
+  }
+
+  // 4. Running PR externally merged transitions directly to merged; still-open held PR becomes blocked/pr_unavailable.
+  {
+    const f = fixture();
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "review", reason: null });
+
+    f.pr.labels.push({ name: "hold" });
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "blocked", reason: "pr_unavailable" });
+  }
+  {
+    const f = fixture();
+    await f.worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "review", reason: null });
+
+    f.pr.state = "closed";
+    f.pr.merged = true;
+    const worker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => (path.startsWith("pulls?") ? [] : f.api(path, method, body))
+        : async () => [],
+    );
+    await worker.tick();
+    expect(rowOf(f.db)).toEqual({ status: "merged", reason: null });
+    expect(attentionOf(f.db)).toHaveLength(0);
+  }
+});
+
+test("retryDependency preserves its waiting/unresolved string contract and Dependencies surfaces real retry exhaustion alerts", async () => {
+  // 1. Direct contract check: retryDependency must keep returning "waiting" | "unresolved" strings.
+  {
+    const f = fixture();
+    const effects = new LoopEffects(f.db);
+    const x = { repo: store, pr: 12, branch: f.pr.head.ref, base, head };
+    const jobs = [
+      {
+        workflow: ".github/workflows/checks.yml",
+        run: 42,
+        attempt: 1,
+        id: 9,
+        name: "Check",
+        steps: [{ name: "Check", start: 0, end: 1 }],
+      },
+    ];
+    const waiting = await retryDependency(
+      f.api,
+      effects,
+      x,
+      jobs,
+      { created: Date.now(), transient: true },
+      async () => f.pr,
+    );
+    expect(waiting).toBe("waiting");
+    const unsupported = await retryDependency(
+      async (path) => (path.startsWith("contents/") ? { encoding: "base64", content: "" } : {}),
+      effects,
+      x,
+      jobs,
+      { created: Date.now() - 10 * 60_000, transient: true },
+      async () => f.pr,
+    );
+    expect(unsupported).toBe("unresolved");
+  }
+
+  // 2. End-to-end transient CI retry exhaustion (without pre-seeding dependency_prs) surfaces
+  // unresolved + retry_exhausted in dependencyStatus with formatted es-AR alert text.
+  {
+    const f = await networkFailure();
+    ageAttempt(f, 2);
+    await f.worker.tick();
+    expect(f.writes).toEqual([retryPost]);
+    newRun(f);
+    await f.worker.tick();
+    ageAttempt(f);
+    await f.worker.tick();
+    expect(f.writes).toEqual([
+      retryPost,
+      ["issues/12/labels/stitch-ci", "DELETE", undefined],
+      retryPost,
+    ]);
+    newRun(f);
+    await f.worker.tick();
+    ageAttempt(f);
+    f.expire();
+    await f.worker.tick();
+    const item = dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12);
+    expect(item).toMatchObject({
+      repo: store,
+      pr: 12,
+      status: "unresolved",
+      reason: "retry_exhausted",
+    });
+    expect(formatDependabotReason(item!)).toContain("reintentos automáticos de CI");
+  }
+
+  // 3. Unsupported workflow during CI retry surfaces unresolved + ci_failed,
+  // and PR becoming ineligible during retry verification surfaces unresolved + pr_or_base_changed.
+  {
+    const f = await networkFailure();
+    ageAttempt(f);
+    f.hooks.workflow = "{}";
+    await f.worker.tick();
+    expect(f.writes).toHaveLength(0);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "unresolved",
+      reason: "ci_failed",
+    });
+  }
+  {
+    const f = await networkFailure();
+    ageAttempt(f);
+    f.hooks.afterJobs = () => f.pr.labels.push({ name: "hold" });
+    await f.worker.tick();
+    expect(f.writes).toHaveLength(0);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "unresolved",
+      reason: "pr_or_base_changed",
+    });
+  }
+});
+
+test("Dependencies preserves inactive flag on held PC evidence when re-processing the same commit", async () => {
+  const f = fixture();
+  await f.vote("approve");
+  f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    12,
+    f.pr.head.ref,
+    base,
+    head,
+    "blocked",
+    0,
+    0,
+    JSON.stringify({
+      run: 42,
+      attempt: 1,
+      checkIds: [60, 61, 62, 63],
+      inactive: true,
+      reason: "ci_failed",
+    }),
+  ]);
+  f.runs.push({ ...f.run, id: 43, status: "queued" });
+
+  await f.worker.tick();
+
+  const row = f.db
+    .query<{ status: string; pc: string | null }, [string, number]>(
+      "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+    )
+    .get(store, 12);
+  expect(row?.status).toBe("waiting");
+  expect(row?.pc ? JSON.parse(row.pc) : null).toEqual({
+    run: 42,
+    attempt: 1,
+    checkIds: [60, 61, 62, 63],
+    inactive: true,
+  });
+  expect(requests(f.db, [store])).toEqual([]);
+});
+
+test("Dependencies blocks corrupt PC evidence without merging or dispatching a new PC request", async () => {
+  const corruptValues = [
+    "",
+    "{corrupt-json",
+    JSON.stringify({ run: "bad", attempt: 1, checkIds: [60] }),
+    JSON.stringify([1, 2]),
+  ];
+
+  // 1. Approved PR with passing CI must stay blocked and never merge (including on retry ticks).
+  for (const rawPC of corruptValues) {
+    const f = fixture();
+    await f.vote("approve");
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "waiting",
+      0,
+      0,
+      rawPC,
+    ]);
+
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+
+    // After cooldown expires on the same head/base, the PR must remain blocked and never merge.
+    f.expire();
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+  }
+
+  // 2. Approved PR with unstarted CI jobs must stay blocked and never dispatch a new PC request.
+  for (const rawPC of corruptValues) {
+    const f = fixture();
+    await f.vote("approve");
+    f.run.conclusion = "failure";
+    for (const j of f.jobs) {
+      j.conclusion = "failure";
+      j.runner_id = 0;
+      j.steps = [];
+    }
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "waiting",
+      0,
+      0,
+      rawPC,
+    ]);
+
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+
+    f.expire();
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+  }
 });
