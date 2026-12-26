@@ -40,38 +40,64 @@ type StoredPC = {
   checkIds?: unknown;
   custom?: PCRequest["custom"];
   inactive?: unknown;
+  invalid?: unknown;
   reason?: unknown;
 };
 const reasonCodes = new Set<string>(DEPENDABOT_REASON_CODES);
 function parseMeta(raw: string | null | undefined): {
   pc?: PCRequest & { inactive?: true };
   reason?: DependabotReasonCode;
+  invalid?: true;
 } {
-  if (!raw) return {};
+  if (raw == null || raw === "") return {};
   try {
     const parsed = JSON.parse(raw) as StoredPC | null;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { invalid: true };
     const reason =
       typeof parsed.reason === "string" && reasonCodes.has(parsed.reason)
         ? (parsed.reason as DependabotReasonCode)
         : undefined;
-    const pc =
+    if (parsed.invalid === true) {
+      return { ...(reason ? { reason } : {}), invalid: true };
+    }
+    const hasReasonField = parsed.reason !== undefined;
+    const hasPCField =
+      parsed.run !== undefined ||
+      parsed.attempt !== undefined ||
+      parsed.checkIds !== undefined ||
+      parsed.custom !== undefined;
+    const validPC =
       typeof parsed.run === "number" &&
       Number.isSafeInteger(parsed.run) &&
+      parsed.run > 0 &&
       typeof parsed.attempt === "number" &&
       Number.isSafeInteger(parsed.attempt) &&
-      Array.isArray(parsed.checkIds)
-        ? ({
-            run: parsed.run,
-            attempt: parsed.attempt,
-            checkIds: parsed.checkIds as number[],
-            ...(parsed.custom ? { custom: parsed.custom } : {}),
-            ...(parsed.inactive === true ? { inactive: true as const } : {}),
-          } satisfies PCRequest & { inactive?: true })
-        : undefined;
-    return { ...(pc ? { pc } : {}), ...(reason ? { reason } : {}) };
+      parsed.attempt > 0 &&
+      Array.isArray(parsed.checkIds) &&
+      parsed.checkIds.every((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0) &&
+      (parsed.custom === undefined ||
+        (Array.isArray(parsed.custom) &&
+          parsed.custom.every(
+            (flow) => Boolean(flow) && typeof flow === "object" && !Array.isArray(flow),
+          ))) &&
+      (parsed.inactive === undefined || typeof parsed.inactive === "boolean");
+    if (validPC) {
+      const pc: PCRequest & { inactive?: true } = {
+        run: parsed.run as number,
+        attempt: parsed.attempt as number,
+        checkIds: parsed.checkIds as number[],
+        ...(parsed.custom ? { custom: parsed.custom } : {}),
+        ...(parsed.inactive === true ? { inactive: true as const } : {}),
+      };
+      if (hasReasonField && !reason) return { pc, invalid: true };
+      return { pc, ...(reason ? { reason } : {}) };
+    }
+    if (!hasPCField && parsed.inactive === true && reason) {
+      return { reason };
+    }
+    return { ...(reason ? { reason } : {}), invalid: true };
   } catch {
-    return {};
+    return { invalid: true };
   }
 }
 type DependencyStatusItem = {
@@ -192,28 +218,29 @@ export class Dependencies {
       state === "blocked" || state === "unresolved" ? (timedOut ? "timeout" : reason) : undefined;
     // A rollup or diagnosis can take another tick after the runners finish.
     // Retain evidence separately from eligibility for dispatch.
-    const oldPC = parseMeta(old?.pc).pc;
-    const held =
-      oldPC &&
-      old &&
-      old.branch === x.branch &&
-      old.head === x.head &&
-      old.base === x.base &&
-      !["merged", "closed", "sync", "repair"].includes(state)
-        ? oldPC
-        : undefined;
+    const oldMeta = parseMeta(old?.pc);
+    const sameRef = Boolean(old && old.head === x.head && old.base === x.base);
+    const retain = sameRef && !["merged", "closed", "sync", "repair"].includes(state);
+    const held = retain && old?.branch === x.branch ? oldMeta.pc : undefined;
+    const corrupt = retain && oldMeta.invalid === true;
     const pcValue =
       state === "waiting" && pc
         ? JSON.stringify(pc)
-        : held?.custom
+        : corrupt
           ? JSON.stringify({
-              ...held,
               inactive: true,
+              invalid: true,
               ...(storedReason ? { reason: storedReason } : {}),
             })
-          : storedReason
-            ? JSON.stringify({ inactive: true, reason: storedReason })
-            : null;
+          : held?.custom
+            ? JSON.stringify({
+                ...held,
+                inactive: true,
+                ...(storedReason ? { reason: storedReason } : {}),
+              })
+            : storedReason
+              ? JSON.stringify({ inactive: true, reason: storedReason })
+              : null;
     this.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       x.repo,
       x.pr,
@@ -426,7 +453,9 @@ export class Dependencies {
     if (vote.verdict !== "approve") return stop("review_blocked");
     if (p.mergeable === false) return stop("merge_conflict");
     if (p.mergeable !== true) return stop("merge_blocked");
-    const prior = old?.head === head && old.base === base ? parseMeta(old.pc).pc : undefined;
+    const priorMeta = old?.head === head && old.base === base ? parseMeta(old.pc) : undefined;
+    if (priorMeta?.invalid) return stop("invalid_evidence");
+    const prior = priorMeta?.pc;
     const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
     if (gate.state === "failed") {
       const seen = await observeFailure(api, this.effects, x, patch, change.files, gate.failures);

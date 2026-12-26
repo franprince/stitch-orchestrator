@@ -2225,3 +2225,90 @@ test("Dependencies preserves inactive flag on held PC evidence when re-processin
   });
   expect(requests(f.db, [store])).toEqual([]);
 });
+
+test("Dependencies blocks corrupt PC evidence without merging or dispatching a new PC request", async () => {
+  const corruptValues = [
+    "{corrupt-json",
+    JSON.stringify({ run: "bad", attempt: 1, checkIds: [60] }),
+    JSON.stringify([1, 2]),
+  ];
+
+  // 1. Approved PR with passing CI must stay blocked and never merge (including on retry ticks).
+  for (const rawPC of corruptValues) {
+    const f = fixture();
+    await f.vote("approve");
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "waiting",
+      0,
+      0,
+      rawPC,
+    ]);
+
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+
+    // After cooldown expires on the same head/base, the PR must remain blocked and never merge.
+    f.expire();
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+  }
+
+  // 2. Approved PR with unstarted CI jobs must stay blocked and never dispatch a new PC request.
+  for (const rawPC of corruptValues) {
+    const f = fixture();
+    await f.vote("approve");
+    f.run.conclusion = "failure";
+    for (const j of f.jobs) {
+      j.conclusion = "failure";
+      j.runner_id = 0;
+      j.steps = [];
+    }
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "waiting",
+      0,
+      0,
+      rawPC,
+    ]);
+
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+
+    f.expire();
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+  }
+});
