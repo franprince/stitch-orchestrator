@@ -914,3 +914,73 @@ test("concurrent cycles attempting to dispatch the same PR preserve the winning 
   expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
   expect(c3.skipped.some((s) => s.repo === repo && s.num === 3 && s.reason === "quota")).toBeTrue();
 });
+
+test("failed dispatch or feedback lookup marks cycle failed and sets non-zero exit code", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "e".repeat(40);
+  const pull = makePull(repo, 55, sha);
+  const prevExitCode = process.exitCode;
+  const origConsoleError = console.error;
+  const loggedErrors: unknown[][] = [];
+  const getExitCode = () => process.exitCode;
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+
+  try {
+    // 1. Failed dispatch produces ok: false, records the error, and causes CLI cycle to exit non-zero.
+    const qDispatch = new Queue();
+    process.exitCode = 0;
+    let cycleResult: Awaited<ReturnType<typeof runBatchReviewCycle>> | undefined;
+    await runMain(["cycle"], {
+      q: qDispatch,
+      repos: [repo],
+      runCycle: async (opts) => {
+        cycleResult = await runBatchReviewCycle({
+          ...opts,
+          client: () => async (path) => (path.startsWith("pulls?state=open") ? [pull] : []),
+          credentials: () => ({ id: "trig_test", token: "tok" }),
+          request: (async () =>
+            new Response("upstream error", { status: 500 })) as unknown as typeof fetch,
+        });
+        return cycleResult;
+      },
+    });
+    expect(cycleResult?.failedRepos).toEqual([]);
+    expect(cycleResult?.dispatched).toHaveLength(0);
+    expect(cycleResult?.errors).toHaveLength(1);
+    expect(cycleResult?.ok).toBeFalse();
+    expect(getExitCode()).toBe(1);
+    expect(loggedErrors.length).toBeGreaterThan(0);
+
+    // 2. Failed feedback lookup also produces ok: false and sets non-zero exit code.
+    const qFeedback = new Queue();
+    process.exitCode = 0;
+    let feedbackResult: Awaited<ReturnType<typeof runBatchReviewCycle>> | undefined;
+    await runMain(["cycle"], {
+      q: qFeedback,
+      repos: [repo],
+      runCycle: async (opts) => {
+        feedbackResult = await runBatchReviewCycle({
+          ...opts,
+          client: () => async (path) => {
+            if (path.startsWith("pulls?state=open")) return [pull];
+            throw Error("feedback API unavailable");
+          },
+          credentials: () => ({ id: "trig_test", token: "tok" }),
+          request: (async () =>
+            Response.json({ claude_code_session_id: "should_not_run" })) as unknown as typeof fetch,
+        });
+        return feedbackResult;
+      },
+    });
+    expect(feedbackResult?.failedRepos).toEqual([]);
+    expect(feedbackResult?.dispatched).toHaveLength(0);
+    expect(feedbackResult?.errors).toHaveLength(1);
+    expect(feedbackResult?.ok).toBeFalse();
+    expect(getExitCode()).toBe(1);
+  } finally {
+    console.error = origConsoleError;
+    process.exitCode = prevExitCode ?? 0;
+  }
+});

@@ -372,7 +372,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   });
 
   return {
-    ok: failedRepos.length === 0,
+    ok: failedRepos.length === 0 && errors.length === 0,
     syncedRepos,
     failedRepos,
     completed,
