@@ -104,7 +104,8 @@ async function secondOpinion(
         canClose: context ? context.canClose : true,
       },
     });
-    if (sent.state === "deferred" || sent.state === "retry") return "pending";
+    if (sent.state === "deferred" || sent.state === "retry" || sent.state === "aborted")
+      return "pending";
     receipt = sent;
   }
   if (receipt?.state !== "sent" || !receipt.result) return "unresolved";

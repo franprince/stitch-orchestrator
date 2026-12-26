@@ -7696,6 +7696,12 @@ test("dashboard markup configures ARIA groups, Loops live region, persistent not
 
   // Requirement 6: #guide is programmatically focusable
   expect(page).toContain('<h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>');
+  expect(page).toContain(
+    "<strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, reintentar descartes o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes.",
+  );
+  expect(page).toContain(
+    "sigue contando en el cupo de <strong>Consultas por API en 24 h</strong>; un disparo de rutina de Claude ya enviado se deja terminar para conservar su sesión y evitar duplicados.",
+  );
 });
 
 test("Loops imports only checked apps, reloads stale choices and keeps preview-only tasks disabled", async () => {

@@ -81,8 +81,12 @@ export async function fireRoutine(
   token: string,
   text: string,
   request: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   if (!isTriggerId(id) || !token) throw Error("Missing routine credentials");
+  // Check cancellation only before sending; once the POST is in flight, let it
+  // finish within its 30s timeout so the session ID and receipt are never lost.
+  signal?.throwIfAborted();
   const retryAt = budget.routineRetryAt(id);
   if (retryAt) throw new RoutineError(429, retryAt);
   const res = await request("https://api.anthropic.com/v1/claude_code/routines/" + id + "/fire", {
