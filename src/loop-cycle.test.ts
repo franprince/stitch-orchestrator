@@ -2515,9 +2515,7 @@ test("selectWithRoutine and triggerRoutine screen sensitive payloads inline befo
     () => true,
   );
   expect(calls).toBe(0);
-  expect(effects.receipt(repo, "routine-selection", "sel-key", "rev-sensitive")?.state).toBe(
-    "unknown",
-  );
+  expect(effects.receipt(repo, "routine-selection", "sel-key", "rev-sensitive")).toBeNull();
 
   const blocked = await triggerRoutine(effects, {
     key: { repo, kind: "routine-review", subject: repo + "/99", revision: "rev-blocked" },
@@ -3835,4 +3833,90 @@ test("Claude ceiling counts concurrent reservations, selections and unconfirmed 
   expect((await fire(repo, "routine-dependency")).state).toBe("deferred");
   setPolicy(controls, "claude");
   expect((await fire(repo, "routine-dependency")).state).toBe("sent");
+});
+
+function loopProviders(db: Parameters<typeof routineActivity>[0], provider = "codex") {
+  const controls = new ReviewControls(db);
+  expect(
+    controls.changeReviewers(
+      new URLSearchParams({
+        action: "reviewers",
+        repo: "*",
+        targets: repo,
+        revision: String(controls.read().revision),
+        reviewer: provider,
+        selection: provider,
+        opinion: provider,
+      }),
+      [repo],
+    ),
+  ).toBe("reviewers");
+}
+test("Codex selects the exact alternative across restarts without Claude, even during cooldown", async () => {
+  const s = selectionFixture();
+  loopProviders(s.db);
+  loopBudget(s.db).limitRoutine(undefined, Date.now() + 3600000);
+  s.board.solutions.push({ ...s.board.solutions[0], key: "k2", id: "b", title: "Second" });
+  s.google.start = async (_repo, _board, item) => {
+    s.events.push("start " + item.id);
+    return { ...s.task, state: "ACTIVE", assessment: item.id };
+  };
+  await s.loops.tick();
+  const take = () => claimCodex(s.db, { ...s.cycle.env, ENABLED_REPOS: repo });
+  expect(s.events).toEqual([]);
+  const job = await take();
+  expect(job?.purpose).toBe("selection");
+  expect(job?.change.options).toHaveLength(2);
+  expect(await take()).toBeNull();
+  await s.boot().tick();
+  expect(s.events).toEqual([]);
+  const reply = {
+    ...job!,
+    review: JSON.stringify({ action: "start", choice: 2, reason: "Útil." }),
+  };
+  expect(completeCodex(s.db, reply)).toBeTrue();
+  expect(completeCodex(s.db, reply)).toBeTrue();
+  expect(completeCodex(s.db, { ...reply, review: approval })).toBeFalse();
+  loopProviders(s.db, "claude");
+  await s.boot().tick();
+  expect(s.events).toEqual(["start b"]);
+  expect(routineActivity(s.db).size).toBe(0);
+});
+test("Codex never replays a malformed selection or starts a changed proposal", async () => {
+  for (const choice of [1, 2]) {
+    const s = selectionFixture();
+    loopProviders(s.db);
+    await s.loops.tick();
+    const job = await claimCodex(s.db, { ...s.cycle.env, ENABLED_REPOS: repo });
+    expect(
+      completeCodex(s.db, {
+        ...job!,
+        review: JSON.stringify({ action: "start", choice, reason: "Útil." }),
+      }),
+    ).toBe(choice === 1);
+    if (choice === 1) s.board.etags?.set("i", "different");
+    await s.boot().tick();
+    expect(s.events).toEqual([]);
+    if (choice === 2)
+      expect(await claimCodex(s.db, { ...s.cycle.env, ENABLED_REPOS: repo })).toBeNull();
+  }
+});
+test("Codex handles tasks without PRs without direct model calls", async () => {
+  const s = overflowFixture();
+  loopProviders(s.db);
+  delete s.task.pr;
+  s.task.outcome = "Informe terminado";
+  await s.loops.tick();
+  const job = await s.take();
+  expect(job?.purpose).toBe("task");
+  expect(
+    completeCodex(s.db, {
+      ...job!,
+      review: JSON.stringify({ verdict: "wait", reason: "Faltan datos.", path: "" }),
+    }),
+  ).toBeTrue();
+  await s.boot().tick();
+  expect(await s.take()).toBeNull();
+  expect(s.events).toEqual([]);
+  expect(s.loops.capacity().credit.used).toBe(0);
 });

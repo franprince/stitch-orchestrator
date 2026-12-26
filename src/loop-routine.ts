@@ -102,6 +102,7 @@ type RoutineTrigger = {
   meta?: Record<string, unknown>;
   branchPrefix?: string;
   offer?: string;
+  beforeFire?: () => void;
 };
 
 export async function triggerRoutine(
@@ -114,6 +115,7 @@ export async function triggerRoutine(
     meta,
     branchPrefix = "claude/review-",
     offer,
+    beforeFire,
   }: RoutineTrigger,
 ) {
   let fired = false;
@@ -123,6 +125,7 @@ export async function triggerRoutine(
     subject,
     revision,
     async () => {
+      beforeFire?.();
       const id = randomBytes(16).toString("hex");
       const body = JSON.stringify({
         ...payload,
@@ -161,7 +164,8 @@ export function confirmRoutine(
 
 export type CodexOffer = {
   provider: "codex";
-  purpose: "scope" | "review";
+  purpose: "scope" | "review" | "opinion";
+  feedback?: string;
   pr: number;
   sha: string;
   base: string;
@@ -244,7 +248,8 @@ export async function routineReview(
   // A Codex review may also establish scope, never a second opinion
   // on GitHub Codex feedback. Store a digest, not the patch.
   let offer: string | undefined;
-  if (purpose === "scope" || (purpose === "review" && proof && context)) {
+  const opinion = purpose === "opinion" && /^[a-f0-9]{128}$/.test(evidence);
+  if (purpose === "scope" || opinion || (purpose === "review" && proof && context)) {
     const candidate: CodexOffer = {
       provider: "codex",
       purpose,
@@ -252,7 +257,8 @@ export async function routineReview(
       sha: item.head_sha,
       base,
       refreshBase,
-      patch: proof?.patch ?? evidence,
+      patch: opinion ? evidence.slice(0, 64) : (proof?.patch ?? evidence),
+      ...(opinion && { feedback: evidence.slice(64) }),
       context,
       proof: proof && { patch: proof.patch, hold: proof.hold },
       autonomous: true,

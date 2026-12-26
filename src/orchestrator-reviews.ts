@@ -370,10 +370,13 @@ export class OrchestratorReviews {
       )
         return "waiting";
       if (!existing) {
-        if (usesReviewRoutine(ownRepo, this.env)) {
+        if (
+          this.controls.read().projects?.[ownRepo]?.opinion === "codex" ||
+          usesReviewRoutine(ownRepo, this.env)
+        ) {
           const { sha256 } = prepareReview(await fromGitHub(api, ownRepo, base, source.item));
           if (!current()) return "stale";
-          const { vote } = await routineReview(
+          const { vote, codex } = await routineReview(
             new LoopEffects(this.db),
             api,
             this.env,
@@ -393,7 +396,7 @@ export class OrchestratorReviews {
             sha,
             base,
             feedback.digest,
-            "Claude · rutina",
+            codex ? "Codex · PC" : "Claude · rutina",
             vote.verdict === "approve" ? "ok" : "uncertain",
           ]);
           return "evaluated";

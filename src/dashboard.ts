@@ -961,6 +961,8 @@ export class Dashboard {
       routine: ready.has(repo)
         ? {
             reviewer: policies?.[repo]?.reviewer ?? "claude",
+            selection: policies?.[repo]?.selection ?? "claude",
+            opinion: policies?.[repo]?.opinion ?? "claude",
             limit: policies?.[repo]?.claudeLimit,
             usage: activity?.get(repo),
           }
