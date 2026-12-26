@@ -4398,3 +4398,222 @@ test("automatic validation records Stitch rate limits before the next poll", asy
   expect(stitchBackoffUntil(db)).toBeGreaterThan(Date.now());
   expect(started).toEqual([]);
 });
+
+test("parallel automatic verification preserves 429 backoff and pauses when another concurrent query fails first", async () => {
+  const cases = ["within-options", "options-then-goals", "goals-then-options"] as const;
+  for (const mode of cases) {
+    const db = new Database(":memory:");
+    const metrics = new Metrics(db);
+    const repos = ["alpha", "beta"];
+    const now = new Date().toISOString();
+    for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, now]);
+
+    const goals = [
+      { id: "g1", title: "Goal 1", updated: "2026-01-01T00:00:00Z" },
+      { id: "g2", title: "Goal 2", updated: "2026-01-01T00:00:00Z" },
+    ];
+    const makeBoard = (r: string): Board => ({
+      workspace: "ws-" + r,
+      goals: [...goals],
+      solutions: [
+        { ...solution(`${r}-a1`, `${r}-i1`), goals: ["g1", "g2"], rank: 1 },
+        { ...solution(`${r}-a2`, `${r}-i1`), goals: ["g1", "g2"], rank: 2 },
+      ],
+      tasks: [],
+      etags: new Map([[`${r}-i1`, "etag-1"]]),
+    });
+
+    let alphaChecks = 0;
+    let betaChecks = 0;
+    let alphaGoalReads = 0;
+    let askCalls = 0;
+    const started: string[] = [];
+
+    const google = {
+      read: async (r: string) => makeBoard(r),
+      check: async (r: string, _board: Board, item: Solution) => {
+        if (r === "beta") {
+          betaChecks++;
+          return true;
+        }
+        alphaChecks++;
+        if (mode === "within-options") {
+          if (item.id === "alpha-a1") throw Error("Stitch 500");
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          throw new Refused("Stitch 429", 429, 60_000);
+        }
+        if (mode === "options-then-goals") {
+          throw Error("Stitch 500");
+        }
+        // mode === "goals-then-options"
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        throw new Refused("Stitch 429", 429, 60_000);
+      },
+      start: async (r: string, _board: Board, item: Solution) => {
+        started.push(`${r}:${item.id}`);
+        return task(item.id);
+      },
+      readGoal: async (r: string, _board: Board, key: string) => {
+        if (r === "alpha") {
+          alphaGoalReads++;
+          if (mode === "options-then-goals") {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            throw new Refused("Stitch 429", 429, 60_000);
+          }
+          if (mode === "goals-then-options") {
+            throw Error("Stitch 500");
+          }
+        }
+        return goals.find((g) => g.id === key)!;
+      },
+      generation: async () => undefined,
+      generate: async () => "e",
+      assess: async () => {},
+      insight: async () => {
+        throw Error("unexpected");
+      },
+      resolve: async () => {},
+      dismiss: async () => {},
+      readTask: async () => {
+        throw Error("unexpected");
+      },
+      message: async () => {
+        throw Error("unexpected");
+      },
+      archiveTask: async () => {
+        throw Error("unexpected");
+      },
+      workspaceBranch: async () => "develop",
+    };
+
+    const loops = new Loops(
+      db,
+      repos,
+      google,
+      () => false,
+      metrics,
+      4,
+      () => [],
+      {
+        repos,
+        env: { OPENAI_API_KEY: "test" },
+        cycle: {
+          google,
+          env: {},
+          batches: repos,
+          client: () => async () => {
+            throw Error("No GitHub response");
+          },
+        },
+        request: (async () => {
+          askCalls++;
+          return Response.json({
+            model: "gpt-6.3-astra",
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                status: "completed",
+                role: "assistant",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({ action: "start", choice: 1, reason: "Ok." }),
+                  },
+                ],
+              },
+            ],
+          });
+        }) as unknown as typeof fetch,
+      },
+    );
+
+    const before = Date.now();
+    await loops.tick();
+    const checksAfterFirstTick = alphaChecks;
+    const goalReadsAfterFirstTick = alphaGoalReads;
+
+    // The 429 backoff must be recorded even though a 500 failed earlier,
+    // halting beta in the same tick and pausing the next poll.
+    expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
+    expect(betaChecks).toBe(0);
+    expect(askCalls).toBe(0);
+    expect(started).toEqual([]);
+
+    await loops.tick();
+    expect(alphaChecks).toBe(checksAfterFirstTick);
+    expect(alphaGoalReads).toBe(goalReadsAfterFirstTick);
+    expect(betaChecks).toBe(0);
+  }
+});
+
+test("StitchLoops.check preserves 429 rate limit when another concurrent query fails first with 500", async () => {
+  const db = new Database(":memory:");
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const goals = [{ name: ws + "/goals/g1", title: "Goal 1", updateTime: "2026-01-01T00:00:00Z" }];
+  const insights = [
+    {
+      name: ws + "/insights/i1",
+      title: "Insight 1",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-1",
+    },
+  ];
+  const assessment = {
+    name: ws + "/assessments/a1",
+    title: "Option 1",
+    insights: [ws + "/insights/i1"],
+    spec: { summary: "Summary 1" },
+    solutionSetInfo: { recommendedRank: 1 },
+    comparisonData: { axes: [{ risk: { level: "LOW" } }, { scope: { level: "SMALL" } }] },
+    updateTime: "2026-01-01T00:00:00Z",
+  };
+
+  let failCheck = false;
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "w",
+    () => false,
+    (async (url: string) => {
+      const path = new URL(url).pathname.slice("/v2alpha/".length);
+      if (path === ws) return Response.json(workspace);
+      if (path === ws + "/goals") return Response.json({ goals });
+      if (path === ws + "/insights") return Response.json({ insights });
+      if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
+      if (path === ws + "/assessments/a1") {
+        if (failCheck) return new Response("boom", { status: 500 });
+        return Response.json(assessment);
+      }
+      if (path === ws + "/insights/i1") return Response.json(insights[0]);
+      if (path === ws + "/tasks") {
+        if (failCheck) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return new Response("limited", { status: 429, headers: { "retry-after": "60" } });
+        }
+        return Response.json({ tasks: [] });
+      }
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+  client.bindBackoff(db);
+
+  const board = await client.read(repo);
+  const item = board.solutions[0];
+
+  failCheck = true;
+  const before = Date.now();
+  let caught: unknown;
+  try {
+    await client.check(repo, board, item);
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(Refused);
+  expect((caught as Refused).status).toBe(429);
+  expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
+});

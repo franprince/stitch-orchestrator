@@ -1412,41 +1412,23 @@ export class Loops {
       const verifyGoals = async () => {
         const google = this.automation?.cycle?.google;
         if (!google) return current();
-        if (!current()) return false;
         const goalIds = [...new Set(initial.options.flatMap((o) => o.goals))];
-        let ok = true;
-        await mapWithConcurrency(
-          goalIds,
-          verifyConcurrency,
-          async (id) => {
-            if (!ok || !current()) {
-              ok = false;
-              return;
-            }
-            const g = await google.readGoal(repo, board, id);
-            if (
-              !current() ||
-              !accepting(g) ||
-              board.goals.find((i) => i.id === id)?.updated !== g.updated
-            )
-              ok = false;
-          },
-          () => {
-            if (!current()) ok = false;
-            return !ok;
-          },
-        );
-        return ok && current();
+        return this.verifyEach(goalIds, current, async (id) => {
+          const g = await google.readGoal(repo, board, id);
+          return accepting(g) && board.goals.find((i) => i.id === id)?.updated === g.updated;
+        });
       };
       let plan = initial;
       if (plan.action === "ask") {
         if (!poll) {
           try {
-            const [optionsOk, goalsOk] = await Promise.all([
-              this.verifyOptions(repo, board, plan.options, current),
-              verifyGoals(),
-            ]);
-            if (!optionsOk || !goalsOk) continue;
+            if (
+              !(await this.verifyParallel([
+                this.verifyOptions(repo, board, plan.options, current),
+                verifyGoals(),
+              ]))
+            )
+              continue;
           } catch (err) {
             if (recordStitchLimit(this.db, err)) return;
             if (this.boards.get(repo) === snapshot)
@@ -1471,11 +1453,14 @@ export class Loops {
         // Recheck all alternatives for a delayed decision. A rejected or
         // superseded alternative changes the question Claude answered.
         const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
-        const [goalsOk, optionsOk] = await Promise.all([
-          verifyGoals(),
-          this.verifyOptions(repo, board, options, current),
-        ]);
-        if (!goalsOk || !optionsOk || !current()) continue;
+        if (
+          !(await this.verifyParallel([
+            verifyGoals(),
+            this.verifyOptions(repo, board, options, current),
+          ])) ||
+          !current()
+        )
+          continue;
         const { advice: _, ...item } = plan.item;
         // Automatic work never becomes a pending manual order. Reserve only
         // after rechecking the policy, capacity and current solution.
@@ -1500,30 +1485,69 @@ export class Loops {
     }
   }
 
-  private async verifyOptions(
+  private async verifyEach<T>(
+    items: readonly T[],
+    current: () => boolean,
+    check: (item: T) => Promise<boolean>,
+  ) {
+    if (!current()) return false;
+    let ok = true;
+    let hasError = false;
+    let firstError: unknown;
+    let limitError: unknown;
+    await mapWithConcurrency(
+      items,
+      verifyConcurrency,
+      async (item) => {
+        if (!ok || hasError || !current()) {
+          ok = false;
+          return;
+        }
+        try {
+          if (!(await check(item)) || !current()) ok = false;
+        } catch (err) {
+          if (recordStitchLimit(this.db, err)) limitError ??= err;
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
+      },
+      () => {
+        if (hasError || !current()) ok = false;
+        return !ok || hasError;
+      },
+    );
+    if (limitError !== undefined) throw limitError;
+    if (hasError) throw firstError;
+    return ok && current();
+  }
+
+  private async verifyParallel(checks: readonly Promise<boolean>[]) {
+    const results = await Promise.allSettled(checks);
+    let limitError: unknown;
+    let firstError: unknown;
+    let hasError = false;
+    for (const res of results) {
+      if (res.status !== "rejected") continue;
+      if (recordStitchLimit(this.db, res.reason)) limitError ??= res.reason;
+      if (!hasError) {
+        hasError = true;
+        firstError = res.reason;
+      }
+    }
+    if (limitError !== undefined) throw limitError;
+    if (hasError) throw firstError;
+    return results.every((res) => res.status === "fulfilled" && res.value);
+  }
+
+  private verifyOptions(
     repo: string,
     board: Board,
     options: Plan["options"],
     current: () => boolean,
   ) {
-    if (!current()) return false;
-    let ok = true;
-    await mapWithConcurrency(
-      options,
-      verifyConcurrency,
-      async (option) => {
-        if (!ok || !current()) {
-          ok = false;
-          return;
-        }
-        if (!(await this.api.check(repo, board, option)) || !current()) ok = false;
-      },
-      () => {
-        if (!current()) ok = false;
-        return !ok;
-      },
-    );
-    return ok && current();
+    return this.verifyEach(options, current, (option) => this.api.check(repo, board, option));
   }
 
   private async dismiss(
@@ -1537,11 +1561,14 @@ export class Loops {
     const first = plan.options[0];
     if (this.cycle && first.insights.some((id) => !board.etags?.get(id))) return;
     const title = first.problem || first.title;
-    const [goalsOk, optionsOk] = await Promise.all([
-      verifyGoals ? verifyGoals() : Promise.resolve(true),
-      this.verifyOptions(repo, board, plan.options, current),
-    ]);
-    if (!goalsOk || !optionsOk || !current()) return;
+    if (
+      !(await this.verifyParallel([
+        verifyGoals ? verifyGoals() : Promise.resolve(true),
+        this.verifyOptions(repo, board, plan.options, current),
+      ])) ||
+      !current()
+    )
+      return;
     for (const insight of first.insights) {
       if (!current()) return;
       if ((this.decisions?.dismissalRetryAt(board.workspace, insight) ?? 0) > Date.now()) continue;

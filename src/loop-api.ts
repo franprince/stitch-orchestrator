@@ -4,7 +4,13 @@ import { apiQuotas } from "./api-quotas";
 import { mapWithConcurrency } from "./concurrency";
 import { repoAliases } from "./config";
 import { fullName } from "./queue";
-import { parseRetryAfterMs, recordStitchLimit, stitchBackoffUntil, stitchHeaders } from "./stitch";
+import {
+  DEFAULT_STITCH_BACKOFF_MS,
+  parseRetryAfterMs,
+  recordStitchLimit,
+  stitchBackoffUntil,
+  stitchHeaders,
+} from "./stitch";
 
 export const ownRepo = "stitch-orchestrator";
 type GoalProgressTone = "healthy" | "info" | "blocked" | "error";
@@ -578,13 +584,42 @@ export class StitchLoops implements LoopAPI {
     const base = "workspaces/" + board.workspace;
     await this.verify(repo, board.workspace);
     const filter = item.insights.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
-    const [a, tasks, ...issues] = await Promise.all([
+    const [assessmentRes, tasksRes, ...insightRes] = await Promise.allSettled([
       this.call(repo, base + "/assessments/" + item.id + "?fields=" + masks.assessments),
       this.list(repo, base + "/", "tasks", filter),
       ...item.insights.map((k) =>
         this.call(repo, base + "/insights/" + k + "?fields=" + masks.insights),
       ),
     ]);
+    let limitError: Refused | undefined;
+    let limitUntil = -1;
+    let firstError: unknown;
+    let hasError = false;
+    for (const res of [assessmentRes, tasksRes, ...insightRes]) {
+      if (res.status !== "rejected") continue;
+      if (res.reason instanceof Refused && res.reason.status === 429) {
+        const until =
+          (res.reason.receivedAt ?? 0) + (res.reason.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
+        if (!limitError || until > limitUntil) {
+          limitError = res.reason;
+          limitUntil = until;
+        }
+      }
+      if (!hasError) {
+        hasError = true;
+        firstError = res.reason;
+      }
+    }
+    if (limitError) throw limitError;
+    if (hasError) throw firstError;
+    if (assessmentRes.status === "rejected" || tasksRes.status === "rejected") throw firstError;
+    const issues: Record<string, any>[] = [];
+    for (const res of insightRes) {
+      if (res.status === "rejected") throw firstError;
+      issues.push(res.value);
+    }
+    const a = assessmentRes.value;
+    const tasks = tasksRes.value;
     const map = new Map(issues.map((i) => [id(i.name, base + "/insights"), i]));
     if (item.insights.some((k) => board.etags?.has(k) && board.etags.get(k) !== map.get(k)?.etag))
       return false;
