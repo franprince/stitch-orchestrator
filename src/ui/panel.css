@@ -4472,3 +4472,139 @@ dialog .selector-consent:has(input:disabled) {
     position: static;
   }
 }
+
+.service-tabs:has(#service-tab-projects) {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.board-identity {
+  display: grid;
+  min-width: 0;
+  padding-block: 6px;
+}
+.board-grid .board-settings {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: start;
+  color: var(--muted);
+  font-size: 12px;
+  min-height: 26px;
+}
+.board-settings .icon {
+  width: 14px;
+}
+.project-controls {
+  margin-bottom: 0;
+}
+.project-section {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.project-section .settings-heading {
+  margin: 0 0 14px;
+}
+.project-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 14px;
+}
+.project-field,
+.project-usage,
+.routine-usage,
+.project-workflow {
+  display: grid;
+  align-content: center;
+  gap: 6px;
+  min-width: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.project-field {
+  margin: 0;
+  color: var(--muted);
+}
+.routine-usage {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--inset);
+  border-radius: 9px;
+}
+.project-workflow {
+  margin-top: 10px;
+  gap: 2px;
+}
+.project-section a {
+  margin-top: 12px;
+  width: fit-content;
+  color: var(--blue);
+}
+.project-section a .icon {
+  width: 14px;
+}
+@media (max-width: 600px) {
+  .hero .actions:has(#loop-settings:not([hidden])) {
+    flex-wrap: wrap;
+  }
+  .hero .actions:has(#new:not([hidden])):has(#loop-settings:not([hidden])) .picker {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .hero .actions:has(#loop-settings:not([hidden])) button {
+    flex: auto;
+  }
+  .service-tabs:has(#service-tab-projects) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.project-nav {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+.project-nav .project-field {
+  flex: 1 1 230px;
+}
+.project-jumps {
+  flex-wrap: wrap;
+  gap: 16px;
+  min-height: 38px;
+}
+.project-jumps .text-link {
+  font-size: 13px;
+  gap: 5px;
+}
+.project-jumps .icon {
+  width: 15px;
+}
+.project-section h3 {
+  scroll-margin: 12px;
+}
+@media (max-width: 420px) {
+  .service-tabs:has(#service-tab-projects) .service-tab {
+    font-size: 12px;
+    padding-inline: 3px;
+  }
+}
+.reviewer-row {
+  justify-content: space-between;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.reviewer-row span:last-child {
+  text-align: right;
+}
+.project-section .reviewer-row + .settings-note {
+  margin-top: 16px;
+}
+.project-section p + h3.settings-heading {
+  margin-top: 18px;
+}
+@media (max-width: 375px) {
+  .project-controls select {
+    font-size: 13px;
+  }
+}

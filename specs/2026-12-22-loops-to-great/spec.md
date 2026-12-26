@@ -148,3 +148,9 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 ## Stitch integration hardening
 
 49. Record Stitch HTTP 429 cooldowns in `loop_backoff` on response arrival, even during validation or concurrent failures. Honor `Retry-After` (default 5m, cap 1h) across Loops, cycle effects, feedback and policy sync. Check before queued reads, pagination and writes. Persist suggestion dismissal deadlines separately in `loop_dismissals.retry_at` so unrelated suggestions progress. Hide model retry actions during this wait. Classify permanent Loop write refusals (4xx except 408 and 429) as terminal `refused` receipts and surface “Stitch rechazó la solicitud.” across LoopCycle and LoopReview. Verify imported workspaces still target develop before sending each policy or feedback message. Recheck pause, cooldown and membership after verification. Bound assessment title fetches, cache ETags for conditional GETs, classify malformed envelopes and nested data via `StitchContractError`, persist approvals for 15 minutes across restarts and support explicit `STITCH_AUTH_MODE`.
+
+## Project review preferences (Fran's follow-up)
+
+For projects with a configured Loop routine, extend criterion 26 with an explicit Codex PC preference for review and scope. Default to the existing Claude path with quota fallback. Never dispatch to Claude when the PC is preferred but unavailable. Keep independent opinions, task selection, integration, authentication and proof checks intact. Reuse existing receipts across changes and restarts.
+
+Count sent and unconfirmed subscription routine reservations over rolling five-hour and ten-minute windows. Allow an optional per-project five-hour ceiling, including selection and independent opinions, excluding batches, Codex and paid APIs. Zero stops new Claude routine reservations in this group. This is a local count, independent of provider tokens and reset times.
