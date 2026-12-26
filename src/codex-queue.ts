@@ -6,8 +6,11 @@ import { inspectSource, writablePR } from "./candidate";
 import { claimDependency, projects } from "./dependency-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, loopPullAPI } from "./github";
+import { githubFeedback } from "./github-review";
+import { loopRole } from "./loop-effects";
 import { type CodexOffer, routineVote, selectionReady } from "./loop-routine";
-import { prepareReview } from "./primary-review";
+import { safeSelection, selectionAnswer } from "./loop-selection";
+import { decision, prepareReview } from "./primary-review";
 import { openDatabase } from "./queue";
 import { ReviewControls } from "./quota";
 import { inspectionOnly } from "./review-model";
@@ -42,7 +45,7 @@ export async function claimCodex(
   const rows = db
     .query<Offer, [number]>(`
       SELECT id,repo,subject,kind,created,result FROM loop_effects e
-      WHERE kind IN ('routine-review','routine-scope') AND state='retry' AND created>?
+      WHERE kind IN ('routine-review','routine-scope','routine-selection','routine-opinion','review') AND state='retry' AND created>?
         AND json_extract(result,'$.provider')='codex' AND ${latest}
       ORDER BY created,rowid LIMIT 12`)
     .all(cutoff());
@@ -61,10 +64,54 @@ export async function claimCodex(
   };
   for (const row of rows) {
     const { repo, id } = row;
+    if (!ready(repo)) continue;
+    const claim = randomBytes(16).toString("hex");
+    const take = (result: string) =>
+      db
+        .transaction(() => {
+          const role = loopRole(row.kind);
+          if (
+            !ready(repo) ||
+            !role ||
+            (row.kind !== "routine-review" &&
+              row.kind !== "routine-scope" &&
+              controls.read().projects?.[repo]?.[role] !== "codex")
+          )
+            return false;
+          return (
+            db.run(
+              `
+              UPDATE loop_effects AS e SET state='sent',result=?
+              WHERE id=? AND state='retry' AND result=? AND created=? AND created>? AND ${latest}`,
+              [result, id, row.result, row.created, cutoff()],
+            ).changes === 1
+          );
+        })
+        .immediate();
+    if (row.kind === "routine-selection" || row.kind === "review") {
+      const { purpose, input, count } = JSON.parse(row.result);
+      const selection = row.kind === "routine-selection";
+      if (
+        !input ||
+        !safeSelection(JSON.stringify(input)) ||
+        (selection
+          ? purpose !== "selection" ||
+            input.repo !== repo ||
+            !Array.isArray(input.options) ||
+            !input.options.length ||
+            input.options.length !== count
+          : purpose !== "task" ||
+            input.task?.repo !== repo ||
+            row.subject.split("/").at(-1) !== input.task.id)
+      )
+        continue;
+      if (take(JSON.stringify({ provider: "codex", purpose, claim, started: Date.now(), count })))
+        return { id, claim, purpose, change: input };
+      continue;
+    }
     const task: CodexOffer = JSON.parse(row.result);
     const { pr, sha, base, patch, purpose, context } = task;
     if (
-      !ready(repo) ||
       row.subject !== repo + "/" + pr ||
       row.kind !== "routine-" + purpose ||
       !Number.isSafeInteger(pr) ||
@@ -82,6 +129,15 @@ export async function claimCodex(
       if (!item || item.exampleBlobs || (inspectionOnly(item) && !context?.repairOnly)) continue;
       const { sha256, evidence } = prepareReview(await fromGitHub(api, repo, base, item));
       if (sha256 !== patch) continue;
+      if (purpose === "opinion") {
+        const feedback = await githubFeedback(api, item);
+        if (
+          feedback.digest !== task.feedback ||
+          feedback.requested ||
+          (feedback.verdict !== undefined && feedback.verdict !== "uncertain")
+        )
+          continue;
+      }
       const pull = await api("pulls/" + pr);
       if (
         !writablePR(pull, repo, pr, sha) ||
@@ -91,21 +147,8 @@ export async function claimCodex(
         continue;
       // Do not hold a SQLite write lock across GitHub reads. A Claude retry,
       // changed task, paused project or second PC must invalidate this claim.
-      const claim = randomBytes(16).toString("hex");
       const result = JSON.stringify({ ...task, claim, paths: item.paths, started: Date.now() });
-      const taken = db
-        .transaction(
-          () =>
-            ready(repo) &&
-            db.run(
-              `
-              UPDATE loop_effects AS e SET state='sent',result=?
-              WHERE id=? AND state='retry' AND result=? AND created=? AND created>? AND ${latest}`,
-              [result, id, row.result, row.created, cutoff()],
-            ).changes === 1,
-        )
-        .immediate();
-      if (taken) return { id, claim, purpose, context, change: JSON.parse(evidence) };
+      if (take(result)) return { id, claim, purpose, context, change: JSON.parse(evidence) };
     } catch {
       // Leave unverifiable proposals unclaimed. Other projects can proceed.
     }
@@ -121,28 +164,44 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
       const row = db
         .query<{ result: string }, [string]>(`
       SELECT result FROM loop_effects WHERE id=? AND state='sent'
-      AND kind IN ('routine-review','routine-scope','dependency-review','dependency-diagnosis') AND result IS NOT NULL`)
+      AND kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','review','dependency-review','dependency-diagnosis') AND result IS NOT NULL`)
         .get(id);
       if (!row) return false;
       const task = JSON.parse(row.result);
       if (task.provider !== "codex" || task.claim !== claim || task.failed) return false;
-      let vote: ReturnType<typeof routineVote> | undefined;
+      const field = task.purpose === "selection" ? "decision" : "vote";
+      let vote: unknown;
       if (typeof review === "string" && review.length <= 4096) {
         try {
-          vote = routineVote(
-            review,
-            task.paths,
-            (task.purpose === "dependency-ci" && task.canClose === true) ||
-              task.purpose === "dependabot" ||
-              (task.purpose === "review" && !!task.context && !!task.proof),
-          );
-          if (task.purpose === "dependency-ci" && vote.verdict === "approve") vote = undefined;
+          if (task.purpose === "selection") vote = selectionAnswer(review, task.count);
+          else if (task.purpose === "task") {
+            const result = decision(
+              review,
+              ["complete", "repair", "obsolete", "wait"] as const,
+              [],
+            );
+            if (
+              result.reason.length <= 500 &&
+              !sensitivePatch(result.reason) &&
+              !/[<>\x60\p{Cc}]|https?:/iu.test(result.reason)
+            )
+              vote = result;
+          } else {
+            const result = routineVote(
+              review,
+              task.paths,
+              (task.purpose === "dependency-ci" && task.canClose === true) ||
+                task.purpose === "dependabot" ||
+                (task.purpose === "review" && !!task.context && !!task.proof),
+            );
+            if (task.purpose !== "dependency-ci" || result.verdict !== "approve") vote = result;
+          }
         } catch {
           // A bad reply cannot release the reservation or replace a valid vote.
         }
       }
-      if (task.vote) return JSON.stringify(task.vote) === JSON.stringify(vote);
-      const result = JSON.stringify({ ...task, ...(vote ? { vote } : { failed: true }) });
+      if (task[field]) return JSON.stringify(task[field]) === JSON.stringify(vote);
+      const result = JSON.stringify({ ...task, ...(vote ? { [field]: vote } : { failed: true }) });
       return (
         db.run("UPDATE loop_effects SET result=? WHERE id=? AND state='sent' AND result=?", [
           result,

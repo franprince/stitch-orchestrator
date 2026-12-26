@@ -34,6 +34,8 @@ import {
   type Item,
   includesRevision,
   inspectSource,
+  type PullCache,
+  pullCacheKey,
   reviewable,
 } from "./candidate";
 import {
@@ -53,7 +55,7 @@ import {
 } from "./ci";
 import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
-import { createLimiter, mapWithConcurrency } from "./concurrency";
+import { createLimiter, mapWithConcurrency, runOrderedWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { ConflictModels } from "./conflict-model";
 import { dependencyCI } from "./dependency-ci";
@@ -62,6 +64,7 @@ import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
 import { integrationBody, noteInstruction, type Proposal } from "./integration-notes";
 import { loopBudget } from "./loop-budget";
+import { selectionReady } from "./loop-routine";
 import { singlePRWorkflow } from "./onboard";
 import {
   checkOriginal,
@@ -129,6 +132,7 @@ export type Batch = {
   primaryReviews?: PrimaryReview[];
   localDispatchPending?: boolean;
   dispatchRejected?: boolean;
+  routineWait?: { until: number; elapsed: number };
   cloud?: CloudState;
   reviewFix?: boolean;
   scopeRepair?: { finding: ScopeFinding; publishing?: string; alternative?: boolean };
@@ -229,7 +233,11 @@ function reviewHoldMessage(stopped: boolean, cloud?: boolean) {
   if (stopped) return reviewHoldMessages.paused;
   return cloud ? reviewHoldMessages.cloud : reviewHoldMessages.cli;
 }
-type OpenPRs = { rows: Pull[]; integrating: (ignore?: number) => boolean };
+type OpenPRs = {
+  rows: Pull[];
+  hasIntegrating: (ignore?: number) => boolean;
+  integrating: (ignore?: number) => boolean;
+};
 
 const branch = (b: Batch) => "claude/stitch-" + b.id;
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
@@ -369,6 +377,9 @@ export class Worker {
     return this.planNotes.get(source);
   }
 
+  routineReady(repo: string) {
+    return selectionReady(repo, this.env);
+  }
   budget(repos: Repo[], controls = this.controls.read()) {
     const now = Date.now();
     const stopped = this.controls.stops();
@@ -912,6 +923,7 @@ export class Worker {
           integrations.push(p.number);
       return page;
     });
+    const hasIntegrating = (ignore?: number) => integrations.some((n) => n !== ignore);
     const integrating = (ignore?: number) => {
       const pending = integrations.find((n) => n !== ignore);
       if (pending === undefined) return false;
@@ -921,7 +933,7 @@ export class Worker {
       });
       return true;
     };
-    return { rows, integrating };
+    return { rows, hasIntegrating, integrating };
   }
   private offset = new Map<Repo, number>();
   async plan(r: Repo, fresh = true, excluded?: Set<number>) {
@@ -941,7 +953,7 @@ export class Worker {
         );
       return;
     }
-    return this.fillPlan(r, api, rows, undefined, excluded);
+    return this.fillPlan(r, api, rows, undefined, excluded, maxBatchSize, new Map());
   }
 
   // Consult only the most recent attempt for the exact revision. A changed
@@ -981,6 +993,7 @@ export class Worker {
     priority?: Plan,
     excluded = new Set<number>(),
     capacity = maxBatchSize,
+    pullCache: PullCache = new Map(),
   ) {
     const items = priority?.items ?? [];
     // A new SHA normally creates a queued job. Keep it out of ordinary
@@ -1027,59 +1040,90 @@ export class Worker {
     // GitHub may keep the PR's reported base at an older commit after a merge.
     // Share the live branch lookup across this pass. Launch checks the decision
     // against the final base again if develop moves during planning.
+    const limit = createLimiter(inspectConcurrency);
+    const limitedApi: API = (...args) => limit(() => api(...args));
     let branchTip: Promise<string> | undefined;
     const scopeBase = () => {
-      if (priority) return priority.base_sha;
-      branchTip ??= api("branches/develop").then((branch) => branch.commit.sha);
+      if (priority) return Promise.resolve(priority.base_sha);
+      branchTip ??= limitedApi("branches/develop").then((branch) => branch.commit.sha);
       return branchTip;
     };
-    const chunkSize = inspectConcurrency;
-    let done = false;
-    for (let i = 0; i < candidates.length && !done; i += chunkSize) {
-      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
-      const chunk = candidates.slice(i, i + chunkSize);
-      const settled = await Promise.allSettled(
-        chunk.map(async (j) => {
-          const source = await inspectSource(api, r, j.num, j.sha);
-          if ("reason" in source) return { j, source };
-          const base = await scopeBase();
-          if (this.loopAdmission?.(r, j.num, j.sha, base) === false) return;
-          if (!this.admitted(api, r, source.item, base)) {
-            if (priority) return;
-            const repair = await this.repairPlan(r, source.item, base);
-            if (repair) return { j, source, repair };
-            return;
+    let earlyReturn: Plan | undefined;
+    await runOrderedWithConcurrency(
+      candidates,
+      inspectConcurrency,
+      async (j, _index, signal) => {
+        if (signal.aborted || this.controls.stopped(r)) return;
+        const source = await inspectSource(limitedApi, r, j.num, j.sha, { pullCache, signal });
+        if (signal.aborted) return;
+        if ("reason" in source) return { j, rejected: source };
+        const base = await scopeBase();
+        if (signal.aborted) return;
+        if (this.loopAdmission?.(r, j.num, j.sha, base) === false) return;
+        let latest = source.pull;
+        if (priority && latest.mergeable === null) {
+          latest = await limitedApi("pulls/" + source.item.pr);
+          if (signal.aborted) return;
+          if (eligible(latest, r, source.item.head_sha)) {
+            pullCache.set(pullCacheKey(r, source.item.pr, source.item.head_sha), latest);
           }
-          const branch = rows.find((p) => p.number === j.num)!.head.ref;
-          const failure = await sourceCI(api, r, source.item, branch);
-          return { j, source, failure };
-        }),
-      );
-      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
-      for (const result of settled) {
-        if (result.status === "rejected") throw result.reason;
-        if (!result.value) continue;
-        const { j, source, failure, repair } = result.value;
-        if (repair) return repair;
-        if ("reason" in source) {
-          this.note(r, { status: "blocked", reason: source.reason }, j);
-          if (source.eligibility) this.recordEligibility(r, j.num, j.sha, source.eligibility);
-          continue;
         }
+        if (latest.mergeable === false || latest.mergeable_state === "dirty") {
+          source.item.conflict = true;
+        }
+        const priorityPullBlocked =
+          Boolean(priority) &&
+          (source.item.conflict ||
+            latest.mergeable === false ||
+            latest.mergeable_state === "dirty" ||
+            !eligible(latest, r, source.item.head_sha) ||
+            Boolean(latest.auto_merge) ||
+            Boolean(latest.labels?.some(rejectionLabel)));
+        if (priorityPullBlocked) return;
+        const branch = rows.find((p) => p.number === j.num)!.head.ref;
+        const [failure, requested] = priority
+          ? await Promise.all([
+              sourceCI(limitedApi, r, source.item, branch),
+              changesRequested(limitedApi, source.item.pr, {
+                ownerId: this.env.DASHBOARD_OWNER_ID,
+              }),
+            ])
+          : [await sourceCI(limitedApi, r, source.item, branch), false];
+        return { j, source, base, failure, requested };
+      },
+      async (result) => {
+        if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+        if (!result) return "continue";
+        const { j, rejected } = result;
+        if (rejected) {
+          this.note(r, { status: "blocked", reason: rejected.reason }, j);
+          if (rejected.eligibility) this.recordEligibility(r, j.num, j.sha, rejected.eligibility);
+          return "continue";
+        }
+        // Admission can start a metered review and update eligibility. Only run it
+        // once all earlier candidates have left capacity for this one.
+        const { source, base, failure, requested } = result;
         const { item } = source;
+        if (!this.admitted(limitedApi, r, item, base)) {
+          if (priority) return "continue";
+          earlyReturn = await this.repairPlan(r, item, base, undefined, source.pull);
+          return earlyReturn ? "stop" : "continue";
+        }
         if (failure === "waiting") {
           this.note(r, { status: "blocked", reason: sourceCIWaiting }, j);
-          continue;
+          return "continue";
         }
         // A failing PR has its own repair session. Its siblings stay queued.
-        if (failure && priority) continue;
-        if (failure)
-          return {
+        if (failure && priority) return "continue";
+        if (failure) {
+          earlyReturn = {
             repo: r,
             base_sha: (await api("branches/develop")).commit.sha,
             items: [item],
             sourceFailures: [failure],
           };
+          return "stop";
+        }
         const individual = inspectionOnly(item) || largeChange(item);
         const skip = batchExclusion(items, item);
         if (skip) {
@@ -1089,30 +1133,20 @@ export class Worker {
             reason: skip.waitReason,
             source: "worker",
           });
-          continue;
+          return "continue";
         }
-        if (priority) {
-          const latest = await api("pulls/" + item.pr);
-          if (
-            item.conflict ||
-            latest.mergeable === false ||
-            latest.mergeable_state === "dirty" ||
-            !eligible(latest, r, item.head_sha) ||
-            latest.auto_merge ||
-            latest.labels?.some(rejectionLabel) ||
-            (await changesRequested(api, item.pr, {
-              ownerId: this.env.DASHBOARD_OWNER_ID,
-            }))
-          )
-            continue;
-        }
+        if (priority && requested) return "continue";
         items.push(item);
-        if (items.length >= batchSize || individual) {
-          done = true;
-          break;
-        }
-      }
-    }
+        if (items.length >= batchSize || individual) return "stop";
+        return "continue";
+      },
+      {
+        shouldStop: () => this.controls.stopped(r),
+        maxAhead: () => Math.max(inspectConcurrency, batchSize - items.length),
+      },
+    );
+    if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+    if (earlyReturn) return earlyReturn;
     if (!items.length) return;
     if (items.length === 1 && !priority) {
       const pull = rows.find((p) => p.number === items[0].pr)!;
@@ -1177,69 +1211,126 @@ export class Worker {
     );
   }
 
-  private async individualPlan(
+  private async inspectIndividualCandidate(
     request: ReviewRequest,
     parent: Batch | undefined,
     manual: boolean,
-    { rows, integrating }: OpenPRs,
-    base?: string,
-    automatic = false,
-  ): Promise<Plan | undefined> {
+    open: OpenPRs,
+    ctx: {
+      api: API;
+      pullCache: PullCache;
+      getBase: () => Promise<string>;
+      checkPriorReady: (parent: Batch) => Promise<boolean>;
+    },
+    signal?: AbortSignal,
+  ): Promise<
+    | { kind: "aborted" }
+    | { kind: "skip" }
+    | { kind: "integrating" }
+    | { kind: "reject"; reason: string }
+    | {
+        kind: "blockedRecovery";
+        blocked: NonNullable<Awaited<ReturnType<typeof unchangedOpusBlock>>>;
+      }
+    | {
+        kind: "ready";
+        item: Item & { lines: number };
+        latest: Awaited<ReturnType<API>>;
+        base_sha: string;
+        previousPC?: PreviousPC;
+        failure: Awaited<ReturnType<typeof sourceCI>>;
+      }
+  > {
     const { repo, num, sha } = request;
-    const api = this.client(repo);
-    const reject = (message: string) => {
-      this.note(repo, { status: "blocked", reason: message }, request);
-      if (manual && !automatic) this.rejectRequest(request, message);
-      return undefined;
-    };
-    if (parent && !(await this.priorReady(api, parent)))
-      return reject("La integración original no se puede reemplazar.");
-    if (integrating(parent?.pr)) return;
+    const { api } = ctx;
+    if (signal?.aborted) return { kind: "aborted" };
+    if (parent && !(await ctx.checkPriorReady(parent)))
+      return { kind: "reject", reason: "La integración original no se puede reemplazar." };
+    if (signal?.aborted) return { kind: "aborted" };
+    if (open.hasIntegrating(parent?.pr)) return { kind: "integrating" };
     const stale = "El PR cambió o ya no está disponible para develop.";
-    if (!rows.some((p) => p.number === num && p.head.sha === sha && !p.draft)) return reject(stale);
-    const source = await inspectSource(api, repo, num, sha);
-    if ("reason" in source) return reject(source.reason);
+    if (!open.rows.some((p) => p.number === num && p.head.sha === sha && !p.draft))
+      return { kind: "reject", reason: stale };
+    if (signal?.aborted) return { kind: "aborted" };
+    const source = await inspectSource(api, repo, num, sha, {
+      pullCache: ctx.pullCache,
+      signal,
+    });
+    if (signal?.aborted) return { kind: "aborted" };
+    if ("reason" in source) return { kind: "reject", reason: source.reason };
     const { item } = source;
+    let latest = source.pull;
     if (parent && inspectionOnly(item) && request.astraBatch === undefined)
-      return reject("Este cambio requiere inspección manual.");
-    if (
-      await changesRequested(api, num, {
-        ownerId: this.env.DASHBOARD_OWNER_ID,
-      })
-    )
-      return reject("GitHub registra cambios solicitados.");
-    const base_sha = base ?? (await api("branches/develop")).commit.sha;
-    // The recovery may have been queued before a restart or a base change.
-    if (parent && !manual) {
-      if (this.loopAdmission?.(repo, num, sha, base_sha) === false) return;
-      const blocked = await unchangedOpusBlock(api, parent, sha, base_sha);
-      if (blocked) {
-        this.recordRecovery(parent, [blocked]);
-        return;
+      return { kind: "reject", reason: "Este cambio requiere inspección manual." };
+    if (latest.mergeable === null) {
+      latest = await api("pulls/" + num);
+      if (signal?.aborted) return { kind: "aborted" };
+      if (eligible(latest, repo, sha)) {
+        ctx.pullCache.set(pullCacheKey(repo, num, sha), latest);
       }
     }
-    const latest = await api("pulls/" + num);
-    if (!eligible(latest, repo, sha)) return reject(stale);
-    if (latest.labels?.some(rejectionLabel))
-      return reject("GitHub registra una etiqueta de rechazo.");
-    if (latest.auto_merge) return reject("GitHub tiene activado el auto-merge del PR.");
+    const pullReject = !eligible(latest, repo, sha)
+      ? stale
+      : latest.labels?.some(rejectionLabel)
+        ? "GitHub registra una etiqueta de rechazo."
+        : latest.auto_merge
+          ? "GitHub tiene activado el auto-merge del PR."
+          : undefined;
     if (latest.mergeable === false || latest.mergeable_state === "dirty") item.conflict = true;
-    if (!this.admitted(api, repo, item, base_sha, reject)) {
-      if (parent && !manual && !parent.pr && !parent.previous_pr)
-        return this.repairPlan(repo, item, base_sha, parent.id);
-      return;
+    if (pullReject) {
+      const requested = await changesRequested(api, num, {
+        ownerId: this.env.DASHBOARD_OWNER_ID,
+      });
+      if (signal?.aborted) return { kind: "aborted" };
+      return {
+        kind: "reject",
+        reason: requested ? "GitHub registra cambios solicitados." : pullReject,
+      };
     }
-    const refresh = parent && canRefreshBase(parent, sha, base_sha);
+    if (!parent) {
+      const [requested, base_sha, failure] = await Promise.all([
+        changesRequested(api, num, { ownerId: this.env.DASHBOARD_OWNER_ID }),
+        ctx.getBase(),
+        sourceCI(api, repo, item, latest.head.ref),
+      ]);
+      if (signal?.aborted) return { kind: "aborted" };
+      if (requested) return { kind: "reject", reason: "GitHub registra cambios solicitados." };
+      return { kind: "ready", item, latest, base_sha, failure };
+    }
+    const needsBaseForPC = Boolean(parent.pc && parent.direct && approvedOriginalCI(parent, sha));
+    if (!needsBaseForPC && manual) {
+      const [requested, base_sha, failure] = await Promise.all([
+        changesRequested(api, num, { ownerId: this.env.DASHBOARD_OWNER_ID }),
+        ctx.getBase(),
+        sourceCI(api, repo, item, latest.head.ref),
+      ]);
+      if (signal?.aborted) return { kind: "aborted" };
+      if (requested) return { kind: "reject", reason: "GitHub registra cambios solicitados." };
+      return { kind: "ready", item, latest, base_sha, failure };
+    }
+    const [requested, base_sha] = await Promise.all([
+      changesRequested(api, num, { ownerId: this.env.DASHBOARD_OWNER_ID }),
+      ctx.getBase(),
+    ]);
+    if (signal?.aborted) return { kind: "aborted" };
+    if (requested) return { kind: "reject", reason: "GitHub registra cambios solicitados." };
+    // The recovery may have been queued before a restart or a base change.
+    if (!manual) {
+      if (this.loopAdmission?.(repo, num, sha, base_sha) === false) return { kind: "skip" };
+      const blocked = await unchangedOpusBlock(api, parent, sha, base_sha);
+      if (signal?.aborted) return { kind: "aborted" };
+      if (blocked) return { kind: "blockedRecovery", blocked };
+    }
+    const refresh = canRefreshBase(parent, sha, base_sha);
     if (
-      parent &&
       !manual &&
       staleApproval(parent, sha) &&
       (!refresh || recoveryUsed(parent, this.listForRepos([repo]), num, sha, base_sha))
     )
-      return;
+      return { kind: "skip" };
     // Only transfer the old run cursor for the identical reviewed branch.
     const previousPC =
-      parent?.pc &&
+      parent.pc &&
       parent.direct &&
       approvedOriginalCI(parent, sha) &&
       parent.direct.branch === latest.head.ref &&
@@ -1253,25 +1344,8 @@ export class Worker {
           }
         : undefined;
     const failure = await sourceCI(api, repo, item, latest.head.ref, previousPC);
-    if (failure === "waiting") {
-      this.note(repo, { status: "blocked", reason: sourceCIWaiting }, request);
-      return;
-    }
-    if (automatic && (item.conflict || inspectionOnly(item) || failure))
-      return reject("Se espera un PR sin conflictos, sin inspección obligatoria y con CI válido.");
-    return {
-      repo,
-      base_sha,
-      items: [item],
-      isolatedFrom: parent?.id,
-      resumeRepair:
-        parent?.message === mismatchedSession && parent.items[0]?.head_sha === sha
-          ? parent.previous_pr
-          : undefined,
-      manual,
-      previousPC,
-      sourceFailures: failure ? [failure] : undefined,
-    };
+    if (signal?.aborted) return { kind: "aborted" };
+    return { kind: "ready", item, latest, base_sha, previousPC, failure };
   }
 
   private async nextPlan(r: Repo): Promise<Plan | undefined> {
@@ -1285,10 +1359,10 @@ export class Worker {
         const { rows, integrating } = await this.openPRs(r, api);
         this.q.replace(r, rows);
         if (integrating()) return;
-        const { item } = await inspectSource(api, r, queued.num, queued.sha);
-        if (item) {
+        const source = await inspectSource(api, r, queued.num, queued.sha);
+        if (source.item) {
           const base = (await api("branches/develop")).commit.sha;
-          const plan = await this.repairPlan(r, item, base);
+          const plan = await this.repairPlan(r, source.item, base, undefined, source.pull);
           if (plan) return plan;
         }
         // Refresh against the new head, base, or automation setting through
@@ -1299,23 +1373,34 @@ export class Worker {
     // These candidates are derived from fresh Loop evidence. Do not persist
     // them as owner requests that would survive disabling automation.
     const automatic = this.loopTargets?.(r).filter((target) => target.astraBatch) ?? [];
+    const automaticSet = new Set(automatic);
     const candidates: {
       request: ReviewRequest;
       parent?: Batch;
       manual: boolean;
+      isAutomatic: boolean;
+      isolated: boolean;
     }[] = [];
     if (requests.length || automatic.length) {
       const history = this.listForRepos([r]);
       for (const request of [...requests, ...automatic]) {
         const target = reviewTarget(history, request);
         if (!target) {
-          if (!automatic.includes(request))
+          if (!automaticSet.has(request))
             this.requests.reject(request, "El PR ya no admite una nueva revisión.");
           continue;
         }
         // Reconciliation records all siblings before we link a new attempt.
         if (target.parent && !target.parent.recovery) continue;
-        candidates.push({ request, parent: target.parent, manual: true });
+        candidates.push({
+          request,
+          parent: target.parent,
+          manual: true,
+          isAutomatic: automaticSet.has(request),
+          isolated:
+            request.astraBatch !== undefined ||
+            Boolean(target.parent && !groupableRecovery(target.parent, request.sha)),
+        });
       }
     }
     // An integration blocking a manual request may itself need recovery.
@@ -1337,6 +1422,8 @@ export class Worker {
         request: { repo: r, num: row.pr, sha: row.sha },
         parent: b,
         manual: false,
+        isAutomatic: false,
+        isolated: !groupableRecovery(b, row.sha),
       });
     }
     if (!requests.length && !candidates.length) {
@@ -1351,59 +1438,144 @@ export class Worker {
     }
 
     const api = this.client(r);
-    const open = await this.openPRs(r, api);
+    const limit = createLimiter(inspectConcurrency);
+    const limitedApi: API = (...args) => limit(() => api(...args));
+    let branchTip: Promise<string> | undefined = candidates.length
+      ? limitedApi("branches/develop").then((branch) => branch.commit.sha)
+      : undefined;
+    branchTip?.catch(() => {});
+    const open = await this.openPRs(r, limitedApi);
     this.q.replace(r, open.rows);
     const { batchSize } = this.controls.read();
     const items: Item[] = [];
     let first: Plan | undefined;
+    let winner: Plan | undefined;
     let inspected = 0;
-    for (const { request, parent, manual } of candidates) {
-      if (first && (items.length >= batchSize || inspected >= maxBatchSize)) break;
-      const isolated =
-        request.astraBatch !== undefined || (parent && !groupableRecovery(parent, request.sha));
-      if (first && isolated) continue;
-      inspected++;
-      const plan = await this.individualPlan(
-        request,
-        parent,
-        manual,
-        open,
-        first?.base_sha,
-        automatic.includes(request),
-      );
-      if (!plan) continue;
-      const item = plan.items[0];
-      if (
-        isolated ||
-        plan.scopeRepair ||
-        plan.sourceFailures ||
-        item.conflict ||
-        largeChange(item) ||
-        inspectionOnly(item)
-      ) {
-        if (!first)
-          return {
-            ...plan,
-            astraBatch: request.astraBatch,
-            automaticReview: automatic.includes(request),
+    const pullCache: PullCache = new Map();
+    const priorReadyCache = new Map<string, Promise<boolean>>();
+    const checkPriorReady = (parent: Batch) => {
+      let pending = priorReadyCache.get(parent.id);
+      if (!pending) {
+        pending = this.priorReady(limitedApi, parent);
+        priorReadyCache.set(parent.id, pending);
+      }
+      return pending;
+    };
+    const getBase = () => {
+      if (first) return Promise.resolve(first.base_sha);
+      branchTip ??= limitedApi("branches/develop").then((branch) => branch.commit.sha);
+      return branchTip;
+    };
+    const ctx = { api: limitedApi, pullCache, getBase, checkPriorReady };
+
+    await runOrderedWithConcurrency(
+      candidates,
+      inspectConcurrency,
+      (candidate, _index, signal) =>
+        this.inspectIndividualCandidate(
+          candidate.request,
+          candidate.parent,
+          candidate.manual,
+          open,
+          ctx,
+          signal,
+        ),
+      async (res, candidate) => {
+        if (first && (items.length >= batchSize || inspected >= maxBatchSize)) return "stop";
+        const { request, parent, manual, isAutomatic, isolated } = candidate;
+        if (first && isolated) return "continue";
+        inspected++;
+        if (res.kind === "aborted" || res.kind === "skip") return "continue";
+        if (res.kind === "integrating") {
+          open.integrating(parent?.pr);
+          return "continue";
+        }
+        const reject = (message: string) => {
+          this.note(r, { status: "blocked", reason: message }, request);
+          if (manual && !isAutomatic) this.rejectRequest(request, message);
+          return undefined;
+        };
+        if (res.kind === "reject") {
+          reject(res.reason);
+          return "continue";
+        }
+        if (res.kind === "blockedRecovery") {
+          if (parent) this.recordRecovery(parent, [res.blocked]);
+          return "continue";
+        }
+        let plan: Plan | undefined;
+        if (!this.admitted(api, r, res.item, res.base_sha, reject)) {
+          if (parent && !manual && !parent.pr && !parent.previous_pr) {
+            plan = await this.repairPlan(r, res.item, res.base_sha, parent.id, res.latest);
+          }
+        } else if (res.failure === "waiting") {
+          this.note(r, { status: "blocked", reason: sourceCIWaiting }, request);
+        } else if (isAutomatic && (res.item.conflict || inspectionOnly(res.item) || res.failure)) {
+          reject("Se espera un PR sin conflictos, sin inspección obligatoria y con CI válido.");
+        } else {
+          plan = {
+            repo: r,
+            base_sha: res.base_sha,
+            items: [res.item],
+            isolatedFrom: parent?.id,
+            resumeRepair:
+              parent?.message === mismatchedSession && parent.items[0]?.head_sha === request.sha
+                ? parent.previous_pr
+                : undefined,
+            manual,
+            previousPC: res.previousPC,
+            sourceFailures: res.failure ? [res.failure] : undefined,
           };
-        continue;
-      }
-      const skip = batchExclusion(items, item);
-      if (skip) {
-        this.note(r, { status: "eligible", reason: skip.reason }, request);
-        continue;
-      }
-      first ??= plan;
-      items.push({
-        ...item,
-        queuedReview: {
-          manual,
-          parent: parent?.id,
-          previousPC: plan.previousPC,
-        },
-      });
-    }
+        }
+        if (!plan) {
+          if (first && inspected >= maxBatchSize) return "stop";
+          return "continue";
+        }
+        const item = plan.items[0];
+        if (
+          isolated ||
+          plan.scopeRepair ||
+          plan.sourceFailures ||
+          item.conflict ||
+          largeChange(item) ||
+          inspectionOnly(item)
+        ) {
+          if (!first) {
+            winner = {
+              ...plan,
+              astraBatch: request.astraBatch,
+              automaticReview: isAutomatic,
+            };
+            return "stop";
+          }
+          if (inspected >= maxBatchSize) return "stop";
+          return "continue";
+        }
+        const skip = batchExclusion(items, item);
+        if (skip) {
+          this.note(r, { status: "eligible", reason: skip.reason }, request);
+          if (first && inspected >= maxBatchSize) return "stop";
+          return "continue";
+        }
+        first ??= plan;
+        items.push({
+          ...item,
+          queuedReview: {
+            manual,
+            parent: parent?.id,
+            previousPC: plan.previousPC,
+          },
+        });
+        if (items.length >= batchSize || inspected >= maxBatchSize) return "stop";
+        return "continue";
+      },
+      {
+        shouldStop: () => this.controls.stopped(r),
+        shouldSkip: (candidate) => Boolean(first && candidate.isolated),
+        maxAhead: () => Math.max(inspectConcurrency, batchSize - items.length),
+      },
+    );
+    if (winner) return winner;
     if (first) {
       // Keep the original single-PR plan if no compatible sibling fits.
       const group = {
@@ -1420,6 +1592,7 @@ export class Worker {
           group,
           new Set(requests.map((x) => x.num)),
           maxBatchSize - inspected,
+          pullCache,
         );
       }
       if (items.length === 1) return first;
@@ -1427,7 +1600,8 @@ export class Worker {
       return group;
     }
     // Preserve any per-PR waits discovered during individual recovery.
-    if (!requests.length && !open.integrating()) return this.fillPlan(r, api, open.rows);
+    if (!requests.length && !open.integrating())
+      return this.fillPlan(r, api, open.rows, undefined, undefined, maxBatchSize, pullCache);
     if (!this.planNotes.hasProjectNote(r))
       this.note(r, {
         status: "eligible",
@@ -1487,6 +1661,22 @@ export class Worker {
     );
   }
 
+  // Preserve the time already spent on review without changing the real
+  // start used for rolling quotas and CI evidence. Operator pauses may overlap.
+  private batchElapsed(b: Batch, now = Date.now()) {
+    if (!b.routineWait) return this.controls.elapsed(b.repo, b.started, now);
+    return b.routineWait.elapsed + this.controls.elapsed(b.repo, b.routineWait.until, now);
+  }
+  private workflowElapsed(b: Batch) {
+    return b.workflowResumedAt === undefined
+      ? this.batchElapsed(b)
+      : this.controls.elapsed(b.repo, b.workflowResumedAt);
+  }
+  private deferRoutine(b: Batch, until: number) {
+    if (!b.routineWait || until > b.routineWait.until)
+      b.routineWait = { until, elapsed: this.batchElapsed(b) };
+  }
+
   private reviewSession(b: Batch, initialSnapshot = JSON.stringify(b)) {
     const superseded = Symbol();
     let snapshot = initialSnapshot;
@@ -1501,7 +1691,7 @@ export class Worker {
     };
     const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
     const checkDeadline = () => {
-      if (this.controls.elapsed(b.repo, b.started) < 3600000) return;
+      if (this.batchElapsed(b) < 3600000) return;
       checkpoint("hold", remoteReviewTimeout);
       throw superseded;
     };
@@ -1545,6 +1735,8 @@ export class Worker {
         if (
           !(await advanceCloud(b as CloudBatch, {
             api,
+            budget: loopBudget(this.q.db),
+            deferRoutine: (until) => this.deferRoutine(b, until),
             request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
             beforeSend,
@@ -1638,7 +1830,7 @@ export class Worker {
       try {
         await mapWithConcurrency(pending, localReviewConcurrency, async (index) => {
           if (stopped()) throw Error("paused");
-          if (this.controls.elapsed(b.repo, b.started) > 3600000) throw timedOut;
+          if (this.batchElapsed(b) > 3600000) throw timedOut;
           const item = b.items[index];
           const source = fix
             ? correctedSource(b.repo, b.base_sha, item, fix)
@@ -1751,6 +1943,7 @@ export class Worker {
     item: Item,
     base: string,
     isolatedFrom?: string,
+    cachedPull?: Awaited<ReturnType<API>>,
   ): Promise<Plan | undefined> {
     if (!item.branch || item.incomplete || item.exampleBlobs || inspectionOnly(item)) return;
     const finding = this.astraScope.finding(repo, item, base);
@@ -1783,7 +1976,7 @@ export class Worker {
       return;
     }
     const api = this.client(repo);
-    const p = await api("pulls/" + item.pr);
+    const p = cachedPull ?? (await api("pulls/" + item.pr));
     if (
       !eligible(p, repo, item.head_sha) ||
       !repairSnapshot(item, p) ||
@@ -1849,6 +2042,7 @@ export class Worker {
     )
       return;
     const { id, token } = reviewCredentials(repo, "opus", this.env);
+    if (loopBudget(this.q.db).routineRetryAt(id)) return;
     const b: Batch = {
       ...fresh,
       id: randomBytes(16).toString("hex"),
@@ -1940,7 +2134,7 @@ export class Worker {
       }),
     });
     try {
-      b.session = await fireRoutine(id, token, text, this.request);
+      b.session = await fireRoutine(loopBudget(this.q.db), id, token, text, this.request);
     } catch {
       // A lost reply can still have started a session. Never resend it blindly.
     }
@@ -1975,7 +2169,7 @@ export class Worker {
       b.items.length !== 1 ||
       !item.branch ||
       b.review?.model !== "opus" ||
-      this.controls.elapsed(b.repo, b.started) > 3600000
+      this.batchElapsed(b) > 3600000
     )
       return stop("Sesión de corrección vencida o sin confirmar.");
     const enabled = () => this.repairEnabled(b.repo, item);
@@ -2150,7 +2344,8 @@ export class Worker {
       }
     }
     try {
-      reviewCredentials(b.repo, b.review.model, this.env);
+      const { id } = reviewCredentials(b.repo, b.review.model, this.env);
+      if (loopBudget(this.q.db).routineRetryAt(id)) return;
     } catch (error) {
       for (const item of b.items)
         this.note(
@@ -2329,7 +2524,7 @@ export class Worker {
     });
     let session: string | undefined;
     try {
-      session = await fireRoutine(id, token, text, this.request);
+      session = await fireRoutine(loopBudget(this.q.db), id, token, text, this.request);
     } catch (error) {
       if (isRejected(error)) {
         console.warn("Routine dispatch rejected", b.repo, b.id, error.message);
@@ -2338,10 +2533,13 @@ export class Worker {
         if (b.primaryReviews && !b.reviewFix) {
           if (b.cloud) b.cloud.phase = "review";
         } else b.dispatchRejected = true;
+        if (error.retryAt) this.deferRoutine(b, error.retryAt);
         return this.save(
           b,
           "awaiting",
-          "Claude rechazó el envío. Se reintentará en el próximo ciclo.",
+          error.retryAt
+            ? "Cupo de Claude agotado hasta " + new Date(error.retryAt).toUTCString() + "."
+            : "Claude rechazó el envío. Se reintentará en el próximo ciclo.",
         );
       }
       if (!b.localDispatchPending) throw error;
@@ -2595,7 +2793,7 @@ export class Worker {
   private async useOriginal(b: Batch, api: API, result: any) {
     const prepared = await prepareOriginal(api, b, result);
     if (prepared === "waiting" || (typeof prepared === "object" && "waitingForBase" in prepared)) {
-      if (this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) > 7200000)
+      if (this.workflowElapsed(b) > 7200000)
         return this.save(b, "hold", "No se pudo verificar el merge de GitHub.");
       if (prepared !== "waiting") b.pendingBase = prepared.waitingForBase;
       this.save(b, "awaiting", "Esperando que GitHub actualice el merge de prueba.");
@@ -2693,6 +2891,12 @@ export class Worker {
     // A repair session has no path to integration, CI dispatch, or merge.
     if (b.scopeRepair) return this.stepScopeRepair(b, api, b.scopeRepair);
     if (b.state === "awaiting") {
+      if (
+        b.routineWait &&
+        b.routineWait.until > Date.now() &&
+        (b.dispatchRejected || (!b.session && b.primaryReviews?.length === b.items.length))
+      )
+        return;
       if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b.astra && !b.astra.proposal)
         return this.pauseResolution(b, "Envío a Astra sin confirmar. Revisar antes de repetir.");
@@ -2715,7 +2919,7 @@ export class Worker {
           code: "candidate_changed",
         });
       if (!ref) {
-        if (this.controls.elapsed(b.repo, b.started) > 3600000)
+        if (this.batchElapsed(b) > 3600000)
           this.save(b, "hold", "No result after 1h", {
             code: "result_timeout",
           });
@@ -2900,7 +3104,7 @@ export class Worker {
       p.base.sha !== b.base_sha &&
       originalSource(b, p, b.head!) &&
       (await api("branches/develop")).commit.sha === b.base_sha &&
-      this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) <= 7200000
+      this.workflowElapsed(b) <= 7200000
     )
       return;
     const inputs = await this.inputs(b, api, true, undefined, b.direct ? p : undefined);
@@ -2909,11 +3113,7 @@ export class Worker {
         code: "candidate_or_inputs_stale",
       });
     if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
-    if (
-      b.state !== "retryQueued" &&
-      b.state !== "waiting" &&
-      this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) > 7200000
-    )
+    if (b.state !== "retryQueued" && b.state !== "waiting" && this.workflowElapsed(b) > 7200000)
       return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     let verdict: ReturnType<typeof status> | "blocked" | undefined;
     let ciDetail: string | undefined;
@@ -3530,7 +3730,7 @@ export class Worker {
       const { repo, items } = b;
       if (
         this.controls.stopped(repo) ||
-        (b.message !== workflowHold && this.controls.elapsed(repo, b.started) >= 7200000) ||
+        (b.message !== workflowHold && this.batchElapsed(b) >= 7200000) ||
         hasNewerBatch(b) ||
         !this.hasSlot(repo)
       )
@@ -3729,7 +3929,8 @@ export class Worker {
           ? b.started
           : undefined;
       if (start === undefined) continue;
-      const remaining = 7200000 - this.controls.elapsed(r, start, now);
+      const remaining =
+        7200000 - (b.direct ? this.controls.elapsed(r, start, now) : this.batchElapsed(b, now));
       if (remaining > 0 && !(hasNewerBatch ? hasNewerBatch(b) : this.hasNewerBatchForPRs(b)))
         return {
           batchId: b.id,
