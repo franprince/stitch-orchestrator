@@ -214,6 +214,9 @@ export function recoveryState(rows: Resolution[]) {
   return "superseded";
 }
 
+export function resultTimedOut(b: Batch) {
+  return b.reason ? b.reason.code === "result_timeout" : b.message === "No result after 1h";
+}
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
@@ -223,12 +226,7 @@ export function recheckExisting(b: Batch) {
     (!b.reason && b.message === "Review required")
   )
     return !!(b.pr || b.session);
-  if (
-    !b.pr &&
-    b.session &&
-    (b.reason?.code === "result_timeout" || (!b.reason && b.message === "No result after 1h"))
-  )
-    return true;
+  if (!b.pr && b.session && resultTimedOut(b)) return true;
   if (!b.pr) return false;
   if (b.reason)
     return [

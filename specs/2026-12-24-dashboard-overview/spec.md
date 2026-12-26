@@ -56,3 +56,7 @@ Preserve atomic batch and job changes, conditional recovery and note expiry. Che
 ## Loop providers by role
 
 Offer per-project and bulk controls for each Loop role and shortcuts for all three. Leave unselected roles and unrelated settings unchanged. Show saved values and support a manual switch back after quota reset.
+
+## Recovery from stalled reviews
+
+Support an explicit, confirmed retry in the detail for a timed-out integration session without a PR. Never retry an uncertain dispatch. Recheck for late results, moved or superseded sources and pauses before enqueue and dispatch. Preserve history, approvals, CI and quotas. Show an actionable status for stalled Loop PRs.
