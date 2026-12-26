@@ -249,8 +249,8 @@ def _trusted_managed_workflow(q, get, original=None):
     # Keep the initial template and Bookmark rollout eligible.
     if hashlib.sha256(content).hexdigest() not in postmerge.MANAGED:
         return False
-    if q.get("setup"):
-        return original is not None and original["actor"]["login"] == OWNER
+    if original is not None and q.get("setup"):
+        return original["actor"]["login"] == OWNER
     return get(path + q["base"])["sha"] == candidate["sha"]
 
 

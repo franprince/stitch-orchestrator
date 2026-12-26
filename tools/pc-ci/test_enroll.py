@@ -395,3 +395,103 @@ class Managed(unittest.TestCase):
         self.assertEqual(pr_fetches, 2)
         self.assertFalse(receipt.exists())
         self.assertEqual(writes, [])
+
+    def test_trusted_managed_workflow_without_original_compares_with_base(self):
+        q = dict(head=self.head, base=self.base, setup=True)
+        seen = []
+
+        def tracked_get(path):
+            seen.append(path)
+            return self.get(path)
+
+        base_path = "/contents/" + enroll.WORKFLOW + "?ref=" + self.base
+        self.assertTrue(agent._trusted_managed_workflow(q, tracked_get))
+        self.assertIn(base_path, seen)
+
+        with patch.dict(self.data[base_path], {"sha": "different"}):
+            self.assertFalse(agent._trusted_managed_workflow(q, self.get))
+
+        seen.clear()
+        self.assertTrue(agent._trusted_managed_workflow(q, tracked_get, original=self.run))
+        self.assertNotIn(base_path, seen)
+        self.assertFalse(
+            agent._trusted_managed_workflow(q, self.get, original=dict(self.run, actor=dict(login="other")))
+        )
+
+    def test_decide_and_loop_check_preserve_managed_route_equivalence(self):
+        # 1. Setup route in decide(): trusts owner actor without fetching workflow from base.
+        self.run["conclusion"] = "failure"
+        self.job.update(runner_id=0, runner_name="", steps=[], conclusion="failure")
+        setup_q = dict(
+            repo=self.repo,
+            pr=13,
+            head=self.head,
+            base=self.base,
+            branch=enroll.SETUP,
+            setup=True,
+            run=76,
+            attempt=1,
+            checkIds=[88],
+            workflow=enroll.WORKFLOW,
+            jobs=enroll.VERIFY,
+        )
+        base_workflow_path = "/contents/" + enroll.WORKFLOW + "?ref=" + self.base
+        saved_base_workflow = self.data.pop(base_workflow_path)
+        try:
+            self.assertEqual(agent.decide(setup_q, self.get), "label")
+            with patch.dict(self.run, {"actor": dict(login="other")}):
+                self.assertIsNone(agent.decide(setup_q, self.get))
+        finally:
+            self.data[base_workflow_path] = saved_base_workflow
+
+        # 2. Managed loop route in decide() vs loop_check(): both require matching base workflow SHA
+        #    and preserve their respective API ordering and head_branch filtering.
+        branch = "stitch/import"
+        self.pr["head"]["ref"] = self.run["head_branch"] = branch
+        self.pr["labels"] = []
+        loop_decide_q = dict(
+            repo=self.repo,
+            pr=13,
+            head=self.head,
+            base=self.base,
+            branch=branch,
+            loop=True,
+            run=76,
+            attempt=1,
+            checkIds=[88],
+            workflow=enroll.WORKFLOW,
+            jobs=enroll.VERIFY,
+        )
+        decide_seen = []
+        self.assertEqual(
+            agent.decide(loop_decide_q, lambda p: (decide_seen.append(p), self.get(p))[1]),
+            "label",
+        )
+        self.assertLess(
+            next(i for i, p in enumerate(decide_seen) if p.startswith("/actions/runs?")),
+            next(i for i, p in enumerate(decide_seen) if p.startswith("/contents/")),
+        )
+
+        # Unrelated branch run with higher ID is ignored by decide() (head_branch filter),
+        # while loop_check() inspects all runs for head_sha on WORKFLOW.
+        other_branch_run = dict(self.run, id=78, head_branch="other/branch", status="completed")
+        self.runs.append(other_branch_run)
+        try:
+            self.assertEqual(agent.decide(loop_decide_q, self.get), "label")
+            refresh_q = self._refresh_request()
+            loop_seen = []
+            self.assertIsNone(
+                agent.loop_check(refresh_q, lambda p: (loop_seen.append(p), self.get(p))[1])
+            )
+            self.assertLess(
+                next(i for i, p in enumerate(loop_seen) if p.startswith("/contents/")),
+                next(i for i, p in enumerate(loop_seen) if p.startswith("/actions/runs?")),
+            )
+        finally:
+            self.runs.pop()
+
+        refresh_q = self._refresh_request()
+        self.assertEqual(agent.loop_check(refresh_q, self.get), "refresh")
+        with patch.dict(self.data[base_workflow_path], {"sha": "different"}):
+            self.assertIsNone(agent.decide(loop_decide_q, self.get))
+            self.assertIsNone(agent.loop_check(refresh_q, self.get))
