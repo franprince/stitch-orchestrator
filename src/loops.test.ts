@@ -4315,7 +4315,7 @@ test("Loops.automate verifies multiple options and goals concurrently in a singl
       () => [],
       {
         repos: [repo],
-        env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+        env: { OPENAI_API_KEY: "test" },
         cycle: {
           google,
           env: {},
@@ -4423,14 +4423,20 @@ test("parallel automatic verification preserves 429 backoff and pauses when anot
       etags: new Map([[`${r}-i1`, "etag-1"]]),
     });
 
+    let reads = 0;
     let alphaChecks = 0;
     let betaChecks = 0;
     let alphaGoalReads = 0;
+    let failed500 = 0;
+    let failed429 = 0;
     let askCalls = 0;
     const started: string[] = [];
 
     const google = {
-      read: async (r: string) => makeBoard(r),
+      read: async (r: string) => {
+        reads++;
+        return makeBoard(r);
+      },
       check: async (r: string, _board: Board, item: Solution) => {
         if (r === "beta") {
           betaChecks++;
@@ -4438,15 +4444,21 @@ test("parallel automatic verification preserves 429 backoff and pauses when anot
         }
         alphaChecks++;
         if (mode === "within-options") {
-          if (item.id === "alpha-a1") throw Error("Stitch 500");
+          if (item.id === "alpha-a1") {
+            failed500++;
+            throw Error("Stitch 500");
+          }
           await new Promise((resolve) => setTimeout(resolve, 15));
+          failed429++;
           throw new Refused("Stitch 429", 429, 60_000);
         }
         if (mode === "options-then-goals") {
+          failed500++;
           throw Error("Stitch 500");
         }
         // mode === "goals-then-options"
         await new Promise((resolve) => setTimeout(resolve, 15));
+        failed429++;
         throw new Refused("Stitch 429", 429, 60_000);
       },
       start: async (r: string, _board: Board, item: Solution) => {
@@ -4458,9 +4470,11 @@ test("parallel automatic verification preserves 429 backoff and pauses when anot
           alphaGoalReads++;
           if (mode === "options-then-goals") {
             await new Promise((resolve) => setTimeout(resolve, 15));
+            failed429++;
             throw new Refused("Stitch 429", 429, 60_000);
           }
           if (mode === "goals-then-options") {
+            failed500++;
             throw Error("Stitch 500");
           }
         }
@@ -4530,17 +4544,24 @@ test("parallel automatic verification preserves 429 backoff and pauses when anot
 
     const before = Date.now();
     await loops.tick();
+    const readsAfterFirstTick = reads;
     const checksAfterFirstTick = alphaChecks;
     const goalReadsAfterFirstTick = alphaGoalReads;
 
-    // The 429 backoff must be recorded even though a 500 failed earlier,
-    // halting beta in the same tick and pausing the next poll.
+    // Both failing queries must have executed, and the 429 backoff must be recorded
+    // even though a 500 failed earlier, halting beta in the same tick and pausing the next poll.
+    expect(readsAfterFirstTick).toBe(repos.length);
+    expect(checksAfterFirstTick).toBeGreaterThan(0);
+    expect(goalReadsAfterFirstTick).toBeGreaterThan(0);
+    expect(failed500).toBeGreaterThan(0);
+    expect(failed429).toBeGreaterThan(0);
     expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
     expect(betaChecks).toBe(0);
     expect(askCalls).toBe(0);
     expect(started).toEqual([]);
 
     await loops.tick();
+    expect(reads).toBe(readsAfterFirstTick);
     expect(alphaChecks).toBe(checksAfterFirstTick);
     expect(alphaGoalReads).toBe(goalReadsAfterFirstTick);
     expect(betaChecks).toBe(0);
@@ -4575,6 +4596,8 @@ test("StitchLoops.check preserves 429 rate limit when another concurrent query f
   };
 
   let failCheck = false;
+  let failed500 = 0;
+  let failed429 = 0;
   const client = new StitchLoops(
     "AQ.test",
     () => "w",
@@ -4586,13 +4609,17 @@ test("StitchLoops.check preserves 429 rate limit when another concurrent query f
       if (path === ws + "/insights") return Response.json({ insights });
       if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
       if (path === ws + "/assessments/a1") {
-        if (failCheck) return new Response("boom", { status: 500 });
+        if (failCheck) {
+          failed500++;
+          return new Response("boom", { status: 500 });
+        }
         return Response.json(assessment);
       }
       if (path === ws + "/insights/i1") return Response.json(insights[0]);
       if (path === ws + "/tasks") {
         if (failCheck) {
           await new Promise((resolve) => setTimeout(resolve, 15));
+          failed429++;
           return new Response("limited", { status: 429, headers: { "retry-after": "60" } });
         }
         return Response.json({ tasks: [] });
@@ -4613,6 +4640,8 @@ test("StitchLoops.check preserves 429 rate limit when another concurrent query f
   } catch (err) {
     caught = err;
   }
+  expect(failed500).toBe(1);
+  expect(failed429).toBe(1);
   expect(caught).toBeInstanceOf(Refused);
   expect((caught as Refused).status).toBe(429);
   expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
