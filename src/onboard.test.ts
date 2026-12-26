@@ -250,7 +250,7 @@ test("Stitch feedback rejects invalid workspaces before requests, retries 401/40
   expect(invalidCalls).toBe(0);
   expect(invalidDb.query("SELECT * FROM feedback").all()).toHaveLength(0);
 
-  // Retryable statuses (401, 403, 429) delete the claim row so a subsequent sweep retries and succeeds
+  // Retryable statuses (401, 403, 429) persist durable retry rows with backoff so subsequent sweeps retry after cooldown
   const db = new Queue().db;
   seed(db, "retry-batch");
   const retryStatuses = [401, 403, 429];
@@ -268,14 +268,24 @@ test("Stitch feedback rejects invalid workspaces before requests, retries 401/40
     }
     return tasksResponse();
   }) as unknown as typeof fetch;
+  let now = 10_000_000;
   for (let i = 0; i < retryStatuses.length; i++) {
     await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
       request: retryMock,
+      now,
     });
-    expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch")).toBeNull();
+    const row = db
+      .query<{ state: string; attempts: number; next_retry: number }, [string]>(
+        "SELECT state, attempts, next_retry FROM feedback WHERE id=?",
+      )
+      .get("retry-batch")!;
+    expect(row.state).toBe("retry");
+    expect(row.attempts).toBe(i + 1);
+    now = row.next_retry;
   }
   await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
     request: retryMock,
+    now,
   });
   expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch")).toEqual({
     state: "sent",

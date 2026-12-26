@@ -750,6 +750,7 @@ test("a lost assessment cannot hide a later retry or cause another send after re
   await s.boot().tick();
   expect(s.events).toEqual(["lost", "refused"]);
   s.db.run("UPDATE loop_effects SET created=0 WHERE kind='assess'");
+  s.db.run("UPDATE loop_backoff SET until=0");
   await s.boot().tick();
   expect(s.events).toEqual(["lost", "refused", "refused"]);
 });
@@ -940,6 +941,7 @@ test("an explicit archive refusal waits and then retries before dismissal and ge
   await s.boot().tick();
   expect(s.events).toEqual(["loop_review", "close", "limited"]);
   s.db.run("UPDATE loop_effects SET created=0 WHERE kind='archive'");
+  s.db.run("UPDATE loop_backoff SET until=0");
   await s.boot().tick();
   expect(s.events.slice(-2)).toEqual(["archive", "dismiss"]);
 });
