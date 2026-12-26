@@ -421,6 +421,7 @@ jobs:
     )
     OBSERVED_VALIDATOR_EDIT_COMMIT = "3f1a457534ec64c41482a09a7cce91914abdc8ac"
     OBSERVED_REGRESSION_CONTEXT_COMMIT = "96d7212844846129f786ed003e1f94777ff35379"
+    OBSERVED_SELF_MENTION_COMMIT = "7671e9a7a765a5198acf44c69d80690c8bb0350b"
 
     @classmethod
     def _resolve_develop_base(cls, repo_root: pathlib.Path):
@@ -555,33 +556,55 @@ jobs:
         )
         if postmerge_cls is None:
             return sorted(required)
-        declared: dict[str, set[str]] = {}
-        direct_literals: set[str] = set()
+        declared: dict[str, str] = {}
         for stmt in postmerge_cls.body:
-            if isinstance(stmt, ast.Assign):
-                strings = {
-                    node.value
-                    for node in ast.walk(stmt.value)
-                    if isinstance(node, ast.Constant) and isinstance(node.value, str)
-                }
+            if (
+                isinstance(stmt, ast.Assign)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
                 for target in stmt.targets:
                     if isinstance(target, ast.Name):
-                        declared.setdefault(target.id, set()).update(strings)
-        tested_commits: set[str] = set()
+                        declared[target.id] = stmt.value.value
+
+        def resolve_commit(expr: ast.AST) -> str | None:
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                return expr.value
+            if (
+                isinstance(expr, ast.Attribute)
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id in ("self", "cls", "PostMerge")
+                and expr.attr in declared
+            ):
+                return declared[expr.attr]
+            return None
+
+        scope_checked_commits: set[str] = set()
         for stmt in postmerge_cls.body:
             if isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("test_"):
                 for node in ast.walk(stmt):
-                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                        direct_literals.add(node.value)
-                    elif (
-                        isinstance(node, ast.Attribute)
-                        and isinstance(node.value, ast.Name)
-                        and node.value.id in ("self", "cls", "PostMerge")
-                        and node.attr in declared
+                    if not isinstance(node, ast.Call):
+                        continue
+                    func = node.func
+                    if not (
+                        isinstance(func, ast.Attribute)
+                        and func.attr == "_changed_ci_validator_modules"
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id in ("self", "cls", "PostMerge")
                     ):
-                        tested_commits.update(declared[node.attr])
-        covered = tested_commits | direct_literals
-        return sorted(commit for commit in required if commit not in covered)
+                        continue
+                    target_arg = node.args[1] if len(node.args) >= 2 else None
+                    if target_arg is None:
+                        target_arg = next(
+                            (kw.value for kw in node.keywords if kw.arg == "target_ref"),
+                            None,
+                        )
+                    if target_arg is None:
+                        continue
+                    commit = resolve_commit(target_arg)
+                    if commit is not None:
+                        scope_checked_commits.add(commit)
+        return sorted(commit for commit in required if commit not in scope_checked_commits)
 
     @classmethod
     def _diff_remote_target_against_develop(cls, repo_root: pathlib.Path, target_ref: str):
@@ -688,11 +711,21 @@ jobs:
             sorted(self.CI_VALIDATOR_MODULES),
             f"Expected scope check to reject observed commit {self.OBSERVED_VALIDATOR_EDIT_COMMIT}: {rejected}",
         )
+        context_checked = self._changed_ci_validator_modules(repo_root, self.OBSERVED_REGRESSION_CONTEXT_COMMIT)
+        self.assertEqual(
+            context_checked,
+            [],
+            f"Expected scope check to accept observed context commit {self.OBSERVED_REGRESSION_CONTEXT_COMMIT}: {context_checked}",
+        )
         accepted = self._changed_ci_validator_modules(repo_root)
         self.assertEqual(accepted, [], f"Expected scope check to accept current patch: {accepted}")
 
-        missing_in_observed = self._missing_observed_regression_commits(
+        missing_in_context = self._missing_observed_regression_commits(
             repo_root, self.OBSERVED_REGRESSION_CONTEXT_COMMIT
+        )
+        self.assertEqual(missing_in_context, [self.OBSERVED_REGRESSION_CONTEXT_COMMIT])
+        missing_in_observed = self._missing_observed_regression_commits(
+            repo_root, self.OBSERVED_SELF_MENTION_COMMIT
         )
         self.assertEqual(missing_in_observed, [self.OBSERVED_REGRESSION_CONTEXT_COMMIT])
         missing_in_head = self._missing_observed_regression_commits(repo_root)
@@ -811,6 +844,30 @@ jobs:
             self.assertEqual(self._missing_observed_regression_commits(shallow_root, v1_sha, (v2_sha,)), [v2_sha])
             self.assertEqual(self._resolve_develop_base(shallow_root), v2_sha)
             self.assertEqual(self._changed_ci_validator_modules(shallow_root), [])
+
+            shallow_test = shallow_root / "tools/pc-ci/test_postmerge.py"
+            shallow_test.write_text(
+                (
+                    "class PostMerge:\n"
+                    f"    OBSERVED = {v2_sha!r}\n"
+                    "    def test_only_mentions_commit(self):\n"
+                    f"        '''{v2_sha}'''\n"
+                    "        self._missing_observed_regression_commits(repo_root, self.OBSERVED)\n"
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(self._missing_observed_regression_commits(shallow_root, "HEAD", (v2_sha,)), [v2_sha])
+
+            shallow_test.write_text(
+                (
+                    "class PostMerge:\n"
+                    f"    OBSERVED = {v2_sha!r}\n"
+                    "    def test_passes_commit_to_scope_check(self):\n"
+                    "        self._changed_ci_validator_modules(repo_root, target_ref=self.OBSERVED)\n"
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(self._missing_observed_regression_commits(shallow_root, "HEAD", (v2_sha,)), [])
 
             for rel in self.CI_VALIDATOR_MODULES:
                 (shallow_root / rel).write_bytes((repo_root / rel).read_bytes())
