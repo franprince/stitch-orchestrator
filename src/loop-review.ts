@@ -79,7 +79,11 @@ export class LoopReview {
     signal?: AbortSignal,
   ) {
     const env = this.config.env ?? {};
-    if (signal?.aborted || input.length > 300_000 || !loopModelAvailable(repo, env)) return;
+    if (signal?.aborted || input.length > 300_000) return;
+    const pc = this.effects.prefersCodex(repo, "reviewer");
+    if (!pc && !loopModelAvailable(repo, env)) return;
+    const task =
+      !paths.length && input.length <= 32000 && !sensitivePatch(input.replaceAll('\\"', '"'));
     const key = fingerprint(input);
 
     const result = await this.effects.once(
@@ -89,7 +93,7 @@ export class LoopReview {
       key,
       async () => {
         if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-        if (!current()) throw Error("Stale");
+        if (!current() || this.effects.prefersCodex(repo, "reviewer")) throw Error("Stale");
         const reply = await loopOpinion(
           repo,
           env,
@@ -113,10 +117,18 @@ export class LoopReview {
           throw Error("Unsafe verdict");
         return JSON.stringify(value);
       },
-      undefined,
+      {
+        trigger: "",
+        codexOffer: task
+          ? JSON.stringify({ provider: "codex", purpose: "task", input: JSON.parse(input) })
+          : undefined,
+      },
       signal,
     );
-    if (result.state === "sent" && result.result) return JSON.parse(result.result) as Verdict;
+    if (result.state === "sent" && result.result) {
+      const answer = JSON.parse(result.result);
+      return (answer.provider === "codex" ? answer.vote : answer) as Verdict | undefined;
+    }
   }
 
   private approvedBeforeRequest(repo: string, num: number, sha: string, created: number) {
@@ -173,8 +185,9 @@ export class LoopReview {
           : "Cupo de modelos agotado.",
       );
     const env = this.config.env ?? {};
-    const routine = row?.state === "OPEN" && usesReviewRoutine(repo, env);
-    if (!routine) {
+    const pc = this.effects.prefersCodex(repo, "reviewer");
+    const routine = row?.state === "OPEN" && (pc || usesReviewRoutine(repo, env));
+    if (!routine && !pc) {
       if (!loopModelAvailable(repo, env)) return hold("Falta configurar Astra o Fable.");
       if (!this.budget.usage().remaining) return noVote();
     }
@@ -189,7 +202,7 @@ export class LoopReview {
         current,
         signal,
       );
-      if (!vote) return noVote();
+      if (!vote) return pc ? hold("Sin dictamen confirmado de Codex en la PC.") : noVote();
       if (vote.verdict === "complete" && t.state === "COMPLETED" && t.outcome && !t.pr)
         return { action: "complete", note: vote.reason };
       if (vote.verdict === "repair" || vote.verdict === "obsolete")
@@ -630,6 +643,8 @@ export class LoopReview {
         await save("scope", sha256);
         if (
           repo === ownRepo &&
+          !codex &&
+          !this.effects.prefersCodex(repo, "opinion") &&
           feedback.verdict === "uncertain" &&
           routineProof.opinion === sha256 + feedback.digest
         )

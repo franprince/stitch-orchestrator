@@ -69,3 +69,22 @@ test("subscription CI diagnosis forwards only screened evidence and the bound re
     ),
   ).toBe("confirmed");
 });
+
+test("PC accepts each Loop role and sends only the evidence to the CLI", async () => {
+  for (const purpose of ["selection", "opinion", "task"]) {
+    const change = { repo: "example", title: "Example" };
+    const review = JSON.stringify({ action: "defer", choice: 0, reason: "Faltan datos." });
+    const status = await poll(
+      async (command, body) => {
+        if (command === "claim") return { ...job, purpose, change };
+        expect(JSON.parse(body!)).toEqual({ id: job.id, claim: job.claim, review });
+        return true;
+      },
+      async (evidence) => {
+        expect(evidence).toEqual({ purpose, change, context: undefined });
+        return { review, durationMs: 1, model: "codex" };
+      },
+    );
+    expect(status).toBe("confirmed");
+  }
+});

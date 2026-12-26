@@ -1,12 +1,16 @@
 import { dashboardCookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
 import { dashboardPage, errorPage, loginPage } from "./page";
-import { asset } from "./ui/frame";
+import { asset, type DashboardAssets, dashboardAsset, dashboardAssets } from "./ui/frame";
 
 type Snapshot = Parameters<typeof dashboardPage>[0];
 type ReadSnapshot = (url: URL, options: RequestInit) => Promise<Response>;
 
 // The worker owns sessions. Only its snapshot endpoint receives the dashboard cookie.
-export function dashboardUI(origin: string, read: ReadSnapshot = fetch) {
+export function dashboardUI(
+  origin: string,
+  read: ReadSnapshot = fetch,
+  assets: DashboardAssets = dashboardAssets,
+) {
   const backend = new URL(origin);
   if (
     !["http:", "https:"].includes(backend.protocol) ||
@@ -18,8 +22,13 @@ export function dashboardUI(origin: string, read: ReadSnapshot = fetch) {
   )
     throw Error("STITCH_WORKER_ORIGIN must be a bare HTTP(S) origin");
   const endpoint = new URL("/dashboard/data", backend);
+  const pageAssets = {
+    css: assets.dashboardCss.queryPath,
+    js: assets.dashboardJs.queryPath,
+  };
   return async (req: Request) => {
-    const path = new URL(req.url).pathname;
+    const url = new URL(req.url);
+    const path = url.pathname;
     if (req.method !== "GET" && req.method !== "HEAD")
       return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
     if (path === "/health") {
@@ -29,20 +38,28 @@ export function dashboardUI(origin: string, read: ReadSnapshot = fetch) {
         .catch(() => false);
       return Response.json({ service: "stitch-ui", healthy }, { status: healthy ? 200 : 503 });
     }
-    if (path !== "/dashboard") return asset(path) ?? new Response(null, { status: 404 });
+    if (path !== "/dashboard") return asset(path, assets) ?? new Response(null, { status: 404 });
+    // Traefik routes Path(`/dashboard`) to stitch-ui, so versioned UI bundles are served
+    // under /dashboard?asset=<name> to stay decoupled from stitch-worker's /assets/* version.
+    if (url.searchParams.has("asset")) {
+      return (
+        dashboardAsset(url.searchParams.get("asset") ?? "", assets) ??
+        new Response(null, { status: 404 })
+      );
+    }
 
     const { headers, nonce } = dashboardHeaders();
     headers.set("X-Stitch-UI", "standalone");
     const page = (html: string, status = 200) => new Response(html, { status, headers });
     const sid = dashboardSession(req);
-    if (!sid) return page(loginPage(false));
+    if (!sid) return page(loginPage(false, assets.commonCss.queryPath));
     try {
       const response = await read(endpoint, {
         headers: { cookie: dashboardCookie + "=" + sid, accept: "application/json" },
         redirect: "error",
         signal: AbortSignal.timeout(10_000),
       });
-      if (response.status === 401) return page(loginPage(false));
+      if (response.status === 401) return page(loginPage(false, assets.commonCss.queryPath));
       if (
         response.status === 200 &&
         response.headers.get("content-type")?.split(";")[0] === "application/json"
@@ -59,7 +76,7 @@ export function dashboardUI(origin: string, read: ReadSnapshot = fetch) {
           data.worker
         ) {
           headers.set("Referrer-Policy", "same-origin");
-          return page(dashboardPage(data, nonce));
+          return page(dashboardPage(data, nonce, false, pageAssets));
         }
       }
     } catch {
@@ -70,6 +87,7 @@ export function dashboardUI(origin: string, read: ReadSnapshot = fetch) {
         "Panel",
         "Panel no disponible",
         "No se pudo cargar el estado del worker. Volvé a intentarlo.",
+        assets.commonCss.queryPath,
       ),
       503,
     );
