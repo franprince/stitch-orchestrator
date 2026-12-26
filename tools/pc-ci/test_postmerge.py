@@ -418,6 +418,7 @@ jobs:
         "tools/pc-ci/enroll.py",
         "tools/pc-ci/postmerge.py",
     )
+    OBSERVED_VALIDATOR_EDIT_COMMIT = "3f1a457534ec64c41482a09a7cce91914abdc8ac"
 
     @classmethod
     def _resolve_develop_base(cls, repo_root: pathlib.Path):
@@ -452,7 +453,94 @@ jobs:
         raise RuntimeError(f"Unable to resolve fetched develop base ref in {repo_root}")
 
     @classmethod
+    def _diff_remote_target_against_develop(cls, repo_root: pathlib.Path, target_ref: str):
+        remote = subprocess.run(
+            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        origin_url = remote.stdout.strip()
+        if remote.returncode != 0 or not origin_url:
+            detail = remote.stderr.strip() or remote.stdout.strip()
+            raise RuntimeError(f"Unable to resolve origin URL in {repo_root}: {detail}")
+        http_cfg = subprocess.run(
+            ["git", "-C", str(repo_root), "config", "--local", "--null", "--get-regexp", r"^http\."],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        cfg_args = []
+        if http_cfg.returncode == 0 and http_cfg.stdout:
+            for entry in http_cfg.stdout.split("\0"):
+                if "\n" in entry:
+                    key, value = entry.split("\n", 1)
+                    cfg_args.extend(["-c", f"{key}={value}"])
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = pathlib.Path(tmp) / "bare.git"
+            subprocess.run(
+                ["git", "init", "--bare", "-q", str(bare)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            fetch = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(bare),
+                    *cfg_args,
+                    "fetch",
+                    "--no-tags",
+                    "--depth=1",
+                    origin_url,
+                    "refs/heads/develop",
+                    target_ref,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            if fetch.returncode != 0:
+                detail = fetch.stderr.strip() or fetch.stdout.strip()
+                raise RuntimeError(
+                    f"Unable to fetch develop and {target_ref} from origin in {repo_root}: {detail}"
+                )
+            lines = [line for line in (bare / "FETCH_HEAD").read_text(encoding="utf-8").splitlines() if line.strip()]
+            if len(lines) < 2:
+                raise RuntimeError(f"Unable to resolve fetched develop and {target_ref} refs in {repo_root}")
+            base_ref = lines[0].split()[0]
+            target_sha = lines[1].split()[0]
+            diff = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(bare),
+                    "diff",
+                    "--name-only",
+                    base_ref,
+                    target_sha,
+                    "--",
+                    *cls.CI_VALIDATOR_MODULES,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return sorted(line for line in diff.stdout.splitlines() if line.strip())
+
+    @classmethod
     def _changed_ci_validator_modules(cls, repo_root: pathlib.Path, target_ref: str = "HEAD"):
+        if target_ref != "HEAD":
+            has_target = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{target_ref}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if has_target.returncode != 0:
+                return cls._diff_remote_target_against_develop(repo_root, target_ref)
         base_ref = cls._resolve_develop_base(repo_root)
         merge_base = subprocess.run(
             ["git", "-C", str(repo_root), "merge-base", base_ref, target_ref],
@@ -482,6 +570,17 @@ jobs:
         changed = self._changed_ci_validator_modules(repo_root)
         self.assertEqual(changed, [], f"CI validator modules must match develop: {changed}")
 
+    def test_ci_validator_scope_check_rejects_observed_commit_and_accepts_head(self):
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        rejected = self._changed_ci_validator_modules(repo_root, self.OBSERVED_VALIDATOR_EDIT_COMMIT)
+        self.assertEqual(
+            rejected,
+            sorted(self.CI_VALIDATOR_MODULES),
+            f"Expected scope check to reject observed commit {self.OBSERVED_VALIDATOR_EDIT_COMMIT}: {rejected}",
+        )
+        accepted = self._changed_ci_validator_modules(repo_root)
+        self.assertEqual(accepted, [], f"Expected scope check to accept current patch: {accepted}")
+
     def test_ci_validator_scope_check_detects_modified_modules(self):
         repo_root = pathlib.Path(__file__).resolve().parents[2]
 
@@ -507,6 +606,7 @@ jobs:
             upstream = base / "upstream"
             upstream.mkdir()
             git(upstream, "init", "-q", "-b", "develop")
+            git(upstream, "config", "uploadpack.allowAnySHA1InWant", "true")
             for rel in self.CI_VALIDATOR_MODULES:
                 target = upstream / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -581,6 +681,14 @@ jobs:
                 check=False,
             )
             self.assertNotEqual(has_local_develop.returncode, 0)
+            has_local_v1 = subprocess.run(
+                ["git", "-C", str(shallow_root), "rev-parse", "--verify", "--quiet", f"{v1_sha}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(has_local_v1.returncode, 0)
+            self.assertEqual(self._changed_ci_validator_modules(shallow_root, v1_sha), sorted(self.CI_VALIDATOR_MODULES))
             self.assertEqual(self._resolve_develop_base(shallow_root), v2_sha)
             self.assertEqual(self._changed_ci_validator_modules(shallow_root), [])
 
