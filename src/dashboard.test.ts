@@ -97,6 +97,45 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("Loop refresh only wakes the linked current head with an authenticated request", async () => {
+  const repo = "bookmark-save";
+  const { panel, send, login } = setupWithLoops([repo]);
+  const sha = "a".repeat(40);
+  panel.metrics.pullRows = () => [
+    {
+      repo,
+      sha,
+      num: 134,
+      base: "develop",
+      state: "OPEN",
+      title: "Scan",
+      updated: new Date().toISOString(),
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      modified: false,
+      scope: { status: "ok" },
+    },
+  ];
+  const linked = new Set<number>();
+  panel.loops!.dashboardPRs = () => ({ linked });
+  let woke = 0;
+  panel.loops!.wake = () => {
+    woke++;
+  };
+  panel.loops!.recheck = (r, n, h) => r === repo && n === 134 && h === sha;
+  await login();
+  const { csrf } = await (await send("/data")).json();
+  const form = { repo, pr: "134", sha, csrf };
+  expect((await send("/recheck-loop", form)).status).toBe(409);
+  linked.add(134);
+  expect((await send("/recheck-loop", { ...form, sha: "b".repeat(40) })).status).toBe(409);
+  expect((await send("/recheck-loop", { ...form, csrf: "wrong" })).status).toBe(403);
+  expect(woke).toBe(0);
+  expect((await send("/recheck-loop", form)).status).toBe(200);
+  expect(woke).toBe(1);
+});
 test("Loop targets follow replacement of the batch repository list", () => {
   const { panel } = setupWithLoops([repo]);
   panel.configured = true;
@@ -11213,6 +11252,12 @@ test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility with
     session: "cse_secret_session_id",
     items: [{ pr: 11, head_sha: "sha11", paths: ["src/secret/path.ts"] }],
   };
+  panel.worker.save(
+    { ...baseBatch, id: "timeout", items: [{ ...baseBatch.items[0], pr: 15 }] },
+    "waiting",
+    "No result after 1h",
+    { code: "result_timeout" },
+  );
   panel.worker.save({ ...baseBatch, id: "eligible-hold" }, "hold", "", {
     code: "missing_files",
     params: { paths: ["src/secret/path.test.ts"] },
@@ -11256,6 +11301,7 @@ test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility with
   expect(serialized).not.toContain("src/secret/path.ts");
 
   const byId = new Map<string, any>(snap.currentBatches.map((b: any) => [b.id, b]));
+  expect(byId.get("timeout").recoveryEligibility).toEqual({ eligible: true, timeout: true });
   expect(byId.get("eligible-hold").recoveryEligibility).toEqual({ eligible: true });
   expect(byId.get("has-pr-hold").recoveryEligibility).toEqual({
     eligible: false,
@@ -11780,6 +11826,25 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     ),
   ).toBeTrue();
 
+  api.renderBatchDetail({
+    batch: {
+      ...ineligibleBatch,
+      pr: undefined,
+      state: "waiting",
+      recoveryEligibility: { eligible: true, timeout: true },
+    },
+    recoveryNext: {},
+  });
+  const nodes = walk(detailContent);
+  const timeoutForm = nodes.find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/batch-recover",
+  );
+  expect(nodes.some((n) => n.name === "retry" && n.value === "timeout")).toBeTrue();
+  timeoutForm.onsubmit({ preventDefault() {} });
+  expect(
+    nodes.some((n) => n.tagName === "BUTTON" && textOf(n) === "Confirmar reintento"),
+  ).toBeTrue();
+  expect(textOf(timeoutForm)).toContain("otra sesión de Claude");
   // 2. Eligible held batch renders active "Reintentar lote" and submits via JSON with 45s timeout
   const eligibleBatch = {
     id: "held-eligible",
@@ -16027,6 +16092,7 @@ test("PR table and detail modal show manual fallback controls and copy for hande
     repo: "stitch-orchestrator",
     num: 503,
     title: "Refreshing Loop PR",
+    canRecheckLoop: true,
     state: "OPEN",
     draft: false,
     base: "develop",
@@ -16151,7 +16217,8 @@ test("PR table and detail modal show manual fallback controls and copy for hande
   expect(transientDetail).toContain(
     "Esperando la actualización de la rama con develop y el nuevo CI.",
   );
-  expect(transientDetail).toContain("El worker verifica la revisión y los dos controles de CI");
+  expect(transientDetail).toContain("Loops verifica la tarea de Stitch");
+  expect(transientDetail).toContain("Volver a verificar");
   expect(transientDetail).not.toContain("El merge requiere tu confirmación.");
   expect(transientDetail).not.toContain("Pedir a Codex");
   expect(transientDetail).not.toContain("Mergear");

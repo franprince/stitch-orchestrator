@@ -267,14 +267,18 @@ export async function routineReview(
     if (!sensitivePatch(encoded.replaceAll('\\"', '"'))) offer = encoded;
   }
   const receiptKey: RoutineKey = { repo, kind, subject, revision };
-  const { receipt, fired } = await triggerRoutine(effects, {
-    key: receiptKey,
-    config,
-    request,
-    payload: { mode: "loop-review", purpose, ...job, ...target, context },
-    meta: { pr: item.pr, sha: item.head_sha, refreshBase, proof, autonomous: true },
-    offer,
-  });
+  const transfer =
+    purpose === "review" ? effects.timeoutReview(repo, subject, revision, offer) : undefined;
+  const { receipt, fired } = transfer
+    ? { receipt: transfer, fired: false }
+    : await triggerRoutine(effects, {
+        key: receiptKey,
+        config,
+        request,
+        payload: { mode: "loop-review", purpose, ...job, ...target, context },
+        meta: { pr: item.pr, sha: item.head_sha, refreshBase, proof, autonomous: true },
+        offer,
+      });
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry" && receipt.result)
     return { note: "En cola para Codex en la PC.", queued: true };
@@ -284,6 +288,8 @@ export async function routineReview(
     return { note: "Envío a Claude sin confirmar. No se repetirá." };
   const task: {
     provider?: string;
+    pr?: number;
+    sha?: string;
     failed?: boolean;
     id: string;
     session: string;
@@ -305,6 +311,21 @@ export async function routineReview(
     : fired
       ? undefined
       : await routineResult(api, target, job, task);
+  if (
+    !reply &&
+    purpose === "review" &&
+    !fired &&
+    !task.provider &&
+    task.pr === item.pr &&
+    task.sha === item.head_sha &&
+    !task.empty &&
+    task.session &&
+    task.id &&
+    Date.now() - task.started >= 3600000 &&
+    offer &&
+    effects.timeoutReview(repo, subject, revision, offer, receipt.result)
+  )
+    return { queued: true, note: "En cola para Codex en la PC." };
   if (!reply)
     return {
       pending: Date.now() - task.started < 3600000,
