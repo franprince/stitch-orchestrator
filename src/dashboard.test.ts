@@ -23816,3 +23816,114 @@ test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, s
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.scope).toBeUndefined();
 });
+
+test("loops UI renders two-row grid sidebar headers with single-line truncated repo names", async () => {
+  const repoB = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ loopRepos: [repo, repoB] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: {
+      [repo]: { enabled: true, astra: true },
+      [repoB]: { enabled: true, astra: true },
+    },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [
+          {
+            id: "g-blk",
+            title: "Lectura",
+            health: 1,
+            blocked: true,
+          },
+        ],
+        solutions: [],
+        tasks: [],
+      },
+      {
+        repo: repoB,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [
+          {
+            id: "g-ok",
+            title: "Checkout",
+            health: 3,
+          },
+        ],
+        solutions: [],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const groups = h.elements
+    .get("loop-groups")
+    .children.filter((c: { tagName?: string }) => c.tagName === "DETAILS");
+  expect(groups).toHaveLength(2);
+
+  // Project with blocked goal: summary drops "flex" class, sets .loop-group-name + title, preserves child order
+  const blockedSummary = groups[0].children[0];
+  expect(blockedSummary.tagName).toBe("SUMMARY");
+  expect(blockedSummary.className).not.toContain("flex");
+  expect(blockedSummary.children).toHaveLength(5);
+  expect(blockedSummary.children[0].className).toContain("project-icon");
+  expect(blockedSummary.children[1].className).toBe("loop-group-name");
+  expect(blockedSummary.children[1].title).toBe(repo);
+  expect(blockedSummary.children[1].children).toEqual([repo]);
+  expect(blockedSummary.children[2].className).toBe("loop-group-blocked");
+  expect(blockedSummary.children[3].className).toBe("loop-group-count");
+  expect(blockedSummary.children[4].getAttribute("class")).toContain("icon");
+
+  // Project without blocked goals: 4 children in exact order
+  const cleanSummary = groups[1].children[0];
+  expect(cleanSummary.className).not.toContain("flex");
+  expect(cleanSummary.children).toHaveLength(4);
+  expect(cleanSummary.children[0].className).toContain("project-icon");
+  expect(cleanSummary.children[1].className).toBe("loop-group-name");
+  expect(cleanSummary.children[1].title).toBe(repoB);
+  expect(cleanSummary.children[1].children).toEqual([repoB]);
+  expect(cleanSummary.children[2].className).toBe("loop-group-count");
+  expect(cleanSummary.children[3].getAttribute("class")).toContain("icon");
+
+  // CSS rules enforce two-row grid, single-line ellipsis on .loop-group-name, and hide blocked badge when open
+  const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
+  const summaryRule = css.match(/\.loop-group summary\s*\{([^}]*)\}/s)?.[1] ?? "";
+  expect(summaryRule).toContain("display: grid;");
+  expect(summaryRule).toContain("grid-template-columns: auto minmax(0, 1fr) auto auto;");
+  expect(summaryRule).toContain("column-gap: 8px;");
+  expect(summaryRule).toContain("row-gap: 4px;");
+  expect(summaryRule).not.toContain("overflow-wrap: anywhere");
+
+  const nameRule = css.match(/\.loop-group-name\s*\{([^}]*)\}/s)?.[1] ?? "";
+  expect(nameRule).toContain("min-width: 0;");
+  expect(nameRule).toContain("white-space: nowrap;");
+  expect(nameRule).toContain("overflow: hidden;");
+  expect(nameRule).toContain("text-overflow: ellipsis;");
+
+  const blockedRule = css.match(/\}\n\.loop-group-blocked\s*\{([^}]*)\}/s)?.[1] ?? "";
+  expect(blockedRule).toContain("grid-column: 2 / -1;");
+  expect(blockedRule).toContain("grid-row: 2;");
+  expect(blockedRule).toContain("justify-self: start;");
+  expect(blockedRule).not.toContain("margin-left: auto");
+
+  expect(css).toMatch(/\.loop-group\[open\]\s+\.loop-group-blocked\s*\{[^}]*display:\s*none;/s);
+});
