@@ -23409,7 +23409,7 @@ test("Loops groups multi-project stale sync notices below urgent alerts, preserv
   board = { ...board, revision: 4, claudeRetryAt: Date.now() + 120_000 };
   await h.api.refresh();
   expect(text(get("loop-alerts"))).toContain(
-    "Cupo de Claude agotado. Las nuevas rutinas esperan hasta",
+    "Cupo de Claude agotado. Las nuevas rutinas de Claude esperan hasta",
   );
 
   // 5. CSS uses muted neutral surface (--inset) and muted text (--muted).
@@ -23875,6 +23875,8 @@ test("project settings validate scope and revision, preserve global settings and
     revision: String(snapshot.quota.revision),
     ci: "github",
     reviewer: "codex",
+    opinion: "claude",
+    selection: "codex",
     claudeLimit: "5",
     batchLimit: "2",
   };
@@ -23883,6 +23885,8 @@ test("project settings validate scope and revision, preserve global settings and
     { repo: "spoty-stats" },
     { ci: "skip" },
     { reviewer: "other" },
+    { selection: "keep" },
+    { opinion: "other" },
     { batchLimit: "-1" },
     { claudeLimit: "1.5" },
     { limit: "0" },
@@ -23900,7 +23904,7 @@ test("project settings validate scope and revision, preserve global settings and
   expect(updated.projectSettings[0]).toMatchObject({
     repo,
     ci: "github",
-    routine: { reviewer: "codex", limit: 5 },
+    routine: { reviewer: "codex", selection: "codex", opinion: "claude", limit: 5 },
   });
   expect(updated.projectSettings[1]).toEqual(
     JSON.parse(JSON.stringify(snapshot.projectSettings[1])),
@@ -23941,6 +23945,8 @@ test("Configurar opens the selected project with its own CI, reviewer, usage and
   const input = (name: string) => collectNodes(project, (n) => n.name === name)[0];
   expect(input("repo").value).toBe("spoty-stats");
   expect(input("reviewer").value).toBe("claude");
+  expect(input("selection").value).toBe("claude");
+  expect(input("opinion").value).toBe("claude");
   expect(input("ci").value).toBe("auto");
   expect(collectText(project)).toContain("deployment-persistence.yml");
   expect(collectText(project)).toContain("en 10 min");
@@ -24020,6 +24026,37 @@ test("all Loop reviewers change together, preserving policy and rejecting stale 
   expect(collectNodes(form, (n) => n.name === "targets")[0].value).toBe("bookmark-save," + repo);
   expect(collectText(form)).toContain("Sin rutina · se omite");
   expect(collectNodes(form, (n) => n.name === "ci")).toHaveLength(0);
-  expect(save("2", "claude")).toBe("reviewers");
+  const shortcut = (label: string) =>
+    collectNodes(form, (n) => n.tagName === "BUTTON" && collectText(n) === label)[0].click();
+  for (const [label, value] of [
+    ["Todo con Codex", "codex"],
+    ["Todo con Claude", "claude"],
+  ]) {
+    shortcut(label);
+    for (const role of ["selection", "reviewer", "opinion"])
+      expect(collectNodes(form, (n) => n.name === role)[0].value).toBe(value);
+  }
+  const fields = new URLSearchParams({
+    action: "reviewers",
+    revision: "2",
+    repo: "*",
+    reviewer: "keep",
+    targets: "bookmark-save," + repo,
+    selection: "codex",
+    opinion: "codex",
+  });
+  fields.append("opinion", "claude");
+  expect(panel.changeWorker(fields)).toBe("invalid");
+  fields.set("opinion", "codex");
+  expect(panel.changeWorker(fields)).toBe("reviewers");
+  expect(controls.read().projects?.[repo]).toEqual({
+    reviewer: "codex",
+    opinion: "codex",
+    selection: "codex",
+    ci: "github",
+    claudeLimit: 5,
+  });
+  expect(save("3", "claude")).toBe("reviewers");
+  expect(controls.read().projects?.["bookmark-save"].selection).toBe("codex");
   expect(controls.read().projects?.["bookmark-save"].reviewer).toBe("claude");
 });

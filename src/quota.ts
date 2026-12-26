@@ -20,8 +20,23 @@ const ranges: Record<Setting, [number, number]> = {
   idleSeconds: [30, 240],
   singleMinutes: [0, 120],
 };
-type ProjectPolicy = {
-  reviewer?: "claude" | "codex";
+const roles = ["reviewer", "selection", "opinion"] as const;
+export type LoopRole = (typeof roles)[number];
+type Providers = Partial<Record<LoopRole, "claude" | "codex">>;
+function providers(form: URLSearchParams, bulk: boolean) {
+  const patch: Providers = {};
+  for (const role of roles) {
+    const values = form.getAll(role);
+    if (!values.length) continue;
+    if (values.length !== 1) return;
+    const value = values[0];
+    if (bulk && value === "keep") continue;
+    if (value !== "claude" && value !== "codex") return;
+    patch[role] = value;
+  }
+  return patch;
+}
+type ProjectPolicy = Providers & {
   claudeLimit?: number;
   ci: "auto" | "github";
 };
@@ -102,19 +117,20 @@ export class ReviewControls {
       .transaction(() => {
         const current = this.read();
         if (form.get("revision") !== String(current.revision)) return "stale";
-        const allowed = ["action", "revision", "repo", "targets", "reviewer"];
-        const reviewer = form.get("reviewer");
+        const allowed = ["action", "revision", "repo", "targets"];
+        const patch = providers(form, true);
         if (
           allowed.some((k) => form.getAll(k).length !== 1) ||
-          [...form.keys()].some((k) => k !== "csrf" && !allowed.includes(k)) ||
+          [...form.keys()].some((k) => !["csrf", ...allowed, ...roles].includes(k)) ||
           form.get("repo") !== "*" ||
-          (reviewer !== "codex" && reviewer !== "claude")
+          !patch ||
+          !Object.keys(patch).length
         )
           return "invalid";
         if (!targets.length || form.get("targets") !== targets.toSorted().join(",")) return "stale";
         current.projects ??= {};
         for (const repo of targets)
-          current.projects[repo] = { ...(current.projects[repo] ?? { ci: "auto" }), reviewer };
+          current.projects[repo] = { ...(current.projects[repo] ?? { ci: "auto" }), ...patch };
         current.revision++;
         this.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(current)]);
         return "reviewers";
@@ -136,18 +152,18 @@ export class ReviewControls {
         if (!repo || !scopes.includes(repo) || (ci !== "auto" && ci !== "github")) return "invalid";
         const allowed = ["csrf", "action", "revision", "repo", "ci"];
         if (batches.includes(repo)) allowed.push("batchLimit");
-        if (ready(repo)) allowed.push("reviewer", "claudeLimit");
+        if (ready(repo)) {
+          allowed.push("reviewer", "claudeLimit");
+          for (const role of ["selection", "opinion"]) if (form.has(role)) allowed.push(role);
+        }
         if (
           allowed.some((k) => k !== "csrf" && form.getAll(k).length !== 1) ||
           [...form.keys()].some((k) => !allowed.includes(k))
         )
           return "invalid";
-        const policy: ProjectPolicy = { ...current.projects?.[repo], ci };
-        if (form.has("reviewer")) {
-          const reviewer = form.get("reviewer");
-          if (reviewer !== "claude" && reviewer !== "codex") return "invalid";
-          policy.reviewer = reviewer;
-        }
+        const patch = providers(form, false);
+        if (!patch) return "invalid";
+        const policy: ProjectPolicy = { ...current.projects?.[repo], ci, ...patch };
         for (const field of ["batchLimit", "claudeLimit"]) {
           const raw = form.get(field);
           if (raw === null) continue;

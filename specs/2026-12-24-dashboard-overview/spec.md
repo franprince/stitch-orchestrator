@@ -52,3 +52,7 @@ Preserve atomic batch and job changes, conditional recovery and note expiry. Che
 ## All Loop projects
 
 15. Fran requested a menu to switch Loop PR reviews across all projects. Show current reviewers and unconfigured projects. Save the exact eligible set in one transaction, including imported apps, independently of the visible filter. Reject changed membership or revision. Preserve all project limits, CI, pauses and ongoing claims. Support reverting to Claude and later single-project changes. Deploy the verified merge to both services.
+
+## Loop providers by role
+
+Offer per-project and bulk controls for each Loop role and shortcuts for all three. Leave unselected roles and unrelated settings unchanged. Show saved values and support a manual switch back after quota reset.
