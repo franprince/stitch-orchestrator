@@ -86,20 +86,17 @@ export async function retryDependency(
   seen: { created: number; transient: boolean },
   verify: () => Promise<{ number: number; labels: { name: string }[] } | undefined>,
   fresh: () => Promise<unknown> = verify,
-): Promise<
-  | { state: "waiting" }
-  | { state: "unresolved"; reason: "retry_exhausted" | "ci_failed" | "pr_or_base_changed" }
-> {
+) {
   const key = subject(x);
   const first = effects.receipt(x.repo, "dependency-retry", key, revisionFor(x, 1));
   const n = first ? 2 : 1;
   const revision = revisionFor(x, n);
   if ((first && !seen.transient) || effects.receipt(x.repo, "dependency-retry", key, revision))
-    return { state: "unresolved", reason: "retry_exhausted" };
-  if (Date.now() - seen.created < (first ? 5 : 1) * 60_000) return { state: "waiting" };
-  if (!(await supportsLabel(api, x, jobs))) return { state: "unresolved", reason: "ci_failed" };
+    return "unresolved";
+  if (Date.now() - seen.created < (first ? 5 : 1) * 60_000) return "waiting";
+  if (!(await supportsLabel(api, x, jobs))) return "unresolved";
   const live = await verify();
-  if (!live) return { state: "unresolved", reason: "pr_or_base_changed" };
+  if (!live) return "unresolved";
   // Reserve the previous run IDs before changing labels. A lost response
   // cannot replay a POST or allow the prior checks to count as fresh.
   let reserved = false;
@@ -113,5 +110,5 @@ export async function retryDependency(
       if (!(await fresh()) || !(await requestCI(api, x.pr))) throw Error("Unconfirmed CI retry");
       return "stitch-ci";
     });
-  return { state: "waiting" };
+  return "waiting";
 }

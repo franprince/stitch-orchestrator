@@ -448,21 +448,43 @@ export class Dependencies {
       const retry = async () => {
         if (change.files.some((f) => f.filename.startsWith(".github/")))
           return stop("workflow_edit");
-        const outcome = await retryDependency(
+        const first = this.effects.receipt(
+          repo,
+          "dependency-retry",
+          key,
+          fingerprint(x.base, x.head, x.branch, 1),
+        );
+        const second = this.effects.receipt(
+          repo,
+          "dependency-retry",
+          key,
+          fingerprint(x.base, x.head, x.branch, 2),
+        );
+        const exhausted = Boolean(first && (!seen.transient || second));
+        let verifyCalled = false;
+        let verifyLive = false;
+        const state = await retryDependency(
           api,
           this.effects,
           x,
           gate.failures,
           seen,
           async () => {
+            verifyCalled = true;
             await verify();
-            return currentFailure();
+            const live = await currentFailure();
+            verifyLive = Boolean(live);
+            return live;
           },
           currentFailure,
         );
-        return outcome.state === "waiting"
-          ? this.save(x, "waiting")
-          : this.save(x, "unresolved", undefined, outcome.reason);
+        if (state === "waiting") return this.save(x, "waiting");
+        const reason: DependabotReasonCode = exhausted
+          ? "retry_exhausted"
+          : verifyCalled && !verifyLive
+            ? "pr_or_base_changed"
+            : "ci_failed";
+        return this.save(x, "unresolved", undefined, reason);
       };
       if (seen.transient) return retry();
       const decision = await dependencyDecision({

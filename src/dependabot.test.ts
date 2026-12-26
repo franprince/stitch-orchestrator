@@ -4,10 +4,12 @@ import { completeCodex } from "./codex-queue";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
 import { restorePlatforms } from "./dependency-lock";
+import { retryDependency } from "./dependency-retry";
 import { candidate, claimDependency, projects } from "./dependency-review";
 import type { API } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
+import { LoopEffects } from "./loop-effects";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
@@ -2089,5 +2091,98 @@ test("Dependencies reconciles externally closed or merged blocked/unresolved PRs
     await worker.tick();
     expect(rowOf(f.db)).toEqual({ status: "merged", reason: null });
     expect(attentionOf(f.db)).toHaveLength(0);
+  }
+});
+
+test("retryDependency preserves its waiting/unresolved string contract and Dependencies surfaces real retry exhaustion alerts", async () => {
+  // 1. Direct contract check: retryDependency must keep returning "waiting" | "unresolved" strings.
+  {
+    const f = fixture();
+    const effects = new LoopEffects(f.db);
+    const x = { repo: store, pr: 12, branch: f.pr.head.ref, base, head };
+    const jobs = [
+      {
+        workflow: ".github/workflows/checks.yml",
+        run: 42,
+        attempt: 1,
+        id: 9,
+        name: "Check",
+        steps: [{ name: "Check", start: 0, end: 1 }],
+      },
+    ];
+    const waiting = await retryDependency(
+      f.api,
+      effects,
+      x,
+      jobs,
+      { created: Date.now(), transient: true },
+      async () => f.pr,
+    );
+    expect(waiting).toBe("waiting");
+    const unsupported = await retryDependency(
+      async (path) => (path.startsWith("contents/") ? { encoding: "base64", content: "" } : {}),
+      effects,
+      x,
+      jobs,
+      { created: Date.now() - 10 * 60_000, transient: true },
+      async () => f.pr,
+    );
+    expect(unsupported).toBe("unresolved");
+  }
+
+  // 2. End-to-end transient CI retry exhaustion (without pre-seeding dependency_prs) surfaces
+  // unresolved + retry_exhausted in dependencyStatus with formatted es-AR alert text.
+  {
+    const f = await networkFailure();
+    ageAttempt(f, 2);
+    await f.worker.tick();
+    expect(f.writes).toEqual([retryPost]);
+    newRun(f);
+    await f.worker.tick();
+    ageAttempt(f);
+    await f.worker.tick();
+    expect(f.writes).toEqual([
+      retryPost,
+      ["issues/12/labels/stitch-ci", "DELETE", undefined],
+      retryPost,
+    ]);
+    newRun(f);
+    await f.worker.tick();
+    ageAttempt(f);
+    f.expire();
+    await f.worker.tick();
+    const item = dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12);
+    expect(item).toMatchObject({
+      repo: store,
+      pr: 12,
+      status: "unresolved",
+      reason: "retry_exhausted",
+    });
+    expect(formatDependabotReason(item!)).toContain("reintentos automáticos de CI");
+  }
+
+  // 3. Unsupported workflow during CI retry surfaces unresolved + ci_failed,
+  // and PR becoming ineligible during retry verification surfaces unresolved + pr_or_base_changed.
+  {
+    const f = await networkFailure();
+    ageAttempt(f);
+    f.hooks.workflow = "{}";
+    await f.worker.tick();
+    expect(f.writes).toHaveLength(0);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "unresolved",
+      reason: "ci_failed",
+    });
+  }
+  {
+    const f = await networkFailure();
+    ageAttempt(f);
+    f.hooks.afterJobs = () => f.pr.labels.push({ name: "hold" });
+    await f.worker.tick();
+    expect(f.writes).toHaveLength(0);
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "unresolved",
+      reason: "pr_or_base_changed",
+    });
   }
 });
