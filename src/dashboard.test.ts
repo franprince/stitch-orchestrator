@@ -22359,6 +22359,7 @@ test("open integration PRs render dedicated read-only detail metadata and link t
   let requestedBatchId = "";
   const h = createPanelHarness(snapshot, {
     hash: "#prs",
+    search: "?state=integration",
     fetchImpl: async (url) => {
       if (url.startsWith("/dashboard/pr?")) {
         const params = new URLSearchParams(url.split("?")[1]);
@@ -22616,6 +22617,130 @@ test("hydrating from URL with category=open and state=integration drops category
   const syncedParams = new URLSearchParams(h.location.search);
   expect(syncedParams.get("state")).toBe("integration");
   expect(syncedParams.get("category")).toBeNull();
+});
+
+test("computeProcessingCounts and default queryPRs exclude worker integration PRs while state=integration computes integration processingCounts", () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const activeRepo = "nihongo-renshuu";
+  const emptyRepo = "spoty-stats";
+  const activeSource: ClassifiedRow = {
+    ...base,
+    repo: activeRepo,
+    num: 101,
+    title: "Source PR 101",
+    batchId: "batch-active-1",
+    processing: { status: "active", reason: "El worker revisa el lote." },
+  };
+  const activeIntegration: ClassifiedRow = {
+    ...base,
+    repo: activeRepo,
+    num: 201,
+    title: "Integrar lote activo",
+    batchId: "batch-active-1",
+    originBatchId: "batch-active-1",
+    integration: true,
+    processing: {
+      status: "active",
+      reason: "El worker comprueba el CI y la integración del lote.",
+    },
+  };
+  const driftedIntegration: ClassifiedRow = {
+    ...base,
+    repo: emptyRepo,
+    num: 301,
+    title: "Integración modificada",
+    draft: true,
+    modified: true,
+    originBatchId: "batch-old-1",
+    integration: true,
+    processing: {
+      status: "manual",
+      reason: "La integración ya no coincide con el lote registrado.",
+    },
+  };
+  const blockedIntegration: ClassifiedRow = {
+    ...base,
+    repo: emptyRepo,
+    num: 302,
+    title: "Integración pendiente",
+    originBatchId: "batch-old-2",
+    integration: true,
+    processing: {
+      status: "blocked",
+      reason: "Falta confirmar que todos los PRs de origen llegaron a develop.",
+    },
+  };
+  const closedIntegration: ClassifiedRow = {
+    ...base,
+    repo: emptyRepo,
+    num: 303,
+    state: "CLOSED",
+    originBatchId: "batch-old-3",
+    integration: true,
+    processing: { status: "closed", reason: "Cerrado en GitHub." },
+  };
+  const rows = [
+    activeSource,
+    activeIntegration,
+    driftedIntegration,
+    blockedIntegration,
+    closedIntegration,
+  ];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+
+  expect(snapshot.summary[activeRepo]).toMatchObject({ open: 1, integrations: 1 });
+  expect(snapshot.processingCounts[activeRepo]).toEqual({
+    "": 1,
+    eligible: 0,
+    active: 1,
+    blocked: 0,
+    manual: 0,
+    closed: 0,
+  });
+
+  expect(snapshot.summary[emptyRepo]).toMatchObject({ open: 0, integrations: 2 });
+  expect(snapshot.processingCounts[emptyRepo]).toEqual({
+    "": 0,
+    eligible: 0,
+    active: 0,
+    blocked: 0,
+    manual: 0,
+    closed: 0,
+  });
+
+  const defaultResult = queryPRs(rows, [], new URLSearchParams("integrated=0&hideDiscarded=1"));
+  expect(defaultResult.items.map((r) => r.num)).toEqual([101]);
+  expect(defaultResult.unmergedTotal).toBe(1);
+  expect(defaultResult.processingCounts).toEqual(snapshot.processingCounts[""]);
+
+  expect(queryPRs(rows, [], new URLSearchParams("category=open")).items.map((r) => r.num)).toEqual([
+    101,
+  ]);
+  expect(queryPRs(rows, [], new URLSearchParams("state=open")).items.map((r) => r.num)).toEqual([
+    101,
+  ]);
+  expect(queryPRs(rows, [], new URLSearchParams("state=draft")).items).toEqual([]);
+  expect(queryPRs(rows, [], new URLSearchParams("loose=1")).items).toEqual([]);
+
+  const integrationResult = queryPRs(rows, [], new URLSearchParams("state=integration"));
+  expect(integrationResult.items.map((r) => r.num)).toEqual([201, 301, 302]);
+  expect(integrationResult.unmergedTotal).toBe(3);
+  expect(integrationResult.processingCounts).toEqual({
+    "": 3,
+    eligible: 0,
+    active: 1,
+    blocked: 1,
+    manual: 1,
+    closed: 0,
+  });
+
+  const manualIntegrations = queryPRs(
+    rows,
+    [],
+    new URLSearchParams("state=integration&processing=manual"),
+  );
+  expect(manualIntegrations.items.map((r) => r.num)).toEqual([301]);
+  expect(manualIntegrations.processingCounts).toEqual(integrationResult.processingCounts);
 });
 
 test("Dashboard.snapshot exposes Dependabot active runs (including imported apps), deferredRepos, and recent outcomes while UI renders diagnostics and Mapa de lotes indicator", () => {
