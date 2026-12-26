@@ -2674,6 +2674,8 @@ function createPanelHarness(
           const idx = this._parent.children.indexOf(this);
           if (idx >= 0) this._parent.children.splice(idx, 1);
         }
+        this._parent = null;
+        setConnected(this, false);
       },
       replaceChildren(...nodes: any[]) {
         for (const prev of this.children) {
@@ -23992,15 +23994,24 @@ test("creation_interrupted releases render Nueva release… CTA, block open retr
     }),
   ).toContain("Ya existe una release posterior (v2.0.0 · Desplegada).");
 
-  // 4. Open retry modal becomes blocked when poll updates latest to creation_interrupted (code or legacy)
+  const retryablePrePr = {
+    repo,
+    version: "manual-20261225174500",
+    state: "blocked",
+    start: now - 15 * 60_000,
+    message: "Existing branch",
+    reason: { code: "existing_branch" },
+  };
+
+  // 4. Open retry modal becomes blocked when poll updates latest to unretryable creation_interrupted (no pr/merge)
   for (const transitioned of [
-    { ...retryableFailed, state: "blocked", reason: { code: "creation_interrupted" } },
-    { ...retryableFailed, state: "blocked", message: legacyMessage },
+    { ...retryablePrePr, state: "blocked", reason: { code: "creation_interrupted" } },
+    { ...retryablePrePr, state: "blocked", message: legacyMessage, reason: undefined },
   ]) {
     h.api.getData().publish = [repo];
     h.api.getData().stopped = [];
-    h.api.getData().releases = [retryableFailed];
-    h.api.releaseDetail(retryableFailed);
+    h.api.getData().releases = [retryablePrePr];
+    h.api.releaseDetail(retryablePrePr);
     const retryBtn = walk(detailContent).find(
       (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
     );
@@ -24009,7 +24020,7 @@ test("creation_interrupted releases render Nueva release… CTA, block open retr
     expect(modalDialog.open).toBeTrue();
     expect(modalSubmit.disabled).toBeFalse();
 
-    // Poll updates latest to creation_interrupted while modal is open
+    // Poll updates latest to unretryable creation_interrupted while modal is open
     h.api.getData().releases = [transitioned];
     h.api.display();
     expect(modalSubmit.disabled).toBeTrue();
@@ -24018,6 +24029,63 @@ test("creation_interrupted releases render Nueva release… CTA, block open retr
     await h.api.submitMutation(modalForm, modalSubmit, "release");
     expect(requests.length).toBe(reqsBeforeBlocked);
     modalCancel.onclick();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 4b. Recoverable creation_interrupted releases (with pr or merge) keep retry enabled in detail and modal
+  for (const recoverable of [
+    {
+      ...retryableFailed,
+      state: "blocked",
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      message: legacyMessage,
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      merge: "c".repeat(40),
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Verificar producción…",
+    },
+  ]) {
+    const { expectedLabel, ...rel } = recoverable;
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    expect(
+      walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…"),
+    ).toBeUndefined();
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === expectedLabel,
+    );
+    expect(retryBtn).toBeDefined();
+    expect(retryBtn.disabled).toBeFalse();
+    expect(h.api.releaseRetryBlockReason(rel, rel)).toBe("");
+
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).toContain(rel.version);
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput?.value).toBe(rel.version);
+
+    // Poll keeps retry enabled when latest still has pr/merge
+    h.api.display();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const reqsBeforeRetry = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeRetry + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("retry")).toBe(rel.version);
     expect(modalDialog.open).toBeFalse();
   }
 
@@ -24129,4 +24197,25 @@ test("POST /dashboard/release returns 409 unretryable for creation_interrupted (
   expect(bodyStaleState.error).toBe(
     "La release cambió o ya hay otra en curso. Actualizá el panel.",
   );
+
+  // 5. Recoverable creation_interrupted with an existing PR is allowed to retry (transitions to checking)
+  const recoverableVersion = "manual-20261225181500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    recoverableVersion,
+    JSON.stringify({
+      repo,
+      version: recoverableVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 15, 0),
+      pr: 88,
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const resRecoverable = await postRetry(recoverableVersion);
+  expect(resRecoverable.status).toBe(200);
+  const bodyRecoverable = await resRecoverable.json();
+  expect(bodyRecoverable.result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("checking");
 });

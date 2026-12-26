@@ -4253,7 +4253,7 @@ function releaseDetail(x) {
       const publishEnabled = data.publish.includes(x.repo);
       const busy = isReleaseBusy(latest);
       const disabled = !publishEnabled || paused || busy;
-      const interrupted = isCreationInterrupted(x) || isCreationInterrupted(latest);
+      const interrupted = isUnretryableCreationInterrupted(latest);
       const retryCopy = interrupted ? null : releaseRetryCopy(x, x.repo);
       const title = !publishEnabled
         ? "Releases no habilitadas"
@@ -6368,9 +6368,13 @@ function releaseRetryCopy(release, repo = release?.repo) {
   };
 }
 const LEGACY_CREATION_INTERRUPTED = "Creation interrupted. Inspect branch before retrying.";
-function isCreationInterrupted(release) {
+function isUnretryableCreationInterrupted(release) {
   return Boolean(
     release &&
+      !release.merge &&
+      !release.pr &&
+      !release.write &&
+      !release.resumeCreation &&
       (release.reason?.code === "creation_interrupted" ||
         release.message === LEGACY_CREATION_INTERRUPTED),
   );
@@ -6393,7 +6397,7 @@ function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) 
       "). Actualizá el panel."
     );
   }
-  if (isCreationInterrupted(retry) || isCreationInterrupted(latest)) {
+  if (isUnretryableCreationInterrupted(latest ?? retry)) {
     return "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.";
   }
   if (!latest) {
@@ -6410,6 +6414,9 @@ function setReleaseRetry(release) {
           start: release.start,
           merge: Boolean(release.merge),
           onlyPR: Boolean(release.onlyPR),
+          ...(release.pr ? { pr: release.pr } : {}),
+          ...(release.write ? { write: release.write } : {}),
+          ...(release.resumeCreation ? { resumeCreation: release.resumeCreation } : {}),
           ...(release.reason ? { reason: release.reason } : {}),
           ...(release.message ? { message: release.message } : {}),
         }
