@@ -190,7 +190,7 @@ export class LoopDecisions {
   }
 
   subscription(repo: string) {
-    return usesReviewRoutine(repo, this.routineEnv);
+    return this.effects.prefersCodex(repo, "selection") || usesReviewRoutine(repo, this.routineEnv);
   }
 
   available(repo: string) {
@@ -449,7 +449,8 @@ export class LoopDecisions {
         options[0].goals.map((id) => board.goals.find((g) => g.id === id)?.updated),
       );
       const state = selectionPlan(this.effects, repo, key, revision, q.input, now, trigger);
-      if ("decision" in state) return apply(state.decision, "Claude · rutina");
+      if ("decision" in state)
+        return apply(state.decision, state.codex ? "Codex · PC" : "Claude · rutina");
       if (!("selection" in state)) return wait(state.reason);
       q.routine = state.selection;
       return { options, action: "ask", question: q, reason: state.reason };

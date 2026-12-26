@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
+import { checks, inferredCI, workflows } from "./ci-config";
 import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
 import { ConflictFixes } from "./conflict-fixes";
 import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
@@ -25,10 +26,12 @@ import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
+import { routineActivity } from "./loop-effects";
 import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
+import { orchestratorJobs } from "./orchestrator-ci";
 import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
@@ -685,6 +688,18 @@ export class Dashboard {
   changeWorker(form: URLSearchParams) {
     const { worker, loops } = this;
     const action = form.get("action");
+    if (action === "project" || action === "reviewers") {
+      const ready = (repo: string) => worker.routineReady(repo);
+      const result =
+        action === "reviewers"
+          ? worker.controls.changeReviewers(form, (loops?.repos ?? []).filter(ready))
+          : worker.controls.changeProject(form, this.scopes, this.batchRepos, ready);
+      if (result === action) {
+        this.wake();
+        loops?.wake();
+      }
+      return result;
+    }
     const raw = action === "save" || action === "resume" ? form.get("loopLimit") : null;
     let loopChanged = false;
     const result = worker.q.db
@@ -816,6 +831,7 @@ export class Dashboard {
       history,
       batchRepos: this.batchRepos,
       credit: this.loops?.budget.usage(),
+      policies: controlState.projects,
       quota,
       stopped,
       worker: this.worker,
@@ -874,6 +890,7 @@ export class Dashboard {
     return {
       prRepos,
       enabled,
+      policies: controlState.projects,
       quota,
       stopped,
       selectors,
@@ -897,6 +914,7 @@ export class Dashboard {
     const {
       prRepos,
       enabled,
+      policies,
       quota,
       stopped,
       selectors,
@@ -929,6 +947,27 @@ export class Dashboard {
       undefined,
       { byPR, byBatch },
     );
+    const ready = new Set(prRepos.filter((repo) => this.worker.routineReady(repo)));
+    const activity = ready.size ? routineActivity(this.worker.q.db) : undefined;
+    const projectSettings = prRepos.map((repo) => ({
+      repo,
+      ci: policies?.[repo]?.ci ?? "auto",
+      workflows:
+        repo === ownRepo
+          ? orchestratorJobs.map(([file, job]) => ({ file, jobs: [job] }))
+          : Object.hasOwn(workflows, repo) && !inferredCI.has(repo)
+            ? [{ file: workflows[repo]!, jobs: checks[repo] }]
+            : [],
+      routine: ready.has(repo)
+        ? {
+            reviewer: policies?.[repo]?.reviewer ?? "claude",
+            selection: policies?.[repo]?.selection ?? "claude",
+            opinion: policies?.[repo]?.opinion ?? "claude",
+            limit: policies?.[repo]?.claudeLimit,
+            usage: activity?.get(repo),
+          }
+        : undefined,
+    }));
     const includedBatchIds = new Set(currentBatches.items.map((b) => b.id));
     const turnBatches: Record<string, BaseBatchSummary> = {};
     for (const turn of turns) {
@@ -939,6 +978,7 @@ export class Dashboard {
     }
     return {
       prRepos,
+      projectSettings,
       rows: initialPRs.items,
       rowsTotal: initialPRs.total,
       unmergedTotal: initialPRs.unmergedTotal,

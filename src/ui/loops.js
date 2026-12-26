@@ -1682,7 +1682,7 @@ function createLoopPanel() {
     if (location.hash !== "#loops") return;
     withFocusPreserved($("loop-panel"), () => {
       $("loop-import").hidden = !data.canImportLoops;
-      $("loop-settings").disabled = !board || !!error;
+      $("loop-settings").disabled = !data.projectSettings?.length && (!board || !!error);
       applyRefreshCooldown();
       $("stamp").textContent = "Consultando Stitch…";
       if (!data.loopRepos.length || (!board && error)) {
@@ -1815,7 +1815,7 @@ function createLoopPanel() {
             (credit.nextAt
               ? " Próxima consulta a partir de " + date(credit.nextAt).replace(/\.$/, "") + "."
               : "") +
-            " La selección de tareas y la revisión de PRs con rutinas de Claude usan el cupo de la suscripción.",
+            " Las etapas con Claude usan su cupo de suscripción. Codex usa ChatGPT en la PC.",
         );
         globalAlerts.push(warning);
       }
@@ -1824,7 +1824,7 @@ function createLoopPanel() {
           el(
             "p",
             "",
-            "Cupo de Claude agotado. Las nuevas rutinas esperan hasta " +
+            "Cupo de Claude agotado. Las nuevas rutinas de Claude esperan hasta " +
               date(board.claudeRetryAt) +
               ".",
           ),
@@ -2374,7 +2374,8 @@ function createLoopPanel() {
     display();
     $("loop-search").focus();
   };
-  $("loop-settings").onclick = () => healthDetail({ tab: "limits" });
+  $("loop-settings").onclick = () =>
+    healthDetail({ tab: data.projectSettings?.length ? "projects" : "limits" });
   $("loop-import").onclick = importApps;
   $("loop-prev").onclick = () => {
     page--;
