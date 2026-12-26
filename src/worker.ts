@@ -16,6 +16,7 @@ import {
   recoveryUsed,
   reservations,
   resolveBatch,
+  resultTimedOut,
   sourceCIWaiting,
   staleApproval,
   throttledReviews,
@@ -159,6 +160,7 @@ export type Batch = {
   reason?: BatchReason;
   proof?: TestProof;
   recoveredFrom?: string;
+  timeoutRetry?: true;
   isolatedFrom?: string;
   manual?: boolean;
   astra?: {
@@ -203,6 +205,8 @@ type IneligibleRecoveryCode =
   | "superseded";
 type RecoverCode =
   | "requeued"
+  | "late-result"
+  | "timeout-queued"
   | IneligibleRecoveryCode
   | "invalid-path"
   | "file-present"
@@ -216,7 +220,7 @@ type RecoverResult = {
   reason?: string;
 };
 export type RecoveryEligibility =
-  | { eligible: true }
+  | { eligible: true; timeout?: true }
   | {
       eligible: false;
       code: IneligibleRecoveryCode;
@@ -2252,7 +2256,10 @@ export class Worker {
         ...item,
         classification: classifyPR(item, selector),
       })),
-      attempt: previous_pr ? 2 : 1,
+      attempt:
+        previous_pr || (plan.recoveredFrom && this.findById(plan.recoveredFrom)?.timeoutRetry)
+          ? 2
+          : 1,
       previous_pr,
       id: randomBytes(16).toString("hex"),
       started: Date.now(),
@@ -2399,21 +2406,41 @@ export class Worker {
           const repair = prior?.state === "retryQueued" && !prior.pr;
           if (!prior || (!repair && prior.state !== "requeued"))
             throw Error("Recovery already claimed");
-          this.save(
-            prior,
-            "superseded",
-            repair
-              ? "Falló el CI de origen. Corrección en el lote " + b.id.slice(0, 7) + "."
-              : "Test equivalente verificado. Nuevo lote " +
-                  b.id.slice(0, 7) +
-                  " sobre develop actualizado.",
-            repair
-              ? undefined
-              : {
-                  code: "superseded_equivalent_test",
-                  params: { next: b.id.slice(0, 7) },
-                },
-          );
+          if (prior.timeoutRetry) {
+            if (
+              b.attempt !== 2 ||
+              prior.repo !== b.repo ||
+              prior.attempt !== 1 ||
+              this.requests
+                .pending(prior.repo)
+                .some((r) => prior.items.some((i) => i.pr === r.num)) ||
+              this.hasNewerBatchForPRs(prior) ||
+              this.controls.stopped(prior.repo) ||
+              this.controls.read().paused ||
+              prior.items.length !== b.items.length ||
+              prior.items.some(
+                (item, index) =>
+                  item.pr !== b.items[index].pr || item.head_sha !== b.items[index].head_sha,
+              )
+            )
+              throw Error("Timed out batch changed");
+            this.save(prior, "superseded", "Reintento manual en el lote " + b.id.slice(0, 7) + ".");
+          } else
+            this.save(
+              prior,
+              "superseded",
+              repair
+                ? "Falló el CI de origen. Corrección en el lote " + b.id.slice(0, 7) + "."
+                : "Test equivalente verificado. Nuevo lote " +
+                    b.id.slice(0, 7) +
+                    " sobre develop actualizado.",
+              repair
+                ? undefined
+                : {
+                    code: "superseded_equivalent_test",
+                    params: { next: b.id.slice(0, 7) },
+                  },
+            );
         }
         this.save(b, "awaiting");
       })
@@ -2636,7 +2663,11 @@ export class Worker {
       if (parentStale) return "stale";
     }
     const queued =
-      b.manual || b.scopeRepair || b.isolatedFrom || b.items.some((i) => i.queuedReview);
+      b.timeoutRetry ||
+      b.manual ||
+      b.scopeRepair ||
+      b.isolatedFrom ||
+      b.items.some((i) => i.queuedReview);
     const itemResults = new Array<
       | {
           pr: number;
@@ -3424,9 +3455,79 @@ export class Worker {
     }
   }
 
+  private async hasLateResult(b: Batch, api: API) {
+    const refs = await api("git/matching-refs/heads/" + branch(b));
+    return refs.some((x: { ref: string }) => x.ref === "refs/heads/" + branch(b));
+  }
+
+  private async resumeLateResult(b: Batch, api: API) {
+    if (!b.timeoutRetry || !(await this.hasLateResult(b, api))) return false;
+    delete b.timeoutRetry;
+    this.save({ ...b, recoveryChecked: 0 }, "waiting", "No result after 1h", {
+      code: "result_timeout",
+    });
+    return true;
+  }
+
+  // A timeout is not a failed review. A new session needs explicit consent,
+  // and a delayed result still belongs exclusively to the original batch.
+  async retryTimeout(id: string, authorized: () => boolean): Promise<RecoverResult> {
+    while (this.running) await this.running.catch(() => {});
+    const task = this.queueTimeout(id, authorized);
+    const clear = () => {
+      this.running = undefined;
+    };
+    this.running = task.then(clear, clear);
+    return task;
+  }
+
+  private async queueTimeout(id: string, authorized: () => boolean): Promise<RecoverResult> {
+    const b = this.findById(id);
+    const stale = {
+      ok: false,
+      code: "superseded",
+      reason: "El lote cambió. Actualizá el panel.",
+    } as const;
+    if (!b || !authorized() || !resultTimedOut(b)) return stale;
+    const eligibility = this.recoveryEligibility(b);
+    if (!eligibility.eligible)
+      return { ok: false, code: eligibility.code, reason: eligibility.reason };
+    const current = () =>
+      authorized() &&
+      this.store.snapshot(id) === JSON.stringify(b) &&
+      this.recoveryEligibility(b).eligible;
+    const api = this.client(b.repo);
+    const base = (await api("branches/develop")).commit.sha;
+    if (!oid.test(base) || !current()) return stale;
+    const checked = await this.inputs({ ...b, base_sha: base, timeoutRetry: true }, api, false);
+    if (typeof checked === "string")
+      return {
+        ok: false,
+        code: "stale-pr",
+        reason: "Cambió un PR de origen o tiene una revisión pendiente. Actualizá el panel.",
+      };
+    if (!current()) return stale;
+    const late = await this.hasLateResult(b, api);
+    return this.q.db
+      .transaction((): RecoverResult => {
+        if (!current()) return stale;
+        if (late) {
+          this.save({ ...b, recoveryChecked: 0 }, "waiting", b.message, b.reason);
+          return { ok: true, code: "late-result" };
+        }
+        this.save(
+          { ...b, timeoutRetry: true },
+          "requeued",
+          "Reintento solicitado. Se comprobará la sesión original antes de enviar otra revisión.",
+        );
+        return { ok: true, code: "timeout-queued" };
+      })
+      .immediate();
+  }
+
   recoveryEligibility(
     b: Batch,
-    opts?: { stopped?: boolean; hasNewer?: boolean },
+    opts?: { stopped?: boolean; hasNewer?: boolean; paused?: boolean; pending?: boolean },
   ): RecoveryEligibility {
     if (opts?.stopped ?? this.controls.stopped(b.repo))
       return {
@@ -3434,7 +3535,8 @@ export class Worker {
         code: "paused",
         reason: "El proyecto está en pausa. Reanudalo antes de reintentar.",
       };
-    if (b.state !== "hold")
+    const timeout = resultTimedOut(b);
+    if (b.state !== "hold" && !(timeout && b.state === "waiting"))
       return {
         eligible: false,
         code: "not-hold",
@@ -3458,6 +3560,40 @@ export class Worker {
         code: "attempt-limit",
         reason: "El lote ya agotó el máximo de intentos.",
       };
+    if (timeout) {
+      if (opts?.paused ?? this.controls.read().paused)
+        return { eligible: false, code: "paused", reason: "Las revisiones están en pausa." };
+      if (
+        !b.items.length ||
+        b.head ||
+        b.reviewVerdict ||
+        b.astra ||
+        b.proof ||
+        b.direct ||
+        b.scopeRepair ||
+        b.previous_pr ||
+        b.dispatchRejected ||
+        b.localDispatchPending ||
+        (b.cloud && b.cloud.phase !== "integration") ||
+        b.recovery?.some((r) => r.status !== "waiting" || r.next)
+      )
+        return {
+          eligible: false,
+          code: "ineligible-reason",
+          reason: "El lote no admite otra sesión automática.",
+        };
+      if (
+        (opts?.hasNewer ?? this.hasNewerBatchForPRs(b)) ||
+        (opts?.pending ??
+          this.requests.pending(b.repo).some((r) => b.items.some((i) => i.pr === r.num)))
+      )
+        return {
+          eligible: false,
+          code: "superseded",
+          reason: "Ya existe otra revisión para alguno de los PRs.",
+        };
+      return { eligible: true, timeout: true };
+    }
     const recoverableReason =
       b.reason?.code === "missing_files" || b.reason?.code === "missing_files_unverified";
     const legacyRecoverable =
@@ -3491,6 +3627,12 @@ export class Worker {
         ok: false,
         code: eligibility.code,
         reason: eligibility.reason,
+      };
+    if (eligibility.timeout)
+      return {
+        ok: false,
+        code: "ineligible-reason",
+        reason: "Confirmá el reintento de la sesión vencida.",
       };
     const before = JSON.stringify(b);
     if (!authorized() || JSON.stringify(this.findById(b.id)) !== before)
@@ -4032,16 +4174,49 @@ export class Worker {
     }
     const b = pending;
     const api = this.client(b.repo);
+    if (b.timeoutRetry) {
+      if (this.hasNewerBatchForPRs(b)) {
+        this.store.replaceIfCurrent(b.id, JSON.stringify(b), {
+          ...b,
+          state: "superseded",
+          message: "Ya existe una revisión posterior.",
+        });
+        return;
+      }
+      if (await this.resumeLateResult(b, api)) return;
+    }
     const base_sha =
       b.state === "retryQueued" ? b.base_sha : (await api("branches/develop")).commit.sha;
     const updated = { ...b, base_sha };
+    if (b.timeoutRetry) {
+      const fresh: Item[] = [];
+      for (const original of b.items) {
+        const { item } = await inspectSource(api, b.repo, original.pr, original.head_sha);
+        if (
+          !item ||
+          (original.branch && original.branch !== item.branch) ||
+          batchExclusion(fresh, item) ||
+          (b.items.length > 1 && (item.conflict || item.incomplete || inspectionOnly(item)))
+        ) {
+          delete b.timeoutRetry;
+          this.save(b, "hold", "Cambió el alcance del lote. Revisá los PRs de origen.");
+          return;
+        }
+        fresh.push({ ...item, queuedReview: original.queuedReview });
+      }
+      updated.items = fresh;
+    }
     const inputs = await this.inputs(updated, api);
     if (inputs === "waiting" || !this.hasSlot(r) || this.controls.stopped(r)) return;
     if (
       inputs === "stale" ||
       (b.proof && !(await verifyTest(updated, b.proof, api))) ||
-      (b.state === "requeued" && !b.proof)
+      (b.state === "requeued" && !b.proof && !b.timeoutRetry)
     ) {
+      if (b.timeoutRetry) {
+        delete b.timeoutRetry;
+        return this.save(b, "hold", "Cambió un PR o su revisión. Revisá los PRs de origen.");
+      }
       this.save(b, "hold", "Cambió un PR o el test revisado. Se requiere otra inspección.", {
         code: "recovery_inputs_changed",
       });
@@ -4055,12 +4230,24 @@ export class Worker {
     }
     const parent = b.isolatedFrom && this.findById(b.isolatedFrom);
     if ((await this.openPRs(b.repo, api)).integrating(parent ? parent.pr : undefined)) return;
+    if (
+      b.timeoutRetry &&
+      ((await this.resumeLateResult(b, api)) ||
+        !oid.test(base_sha) ||
+        (await api("branches/develop")).commit.sha !== base_sha)
+    )
+      return;
     const latest = this.budget(participants);
-    if (!this.hasSlot(r, latest) || !latest.order.includes(r)) return;
+    if (
+      !this.hasSlot(r, latest) ||
+      !latest.order.includes(r) ||
+      (b.timeoutRetry && b.items.length > latest.batchSize)
+    )
+      return;
     await this.launch({
       repo: b.repo,
       base_sha,
-      items: b.items,
+      items: updated.items,
       proof: b.proof,
       sourceFailures: inputs.failures.length ? inputs.failures : undefined,
       recoveredFrom: b.id,

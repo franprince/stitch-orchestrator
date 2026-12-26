@@ -158,3 +158,7 @@ Count sent and unconfirmed subscription routine reservations over rolling five-h
 ## Loop providers by role
 
 Extend the project preference to separate selection, PR and task review including scope, and a fresh second opinion. In Codex mode queue screened evidence for the signed-in PC even during Claude cooldowns. Never fall back to Claude, reuse a Codex approval as a second opinion or replay an accepted/uncertain request. Bind choices to the exact alternatives and opinions to the patch, feedback and commits. Preserve unrelated batch and dependency settings.
+
+## Recovery from stalled reviews
+
+After one hour, allow a confirmed Claude PR review with no result branch to transfer once to Codex if selected. Preserve the original receipt and refuse ambiguous sends, mismatched or malformed results, and stale evidence. Show confirmed CI completion requests as progress and let the operator prioritize a fresh check of a linked PR.

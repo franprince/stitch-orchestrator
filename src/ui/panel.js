@@ -2744,7 +2744,10 @@ function renderBatchDetail(detail) {
   else if (b.previous_pr)
     content.push(link(b.repo, b.previous_pr, "PR anterior #" + b.previous_pr, icon("external")));
   if (detail.next) content.push(batchLink(detail.next, "Siguiente intento"));
-  if (b.state === "hold" && data.batchRepos.includes(b.repo)) {
+  if (
+    (b.state === "hold" || (b.state === "waiting" && b.recoveryEligibility)) &&
+    data.batchRepos.includes(b.repo)
+  ) {
     const paused = stopped(b.repo);
     const eligibility = b.recoveryEligibility;
     const eligible = !paused && eligibility?.eligible === true;
@@ -2752,9 +2755,14 @@ function renderBatchDetail(detail) {
       content.push(
         modalRetryForm({
           kind: "recover",
-          fields: [["id", b.id]],
+          fields: [["id", b.id], ...(eligibility.timeout ? [["retry", "timeout"]] : [])],
+          confirmMessage: eligibility.timeout
+            ? "Si todavía no hay resultado, el reintento puede consumir otra sesión de Claude."
+            : undefined,
           label: "Reintentar lote",
-          hint: "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
+          hint: eligibility.timeout
+            ? "Se buscará una respuesta tardía antes de iniciar otra sesión de Claude."
+            : "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
         }),
       );
     } else {
@@ -2780,7 +2788,7 @@ function renderBatchDetail(detail) {
     ...content,
   );
 }
-function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
+function modalRetryForm({ kind, fields, label, disabled, title, hint, confirmMessage }) {
   const form = el("form", "modal-footer");
   form.method = "post";
   form.action = kind === "recover" ? "/dashboard/batch-recover" : "/dashboard/release";
@@ -2801,8 +2809,17 @@ function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
     submitButton: retryBtn,
   });
   form._modalMutation = mutation;
+  const confirmation =
+    confirmMessage &&
+    createInlineConfirm({
+      message: confirmMessage,
+      proceedLabel: "Confirmar reintento",
+      onProceed: () => void submitMutation(form, retryBtn, kind),
+    });
+  if (confirmation) form.append(confirmation.node);
   form.onsubmit = (event) => {
     event.preventDefault();
+    if (confirmation) return confirmation.show({ origin: retryBtn });
     void submitMutation(form, event.submitter || retryBtn, kind);
   };
   form.append(
@@ -3562,11 +3579,11 @@ function confirmReview(r) {
     div("modal-footer", mutation.feedback, actions),
   );
 }
-function retryScopeAction(r) {
+function retryScopeAction(r, loop = false) {
   const feedback = el("p", "muted");
   feedback.setAttribute("role", "alert");
   feedback.hidden = true;
-  const label = "Reintentar evaluación de Astra";
+  const label = loop ? "Volver a verificar" : "Reintentar evaluación de Astra";
   const btn = button(
     "btn",
     label + " de " + r.repo + " #" + r.num,
@@ -3577,7 +3594,7 @@ function retryScopeAction(r) {
       feedback.textContent = "";
       try {
         const res = await postForm(
-          "/dashboard/retry-scope",
+          loop ? "/dashboard/recheck-loop" : "/dashboard/retry-scope",
           { repo: r.repo, pr: r.num, sha: r.sha },
           { timeoutMs: 15000, staleStatuses: [400, 409] },
         );
@@ -3588,6 +3605,18 @@ function retryScopeAction(r) {
           feedback.hidden = false;
           btn.textContent = label;
           btn.disabled = false;
+          return;
+        }
+        if (loop) {
+          if (btn.isConnected) $("detail").close();
+          notice(
+            "Se priorizó la verificación de " +
+              r.repo +
+              " #" +
+              r.num +
+              " para el próximo ciclo de Loops.",
+          );
+          void refresh();
           return;
         }
         const nextEligibility = { status: "waiting", source: "worker", reason: "astra-pending" };
@@ -3622,7 +3651,7 @@ function retryScopeAction(r) {
     icon("refresh"),
     label,
   );
-  btn.dataset.focusKey = "retry-scope:" + r.repo + "#" + r.num;
+  btn.dataset.focusKey = (loop ? "recheck-loop:" : "retry-scope:") + r.repo + "#" + r.num;
   return div("scope-retry", btn, feedback);
 }
 function integrationPRFields(r, batch) {
@@ -3750,6 +3779,7 @@ function renderPRDetail(detail) {
     decision?.verdict !== "allow" &&
     (decision?.verdict === "error" ||
       (r.eligibility?.status === "excluded" && r.eligibility.reasons.includes("astra-error")));
+  if (r.canRecheckLoop && !r.integration) content.push(retryScopeAction(r, true));
   if (canRetryScope && !r.integration) content.push(retryScopeAction(r));
   if (!r.integration && r.conflictFix) content.push(conflictAction(r));
   if (!r.integration && r.resolution) content.push(resolutionAction(r));
@@ -3766,7 +3796,7 @@ function renderPRDetail(detail) {
           "p",
           "",
           r.loopPR && !r.loopManual
-            ? "El worker verifica la revisión y los dos controles de CI para este commit antes de integrar en develop."
+            ? "Loops verifica la tarea de Stitch, la revisión del commit y el CI configurado antes de integrar en develop."
             : "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
         ),
       );
@@ -5880,6 +5910,8 @@ function releaseFeedback(result) {
 }
 function recoverFeedback(result, fallback = "") {
   const messages = {
+    "late-result": "Llegó un resultado. Se verificará la sesión original.",
+    "timeout-queued": "Reintento en cola. Se comprobará la sesión original antes de iniciar otra.",
     requeued:
       "Lote reencolado. El worker lo revisará sobre develop actualizado en el próximo ciclo.",
     paused: "El proyecto está en pausa. Reanudalo antes de reintentar el lote.",
@@ -5899,7 +5931,10 @@ function recoverFeedback(result, fallback = "") {
     error: "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.",
   };
   if (Object.hasOwn(messages, result)) {
-    return { message: messages[result], bad: result !== "requeued" };
+    return {
+      message: messages[result],
+      bad: !["requeued", "timeout-queued", "late-result"].includes(result),
+    };
   }
   return fallback ? { message: fallback, bad: true } : null;
 }
