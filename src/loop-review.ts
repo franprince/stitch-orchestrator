@@ -552,23 +552,31 @@ export class LoopReview {
         return;
       if (valid(p) && current() && latest.verdict === feedback.verdict) return p;
     };
+    const repair = async (
+      note: string,
+      regression?: Regression,
+      extra?: { path?: string },
+    ): Promise<ReviewResult> => {
+      if (!(await check())) return stale();
+      return {
+        action: "repair",
+        ...(extra ? { path: extra.path } : {}),
+        note,
+        regression,
+        revision,
+        verified: true,
+      };
+    };
     const key = board.workspace + "/pr/" + num;
-    if (
-      revisit &&
-      (vote.verdict !== "approve" ||
-        blocked ||
-        repairOnly ||
-        (priorRegression && !regression?.checks.length))
-    )
-      return hold("Corrección solicitada. Esperando otro commit.");
+    const disapproved = !!(
+      vote.verdict !== "approve" ||
+      blocked ||
+      repairOnly ||
+      (priorRegression && !regression?.checks.length)
+    );
+    if (revisit && disapproved) return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
-    if (
-      admissionOnly &&
-      (vote.verdict !== "approve" ||
-        blocked ||
-        repairOnly ||
-        (priorRegression && !regression?.checks.length))
-    )
+    if (admissionOnly && disapproved)
       return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
       if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
@@ -592,17 +600,12 @@ export class LoopReview {
     if (priorRegression && !regression?.checks.length && !repairOnly && !row.conflict) {
       if (priorRegression.reminded)
         return hold("Falta un control de regresión nuevo o reforzado para el defecto original.");
-      if (!(await check())) return stale();
-      return {
-        action: "repair",
-        path: priorRegression.path,
-        note:
-          "Falta el control de regresión. Usá una aserción en un archivo de pruebas, una regla de lint con nivel de error o un validador que falle al detectar el problema. " +
+      return repair(
+        "Falta el control de regresión. Usá una aserción en un archivo de pruebas, una regla de lint con nivel de error o un validador que falle al detectar el problema. " +
           priorRegression.reason,
-        regression: { ...priorRegression, reminded: true },
-        revision,
-        verified: true,
-      };
+        { ...priorRegression, reminded: true },
+        { path: priorRegression.path },
+      );
     }
     if (vote.verdict === "repair" || blocked || repairOnly) {
       const note =
@@ -614,15 +617,7 @@ export class LoopReview {
       const path =
         item.paths.includes(location) && !sensitivePatch(location) ? location : undefined;
       const requirement = required ? await defect(note, path) : undefined;
-      if (!(await check())) return stale();
-      return {
-        action: "repair",
-        path,
-        note,
-        regression: requirement,
-        revision,
-        verified: true,
-      };
+      return repair(note, requirement, { path });
     }
     if (feedback.verdict === "pending") return hold("Revisión de GitHub pendiente.");
     if (repo === ownRepo || this.config.batches.includes(repo)) {
@@ -739,14 +734,7 @@ export class LoopReview {
       const note =
         "Corregí el fallo de las pruebas de CI de este commit. Conservá las pruebas y los controles existentes.";
       const requirement = await defect(note);
-      if (!(await check())) return stale();
-      return {
-        action: "repair",
-        note,
-        regression: requirement,
-        revision,
-        verified: true,
-      };
+      return repair(note, requirement);
     }
     const p = await check();
     if (p?.mergeable !== true || p.mergeable_state !== "clean") return stale();
