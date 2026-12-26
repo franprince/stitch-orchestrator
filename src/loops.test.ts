@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import {
   WrongProject,
 } from "./loop-api";
 import type { LoopAutomation } from "./loop-automation";
+import { LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
@@ -4035,6 +4036,682 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
   }
 });
 
+test("requestSync preempts stalled selection loopOpinion, wakes immediately, and leaves no permanent error in loop_decisions", async () => {
+  let stallFirst = true;
+  let startedModel!: () => void;
+  const modelInFlight = new Promise<void>((resolve) => {
+    startedModel = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const answer = { action: "start", choice: 1, reason: "Alcance acotado." };
+  const request = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    if (stallFirst) {
+      stallFirst = false;
+      seenSignal = init?.signal ?? undefined;
+      startedModel();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    }
+    return Response.json({
+      model: "gpt-6.3-astra",
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: JSON.stringify(answer) }],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+    request,
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a")];
+  let reads = 0;
+  const origRead = app.api.read;
+  app.api.read = async (r) => {
+    reads++;
+    return origRead(r);
+  };
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await modelInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(app.loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(reads).toBe(1);
+  expect(app.started).toEqual([]);
+  // No permanent error row was written to loop_decisions.
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(0);
+
+  // Subsequent pass runs a fresh Stitch sync and succeeds without being poisoned.
+  await app.loops.tick();
+  expect(reads).toBe(2);
+  expect(calls).toBe(2);
+  expect(app.started).toEqual(["a"]);
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(1);
+});
+
+test("mutate queuing a manual start preempts stalled loopOpinion and dispatches immediately on the next cycle", async () => {
+  let startedModel!: () => void;
+  const modelInFlight = new Promise<void>((resolve) => {
+    startedModel = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  const request = (async (_url: string, init?: RequestInit) => {
+    seenSignal = init?.signal ?? undefined;
+    startedModel();
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+    request,
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a"), solution("c")];
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await modelInFlight;
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  const { result } = app.loops.mutate(requestPicks("key-c"));
+  expect(result).toBe("queued");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(0);
+
+  // Next tick dispatches the manual order immediately.
+  app.source.solutions = [solution("c")];
+  await app.loops.tick();
+  expect(app.started).toEqual(["c"]);
+});
+
+test("requestSync during in-flight selection fireRoutine preserves the receipt, avoids duplicate fires, and counts hourly quota", async () => {
+  let startedRoutine!: () => void;
+  const routineInFlight = new Promise<void>((resolve) => {
+    startedRoutine = resolve;
+  });
+  let finishRoutine!: (response: Response) => void;
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const request = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    seenSignal = init?.signal ?? undefined;
+    startedRoutine();
+    return await new Promise<Response>((resolve, reject) => {
+      finishRoutine = resolve;
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: {
+      NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_select-test",
+      NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "tok-test",
+    },
+    request,
+    selectionClient: () => async (path: string) => {
+      if (path === "branches/develop") return { commit: { sha: "a".repeat(40) } };
+      throw Error("not found");
+    },
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a")];
+  const effects = new LoopEffects(app.db);
+  const now = Date.now();
+  for (let i = 0; i < 29; i++) {
+    app.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      `prior-select-${i}`,
+      repo,
+      "routine-selection",
+      `prior-${i}`,
+      now - 1000,
+      JSON.stringify({ id: `p${i}`, session: `cse_p${i}`, started: now - 1000 }),
+    ]);
+  }
+  expect(effects.routineDelay(repo, "other-selection", now, true)).toBeUndefined();
+
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await routineInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(app.loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  // Once POST /fire is in flight, caller cancellation must not abort it.
+  expect(seenSignal?.aborted).toBeFalse();
+
+  finishRoutine(Response.json({ claude_code_session_id: "cse_routine-1" }));
+  await firstTick;
+  expect(calls).toBe(1);
+  const saved = app.db
+    .query<{ state: string; result: string }, []>(
+      "SELECT state, result FROM loop_effects WHERE kind='routine-selection' AND id NOT LIKE 'prior-select-%'",
+    )
+    .all();
+  expect(saved).toHaveLength(1);
+  expect(saved[0].state).toBe("sent");
+  expect(JSON.parse(saved[0].result)).toMatchObject({ session: "cse_routine-1" });
+  expect(effects.routineDelay(repo, "other-selection", Date.now(), true)).toMatchObject({
+    limited: true,
+  });
+
+  // Next tick polls the saved session instead of firing a duplicate routine.
+  await app.loops.tick();
+  expect(calls).toBe(1);
+});
+
+test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance without poisoning loop_effects", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+
+  let stallFirst = true;
+  let startedReview!: () => void;
+  const reviewInFlight = new Promise<void>((resolve) => {
+    startedReview = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const reviewRequest = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    if (stallFirst) {
+      stallFirst = false;
+      seenSignal = init?.signal ?? undefined;
+      startedReview();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    }
+    return Response.json({
+      model: "gpt-6.3-astra",
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({
+                verdict: "complete",
+                path: "",
+                reason: "Objetivo cumplido sin cambios de codigo.",
+              }),
+            },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const doneTask: LoopTask = {
+    id: "t-done",
+    assessment: "a1",
+    goals: ["goal"],
+    insights: ["i1"],
+    title: "Audit summary",
+    outcome: "Everything verified cleanly.",
+    state: "COMPLETED",
+    updated: 10,
+  };
+  const board: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop", health: 2 }],
+    activeInsights: [{ id: "i1", title: "Audit", goals: ["goal"], updated: 10 }],
+    etags: new Map([["i1", "etag-1"]]),
+    solutions: [],
+    tasks: [doneTask],
+  };
+  let resolved = 0;
+  const google = {
+    read: async () => structuredClone(board),
+    check: async () => true,
+    start: async () => {
+      throw Error("unexpected");
+    },
+    readGoal: async () => ({ id: "goal", title: "Loop", health: 2 }),
+    generation: async () => undefined,
+    generate: async () => {
+      throw Error("unexpected");
+    },
+    assess: async () => {
+      throw Error("unexpected");
+    },
+    insight: async () => ({ state: "ACTIVE", etag: "etag-1" }),
+    resolve: async () => {
+      resolved++;
+    },
+    dismiss: async () => {},
+    readTask: async () => structuredClone(doneTask),
+    message: async () => "",
+    archiveTask: async () => {},
+    workspaceBranch: async () => "develop",
+  };
+  const loops = new Loops(
+    db,
+    [repo],
+    google,
+    () => false,
+    metrics,
+    4,
+    () => [],
+    {
+      repos: [repo],
+      env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+      cycle: {
+        google,
+        env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+        request: reviewRequest,
+        batches: [],
+      },
+    },
+  );
+  let wakes = 0;
+  loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = loops.tick();
+  await reviewInFlight;
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(db.query("SELECT * FROM loop_effects WHERE kind='review'").all()).toHaveLength(0);
+  expect(resolved).toBe(0);
+
+  // Subsequent tick completes the review cleanly.
+  await loops.tick();
+  expect(calls).toBe(2);
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_effects WHERE kind='review'").all(),
+  ).toEqual([{ state: "sent" }]);
+  expect(resolved).toBe(1);
+});
+
+test("StitchLoops.check verifies workspace before querying assessment, insights, and tasks concurrently", async () => {
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const goals = [{ name: ws + "/goals/g1", title: "Goal 1", updateTime: "2026-01-01T00:00:00Z" }];
+  const insights = [
+    {
+      name: ws + "/insights/i1",
+      title: "Insight 1",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-1",
+    },
+    {
+      name: ws + "/insights/i2",
+      title: "Insight 2",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-2",
+    },
+  ];
+  const assessment = {
+    name: ws + "/assessments/a1",
+    title: "Option 1",
+    insights: [ws + "/insights/i1", ws + "/insights/i2"],
+    spec: { summary: "Summary 1" },
+    solutionSetInfo: { recommendedRank: 1 },
+    comparisonData: { axes: [{ risk: { level: "LOW" } }, { scope: { level: "SMALL" } }] },
+    updateTime: "2026-01-01T00:00:00Z",
+  };
+
+  let gateActive = false;
+  let arrived = 0;
+  let maxInFlight = 0;
+  let inFlight = 0;
+  let releaseGate!: () => void;
+  let gatePromise = Promise.resolve();
+  const resetGate = (expected: number) => {
+    arrived = 0;
+    maxInFlight = 0;
+    inFlight = 0;
+    gateActive = true;
+    gatePromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error(`StitchLoops.check serialized: only ${arrived}/${expected} arrived`)),
+        300,
+      );
+      releaseGate = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  };
+  const waitAtGate = async (expected: number) => {
+    if (!gateActive) return;
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    arrived++;
+    if (arrived === expected) releaseGate();
+    await gatePromise;
+    inFlight--;
+  };
+
+  let recording = false;
+  let requestedPaths: string[] = [];
+  let verifyCompleted = false;
+  let workspaceOverride: Record<string, unknown> | undefined;
+
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "w",
+    () => false,
+    (async (url: string) => {
+      const u = new URL(url);
+      const path = u.pathname.slice("/v2alpha/".length);
+      if (recording) requestedPaths.push(path);
+      if (path === ws) {
+        if (recording) await new Promise((r) => setTimeout(r, 10));
+        if (workspaceOverride) return Response.json(workspaceOverride);
+        verifyCompleted = true;
+        return Response.json(workspace);
+      }
+      if (path === ws + "/goals") return Response.json({ goals });
+      if (path === ws + "/insights") return Response.json({ insights });
+      if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
+      if (path === ws + "/assessments/a1") {
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
+        return Response.json(assessment);
+      }
+      if (path === ws + "/insights/i1") {
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
+        return Response.json(insights[0]);
+      }
+      if (path === ws + "/insights/i2") {
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
+        return Response.json(insights[1]);
+      }
+      if (path === ws + "/tasks") {
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
+        return Response.json({ tasks: [] });
+      }
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+
+  const board = await client.read(repo);
+  expect(board.solutions).toHaveLength(1);
+  const item = board.solutions[0];
+
+  // Workspace verification must finish first; then assessment, 2 insights, and tasks run concurrently.
+  recording = true;
+  requestedPaths = [];
+  verifyCompleted = false;
+  resetGate(4);
+  expect(await client.check(repo, board, item)).toBeTrue();
+  expect(requestedPaths[0]).toBe(ws);
+  expect(arrived).toBe(4);
+  expect(maxInFlight).toBe(4);
+
+  // Wrong repository must reject with WrongProject and issue zero resource queries.
+  gateActive = false;
+  requestedPaths = [];
+  verifyCompleted = false;
+  workspaceOverride = {
+    name: ws,
+    repositories: [{ url: "franprince/other-repo", config: { baseBranch: "develop" } }],
+  };
+  await expect(client.check(repo, board, item)).rejects.toThrow(WrongProject);
+  expect(requestedPaths).toEqual([ws]);
+
+  // Wrong base branch must also reject with WrongProject and issue zero resource queries.
+  requestedPaths = [];
+  verifyCompleted = false;
+  workspaceOverride = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "main" } }],
+  };
+  await expect(client.check(repo, board, item)).rejects.toThrow(WrongProject);
+  expect(requestedPaths).toEqual([ws]);
+
+  // Invalid workspace ID must delegate to workspaceBranch (no duplicate pre-check in check())
+  // and reject with WrongProject without issuing any network requests.
+  requestedPaths = [];
+  workspaceOverride = undefined;
+  const branchSpy = spyOn(client, "workspaceBranch");
+  try {
+    await expect(client.check(repo, { ...board, workspace: "../bad" }, item)).rejects.toThrow(
+      WrongProject,
+    );
+    expect(branchSpy).toHaveBeenCalledTimes(1);
+    expect(branchSpy).toHaveBeenCalledWith(repo, "../bad");
+    expect(requestedPaths).toEqual([]);
+  } finally {
+    branchSpy.mockRestore();
+  }
+});
+
+test("Loops.automate verifies multiple options and goals concurrently in a single wave across ask, dismiss, and start", async () => {
+  const createBarrier = (expected: number, label: string) => {
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error(`${label} serialized: only ${arrived}/${expected} arrived`)),
+        300,
+      );
+      release = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    return {
+      async arrive() {
+        arrived++;
+        if (arrived === expected) release();
+        await gate;
+      },
+      count: () => arrived,
+    };
+  };
+
+  const makeMultiOptionSetup = (
+    answer: { action: string; choice: number; reason: string },
+    waveSizes: number[],
+  ) => {
+    const db = new Database(":memory:");
+    const metrics = new Metrics(db);
+    db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+    const goals = [
+      { id: "g1", title: "Goal 1", updated: "2026-01-01T00:00:00Z" },
+      { id: "g2", title: "Goal 2", updated: "2026-01-01T00:00:00Z" },
+    ];
+    const options: Solution[] = [1, 2, 3].map((k) => ({
+      ...solution(`a${k}`, "i1"),
+      goals: ["g1", "g2"],
+      rank: k,
+    }));
+    const board: Board = {
+      workspace: "w",
+      goals,
+      solutions: [...options],
+      tasks: [],
+      etags: new Map([["i1", "etag-1"]]),
+    };
+
+    const waves = waveSizes.map((size, idx) => createBarrier(size, `wave-${idx + 1}`));
+    let waveIndex = 0;
+    let currentWaveCount = 0;
+    const arriveAtWave = async () => {
+      const wave = waves[waveIndex];
+      const size = waveSizes[waveIndex];
+      currentWaveCount++;
+      if (currentWaveCount === size) {
+        waveIndex++;
+        currentWaveCount = 0;
+      }
+      await wave.arrive();
+    };
+
+    const dismissed: string[] = [];
+    const started: string[] = [];
+    const google = {
+      read: async () => ({
+        ...board,
+        goals: [...board.goals],
+        solutions: [...board.solutions],
+        tasks: [...board.tasks],
+        etags: new Map(board.etags),
+      }),
+      check: async () => {
+        await arriveAtWave();
+        return true;
+      },
+      start: async (_repo: string, _board: Board, item: Solution) => {
+        started.push(item.id);
+        return task(item.id);
+      },
+      dismiss: async (_repo: string, _board: Board, insight: string) => {
+        dismissed.push(insight);
+      },
+      readGoal: async (_repo: string, _board: Board, key: string) => {
+        await arriveAtWave();
+        return goals.find((g) => g.id === key)!;
+      },
+      generation: async () => undefined,
+      generate: async () => "e",
+      assess: async () => {},
+      insight: async () => {
+        throw Error("unexpected");
+      },
+      resolve: async () => {},
+      readTask: async () => {
+        throw Error("unexpected");
+      },
+      message: async () => {
+        throw Error("unexpected");
+      },
+      archiveTask: async () => {
+        throw Error("unexpected");
+      },
+      workspaceBranch: async () => "develop",
+    };
+
+    const loops = new Loops(
+      db,
+      [repo],
+      google,
+      () => false,
+      metrics,
+      4,
+      () => [],
+      {
+        repos: [repo],
+        env: { OPENAI_API_KEY: "test" },
+        cycle: {
+          google,
+          env: {},
+          batches: [repo],
+          client: () => async () => {
+            throw Error("No GitHub response");
+          },
+        },
+        request: (async () =>
+          Response.json({
+            model: "gpt-6.3-astra",
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                status: "completed",
+                role: "assistant",
+                content: [{ type: "output_text", text: JSON.stringify(answer) }],
+              },
+            ],
+          })) as unknown as typeof fetch,
+      },
+    );
+
+    return { loops, waves, dismissed, started };
+  };
+
+  // Direct ask-to-discard: pre-ask wave (3 options + 2 goals = 5) and dismiss wave (3 options + 2 goals = 5).
+  const discardRun = makeMultiOptionSetup(discardVote, [5, 5]);
+  await discardRun.loops.tick();
+  expect(discardRun.waves.map((w) => w.count())).toEqual([5, 5]);
+  expect(discardRun.dismissed).toEqual(["i1"]);
+
+  // Direct ask-to-start: pre-ask wave (3 options + 2 goals = 5) and start wave (1 chosen option + 2 goals = 3).
+  const startRun = makeMultiOptionSetup(
+    { action: "start", choice: 1, reason: "Alcance acotado." },
+    [5, 3],
+  );
+  await startRun.loops.tick();
+  expect(startRun.waves.map((w) => w.count())).toEqual([5, 3]);
+  expect(startRun.started).toEqual(["a1"]);
+});
+
 test("manual orders stay pending when validation hits a 429 or another job starts a cooldown", async () => {
   for (const source of ["validation", "another job"]) {
     const { loops, db, api, started } = example();
@@ -4073,4 +4750,252 @@ test("automatic validation records Stitch rate limits before the next poll", asy
   expect(checks).toBe(1);
   expect(stitchBackoffUntil(db)).toBeGreaterThan(Date.now());
   expect(started).toEqual([]);
+});
+
+test("parallel automatic verification preserves 429 backoff and pauses when another concurrent query fails first", async () => {
+  const cases = ["within-options", "options-then-goals", "goals-then-options"] as const;
+  for (const mode of cases) {
+    const db = new Database(":memory:");
+    const metrics = new Metrics(db);
+    const repos = ["alpha", "beta"];
+    const now = new Date().toISOString();
+    for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, now]);
+
+    const goals = [
+      { id: "g1", title: "Goal 1", updated: "2026-01-01T00:00:00Z" },
+      { id: "g2", title: "Goal 2", updated: "2026-01-01T00:00:00Z" },
+    ];
+    const makeBoard = (r: string): Board => ({
+      workspace: "ws-" + r,
+      goals: [...goals],
+      solutions: [
+        { ...solution(`${r}-a1`, `${r}-i1`), goals: ["g1", "g2"], rank: 1 },
+        { ...solution(`${r}-a2`, `${r}-i1`), goals: ["g1", "g2"], rank: 2 },
+      ],
+      tasks: [],
+      etags: new Map([[`${r}-i1`, "etag-1"]]),
+    });
+
+    let reads = 0;
+    let alphaChecks = 0;
+    let betaChecks = 0;
+    let alphaGoalReads = 0;
+    let failed500 = 0;
+    let failed429 = 0;
+    let askCalls = 0;
+    const started: string[] = [];
+
+    const google = {
+      read: async (r: string) => {
+        reads++;
+        return makeBoard(r);
+      },
+      check: async (r: string, _board: Board, item: Solution) => {
+        if (r === "beta") {
+          betaChecks++;
+          return true;
+        }
+        alphaChecks++;
+        if (mode === "within-options") {
+          if (item.id === "alpha-a1") {
+            failed500++;
+            throw Error("Stitch 500");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          failed429++;
+          throw new Refused("Stitch 429", 429, 60_000);
+        }
+        if (mode === "options-then-goals") {
+          failed500++;
+          throw Error("Stitch 500");
+        }
+        // mode === "goals-then-options"
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        failed429++;
+        throw new Refused("Stitch 429", 429, 60_000);
+      },
+      start: async (r: string, _board: Board, item: Solution) => {
+        started.push(`${r}:${item.id}`);
+        return task(item.id);
+      },
+      readGoal: async (r: string, _board: Board, key: string) => {
+        if (r === "alpha") {
+          alphaGoalReads++;
+          if (mode === "options-then-goals") {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            failed429++;
+            throw new Refused("Stitch 429", 429, 60_000);
+          }
+          if (mode === "goals-then-options") {
+            failed500++;
+            throw Error("Stitch 500");
+          }
+        }
+        return goals.find((g) => g.id === key)!;
+      },
+      generation: async () => undefined,
+      generate: async () => "e",
+      assess: async () => {},
+      insight: async () => {
+        throw Error("unexpected");
+      },
+      resolve: async () => {},
+      dismiss: async () => {},
+      readTask: async () => {
+        throw Error("unexpected");
+      },
+      message: async () => {
+        throw Error("unexpected");
+      },
+      archiveTask: async () => {
+        throw Error("unexpected");
+      },
+      workspaceBranch: async () => "develop",
+    };
+
+    const loops = new Loops(
+      db,
+      repos,
+      google,
+      () => false,
+      metrics,
+      4,
+      () => [],
+      {
+        repos,
+        env: { OPENAI_API_KEY: "test" },
+        cycle: {
+          google,
+          env: {},
+          batches: repos,
+          client: () => async () => {
+            throw Error("No GitHub response");
+          },
+        },
+        request: (async () => {
+          askCalls++;
+          return Response.json({
+            model: "gpt-6.3-astra",
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                status: "completed",
+                role: "assistant",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({ action: "start", choice: 1, reason: "Ok." }),
+                  },
+                ],
+              },
+            ],
+          });
+        }) as unknown as typeof fetch,
+      },
+    );
+
+    const before = Date.now();
+    await loops.tick();
+    const readsAfterFirstTick = reads;
+    const checksAfterFirstTick = alphaChecks;
+    const goalReadsAfterFirstTick = alphaGoalReads;
+
+    // Both failing queries must have executed, and the 429 backoff must be recorded
+    // even though a 500 failed earlier, halting beta in the same tick and pausing the next poll.
+    expect(readsAfterFirstTick).toBe(repos.length);
+    expect(checksAfterFirstTick).toBeGreaterThan(0);
+    expect(goalReadsAfterFirstTick).toBeGreaterThan(0);
+    expect(failed500).toBeGreaterThan(0);
+    expect(failed429).toBeGreaterThan(0);
+    expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
+    expect(betaChecks).toBe(0);
+    expect(askCalls).toBe(0);
+    expect(started).toEqual([]);
+
+    await loops.tick();
+    expect(reads).toBe(readsAfterFirstTick);
+    expect(alphaChecks).toBe(checksAfterFirstTick);
+    expect(alphaGoalReads).toBe(goalReadsAfterFirstTick);
+    expect(betaChecks).toBe(0);
+  }
+});
+
+test("StitchLoops.check preserves 429 rate limit when another concurrent query fails first with 500", async () => {
+  const db = new Database(":memory:");
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const goals = [{ name: ws + "/goals/g1", title: "Goal 1", updateTime: "2026-01-01T00:00:00Z" }];
+  const insights = [
+    {
+      name: ws + "/insights/i1",
+      title: "Insight 1",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-1",
+    },
+  ];
+  const assessment = {
+    name: ws + "/assessments/a1",
+    title: "Option 1",
+    insights: [ws + "/insights/i1"],
+    spec: { summary: "Summary 1" },
+    solutionSetInfo: { recommendedRank: 1 },
+    comparisonData: { axes: [{ risk: { level: "LOW" } }, { scope: { level: "SMALL" } }] },
+    updateTime: "2026-01-01T00:00:00Z",
+  };
+
+  let failCheck = false;
+  let failed500 = 0;
+  let failed429 = 0;
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "w",
+    () => false,
+    (async (url: string) => {
+      const path = new URL(url).pathname.slice("/v2alpha/".length);
+      if (path === ws) return Response.json(workspace);
+      if (path === ws + "/goals") return Response.json({ goals });
+      if (path === ws + "/insights") return Response.json({ insights });
+      if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
+      if (path === ws + "/assessments/a1") {
+        if (failCheck) {
+          failed500++;
+          return new Response("boom", { status: 500 });
+        }
+        return Response.json(assessment);
+      }
+      if (path === ws + "/insights/i1") return Response.json(insights[0]);
+      if (path === ws + "/tasks") {
+        if (failCheck) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          failed429++;
+          return new Response("limited", { status: 429, headers: { "retry-after": "60" } });
+        }
+        return Response.json({ tasks: [] });
+      }
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+  client.bindBackoff(db);
+
+  const board = await client.read(repo);
+  const item = board.solutions[0];
+
+  failCheck = true;
+  const before = Date.now();
+  let caught: unknown;
+  try {
+    await client.check(repo, board, item);
+  } catch (err) {
+    caught = err;
+  }
+  expect(failed500).toBe(1);
+  expect(failed429).toBe(1);
+  expect(caught).toBeInstanceOf(Refused);
+  expect((caught as Refused).status).toBe(429);
+  expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
 });

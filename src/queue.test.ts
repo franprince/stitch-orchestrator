@@ -122,6 +122,58 @@ test("fireRoutine returns undefined on missing or invalid session ID and throws 
   ).rejects.toThrow("Routine HTTP 502");
 });
 
+test("fireRoutine checks AbortSignal before sending and lets an in-flight POST finish", async () => {
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let preCalls = 0;
+  const neverCalled = (async () => {
+    preCalls++;
+    return Response.json({ claude_code_session_id: "cse_never" });
+  }) as unknown as typeof fetch;
+  await expect(
+    fireRoutine(
+      loopBudget(new Database()),
+      "trig_my-routine",
+      "tok",
+      "payload",
+      neverCalled,
+      preAborted.signal,
+    ),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(preCalls).toBe(0);
+
+  const controller = new AbortController();
+  let seenSignal: AbortSignal | undefined;
+  let finishRequest!: (response: Response) => void;
+  const inFlight = ((_url: string, init?: RequestInit) => {
+    seenSignal = init?.signal ?? undefined;
+    return new Promise<Response>((resolve, reject) => {
+      finishRequest = resolve;
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const pending = fireRoutine(
+    loopBudget(new Database()),
+    "trig_my-routine",
+    "tok",
+    "payload",
+    inFlight,
+    controller.signal,
+  );
+  await Bun.sleep(0);
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+  controller.abort();
+  expect(seenSignal?.aborted).toBeFalse();
+  finishRequest(Response.json({ claude_code_session_id: "cse_saved-1" }));
+  expect(await pending).toBe("cse_saved-1");
+});
+
 test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentials before claim, and marks missing session unknown", async () => {
   const q = new Queue();
   q.replace(repo, [p]);

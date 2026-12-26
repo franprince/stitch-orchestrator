@@ -4,7 +4,7 @@ import { isGitHubRefusal } from "./github";
 import { Refused } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import { ModelHTTPError } from "./openai-responses";
-import { projectPolicies } from "./quota";
+import { type LoopRole, projectPolicies } from "./quota";
 import { isRejected, routineLimited } from "./routine";
 import { hasTable } from "./schema";
 import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "./stitch";
@@ -49,10 +49,27 @@ export const delay = (attempts: number) =>
 export const nextRetryAt = (receipt: Pick<Receipt, "created" | "attempts" | "retry_at">) =>
   Math.max(receipt.created + delay(receipt.attempts), receipt.retry_at ?? 0);
 
+export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (!signal?.aborted) return false;
+  if (error === signal.reason) return true;
+  return (
+    typeof error === "object" && error !== null && "name" in error && error.name === "AbortError"
+  );
+}
+
 // Remote effects and paid verdicts use a write-ahead receipt. Only an
 // explicit refusal permits another send. Reads may prove completion after
 // a crash without ever replaying an ambiguous write.
+export function loopRole(kind: string): LoopRole | undefined {
+  if (kind === "routine-selection") return "selection";
+  if (kind === "routine-opinion") return "opinion";
+  if (kind === "routine-review" || kind === "routine-scope" || kind === "review") return "reviewer";
+}
+
 export class LoopEffects {
+  prefersCodex(repo: string, role: LoopRole) {
+    return projectPolicies(this.db)[repo]?.[role] === "codex";
+  }
   readonly budget;
   constructor(private db: Database) {
     this.budget = loopBudget(db);
@@ -61,6 +78,8 @@ export class LoopEffects {
       created INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,result TEXT
     );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created);
     CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created);
+    CREATE INDEX IF NOT EXISTS idx_loop_effects_codex_retry ON loop_effects(state,created)
+      WHERE state='retry' AND json_extract(result,'$.provider')='codex';
     CREATE TABLE IF NOT EXISTS loop_effect_retries(id TEXT PRIMARY KEY,retry_at INTEGER NOT NULL)`);
   }
   receipt(repo: string, kind: string, subject: string, revision: string) {
@@ -70,6 +89,54 @@ export class LoopEffects {
          FROM loop_effects e LEFT JOIN loop_effect_retries r ON r.id=e.id WHERE e.id=?`,
       )
       .get(fingerprint(repo, kind, subject, revision));
+  }
+  // Preserve the confirmed Claude receipt. Only the PC can take this second,
+  // revision-bound offer, even if the operator later switches back to Claude.
+  timeoutReview(
+    repo: string,
+    subject: string,
+    revision: string,
+    offer?: string,
+    expected?: string,
+  ) {
+    const kind = "routine-review";
+    const transfer = fingerprint("codex-timeout", revision);
+    const read = () => this.receipt(repo, kind, subject, transfer);
+    const existing = read();
+    if (!offer || (!expected && existing?.state !== "retry")) return existing;
+    return this.db
+      .transaction(() => {
+        const current = read();
+        if (!this.prefersCodex(repo, "reviewer")) return current;
+        const now = Date.now();
+        const id = fingerprint(repo, kind, subject, transfer);
+        if (current) {
+          if (current.state === "retry" && now >= nextRetryAt(current))
+            this.db.run("UPDATE loop_effects SET created=? WHERE id=? AND state='retry'", [
+              now,
+              id,
+            ]);
+          return current;
+        }
+        const prior = this.receipt(repo, kind, subject, revision);
+        if (
+          !expected ||
+          prior?.state !== "sent" ||
+          prior.result !== expected ||
+          now - prior.created < hour
+        )
+          return;
+        this.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'retry',?)", [
+          id,
+          repo,
+          kind,
+          subject,
+          now,
+          offer,
+        ]);
+        return read();
+      })
+      .immediate();
   }
   latest(repo: string, kind: string, subject: string) {
     return this.db
@@ -208,7 +275,9 @@ export class LoopEffects {
     revision: string,
     run: () => Promise<string> | Promise<void>,
     routine?: { trigger: string; codexOffer?: string },
+    signal?: AbortSignal,
   ) {
+    if (signal?.aborted) return { state: "aborted" as const, result: null };
     const id = fingerprint(repo, kind, subject, revision);
     const now = Date.now();
     const read = this.db.query<Receipt, [string]>(
@@ -238,10 +307,8 @@ export class LoopEffects {
       ? this.db
           .transaction(() => {
             const policy = projectPolicies(this.db)[repo] ?? null;
-            if (
-              (kind === "routine-review" || kind === "routine-scope") &&
-              policy?.reviewer === "codex"
-            ) {
+            const role = loopRole(kind);
+            if (role && policy?.[role] === "codex") {
               if (!routine.codexOffer)
                 return {
                   limited: false,
@@ -257,6 +324,8 @@ export class LoopEffects {
               } else if (claim().changes) offer(true);
               return { changes: 0 };
             }
+            // Tasks without a PR normally use the direct API, outside routine quotas.
+            if (kind === "review") return claim();
             const wait = this.routineDelay(
               repo,
               subject,
@@ -266,7 +335,7 @@ export class LoopEffects {
               policy,
             );
             if (!wait) return claim();
-            if (!wait.limited || !routine.codexOffer) return wait;
+            if (!wait.limited || !routine.codexOffer || role !== "reviewer") return wait;
             // Renew an unclaimed PC offer after its five-minute lease without
             // counting an attempt or moving Claude's retry past the reset.
             if (wait.retryAt && prior?.result) {
@@ -282,6 +351,7 @@ export class LoopEffects {
           .immediate()
       : claim();
     if ("note" in claimed) return { state: "deferred" as const, result: null, note: claimed.note };
+    const isRoutine = Boolean(routine && kind !== "review");
     if (claimed.changes) {
       try {
         const result = await run();
@@ -291,6 +361,25 @@ export class LoopEffects {
         ]);
         this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
       } catch (error) {
+        // Routine triggers only check cancellation before sending; once claimed,
+        // an in-flight independent AbortError must preserve the unknown receipt.
+        if (!isRoutine && isAbortError(error, signal)) {
+          if (prior) {
+            this.db.run(
+              "UPDATE loop_effects SET state=?,result=?,created=?,attempts=? WHERE id=? AND state='unknown'",
+              [prior.state, prior.result, prior.created, prior.attempts, id],
+            );
+            if (prior.retry_at > 0) {
+              this.db.run("INSERT OR REPLACE INTO loop_effect_retries(id,retry_at) VALUES(?,?)", [
+                id,
+                prior.retry_at,
+              ]);
+            }
+          } else {
+            this.db.run("DELETE FROM loop_effects WHERE id=? AND state='unknown'", [id]);
+          }
+          return { state: "aborted" as const, result: null };
+        }
         if (error instanceof Refused && error.status !== 429) {
           this.db.run(
             "UPDATE loop_effects SET state='refused',result=? WHERE id=? AND state='unknown'",
@@ -318,7 +407,7 @@ export class LoopEffects {
           isGitHubRefusal(error, [405, 409]) ||
           (error instanceof ModelHTTPError && [401, 403, 429].includes(error.status))
         )
-          offer(routineLimited(error));
+          offer(loopRole(kind) === "reviewer" && routineLimited(error));
         console.warn("Loop operation", repo, kind, read.get(id)?.state);
       }
     }

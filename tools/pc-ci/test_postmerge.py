@@ -364,3 +364,167 @@ jobs:
         raw = text.replace("pull_request:", "workflow_run:").encode()
         with self.assertRaises(ValueError):
             p.sources(self.merge, get)
+
+    def test_private_requires_fork_flag_and_rejects_forks(self):
+        repo = self.merge.repo
+        self.assertTrue(p.private(repo, {"full_name": repo, "private": True, "fork": False}))
+        self.assertFalse(p.private(repo, {"full_name": repo, "private": True, "fork": True}))
+        self.assertFalse(p.private(repo, {"full_name": repo, "private": False, "fork": False}))
+        self.assertFalse(p.private(repo, {"full_name": "other/demo", "private": True, "fork": False}))
+        with self.assertRaises(KeyError):
+            p.private(repo, {"full_name": repo, "private": True})
+
+    def test_runs_and_inspect_short_circuit_and_partial_jobs(self):
+        sha = self.merge.sha
+        runs_get = Mock(return_value={"total_count": 1, "workflow_runs": [{"id": 10}]})
+        self.assertEqual(p.runs(runs_get, sha), [{"id": 10}])
+        runs_get.assert_called_once_with("/actions/runs?event=push&head_sha=" + sha + "&per_page=100")
+        with self.assertRaises(ValueError):
+            p.runs(Mock(return_value={"total_count": 2, "workflow_runs": [{"id": 10}]}), sha)
+
+        ann_path = "/check-runs/78/annotations"
+        for labels in (["ubuntu-latest"], ["ubuntu-24.04"]):
+            get = Mock(side_effect=self.responses.__getitem__)
+            with (
+                patch.dict(self.job, labels=labels),
+                patch.dict(self.note, message=agent.BILLING + " today."),
+                patch.object(p, "runs", return_value=[self.run]),
+            ):
+                self.assertEqual(
+                    p.inspect(self.merge, self.files, sha, "develop", get, agent.BILLING)[0],
+                    "blocked",
+                )
+            self.assertIn(ann_path, [c.args[0] for c in get.call_args_list])
+
+        for changes in (
+            {"conclusion": "cancelled"},
+            {"runner_id": 1},
+            {"runner_name": "stitch-1234"},
+            {"steps": [{"name": "checkout"}]},
+            {"labels": ["self-hosted"]},
+        ):
+            get = Mock(side_effect=self.responses.__getitem__)
+            with (
+                self.subTest(changes=changes),
+                patch.dict(self.job, changes),
+                patch.object(p, "runs", return_value=[self.run]),
+                self.assertRaises(ValueError),
+            ):
+                p.inspect(self.merge, self.files, sha, "develop", get, agent.BILLING)
+            self.assertNotIn(ann_path, [c.args[0] for c in get.call_args_list])
+
+        for bad_notes in (
+            [],
+            [{"annotation_level": "warning", "message": agent.BILLING}],
+            [{"annotation_level": "failure", "message": "Tests failed"}],
+            [
+                {"annotation_level": "failure", "message": agent.BILLING},
+                {"annotation_level": "failure", "message": agent.BILLING},
+            ],
+        ):
+            get = Mock(side_effect=self.responses.__getitem__)
+            with (
+                self.subTest(bad_notes=bad_notes),
+                patch.dict(self.responses, {ann_path: bad_notes}),
+                patch.object(p, "runs", return_value=[self.run]),
+                self.assertRaises(ValueError),
+            ):
+                p.inspect(self.merge, self.files, sha, "develop", get, agent.BILLING)
+            self.assertIn(ann_path, [c.args[0] for c in get.call_args_list])
+
+        for changes, pc in (
+            ({"id": True}, False),
+            ({"run_attempt": True}, False),
+            ({"head_repository": dict(self.repo, fork=True)}, False),
+            ({"run_attempt": 2}, True),
+        ):
+            with (
+                self.subTest(run_changes=changes, pc=pc),
+                patch.dict(self.run, changes),
+                self.assertRaises(ValueError),
+            ):
+                self.inspect(pc)
+
+        two_jobs = {p.WORKFLOW: ("content", ["Stitch verify", "Extra"])}
+        with patch.object(p, "runs", return_value=[self.run]), self.assertRaises(ValueError):
+            p.inspect(self.merge, two_jobs, sha, "develop", self.responses.__getitem__, agent.BILLING)
+
+        with (
+            patch.dict(self.run, status="in_progress", conclusion=None),
+            patch.dict(self.job, status="in_progress", conclusion=None, labels=["stitch-pc-19"]),
+            patch.object(p, "runs", return_value=[self.run]),
+        ):
+            self.assertEqual(
+                p.inspect(self.merge, two_jobs, sha, "develop", self.responses.__getitem__, agent.BILLING, True),
+                ("waiting", None),
+            )
+            with patch.dict(self.job, name="Other"), self.assertRaises(ValueError):
+                p.inspect(self.merge, two_jobs, sha, "develop", self.responses.__getitem__, agent.BILLING, True)
+
+    def test_create_reservation_order_and_parent_check(self):
+        import base64
+
+        base = self.merge.sha
+        head = "c" * 40
+        branch = "stitch-pc/test"
+        events = []
+        parents = [{"sha": base}]
+
+        def get(path):
+            events.append(("GET", path))
+            if path == "/git/matching-refs/heads/" + branch:
+                return []
+            if path == "/git/commits/" + base:
+                return {"sha": base, "tree": {"sha": "d" * 40}}
+            if path == "/git/ref/heads/" + branch:
+                return {"object": {"sha": head}}
+            if path == "/git/commits/" + head:
+                return {"sha": head, "parents": parents}
+            if path == "/contents/" + p.WORKFLOW + "?ref=" + head:
+                return {
+                    "sha": "1" * 40,
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(b"content"),
+                }
+            raise KeyError(path)
+
+        def post(path, data):
+            events.append(("POST", path))
+            if path == "/git/trees":
+                return {"sha": "e" * 40}
+            if path == "/git/commits":
+                return {"sha": head}
+            if path == "/git/refs":
+                return {"ref": data["ref"]}
+            raise KeyError(path)
+
+        with tempfile.TemporaryDirectory() as folder:
+            receipt = pathlib.Path(folder) / "lock"
+            created = p.create(
+                self.merge,
+                self.files,
+                branch,
+                receipt,
+                get,
+                post,
+                lambda: events.append(("FRESH", receipt.exists())),
+            )
+            self.assertIsNone(created)
+            self.assertEqual(receipt.read_text(), head)
+            self.assertEqual(
+                events,
+                [
+                    ("GET", "/git/matching-refs/heads/" + branch),
+                    ("FRESH", False),
+                    ("GET", "/git/commits/" + base),
+                    ("POST", "/git/trees"),
+                    ("POST", "/git/commits"),
+                    ("FRESH", False),
+                    ("POST", "/git/refs"),
+                ],
+            )
+            self.assertEqual(p.create(self.merge, self.files, branch, receipt, get, post, self.fail), head)
+            parents[:] = [{"sha": "f" * 40}]
+            with self.assertRaises(ValueError):
+                p.create(self.merge, self.files, branch, receipt, get, post, self.fail)

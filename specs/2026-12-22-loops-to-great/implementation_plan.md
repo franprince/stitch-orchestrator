@@ -97,3 +97,15 @@ For the review follow-up, enforce shared cooldowns at the Stitch transport bound
 ## Project review preferences
 
 Use the project controls from the dashboard follow-up inside the existing LoopEffects immediate transaction. Reuse the PC lease and receipt, check the rolling budget before new Claude claims, and keep polling existing sessions. Exercise both providers, concurrency, expiry and restart behavior.
+
+## Loop providers by role
+
+Use the existing LoopEffects transaction and Codex queue. Validate proposals before pickup, strip selection/task text on claim, validate the first answer, then recheck live inputs before acting. Test paused projects, bad answers, both directions of provider changes and quota isolation.
+
+## Recovery from stalled reviews
+
+Pin the handoff to the current revision using a separate durable PC receipt. Handle late replies before transferring. Prioritize CI completion and manual refreshes through the normal Loop scheduler without erasing earlier requests.
+
+## Interactive preemption of background Loops inference
+
+Scope an automation-phase `AbortController` around `LoopCycle.advance()` and `Loops.automate()` inside `Loops.run()`, and track active Stitch inventory syncs (`syncing`) separately from `running` so `syncProjects()` wakes the next tick during automation or manual dispatch while preserving in-flight Stitch sync coalescing. Abort `automationAbort` on `requestSync()` and accepted manual mutations (`queued`, `saved`, `retried`, `cancelled`). Thread optional `AbortSignal` through `LoopCycle`, `LoopReview`, `LoopDecisions`, `LoopSelection`, `LoopRoutine`, `triggerRoutine()`, `loopOpinion()`, `createOpenAIResponse()`, `createAnthropicMessage()`, `LoopEffects.once()`, and `fireRoutine()`. Roll back uncommitted `loop_effects` (`unknown`) and `loop_decisions` (`result IS NULL`) claims only when `isAbortError(error, signal)` confirms `signal?.aborted`, leaving real 180s/30s timeouts unconfirmed and keeping `loop_model_calls` metering intact. In `fireRoutine()`, check `signal?.throwIfAborted()` only before sending `POST` so an already-sent routine trigger completes within its 30-second timeout. Verify with offline unit and integration tests covering stalled direct API calls, pre-aborted and in-flight routine triggers, manual start preemption, clean retry recovery, and full local CI gates.

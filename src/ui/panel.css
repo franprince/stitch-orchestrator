@@ -4608,3 +4608,9 @@ dialog .selector-consent:has(input:disabled) {
     font-size: 13px;
   }
 }
+
+.provider-shortcuts {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 12px;
+}

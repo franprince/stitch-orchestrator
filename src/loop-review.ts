@@ -54,6 +54,7 @@ type ReviewResult = {
   path?: string;
   pending?: boolean;
   queued?: boolean;
+  progress?: boolean;
   revision?: string;
   base?: string;
   regression?: Regression;
@@ -76,36 +77,59 @@ export class LoopReview {
     input: string,
     paths: string[],
     current: () => boolean,
+    signal?: AbortSignal,
   ) {
     const env = this.config.env ?? {};
-    if (input.length > 300_000 || !loopModelAvailable(repo, env)) return;
+    if (signal?.aborted || input.length > 300_000) return;
+    const pc = this.effects.prefersCodex(repo, "reviewer");
+    if (!pc && !loopModelAvailable(repo, env)) return;
+    const task =
+      !paths.length && input.length <= 32000 && !sensitivePatch(input.replaceAll('\\"', '"'));
     const key = fingerprint(input);
 
-    const result = await this.effects.once(repo, "review", subject, key, async () => {
-      if (!current()) throw Error("Stale");
-      const reply = await loopOpinion(
-        repo,
-        env,
-        this.budget.meter(this.config.request ?? fetch, repo, "review"),
-        preferFable(repo, env, this.budget),
-        {
-          instructions,
-          input,
-          schemaName: "loop_review",
-          schema,
-          maxOutputTokens: 4096,
-        },
-      );
-      const value = decision(reply.text, verdicts, paths);
-      if (
-        value.reason.length > 500 ||
-        sensitivePatch(value.reason) ||
-        /[<>\x60]|https?:|[\r\n]/i.test(value.reason)
-      )
-        throw Error("Unsafe verdict");
-      return JSON.stringify(value);
-    });
-    if (result.state === "sent" && result.result) return JSON.parse(result.result) as Verdict;
+    const result = await this.effects.once(
+      repo,
+      "review",
+      subject,
+      key,
+      async () => {
+        if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        if (!current() || this.effects.prefersCodex(repo, "reviewer")) throw Error("Stale");
+        const reply = await loopOpinion(
+          repo,
+          env,
+          this.budget.meter(this.config.request ?? fetch, repo, "review"),
+          preferFable(repo, env, this.budget),
+          {
+            instructions,
+            input,
+            schemaName: "loop_review",
+            schema,
+            maxOutputTokens: 4096,
+            signal,
+          },
+        );
+        const value = decision(reply.text, verdicts, paths);
+        if (
+          value.reason.length > 500 ||
+          sensitivePatch(value.reason) ||
+          /[<>\x60]|https?:|[\r\n]/i.test(value.reason)
+        )
+          throw Error("Unsafe verdict");
+        return JSON.stringify(value);
+      },
+      {
+        trigger: "",
+        codexOffer: task
+          ? JSON.stringify({ provider: "codex", purpose: "task", input: JSON.parse(input) })
+          : undefined,
+      },
+      signal,
+    );
+    if (result.state === "sent" && result.result) {
+      const answer = JSON.parse(result.result);
+      return (answer.provider === "codex" ? answer.vote : answer) as Verdict | undefined;
+    }
   }
 
   private approvedBeforeRequest(repo: string, num: number, sha: string, created: number) {
@@ -132,11 +156,13 @@ export class LoopReview {
       priorRegression,
       claimRefresh,
       admissionOnly,
+      signal,
     }: {
       recovery?: string;
       priorRegression?: Regression;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
       admissionOnly?: { base?: string };
+      signal?: AbortSignal;
     },
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
@@ -160,8 +186,9 @@ export class LoopReview {
           : "Cupo de modelos agotado.",
       );
     const env = this.config.env ?? {};
-    const routine = row?.state === "OPEN" && usesReviewRoutine(repo, env);
-    if (!routine) {
+    const pc = this.effects.prefersCodex(repo, "reviewer");
+    const routine = row?.state === "OPEN" && (pc || usesReviewRoutine(repo, env));
+    if (!routine && !pc) {
       if (!loopModelAvailable(repo, env)) return hold("Falta configurar Astra o Fable.");
       if (!this.budget.usage().remaining) return noVote();
     }
@@ -174,8 +201,9 @@ export class LoopReview {
         JSON.stringify({ task, closedPR: row?.num, head: row?.sha }),
         [],
         current,
+        signal,
       );
-      if (!vote) return noVote();
+      if (!vote) return pc ? hold("Sin dictamen confirmado de Codex en la PC.") : noVote();
       if (vote.verdict === "complete" && t.state === "COMPLETED" && t.outcome && !t.pr)
         return { action: "complete", note: vote.reason };
       if (vote.verdict === "repair" || vote.verdict === "obsolete")
@@ -212,13 +240,16 @@ export class LoopReview {
     const resume = this.effects.receipt(repo, "ci-completion", subject, requestKey);
     const requested = resume ?? this.effects.receipt(repo, "fix", subject, requestKey);
     if (resume && resume.state !== "retry" && t.state !== "COMPLETED")
-      return hold(
-        resume.state === "sent"
-          ? "Esperando que Stitch confirme la finalización de la tarea."
-          : resume.state === "refused"
-            ? "Stitch rechazó la solicitud."
-            : "Pedido de finalización sin confirmar.",
-      );
+      return {
+        progress: resume.state === "sent",
+        ...hold(
+          resume.state === "sent"
+            ? "Esperando que Stitch confirme la finalización de la tarea."
+            : resume.state === "refused"
+              ? "Stitch rechazó la solicitud."
+              : "Pedido de finalización sin confirmar.",
+        ),
+      };
     const requirement =
       requested &&
       this.db
@@ -501,13 +532,14 @@ export class LoopReview {
           regression,
           ...(repairOnly && { repairOnly }),
         },
+        signal,
       });
       if (!result.vote)
         return { ...hold(result.note), pending: result.pending, queued: result.queued };
       vote = result.vote;
       routineProof = result.proof;
       codex = !!result.codex;
-    } else vote = await this.opinion(repo, subject, input, item.paths, current);
+    } else vote = await this.opinion(repo, subject, input, item.paths, current, signal);
     if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");
@@ -528,23 +560,31 @@ export class LoopReview {
         return;
       if (valid(p) && current() && latest.verdict === feedback.verdict) return p;
     };
+    const repair = async (
+      note: string,
+      regression?: Regression,
+      extra?: { path?: string },
+    ): Promise<ReviewResult> => {
+      if (!(await check())) return stale();
+      return {
+        action: "repair",
+        ...(extra ? { path: extra.path } : {}),
+        note,
+        regression,
+        revision,
+        verified: true,
+      };
+    };
     const key = board.workspace + "/pr/" + num;
-    if (
-      revisit &&
-      (vote.verdict !== "approve" ||
-        blocked ||
-        repairOnly ||
-        (priorRegression && !regression?.checks.length))
-    )
-      return hold("Corrección solicitada. Esperando otro commit.");
+    const disapproved = !!(
+      vote.verdict !== "approve" ||
+      blocked ||
+      repairOnly ||
+      (priorRegression && !regression?.checks.length)
+    );
+    if (revisit && disapproved) return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
-    if (
-      admissionOnly &&
-      (vote.verdict !== "approve" ||
-        blocked ||
-        repairOnly ||
-        (priorRegression && !regression?.checks.length))
-    )
+    if (admissionOnly && disapproved)
       return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
       if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
@@ -568,17 +608,12 @@ export class LoopReview {
     if (priorRegression && !regression?.checks.length && !repairOnly && !row.conflict) {
       if (priorRegression.reminded)
         return hold("Falta un control de regresión nuevo o reforzado para el defecto original.");
-      if (!(await check())) return stale();
-      return {
-        action: "repair",
-        path: priorRegression.path,
-        note:
-          "Falta el control de regresión. Usá una aserción en un archivo de pruebas, una regla de lint con nivel de error o un validador que falle al detectar el problema. " +
+      return repair(
+        "Falta el control de regresión. Usá una aserción en un archivo de pruebas, una regla de lint con nivel de error o un validador que falle al detectar el problema. " +
           priorRegression.reason,
-        regression: { ...priorRegression, reminded: true },
-        revision,
-        verified: true,
-      };
+        { ...priorRegression, reminded: true },
+        { path: priorRegression.path },
+      );
     }
     if (vote.verdict === "repair" || blocked || repairOnly) {
       const note =
@@ -590,15 +625,7 @@ export class LoopReview {
       const path =
         item.paths.includes(location) && !sensitivePatch(location) ? location : undefined;
       const requirement = required ? await defect(note, path) : undefined;
-      if (!(await check())) return stale();
-      return {
-        action: "repair",
-        path,
-        note,
-        regression: requirement,
-        revision,
-        verified: true,
-      };
+      return repair(note, requirement, { path });
     }
     if (feedback.verdict === "pending") return hold("Revisión de GitHub pendiente.");
     if (repo === ownRepo || this.config.batches.includes(repo)) {
@@ -615,6 +642,8 @@ export class LoopReview {
         await save("scope", sha256);
         if (
           repo === ownRepo &&
+          !codex &&
+          !this.effects.prefersCodex(repo, "opinion") &&
           feedback.verdict === "uncertain" &&
           routineProof.opinion === sha256 + feedback.digest
         )
@@ -693,9 +722,17 @@ export class LoopReview {
     }
     if (billing && (target !== base || !(await trustedCI(api, base, sha))))
       return hold("Falta verificar el workflow de CI.");
-    const ci = await loopCI(api, repo, num, sha, base, item.branch!, fallback, billing).catch(
-      () => "blocked",
-    );
+    // A completion message alone cannot replace fresh proof of the PC job.
+    const ci = await loopCI(
+      api,
+      repo,
+      num,
+      sha,
+      base,
+      item.branch!,
+      fallback,
+      billing || (revisit && !!resume),
+    ).catch(() => "blocked");
     if (billing && ci === "blocked")
       return hold("Esperando verificación del CI de respaldo en la PC.");
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
@@ -705,14 +742,7 @@ export class LoopReview {
       const note =
         "Corregí el fallo de las pruebas de CI de este commit. Conservá las pruebas y los controles existentes.";
       const requirement = await defect(note);
-      if (!(await check())) return stale();
-      return {
-        action: "repair",
-        note,
-        regression: requirement,
-        revision,
-        verified: true,
-      };
+      return repair(note, requirement);
     }
     const p = await check();
     if (p?.mergeable !== true || p.mergeable_state !== "clean") return stale();

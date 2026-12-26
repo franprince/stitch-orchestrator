@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { claimCodex, completeCodex } from "./codex-queue";
 import {
   type API,
   GitHubError,
@@ -908,4 +909,59 @@ test("concurrent merge requests under an active rate-limit lockout both return r
     if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
     else process.env.GITHUB_TOKEN = previousToken;
   }
+});
+
+test("Codex second opinion uses a fresh claim and rejects stale feedback before pickup", async () => {
+  const { manual, state, ok } = automatic();
+  state.reviews = [{ ...ok, state: "COMMENTED" }];
+  const { db } = new Queue();
+  const controls = new ReviewControls(db);
+  expect(
+    controls.changeReviewers(
+      new URLSearchParams({
+        action: "reviewers",
+        repo: "*",
+        targets: ownRepo,
+        revision: "0",
+        opinion: "codex",
+      }),
+      [ownRepo],
+    ),
+  ).toBe("reviewers");
+  const env = {
+    STITCH_ORCHESTRATOR_LOOP_REVIEW_ROUTINE_ID: "trig_test",
+    STITCH_ORCHESTRATOR_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  };
+  const candidate = { ...linked, codexReview: "COMMENTED" as const };
+  let calls = 0;
+  const boot = () =>
+    new OrchestratorReviews(db, controls, manual.client, manual.mergePull, env, (async (
+      _url: string,
+      _init: RequestInit,
+    ) => {
+      calls++;
+      return new Response(null, { status: 429 });
+    }) as typeof fetch);
+  const advance = () => boot().advance(candidate, authorized, allowScope);
+  expect(await advance()).toBe("waiting");
+  const take = () => claimCodex(db, env, () => manual.client(num));
+  state.reviews = [];
+  expect(await take()).toBeNull();
+  state.reviews = [{ ...ok, state: "COMMENTED" }];
+  const job = await take();
+  expect(job?.purpose).toBe("opinion");
+  expect(await take()).toBeNull();
+  expect(
+    completeCodex(db, {
+      ...job!,
+      review: JSON.stringify({ verdict: "approve", reason: "Cambio seguro.", path: "" }),
+    }),
+  ).toBeTrue();
+  expect(await advance()).toBe("evaluated");
+  expect(db.query("SELECT model,verdict FROM orchestrator_opinions").get()).toEqual({
+    model: "Codex · PC",
+    verdict: "ok",
+  });
+  expect(calls).toBe(0);
+  expect(state.writes).toEqual([]);
 });

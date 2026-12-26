@@ -2744,7 +2744,10 @@ function renderBatchDetail(detail) {
   else if (b.previous_pr)
     content.push(link(b.repo, b.previous_pr, "PR anterior #" + b.previous_pr, icon("external")));
   if (detail.next) content.push(batchLink(detail.next, "Siguiente intento"));
-  if (b.state === "hold" && data.batchRepos.includes(b.repo)) {
+  if (
+    (b.state === "hold" || (b.state === "waiting" && b.recoveryEligibility)) &&
+    data.batchRepos.includes(b.repo)
+  ) {
     const paused = stopped(b.repo);
     const eligibility = b.recoveryEligibility;
     const eligible = !paused && eligibility?.eligible === true;
@@ -2752,9 +2755,14 @@ function renderBatchDetail(detail) {
       content.push(
         modalRetryForm({
           kind: "recover",
-          fields: [["id", b.id]],
+          fields: [["id", b.id], ...(eligibility.timeout ? [["retry", "timeout"]] : [])],
+          confirmMessage: eligibility.timeout
+            ? "Si todavía no hay resultado, el reintento puede consumir otra sesión de Claude."
+            : undefined,
           label: "Reintentar lote",
-          hint: "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
+          hint: eligibility.timeout
+            ? "Se buscará una respuesta tardía antes de iniciar otra sesión de Claude."
+            : "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
         }),
       );
     } else {
@@ -2780,7 +2788,7 @@ function renderBatchDetail(detail) {
     ...content,
   );
 }
-function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
+function modalRetryForm({ kind, fields, label, disabled, title, hint, confirmMessage }) {
   const form = el("form", "modal-footer");
   form.method = "post";
   form.action = kind === "recover" ? "/dashboard/batch-recover" : "/dashboard/release";
@@ -2801,8 +2809,17 @@ function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
     submitButton: retryBtn,
   });
   form._modalMutation = mutation;
+  const confirmation =
+    confirmMessage &&
+    createInlineConfirm({
+      message: confirmMessage,
+      proceedLabel: "Confirmar reintento",
+      onProceed: () => void submitMutation(form, retryBtn, kind),
+    });
+  if (confirmation) form.append(confirmation.node);
   form.onsubmit = (event) => {
     event.preventDefault();
+    if (confirmation) return confirmation.show({ origin: retryBtn });
     void submitMutation(form, event.submitter || retryBtn, kind);
   };
   form.append(
@@ -3562,11 +3579,11 @@ function confirmReview(r) {
     div("modal-footer", mutation.feedback, actions),
   );
 }
-function retryScopeAction(r) {
+function retryScopeAction(r, loop = false) {
   const feedback = el("p", "muted");
   feedback.setAttribute("role", "alert");
   feedback.hidden = true;
-  const label = "Reintentar evaluación de Astra";
+  const label = loop ? "Volver a verificar" : "Reintentar evaluación de Astra";
   const btn = button(
     "btn",
     label + " de " + r.repo + " #" + r.num,
@@ -3577,7 +3594,7 @@ function retryScopeAction(r) {
       feedback.textContent = "";
       try {
         const res = await postForm(
-          "/dashboard/retry-scope",
+          loop ? "/dashboard/recheck-loop" : "/dashboard/retry-scope",
           { repo: r.repo, pr: r.num, sha: r.sha },
           { timeoutMs: 15000, staleStatuses: [400, 409] },
         );
@@ -3588,6 +3605,18 @@ function retryScopeAction(r) {
           feedback.hidden = false;
           btn.textContent = label;
           btn.disabled = false;
+          return;
+        }
+        if (loop) {
+          if (btn.isConnected) $("detail").close();
+          notice(
+            "Se priorizó la verificación de " +
+              r.repo +
+              " #" +
+              r.num +
+              " para el próximo ciclo de Loops.",
+          );
+          void refresh();
           return;
         }
         const nextEligibility = { status: "waiting", source: "worker", reason: "astra-pending" };
@@ -3622,7 +3651,7 @@ function retryScopeAction(r) {
     icon("refresh"),
     label,
   );
-  btn.dataset.focusKey = "retry-scope:" + r.repo + "#" + r.num;
+  btn.dataset.focusKey = (loop ? "recheck-loop:" : "retry-scope:") + r.repo + "#" + r.num;
   return div("scope-retry", btn, feedback);
 }
 function integrationPRFields(r, batch) {
@@ -3750,6 +3779,7 @@ function renderPRDetail(detail) {
     decision?.verdict !== "allow" &&
     (decision?.verdict === "error" ||
       (r.eligibility?.status === "excluded" && r.eligibility.reasons.includes("astra-error")));
+  if (r.canRecheckLoop && !r.integration) content.push(retryScopeAction(r, true));
   if (canRetryScope && !r.integration) content.push(retryScopeAction(r));
   if (!r.integration && r.conflictFix) content.push(conflictAction(r));
   if (!r.integration && r.resolution) content.push(resolutionAction(r));
@@ -3766,7 +3796,7 @@ function renderPRDetail(detail) {
           "p",
           "",
           r.loopPR && !r.loopManual
-            ? "El worker verifica la revisión y los dos controles de CI para este commit antes de integrar en develop."
+            ? "Loops verifica la tarea de Stitch, la revisión del commit y el CI configurado antes de integrar en develop."
             : "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
         ),
       );
@@ -4854,9 +4884,7 @@ function reviewControls(...intro) {
           el(
             "small",
             "muted",
-            data.projectSettings?.find((p) => p.repo === repo)?.routine?.reviewer === "codex"
-              ? "Selección con Claude · PRs con Codex en la PC"
-              : "Selección y PRs con rutina de Claude",
+            providerSummary(data.projectSettings?.find((p) => p.repo === repo)?.routine),
           ),
         );
       else if (!mode.astra)
@@ -5111,6 +5139,17 @@ function dependabotSection(expand = false) {
   if (expand || activeRows.length) group.open = true;
   return group;
 }
+const loopRoles = [
+  ["selection", "Selección de tareas", "Selección"],
+  ["reviewer", "Revisión y alcance", "Revisión"],
+  ["opinion", "Segundas opiniones", "Opiniones"],
+];
+function providerSummary(routine) {
+  const labels = loopRoles.map(([key]) => (routine?.[key] === "codex" ? "Codex" : "Claude"));
+  if (labels.every((label) => label === labels[0]))
+    return labels[0] === "Codex" ? "Todo con Codex · PC" : "Todo con Claude";
+  return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
+}
 function projectControls(initialRepo) {
   const projects = data.projectSettings;
   const form = workerForm("review-controls project-controls");
@@ -5147,10 +5186,47 @@ function projectControls(initialRepo) {
     choices.some(([key]) => key === initialRepo) ? initialRepo : choices[0][0],
     choices,
   );
-  const reviewers = [
-    ["claude", "Claude · Codex de respaldo"],
-    ["codex", "Codex · PC"],
-  ];
+  const providerFields = (routine, update) => {
+    const inputs = loopRoles.map(([key]) => {
+      const choices = [
+        ["claude", key === "reviewer" ? "Claude · Codex de respaldo" : "Claude"],
+        ["codex", "Codex · PC"],
+      ];
+      if (!routine) choices.unshift(["keep", "Sin cambios"]);
+      const picker = select(key, routine ? (routine[key] ?? "claude") : "keep", choices);
+      picker.disabled = !routine && !eligible.length;
+      picker.onchange = () => update(inputs);
+      return picker;
+    });
+    const shortcut = (value, label) => {
+      const control = button(
+        "btn",
+        label,
+        () => {
+          for (const input of inputs) input.value = value;
+          dirty = true;
+          update(inputs);
+        },
+        label,
+      );
+      control.disabled = inputs[0].disabled;
+      control.type = "button";
+      return control;
+    };
+    update(inputs);
+    return [
+      div(
+        "flex provider-shortcuts",
+        shortcut("codex", "Todo con Codex"),
+        shortcut("claude", "Todo con Claude"),
+      ),
+      div("project-fields", ...loopRoles.map(([, label], i) => field(label, inputs[i]))),
+      note(
+        "Codex espera a la PC con ChatGPT. La revisión incluye tareas sin PR. Si elegís Claude para revisión, Codex puede cubrir PRs y alcance cuando se agota el cupo. Los pedidos en curso conservan su proveedor.",
+      ),
+      note("Los lotes de integración y Dependabot se configuran por separado."),
+    ];
+  };
   const save = Object.assign(el("button", "btn primary", "Guardar proyecto"), {
     type: "submit",
     name: "action",
@@ -5187,39 +5263,31 @@ function projectControls(initialRepo) {
         .map((p) => p.repo)
         .sort()
         .join(",");
-      const picker = select("reviewer", "", [["", "Elegí un revisor"], ...reviewers]);
-      const update = () => {
-        const changed = eligible.filter((p) => p.routine.reviewer !== picker.value).length;
-        save.disabled = !picker.value || !changed;
+      const fields = providerFields(null, (inputs) => {
+        const chosen = inputs.filter((input) => input.value !== "keep");
+        const changed = eligible.filter((p) =>
+          chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
+        ).length;
+        save.disabled = !changed;
         save.textContent =
-          picker.value && !changed
+          chosen.length && !changed
             ? "Sin cambios"
             : "Aplicar a " + eligible.length + plural(eligible.length, " proyecto", " proyectos");
-      };
-      picker.onchange = update;
-      picker.disabled = !eligible.length;
-      update();
+      });
       editor.append(
         Object.assign(el("input"), { type: "hidden", name: "targets", value: targets }),
         div(
           "project-section",
-          el("h3", "settings-heading flex", icon("loops"), "Revisión de Loops"),
-          field("Revisor de PRs para todos los proyectos", picker),
-          note(
-            "Cambia la revisión y el alcance de los próximos PRs. Codex espera a la PC con ChatGPT. Se conservan la selección de tareas, los límites, el CI y las pausas.",
-          ),
-          el("h3", "settings-heading", "Revisores actuales"),
+          el("h3", "settings-heading flex", icon("loops"), "Proveedores de Loops"),
+          ...fields,
+          el("h3", "settings-heading", "Proveedores actuales"),
           ...loops.map((p) =>
             div(
               "reviewer-row flex",
               span("", p.repo),
               span(
                 p.routine ? "" : "muted",
-                !p.routine
-                  ? "Sin rutina · se omite"
-                  : p.routine.reviewer === "codex"
-                    ? "Codex · PC"
-                    : "Claude",
+                !p.routine ? "Sin rutina · se omite" : providerSummary(p.routine),
               ),
             ),
           ),
@@ -5249,16 +5317,6 @@ function projectControls(initialRepo) {
     };
     if (routine) {
       const { usage } = routine;
-      const reviewer = select("reviewer", routine.reviewer, reviewers);
-      const detail = note("");
-      const explain = () => {
-        detail.textContent =
-          reviewer.value === "codex"
-            ? "La revisión y el alcance esperan a la PC con ChatGPT. Claude sigue a cargo de la selección y las opiniones independientes."
-            : "Cuando se agota el cupo del proveedor, la PC puede revisar con Codex. La selección y las opiniones independientes siguen con Claude.";
-      };
-      reviewer.onchange = explain;
-      explain();
       const used = usage?.total ?? 0;
       const totals = projects.reduce(
         (s, p) => ({
@@ -5269,13 +5327,9 @@ function projectControls(initialRepo) {
       );
       section(
         "loops",
-        "Revisión de Loops",
-        div(
-          "project-fields",
-          field("Revisor de PRs", reviewer),
-          field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
-        ),
-        detail,
+        "Proveedores de Loops",
+        ...providerFields(routine, () => {}),
+        field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
         div(
           "routine-usage",
           el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
@@ -5304,7 +5358,7 @@ function projectControls(initialRepo) {
     } else
       section(
         "loops",
-        "Revisión de Loops",
+        "Proveedores de Loops",
         note(
           "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
         ),
@@ -5822,7 +5876,7 @@ function notice(message, bad = false, action = null) {
 }
 function workerFeedback(result, fallback = "") {
   const messages = {
-    reviewers: "Revisor de Loops guardado en todos los proyectos compatibles.",
+    reviewers: "Proveedores de Loops guardados en todos los proyectos compatibles.",
     project: "Configuración del proyecto guardada. Se aplica a los próximos pedidos.",
     save:
       "Configuración guardada. " +
@@ -5856,6 +5910,8 @@ function releaseFeedback(result) {
 }
 function recoverFeedback(result, fallback = "") {
   const messages = {
+    "late-result": "Llegó un resultado. Se verificará la sesión original.",
+    "timeout-queued": "Reintento en cola. Se comprobará la sesión original antes de iniciar otra.",
     requeued:
       "Lote reencolado. El worker lo revisará sobre develop actualizado en el próximo ciclo.",
     paused: "El proyecto está en pausa. Reanudalo antes de reintentar el lote.",
@@ -5875,7 +5931,10 @@ function recoverFeedback(result, fallback = "") {
     error: "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.",
   };
   if (Object.hasOwn(messages, result)) {
-    return { message: messages[result], bad: result !== "requeued" };
+    return {
+      message: messages[result],
+      bad: !["requeued", "timeout-queued", "late-result"].includes(result),
+    };
   }
   return fallback ? { message: fallback, bad: true } : null;
 }

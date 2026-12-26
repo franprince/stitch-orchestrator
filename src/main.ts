@@ -3,9 +3,10 @@ import { inspectConcurrency } from "./batch-limits";
 import { parsePositiveInt, runBatchReviewCycle } from "./batch-review";
 import { mapWithConcurrency } from "./concurrency";
 import { github, githubCli } from "./github";
-import { collect, Queue, type Repo, targets } from "./queue";
+import { Queue, type Repo, targets } from "./queue";
 import { reviewCredentials } from "./review-model";
 import { dispatch } from "./routine";
+import { createSyncer, parseSyncConcurrency } from "./sync";
 
 const pollMs = 900000;
 
@@ -28,6 +29,7 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
   const env = deps.env ?? process.env;
   const maxConcurrent = parsePositiveInt(env.REVIEW_CONCURRENCY, inspectConcurrency);
   const timeoutMs = parsePositiveInt(env.GITHUB_TIMEOUT_MS, 30000);
+  const syncConcurrency = parseSyncConcurrency(env.SYNC_CONCURRENCY);
   let q = deps.q;
   if (!q) {
     const dir = env.DATA_DIR || "./data";
@@ -42,24 +44,27 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
   const dispatchReview = deps.dispatchReview ?? dispatch;
   const serve = deps.serve ?? ((opts) => Bun.serve(opts));
   const schedule = deps.schedule ?? ((fn, ms) => setTimeout(fn, ms));
+  const syncer = createSyncer(q, {
+    concurrency: syncConcurrency,
+    client: (r) =>
+      env.GITHUB_TOKEN
+        ? github(r, { timeoutMs, token: env.GITHUB_TOKEN })
+        : githubCli(r, timeoutMs),
+    onSync: (r, count) => console.log(r, count),
+    onError: (r, e) => console.error(r, String(e)),
+  });
 
   async function sync(r: Repo) {
     if (deps.syncRepo) {
       await deps.syncRepo(r, q!, timeoutMs);
       return;
     }
-    const api = env.GITHUB_TOKEN
-      ? github(r, { timeoutMs, token: env.GITHUB_TOKEN })
-      : githubCli(r, timeoutMs);
-    const rows = await collect(r, (page) =>
-      api("pulls?state=open&base=" + targets[r] + "&per_page=100&page=" + page),
-    );
-    q!.replace(r, rows);
-    console.log(r, rows.length);
+    await syncer.sync(r);
   }
   async function refresh() {
+    if (!deps.syncRepo) return (await syncer.refresh(repos)).ok;
     let ok = true;
-    await mapWithConcurrency(repos, Math.max(1, repos.length), async (r) => {
+    await mapWithConcurrency(repos, syncConcurrency, async (r) => {
       try {
         await sync(r);
       } catch (e) {

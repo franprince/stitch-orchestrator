@@ -56,6 +56,7 @@ type Context = {
   rows: Row[];
   history: Batch[];
   current: () => boolean;
+  signal?: AbortSignal;
 };
 
 const unknown = "Envío sin confirmar. Esperando a Stitch.";
@@ -87,11 +88,17 @@ export class LoopCycle {
   private config;
   private recent = new Map<string, number>();
   private pending = new Map<string, Map<string, string>>();
-  private holds = new Map<string, { sha: string; reason: string }>();
+  private requested = new Map<string, string>();
+  recheck(repo: string, num: number, sha: string) {
+    this.requested.set(repo + "/" + num, sha);
+  }
+  private holds = new Map<string, { sha: string; reason: string; progress?: boolean }>();
   private approvals;
   held(repo: string, id: string, sha: string) {
     const entry = this.holds.get(repo + "/" + id);
-    return entry?.sha === sha ? entry.reason : undefined;
+    return entry?.sha === sha
+      ? { reason: entry.reason, ...(entry.progress && { progress: true }) }
+      : undefined;
   }
   codexState(repo: string, pr: number, sha: string) {
     return this.effects.codexState(repo, pr, sha);
@@ -166,7 +173,7 @@ export class LoopCycle {
   }
 
   async advance(ctx: Context) {
-    const { board, repo, current, tasks, history } = ctx;
+    const { board, repo, current, tasks, history, signal } = ctx;
     const rows = new Map(classify(ctx.rows, history).map((r) => [r.num, r]));
     const reserved = reservations(history, repo);
     const active = new Set(board.activeInsights?.map((i) => i.id));
@@ -225,10 +232,17 @@ export class LoopCycle {
     // Give a verified PC response a chance before it expires. inspect()
     // still checks the live base, approval and jobs before any merge.
     const ready = freshChecks(this.db, repo);
-    const priority = (t: LoopTask) =>
-      t.pr && ready.has(t.pr) && ready.get(t.pr) === rows.get(t.pr)?.sha
-        ? 2
-        : Number(pending.has(t.id));
+    const priority = (t: LoopTask) => {
+      const sha = t.pr && rows.get(t.pr)?.sha;
+      if (t.pr && sha) {
+        if (this.requested.get(repo + "/" + t.pr) === sha) return 4;
+        if (ready.get(t.pr) === sha) return 3;
+        // The completion request is already acknowledged. Revisit the
+        // changed task once before the PC check expires.
+        if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
+      }
+      return Number(pending.has(t.id));
+    };
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;
     let direct = false;
@@ -236,7 +250,7 @@ export class LoopCycle {
     // Renew stale approvals at the pace of integration. New evidence and
     // collection of existing sessions still have all the parallel slots.
     let refreshAvailable = !history.some((b) => {
-      if (b.repo !== repo) return false;
+      if (b.repo !== repo || b.timeoutRetry) return false;
       if (b.state !== "retryQueued")
         return ["awaiting", "checking", "merging", "closing", "requeued"].includes(b.state);
       // An original retry awaiting Loop admission leaves the project free
@@ -385,7 +399,7 @@ export class LoopCycle {
         // A queued CI reconstruction still needs current Loop admission.
         // The existing attempt retains exclusive control of writes.
         const retry =
-          batch?.state === "retryQueued" &&
+          (batch?.state === "retryQueued" || (batch?.state === "requeued" && batch.timeoutRetry)) &&
           row?.state === "OPEN" &&
           t.state === "COMPLETED" &&
           this.config.batches.includes(repo) &&
@@ -525,6 +539,8 @@ export class LoopCycle {
           waiting(t, "En cola de revisión.");
           continue;
         }
+        if (row && this.requested.get(repo + "/" + row.num) === row.sha)
+          this.requested.delete(repo + "/" + row.num);
         if (remote) reviewed++;
         else direct = true;
         // While Claude is running, a single ref read suffices. Once a
@@ -559,13 +575,20 @@ export class LoopCycle {
               row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
             claimRefresh,
             admissionOnly: retry
-              ? { base: retry.base_sha }
+              ? { base: retry.timeoutRetry ? undefined : retry.base_sha }
               : queuedRecovery || stranded
                 ? {}
                 : undefined,
+            signal,
           },
         );
-        if (!eligible()) return;
+        if (!eligible()) {
+          if (signal?.aborted) {
+            if (lastVisit === undefined) this.recent.delete(visit);
+            else this.recent.set(visit, lastVisit);
+          }
+          return;
+        }
         if (result.action === "merged" || (result.action === "handoff" && pending.has(t.id)))
           refreshAvailable = false;
         const reviewKey = repo + "/" + t.id;
@@ -573,7 +596,11 @@ export class LoopCycle {
         pending.delete(t.id);
         if (result.pending && row) pending.set(t.id, row.sha);
         else if (!result.queued && row && result.action === "hold" && subscription)
-          this.holds.set(reviewKey, { sha: row.sha, reason: result.note });
+          this.holds.set(reviewKey, {
+            sha: row.sha,
+            reason: result.note,
+            progress: result.progress,
+          });
         if (result.action === "handoff" && row && result.base) {
           if (
             stranded &&
@@ -655,12 +682,22 @@ export class LoopCycle {
                 ? "Se solicitó una corrección con control de regresión."
                 : "Corrección solicitada. Esperando otro commit.",
           );
-          if (row) this.holds.set(reviewKey, { sha: row.sha, reason: note });
+          if (row)
+            this.holds.set(reviewKey, {
+              sha: row.sha,
+              reason: note,
+              progress: result.action === "resume" && receipt.state === "sent",
+            });
           waiting(t, note);
         } else if (result.action === "obsolete") {
           waiting(t, await this.retire(ctx, t, verified));
         } else waiting(t, result.note);
       } catch {
+        if (signal?.aborted) {
+          if (lastVisit === undefined) this.recent.delete(visit);
+          else this.recent.set(visit, lastVisit);
+          return;
+        }
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
       }
     }
@@ -730,6 +767,7 @@ export class LoopCycle {
           toRegenerate.push(g);
         }
       } catch {
+        if (signal?.aborted) return;
         g.progress = goalError;
         g.progressTone = "error";
       }
@@ -751,6 +789,7 @@ export class LoopCycle {
             goal.progress = note;
             goal.progressTone = note === refused ? "error" : "info";
           } catch {
+            if (signal?.aborted) return;
             goal.progress = goalError;
             goal.progressTone = "error";
           }
@@ -1007,6 +1046,7 @@ export class LoopCycle {
           }
           return { goal: g, subject, generation, evidence, streak, attempts };
         } catch {
+          if (ctx.signal?.aborted) return undefined;
           g.progress = goalError;
           g.progressTone = "error";
           return undefined;
@@ -1029,6 +1069,7 @@ export class LoopCycle {
     try {
       next = await this.api.read(repo);
     } catch {
+      if (ctx.signal?.aborted) return;
       for (const c of candidates) {
         c.goal.progress = goalError;
         c.goal.progressTone = "error";
@@ -1099,6 +1140,7 @@ export class LoopCycle {
           g.progress = deliveryNote(receipt.state, "Nuevo análisis solicitado.");
           g.progressTone = receipt.state === "refused" ? "error" : "info";
         } catch {
+          if (ctx.signal?.aborted) return;
           g.progress = goalError;
           g.progressTone = "error";
         }
