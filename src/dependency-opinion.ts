@@ -1,14 +1,16 @@
 import type { Database } from "bun:sqlite";
-import { randomBytes } from "node:crypto";
 import { routineResult } from "./cloud-review";
 import type { diagnosis } from "./dependency-diagnosis";
 import { type Dependency, type Failure, offer, subject } from "./dependency-review";
-import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
 import { fingerprint, type LoopEffects } from "./loop-effects";
-import { routineCredentials, routineVote, selectionReady } from "./loop-routine";
-import { fullName } from "./queue";
-import { fireRoutine } from "./routine";
+import {
+  confirmRoutine,
+  routineCredentials,
+  routineVote,
+  selectionReady,
+  triggerRoutine,
+} from "./loop-routine";
 
 type Context = Awaited<ReturnType<typeof diagnosis>>["context"];
 type Vote = ReturnType<typeof routineVote>;
@@ -80,6 +82,7 @@ async function secondOpinion(
   const key = subject(x);
   const kind = "routine-dependency";
   const digest = fingerprint(mode, revision);
+  const receiptKey = { repo, kind, subject: key, revision: digest };
   const prior = effects.receipt(repo, kind, key, digest);
   let receipt = prior;
   if (!prior || prior.state === "retry") {
@@ -88,47 +91,19 @@ async function secondOpinion(
     if (prior && prior.attempts >= 3) return "unresolved";
     const context = await ci?.context();
     if (!(await fresh())) return "unresolved";
-    const sent = await effects.once(
-      repo,
-      kind,
-      key,
-      digest,
-      async () => {
-        const id = randomBytes(16).toString("hex");
-        const payload = JSON.stringify({
-          mode,
-          id,
-          repository: fullName(repo),
-          pr,
-          head_sha: head,
-          base: "develop",
-          base_sha: base,
-          branch: "claude/review-" + id,
-          context,
-        });
-        if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
-        const started = Date.now();
-        const session = await fireRoutine(
-          effects.budget,
-          config.id,
-          config.token,
-          payload,
-          request,
-        );
-        if (!session) throw Error("Unknown session");
-        return JSON.stringify({
-          id,
-          started,
-          session,
-          pr,
-          sha: head,
-          base,
-          paths: context ? (context.fix ? [context.fix.path] : []) : paths,
-          canClose: context ? context.canClose : true,
-        });
+    const { receipt: sent } = await triggerRoutine(effects, {
+      key: receiptKey,
+      config,
+      request,
+      payload: { mode, pr, head_sha: head, base_sha: base, context },
+      meta: {
+        pr,
+        sha: head,
+        base,
+        paths: context ? (context.fix ? [context.fix.path] : []) : paths,
+        canClose: context ? context.canClose : true,
       },
-      { trigger: config.id },
-    );
+    });
     if (sent.state === "deferred" || sent.state === "retry") return "pending";
     receipt = sent;
   }
@@ -137,14 +112,7 @@ async function secondOpinion(
   if (task.vote) return task.vote;
   if (task.empty) return "unresolved";
   if (Date.now() - task.started >= timeout) {
-    effects.confirm(
-      repo,
-      kind,
-      key,
-      digest,
-      receipt.result,
-      JSON.stringify({ ...task, empty: true }),
-    );
+    confirmRoutine(effects, receiptKey, receipt.result, { empty: true });
     return "unresolved";
   }
   const reply = await routineResult(api, { base_sha: task.base }, { pr, head_sha: task.sha }, task);
@@ -156,16 +124,7 @@ async function secondOpinion(
   } catch {
     // An invalid correlated answer is terminal. Do not accept a rewritten ref.
   }
-  if (
-    !effects.confirm(
-      repo,
-      kind,
-      key,
-      digest,
-      receipt.result,
-      JSON.stringify({ ...task, ...(vote ? { vote } : { empty: true }) }),
-    )
-  )
+  if (!confirmRoutine(effects, receiptKey, receipt.result, vote ? { vote } : { empty: true }))
     return "pending";
   return vote ?? "unresolved";
 }
