@@ -13,7 +13,7 @@ import {
 } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import { freshChecks } from "./loop-checks";
-import { delay, fingerprint, LoopEffects, reviewSlots } from "./loop-effects";
+import { delay, fingerprint, LoopEffects, nextRetryAt, reviewSlots } from "./loop-effects";
 import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { selectionReady, usesReviewRoutine } from "./loop-routine";
@@ -59,6 +59,9 @@ type Context = {
 };
 
 const unknown = "Envío sin confirmar. Esperando a Stitch.";
+const refused = "Stitch rechazó la solicitud.";
+const deliveryNote = (state: string, sent: string) =>
+  state === "sent" ? sent : state === "refused" ? refused : unknown;
 const syncing = "Esperando la sincronización con Stitch.";
 const credits = "Cupo de modelos agotado.";
 const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
@@ -90,10 +93,10 @@ export class LoopCycle {
   private budget;
   private api;
   private config;
-  private approved = new Map<string, { base: string; at: number; task: string }>();
   private recent = new Map<string, number>();
   private pending = new Map<string, Map<string, string>>();
   private holds = new Map<string, { sha: string; reason: string }>();
+  private approvals;
   held(repo: string, id: string, sha: string) {
     const entry = this.holds.get(repo + "/" + id);
     return entry?.sha === sha ? entry.reason : undefined;
@@ -110,8 +113,16 @@ export class LoopCycle {
     config: CycleConfig,
   ) {
     db.run(
-      "CREATE TABLE IF NOT EXISTS loop_streaks(subject TEXT PRIMARY KEY,evidence TEXT NOT NULL,attempts INTEGER NOT NULL, execution TEXT NOT NULL)",
+      `CREATE TABLE IF NOT EXISTS loop_streaks(subject TEXT PRIMARY KEY,evidence TEXT NOT NULL,attempts INTEGER NOT NULL, execution TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS loop_approvals(key TEXT PRIMARY KEY,base TEXT NOT NULL,task TEXT NOT NULL,at INTEGER NOT NULL);`,
     );
+    this.approvals = {
+      read: db.query<{ base: string; task: string; at: number }, [string]>(
+        "SELECT base,task,at FROM loop_approvals WHERE key=?",
+      ),
+      save: db.query("INSERT OR REPLACE INTO loop_approvals(key,base,task,at) VALUES(?,?,?,?)"),
+      clear: db.query("DELETE FROM loop_approvals WHERE key=?"),
+    };
     this.streak = {
       read: db.query<{ evidence: string; attempts: number; execution: string }, [string]>(
         "SELECT evidence,attempts,execution FROM loop_streaks WHERE subject=?",
@@ -141,8 +152,18 @@ export class LoopCycle {
       t.insights.map((id) => [id, board.etags?.get(id)]),
     );
   }
+  private getApproved(key: string) {
+    return this.approvals.read.get(key);
+  }
+  private setApproved(key: string, value: { base: string; task: string; at: number }) {
+    this.approvals.save.run(key, value.base, value.task, value.at);
+  }
+  private deleteApproved(key: string) {
+    this.approvals.clear.run(key);
+  }
   admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
-    const value = this.approved.get(repo + "/" + num + "/" + sha);
+    const key = repo + "/" + num + "/" + sha;
+    const value = this.getApproved(key);
     if (!value || Date.now() - value.at >= 900000 || (base && base !== value.base)) return false;
     const matches = board.tasks.filter((t) => t.pr === num);
     return (
@@ -254,7 +275,7 @@ export class LoopCycle {
       return true;
     };
     const holdReview = (t: LoopTask, row: Row, reason: string) => {
-      this.approved.delete(repo + "/" + row.num + "/" + row.sha);
+      this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
       this.holds.set(repo + "/" + t.id, { sha: row.sha, reason });
       pending.delete(t.id);
       waiting(t, reason);
@@ -277,13 +298,17 @@ export class LoopCycle {
         waiting(t, "Falta confirmar el PR a develop.");
         continue;
       }
-      if (
-        !terminal.has(t.state) &&
-        stopped(t) &&
-        this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state !== "retry"
-      ) {
-        waiting(t, "Detención solicitada sin confirmar. Se conserva el turno.");
-        continue;
+      if (!terminal.has(t.state) && stopped(t)) {
+        const stopState = this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state;
+        if (stopState !== "retry") {
+          waiting(
+            t,
+            stopState === "refused"
+              ? refused
+              : "Detención solicitada sin confirmar. Se conserva el turno.",
+          );
+          continue;
+        }
       }
       const subject = board.workspace + "/" + t.id;
       const stalled =
@@ -524,7 +549,7 @@ export class LoopCycle {
           }
           if (!eligible()) return;
         }
-        if (row) this.approved.delete(repo + "/" + row.num + "/" + row.sha);
+        if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
         const result = await this.review.inspect(
           repo,
@@ -570,7 +595,7 @@ export class LoopCycle {
             waiting(t, syncing);
             continue;
           }
-          this.approved.set(repo + "/" + row.num + "/" + row.sha, {
+          this.setApproved(repo + "/" + row.num + "/" + row.sha, {
             base: result.base,
             task: this.association(board, t),
             at: Date.now(),
@@ -591,7 +616,7 @@ export class LoopCycle {
           holdReview(
             t,
             row,
-            receipt.state === "sent" ? "Aclaración enviada. Esperando otro commit." : unknown,
+            deliveryNote(receipt.state, "Aclaración enviada. Esperando otro commit."),
           );
           continue;
         }
@@ -630,14 +655,14 @@ export class LoopCycle {
               );
             },
           );
-          const note =
-            receipt.state !== "sent"
-              ? unknown
-              : result.action === "resume"
-                ? "Se pidió a Stitch que confirme la finalización tras verificar el CI."
-                : result.regression
-                  ? "Se solicitó una corrección con control de regresión."
-                  : "Corrección solicitada. Esperando otro commit.";
+          const note = deliveryNote(
+            receipt.state,
+            result.action === "resume"
+              ? "Se pidió a Stitch que confirme la finalización tras verificar el CI."
+              : result.regression
+                ? "Se solicitó una corrección con control de regresión."
+                : "Corrección solicitada. Esperando otro commit.",
+          );
           if (row) this.holds.set(reviewKey, { sha: row.sha, reason: note });
           waiting(t, note);
         } else if (result.action === "obsolete") {
@@ -678,6 +703,7 @@ export class LoopCycle {
           );
         } else if (!noWork(board, g.id)) {
           let progress = "Evaluando sugerencias.";
+          let progressTone: NonNullable<Goal["progressTone"]> = "info";
           const issue = issues.find((i) => {
             const prior = this.effects.receipt(
               repo,
@@ -686,14 +712,25 @@ export class LoopCycle {
               board.etags?.get(i.id) ?? "",
             );
             if (!prior) return true;
-            if (prior.state === "unknown") progress = unknown;
-            else if (progress !== unknown) progress = "Esperando soluciones de Stitch.";
-            return prior.state === "retry" && Date.now() >= prior.created + delay(prior.attempts);
+            if (prior.state === "refused") {
+              if (progress !== unknown) {
+                progress = refused;
+                progressTone = "error";
+              }
+              return false;
+            }
+            if (prior.state === "unknown") {
+              progress = unknown;
+              progressTone = "info";
+            } else if (progress !== unknown && progress !== refused) {
+              progress = "Esperando soluciones de Stitch.";
+            }
+            return prior.state === "retry" && Date.now() >= nextRetryAt(prior);
           });
           if (issue) {
             toAssess.push({ goal: g, issue: issue.id });
           } else {
-            setGoalProgress(g, progress);
+            setGoalProgress(g, progress, progressTone);
           }
         } else {
           toRegenerate.push(g);
@@ -715,7 +752,8 @@ export class LoopCycle {
         async ({ goal, issue }) => {
           if (!current()) return;
           try {
-            setGoalProgress(goal, await this.assess(ctx, goal, issue, workspaceOk));
+            const note = await this.assess(ctx, goal, issue, workspaceOk);
+            setGoalProgress(goal, note, note === refused ? "error" : "info");
           } catch {
             setGoalProgress(goal, goalError, "error");
           }
@@ -745,7 +783,7 @@ export class LoopCycle {
     const key = board.workspace + "/" + t.id;
     const sent = "Se pidió una actualización en la tarea original.";
     const prior = this.effects.latest(repo, "progress", key);
-    if (prior && prior.state !== "retry") return prior.state === "sent" ? sent : unknown;
+    if (prior && prior.state !== "retry") return deliveryNote(prior.state, sent);
     if (
       board.tasks.some(
         (other) =>
@@ -770,20 +808,27 @@ export class LoopCycle {
         "Actualizá el estado de esta tarea. Si sigue pendiente y es seguro, retomá únicamente el trabajo original en la misma rama. Si ya existe un PR, vinculalo. Indicá cualquier bloqueo. No dupliques tareas ni PRs, no omitas controles ni integres cambios.",
       ),
     );
-    return receipt.state === "sent" ? sent : unknown;
+    return deliveryNote(receipt.state, sent);
   }
 
   private async stop({ repo, board }: Context, t: LoopTask, verified: () => Promise<boolean>) {
     if (!(await verified())) return syncing;
-    await this.effects.once(repo, "stop", board.workspace + "/" + t.id, "stop", () =>
-      this.api.message(
-        repo,
-        board,
-        t.id,
-        "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
-      ),
+    const receipt = await this.effects.once(
+      repo,
+      "stop",
+      board.workspace + "/" + t.id,
+      "stop",
+      () =>
+        this.api.message(
+          repo,
+          board,
+          t.id,
+          "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
+        ),
     );
-    return "Detención solicitada sin confirmar. Se conserva el turno.";
+    return receipt.state === "refused"
+      ? refused
+      : "Detención solicitada sin confirmar. Se conserva el turno.";
   }
 
   private retire(ctx: Context, t: LoopTask, verified: () => Promise<boolean>) {
@@ -831,7 +876,7 @@ export class LoopCycle {
         "archive",
         () => this.api.archiveTask(repo, board, t.id),
       );
-      if (result.state !== "sent") return unknown;
+      if (result.state !== "sent") return result.state === "refused" ? refused : unknown;
       etags = await Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key)));
     }
     // Never resolve a shared issue based on one of several owners.
@@ -854,7 +899,7 @@ export class LoopCycle {
               )
             : this.api.dismiss(repo, board, key, "Trabajo descartado sin integrar."),
       );
-      if (receipt.state !== "sent") return unknown;
+      if (receipt.state !== "sent") return receipt.state === "refused" ? refused : unknown;
     }
 
     return syncing;
@@ -885,7 +930,7 @@ export class LoopCycle {
     const receipt = await this.effects.once(repo, "assess", board.workspace + "/" + key, etag, () =>
       this.api.assess(repo, board, key),
     );
-    return receipt.state === "sent" ? "Esperando soluciones de Stitch." : unknown;
+    return deliveryNote(receipt.state, "Esperando soluciones de Stitch.");
   }
 
   private async regenerateGoals(ctx: Context, goals: Goal[]) {
@@ -919,6 +964,10 @@ export class LoopCycle {
           const activeReceipt = generation
             ? this.effects.receipt(repo, "generate", subject, generation.executionId)
             : prior;
+          if (activeReceipt?.state === "refused") {
+            setGoalProgress(g, refused, "error");
+            return undefined;
+          }
           if (activeReceipt?.state === "unknown") {
             setGoalProgress(g, unknown);
             return undefined;
@@ -1025,7 +1074,11 @@ export class LoopCycle {
           );
           if (receipt.state === "sent" && receipt.result && streak?.execution !== receipt.result)
             this.streak.save.run(subject, evidence, attempts + 1, receipt.result);
-          setGoalProgress(g, receipt.state === "sent" ? "Nuevo análisis solicitado." : unknown);
+          setGoalProgress(
+            g,
+            deliveryNote(receipt.state, "Nuevo análisis solicitado."),
+            receipt.state === "refused" ? "error" : "info",
+          );
         } catch {
           setGoalProgress(g, goalError, "error");
         }

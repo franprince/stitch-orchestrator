@@ -215,7 +215,9 @@ export class LoopReview {
       return hold(
         resume.state === "sent"
           ? "Esperando que Stitch confirme la finalización de la tarea."
-          : "Pedido de finalización sin confirmar.",
+          : resume.state === "refused"
+            ? "Stitch rechazó la solicitud."
+            : "Pedido de finalización sin confirmar.",
       );
     const requirement =
       requested &&
@@ -266,14 +268,18 @@ export class LoopReview {
         return hold(
           prior.state === "sent"
             ? "Aclaración enviada. Esperando otro commit."
-            : "Aclaración sin confirmar.",
+            : prior.state === "refused"
+              ? "Stitch rechazó la solicitud."
+              : "Aclaración sin confirmar.",
         );
     }
     if (!inactive && requested && requested.state !== "retry" && !revisit && !clarify)
       return hold(
         requested.state === "sent"
           ? "Corrección solicitada. Esperando otro commit."
-          : "Corrección sin confirmar. Esperando otro commit.",
+          : requested.state === "refused"
+            ? "Stitch rechazó la solicitud."
+            : "Corrección sin confirmar. Esperando otro commit.",
       );
     const api = (this.config.client ?? loopPullAPI)(repo, num, sha);
     const path = "pulls/" + num;
