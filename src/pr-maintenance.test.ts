@@ -279,7 +279,10 @@ test("only tracked integrations get a read-only dashboard row and a reason when 
   expect(row?.reviewAction).toBeUndefined();
   expect(row?.resolution).toBeUndefined();
   expect(row?.conflictFix).toBeUndefined();
-  expect(panel.snapshot("test").rows.map((r) => r.num)).toEqual([3]);
+  expect(panel.snapshot("test").rows).toEqual([]);
+  expect(panel.listPRs(new URLSearchParams("state=integration")).items.map((r) => r.num)).toEqual([
+    3,
+  ]);
   expect(panel.metrics.openPullRows(repo)).toEqual([]);
   expect(worker.q.list().map((r) => r.num)).toEqual([7]);
   s.sources[0].state = "closed";
