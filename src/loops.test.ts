@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -4181,6 +4181,22 @@ test("StitchLoops.check verifies workspace before querying assessment, insights,
   };
   await expect(client.check(repo, board, item)).rejects.toThrow(WrongProject);
   expect(requestedPaths).toEqual([ws]);
+
+  // Invalid workspace ID must delegate to workspaceBranch (no duplicate pre-check in check())
+  // and reject with WrongProject without issuing any network requests.
+  requestedPaths = [];
+  workspaceOverride = undefined;
+  const branchSpy = spyOn(client, "workspaceBranch");
+  try {
+    await expect(client.check(repo, { ...board, workspace: "../bad" }, item)).rejects.toThrow(
+      WrongProject,
+    );
+    expect(branchSpy).toHaveBeenCalledTimes(1);
+    expect(branchSpy).toHaveBeenCalledWith(repo, "../bad");
+    expect(requestedPaths).toEqual([]);
+  } finally {
+    branchSpy.mockRestore();
+  }
 });
 
 test("Loops.automate verifies multiple options and goals concurrently in a single wave across ask, dismiss, and start", async () => {

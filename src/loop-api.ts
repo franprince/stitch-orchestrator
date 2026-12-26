@@ -575,7 +575,6 @@ export class StitchLoops implements LoopAPI {
   }
 
   async check(repo: string, board: Board, item: Solution) {
-    if (!valid(board.workspace)) throw new WrongProject();
     const base = "workspaces/" + board.workspace;
     await this.verify(repo, board.workspace);
     const filter = item.insights.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
