@@ -1,4 +1,5 @@
 import { apiQuotas } from "./api-quotas";
+import { prRunsPath } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import { jobLog } from "./dependency-log";
 import { reviewable } from "./eligibility";
@@ -435,7 +436,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
   const sharedRead = pullRead(pr);
   const reads = new Set([
     "actions/workflows?per_page=100",
-    "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
+    prRunsPath(sha),
     "commits/" + sha + "/check-runs?per_page=100",
     "commits/" + sha + "/statuses?per_page=100",
   ]);

@@ -1,4 +1,5 @@
 import {
+  attemptJobsPath,
   checks,
   inferredCI,
   matchesRunPR,
@@ -155,9 +156,7 @@ export async function dependencyCI(
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
     let result: any;
     if (store && r.conclusion === "failure") {
-      result = await api(
-        "actions/runs/" + r.id + "/attempts/" + r.run_attempt + "/jobs?per_page=100",
-      );
+      result = await api(attemptJobsPath(r.id, r.run_attempt));
       const pc = result
         ? await unstarted(api, repo, head, r, required.get(r.path), result)
         : undefined;
