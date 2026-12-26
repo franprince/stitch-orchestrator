@@ -724,24 +724,23 @@ export class Releases {
       if (this.controls.stopped(x.repo)) return;
       const body = this.formatReleaseNotes(x, notes);
       // Do not publish a description for a branch that moved during collection.
-      // Another release may have opened while this process was stopped.
-      const [mainBranchResult, devBranchResult, releaseRefResult, othersResult] =
-        await runWithConcurrency(this.concurrency, [
-          () => settle(() => api("branches/main")),
-          () => settle(() => api("branches/develop")),
-          () => settle(() => api("branches/" + branch)),
-          () => settle(() => openReleases(api, x.repo)),
-        ]);
       if (
-        unwrap(mainBranchResult).commit.sha !== main ||
-        unwrap(devBranchResult).commit.sha !== dev ||
-        unwrap(releaseRefResult).commit.sha !== x.sha
+        await branchesMoved(
+          api,
+          [
+            ["main", main],
+            ["develop", dev],
+            [branch, x.sha],
+          ],
+          this.concurrency,
+        )
       )
         return this.save(x, "blocked", "Branches moved while preparing notes", {
           code: "branches_moved_preparing_notes",
         });
       if (this.controls.stopped(x.repo)) return;
-      const others = unwrap(othersResult);
+      // Another release may have opened while this process was stopped.
+      const others = await openReleases(api, x.repo);
       if (others.length) {
         x.blocker = others[0].number;
         return this.stop(x, "open_release");

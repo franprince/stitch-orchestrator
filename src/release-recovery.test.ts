@@ -988,3 +988,31 @@ test("checking->merging revalidates final candidate PR after the branch verifica
   expect(s.writes).not.toContain("pulls/353/merge");
   expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "candidate_changed" } });
 });
+
+test("creating checks openReleases after the pre-PR branch verification wave", async () => {
+  const s = fixture();
+  let otherOpened = false;
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (path === "branches/release/original") {
+      await Bun.sleep(10);
+      otherOpened = true;
+    }
+    if (path.startsWith("pulls?") && otherOpened) {
+      return [
+        {
+          ...s.pr,
+          number: 999,
+          head: { ref: "release/other", sha: dev, repo: owner },
+        },
+      ];
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start));
+  expect(s.writes).not.toContain("pulls");
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    blocker: 999,
+    reason: { code: "open_release" },
+  });
+});

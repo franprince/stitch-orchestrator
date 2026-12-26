@@ -1431,7 +1431,7 @@ test("parallel verification waves run independent reads concurrently within conf
   const queued = new Releases(new Queue().db, () => queuedTracker.api, 4);
   queued.enqueue(repo, "parallel-queued", date);
   await queued.tick([repo], date);
-  expect(queuedTracker.maxConcurrency()).toBe(4);
+  expect(queuedTracker.maxConcurrency()).toBe(3);
   expect(queued.list()[0].state).toBe("checking");
 
   // 3. monitor() for nihongo-renshuu fetches actions/runs + commits/main and status + deployments concurrently
