@@ -57,6 +57,7 @@ type DisplayTask = LoopTask & {
   prStatus?: LoopPRStatus;
 };
 type Snapshot = { board: Board; at: number; error?: string };
+const verifyConcurrency = 4;
 
 // The overview needs counts, never the workspace, task text or advisor inventory.
 function loopProgress({ board, at, error }: Snapshot, active: number, pending: number) {
@@ -1422,28 +1423,23 @@ export class Loops {
       const verifyGoals = async () => {
         const google = this.automation?.cycle?.google;
         if (!google) return current();
-        for (const id of new Set(initial.options.flatMap((o) => o.goals))) {
-          if (!current()) return false;
+        const goalIds = [...new Set(initial.options.flatMap((o) => o.goals))];
+        return this.verifyEach(goalIds, current, async (id) => {
           const g = await google.readGoal(repo, board, id);
-          if (
-            !current() ||
-            !accepting(g) ||
-            board.goals.find((i) => i.id === id)?.updated !== g.updated
-          )
-            return false;
-        }
-        return current();
-      };
-      const verifyOptions = async (options: Plan["options"]) => {
-        for (const option of options)
-          if (!current() || !(await this.api.check(repo, board, option))) return false;
-        return current();
+          return accepting(g) && board.goals.find((i) => i.id === id)?.updated === g.updated;
+        });
       };
       let plan = initial;
       if (plan.action === "ask") {
         if (!poll) {
           try {
-            if (!(await verifyOptions(plan.options)) || !(await verifyGoals())) continue;
+            if (
+              !(await this.verifyParallel([
+                this.verifyOptions(repo, board, plan.options, current),
+                verifyGoals(),
+              ]))
+            )
+              continue;
           } catch (err) {
             if (recordStitchLimit(this.db, err)) return;
             if (this.boards.get(repo) === snapshot)
@@ -1459,16 +1455,23 @@ export class Loops {
         plan = this.decisions!.plan(repo, board, tasks, plan.options);
       }
       try {
-        if (plan.action === "wait" || plan.action === "ask" || !(await verifyGoals())) continue;
+        if (plan.action === "wait" || plan.action === "ask") continue;
         if (plan.action === "discard") {
-          await this.dismiss(repo, board, plan, current);
+          await this.dismiss(repo, board, plan, current, verifyGoals);
           continue;
         }
         if (plan.action !== "start" || active >= snap.limit) continue;
         // Recheck all alternatives for a delayed decision. A rejected or
         // superseded alternative changes the question Claude answered.
         const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
-        if (!(await verifyOptions(options)) || !current()) continue;
+        if (
+          !(await this.verifyParallel([
+            verifyGoals(),
+            this.verifyOptions(repo, board, options, current),
+          ])) ||
+          !current()
+        )
+          continue;
         const { advice: _, ...item } = plan.item;
         // Automatic work never becomes a pending manual order. Reserve only
         // after rechecking the policy, capacity and current solution.
@@ -1493,12 +1496,90 @@ export class Loops {
     }
   }
 
-  private async dismiss(repo: string, board: Board, plan: Plan, current: () => boolean) {
+  private async verifyEach<T>(
+    items: readonly T[],
+    current: () => boolean,
+    check: (item: T) => Promise<boolean>,
+  ) {
+    if (!current()) return false;
+    let ok = true;
+    let hasError = false;
+    let firstError: unknown;
+    let limitError: unknown;
+    await mapWithConcurrency(
+      items,
+      verifyConcurrency,
+      async (item) => {
+        if (!ok || hasError || !current()) {
+          ok = false;
+          return;
+        }
+        try {
+          if (!(await check(item)) || !current()) ok = false;
+        } catch (err) {
+          if (recordStitchLimit(this.db, err)) limitError ??= err;
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
+      },
+      () => {
+        if (hasError || !current()) ok = false;
+        return !ok || hasError;
+      },
+    );
+    if (limitError !== undefined) throw limitError;
+    if (hasError) throw firstError;
+    return ok && current();
+  }
+
+  private async verifyParallel(checks: readonly Promise<boolean>[]) {
+    const results = await Promise.allSettled(checks);
+    let limitError: unknown;
+    let firstError: unknown;
+    let hasError = false;
+    for (const res of results) {
+      if (res.status !== "rejected") continue;
+      if (recordStitchLimit(this.db, res.reason)) limitError ??= res.reason;
+      if (!hasError) {
+        hasError = true;
+        firstError = res.reason;
+      }
+    }
+    if (limitError !== undefined) throw limitError;
+    if (hasError) throw firstError;
+    return results.every((res) => res.status === "fulfilled" && res.value);
+  }
+
+  private verifyOptions(
+    repo: string,
+    board: Board,
+    options: Plan["options"],
+    current: () => boolean,
+  ) {
+    return this.verifyEach(options, current, (option) => this.api.check(repo, board, option));
+  }
+
+  private async dismiss(
+    repo: string,
+    board: Board,
+    plan: Plan,
+    current: () => boolean,
+    verifyGoals?: () => Promise<boolean>,
+  ) {
     if (!this.api.dismiss) return;
     const first = plan.options[0];
     if (this.cycle && first.insights.some((id) => !board.etags?.get(id))) return;
     const title = first.problem || first.title;
-    for (const s of plan.options) if (!current() || !(await this.api.check(repo, board, s))) return;
+    if (
+      !(await this.verifyParallel([
+        verifyGoals ? verifyGoals() : Promise.resolve(true),
+        this.verifyOptions(repo, board, plan.options, current),
+      ])) ||
+      !current()
+    )
+      return;
     for (const insight of first.insights) {
       if (!current()) return;
       if ((this.decisions?.dismissalRetryAt(board.workspace, insight) ?? 0) > Date.now()) continue;
