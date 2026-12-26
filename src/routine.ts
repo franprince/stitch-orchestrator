@@ -110,7 +110,7 @@ export async function fireRoutine(
   return undefined;
 }
 
-export async function dispatch(
+export async function dispatchClaimed(
   q: Queue,
   repo: Repo,
   num: number,
@@ -118,10 +118,8 @@ export async function dispatch(
   id: string,
   token: string,
   request: typeof fetch = fetch,
-  maxConcurrent = 1,
+  onRejected?: () => void,
 ) {
-  if (!isTriggerId(id) || !token) throw Error("Missing routine credentials");
-  q.claim(repo, num, sha, maxConcurrent);
   try {
     const session = await fireRoutine(
       loopBudget(q.db),
@@ -140,7 +138,31 @@ export async function dispatch(
     return session;
   } catch (err) {
     // A timeout may follow a successful fire. Never retry it blindly.
-    q.finish(repo, num, sha, isRejected(err) ? "queued" : "unknown");
+    if (isRejected(err)) {
+      q.db
+        .transaction(() => {
+          onRejected?.();
+          q.finish(repo, num, sha, "queued");
+        })
+        .immediate();
+    } else {
+      q.finish(repo, num, sha, "unknown");
+    }
     throw err;
   }
+}
+
+export async function dispatch(
+  q: Queue,
+  repo: Repo,
+  num: number,
+  sha: string,
+  id: string,
+  token: string,
+  request: typeof fetch = fetch,
+  maxConcurrent = 1,
+) {
+  if (!isTriggerId(id) || !token) throw Error("Missing routine credentials");
+  q.claim(repo, num, sha, maxConcurrent);
+  return dispatchClaimed(q, repo, num, sha, id, token, request);
 }

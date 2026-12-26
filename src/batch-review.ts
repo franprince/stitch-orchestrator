@@ -5,7 +5,7 @@ import { githubFeedback } from "./github-review";
 import { collect, type Job, type Pull, type Queue, type Repo, targets } from "./queue";
 import { quota } from "./quota";
 import { reviewCredentials } from "./review-model";
-import { dispatch, isRejected } from "./routine";
+import { dispatchClaimed, isTriggerId } from "./routine";
 
 export type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 
@@ -296,6 +296,29 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
     candidates.push(job);
   }
 
+  const reserveDispatch = q.db.transaction(
+    (
+      job: Job,
+      now: number,
+    ):
+      | { status: "reserved" }
+      | { status: "blocked"; reason: "paused" | "quota" }
+      | { status: "busy" } => {
+      const blockedReason = checkDispatchGate(job.repo, now);
+      if (blockedReason) return { status: "blocked", reason: blockedReason };
+      try {
+        q.claim(job.repo, job.num, job.sha, maxConcurrent);
+      } catch (err) {
+        if (err instanceof Error && err.message === "Busy, draft, stale or already dispatched") {
+          return { status: "busy" };
+        }
+        throw err;
+      }
+      recordDispatch(q.db, job.repo, job.num, job.sha, now);
+      return { status: "reserved" };
+    },
+  );
+
   // 5. Dispatch eligible PRs through a barrier-free worker pool up to maxConcurrent across all repositories.
   await mapWithConcurrency(candidates, maxConcurrent, async (job) => {
     const now = getNow();
@@ -316,9 +339,22 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       });
       return;
     }
-    recordDispatch(q.db, job.repo, job.num, job.sha, now);
+    if (!isTriggerId(creds.id) || !creds.token) {
+      errors.push({
+        repo: job.repo,
+        num: job.num,
+        message: "Missing routine credentials",
+      });
+      return;
+    }
+    const reservation = reserveDispatch.immediate(job, now);
+    if (reservation.status === "blocked") {
+      skipped.push({ repo: job.repo, num: job.num, sha: job.sha, reason: reservation.reason });
+      return;
+    }
+    if (reservation.status === "busy") return;
     try {
-      const session = await dispatch(
+      const session = await dispatchClaimed(
         q,
         job.repo,
         job.num,
@@ -326,21 +362,12 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
         creds.id,
         creds.token,
         request,
-        maxConcurrent,
+        () => removeDispatch(q.db, job.repo, job.num, job.sha, now),
       );
       dispatched.push({ repo: job.repo, num: job.num, sha: job.sha, session });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (
-        message === "Busy, draft, stale or already dispatched" ||
-        message === "Missing routine credentials" ||
-        isRejected(err)
-      ) {
-        removeDispatch(q.db, job.repo, job.num, job.sha, now);
-      }
-      if (message !== "Busy, draft, stale or already dispatched") {
-        errors.push({ repo: job.repo, num: job.num, message });
-      }
+      errors.push({ repo: job.repo, num: job.num, message });
     }
   });
 

@@ -805,3 +805,112 @@ test("Worker.budget() counts SQLite batch-review dispatches for 24h even after c
   expect(after24h.remaining).toBe(1);
   expect(after24h.order).toEqual([repo]);
 });
+
+test("concurrent cycles attempting to dispatch the same PR preserve the winning quota record after review completion", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha1 = "1".repeat(40);
+  const sha2 = "2".repeat(40);
+  const sha3 = "3".repeat(40);
+  const t0 = 1_800_000_000_000;
+
+  const q = new Queue();
+  const worker = new Worker(q);
+  expect(
+    worker.controls.change(new URLSearchParams("revision=0&action=save&limit=2"), [repo]),
+  ).toBe("save");
+
+  let openPulls = [makePull(repo, 1, sha1)];
+  let prefetchReadyCount = 0;
+  let releasePrefetchBarrier!: () => void;
+  const prefetchBarrier = new Promise<void>((resolve) => {
+    releasePrefetchBarrier = resolve;
+  });
+
+  // Synchronize both cycles so both prefetch PR #1 while it is still queued, then race to dispatch it.
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return openPulls;
+    if (path === "issues/1/comments?per_page=100") {
+      prefetchReadyCount++;
+      if (prefetchReadyCount === 2) releasePrefetchBarrier();
+      await prefetchBarrier;
+    }
+    return [];
+  };
+
+  let fireCalls = 0;
+  let releaseFirstFire!: () => void;
+  const firstFireDone = new Promise<void>((resolve) => {
+    releaseFirstFire = resolve;
+  });
+  let firstFireStarted!: () => void;
+  const waitForFirstFire = new Promise<void>((resolve) => {
+    firstFireStarted = resolve;
+  });
+
+  const request = (async (_url: string, init?: RequestInit) => {
+    fireCalls++;
+    const payload = JSON.parse(JSON.parse(String(init?.body)).text);
+    if (payload.pr === 1) {
+      firstFireStarted();
+      await firstFireDone;
+    }
+    return Response.json({ claude_code_session_id: `session_${payload.pr}` });
+  }) as unknown as typeof fetch;
+
+  const cycle1Promise = runBatchReviewCycle({
+    q,
+    repos: [repo],
+    maxConcurrent: 2,
+    client: () => api,
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+    now: () => t0,
+  });
+
+  const cycle2Promise = runBatchReviewCycle({
+    q,
+    repos: [repo],
+    maxConcurrent: 2,
+    client: () => api,
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+    now: () => t0 + 1000,
+  });
+
+  // Wait until the winning cycle has claimed PR #1 and is in-flight, give the losing cycle a tick
+  // to attempt its competing claim, then let the winning dispatch finish.
+  await waitForFirstFire;
+  await new Promise((r) => setTimeout(r, 20));
+  releaseFirstFire();
+
+  const [c1, c2] = await Promise.all([cycle1Promise, cycle2Promise]);
+
+  expect(fireCalls).toBe(1);
+  expect(c1.dispatched.length + c2.dispatched.length).toBe(1);
+  expect(c1.errors).toHaveLength(0);
+  expect(c2.errors).toHaveLength(0);
+
+  // Finish PR #1 so no jobs remain in flight.
+  q.finish(repo, 1, sha1, "done");
+  expect(q.inFlightCount()).toBe(0);
+
+  // The completed review from the winning cycle must still consume 1 of the 2 daily quota slots.
+  const budgetWithin24h = worker.budget([repo], undefined, t0 + 60_000);
+  expect(budgetWithin24h.used).toBe(1);
+  expect(budgetWithin24h.remaining).toBe(1);
+
+  // A follow-up cycle within 24h with PR #2 and PR #3 queued must only dispatch PR #2 and skip PR #3 by quota.
+  openPulls = [makePull(repo, 1, sha1), makePull(repo, 2, sha2), makePull(repo, 3, sha3)];
+  const c3 = await runBatchReviewCycle({
+    q,
+    repos: [repo],
+    maxConcurrent: 2,
+    client: () => async (path) => (path.startsWith("pulls?state=open") ? openPulls : []),
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+    now: () => t0 + 60_000,
+  });
+
+  expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
+  expect(c3.skipped.some((s) => s.repo === repo && s.num === 3 && s.reason === "quota")).toBeTrue();
+});
