@@ -1393,6 +1393,71 @@ test("ambiguous outbound send failure aborts sibling job waiting in beforeSend r
   expect(s.current().cloud?.phase).toBe("sending");
 });
 
+test("polling review read failure aborts sibling job waiting in beforeSend revalidation", async () => {
+  const item1 = {
+    pr: 11,
+    paths: ["src/f11.ts"],
+    head_sha: "11".repeat(20),
+    lines: 2,
+  };
+  const item2 = {
+    pr: 12,
+    paths: ["src/f12.ts"],
+    head_sha: "12".repeat(20),
+    lines: 2,
+  };
+  const s = sandbox([item1, item2]);
+  await s.start();
+  expect(s.posts.map((p) => p.p).sort()).toEqual(["issues/11/comments", "issues/12/comments"]);
+  expect(s.calls).toHaveLength(0);
+
+  // item2 now has a Codex finding that requires Opus validation during the poll tick.
+  s.submit("COMMENTED", item2);
+
+  const baseApi = s.api;
+  let onItem2Revalidating!: () => void;
+  const item2Revalidating = new Promise<void>((resolve) => {
+    onItem2Revalidating = resolve;
+  });
+  let onItem1ReadFailed!: () => void;
+  const item1ReadFailed = new Promise<void>((resolve) => {
+    onItem1ReadFailed = resolve;
+  });
+  let item2PollActionsCalls = 0;
+  let item2ResumedAfterReadFailure = false;
+
+  s.worker.client =
+    () =>
+    async (p, m = "GET", body) => {
+      if (m === "GET" && p === "pulls/11/reviews?per_page=100") {
+        // Wait until item2 is actively revalidating in beforeSend(), then fail item1's poll read.
+        await item2Revalidating;
+        queueMicrotask(() => onItem1ReadFailed());
+        throw new GitHubError(500, "GET", p);
+      }
+      if (m === "GET" && p.startsWith("actions/runs?") && p.includes(item2.head_sha)) {
+        item2PollActionsCalls++;
+        // Call 1 is the batch-level beforeSend(); call 2 is item2's per-PR beforeSend().
+        if (item2PollActionsCalls === 2) {
+          onItem2Revalidating();
+          await item1ReadFailed;
+          // Yield a turn so item1's read error propagates before item2 finishes beforeSend().
+          await new Promise((r) => setTimeout(r, 10));
+          item2ResumedAfterReadFailure = true;
+        }
+      }
+      return baseApi(p, m, body);
+    };
+
+  await s.worker.step(s.current());
+  expect(item2ResumedAfterReadFailure).toBeTrue();
+  // item2 was waiting in beforeSend when item1's review read failed, so Opus validation must not fire.
+  expect(s.calls).toHaveLength(0);
+  expect(s.current().cloud?.jobs.find((j) => j.pr === item2.pr)?.validating).toBeUndefined();
+  expect(s.current().cloud?.phase).toBe("review");
+  expect(s.current().state).toBe("hold");
+});
+
 test("rechecks Codex feedback before posting a mention when Codex starts or completes during prefetch", async () => {
   const item1 = {
     pr: 11,

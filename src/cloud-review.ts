@@ -426,31 +426,23 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
       !b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
   );
   const shouldStop = () => aborted || Boolean(ctx.stopped?.());
-  if (initialized) {
-    await mapWithConcurrency(
-      pending,
-      inspectConcurrency,
-      async (job) => {
-        if (shouldStop()) throw Error("Revisión interrumpida");
-        await advanceJob(ctx, b, job, prefetched.get(feedbackKey(job)), sendJob);
-      },
-      shouldStop,
-    );
-    if (ctx.stopped?.()) throw Error("Revisión interrumpida");
-  } else {
-    await mapWithConcurrency(
-      pending,
-      inspectConcurrency,
-      async (job) => {
-        if (shouldStop()) throw Error("Revisión interrumpida");
-        const pre = await prefetchJob(ctx, b, job);
+  await mapWithConcurrency(
+    pending,
+    inspectConcurrency,
+    async (job) => {
+      if (shouldStop()) throw Error("Revisión interrumpida");
+      try {
+        const pre = initialized ? prefetched.get(feedbackKey(job)) : await prefetchJob(ctx, b, job);
         if (shouldStop()) throw Error("Revisión interrumpida");
         await advanceJob(ctx, b, job, pre, sendJob);
-      },
-      shouldStop,
-    );
-    if (ctx.stopped?.()) throw Error("Revisión interrumpida");
-  }
+      } catch (error) {
+        aborted = true;
+        throw error;
+      }
+    },
+    shouldStop,
+  );
+  if (ctx.stopped?.()) throw Error("Revisión interrumpida");
   return b.items.length === b.primaryReviews.length;
 }
 
