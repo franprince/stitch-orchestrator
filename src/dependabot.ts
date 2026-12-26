@@ -44,7 +44,7 @@ type StoredPC = {
 };
 const reasonCodes = new Set<string>(DEPENDABOT_REASON_CODES);
 function parseMeta(raw: string | null | undefined): {
-  pc?: PCRequest;
+  pc?: PCRequest & { inactive?: true };
   reason?: DependabotReasonCode;
 } {
   if (!raw) return {};
@@ -66,7 +66,8 @@ function parseMeta(raw: string | null | undefined): {
             attempt: parsed.attempt,
             checkIds: parsed.checkIds as number[],
             ...(parsed.custom ? { custom: parsed.custom } : {}),
-          } satisfies PCRequest)
+            ...(parsed.inactive === true ? { inactive: true as const } : {}),
+          } satisfies PCRequest & { inactive?: true })
         : undefined;
     return { ...(pc ? { pc } : {}), ...(reason ? { reason } : {}) };
   } catch {

@@ -2186,3 +2186,42 @@ test("retryDependency preserves its waiting/unresolved string contract and Depen
     });
   }
 });
+
+test("Dependencies preserves inactive flag on held PC evidence when re-processing the same commit", async () => {
+  const f = fixture();
+  await f.vote("approve");
+  f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    12,
+    f.pr.head.ref,
+    base,
+    head,
+    "blocked",
+    0,
+    0,
+    JSON.stringify({
+      run: 42,
+      attempt: 1,
+      checkIds: [60, 61, 62, 63],
+      inactive: true,
+      reason: "ci_failed",
+    }),
+  ]);
+  f.runs.push({ ...f.run, id: 43, status: "queued" });
+
+  await f.worker.tick();
+
+  const row = f.db
+    .query<{ status: string; pc: string | null }, [string, number]>(
+      "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+    )
+    .get(store, 12);
+  expect(row?.status).toBe("waiting");
+  expect(row?.pc ? JSON.parse(row.pc) : null).toEqual({
+    run: 42,
+    attempt: 1,
+    checkIds: [60, 61, 62, 63],
+    inactive: true,
+  });
+  expect(requests(f.db, [store])).toEqual([]);
+});
