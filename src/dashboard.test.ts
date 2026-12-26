@@ -22046,6 +22046,105 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
   }
 });
 
+test("post-merge preserves pink Falló when stale, opens error-only cells, and links directly to jobs", () => {
+  const attemptAt = Date.UTC(2026, 11, 25, 18, 30, 0);
+  const retryAt = Date.now() + 15 * 60_000;
+  const failingRun = {
+    id: 501,
+    attempt: 2,
+    name: "CI",
+    state: "failure",
+    jobs: [
+      { id: 9001, name: "Lint", state: "success", runner: "GitHub" },
+      { id: 9002, name: "Unit tests", state: "failure", runner: "GitHub" },
+    ],
+  };
+  const staleFailure = {
+    at: attemptAt - 600_000,
+    sha: "a".repeat(40),
+    branch: "main",
+    stale: true,
+    error: { code: "upstream_error", at: attemptAt },
+    runs: [failingRun],
+    original: [
+      {
+        id: 499,
+        attempt: 1,
+        name: "CI",
+        state: "failure",
+        jobs: [{ id: 8999, name: "Unit tests", state: "failure", runner: null }],
+      },
+    ],
+  };
+  const h1 = createPanelHarness({
+    ...sampleSnapshot(),
+    postMerge: { [repo]: staleFailure },
+  });
+  const btn1 = collectNodes(
+    h1.elements.get("project-board"),
+    (n) => n.className === "board-post-merge",
+  )[0];
+  expect(collectText(btn1)).toContain("Falló");
+  expect(collectText(btn1)).toContain("Sin actualizar");
+  expect(
+    collectNodes(btn1, (n) => n.tagName === "STRONG" && n.className.includes("pink")).length,
+  ).toBe(1);
+
+  btn1.click();
+  const dialog1 = h1.elements.get("detail-content");
+  expect(collectText(dialog1)).toContain(
+    "Sin actualizar. Se muestra la última lectura disponible.",
+  );
+  expect(collectText(dialog1)).toContain(
+    "No se pudo consultar GitHub para actualizar el estado post-merge.",
+  );
+  expect(collectText(dialog1)).toContain("Último intento:");
+  expect(
+    collectNodes(dialog1, (n) => n.href?.includes("/actions/runs/501/attempts/2")).length,
+  ).toBe(1);
+  expect(collectNodes(dialog1, (n) => n.href?.includes("/actions/runs/501/job/9001")).length).toBe(
+    1,
+  );
+  expect(collectNodes(dialog1, (n) => n.href?.includes("/actions/runs/501/job/9002")).length).toBe(
+    1,
+  );
+  expect(collectNodes(dialog1, (n) => n.href?.includes("/actions/runs/499/job/8999")).length).toBe(
+    1,
+  );
+
+  // Error-only entry (initial refresh failure with active githubRetryAt)
+  const errorOnly = {
+    at: 0,
+    sha: null,
+    branch: "main",
+    stale: true,
+    error: { code: "rate_limited", at: attemptAt },
+    runs: [],
+    original: [],
+  };
+  const h2 = createPanelHarness({
+    ...sampleSnapshot(),
+    githubRetryAt: retryAt,
+    postMerge: { [repo]: errorOnly },
+  });
+  const btn2 = collectNodes(
+    h2.elements.get("project-board"),
+    (n) => n.className === "board-post-merge",
+  )[0];
+  expect(btn2).toBeDefined();
+  expect(collectText(btn2)).toContain("Error al leer");
+  expect(collectText(btn2)).not.toContain("Sin datos");
+  expect(collectText(btn2)).not.toContain("Pasó");
+
+  btn2.click();
+  const dialog2 = h2.elements.get("detail-content");
+  expect(collectText(dialog2)).toContain("No se pudo leer el estado post-merge.");
+  expect(collectText(dialog2)).toContain("GitHub limitó las consultas REST.");
+  expect(collectText(dialog2)).toContain("Último intento:");
+  expect(collectText(dialog2)).toContain("Límite de consultas REST de GitHub activo hasta las");
+  expect(collectNodes(dialog2, (n) => n.href?.includes("/commit/")).length).toBe(0);
+});
+
 test("Resumen hides #publication and #batch-capacity while rendering slim schedule and wait strips", () => {
   const nextEarly = Date.UTC(2026, 11, 25, 2, 0, 0); // 23:00 ART on jue, 24 dic
   const nextLate = Date.UTC(2026, 11, 26, 2, 0, 0);

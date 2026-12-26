@@ -1709,31 +1709,66 @@ function jobOrigin(runner) {
   return runner === "unknown" ? "Origen sin confirmar" : runner;
 }
 
+const postMergeErrorMessages = {
+  rate_limited: "GitHub limitó las consultas REST.",
+  unauthorized: "Sin permisos de lectura en GitHub para consultar post-merge.",
+  branch_missing: "No se encontró la rama configurada en GitHub.",
+  incomplete_evidence: "La evidencia post-merge devuelta por GitHub está incompleta.",
+  upstream_error: "No se pudo consultar GitHub para actualizar el estado post-merge.",
+};
+
+function postMergeErrorMessage(error) {
+  return (
+    postMergeErrorMessages[error?.code] ||
+    "No se pudo consultar GitHub para actualizar el estado post-merge."
+  );
+}
+
 function postMergeDetail(repo, entry) {
+  const hasReading = Boolean(entry.sha);
   const content = [
     fields(
-      [
-        "Commit",
-        githubLink(
-          repo,
-          "/commit/" + entry.sha,
-          "flex",
-          entry.branch + " · " + entry.sha.slice(0, 7),
-          icon("external"),
-        ),
-      ],
-      ["Última lectura", date(entry.at)],
+      hasReading
+        ? [
+            "Commit",
+            githubLink(
+              repo,
+              "/commit/" + entry.sha,
+              "flex",
+              entry.branch + " · " + entry.sha.slice(0, 7),
+              icon("external"),
+            ),
+          ]
+        : ["Rama", entry.branch || "Sin registro"],
+      ["Última lectura", hasReading ? date(entry.at) : "Sin lectura previa"],
     ),
   ];
-  if (entry.stale)
+  if (entry.stale || entry.error) {
+    const notes = [
+      hasReading
+        ? "Sin actualizar. Se muestra la última lectura disponible."
+        : "No se pudo leer el estado post-merge.",
+    ];
+    if (entry.error) {
+      notes.push(postMergeErrorMessage(entry.error));
+      if (entry.error.at) notes.push("Último intento: " + date(entry.error.at));
+    }
+    const retryAt = githubRestRetryAt();
+    if (retryAt > 0)
+      notes.push(
+        "Límite de consultas REST de GitHub activo hasta las " +
+          timeOfDay(retryAt) +
+          " (" +
+          date(retryAt) +
+          ").",
+      );
     content.unshift(
-      div(
-        "callout orange",
-        icon("warning"),
-        "Sin actualizar. Se muestra la última lectura disponible.",
-      ),
+      div("callout orange", icon("warning"), div("", ...notes.map((line) => el("p", "", line)))),
     );
-  if (!entry.runs.length)
+  }
+  const runs = entry.runs || [];
+  const original = entry.original || [];
+  if (hasReading && !runs.length)
     content.push(el("p", "muted", "No se encontraron ejecuciones post-merge para este commit."));
   function addRun(run) {
     const link = githubLink(
@@ -1748,16 +1783,24 @@ function postMergeDetail(repo, entry) {
       content.push(
         fields(
           ...run.jobs.map((job) => [
-            job.name,
+            Number.isSafeInteger(run.id) && run.id > 0 && Number.isSafeInteger(job.id) && job.id > 0
+              ? githubLink(
+                  repo,
+                  "/actions/runs/" + run.id + "/job/" + job.id,
+                  "flex",
+                  job.name,
+                  icon("external"),
+                )
+              : job.name,
             span("flex", badge(postMergeStates[job.state]), jobOrigin(job.runner)),
           ]),
         ),
       );
   }
-  for (const run of entry.runs) addRun(run);
-  if (entry.original.length) {
+  for (const run of runs) addRun(run);
+  if (original.length) {
     content.push(el("h3", "", "Intento original en GitHub"));
-    for (const run of entry.original) addRun(run);
+    for (const run of original) addRun(run);
   }
   showDetail("Post-merge · " + repo, ...content);
 }
@@ -1765,19 +1808,47 @@ function postMergeDetail(repo, entry) {
 function boardPostMerge(repo) {
   const entry = data.postMerge?.[repo];
   if (!entry) return boardEmpty("Post-merge", "Sin datos");
-  const state = entry.stale ? ["Sin actualizar", "orange"] : postMergeState(entry.runs);
-  const runners = new Set(
-    entry.runs.flatMap((run) => run.jobs.map((job) => job.runner)).filter(Boolean),
-  );
+  if (!entry.sha && entry.error) {
+    const detail = [
+      entry.error.code === "rate_limited" ? "Límite REST" : "Sin lectura previa",
+      entry.branch,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return boardStep(
+      repo,
+      "post-merge",
+      ["Error al leer", "orange"],
+      "warning",
+      detail,
+      () => postMergeDetail(repo, entry),
+      true,
+    );
+  }
+  const runs = entry.runs || [];
+  const measured = postMergeState(runs);
+  const failing = measured[0] === "Falló";
+  const state = entry.stale && !failing ? ["Sin actualizar", "orange"] : measured;
+  const runners = new Set(runs.flatMap((run) => run.jobs.map((job) => job.runner)).filter(Boolean));
   const origin = [...runners].map(jobOrigin).join(" + ");
-  const detail = [origin || (entry.runs.length ? "Sin ejecutar" : ""), entry.branch]
+  const detail = [
+    entry.stale && failing ? "Sin actualizar" : "",
+    origin || (runs.length ? "Sin ejecutar" : ""),
+    entry.branch,
+  ]
     .filter(Boolean)
     .join(" · ");
   return boardStep(
     repo,
     "post-merge",
     state,
-    state[1] === "green" ? "check" : state[1] === "blue" ? "clock" : "pulse",
+    state[1] === "green"
+      ? "check"
+      : state[1] === "blue"
+        ? "clock"
+        : state[1] === "pink"
+          ? "warning"
+          : "pulse",
     detail,
     () => postMergeDetail(repo, entry),
     true,

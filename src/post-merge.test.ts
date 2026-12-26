@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { type API, GitHubError, postMergeAPI } from "./github";
+import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
 import { PostMergeChecks, readPostMerge } from "./post-merge";
 import { fullName } from "./queue";
 
@@ -81,9 +81,9 @@ test("only push jobs for the correct project, branch, merge and attempt reach th
   const report = await readPostMerge(repo, "main", api);
   expect(report.runs).toHaveLength(1);
   expect(report.runs[0].jobs).toEqual([
-    { name: "Verify", state: "success", runner: "GitHub" },
-    { name: "Publish", state: "skipped", runner: null },
-    { name: "Other", state: "success", runner: "unknown" },
+    { id: 34, name: "Verify", state: "success", runner: "GitHub" },
+    { id: 34, name: "Publish", state: "skipped", runner: null },
+    { id: 34, name: "Other", state: "success", runner: "unknown" },
   ]);
   expect(JSON.stringify(report)).not.toContain("private-step");
   attempt++;
@@ -145,6 +145,7 @@ test("managed verification follows the Python receipt and never replaces a real 
   expect((await read()).runs[0].jobs[0].runner).toBe("PC");
   queued = true;
   expect((await read()).runs[0].jobs[0]).toEqual({
+    id: 84,
     name: "Verify",
     state: "pending",
     runner: null,
@@ -152,7 +153,12 @@ test("managed verification follows the Python receipt and never replaces a real 
   failure = true;
   const failed = await read();
   expect(failed.original).toEqual([]);
-  expect(failed.runs[0].jobs[0]).toEqual({ name: "Verify", state: "failure", runner: "GitHub" });
+  expect(failed.runs[0].jobs[0]).toEqual({
+    id: 82,
+    name: "Verify",
+    state: "failure",
+    runner: "GitHub",
+  });
 });
 
 test("scoped reads expire independently and follow Nihongo's generated version commit", async () => {
@@ -186,4 +192,177 @@ test("post-merge access cannot read arbitrary paths, logs or write to a project"
   expect(() => api("actions/jobs/21/logs")).toThrow();
   expect(() => api("branches/../secrets")).toThrow();
   expect(() => postMergeAPI("../other")).toThrow();
+});
+
+test("refresh classifies errors into bounded codes, preserves prior readings, and records error-only entries", async () => {
+  const errors: Record<string, () => never> = {
+    "repo-429": () => {
+      throw new GitHubError(429, "GET", "branches/main?opaque=raw-query-detail");
+    },
+    "repo-401": () => {
+      throw new GitHubError(401, "GET", "branches/main");
+    },
+    "repo-403": () => {
+      throw new GitHubError(403, "GET", "branches/main");
+    },
+    "repo-missing-auth": () => {
+      throw Error("Missing GITHUB_TOKEN");
+    },
+    "repo-404": () => {
+      throw new GitHubError(404, "GET", "branches/main");
+    },
+    "repo-incomplete": () => {
+      throw Error("unused");
+    },
+    "repo-upstream": () => {
+      throw Error("raw upstream failure internal-error-detail");
+    },
+  };
+  let failPrior = false;
+  const checks = new PostMergeChecks((repo) => async (path) => {
+    if (repo === "repo-incomplete") {
+      if (path === "branches/main") return { commit: { sha: "not-a-sha" } };
+    }
+    if (repo === "repo-prior") {
+      if (failPrior) throw new GitHubError(502, "GET", path);
+      if (path === "branches/main") return { commit: { sha } };
+      if (path === native) return runs({ ...run(repo, 50, "main"), conclusion: "failure" });
+      return jobs({ ...job(run(repo, 50, "main")), conclusion: "failure" });
+    }
+    errors[repo]();
+  });
+
+  const repos = [
+    "repo-429",
+    "repo-401",
+    "repo-403",
+    "repo-missing-auth",
+    "repo-404",
+    "repo-incomplete",
+    "repo-upstream",
+    "repo-prior",
+  ];
+  await checks.refresh(repos, repos);
+  const first = checks.snapshot(repos);
+
+  expect(first["repo-429"]).toMatchObject({
+    branch: "main",
+    sha: null,
+    at: 0,
+    stale: true,
+    runs: [],
+    original: [],
+    error: { code: "rate_limited" },
+  });
+  expect(first["repo-429"].error?.at).toBeGreaterThan(0);
+  expect(first["repo-401"].error?.code).toBe("unauthorized");
+  expect(first["repo-403"].error?.code).toBe("unauthorized");
+  expect(first["repo-missing-auth"].error?.code).toBe("unauthorized");
+  expect(first["repo-404"].error?.code).toBe("branch_missing");
+  expect(first["repo-incomplete"].error?.code).toBe("incomplete_evidence");
+  expect(first["repo-upstream"].error?.code).toBe("upstream_error");
+  expect(JSON.stringify(first)).not.toContain("internal-error-detail");
+  expect(JSON.stringify(first)).not.toContain("raw-query-detail");
+  expect(JSON.stringify(first)).not.toContain("raw upstream failure");
+
+  // Prior failing reading becomes stale with error metadata when subsequent refresh fails
+  expect(first["repo-prior"].stale).toBeUndefined();
+  expect(first["repo-prior"].runs[0].jobs[0].id).toBe(100);
+  failPrior = true;
+  await checks.refresh(repos, repos);
+  const second = checks.snapshot(repos);
+  expect(second["repo-prior"].sha).toBe(sha);
+  expect(second["repo-prior"].stale).toBeTrue();
+  expect(second["repo-prior"].error?.code).toBe("upstream_error");
+  expect(second["repo-prior"].error?.at).toBeGreaterThanOrEqual(first["repo-prior"].at);
+  expect(second["repo-prior"].runs[0].state).toBe("failure");
+
+  // Subsequent successful refresh clears stale and error
+  failPrior = false;
+  await checks.refresh(["repo-prior"], ["repo-prior"]);
+  const recovered = checks.snapshot(["repo-prior"]);
+  expect(recovered["repo-prior"].stale).toBeUndefined();
+  expect(recovered["repo-prior"].error).toBeUndefined();
+});
+
+test("refresh records rate_limited without polling when githubRetryAt is active", async () => {
+  const prevToken = process.env.GITHUB_TOKEN;
+  const testToken = "test-post-merge-rate-limit-token-" + Date.now();
+  process.env.GITHUB_TOKEN = testToken;
+  try {
+    // Trigger REST rate limit via postMergeAPI with a mock 429 response
+    const mockFetch = (async () =>
+      new Response("rate limited", {
+        status: 429,
+        headers: { "retry-after": "120" },
+      })) as unknown as typeof fetch;
+    await expect(postMergeAPI(store, mockFetch)("branches/main")).rejects.toThrow("429");
+    expect(githubRetryAt()).toBeGreaterThan(Date.now());
+
+    let clientCalls = 0;
+    const checks = new PostMergeChecks(() => async () => {
+      clientCalls++;
+      throw Error("should not be called while rate limited");
+    });
+    await checks.refresh([store, bookmark], [store]);
+    expect(clientCalls).toBe(0);
+    const snap = checks.snapshot([store, bookmark]);
+    expect(snap[store]).toMatchObject({
+      branch: "main",
+      sha: null,
+      at: 0,
+      stale: true,
+      error: { code: "rate_limited" },
+    });
+    expect(snap[bookmark]).toMatchObject({
+      branch: "develop",
+      sha: null,
+      at: 0,
+      stale: true,
+      error: { code: "rate_limited" },
+    });
+  } finally {
+    // Rotate token to clear module-level githubRetryAt lockout
+    process.env.GITHUB_TOKEN = prevToken ?? "cleared-token-" + Date.now();
+    try {
+      await postMergeAPI(store, (async () =>
+        Response.json({ commit: { sha } })) as unknown as typeof fetch)("branches/main");
+    } catch {
+      // ignore cleanup error
+    }
+    if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevToken;
+  }
+});
+
+test("refresh only classifies 404 as branch_missing when the branch lookup itself fails", async () => {
+  const checks = new PostMergeChecks((repo) => async (path) => {
+    if (repo === "branch-404") throw new GitHubError(404, "GET", path);
+    if (repo === "develop-and-main-404") throw new GitHubError(404, "GET", path);
+    if (repo === "runs-404") {
+      if (path === "branches/main") return { commit: { sha } };
+      throw new GitHubError(404, "GET", path);
+    }
+    if (repo === "jobs-404") {
+      if (path === "branches/main") return { commit: { sha } };
+      if (path === native) return runs(run(repo, 61, "main"));
+      throw new GitHubError(404, "GET", path);
+    }
+    if (repo === "fallback-runs-404") {
+      if (path === "branches/develop") throw new GitHubError(404, "GET", path);
+      if (path === "branches/main") return { commit: { sha } };
+      throw new GitHubError(404, "GET", path);
+    }
+    throw Error("unexpected repo " + repo);
+  });
+
+  const repos = ["branch-404", "develop-and-main-404", "runs-404", "jobs-404", "fallback-runs-404"];
+  await checks.refresh(repos, ["branch-404", "runs-404", "jobs-404"]);
+  const snap = checks.snapshot(repos);
+
+  expect(snap["branch-404"].error?.code).toBe("branch_missing");
+  expect(snap["develop-and-main-404"].error?.code).toBe("branch_missing");
+  expect(snap["runs-404"].error?.code).toBe("upstream_error");
+  expect(snap["jobs-404"].error?.code).toBe("upstream_error");
+  expect(snap["fallback-runs-404"].error?.code).toBe("upstream_error");
 });
