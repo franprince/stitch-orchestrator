@@ -1164,6 +1164,34 @@ export class Loops {
     );
   }
 
+  private isAutomationFresh(
+    repo: string,
+    snapshot: Snapshot,
+    manualRevision: number,
+    settingsRevision: number,
+    syncAt: number,
+    githubStamp: number | undefined,
+    signal?: AbortSignal,
+  ) {
+    if (signal?.aborted || this.shouldSkipRepo(repo, snapshot)) return false;
+    const now = Date.now();
+    const latest = this.githubFreshness(now);
+    return (
+      this.canAutomate(repo) &&
+      !this.retryAt() &&
+      this.manualRevision === manualRevision &&
+      this.settings().revision === settingsRevision &&
+      recentSync(syncAt, now) &&
+      latest.fresh.has(repo) &&
+      !latest.errors.has(repo) &&
+      latest.stamps.get(repo) === githubStamp
+    );
+  }
+
+  private markVerificationError(repo: string, snapshot: Snapshot) {
+    if (this.boards.get(repo) === snapshot) snapshot.error = "No se pudo verificar la solución.";
+  }
+
   private async run() {
     if (this.retryAt()) return;
     // Isolate this poll from the worker's CI and release timers.
@@ -1197,8 +1225,7 @@ export class Loops {
       } catch (err) {
         if (recordStitchLimit(this.db, err)) return;
         // No POST was attempted. Leave manual work queued for the next poll.
-        if (this.boards.get(repo) === snapshot)
-          snapshot.error = "No se pudo verificar la solución.";
+        this.markVerificationError(repo, snapshot);
         continue;
       }
       if (this.retryAt()) return;
@@ -1259,25 +1286,16 @@ export class Loops {
           const repo = p.repo;
           const snapshot = this.boards.get(repo);
           if (!snapshot) return;
-          const current = () => {
-            const now = Date.now();
-            const latest = this.githubFreshness(now);
-            return (
-              !abort.signal.aborted &&
-              this.repos.includes(repo) &&
-              this.boards.get(repo) === snapshot &&
-              !snapshot.error &&
-              this.canAutomate(repo) &&
-              !this.stopped(repo) &&
-              this.automation?.ready?.(repo) !== false &&
-              !this.retryAt() &&
-              this.manualRevision === revision &&
-              this.settings().revision === snap.revision &&
-              recentSync(p.at, now) &&
-              latest.fresh.has(repo) &&
-              latest.stamps.get(repo) === github.stamps.get(repo)
+          const current = () =>
+            this.isAutomationFresh(
+              repo,
+              snapshot,
+              revision,
+              snap.revision,
+              p.at,
+              github.stamps.get(repo),
+              abort.signal,
             );
-          };
           if (!current()) return;
           try {
             const claimReview = (subscription: boolean) => {
@@ -1418,28 +1436,18 @@ export class Loops {
       // A selection may spend the last model credit. Its verdict still
       // authorizes this one action, subject to all live policy checks.
       let evaluated = false;
-      const current = () => {
-        const at = Date.now();
-        const github = this.githubFreshness(at);
-        return (
-          !signal?.aborted &&
-          this.repos.includes(repo) &&
-          this.boards.get(repo) === snapshot &&
-          !snapshot.error &&
-          !this.retryAt() &&
-          (evaluated || this.decisions!.subscription(repo) || this.budget.canSelect()) &&
-          !this.stopped(repo) &&
-          this.canAutomate(repo) &&
-          this.automation?.ready?.(repo) !== false &&
-          this.settings().revision === snap.revision &&
-          recentSync(snapshot.at, at) &&
-          github.fresh.has(repo) &&
-          !github.errors.has(repo) &&
-          github.stamps.get(repo) === githubAt &&
-          this.manualRevision === manualRevision &&
-          !snap.pending.some((o) => o.repo === repo)
-        );
-      };
+      const current = () =>
+        this.isAutomationFresh(
+          repo,
+          snapshot,
+          manualRevision,
+          snap.revision,
+          snapshot.at,
+          githubAt,
+          signal,
+        ) &&
+        (evaluated || this.decisions!.subscription(repo) || this.budget.canSelect()) &&
+        !snap.pending.some((o) => o.repo === repo);
       if (!current()) continue;
       const verifyGoals = async () => {
         const google = this.automation?.cycle?.google;
@@ -1463,8 +1471,7 @@ export class Loops {
               continue;
           } catch (err) {
             if (recordStitchLimit(this.db, err)) return;
-            if (this.boards.get(repo) === snapshot)
-              snapshot.error = "No se pudo verificar la solución.";
+            this.markVerificationError(repo, snapshot);
             continue;
           }
           this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
@@ -1511,8 +1518,7 @@ export class Loops {
         if (await this.submit(repo, snapshot, item, true)) active++;
       } catch (err) {
         if (recordStitchLimit(this.db, err)) return;
-        if (this.boards.get(repo) === snapshot)
-          snapshot.error = "No se pudo verificar la solución.";
+        this.markVerificationError(repo, snapshot);
       }
     }
   }
