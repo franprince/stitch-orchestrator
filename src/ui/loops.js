@@ -1251,6 +1251,18 @@ function createLoopPanel() {
       );
       body.push(viewPR);
     }
+    const outcome = typeof t.outcome === "string" ? t.outcome.trim() : "";
+    if (outcome) {
+      const failed = t.state === "FAILED";
+      body.push(
+        el(
+          "section",
+          "loop-task-outcome" + (failed ? " loop-task-outcome-error" : ""),
+          el("h3", "loop-task-outcome-title", failed ? "Motivo del fallo" : "Resumen de Stitch"),
+          el("p", "loop-task-outcome-text", outcome),
+        ),
+      );
+    }
     if (t.problem && t.title !== t.problem) body.push(el("p", "", t.title));
     if (t.progress) body.push(el("p", "", t.progress));
     if (t.automatic) body.push(el("p", "", "Inicio automático · " + t.automatic));
