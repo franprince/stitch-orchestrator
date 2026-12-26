@@ -9,6 +9,7 @@ import { escalationModel, loopOpinion, modelFailure } from "./loop-model";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
 import { ModelHTTPError } from "./openai-responses";
 import { decision, prepareReview } from "./primary-review";
+import { projectPolicies } from "./quota";
 import { fromGitHub, oid } from "./review-patch";
 import { astraKey } from "./review-selector";
 
@@ -279,6 +280,15 @@ export class AstraScope {
       return row;
   }
 
+  // Synthetic batch repairs and redacted templates cannot be handed to the
+  // PC as PRs. Keep the existing Astra path without an Anthropic fallback.
+  private directEnv(repo: string) {
+    const policy = projectPolicies(this.db)[repo];
+    return policy?.reviewer === "codex" || policy?.opinion === "codex"
+      ? { ...this.env, ANTHROPIC_API_KEY: undefined }
+      : this.env;
+  }
+
   // This opinion can only propose a different implementation. It is never a
   // scope verdict and cannot create or replace an admission receipt.
   async alternative(
@@ -290,7 +300,7 @@ export class AstraScope {
   ) {
     const { text } = await loopOpinion(
       repo,
-      this.env,
+      this.directEnv(repo),
       loopBudget(this.db).meter(this.request, repo, "repair"),
       true,
       {
@@ -351,7 +361,7 @@ export class AstraScope {
     const doubt = first?.verdict === "uncertain";
     const canEscalate = current ?? (() => this.linked(repo, item));
     if (doubt && (!first.evidence || !canEscalate())) return "manual";
-    const fallback = !!this.env.ANTHROPIC_API_KEY?.trim();
+    const fallback = !!this.directEnv(repo).ANTHROPIC_API_KEY?.trim();
     const failed = first?.verdict === "backoff" || first?.verdict === "error";
     // Once an independent review starts, keep its receipt authoritative even
     // if a later restart changes the configured providers.
@@ -372,7 +382,11 @@ export class AstraScope {
     if (this.active.size >= 3) return "pending";
     // A routine reads the original PR from GitHub. Synthetic repair commits and
     // redacted environment templates require the dedicated evidence path.
-    if (!finding && !item.exampleBlobs && usesReviewRoutine(repo, this.env)) {
+    if (
+      !finding &&
+      !item.exampleBlobs &&
+      (usesReviewRoutine(repo, this.env) || projectPolicies(this.db)[repo]?.reviewer === "codex")
+    ) {
       if ((this.routinePoll.get(id) ?? 0) > Date.now()) return "pending";
       this.active.add(id);
       this.routinePoll.set(id, Date.now() + 30000);
@@ -504,7 +518,7 @@ export class AstraScope {
     let verdict: ScopeResult | "uncertain" = "unavailable";
     let evidenceHash = priorEvidence;
     let phase = "pending";
-    const model = strong ? escalationModel(this.env) : "Astra";
+    const model = strong ? escalationModel(this.directEnv(repo)) : "Astra";
     let reason = unconfirmed;
     let failure: string | undefined;
     try {
@@ -536,7 +550,7 @@ export class AstraScope {
       if (strong) console.log("Scope escalation", repo, "#" + item.pr, item.head_sha.slice(0, 7));
       const { text } = await loopOpinion(
         repo,
-        this.env,
+        this.directEnv(repo),
         loopBudget(this.db).meter(this.request, repo, strong ? "escalation" : "scope"),
         strong,
         {

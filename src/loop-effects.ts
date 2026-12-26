@@ -4,7 +4,7 @@ import { isGitHubRefusal } from "./github";
 import { Refused } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import { ModelHTTPError } from "./openai-responses";
-import { projectPolicies } from "./quota";
+import { type LoopRole, projectPolicies } from "./quota";
 import { isRejected, routineLimited } from "./routine";
 import { hasTable } from "./schema";
 import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "./stitch";
@@ -52,7 +52,16 @@ export const nextRetryAt = (receipt: Pick<Receipt, "created" | "attempts" | "ret
 // Remote effects and paid verdicts use a write-ahead receipt. Only an
 // explicit refusal permits another send. Reads may prove completion after
 // a crash without ever replaying an ambiguous write.
+export function loopRole(kind: string): LoopRole | undefined {
+  if (kind === "routine-selection") return "selection";
+  if (kind === "routine-opinion") return "opinion";
+  if (kind === "routine-review" || kind === "routine-scope" || kind === "review") return "reviewer";
+}
+
 export class LoopEffects {
+  prefersCodex(repo: string, role: LoopRole) {
+    return projectPolicies(this.db)[repo]?.[role] === "codex";
+  }
   readonly budget;
   constructor(private db: Database) {
     this.budget = loopBudget(db);
@@ -238,10 +247,8 @@ export class LoopEffects {
       ? this.db
           .transaction(() => {
             const policy = projectPolicies(this.db)[repo] ?? null;
-            if (
-              (kind === "routine-review" || kind === "routine-scope") &&
-              policy?.reviewer === "codex"
-            ) {
+            const role = loopRole(kind);
+            if (role && policy?.[role] === "codex") {
               if (!routine.codexOffer)
                 return {
                   limited: false,
@@ -257,6 +264,8 @@ export class LoopEffects {
               } else if (claim().changes) offer(true);
               return { changes: 0 };
             }
+            // Tasks without a PR normally use the direct API, outside routine quotas.
+            if (kind === "review") return claim();
             const wait = this.routineDelay(
               repo,
               subject,
@@ -266,7 +275,7 @@ export class LoopEffects {
               policy,
             );
             if (!wait) return claim();
-            if (!wait.limited || !routine.codexOffer) return wait;
+            if (!wait.limited || !routine.codexOffer || role !== "reviewer") return wait;
             // Renew an unclaimed PC offer after its five-minute lease without
             // counting an attempt or moving Claude's retry past the reset.
             if (wait.retryAt && prior?.result) {
@@ -318,7 +327,7 @@ export class LoopEffects {
           isGitHubRefusal(error, [405, 409]) ||
           (error instanceof ModelHTTPError && [401, 403, 429].includes(error.status))
         )
-          offer(routineLimited(error));
+          offer(loopRole(kind) === "reviewer" && routineLimited(error));
         console.warn("Loop operation", repo, kind, read.get(id)?.state);
       }
     }
