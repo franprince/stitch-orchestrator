@@ -10,6 +10,7 @@ import {
 } from "./github";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
+import { orchestratorCI } from "./orchestrator-ci";
 import { OrchestratorReviews } from "./orchestrator-reviews";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
@@ -964,4 +965,183 @@ test("Codex second opinion uses a fresh claim and rejects stale feedback before 
   });
   expect(calls).toBe(0);
   expect(state.writes).toEqual([]);
+});
+
+test("advance reuses inspected PR data, deduplicates feedback, and parallelizes independent reads", async () => {
+  const user = { login: "chatgpt-codex-connector[bot]", type: "Bot" };
+  const cleanSummary = {
+    id: 10,
+    user,
+    body:
+      "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+      JSON.stringify({
+        code_review: {
+          status: "completed",
+          commit_sha: sha,
+          has_any_findings: false,
+          has_unresolved_findings: false,
+        },
+      }) +
+      " -->",
+  };
+
+  async function trace(kind: "send" | "refresh" | "clean" | "approved") {
+    const { manual, state, hooks, ok } = automatic();
+    const inner = manual.client(num);
+    if (kind === "send" || kind === "refresh") {
+      state.reviews = [];
+      state.comments = [];
+    } else if (kind === "clean") {
+      state.reviews = [];
+      state.comments = [cleanSummary];
+    } else {
+      state.reviews = [ok];
+      state.comments = [];
+    }
+    if (kind === "refresh") {
+      state.pull.base = { ref: "develop", sha: other };
+      manual.refreshPull = async () => ({});
+    }
+
+    const calls: { method: string; path: string }[] = [];
+    const inFlight = new Set<string>();
+    const overlappingPairs: [string, string][] = [];
+    manual.client =
+      () =>
+      async (path, method = "GET", body) => {
+        calls.push({ method, path });
+        for (const active of inFlight) overlappingPairs.push([active, path]);
+        inFlight.add(path);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        try {
+          return await inner(path, method, body);
+        } finally {
+          inFlight.delete(path);
+        }
+      };
+
+    const candidate: Row = {
+      ...linked,
+      codexReview: kind === "clean" ? "CLEAN" : kind === "approved" ? "APPROVED" : undefined,
+    };
+    const result = await manual.advance(candidate, authorized, allowScope);
+    const count = (path: string) =>
+      calls.filter((c) => c.method === "GET" && c.path === path).length;
+    const overlapCount = (a: string, b: string) =>
+      overlappingPairs.filter(([x, y]) => (x === a && y === b) || (x === b && y === a)).length;
+    return { result, calls, count, overlapCount, base: hooks.base };
+  }
+
+  const sendTrace = await trace("send");
+  expect(sendTrace.result).toBe("sent");
+  expect(sendTrace.count("pulls/32")).toBe(2);
+  expect(sendTrace.count("branches/develop")).toBe(1);
+  expect(sendTrace.overlapCount("pulls/32", "branches/develop")).toBe(1);
+
+  const refreshTrace = await trace("refresh");
+  expect(refreshTrace.result).toBe("updated");
+  expect(refreshTrace.count("pulls/32")).toBe(2);
+  expect(refreshTrace.count("branches/develop")).toBe(2);
+  expect(refreshTrace.count("issues/32/comments?per_page=100")).toBe(1);
+  expect(refreshTrace.count("pulls/32/reviews?per_page=100")).toBe(1);
+  // Both initial inspectSource+develop and final pre-write pull+develop run concurrently.
+  expect(refreshTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
+
+  const cleanTrace = await trace("clean");
+  expect(cleanTrace.result).toBe("merged");
+  expect(cleanTrace.count("pulls/32")).toBe(2);
+  expect(cleanTrace.count("branches/develop")).toBe(2);
+  expect(cleanTrace.count("issues/32/comments?per_page=100")).toBe(1);
+  expect(cleanTrace.count("pulls/32/reviews?per_page=100")).toBe(1);
+  expect(cleanTrace.count("pulls/32/comments?per_page=100")).toBe(0);
+  expect(cleanTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
+  expect(
+    cleanTrace.overlapCount("actions/runs/1/jobs?per_page=100", "actions/runs/2/jobs?per_page=100"),
+  ).toBe(1);
+
+  const approvedTrace = await trace("approved");
+  expect(approvedTrace.result).toBe("merged");
+  expect(approvedTrace.count("pulls/32")).toBe(2);
+  expect(approvedTrace.count("branches/develop")).toBe(2);
+  expect(approvedTrace.count("issues/32/comments?per_page=100")).toBe(1);
+  expect(approvedTrace.count("pulls/32/reviews?per_page=100")).toBe(1);
+  expect(approvedTrace.count("pulls/32/comments?per_page=100")).toBe(1);
+  expect(approvedTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
+  expect(
+    approvedTrace.overlapCount(
+      "actions/runs/1/jobs?per_page=100",
+      "actions/runs/2/jobs?per_page=100",
+    ),
+  ).toBe(1);
+});
+
+test("orchestratorCI validates all runs before fetching jobs and fetches workflow jobs concurrently", async () => {
+  const base = "c".repeat(40);
+  const makeRuns = () =>
+    ["ci.yml", "container-release.yml"].map((name, i) => ({
+      id: i + 1,
+      head_sha: sha,
+      head_branch: pr.head.ref,
+      head_repository: pr.head.repo,
+      event: "pull_request",
+      path: ".github/workflows/" + name,
+      status: "completed",
+      conclusion: "success",
+      pull_requests: [{ number: num, base: { ref: "develop", sha: base }, head: { sha } }],
+    }));
+
+  // If the second workflow fails or is still running, exit early with zero job fetches.
+  for (const [label, mutate, expected] of [
+    ["missing second workflow", (runs: ReturnType<typeof makeRuns>) => runs.pop(), "ci_failed"],
+    [
+      "pending second workflow",
+      (runs: ReturnType<typeof makeRuns>) => {
+        runs[1].status = "in_progress";
+      },
+      "checking",
+    ],
+    [
+      "failed second workflow",
+      (runs: ReturnType<typeof makeRuns>) => {
+        runs[1].conclusion = "failure";
+      },
+      "ci_failed",
+    ],
+  ] as const) {
+    const runs = makeRuns();
+    mutate(runs);
+    const jobCalls: string[] = [];
+    const api: API = async (path) => {
+      if (path.startsWith("actions/runs?"))
+        return { total_count: runs.length, workflow_runs: runs };
+      jobCalls.push(path);
+      return { total_count: 0, jobs: [] };
+    };
+    const result = await orchestratorCI(api, num, sha, base, pr.head.ref);
+    expect({ label, result, jobCalls }).toEqual({ label, result: expected, jobCalls: [] });
+  }
+
+  // When both workflows pass validation, fetch both job lists in the same wave.
+  const runs = makeRuns();
+  const inFlight = new Set<string>();
+  let concurrentJobs = false;
+  const api: API = async (path) => {
+    if (path.startsWith("actions/runs?")) return { total_count: runs.length, workflow_runs: runs };
+    inFlight.add(path);
+    if (
+      inFlight.has("actions/runs/1/jobs?per_page=100") &&
+      inFlight.has("actions/runs/2/jobs?per_page=100")
+    )
+      concurrentJobs = true;
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    inFlight.delete(path);
+    const id = path.includes("/1/") ? 1 : 2;
+    const name = id === 1 ? "Verify" : "Build and smoke test container";
+    return {
+      total_count: 1,
+      jobs: [{ name, run_id: id, head_sha: sha, status: "completed", conclusion: "success" }],
+    };
+  };
+  expect(await orchestratorCI(api, num, sha, base, pr.head.ref)).toBe("passed");
+  expect(concurrentJobs).toBe(true);
 });
