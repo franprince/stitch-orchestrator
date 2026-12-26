@@ -187,7 +187,7 @@ const releaseReasons = {
   branches_moved_preparing_notes:
     "Las ramas cambiaron mientras se preparaban las notas de la release. Volvé a encolar la release cuando se estabilicen.",
   creation_interrupted:
-    "La creación de la release se interrumpió a mitad del proceso. Inspeccioná la rama en GitHub antes de reintentar.",
+    "La creación de la release se interrumpió a mitad del proceso. Inspeccioná la rama en GitHub y creá una nueva release.",
   production_deployment: (p) =>
     p?.detail
       ? p.detail
