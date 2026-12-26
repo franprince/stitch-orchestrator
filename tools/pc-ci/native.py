@@ -11,7 +11,7 @@ import re
 
 import yaml
 
-from enroll import OWNER, PROJECT, WORKFLOW, proposal
+from enroll import OWNER, PROJECT, WORKFLOW, branch_in_use, merge_pr, pr_current, pr_runs, prepare_repo, proposal
 
 BRANCH = "codex/custom-pc-ci"
 PATH = re.compile(r"\.github/workflows/[\w.-]+\.ya?ml", re.ASCII)
@@ -286,27 +286,15 @@ def complete(run, jobs, contract):
 
 def grouped(q, get, routes):
     result = get("/actions/runs?event=pull_request&head_sha=" + q["head"] + "&per_page=100")
-    check(result["total_count"] == len(result["workflow_runs"]))
+    rows = pr_runs(
+        result, q["pr"], q["repo"], q["base"], q["head"], q["branch"], routes,
+        require_private=True, min_attempt=1,
+    )
+    check(rows is not None)
     groups = {path: [] for path in routes}
-    for r in result["workflow_runs"]:
-        check(
-            r["path"] in groups
-            and r["event"] == "pull_request"
-            and r["head_sha"] == q["head"]
-            and r["head_branch"] == q["branch"]
-            and r["head_repository"]["full_name"] == q["repo"]
-            and r["head_repository"]["private"] is True
-            and r["run_attempt"] >= 1
-            and any(
-                p["number"] == q["pr"]
-                and p["base"]["sha"] == q["base"]
-                and p["base"]["ref"] == "develop"
-                and p["head"]["sha"] == q["head"]
-                for p in r["pull_requests"]
-            )
-        )
+    for r in rows:
         groups[r["path"]].append(r)
-    return {path: sorted(rows, key=lambda r: r["id"]) for path, rows in groups.items()}
+    return {path: sorted(items, key=lambda r: r["id"]) for path, items in groups.items()}
 
 
 def decision(q, get, labeled, rejected):
@@ -362,8 +350,6 @@ def decision(q, get, labeled, rejected):
 
 def reconcile(repo, home, api, member, dispatch):
     """Commit only mechanical edits as one tree and verify the exact proposal on every pass."""
-    if not PROJECT.fullmatch(repo) or not member(repo):
-        return
 
     def get(path):
         return api(repo, path)
@@ -372,19 +358,10 @@ def reconcile(repo, home, api, member, dispatch):
         check(member(repo) and get("/branches/develop")["commit"]["sha"] == base)
         return api(repo, path, body, "POST")
 
-    info = get("")
-    if (
-        info["full_name"] != repo
-        or not info["private"]
-        or info["fork"]
-        or info["archived"]
-        or info["disabled"]
-        or info["default_branch"] not in ("develop", "main")
-    ):
+    prepared = prepare_repo(repo, home, "native", get, member, require_private=True)
+    if not prepared:
         return
-    root = home / "native"
-    root.mkdir(mode=0o700, exist_ok=True)
-    receipt = root / (repo.split("/")[1] + ".json")
+    _, receipt = prepared
     if receipt.with_suffix(".merge").exists():
         return
     base = get("/branches/develop")["commit"]["sha"]
@@ -393,7 +370,7 @@ def reconcile(repo, home, api, member, dispatch):
     if not changes:
         return
     if not receipt.exists():
-        if get("/git/matching-refs/heads/" + BRANCH) or get("/pulls?state=all&head=" + OWNER + ":" + BRANCH):
+        if branch_in_use(get, BRANCH):
             return
         parent = get("/git/commits/" + base)
         check(parent["sha"] == base)
@@ -438,15 +415,7 @@ def reconcile(repo, home, api, member, dispatch):
     path = "/pulls/%d" % saved["pr"]
 
     def current():
-        pr = get(path)
-        return (
-            proposal(pr, repo, base, q["head"], BRANCH, len(changes))
-            and not get(path + "/reviews")
-            and not get(path + "/comments")
-            and not get("/issues/%d/comments" % q["pr"])
-            and get("/branches/develop")["commit"]["sha"] == base
-            and member(repo)
-        )
+        return pr_current(get, member, repo, q["pr"], base, q["head"], BRANCH, len(changes), check_issue_comments=True)
 
     if not current():
         return
@@ -464,11 +433,11 @@ def reconcile(repo, home, api, member, dispatch):
     check(all(r["actor"]["login"] == OWNER for r in latest.values()))
     if all(r["conclusion"] == "success" for r in latest.values()):
         check(all(complete(r, jobs_for(get, r), routes[p]) for p, r in latest.items()))
-        if get(path)["mergeable_state"] == "clean" and groups == grouped(q, get, routes) and current():
-            receipt.with_suffix(".merge").touch(mode=0o600, exist_ok=False)
-            check(api(repo, path + "/merge", dict(sha=q["head"], merge_method="merge"), "PUT")["merged"])
-            return "merged"
-        return "pending"
+        return merge_pr(
+            repo, q["pr"], q["head"], receipt, api,
+            lambda: groups == grouped(q, get, routes), current,
+            confirm=lambda merged: check(merged["merged"]),
+        )
     if all(rows[0]["conclusion"] == "failure" for rows in groups.values()):
         custom = []
         for p, rows in groups.items():

@@ -318,3 +318,116 @@ class Managed(unittest.TestCase):
             ),
         ):
             self.assertEqual(agent.projects(), {self.repo})
+
+    def test_shared_helpers_preserve_enroll_guards_and_errors(self):
+        with patch.dict(self.data, {"/branches/develop": dict(commit=dict(sha="not-a-sha"))}):
+            self.assertIsNone(self.reconcile())
+        self.assertEqual(self.writes, [])
+
+        for path in (
+            "/git/matching-refs/heads/" + enroll.SETUP,
+            "/pulls?state=all&head=franprince:" + enroll.SETUP,
+        ):
+            with self.subTest(collision=path), patch.dict(self.data, {path: [dict(id=1)]}):
+                self.assertIsNone(self.reconcile())
+        self.assertEqual(self.writes, [])
+
+        runs = dict(total_count=1, workflow_runs=[self.run])
+        self.assertIsNotNone(
+            enroll.pr_runs(runs, 13, self.repo, self.base, self.head, enroll.SETUP, (enroll.WORKFLOW,))
+        )
+        self.assertIsNone(
+            enroll.pr_runs(
+                runs, 13, self.repo, self.base, self.head, enroll.SETUP, (enroll.WORKFLOW,), actor="other"
+            )
+        )
+        with patch.dict(self.info, {"private": False}):
+            self.assertIsNone(
+                enroll.pr_runs(
+                    runs,
+                    13,
+                    self.repo,
+                    self.base,
+                    self.head,
+                    enroll.SETUP,
+                    (enroll.WORKFLOW,),
+                    require_private=True,
+                )
+            )
+        with patch.dict(self.run, {"run_attempt": 0}):
+            self.assertIsNone(
+                enroll.pr_runs(
+                    runs,
+                    13,
+                    self.repo,
+                    self.base,
+                    self.head,
+                    enroll.SETUP,
+                    (enroll.WORKFLOW,),
+                    min_attempt=1,
+                )
+            )
+
+        self.assertTrue(enroll.pr_current(self.get, lambda r: r == self.repo, self.repo, 13, self.base, self.head))
+        with patch.dict(self.data, {"/issues/13/comments": [dict(id=1)]}):
+            self.assertFalse(
+                enroll.pr_current(
+                    self.get,
+                    lambda r: r == self.repo,
+                    self.repo,
+                    13,
+                    self.base,
+                    self.head,
+                    check_issue_comments=True,
+                )
+            )
+
+        self.assertEqual(self.reconcile(), "pending")
+        orig_api = self.api
+
+        def unconfirmed(repo, path, data=None, method="GET"):
+            if method == "PUT" and path == "/pulls/13/merge":
+                self.writes.append((method, path, data))
+                return dict(merged=False)
+            return orig_api(repo, path, data, method)
+
+        with self.assertRaises(RuntimeError):
+            enroll.reconcile(
+                self.repo, pathlib.Path(self.home.name), unconfirmed, lambda r: r == self.repo, None
+            )
+        lock = pathlib.Path(self.home.name) / "enrollment" / "new-project.merge"
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        self.assertIsNone(self.reconcile())
+
+    def test_merge_aborts_if_base_or_membership_changes_during_comment_read(self):
+        self.assertEqual(self.reconcile(), "pending")
+        lock = pathlib.Path(self.home.name) / "enrollment" / "new-project.merge"
+        for case in ("base", "membership"):
+            with self.subTest(case=case):
+                self.data["/branches/develop"] = dict(commit=dict(sha=self.base))
+                self.active = True
+                reads = 0
+
+                def racing_api(repo, path, data=None, method="GET"):
+                    nonlocal reads
+                    res = self.api(repo, path, data, method)
+                    if method == "GET" and path == "/pulls/13/comments":
+                        reads += 1
+                        if reads == 2:
+                            if case == "base":
+                                self.data["/branches/develop"] = dict(commit=dict(sha="c" * 40))
+                            else:
+                                self.active = False
+                    return res
+
+                result = enroll.reconcile(
+                    self.repo,
+                    pathlib.Path(self.home.name),
+                    racing_api,
+                    lambda repo: self.active and repo == self.repo,
+                    None,
+                )
+                self.assertEqual(reads, 2)
+                self.assertEqual(result, "pending")
+                self.assertFalse(lock.exists())
+                self.assertEqual(len(self.writes), 3)
