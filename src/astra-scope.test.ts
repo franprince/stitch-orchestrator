@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ServiceLifecycle } from "./lifecycle";
 import { pcWait } from "./pc-ci";
 import { fullName, Queue } from "./queue";
 import { Worker } from "./worker";
@@ -615,4 +616,20 @@ test("scopeDecisions batches lookups, converts stale sent to error, and picks la
   expect(map.get(`${repo}:3:${sha(3)}`)).toMatchObject({ verdict: "error" });
   expect(map.has(`${repo}:4:${sha(4)}`)).toBeFalse();
   expect(map.has(`${repo}:5:${sha(5)}`)).toBeFalse();
+});
+
+test("shutdown waits for a detached scope verdict to reach SQLite", async () => {
+  const s = fixture();
+  const lifecycle = new ServiceLifecycle();
+  s.worker.onBackground = (job) => lifecycle.track(job);
+  const gate = Promise.withResolvers<void>();
+  s.hold(gate.promise);
+  await s.worker.plan(repo);
+  await s.started;
+  const shutdown = lifecycle.shutdown(1000);
+  expect(await Promise.race([shutdown, Bun.sleep(5).then(() => "waiting")])).toBe("waiting");
+  gate.resolve();
+  expect(await shutdown).toBeTrue();
+  expect((await s.build().plan(repo))?.items.map((item) => item.pr)).toEqual([378]);
+  expect(s.calls).toHaveLength(1);
 });

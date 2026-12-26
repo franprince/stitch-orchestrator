@@ -1,23 +1,9 @@
-import type { Dashboard } from "./dashboard";
 import { antenna, avatar, rocket } from "./ui/art";
-import { brand, frame, gatePage, uiText } from "./ui/frame";
+import { brand, dashboardAssets, frame, gatePage } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
+import type { DashboardSnapshot } from "./ui/snapshot";
 
-const css =
-  uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
-const client =
-  uiText("classification.js") +
-  uiText("batch-map.js") +
-  uiText("loops.js") +
-  uiText("selector.js") +
-  uiText("processing.js") +
-  uiText("resolution.js") +
-  uiText("conflicts.js") +
-  uiText("unblock.js") +
-  uiText("reasons.js") +
-  uiText("panel.js");
-
-export function loginPage(error: boolean) {
+export function loginPage(error: boolean, stylesheet = dashboardAssets.commonCss.path) {
   return gatePage(
     "Acceso",
     `<h1>Panel privado</h1>
@@ -25,16 +11,25 @@ export function loginPage(error: boolean) {
     ${error ? '<p role="alert">No se pudo verificar el acceso. Volvé a iniciar sesión con la cuenta autorizada.</p>' : ""}
     <a class="btn primary" href="/dashboard/login">Ingresar con GitHub →</a>`,
     '<a href="/">← Estado del servicio</a>',
+    false,
+    stylesheet,
   );
 }
 
-export function errorPage(title: string, heading: string, message: string) {
+export function errorPage(
+  title: string,
+  heading: string,
+  message: string,
+  stylesheet = dashboardAssets.commonCss.path,
+) {
   return gatePage(
     title,
     `<h1>${heading}</h1>
     <p role="alert">${message}</p>
     <a class="btn primary" href="/dashboard">Volver al panel →</a>`,
     '<a href="/">← Estado del servicio</a>',
+    false,
+    stylesheet,
   );
 }
 
@@ -267,10 +262,13 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
   <div class="dialog-body">
   <h3>Actividad por proyecto</h3>
+  <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker. Para importar una app, elegí un repositorio de esa cuenta. La dirección del perfil por sí sola no identifica un repositorio.</p>
   <p><strong>Actualizar panel</strong> renueva los datos de los proyectos y los lotes. Para ver cambios en la interfaz, como íconos nuevos, recargá la pestaña del navegador.</p>
   <p>Con el despliegue automático activo, los cambios exclusivos del panel se publican tras verificar el merge a <code>develop</code>. Si falla el despliegue, se restaura la versión anterior. Los lotes siguen en curso y la sesión depende del worker, que se actualiza manualmente.</p>
+  <p>En <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong>, elegí quién selecciona tareas, revisa tareas y PRs, evalúa el alcance y da segundas opiniones. Para cambiar varios proyectos juntos, elegí <strong>Todos los proyectos de Loops</strong> en el menú Proyecto y confirmá con <strong>Aplicar a N proyectos</strong>. Los proyectos sin rutina válida quedan fuera. <strong>Todo con Codex</strong> espera a la PC sin recurrir a Claude. Usá <strong>Todo con Claude</strong> para volver después de la renovación. Los lotes y Dependabot se gestionan por separado. Los pedidos ya enviados conservan su revisor. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI de PRs en la PC y mantiene los checks obligatorios.</p>
+  <p>El tope de Claude cuenta los envíos de rutinas de Loops y opiniones de Dependabot en 5 horas, incluso sin confirmar. Vacío conserva los límites horarios. Cero frena nuevos envíos de ese grupo a Claude. El consumo de la suscripción, los lotes y las consultas de API se contabilizan por separado. <strong>Límites globales</strong> reúne los ajustes compartidos.</p>
   <p>En <strong>Resumen</strong>, elegí un proyecto para ver sus PRs abiertos o un contador para ir a esa cola. La búsqueda, los filtros y la página del mapa solo afectan la lista inferior. <strong>Global</strong> abre los límites compartidos de tareas, lotes y revisiones.</p>
-  <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si GitHub omite datos de <code>develop</code>, el worker puede comprobar archivos idénticos o reconstruir un parche de texto a partir de versiones verificadas. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones compatibles en un mismo grupo por proyecto. Si vence la revisión del lote, puede retomar cada PR por separado. Para cambios protegidos puede pedir una versión acotada. Si Stitch responde sin cambiar el commit y persiste un problema de regresión o de archivos protegidos, puede pedir una sola aclaración por tarea tras 15 minutos. Tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización en esa tarea. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección.</p>
+  <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si GitHub omite datos de <code>develop</code>, el worker puede comprobar archivos idénticos o reconstruir un parche de texto a partir de versiones verificadas. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones compatibles en un mismo grupo por proyecto. Si vence la revisión del lote, puede retomar cada PR por separado. Para cambios protegidos puede pedir una versión acotada. Si Stitch responde sin cambiar el commit y persiste un problema de regresión o de archivos protegidos, puede pedir una sola aclaración por tarea tras 15 minutos. Tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización en esa tarea. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección. Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora). Pausa los sondeos, inicios, políticas y envíos de feedback. Si Stitch limita el descarte de una sugerencia, solo espera esa sugerencia. El plazo se conserva tras un reinicio y la consulta al modelo sigue vigente. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos. Las políticas y el feedback solo se escriben en workspaces configurados o en workspaces importados cuya rama base se confirma como <code>develop</code> antes de cada envío. Las aprobaciones de Loop persisten 15 minutos ante reinicios.</p>
   <p><strong>Post-merge</strong> muestra el resultado de los checks de la rama publicada y dónde se ejecutaron. Abrí el detalle para ver el commit, los jobs en GitHub o en la PC y el intento original. «Sin ejecutar» indica que el job todavía no tuvo un runner o no llegó a arrancar.</p>
   <p>En <strong>Revisión y CI</strong> podés abrir el lote en curso. El CI en la PC libera el turno global y espera resultados para el mismo commit. <strong>Última publicación</strong> abre la release o el estado del despliegue directo en Dokploy.</p>
   <p>El contador <strong>con acciones de lote</strong> reúne PRs de varias colas. Por ejemplo, un PR elegible puede tener conflictos y uno bloqueado puede esperar un reintento automático. Abrí el contador para revisar cuáles admiten acciones.</p>
@@ -309,7 +307,9 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
   <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong> podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
   <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
-  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
+  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Git combina los cambios compatibles. El modelo recibe solo los bloques en conflicto con su ruta y hasta 12 líneas de contexto por lado. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
+  <p>En un PR de Loops, <strong>Volver a verificar</strong> prioriza el commit actual en el próximo ciclo. Si Stitch ya recibió un pedido de finalización, se consulta su estado sin repetir el mensaje.</p>
+  <p>Si una integración lleva una hora sin resultado, abrí el lote y elegí <strong>Reintentar lote</strong>. Solo aparece si queda un intento y la sesión está confirmada. Una nueva sesión de Claude consume cupo.</p>
   <p><strong>Nueva revisión</strong> da prioridad al commit seleccionado. Puede compartir lote con PRs compatibles y respeta las pausas, el cupo y los controles de integración.</p>
   <p><strong>Resolver</strong> permite pedir a Astra una propuesta para un PR bloqueado, pasarlo a observación hasta que lo retomes o descartarlo cerrándolo en GitHub sin integrarlo.</p>
   <p>En <strong>Manuales</strong>, elegí <strong>Reevaluar con Astra</strong> o <strong>Desbloquear en lote</strong> si la revisión quedó sin una decisión. Opus verifica cada PR por separado. Si el cambio exige inspección de datos o backend, tendrás que revisar el candidato antes del merge. Las rutas protegidas quedan excluidas.</p>
@@ -329,10 +329,18 @@ const help = `<dialog id="help" aria-labelledby="guide">
 </dialog>`;
 
 export function dashboardPage(
-  data: ReturnType<Dashboard["snapshot"]>,
+  data: DashboardSnapshot,
   nonce: string,
   preview = false,
+  assets: { css: string; js: string } = {
+    css: dashboardAssets.dashboardCss.path,
+    js: dashboardAssets.dashboardJs.path,
+  },
 ) {
+  // Older workers omit the tenant fields until their first coordinated rollout.
+  const owner = data.githubOwner ?? "franprince";
+  if (typeof owner !== "string" || !/^[a-zA-Z0-9-]{1,39}$/.test(owner))
+    throw Error("Invalid dashboard owner");
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
   return frame(
     "Panel",
@@ -348,7 +356,7 @@ export function dashboardPage(
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
-          <strong>franprince</strong>
+          <strong>${owner}</strong>
           <button type="button" id="account-service" aria-haspopup="dialog">${icon("pulse")}Estado del servicio</button>
           <a href="/">${icon("pulse")}<span>Salud pública</span>${icon("external")}</a>
           <form action="/dashboard/logout" method="post">${csrf}<button>${icon("logout")}Salir</button></form>
@@ -447,11 +455,8 @@ ${help}
     </div>
   </form>
 </dialog>
-<script nonce="${nonce}">
-"use strict";
-let data = ${JSON.stringify(data).replaceAll("<", "\\u003c")};
-${client}
-</script>`,
-    css,
+<script id="dashboard-data" type="application/json">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script>
+<script src="${assets.js}" nonce="${nonce}" defer></script>`,
+    assets.css,
   );
 }

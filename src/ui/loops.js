@@ -41,7 +41,7 @@ function createLoopPanel() {
   };
   function stitchGoalUrl(repo, goalId) {
     if (!goalId) return "";
-    return "https://stitch.google.com/loop/franprince/" + githubRepo(repo) + "/loops/" + goalId;
+    return "https://stitch.google.com/loop/" + githubPath(repo) + "/loops/" + goalId;
   }
   function stitchGoalLink(repo, goalId, className, label) {
     const href = stitchGoalUrl(repo, goalId);
@@ -95,14 +95,7 @@ function createLoopPanel() {
   }
   function stitchInsightUrl(repo, goalId, insightId) {
     if (!goalId || !insightId) return "";
-    return (
-      "https://stitch.google.com/loop/franprince/" +
-      githubRepo(repo) +
-      "/loops/" +
-      goalId +
-      "/insights/" +
-      insightId
-    );
+    return stitchGoalUrl(repo, goalId) + "/insights/" + insightId;
   }
   function stitchInsightLink(repo, goalId, insightId, className, label) {
     const href = stitchInsightUrl(repo, goalId, insightId);
@@ -1689,7 +1682,7 @@ function createLoopPanel() {
     if (location.hash !== "#loops") return;
     withFocusPreserved($("loop-panel"), () => {
       $("loop-import").hidden = !data.canImportLoops;
-      $("loop-settings").disabled = !board || !!error;
+      $("loop-settings").disabled = !data.projectSettings?.length && (!board || !!error);
       applyRefreshCooldown();
       $("stamp").textContent = "Consultando Stitch…";
       if (!data.loopRepos.length || (!board && error)) {
@@ -1822,10 +1815,20 @@ function createLoopPanel() {
             (credit.nextAt
               ? " Próxima consulta a partir de " + date(credit.nextAt).replace(/\.$/, "") + "."
               : "") +
-            " La selección de tareas y la revisión de PRs con rutinas de Claude usan la suscripción y pueden continuar.",
+            " Las etapas con Claude usan su cupo de suscripción. Codex usa ChatGPT en la PC.",
         );
         globalAlerts.push(warning);
       }
+      if (board.claudeRetryAt > Date.now())
+        globalAlerts.push(
+          el(
+            "p",
+            "",
+            "Cupo de Claude agotado. Las nuevas rutinas de Claude esperan hasta " +
+              date(board.claudeRetryAt) +
+              ".",
+          ),
+        );
       if (board.stitchRetryAt > Date.now())
         globalAlerts.push(
           el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),
@@ -2371,7 +2374,8 @@ function createLoopPanel() {
     display();
     $("loop-search").focus();
   };
-  $("loop-settings").onclick = () => healthDetail({ tab: "limits" });
+  $("loop-settings").onclick = () =>
+    healthDetail({ tab: data.projectSettings?.length ? "projects" : "limits" });
   $("loop-import").onclick = importApps;
   $("loop-prev").onclick = () => {
     page--;
