@@ -1,23 +1,9 @@
 import { antenna, avatar, rocket } from "./ui/art";
-import { brand, frame, gatePage, uiText } from "./ui/frame";
+import { brand, dashboardAssets, frame, gatePage } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
 import type { DashboardSnapshot } from "./ui/snapshot";
 
-const css =
-  uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
-const client =
-  uiText("classification.js") +
-  uiText("batch-map.js") +
-  uiText("loops.js") +
-  uiText("selector.js") +
-  uiText("processing.js") +
-  uiText("resolution.js") +
-  uiText("conflicts.js") +
-  uiText("unblock.js") +
-  uiText("reasons.js") +
-  uiText("panel.js");
-
-export function loginPage(error: boolean) {
+export function loginPage(error: boolean, stylesheet = dashboardAssets.commonCss.path) {
   return gatePage(
     "Acceso",
     `<h1>Panel privado</h1>
@@ -25,16 +11,25 @@ export function loginPage(error: boolean) {
     ${error ? '<p role="alert">No se pudo verificar el acceso. Volvé a iniciar sesión con la cuenta autorizada.</p>' : ""}
     <a class="btn primary" href="/dashboard/login">Ingresar con GitHub →</a>`,
     '<a href="/">← Estado del servicio</a>',
+    false,
+    stylesheet,
   );
 }
 
-export function errorPage(title: string, heading: string, message: string) {
+export function errorPage(
+  title: string,
+  heading: string,
+  message: string,
+  stylesheet = dashboardAssets.commonCss.path,
+) {
   return gatePage(
     title,
     `<h1>${heading}</h1>
     <p role="alert">${message}</p>
     <a class="btn primary" href="/dashboard">Volver al panel →</a>`,
     '<a href="/">← Estado del servicio</a>',
+    false,
+    stylesheet,
   );
 }
 
@@ -310,7 +305,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
   <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong> podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
   <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
-  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
+  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Git combina los cambios compatibles. El modelo recibe solo los bloques en conflicto con su ruta y hasta 12 líneas de contexto por lado. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
   <p><strong>Nueva revisión</strong> da prioridad al commit seleccionado. Puede compartir lote con PRs compatibles y respeta las pausas, el cupo y los controles de integración.</p>
   <p><strong>Resolver</strong> permite pedir a Astra una propuesta para un PR bloqueado, pasarlo a observación hasta que lo retomes o descartarlo cerrándolo en GitHub sin integrarlo.</p>
   <p>En <strong>Manuales</strong>, elegí <strong>Reevaluar con Astra</strong> o <strong>Desbloquear en lote</strong> si la revisión quedó sin una decisión. Opus verifica cada PR por separado. Si el cambio exige inspección de datos o backend, tendrás que revisar el candidato antes del merge. Las rutas protegidas quedan excluidas.</p>
@@ -329,7 +324,15 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
 </dialog>`;
 
-export function dashboardPage(data: DashboardSnapshot, nonce: string, preview = false) {
+export function dashboardPage(
+  data: DashboardSnapshot,
+  nonce: string,
+  preview = false,
+  assets: { css: string; js: string } = {
+    css: dashboardAssets.dashboardCss.path,
+    js: dashboardAssets.dashboardJs.path,
+  },
+) {
   // Older workers omit the tenant fields until their first coordinated rollout.
   const owner = data.githubOwner ?? "franprince";
   if (typeof owner !== "string" || !/^[a-zA-Z0-9-]{1,39}$/.test(owner))
@@ -448,11 +451,8 @@ ${help}
     </div>
   </form>
 </dialog>
-<script nonce="${nonce}">
-"use strict";
-let data = ${JSON.stringify(data).replaceAll("<", "\\u003c")};
-${client}
-</script>`,
-    css,
+<script id="dashboard-data" type="application/json">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script>
+<script src="${assets.js}" nonce="${nonce}" defer></script>`,
+    assets.css,
   );
 }
