@@ -738,3 +738,69 @@ test("pre-PATCH verification preserves precedence of changesRequested, quiet, an
     }
   }
 });
+
+test("retire re-reads the PR only after reviews and comments complete so mid-check mutations block closing", async () => {
+  for (const pending of ["reviews", "comments"] as const) {
+    const s = setup();
+    s.integration.comments = 1;
+    const worker = s.boot();
+    const api = worker.client(repo);
+    let prReads = 0;
+    let mutated = false;
+    let pendingChecks = 0;
+    let finalReadHadPendingChecks = false;
+
+    worker.client = () => async (path, method, body) => {
+      if (path === "pulls/3" && !method) {
+        prReads++;
+        if (prReads > 1 && pendingChecks > 0) finalReadHadPendingChecks = true;
+        if (mutated)
+          return { ...s.integration, head: { ...s.integration.head, sha: "9".repeat(40) } };
+        return s.integration;
+      }
+      if (path.startsWith("pulls/3/reviews?")) {
+        pendingChecks++;
+        try {
+          if (pending === "reviews") {
+            await Bun.sleep(15);
+            mutated = true;
+          }
+          return [];
+        } finally {
+          pendingChecks--;
+        }
+      }
+      if (path === "issues/3/comments?per_page=100") {
+        pendingChecks++;
+        try {
+          if (pending === "comments") {
+            await Bun.sleep(15);
+            mutated = true;
+          }
+          return [
+            { user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" },
+          ];
+        } finally {
+          pendingChecks--;
+        }
+      }
+      return api(path, method, body);
+    };
+
+    expect(await maintainPulls(worker, repo)).toEqual([]);
+    expect(s.writes).toEqual([]);
+    expect(prReads).toBe(2);
+    expect(finalReadHadPendingChecks).toBeFalse();
+    expect(
+      s.q.db
+        .query("SELECT 1 FROM pr_retirements WHERE repo=? AND pr=? AND head=?")
+        .get(repo, 3, head),
+    ).toBeNull();
+    const saved = s.q.db
+      .query<{ data: string }, [string]>("SELECT data FROM open_integrations WHERE repo=?")
+      .get(repo);
+    const [row] = JSON.parse(saved!.data);
+    expect(row.processing.status).toBe("blocked");
+    expect(row.processing.reason).toContain("cambió durante la comprobación");
+  }
+});
