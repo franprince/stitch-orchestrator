@@ -1,3 +1,4 @@
+import ast
 import os
 import pathlib
 import subprocess
@@ -419,6 +420,7 @@ jobs:
         "tools/pc-ci/postmerge.py",
     )
     OBSERVED_VALIDATOR_EDIT_COMMIT = "3f1a457534ec64c41482a09a7cce91914abdc8ac"
+    OBSERVED_REGRESSION_CONTEXT_COMMIT = "96d7212844846129f786ed003e1f94777ff35379"
 
     @classmethod
     def _resolve_develop_base(cls, repo_root: pathlib.Path):
@@ -453,7 +455,7 @@ jobs:
         raise RuntimeError(f"Unable to resolve fetched develop base ref in {repo_root}")
 
     @classmethod
-    def _diff_remote_target_against_develop(cls, repo_root: pathlib.Path, target_ref: str):
+    def _origin_fetch_context(cls, repo_root: pathlib.Path):
         remote = subprocess.run(
             ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
             capture_output=True,
@@ -476,6 +478,114 @@ jobs:
                 if "\n" in entry:
                     key, value = entry.split("\n", 1)
                     cfg_args.extend(["-c", f"{key}={value}"])
+        return origin_url, cfg_args
+
+    @classmethod
+    def _read_repo_file(cls, repo_root: pathlib.Path, rel_path: str, target_ref: str = "HEAD"):
+        if target_ref == "HEAD":
+            return (repo_root / rel_path).read_text(encoding="utf-8")
+        has_target = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{target_ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if has_target.returncode == 0:
+            shown = subprocess.run(
+                ["git", "-C", str(repo_root), "show", f"{target_ref}:{rel_path}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return shown.stdout
+        origin_url, cfg_args = cls._origin_fetch_context(repo_root)
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = pathlib.Path(tmp) / "bare.git"
+            subprocess.run(
+                ["git", "init", "--bare", "-q", str(bare)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            fetch = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(bare),
+                    *cfg_args,
+                    "fetch",
+                    "--no-tags",
+                    "--depth=1",
+                    origin_url,
+                    target_ref,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            if fetch.returncode != 0:
+                detail = fetch.stderr.strip() or fetch.stdout.strip()
+                raise RuntimeError(f"Unable to fetch {target_ref} from origin in {repo_root}: {detail}")
+            shown = subprocess.run(
+                ["git", "-C", str(bare), "show", f"FETCH_HEAD:{rel_path}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return shown.stdout
+
+    @classmethod
+    def _missing_observed_regression_commits(
+        cls,
+        repo_root: pathlib.Path,
+        target_ref: str = "HEAD",
+        required_commits: tuple[str, ...] | None = None,
+    ):
+        required = (
+            required_commits
+            if required_commits is not None
+            else (cls.OBSERVED_VALIDATOR_EDIT_COMMIT, cls.OBSERVED_REGRESSION_CONTEXT_COMMIT)
+        )
+        source = cls._read_repo_file(repo_root, "tools/pc-ci/test_postmerge.py", target_ref)
+        tree = ast.parse(source)
+        postmerge_cls = next(
+            (node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PostMerge"),
+            None,
+        )
+        if postmerge_cls is None:
+            return sorted(required)
+        declared: dict[str, set[str]] = {}
+        direct_literals: set[str] = set()
+        for stmt in postmerge_cls.body:
+            if isinstance(stmt, ast.Assign):
+                strings = {
+                    node.value
+                    for node in ast.walk(stmt.value)
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                }
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        declared.setdefault(target.id, set()).update(strings)
+        tested_commits: set[str] = set()
+        for stmt in postmerge_cls.body:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("test_"):
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        direct_literals.add(node.value)
+                    elif (
+                        isinstance(node, ast.Attribute)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id in ("self", "cls", "PostMerge")
+                        and node.attr in declared
+                    ):
+                        tested_commits.update(declared[node.attr])
+        covered = tested_commits | direct_literals
+        return sorted(commit for commit in required if commit not in covered)
+
+    @classmethod
+    def _diff_remote_target_against_develop(cls, repo_root: pathlib.Path, target_ref: str):
+        origin_url, cfg_args = cls._origin_fetch_context(repo_root)
         with tempfile.TemporaryDirectory() as tmp:
             bare = pathlib.Path(tmp) / "bare.git"
             subprocess.run(
@@ -581,6 +691,13 @@ jobs:
         accepted = self._changed_ci_validator_modules(repo_root)
         self.assertEqual(accepted, [], f"Expected scope check to accept current patch: {accepted}")
 
+        missing_in_observed = self._missing_observed_regression_commits(
+            repo_root, self.OBSERVED_REGRESSION_CONTEXT_COMMIT
+        )
+        self.assertEqual(missing_in_observed, [self.OBSERVED_REGRESSION_CONTEXT_COMMIT])
+        missing_in_head = self._missing_observed_regression_commits(repo_root)
+        self.assertEqual(missing_in_head, [])
+
     def test_ci_validator_scope_check_detects_modified_modules(self):
         repo_root = pathlib.Path(__file__).resolve().parents[2]
 
@@ -611,6 +728,8 @@ jobs:
                 target = upstream / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((repo_root / rel).read_bytes())
+            test_file = upstream / "tools/pc-ci/test_postmerge.py"
+            test_file.write_text("class PostMerge:\n    pass\n", encoding="utf-8")
             git(upstream, "add", ".")
             git(upstream, "commit", "-qm", "develop v1")
             v1_sha = git(upstream, "rev-parse", "develop").stdout.strip()
@@ -689,6 +808,7 @@ jobs:
             )
             self.assertNotEqual(has_local_v1.returncode, 0)
             self.assertEqual(self._changed_ci_validator_modules(shallow_root, v1_sha), sorted(self.CI_VALIDATOR_MODULES))
+            self.assertEqual(self._missing_observed_regression_commits(shallow_root, v1_sha, (v2_sha,)), [v2_sha])
             self.assertEqual(self._resolve_develop_base(shallow_root), v2_sha)
             self.assertEqual(self._changed_ci_validator_modules(shallow_root), [])
 
