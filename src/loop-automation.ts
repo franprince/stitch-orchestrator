@@ -5,7 +5,7 @@ import type { LoopAdvice } from "./loop-advisor";
 import { type Board, type LoopTask, type Solution, terminal } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import type { CycleConfig } from "./loop-cycle";
-import { fingerprint, LoopEffects } from "./loop-effects";
+import { fingerprint, isAbortError, LoopEffects } from "./loop-effects";
 import {
   escalationModel,
   hasAstra,
@@ -549,7 +549,8 @@ export class LoopDecisions {
       .immediate();
   }
 
-  async ask(repo: string, q: Question, current: () => boolean) {
+  async ask(repo: string, q: Question, current: () => boolean, signal?: AbortSignal) {
+    if (signal?.aborted) return;
     if (q.routine) {
       await selectWithRoutine(
         this.effects,
@@ -561,6 +562,7 @@ export class LoopDecisions {
           client: this.config.selectionClient,
         },
         current,
+        signal,
       );
       return;
     }
@@ -578,6 +580,7 @@ export class LoopDecisions {
     this.active.add(q.key);
     let decision: Decision | undefined;
     let failure: string | undefined;
+    let aborted = false;
     try {
       const { text } = await loopOpinion(
         repo,
@@ -594,15 +597,27 @@ export class LoopDecisions {
           schemaName: "loop_decision",
           schema,
           maxOutputTokens: q.strong ? 8192 : 2048,
+          signal,
         },
         q.retry,
       );
       failure = "invalid_decision";
       decision = parseDecision(JSON.parse(text), q.options.length);
     } catch (error) {
-      failure ??= modelFailure(error);
+      if (isAbortError(error, signal)) aborted = true;
+      else failure ??= modelFailure(error);
     } finally {
       this.active.delete(q.key);
+    }
+    if (aborted) {
+      // Preempted by an interactive sync or manual mutation. Remove the
+      // uncommitted claim so a subsequent pass can retry cleanly.
+      // Any HTTP request already sent remains counted in loop_model_calls.
+      this.db.run("DELETE FROM loop_decisions WHERE key=? AND result IS NULL AND evidence=?", [
+        q.key,
+        q.evidence,
+      ]);
+      return;
     }
     this.db
       .transaction(() => {

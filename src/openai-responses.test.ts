@@ -162,3 +162,58 @@ test("createOpenAIResponse rejects non-OK HTTP status and malformed envelopes", 
     ).rejects.toThrow("Incomplete or invalid OpenAI response");
   }
 });
+
+test("createOpenAIResponse aborts promptly when caller AbortSignal aborts", async () => {
+  const controller = new AbortController();
+  let seenSignal: AbortSignal | undefined;
+  const request = ((_url: string, init?: RequestInit) => {
+    seenSignal = init?.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const pending = createOpenAIResponse({
+    request,
+    apiKey: "fixture",
+    model: "gpt-6.3-astra",
+    instructions: "Be strict",
+    input: "payload",
+    maxOutputTokens: 8192,
+    schemaName: "pr_review",
+    schema,
+    signal: controller.signal,
+  });
+  await Bun.sleep(0);
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+  controller.abort();
+  expect(seenSignal?.aborted).toBeTrue();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let seenPreAborted: AbortSignal | undefined;
+  const rejectAborted = ((_url: string, init?: RequestInit) => {
+    seenPreAborted = init?.signal ?? undefined;
+    return Promise.reject(init?.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+  }) as unknown as typeof fetch;
+  await expect(
+    createOpenAIResponse({
+      request: rejectAborted,
+      apiKey: "fixture",
+      model: "gpt-6.3-astra",
+      instructions: "Be strict",
+      input: "payload",
+      maxOutputTokens: 8192,
+      schemaName: "pr_review",
+      schema,
+      signal: preAborted.signal,
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(seenPreAborted?.aborted).toBeTrue();
+});
