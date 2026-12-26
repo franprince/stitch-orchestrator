@@ -1070,3 +1070,47 @@ test("re-reads pulls/{num} once when mergeable is null in individual inspection 
     expect(pullFetchCounts.get(items[2].pr)).toBe(1);
   }
 });
+
+test("fillPlan runs scope checks in queue order and never starts one beyond a full batch", async () => {
+  const pulls = makeItems(2).map((item, i) =>
+    makePlannablePull(item.pr, item.head_sha, new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString()),
+  );
+  const inspected: number[] = [];
+  const checked: number[] = [];
+  class TrackingWorker extends Worker {
+    protected override scope(_api: API, _repo: Repo, item: { pr: number }) {
+      checked.push(item.pr);
+      return "allow" as const;
+    }
+  }
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return pulls;
+    if (path === "branches/develop") return { commit: { sha: baseSha } };
+    if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+    const pull = pulls.find((p) => path === "pulls/" + p.number);
+    if (pull) return pull;
+    if (path.includes("/files?")) {
+      const pr = Number(path.split("/")[1]);
+      inspected.push(pr);
+      if (pr === pulls[0].number) await Bun.sleep(10);
+      return [
+        { filename: "src/file-" + pr + ".ts", status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" },
+      ];
+    }
+    throw Error("Unexpected path " + path);
+  };
+  const worker = new TrackingWorker(new Queue(":memory:"), () => api);
+  worker.controls.change(
+    new URLSearchParams({
+      action: "save",
+      revision: String(worker.controls.read().revision),
+      limit: "15",
+      batchSize: "1",
+    }),
+    [repo],
+  );
+  const plan = await worker.plan(repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([pulls[0].number]);
+  expect(inspected).toHaveLength(2);
+  expect(checked).toEqual([pulls[0].number]);
+});

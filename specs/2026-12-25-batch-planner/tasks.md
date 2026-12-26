@@ -15,3 +15,5 @@
   - `bun test` — passed (`1055 pass, 0 fail, 17007 expect() calls` across 58 files), including `src/concurrency.test.ts` (sliding-window execution, deterministic out-of-order consumption, early-stop aborting, same-tick drain deadlock regression, and `shouldSkip` error suppression) and `src/worker-concurrency.test.ts` (15-candidate `nextPlan` and `fillPlan` within `<= 14` waves and `< 80ms` at 5ms RTT, `maxInFlight <= inspectConcurrency`, single-candidate early-exit without lower-priority mutation, at most one `GET pulls/{num}` per `(repo, pr, sha)` when `mergeable` is resolved, single targeted re-read when `mergeable === null`, and deterministic priority/FIFO ordering under inverted delays).
   - `bun run test:pc-ci` — passed (`55 tests`, OK).
 - Local verification is distinct from production worker rollout, which remains manual after merge to `develop`.
+
+- [x] Reproduced a speculative scope check for PR 101 ahead of PR 100 in a one-item batch. Moved admission and repair selection to ordered consumption. The regression verifies both read-only inspections can run but only the selected PR reaches scope review.

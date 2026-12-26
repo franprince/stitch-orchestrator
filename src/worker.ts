@@ -1052,16 +1052,10 @@ export class Worker {
         if (signal.aborted || this.controls.stopped(r)) return;
         const source = await inspectSource(limitedApi, r, j.num, j.sha, { pullCache, signal });
         if (signal.aborted) return;
-        if ("reason" in source) return { j, source };
+        if ("reason" in source) return { j, rejected: source };
         const base = await scopeBase();
         if (signal.aborted) return;
         if (this.loopAdmission?.(r, j.num, j.sha, base) === false) return;
-        if (!this.admitted(limitedApi, r, source.item, base)) {
-          if (priority) return;
-          const repair = await this.repairPlan(r, source.item, base, undefined, source.pull);
-          if (repair) return { j, source, repair };
-          return;
-        }
         let latest = source.pull;
         if (priority && latest.mergeable === null) {
           latest = await limitedApi("pulls/" + source.item.pr);
@@ -1081,7 +1075,7 @@ export class Worker {
             !eligible(latest, r, source.item.head_sha) ||
             Boolean(latest.auto_merge) ||
             Boolean(latest.labels?.some(rejectionLabel)));
-        if (priorityPullBlocked) return { j, source, priorityBlocked: true as const };
+        if (priorityPullBlocked) return;
         const branch = rows.find((p) => p.number === j.num)!.head.ref;
         const [failure, requested] = priority
           ? await Promise.all([
@@ -1091,23 +1085,26 @@ export class Worker {
               }),
             ])
           : [await sourceCI(limitedApi, r, source.item, branch), false];
-        return { j, source, failure, requested };
+        return { j, source, base, failure, requested };
       },
       async (result) => {
         if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
         if (!result) return "continue";
-        const { j, source, failure, repair, priorityBlocked, requested } = result;
-        if (repair) {
-          earlyReturn = repair;
-          return "stop";
-        }
-        if ("reason" in source) {
-          this.note(r, { status: "blocked", reason: source.reason }, j);
-          if (source.eligibility) this.recordEligibility(r, j.num, j.sha, source.eligibility);
+        const { j, rejected } = result;
+        if (rejected) {
+          this.note(r, { status: "blocked", reason: rejected.reason }, j);
+          if (rejected.eligibility) this.recordEligibility(r, j.num, j.sha, rejected.eligibility);
           return "continue";
         }
-        if (priorityBlocked) return "continue";
+        // Admission can start a metered review and update eligibility. Only run it
+        // once all earlier candidates have left capacity for this one.
+        const { source, base, failure, requested } = result;
         const { item } = source;
+        if (!this.admitted(limitedApi, r, item, base)) {
+          if (priority) return "continue";
+          earlyReturn = await this.repairPlan(r, item, base, undefined, source.pull);
+          return earlyReturn ? "stop" : "continue";
+        }
         if (failure === "waiting") {
           this.note(r, { status: "blocked", reason: sourceCIWaiting }, j);
           return "continue";
