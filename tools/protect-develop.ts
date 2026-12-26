@@ -238,6 +238,22 @@ export function parseCliArgs(argv: string[]): CliOptions {
   return { repo, apply, deleteLegacyBranch, requiredApprovals, help };
 }
 
+const UNRELATED_LABEL_DYNAMIC_NAME_PATTERN =
+  /^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*&&\s*github\.event\.action\s*==\s*'labeled'\s*&&\s*github\.event\.label\.name\s*!=\s*'stitch-ci'(?:\s*&&\s*github\.event\.label\.name\s*!=\s*'stitch-ci-pc')?\s*&&\s*'Ignore unrelated label'\s*\|\|\s*'([^'$]+)'\s*\}\}$/;
+
+function resolveJobCheckName(rawName: unknown, jobId: string): string {
+  if (typeof rawName !== "string" || !rawName.trim()) return jobId;
+  const trimmed = rawName.trim();
+  const matched = UNRELATED_LABEL_DYNAMIC_NAME_PATTERN.exec(trimmed);
+  if (matched) {
+    const activeName = matched[1].trim();
+    if (activeName && activeName !== "Ignore unrelated label") {
+      return activeName;
+    }
+  }
+  return trimmed;
+}
+
 function isPushOnlyCondition(rawIf: unknown): boolean {
   if (typeof rawIf !== "string") return false;
   const normalized = rawIf
@@ -294,7 +310,7 @@ export function inspectWorkflowTexts(
     for (const [jobId, rawJob] of Object.entries(rawJobs as Record<string, unknown>)) {
       if (!rawJob || typeof rawJob !== "object" || Array.isArray(rawJob)) continue;
       const job = rawJob as Record<string, unknown>;
-      const name = typeof job.name === "string" && job.name.trim() ? job.name.trim() : jobId;
+      const name = resolveJobCheckName(job.name, jobId);
       const pushOnly = isPushOnlyCondition(job.if);
       jobs.push({ file, jobId, name, pushOnly });
       if (pushOnly) {

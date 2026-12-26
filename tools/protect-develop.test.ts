@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   buildRulesetPayload,
@@ -138,6 +139,167 @@ describe("workflow inspection", () => {
     expect(mutated.errors.some((e) => e.includes("Expected required PR check 'Verify'"))).toBe(
       true,
     );
+  });
+
+  test("maps valid unrelated-label dynamic job names to their active check names", () => {
+    const valid = inspectWorkflowTexts([
+      {
+        file: ".github/workflows/ci.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    types: [opened, synchronize, reopened, labeled]",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && 'Ignore unrelated label' || 'Verify' }}"`,
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+      {
+        file: ".github/workflows/container-release.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    types: [opened, synchronize, reopened, labeled]",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc' && 'Ignore unrelated label' || 'Build and smoke test container' }}"`,
+          "    runs-on: ubuntu-latest",
+          "  publish:",
+          "    name: Publish attested GHCR image",
+          "    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'",
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(valid.errors).toEqual([]);
+    expect(valid.prChecks).toEqual([...EXPECTED_PR_CHECKS]);
+    expect(valid.pushOnlyChecks).toEqual([...PUSH_ONLY_CHECKS]);
+  });
+
+  test("rejects unrecognized dynamic job name expressions and renamed dynamic fallbacks", () => {
+    const invalidExpr = inspectWorkflowTexts([
+      {
+        file: ".github/workflows/ci.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event.action == 'labeled' && 'Ignore unrelated label' || 'Verify' }}"`,
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+      {
+        file: ".github/workflows/container-release.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && 'Ignore unrelated label' || 'Renamed container check' }}"`,
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(invalidExpr.errors.some((e) => e.includes("Expected required PR check 'Verify'"))).toBe(
+      true,
+    );
+    expect(
+      invalidExpr.errors.some((e) =>
+        e.includes("Expected required PR check 'Build and smoke test container'"),
+      ),
+    ).toBe(true);
+    expect(invalidExpr.errors.some((e) => e.includes("Unexpected PR check(s)"))).toBe(true);
+  });
+
+  test("rejects Ignore unrelated label and whitespace-only dynamic fallbacks", () => {
+    const invalidFallbacks = inspectWorkflowTexts([
+      {
+        file: ".github/workflows/ci.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    types: [opened, synchronize, reopened, labeled]",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && 'Ignore unrelated label' || 'Ignore unrelated label' }}"`,
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+      {
+        file: ".github/workflows/container-release.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    types: [opened, synchronize, reopened, labeled]",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc' && 'Ignore unrelated label' || '   ' }}"`,
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(
+      invalidFallbacks.errors.some((e) => e.includes("Expected required PR check 'Verify'")),
+    ).toBe(true);
+    expect(
+      invalidFallbacks.errors.some((e) =>
+        e.includes("Expected required PR check 'Build and smoke test container'"),
+      ),
+    ).toBe(true);
+    expect(invalidFallbacks.errors.some((e) => e.includes("Unexpected PR check(s)"))).toBe(true);
+  });
+
+  test("tracked workflows isolate unrelated PR label concurrency and guard jobs.verify", () => {
+    const specs = [
+      {
+        file: ".github/workflows/ci.yml",
+        groupPrefix: `\${{ github.workflow }}-\${{ github.ref }}`,
+        activeName: "Verify",
+      },
+      {
+        file: ".github/workflows/container-release.yml",
+        groupPrefix: `container-release-\${{ github.ref }}`,
+        activeName: "Build and smoke test container",
+      },
+    ] as const;
+
+    for (const { file, groupPrefix, activeName } of specs) {
+      const doc = Bun.YAML.parse(readFileSync(resolve(REPO_ROOT, file), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      const onField = doc.on as Record<string, unknown>;
+      const pullRequest = onField.pull_request as Record<string, unknown>;
+      const concurrency = doc.concurrency as Record<string, unknown>;
+      const jobs = doc.jobs as Record<string, Record<string, unknown>>;
+      const verify = jobs.verify;
+
+      expect(onField.pull_request_target).toBeUndefined();
+      expect(pullRequest.types).toEqual(["opened", "synchronize", "reopened", "labeled"]);
+      expect(concurrency.group).toBe(
+        `${groupPrefix}\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc' && '-ignored-label' || '' }}`,
+      );
+      expect(concurrency["cancel-in-progress"]).toBe(
+        `\${{ github.event_name == 'pull_request' && !(github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc') }}`,
+      );
+      expect(verify.if).toBe(
+        `\${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'stitch-ci' || github.event.label.name == 'stitch-ci-pc' }}`,
+      );
+      expect(verify.name).toBe(
+        `\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc' && 'Ignore unrelated label' || '${activeName}' }}`,
+      );
+    }
   });
 });
 

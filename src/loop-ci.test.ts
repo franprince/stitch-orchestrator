@@ -406,6 +406,47 @@ test("loopCI fetches unrelated workflows and run jobs in 2 waves with bounded co
   ).rejects.toThrow("later jobs read failed");
 });
 
+test("loopCI blocks Ignore unrelated label jobs", async () => {
+  const api = async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return { total_count: 1, workflows: [{ path: ".github/workflows/ci.yml" }] };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 1,
+        workflow_runs: [
+          {
+            id: 71,
+            path: ".github/workflows/ci.yml",
+            event: "pull_request",
+            head_sha: sha,
+            head_branch: branch,
+            head_repository: { full_name: "franprince/imported" },
+            pull_requests: [{ number: 52, base: { ref: "develop", sha: base }, head: { sha } }],
+            status: "completed",
+            conclusion: "success",
+          },
+        ],
+      };
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path.includes("/71/jobs?"))
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            run_id: 71,
+            head_sha: sha,
+            status: "completed",
+            conclusion: "success",
+            name: "Ignore unrelated label",
+          },
+        ],
+      };
+    throw Error("Unexpected path " + path);
+  };
+  expect(await loopCI(api, "imported", 52, sha, base, branch)).toBe("blocked");
+});
+
 test("loopCI returns blocked when a failed workflow is rerun between reads", async () => {
   const repo = "private-rerun-test";
   const ownerRepo = `franprince/${repo}`;

@@ -60,9 +60,41 @@ class Native(unittest.TestCase):
     def test_matrix_and_both_orchestrator_definitions(self):
         src = SOURCE.replace(b"name: Custom lint", b"strategy:\n      matrix:\n        node: [20, 22]")
         self.assertEqual(native.adapt(src)[1], ["checks (20)", "checks (22)"])
-        for name in ("ci.yml", "container-release.yml"):
+        expected_checks = {
+            "ci.yml": (["Verify"], []),
+            "container-release.yml": (["Build and smoke test container"], ["Publish attested GHCR image"]),
+        }
+        for name, (required, ignored) in expected_checks.items():
             raw = (pathlib.Path(__file__).resolve().parents[2] / ".github/workflows" / name).read_bytes()
-            self.assertEqual(native.adapt(raw)[0], raw)
+            adapted, got_required, got_ignored = native.adapt(raw)
+            self.assertEqual(adapted, raw)
+            self.assertEqual(got_required, required)
+            self.assertEqual(got_ignored, ignored)
+
+    def test_unrelated_label_dynamic_job_names(self):
+        for expr in (
+            b'"$'
+            + b"{{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && 'Ignore unrelated label' || 'Custom lint' }}\"",
+            b'"$'
+            + b"{{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc' && 'Ignore unrelated label' || 'Custom lint' }}\"",
+        ):
+            with self.subTest(expr=expr):
+                _, required, ignored = native.adapt(SOURCE.replace(b"name: Custom lint", b"name: " + expr))
+                self.assertEqual(required, ["Custom lint"])
+                self.assertEqual(ignored, ["publish"])
+
+        for bad_expr in (
+            b"Ignore unrelated label",
+            b'"$'
+            + b"{{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && 'Ignore unrelated label' || 'Ignore unrelated label' }}\"",
+            b'"$'
+            + b"{{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && 'Ignore unrelated label' || '   ' }}\"",
+            b'"$'
+            + b"{{ github.event.action == 'labeled' && 'Ignore unrelated label' || 'Custom lint' }}\"",
+            b'"$' + b"{{ github.event.label.name || 'Custom lint' }}\"",
+        ):
+            with self.subTest(bad_expr=bad_expr), self.assertRaises(ValueError):
+                native.adapt(SOURCE.replace(b"name: Custom lint", b"name: " + bad_expr))
 
     def test_no_unknown_runner_ambiguous_or_privileged_config(self):
         for old, new in [

@@ -1403,7 +1403,7 @@ async function nativeFixture(repo: string) {
   f.db.run("INSERT INTO loop_imports VALUES(?)", [repo]);
   f.hooks.workflow = (
     await Bun.file(new URL("../.github/workflows/ci.yml", import.meta.url)).text()
-  ).replace("name: Verify", "name: Build");
+  ).replace("|| 'Verify'", "|| 'Build'");
   f.run.conclusion = f.jobs[0].conclusion = "failure";
   f.jobs[0].steps = [];
   f.jobs[0].runner_id = 0;
@@ -1563,6 +1563,22 @@ test("two workflows share one PC reservation and both latest attempts must run",
   two.labels = ["stitch-pc-52"];
   expect((await dependencyCI(client, x, result.pc)).state).toBe("passed");
   expect((await dependencyCI(client, x)).state).toBe("blocked");
+});
+
+test("native CI enforces dynamic active check names and blocks Ignore unrelated label jobs", async () => {
+  const repo = "private-dynamic-name";
+  const f = await nativeFixture(repo);
+  const x = { repo, pr: 12, base, head, branch: f.pr.head.ref };
+  // A billing-refused run whose job name does not match the active fallback ('Build') is rejected.
+  f.jobs[0].name = "Other";
+  expect((await dependencyCI(f.api, x)).state).toBe("blocked");
+  f.jobs[0].name = "Ignore unrelated label";
+  expect((await dependencyCI(f.api, x)).state).toBe("blocked");
+  // A completed successful run named 'Ignore unrelated label' is also blocked.
+  f.run.conclusion = f.jobs[0].conclusion = "success";
+  f.jobs[0].runner_id = 1;
+  f.jobs[0].steps = [{ name: "Run tests", conclusion: "success" }];
+  expect((await dependencyCI(f.api, x)).state).toBe("blocked");
 });
 
 test("imported non-enabled apps stay in Dependabot scope, preserve dependency_prs on restart, and appear in dependencyStatus", () => {

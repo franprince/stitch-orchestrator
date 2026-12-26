@@ -32,6 +32,12 @@ LABEL_GUARD = (
     "&& (github.event.label.name == 'stitch-ci' || (" + GUARD + ")))"
 )
 PUSH = re.compile(r"github\.event_name\s*==\s*'push'(?:\s*&&\s*github\.ref\s*==\s*'refs/heads/[\w./-]+')?")
+IGNORED_LABEL_NAME = re.compile(
+    r"^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*&&\s*github\.event\.action\s*==\s*'labeled'\s*"
+    r"&&\s*github\.event\.label\.name\s*!=\s*'stitch-ci'"
+    r"(?:\s*&&\s*github\.event\.label\.name\s*!=\s*'stitch-ci-pc')?\s*"
+    r"&&\s*'Ignore unrelated label'\s*\|\|\s*'([^'$]+)'\s*\}\}$"
+)
 PREFIX = "$" + "{{ "
 
 
@@ -78,6 +84,10 @@ def names(job, key):
         "&& github.event.label.name != 'stitch-ci-pc' && 'Await integration' || 'Verify' }}"
     ):
         name = "Verify"
+    else:
+        matched = IGNORED_LABEL_NAME.fullmatch(name)
+        if matched:
+            name = matched.group(1).strip()
     matrix = job.get("strategy", {}).get("matrix")
     if not matrix:
         check(name and "$" not in name)
@@ -195,7 +205,7 @@ def adapt(raw):
                 pos = nodes[key].start_mark
                 edits.append((pos.index, pos.index, "if: " + value + "\n" + " " * pos.column))
     check(0 < len(required) <= 64 and len(set(required + ignored)) == len(required + ignored))
-    check(all(0 < len(n) <= 200 and n != "Await integration" for n in required))
+    check(all(0 < len(n) <= 200 and n not in ("Await integration", "Ignore unrelated label") for n in required))
     # Validate the entire result, including unchanged jobs, actions, triggers and permissions.
     for start, end, value in sorted(edits, reverse=True):
         text = text[:start] + value + text[end:]
