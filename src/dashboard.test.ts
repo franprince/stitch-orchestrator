@@ -21,7 +21,7 @@ import { dashboardPage } from "./page";
 import { Queue } from "./queue";
 import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
-import { uiText } from "./ui/frame";
+import { dashboardAssets, uiText } from "./ui/frame";
 import { symbols } from "./ui/icons";
 import type { DashboardSnapshot } from "./ui/snapshot";
 import { Worker } from "./worker";
@@ -30,6 +30,22 @@ const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 
 import { GitHubLogin } from "./oauth";
+
+function extractDashboardData(html: string) {
+  const match = html.match(
+    /<script id="dashboard-data" type="application\/json">([\s\S]*?)<\/script>/,
+  );
+  if (!match) throw Error("Missing #dashboard-data JSON script");
+  return match[1];
+}
+
+function extractDashboardScript(html: string) {
+  const json = extractDashboardData(html);
+  return dashboardAssets.dashboardJs.content.replace(
+    /let data = JSON\.parse\([^;]+\);/,
+    `let data = ${json};`,
+  );
+}
 
 function setup(owner = "42", env?: Record<string, string>) {
   const q = new Queue();
@@ -324,13 +340,13 @@ test("PR titles never break out of the script", async () => {
   await login();
   const page = await (await send("")).text();
   expect(page).not.toContain("</script><img");
-  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const code = extractDashboardScript(page);
   expect(() => new Function(code)).not.toThrow();
 });
 
 // Run the served script on #releases, including the shared GitHub sync status.
 function renderReleases(html: string) {
-  const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const code = extractDashboardScript(html);
   class Element {
     constructor(
       _label = "",
@@ -1339,7 +1355,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   expect(page).toContain('value="waiting">Esperando lote</option>');
 
   // Execute the panel script against a minimal DOM harness to verify rendering branches.
-  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const code = extractDashboardScript(page);
   const makeNode = (tag: string): any => {
     const node: any = {
       tagName: tag.toUpperCase(),
@@ -7176,11 +7192,11 @@ test("dashboard client assets harden release notes, refresh, and state fallbacks
   const page = await (await send("")).text();
 
   // Continuous spinner animation during slow refreshes
-  expect(page).toMatch(
+  expect(dashboardAssets.dashboardCss.content).toMatch(
     /#refresh\[aria-busy\] \.icon\s*\{\s*animation: spin 0?\.55s linear infinite;?\s*\}/,
   );
 
-  const script = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const script = extractDashboardScript(page);
   expect(() => new Function(script)).not.toThrow();
 
   const code = script.replace(/\s+/g, " ");
@@ -9766,7 +9782,7 @@ test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars
   }
 
   // Dynamic modal triggers and showDetail focus handling
-  const script = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const script = extractDashboardScript(page);
   expect(script).toContain('association.setAttribute("aria-haspopup", "dialog")');
   expect(script).toContain('more.setAttribute("aria-haspopup", "dialog")');
   expect(script).toContain('help.setAttribute("aria-haspopup", "dialog")');
@@ -9775,7 +9791,7 @@ test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars
   expect(script).toContain("heading.focus({ preventScroll: true })");
 
   // Desktop scrollbar stability and expandable batch-map source rows
-  const style = page.match(/<style>([\s\S]*?)<\/style>/)![1];
+  const style = dashboardAssets.dashboardCss.content;
   expect(style).toMatch(/:root\s*\{[^}]*scrollbar-gutter:\s*stable/);
   expect(style).toContain("grid-auto-rows: minmax(86px, 1fr)");
   expect(style).toMatch(/\.map-track \.join\s*\{[^}]*align-self:\s*stretch/);
@@ -16478,7 +16494,7 @@ test("POST /dashboard/retry-scope enforces auth, CSRF, SHA revision, protects co
 test("PR detail UI renders distinct copy and retry control for Astra provider errors vs confirmed manual reasons", async () => {
   const { panel } = setup();
   const html = dashboardPage(panel.snapshot("t"), "n");
-  const code = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1];
+  const code = extractDashboardScript(html);
   const makeNode = (tag: string): any => ({
     tagName: tag.toUpperCase(),
     children: [] as any[],
@@ -23077,11 +23093,9 @@ test("dashboard snapshots strip internal release fields across page loads, polls
 
   await login();
 
-  // 1. Page load: GET /dashboard embeds lean releases in inline snapshot.
+  // 1. Page load: GET /dashboard embeds lean releases in JSON data block.
   const pageHtml = await (await send("")).text();
-  const match = pageHtml.match(/let data = (\{.*?\});\n/s);
-  expect(match).not.toBeNull();
-  const pageSnapshot = JSON.parse(match![1]);
+  const pageSnapshot = JSON.parse(extractDashboardData(pageHtml));
   assertLeanReleases(pageSnapshot.releases);
 
   // 2. Poll: GET /dashboard/data returns lean releases.

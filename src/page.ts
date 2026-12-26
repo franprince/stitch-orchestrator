@@ -1,23 +1,9 @@
 import { antenna, avatar, rocket } from "./ui/art";
-import { brand, frame, gatePage, uiText } from "./ui/frame";
+import { brand, dashboardAssets, frame, gatePage } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
 import type { DashboardSnapshot } from "./ui/snapshot";
 
-const css =
-  uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
-const client =
-  uiText("classification.js") +
-  uiText("batch-map.js") +
-  uiText("loops.js") +
-  uiText("selector.js") +
-  uiText("processing.js") +
-  uiText("resolution.js") +
-  uiText("conflicts.js") +
-  uiText("unblock.js") +
-  uiText("reasons.js") +
-  uiText("panel.js");
-
-export function loginPage(error: boolean) {
+export function loginPage(error: boolean, stylesheet = dashboardAssets.commonCss.path) {
   return gatePage(
     "Acceso",
     `<h1>Panel privado</h1>
@@ -25,16 +11,25 @@ export function loginPage(error: boolean) {
     ${error ? '<p role="alert">No se pudo verificar el acceso. Volvé a iniciar sesión con la cuenta autorizada.</p>' : ""}
     <a class="btn primary" href="/dashboard/login">Ingresar con GitHub →</a>`,
     '<a href="/">← Estado del servicio</a>',
+    false,
+    stylesheet,
   );
 }
 
-export function errorPage(title: string, heading: string, message: string) {
+export function errorPage(
+  title: string,
+  heading: string,
+  message: string,
+  stylesheet = dashboardAssets.commonCss.path,
+) {
   return gatePage(
     title,
     `<h1>${heading}</h1>
     <p role="alert">${message}</p>
     <a class="btn primary" href="/dashboard">Volver al panel →</a>`,
     '<a href="/">← Estado del servicio</a>',
+    false,
+    stylesheet,
   );
 }
 
@@ -329,7 +324,15 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
 </dialog>`;
 
-export function dashboardPage(data: DashboardSnapshot, nonce: string, preview = false) {
+export function dashboardPage(
+  data: DashboardSnapshot,
+  nonce: string,
+  preview = false,
+  assets: { css: string; js: string } = {
+    css: dashboardAssets.dashboardCss.path,
+    js: dashboardAssets.dashboardJs.path,
+  },
+) {
   // Older workers omit the tenant fields until their first coordinated rollout.
   const owner = data.githubOwner ?? "franprince";
   if (typeof owner !== "string" || !/^[a-zA-Z0-9-]{1,39}$/.test(owner))
@@ -448,11 +451,8 @@ ${help}
     </div>
   </form>
 </dialog>
-<script nonce="${nonce}">
-"use strict";
-let data = ${JSON.stringify(data).replaceAll("<", "\\u003c")};
-${client}
-</script>`,
-    css,
+<script id="dashboard-data" type="application/json">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script>
+<script src="${assets.js}" nonce="${nonce}" defer></script>`,
+    assets.css,
   );
 }
