@@ -33,7 +33,7 @@ check_state() {
         const text=await response.text();
         const standalone = TARGET.startsWith("http://ui:");
         if(standalone && response.headers.get("X-Stitch-UI")!=="standalone") throw Error("Wrong renderer");
-        const data=JSON.parse(standalone ? text.match(/let data = (.*);\n/)[1] : text);
+        const data=JSON.parse(standalone ? text.match(/<script id="dashboard-data" type="application\/json">([\s\S]*?)<\/script>/)[1] : text);
         if(data.csrf!=="b".repeat(64) || data.quota.used!==1) throw Error("Lost session or quota changed");
         if(data.currentBatches.some(b=>b.id==="smoke" && b.state===EXPECTED)) process.exit(0);
       }

@@ -105,6 +105,14 @@ Local verification for 49 passed with Bun 1.4.5, Biome (`247` files clean), `tsc
 
 Local verification for the follow-up passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,113 Bun tests and 56 PC CI tests. The full Bun suite ran in an isolated checkout. Stitch requests used simulated responses. No production rollout.
 
+## Project review preferences
+
+- [x] Route review and scope through the saved preference without replay.
+- [x] Apply and verify the rolling local limit and usage counts.
+- [x] Document behavior and local validation.
+
+Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,140 Bun tests and 56 offline PC tests. Chromium preview covered project selection, section navigation, save and reload, switching back from the batch model selector, unsaved edits and widths from 320 to 1350 px. Provider calls were simulated. No deployment or production setting change.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.

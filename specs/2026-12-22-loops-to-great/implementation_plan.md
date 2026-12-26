@@ -94,6 +94,10 @@ For the manual switch to the attested worker image, retain deployment reporting 
 
 For the review follow-up, enforce shared cooldowns at the Stitch transport boundary and before claiming work. Preserve per-suggestion dismissal waits. Revalidate feedback after scanning tasks, validate nested responses, and cover races with controlled transports and SQLite.
 
+## Project review preferences
+
+Use the project controls from the dashboard follow-up inside the existing LoopEffects immediate transaction. Reuse the PC lease and receipt, check the rolling budget before new Claude claims, and keep polling existing sessions. Exercise both providers, concurrency, expiry and restart behavior.
+
 ## Read-only inspection and base-branch advice
 
 - 50. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.
