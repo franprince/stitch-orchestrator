@@ -15,6 +15,7 @@ import {
   WrongProject,
 } from "./loop-api";
 import type { LoopAutomation } from "./loop-automation";
+import { LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
@@ -4033,6 +4034,358 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
   } finally {
     db.query = origQuery;
   }
+});
+
+test("requestSync preempts stalled selection loopOpinion, wakes immediately, and leaves no permanent error in loop_decisions", async () => {
+  let stallFirst = true;
+  let startedModel!: () => void;
+  const modelInFlight = new Promise<void>((resolve) => {
+    startedModel = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const answer = { action: "start", choice: 1, reason: "Alcance acotado." };
+  const request = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    if (stallFirst) {
+      stallFirst = false;
+      seenSignal = init?.signal ?? undefined;
+      startedModel();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    }
+    return Response.json({
+      model: "gpt-6.3-astra",
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: JSON.stringify(answer) }],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+    request,
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a")];
+  let reads = 0;
+  const origRead = app.api.read;
+  app.api.read = async (r) => {
+    reads++;
+    return origRead(r);
+  };
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await modelInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(app.loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(reads).toBe(1);
+  expect(app.started).toEqual([]);
+  // No permanent error row was written to loop_decisions.
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(0);
+
+  // Subsequent pass runs a fresh Stitch sync and succeeds without being poisoned.
+  await app.loops.tick();
+  expect(reads).toBe(2);
+  expect(calls).toBe(2);
+  expect(app.started).toEqual(["a"]);
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(1);
+});
+
+test("mutate queuing a manual start preempts stalled loopOpinion and dispatches immediately on the next cycle", async () => {
+  let startedModel!: () => void;
+  const modelInFlight = new Promise<void>((resolve) => {
+    startedModel = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  const request = (async (_url: string, init?: RequestInit) => {
+    seenSignal = init?.signal ?? undefined;
+    startedModel();
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+    request,
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a"), solution("c")];
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await modelInFlight;
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  const { result } = app.loops.mutate(requestPicks("key-c"));
+  expect(result).toBe("queued");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(0);
+
+  // Next tick dispatches the manual order immediately.
+  app.source.solutions = [solution("c")];
+  await app.loops.tick();
+  expect(app.started).toEqual(["c"]);
+});
+
+test("requestSync during in-flight selection fireRoutine preserves the receipt, avoids duplicate fires, and counts hourly quota", async () => {
+  let startedRoutine!: () => void;
+  const routineInFlight = new Promise<void>((resolve) => {
+    startedRoutine = resolve;
+  });
+  let finishRoutine!: (response: Response) => void;
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const request = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    seenSignal = init?.signal ?? undefined;
+    startedRoutine();
+    return await new Promise<Response>((resolve, reject) => {
+      finishRoutine = resolve;
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: {
+      NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_select-test",
+      NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "tok-test",
+    },
+    request,
+    selectionClient: () => async (path: string) => {
+      if (path === "branches/develop") return { commit: { sha: "a".repeat(40) } };
+      throw Error("not found");
+    },
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a")];
+  const effects = new LoopEffects(app.db);
+  const now = Date.now();
+  for (let i = 0; i < 29; i++) {
+    app.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      `prior-select-${i}`,
+      repo,
+      "routine-selection",
+      `prior-${i}`,
+      now - 1000,
+      JSON.stringify({ id: `p${i}`, session: `cse_p${i}`, started: now - 1000 }),
+    ]);
+  }
+  expect(effects.routineDelay(repo, "other-selection", now, true)).toBeUndefined();
+
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await routineInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(app.loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  // Once POST /fire is in flight, caller cancellation must not abort it.
+  expect(seenSignal?.aborted).toBeFalse();
+
+  finishRoutine(Response.json({ claude_code_session_id: "cse_routine-1" }));
+  await firstTick;
+  expect(calls).toBe(1);
+  const saved = app.db
+    .query<{ state: string; result: string }, []>(
+      "SELECT state, result FROM loop_effects WHERE kind='routine-selection' AND id NOT LIKE 'prior-select-%'",
+    )
+    .all();
+  expect(saved).toHaveLength(1);
+  expect(saved[0].state).toBe("sent");
+  expect(JSON.parse(saved[0].result)).toMatchObject({ session: "cse_routine-1" });
+  expect(effects.routineDelay(repo, "other-selection", Date.now(), true)).toMatchObject({
+    limited: true,
+  });
+
+  // Next tick polls the saved session instead of firing a duplicate routine.
+  await app.loops.tick();
+  expect(calls).toBe(1);
+});
+
+test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance without poisoning loop_effects", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+
+  let stallFirst = true;
+  let startedReview!: () => void;
+  const reviewInFlight = new Promise<void>((resolve) => {
+    startedReview = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const reviewRequest = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    if (stallFirst) {
+      stallFirst = false;
+      seenSignal = init?.signal ?? undefined;
+      startedReview();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    }
+    return Response.json({
+      model: "gpt-6.3-astra",
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({
+                verdict: "complete",
+                path: "",
+                reason: "Objetivo cumplido sin cambios de codigo.",
+              }),
+            },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const doneTask: LoopTask = {
+    id: "t-done",
+    assessment: "a1",
+    goals: ["goal"],
+    insights: ["i1"],
+    title: "Audit summary",
+    outcome: "Everything verified cleanly.",
+    state: "COMPLETED",
+    updated: 10,
+  };
+  const board: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop", health: 2 }],
+    activeInsights: [{ id: "i1", title: "Audit", goals: ["goal"], updated: 10 }],
+    etags: new Map([["i1", "etag-1"]]),
+    solutions: [],
+    tasks: [doneTask],
+  };
+  let resolved = 0;
+  const google = {
+    read: async () => structuredClone(board),
+    check: async () => true,
+    start: async () => {
+      throw Error("unexpected");
+    },
+    readGoal: async () => ({ id: "goal", title: "Loop", health: 2 }),
+    generation: async () => undefined,
+    generate: async () => {
+      throw Error("unexpected");
+    },
+    assess: async () => {
+      throw Error("unexpected");
+    },
+    insight: async () => ({ state: "ACTIVE", etag: "etag-1" }),
+    resolve: async () => {
+      resolved++;
+    },
+    dismiss: async () => {},
+    readTask: async () => structuredClone(doneTask),
+    message: async () => "",
+    archiveTask: async () => {},
+    workspaceBranch: async () => "develop",
+  };
+  const loops = new Loops(
+    db,
+    [repo],
+    google,
+    () => false,
+    metrics,
+    4,
+    () => [],
+    {
+      repos: [repo],
+      env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+      cycle: {
+        google,
+        env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+        request: reviewRequest,
+        batches: [],
+      },
+    },
+  );
+  let wakes = 0;
+  loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = loops.tick();
+  await reviewInFlight;
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(db.query("SELECT * FROM loop_effects WHERE kind='review'").all()).toHaveLength(0);
+  expect(resolved).toBe(0);
+
+  // Subsequent tick completes the review cleanly.
+  await loops.tick();
+  expect(calls).toBe(2);
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_effects WHERE kind='review'").all(),
+  ).toEqual([{ state: "sent" }]);
+  expect(resolved).toBe(1);
 });
 
 test("settings revision drift during run() review pass aborts further review actions", async () => {

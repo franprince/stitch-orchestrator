@@ -117,6 +117,8 @@ export class Loops {
   private dismissalErrors = new Map<string, Map<string, DismissalError>>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
+  private automationAbort?: AbortController;
+  private syncing = false;
   private stopping = false;
   private pollTimer?: ReturnType<typeof setTimeout>;
   private lastManualSync = 0;
@@ -1010,6 +1012,8 @@ export class Loops {
     }
 
     if (result === "queued" || result === "cancelled") this.manualRevision++;
+    if (result === "queued" || result === "saved" || result === "retried" || result === "cancelled")
+      this.automationAbort?.abort();
     if (result === "queued" || result === "saved" || result === "retried") this.wake();
     if (!withBoard || result === "invalid" || result === "stale") return { result };
     const board = archivedState
@@ -1034,6 +1038,7 @@ export class Loops {
   requestSync(now = Date.now(), cooldownMs = LOOP_SYNC_COOLDOWN_MS): "syncing" | "cooldown" {
     if (this.syncCooldownRemainingMs(now, cooldownMs) > 0) return "cooldown";
     this.lastManualSync = now;
+    this.automationAbort?.abort();
     this.syncProjects();
     return "syncing";
   }
@@ -1048,7 +1053,7 @@ export class Loops {
         .finally(() => {
           this.githubSyncing = undefined;
         });
-    if (imported || !this.running) this.wake();
+    if (imported || !this.syncing) this.wake();
   }
 
   forgetRepo(repo: string) {
@@ -1166,8 +1171,9 @@ export class Loops {
     settingsRevision: number,
     syncAt: number,
     githubStamp: number | undefined,
+    signal?: AbortSignal,
   ) {
-    if (this.shouldSkipRepo(repo, snapshot)) return false;
+    if (signal?.aborted || this.shouldSkipRepo(repo, snapshot)) return false;
     const now = Date.now();
     const latest = this.githubFreshness(now);
     return (
@@ -1190,12 +1196,17 @@ export class Loops {
     if (this.retryAt()) return;
     // Isolate this poll from the worker's CI and release timers.
     const cap = Math.max(1, Math.min(4, Math.floor(this.syncConcurrency) || 1));
-    await mapWithConcurrency(
-      [...this.repos],
-      cap,
-      (repo) => this.sync(repo),
-      () => Boolean(this.retryAt()),
-    );
+    this.syncing = true;
+    try {
+      await mapWithConcurrency(
+        [...this.repos],
+        cap,
+        (repo) => this.sync(repo),
+        () => Boolean(this.retryAt()),
+      );
+    } finally {
+      this.syncing = false;
+    }
     if (this.retryAt()) return;
     const snap = this.snapshot();
     let active = snap.active;
@@ -1249,72 +1260,81 @@ export class Loops {
           "SELECT 1 FROM (SELECT purpose FROM loop_model_calls ORDER BY id DESC LIMIT 1) WHERE purpose IN ('review','scope','repair')",
         )
         .get();
-    if (selectFirst) {
-      await this.automate(inventory);
-      inventory = this.snapshot();
+    const abort = new AbortController();
+    this.automationAbort = abort;
+    try {
+      if (selectFirst) {
+        await this.automate(inventory, abort.signal);
+        inventory = this.snapshot();
+      }
+      if (this.cycle && this.metrics && !this.retryAt() && !abort.signal.aborted) {
+        const github = this.githubFreshness(Date.now());
+        const projects = inventory.projects.filter(
+          (p) => p.ready && this.canAutomate(p.repo) && github.fresh.has(p.repo),
+        );
+        const last = this.db
+          .query<{ repo: string }, []>("SELECT repo FROM loop_cursor WHERE id=2")
+          .get();
+        if (last)
+          projects.push(...projects.splice(0, projects.findIndex((p) => p.repo === last.repo) + 1));
+        let reviews = 0;
+        let subscriptions = 0;
+        const repos = projects.map((p) => p.repo);
+        const rows = Map.groupBy(this.metrics.rowsForRepos(repos), (r) => r.repo);
+        const history = Map.groupBy(this.batches?.(repos) ?? [], (b) => b.repo);
+        await mapWithConcurrency(projects, 2, async (p) => {
+          const repo = p.repo;
+          const snapshot = this.boards.get(repo);
+          if (!snapshot) return;
+          const current = () =>
+            this.isAutomationFresh(
+              repo,
+              snapshot,
+              revision,
+              snap.revision,
+              p.at,
+              github.stamps.get(repo),
+              abort.signal,
+            );
+          if (!current()) return;
+          try {
+            const claimReview = (subscription: boolean) => {
+              if (subscription) {
+                if (subscriptions >= reviewSlots.worker) return false;
+                subscriptions++;
+              } else {
+                if (reviews >= 3) return false;
+                reviews++;
+              }
+              this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
+              return true;
+            };
+            await this.cycle!.advance({
+              repo,
+              claimReview,
+              board: snapshot.board,
+              tasks: p.tasks,
+              rows: rows.get(repo) ?? [],
+              history: history.get(repo) ?? [],
+              current,
+              signal: abort.signal,
+            });
+          } catch {
+            if (!abort.signal.aborted && this.boards.get(repo) === snapshot)
+              snapshot.error = "Error de verificación. Se volverá a intentar.";
+          }
+        });
+      }
+      if (
+        !selectFirst &&
+        !abort.signal.aborted &&
+        revision === this.manualRevision &&
+        Object.values(snap.automation).some((mode) => mode.enabled)
+      )
+        await this.automate(inventory, abort.signal);
+    } finally {
+      if (this.automationAbort === abort) this.automationAbort = undefined;
     }
-    if (this.cycle && this.metrics && !this.retryAt()) {
-      const github = this.githubFreshness(Date.now());
-      const projects = inventory.projects.filter(
-        (p) => p.ready && this.canAutomate(p.repo) && github.fresh.has(p.repo),
-      );
-      const last = this.db
-        .query<{ repo: string }, []>("SELECT repo FROM loop_cursor WHERE id=2")
-        .get();
-      if (last)
-        projects.push(...projects.splice(0, projects.findIndex((p) => p.repo === last.repo) + 1));
-      let reviews = 0;
-      let subscriptions = 0;
-      const repos = projects.map((p) => p.repo);
-      const rows = Map.groupBy(this.metrics.rowsForRepos(repos), (r) => r.repo);
-      const history = Map.groupBy(this.batches?.(repos) ?? [], (b) => b.repo);
-      await mapWithConcurrency(projects, 2, async (p) => {
-        const repo = p.repo;
-        const snapshot = this.boards.get(repo);
-        if (!snapshot) return;
-        const current = () =>
-          this.isAutomationFresh(
-            repo,
-            snapshot,
-            revision,
-            snap.revision,
-            p.at,
-            github.stamps.get(repo),
-          );
-        if (!current()) return;
-        try {
-          const claimReview = (subscription: boolean) => {
-            if (subscription) {
-              if (subscriptions >= reviewSlots.worker) return false;
-              subscriptions++;
-            } else {
-              if (reviews >= 3) return false;
-              reviews++;
-            }
-            this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
-            return true;
-          };
-          await this.cycle!.advance({
-            repo,
-            claimReview,
-            board: snapshot.board,
-            tasks: p.tasks,
-            rows: rows.get(repo) ?? [],
-            history: history.get(repo) ?? [],
-            current,
-          });
-        } catch {
-          if (this.boards.get(repo) === snapshot)
-            snapshot.error = "Error de verificación. Se volverá a intentar.";
-        }
-      });
-    }
-    if (
-      !selectFirst &&
-      revision === this.manualRevision &&
-      Object.values(snap.automation).some((mode) => mode.enabled)
-    )
-      await this.automate(inventory);
   }
 
   private async submit(repo: string, snapshot: Snapshot, item: Solution, automatic = false) {
@@ -1358,7 +1378,7 @@ export class Loops {
     }
   }
 
-  private async automate(snap: ReturnType<Loops["snapshot"]>) {
+  private async automate(snap: ReturnType<Loops["snapshot"]>, signal?: AbortSignal) {
     const actions: AutomaticPlan[] = [];
     const manualRevision = this.manualRevision;
     const now = Date.now();
@@ -1388,6 +1408,7 @@ export class Loops {
     let asked = false;
     const startsByRepo = new Map<string, Solution[]>();
     for (const { repo, githubAt, plan: initial, tasks } of actions) {
+      if (signal?.aborted) break;
       if (initial.action === "start" && active >= snap.limit) continue;
       const poll = initial.action === "ask" && initial.question.routine?.poll;
       if (initial.action === "ask" && !poll) {
@@ -1423,6 +1444,7 @@ export class Loops {
           snap.revision,
           snapshot.at,
           githubAt,
+          signal,
         ) &&
         (evaluated || this.decisions!.subscription(repo) || this.budget.canSelect()) &&
         !snap.pending.some((o) => o.repo === repo);
@@ -1455,7 +1477,7 @@ export class Loops {
           this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
           asked = true;
         }
-        await this.decisions!.ask(repo, plan.question, current);
+        await this.decisions!.ask(repo, plan.question, current, signal);
         evaluated = true;
         if (!current()) continue;
         plan = this.decisions!.plan(repo, board, tasks, plan.options);

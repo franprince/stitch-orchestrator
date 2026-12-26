@@ -145,3 +145,56 @@ test("createAnthropicMessage rejects non-OK HTTP status and malformed envelopes"
     }
   }
 });
+
+test("createAnthropicMessage aborts promptly when caller AbortSignal aborts", async () => {
+  const controller = new AbortController();
+  let seenSignal: AbortSignal | undefined;
+  const request = ((_url: string, init?: RequestInit) => {
+    seenSignal = init?.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const pending = createAnthropicMessage({
+    request,
+    apiKey: "fixture",
+    model: "claude-fable-5-2",
+    instructions: "Be strict",
+    input: "payload",
+    maxOutputTokens: 8192,
+    schema,
+    signal: controller.signal,
+  });
+  await Bun.sleep(0);
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+  controller.abort();
+  expect(seenSignal?.aborted).toBeTrue();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let seenPreAborted: AbortSignal | undefined;
+  const rejectAborted = ((_url: string, init?: RequestInit) => {
+    seenPreAborted = init?.signal ?? undefined;
+    return Promise.reject(init?.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+  }) as unknown as typeof fetch;
+  await expect(
+    createAnthropicMessage({
+      request: rejectAborted,
+      apiKey: "fixture",
+      model: "claude-fable-5-2",
+      instructions: "Be strict",
+      input: "payload",
+      maxOutputTokens: 8192,
+      schema,
+      signal: preAborted.signal,
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(seenPreAborted?.aborted).toBeTrue();
+});
