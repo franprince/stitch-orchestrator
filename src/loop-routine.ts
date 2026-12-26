@@ -89,7 +89,8 @@ export function routineVote(body: string, paths: string[], allowObsolete: boolea
 
 export type CodexOffer = {
   provider: "codex";
-  purpose: "scope" | "review";
+  purpose: "scope" | "review" | "opinion";
+  feedback?: string;
   pr: number;
   sha: string;
   base: string;
@@ -172,7 +173,8 @@ export async function routineReview(
   // A Codex review may also establish scope, never a second opinion
   // on GitHub Codex feedback. Store a digest, not the patch.
   let offer: string | undefined;
-  if (purpose === "scope" || (purpose === "review" && proof && context)) {
+  const opinion = purpose === "opinion" && /^[a-f0-9]{128}$/.test(evidence);
+  if (purpose === "scope" || opinion || (purpose === "review" && proof && context)) {
     const candidate: CodexOffer = {
       provider: "codex",
       purpose,
@@ -180,7 +182,8 @@ export async function routineReview(
       sha: item.head_sha,
       base,
       refreshBase,
-      patch: proof?.patch ?? evidence,
+      patch: opinion ? evidence.slice(0, 64) : (proof?.patch ?? evidence),
+      ...(opinion && { feedback: evidence.slice(64) }),
       context,
       proof: proof && { patch: proof.patch, hold: proof.hold },
       autonomous: true,
@@ -189,51 +192,63 @@ export async function routineReview(
     if (!sensitivePatch(encoded.replaceAll('\\"', '"'))) offer = encoded;
   }
   let fired = false;
-  const receipt = await effects.once(
-    repo,
-    kind,
-    subject,
-    revision,
-    async () => {
-      const id = randomBytes(16).toString("hex");
-      const payload = JSON.stringify({
-        mode: "loop-review",
-        purpose,
-        id,
-        repository: fullName(repo),
-        ...job,
-        base: "develop",
-        ...target,
-        branch: "claude/review-" + id,
-        context,
-      });
-      if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
-      fired = true;
-      const started = Date.now();
-      const session = await fireRoutine(effects.budget, config.id, config.token, payload, request);
-      if (!session) throw Error("Unconfirmed trigger");
-      return JSON.stringify({
-        id,
-        session,
-        started,
-        pr: item.pr,
-        sha: item.head_sha,
-        refreshBase,
-        proof,
-        autonomous: true,
-      });
-    },
-    { trigger: config.id, codexOffer: offer },
-  );
+  const transfer =
+    purpose === "review" ? effects.timeoutReview(repo, subject, revision, offer) : undefined;
+  const receipt =
+    transfer ??
+    (await effects.once(
+      repo,
+      kind,
+      subject,
+      revision,
+      async () => {
+        const id = randomBytes(16).toString("hex");
+        const payload = JSON.stringify({
+          mode: "loop-review",
+          purpose,
+          id,
+          repository: fullName(repo),
+          ...job,
+          base: "develop",
+          ...target,
+          branch: "claude/review-" + id,
+          context,
+        });
+        if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
+        fired = true;
+        const started = Date.now();
+        const session = await fireRoutine(
+          effects.budget,
+          config.id,
+          config.token,
+          payload,
+          request,
+        );
+        if (!session) throw Error("Unconfirmed trigger");
+        return JSON.stringify({
+          id,
+          session,
+          started,
+          pr: item.pr,
+          sha: item.head_sha,
+          refreshBase,
+          proof,
+          autonomous: true,
+        });
+      },
+      { trigger: config.id, codexOffer: offer },
+    ));
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry" && receipt.result)
-    return { note: "Cupo de Claude agotado. En cola para Codex en la PC.", queued: true };
+    return { note: "En cola para Codex en la PC.", queued: true };
   if (receipt.state === "retry")
     return { note: "Claude rechazó el envío. Se reintentará automáticamente." };
   if (receipt.state !== "sent" || !receipt.result)
     return { note: "Envío a Claude sin confirmar. No se repetirá." };
   const task: {
     provider?: string;
+    pr?: number;
+    sha?: string;
     failed?: boolean;
     id: string;
     session: string;
@@ -255,6 +270,21 @@ export async function routineReview(
     : fired
       ? undefined
       : await routineResult(api, target, job, task);
+  if (
+    !reply &&
+    purpose === "review" &&
+    !fired &&
+    !task.provider &&
+    task.pr === item.pr &&
+    task.sha === item.head_sha &&
+    !task.empty &&
+    task.session &&
+    task.id &&
+    Date.now() - task.started >= 3600000 &&
+    offer &&
+    effects.timeoutReview(repo, subject, revision, offer, receipt.result)
+  )
+    return { queued: true, note: "En cola para Codex en la PC." };
   if (!reply)
     return {
       pending: Date.now() - task.started < 3600000,

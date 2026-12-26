@@ -45,7 +45,7 @@ export function reviewVerdict(batch: Batch) {
   if (batch.primaryReviews?.some((r) => r.verdict === "manual")) return "manual";
   if (batch.reason?.code === "review_blocked") return "blocked";
   if (!batch.reason && batch.message === blockedReview) return "blocked";
-  if (batch.head || batch.state === "requeued") return "ok";
+  if (batch.head || (batch.state === "requeued" && !batch.timeoutRetry)) return "ok";
   if (batch.state === "awaiting") return "pending";
   return "unknown";
 }
