@@ -165,6 +165,19 @@ export async function claimCodex(
           (feedback.verdict !== undefined && feedback.verdict !== "uncertain"))
       )
         continue;
+      const [freshPull, freshDevelop] = await Promise.all([
+        api("pulls/" + pr),
+        api("branches/develop"),
+      ]);
+      const currentDevelopSha = freshDevelop?.commit?.sha;
+      if (typeof currentDevelopSha === "string" && oid.test(currentDevelopSha))
+        developShas.set(repo, currentDevelopSha);
+      if (
+        !writablePR(freshPull, repo, pr, sha) ||
+        freshPull.head.ref !== item.branch ||
+        currentDevelopSha !== base
+      )
+        continue;
       // Do not hold a SQLite write lock across GitHub reads. A Claude retry,
       // changed task, paused project or second PC must invalidate this claim.
       const result = JSON.stringify({ ...task, claim, paths: item.paths, started: Date.now() });

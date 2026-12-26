@@ -149,7 +149,7 @@ test("EXPLAIN QUERY PLAN for claimCodex uses idx_loop_effects_codex_retry withou
   expect(plan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
 });
 
-test("claimCodex caches branches/develop per repo, skips inspectSource on stale bases, fetches pulls/{pr} once, and snapshots readiness", async () => {
+test("claimCodex caches branches/develop per repo for initial filtering, skips inspectSource on stale bases, revalidates before claiming, and snapshots readiness", async () => {
   const repo = "cached-app";
   const staleBase = "c".repeat(40);
   const { db } = new Queue();
@@ -257,21 +257,24 @@ test("claimCodex caches branches/develop per repo, skips inspectSource on stale 
 
   expect(job).not.toBeNull();
   expect(job?.id).toBe(String(11).padStart(64, "0"));
-  // branches/develop is fetched once for the repo, stale offers skip inspectSource, and pulls/111 is fetched once.
-  expect(calls.filter((p) => p === "branches/develop")).toHaveLength(1);
-  expect(calls.filter((p) => p === `pulls/${validPr}`)).toHaveLength(1);
+  // branches/develop is cached for initial filtering (skipping all 11 stale offers without inspectSource),
+  // and both pulls/111 and branches/develop are revalidated once before claiming the valid offer.
+  expect(calls.filter((p) => p === "branches/develop")).toHaveLength(2);
+  expect(calls.filter((p) => p === `pulls/${validPr}`)).toHaveLength(2);
   expect(calls.some((p) => /^pulls\/10\d/.test(p) || p.startsWith("pulls/110"))).toBeFalse();
   expect(calls).toEqual([
     "branches/develop",
     `pulls/${validPr}`,
     `pulls/${validPr}/files?per_page=100`,
     `compare/${base}...${head}?per_page=1`,
+    `pulls/${validPr}`,
+    "branches/develop",
   ]);
-  // 4 snapshot queries + 4 controls.guard() pause checks + 4 fresh take() readiness queries = 12.
-  expect(readinessQueries).toBe(12);
+  // 4 snapshot queries + 6 controls.guard() pause checks + 4 fresh take() readiness queries = 14.
+  expect(readinessQueries).toBe(14);
 });
 
-test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and fetches pulls/{pr} once", async () => {
+test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {
   const repo = "opinion-app";
   const { db } = new Queue();
   new LoopEffects(db);
@@ -393,7 +396,201 @@ test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opin
   expect(job?.id).toBe("f".repeat(64));
   expect(job?.purpose).toBe("opinion");
   expect(maxConcurrent).toBe(3);
-  expect(calls.filter((p) => p === "pulls/55")).toHaveLength(1);
-  expect(calls.filter((p) => p === "branches/develop")).toHaveLength(1);
-  expect(calls).toHaveLength(6);
+  expect(calls.filter((p) => p === "pulls/55")).toHaveLength(2);
+  expect(calls.filter((p) => p === "branches/develop")).toHaveLength(2);
+  expect(calls).toHaveLength(8);
+});
+
+test("claimCodex rejects assignment if branches/develop advances while reading the patch", async () => {
+  const repo = "moving-base-app";
+  const nextBase = "d".repeat(40);
+  const { db } = new Queue();
+  new LoopEffects(db);
+  new LoopApps(
+    db,
+    [repo],
+    () => "",
+    () => false,
+    "",
+  );
+  new ReviewControls(db);
+
+  const files = [
+    {
+      filename: "src/calc.ts",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      patch: "@@ -1 +1 @@\n-return x;\n+return x+1;",
+    },
+  ];
+  const makePr = (num: number) => ({
+    number: num,
+    state: "open",
+    draft: false,
+    merged: false,
+    labels: [],
+    changed_files: 1,
+    additions: 1,
+    deletions: 1,
+    head: { sha: head, ref: `stitch/pr-${num}`, repo: { full_name: `franprince/${repo}` } },
+    base: { sha: base, ref: "develop" },
+    mergeable: true,
+    mergeable_state: "clean",
+  });
+  let currentDevelop = base;
+  const apiFor =
+    (num: number): API =>
+    async (path) => {
+      if (path === `pulls/${num}`) return makePr(num);
+      if (path === "branches/develop") return { commit: { sha: currentDevelop } };
+      if (path === `pulls/${num}/files?per_page=100`) return files;
+      if (path.startsWith("compare/")) {
+        // Simulate develop advancing while the patch is being read.
+        currentDevelop = nextBase;
+        return { base_commit: { sha: base }, merge_base_commit: { sha: base }, files };
+      }
+      return [];
+    };
+
+  const { sha256 } = prepareReview(
+    await fromGitHub(
+      async (path) => {
+        if (path.startsWith("compare/"))
+          return { base_commit: { sha: base }, merge_base_commit: { sha: base }, files };
+        return [];
+      },
+      repo,
+      base,
+      { pr: 71, head_sha: head, paths: ["src/calc.ts"], lines: 2 },
+    ),
+  );
+  const now = Date.now();
+  for (const [idx, prNum] of [71, 72].entries()) {
+    const offer = {
+      provider: "codex",
+      purpose: "review",
+      pr: prNum,
+      sha: head,
+      base,
+      patch: sha256,
+      proof: { patch: sha256, hold: "hold" },
+      context: { title: `Fix ${prNum}`, goals: ["Quality"], inactive: false, blocked: false },
+    };
+    db.run("INSERT INTO loop_effects VALUES(?, ?, 'routine-review', ?, ?, 1, 'retry', ?)", [
+      String(idx + 1).padStart(64, "0"),
+      repo,
+      `${repo}/${prNum}`,
+      now - (2 - idx) * 100,
+      JSON.stringify(offer),
+    ]);
+  }
+
+  const calls: string[] = [];
+  const env = {
+    ENABLED_REPOS: repo,
+    MOVING_BASE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_moving",
+    MOVING_BASE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok_moving",
+  };
+  const job = await claimCodex(db, env, (_r, prNum) => async (path) => {
+    calls.push(path);
+    return apiFor(prNum)(path);
+  });
+
+  expect(job).toBeNull();
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_effects ORDER BY created").all(),
+  ).toEqual([{ state: "retry" }, { state: "retry" }]);
+  // Second offer with the old base is skipped by the updated per-poll develop cache.
+  expect(calls.some((p) => p.startsWith("pulls/72"))).toBeFalse();
+});
+
+test("claimCodex rejects assignment if the PR is closed while reading the patch", async () => {
+  const repo = "closing-pr-app";
+  const { db } = new Queue();
+  new LoopEffects(db);
+  new LoopApps(
+    db,
+    [repo],
+    () => "",
+    () => false,
+    "",
+  );
+  new ReviewControls(db);
+
+  const files = [
+    {
+      filename: "src/calc.ts",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      patch: "@@ -1 +1 @@\n-return x;\n+return x+1;",
+    },
+  ];
+  let prState: "open" | "closed" = "open";
+  const api: API = async (path) => {
+    if (path === "pulls/88")
+      return {
+        number: 88,
+        state: prState,
+        draft: false,
+        merged: false,
+        labels: [],
+        changed_files: 1,
+        additions: 1,
+        deletions: 1,
+        head: { sha: head, ref: "stitch/pr-88", repo: { full_name: `franprince/${repo}` } },
+        base: { sha: base, ref: "develop" },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path === "branches/develop") return { commit: { sha: base } };
+    if (path === "pulls/88/files?per_page=100") return files;
+    if (path.startsWith("compare/")) {
+      // Simulate the PR being closed while the patch is being read.
+      prState = "closed";
+      return { base_commit: { sha: base }, merge_base_commit: { sha: base }, files };
+    }
+    return [];
+  };
+
+  const { sha256 } = prepareReview(
+    await fromGitHub(
+      async (path) => {
+        if (path.startsWith("compare/"))
+          return { base_commit: { sha: base }, merge_base_commit: { sha: base }, files };
+        return [];
+      },
+      repo,
+      base,
+      { pr: 88, head_sha: head, paths: ["src/calc.ts"], lines: 2 },
+    ),
+  );
+  const offer = {
+    provider: "codex",
+    purpose: "review",
+    pr: 88,
+    sha: head,
+    base,
+    patch: sha256,
+    proof: { patch: sha256, hold: "hold" },
+    context: { title: "Fix 88", goals: ["Quality"], inactive: false, blocked: false },
+  };
+  db.run("INSERT INTO loop_effects VALUES(?, ?, 'routine-review', ?, ?, 1, 'retry', ?)", [
+    "e".repeat(64),
+    repo,
+    `${repo}/88`,
+    Date.now(),
+    JSON.stringify(offer),
+  ]);
+
+  const env = {
+    ENABLED_REPOS: repo,
+    CLOSING_PR_APP_LOOP_REVIEW_ROUTINE_ID: "trig_closing",
+    CLOSING_PR_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok_closing",
+  };
+  const job = await claimCodex(db, env, () => api);
+
+  expect(job).toBeNull();
+  expect(db.query("SELECT state FROM loop_effects").get()).toEqual({ state: "retry" });
 });
