@@ -1,7 +1,7 @@
 import { routineCommit } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, selectionAPI } from "./github";
-import { type LoopEffects, nextRetryAt } from "./loop-effects";
+import { isAbortError, type LoopEffects, nextRetryAt } from "./loop-effects";
 import { confirmRoutine, routineCredentials, triggerRoutine } from "./loop-routine";
 import { oid } from "./review-patch";
 
@@ -123,6 +123,7 @@ export async function selectWithRoutine(
     client?: (repo: string) => API;
   },
   current: () => boolean,
+  signal?: AbortSignal,
 ) {
   const {
     key,
@@ -135,10 +136,15 @@ export async function selectWithRoutine(
   try {
     if (!poll) {
       const config = routineCredentials(repo, env);
-      if (!safeSelection(input) || !current()) return;
+      if (!safeSelection(input) || !current() || signal?.aborted) return;
       const codex = effects.prefersCodex(repo, "selection");
       const parent = codex ? undefined : (await client(repo)("branches/develop")).commit?.sha;
-      if ((!codex && (typeof parent !== "string" || !oid.test(parent))) || !current()) return;
+      if (
+        (!codex && (typeof parent !== "string" || !oid.test(parent))) ||
+        !current() ||
+        signal?.aborted
+      )
+        return;
       if (codex !== effects.prefersCodex(repo, "selection")) return;
       // develop anchors only the empty response commit. The choice depends
       // on the Stitch alternatives and related work, never on a code diff.
@@ -158,6 +164,7 @@ export async function selectWithRoutine(
         beforeFire: () => {
           if (!parent) throw Error("Selection provider changed");
         },
+        signal,
       });
       return;
     }
@@ -176,7 +183,8 @@ export async function selectWithRoutine(
     const decision = selectionAnswer(reply.body, count);
     if (confirmRoutine(effects, receiptKey, prior.result, { decision }))
       console.log("Loop selection", repo, "Claude", decision.action);
-  } catch {
+  } catch (error) {
+    if (isAbortError(error, signal)) return;
     // A failed read is not a refusal. Only poll the already claimed session.
     console.warn("Loop selection unavailable", repo);
   }
