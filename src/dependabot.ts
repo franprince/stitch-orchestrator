@@ -125,6 +125,8 @@ export class Dependencies {
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_dependency_prs_repo_updated
+    ON dependency_prs(repo, updated DESC)`);
     this.effects = new LoopEffects(db);
     this.controls = new ReviewControls(db);
   }
