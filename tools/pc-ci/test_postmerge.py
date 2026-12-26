@@ -1,3 +1,4 @@
+import hashlib
 import pathlib
 import subprocess
 import tempfile
@@ -412,11 +413,21 @@ jobs:
             with self.subTest(module=module):
                 self.assertIn(f"`{module}`", update_line)
 
-    CI_VALIDATOR_MODULES = (
-        "tools/pc-ci/native.py",
-        "tools/pc-ci/enroll.py",
-        "tools/pc-ci/postmerge.py",
-    )
+    CI_VALIDATOR_BASELINE_SHA256 = {
+        "tools/pc-ci/native.py": "506234351f1e0c645ede5eda78f5b98aea71c4a0944c24e729e09013b430e4b4",
+        "tools/pc-ci/enroll.py": "95e38f16ec543a8833080ffa93996ddc9603a1cf3ad05bd0ea83f9931278bbe8",
+        "tools/pc-ci/postmerge.py": "587576a569679e79a16a041e04615bc4fbf68f878f7abf45f60158f5a3ad3af3",
+    }
+    CI_VALIDATOR_MODULES = tuple(CI_VALIDATOR_BASELINE_SHA256)
+
+    @classmethod
+    def _drifted_ci_validator_digests(cls, repo_root: pathlib.Path):
+        drifted = []
+        for rel, expected in cls.CI_VALIDATOR_BASELINE_SHA256.items():
+            path = repo_root / rel
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                drifted.append(rel)
+        return sorted(drifted)
 
     @classmethod
     def _changed_ci_validator_modules(cls, repo_root: pathlib.Path):
@@ -432,7 +443,7 @@ jobs:
                 base_ref = candidate
                 break
         if base_ref is None:
-            return None
+            return cls._drifted_ci_validator_digests(repo_root)
         merge_base = subprocess.run(
             ["git", "-C", str(repo_root), "merge-base", base_ref, "HEAD"],
             capture_output=True,
@@ -450,48 +461,66 @@ jobs:
             text=True,
             check=True,
         )
-        return [line for line in diff.stdout.splitlines() if line.strip()]
+        return sorted(line for line in diff.stdout.splitlines() if line.strip())
 
     def test_ci_validator_modules_unchanged_against_develop(self):
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         changed = self._changed_ci_validator_modules(repo_root)
-        if changed is None:
-            self.skipTest("develop ref is not available in this checkout")
         self.assertEqual(changed, [], f"CI validator modules must match develop: {changed}")
+        drifted = self._drifted_ci_validator_digests(repo_root)
+        self.assertEqual(drifted, [], f"CI validator modules must match pinned develop digests: {drifted}")
 
     def test_ci_validator_scope_check_detects_modified_modules(self):
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+
+        def git(root, *args):
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    *args,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-
-            def git(*args):
-                subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(root),
-                        "-c",
-                        "user.name=Test",
-                        "-c",
-                        "user.email=test@example.org",
-                        *args,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-
-            git("init", "-q", "-b", "develop")
+            git(root, "init", "-q", "-b", "develop")
             for rel in self.CI_VALIDATOR_MODULES:
                 target = root / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("# baseline\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "baseline")
-            git("switch", "-qc", "feature")
+            git(root, "add", ".")
+            git(root, "commit", "-qm", "baseline")
+            git(root, "switch", "-qc", "feature")
             self.assertEqual(self._changed_ci_validator_modules(root), [])
 
             for rel in self.CI_VALIDATOR_MODULES:
                 (root / rel).write_text("# modified\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "modify validators")
+            git(root, "add", ".")
+            git(root, "commit", "-qm", "modify validators")
             self.assertEqual(sorted(self._changed_ci_validator_modules(root)), sorted(self.CI_VALIDATOR_MODULES))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shallow_root = pathlib.Path(tmp)
+            git(shallow_root, "init", "-q", "-b", "feature")
+            for rel in self.CI_VALIDATOR_MODULES:
+                target = shallow_root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((repo_root / rel).read_bytes())
+            git(shallow_root, "add", ".")
+            git(shallow_root, "commit", "-qm", "shallow baseline without develop ref")
+            self.assertEqual(self._changed_ci_validator_modules(shallow_root), [])
+
+            for rel in self.CI_VALIDATOR_MODULES:
+                (shallow_root / rel).write_text("# modified without develop ref\n", encoding="utf-8")
+            git(shallow_root, "add", ".")
+            git(shallow_root, "commit", "-qm", "modify validators without develop ref")
+            self.assertEqual(self._changed_ci_validator_modules(shallow_root), sorted(self.CI_VALIDATOR_MODULES))
