@@ -828,3 +828,47 @@ test("retire re-reads the PR only after reviews and comments complete so mid-che
     expect(row.processing.reason).toContain("cambió durante la comprobación");
   }
 });
+
+test("retire reads comments after reviews complete so a preview replaced by a human comment during reviews blocks closing", async () => {
+  const s = setup();
+  s.integration.comments = 1;
+  const worker = s.boot();
+  const api = worker.client(repo);
+  let commentReads = 0;
+  let reviewsCompleted = false;
+  let replacedWithHuman = false;
+  let secondCommentReadBeforeReviewsCompleted = false;
+
+  worker.client = () => async (path, method, body) => {
+    if (path.startsWith("pulls/3/reviews?")) {
+      await Bun.sleep(15);
+      replacedWithHuman = true;
+      reviewsCompleted = true;
+      return [];
+    }
+    if (path === "issues/3/comments?per_page=100") {
+      commentReads++;
+      if (commentReads === 2 && !reviewsCompleted) secondCommentReadBeforeReviewsCompleted = true;
+      return replacedWithHuman
+        ? [{ user: { login: "human", id: 2, type: "User" }, body: "Wait" }]
+        : [{ user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" }];
+    }
+    return api(path, method, body);
+  };
+
+  expect(await maintainPulls(worker, repo)).toEqual([]);
+  expect(s.writes).toEqual([]);
+  expect(commentReads).toBe(2);
+  expect(secondCommentReadBeforeReviewsCompleted).toBeFalse();
+  expect(
+    s.q.db
+      .query("SELECT 1 FROM pr_retirements WHERE repo=? AND pr=? AND head=?")
+      .get(repo, 3, head),
+  ).toBeNull();
+  const saved = s.q.db
+    .query<{ data: string }, [string]>("SELECT data FROM open_integrations WHERE repo=?")
+    .get(repo);
+  const [row] = JSON.parse(saved!.data);
+  expect(row.processing.status).toBe("manual");
+  expect(row.processing.reason).toContain("conversación");
+});

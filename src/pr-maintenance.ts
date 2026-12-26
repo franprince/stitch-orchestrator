@@ -245,12 +245,10 @@ async function retire(worker: Worker, b: Batch, api: API): Promise<Processing | 
   );
   if (!(await delivered(b, history, api)))
     return blocked("Falta confirmar que todos los PRs de origen llegaron a develop.");
-  const [hasChangesRequested, isQuiet] = await Promise.all([
-    changesRequested(api, b.pr!),
-    quiet(api, b.pr!, p.comments),
-  ]);
-  if (hasChangesRequested) return manual("GitHub registra cambios solicitados en la integración.");
-  if (!isQuiet) return manual("Cambió la conversación de la integración.");
+  if (await changesRequested(api, b.pr!))
+    return manual("GitHub registra cambios solicitados en la integración.");
+  if (!(await quiet(api, b.pr!, p.comments)))
+    return manual("Cambió la conversación de la integración.");
   const current = await api(path);
   if (
     !untouched(b, current) ||
