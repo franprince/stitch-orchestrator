@@ -219,6 +219,56 @@ def rejected(q, run, jobs, get):
     return bool(ids) and sorted(ids) == sorted(q["checkIds"]) and sorted(seen) == sorted(q["jobs"])
 
 
+def _verified_pr(q, base, get, require_stitch_ci=False):
+    pr = get("/pulls/%d" % q["pr"])
+    if (not current(q, pr) or pr["mergeable"] is not True
+            or (require_stitch_ci and q["branch"].startswith("stitch/") and not q.get("loop")
+                and "stitch-ci" not in {x["name"] for x in pr["labels"]})
+            or get("/branches/" + base)["commit"]["sha"] != q["base"]):
+        return None
+    return pr
+
+
+def _workflow_runs(get, head, workflow, head_branch=None):
+    query = urlencode({"event": "pull_request", "head_sha": head, "per_page": 100})
+    runs = get("/actions/runs?" + query)
+    if runs["total_count"] != len(runs["workflow_runs"]):
+        return None
+    return sorted(
+        (r for r in runs["workflow_runs"]
+         if r["path"] == workflow and (head_branch is None or r["head_branch"] == head_branch)),
+        key=lambda r: r["id"],
+        reverse=True,
+    )
+
+
+def _trusted_managed_workflow(q, get, original=None):
+    path = "/contents/" + WORKFLOW + "?ref="
+    candidate = get(path + q["head"])
+    content = base64.b64decode(candidate["content"])
+    # Keep the initial template and Bookmark rollout eligible.
+    if hashlib.sha256(content).hexdigest() not in postmerge.MANAGED:
+        return False
+    if q.get("setup"):
+        return original is not None and original["actor"]["login"] == OWNER
+    return get(path + q["base"])["sha"] == candidate["sha"]
+
+
+def _receipt_path(name):
+    folder = HOME / "dispatched"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    return folder / name
+
+
+def _ensure_label(repo, name, description=None):
+    labels = api(repo, "/labels?per_page=100")
+    if not any(label["name"] == name for label in labels):
+        payload = {"name": name, "color": "2451a4"}
+        if description is not None:
+            payload["description"] = description
+        api(repo, "/labels", payload, "POST")
+
+
 def decide(q, get):
     repo = q["repo"]
     base = target_base(q)
@@ -226,10 +276,8 @@ def decide(q, get):
         return
     if (repo not in REPOS and repo not in MANAGED and not ("custom" in q and repo in NATIVE)) or get("")["private"] is not True:
         return
-    pr = get("/pulls/%d" % q["pr"])
-    if (not current(q, pr) or pr["mergeable"] is not True
-            or (q["branch"].startswith("stitch/") and not q.get("loop") and "stitch-ci" not in {x["name"] for x in pr["labels"]})
-            or get("/branches/" + base)["commit"]["sha"] != q["base"]):
+    pr = _verified_pr(q, base, get, require_stitch_ci=True)
+    if not pr:
         return
     if "custom" in q:
         if any(q[k] != v for k,v in q["custom"][0].items()):
@@ -238,12 +286,7 @@ def decide(q, get):
             return native.decision(q, get, LABEL in {x["name"] for x in pr["labels"]}, rejected)
         except (KeyError, ValueError, TypeError, IndexError):
             return
-    query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
-    runs = get("/actions/runs?" + query)
-    if runs["total_count"] != len(runs["workflow_runs"]):
-        return
-    matches = sorted([r for r in runs["workflow_runs"] if r["path"] == q["workflow"]
-                      and r["head_branch"] == q["branch"]], key=lambda x: x["id"], reverse=True)
+    matches = _workflow_runs(get, q["head"], q["workflow"], head_branch=q["branch"])
     if not matches or not same_run(q, matches[0]):
         return
     latest = matches[0]
@@ -253,16 +296,7 @@ def decide(q, get):
     if not original:
         return
     if repo in MANAGED:
-        path = "/contents/" + WORKFLOW + "?ref="
-        candidate = get(path + q["head"])
-        content = base64.b64decode(candidate["content"])
-        # Keep the initial template and Bookmark rollout eligible.
-        if hashlib.sha256(content).hexdigest() not in postmerge.MANAGED:
-            return
-        if q.get("setup"):
-            if original["actor"]["login"] != OWNER:
-                return
-        elif get(path + q["base"])["sha"] != candidate["sha"]:
+        if not _trusted_managed_workflow(q, get, original):
             return
     elif q.get("dependabot") and not trusted_dependency(q, get):
         return
@@ -336,15 +370,10 @@ def process(q, eligible=None):
             return False
         # A corrected head may retain the previous attempt's label.
         # Reserve the original run before the write, including on ambiguous replies.
-        sent = HOME / "dispatched"
-        sent.mkdir(mode=0o700, exist_ok=True)
-        receipt = sent / ("%d-%d" % (q["run"], q["attempt"]))
+        receipt = _receipt_path("%d-%d" % (q["run"], q["attempt"]))
         if receipt.exists():
             return False
-        labels = api(repo, "/labels?per_page=100")
-        if not any(label["name"] == LABEL for label in labels):
-            api(repo, "/labels", {"name": LABEL, "color": "2451a4",
-                "description": "Reintento privado de CI tras bloqueo de facturación"}, "POST")
+        _ensure_label(repo, LABEL, "Reintento privado de CI tras bloqueo de facturación")
         path = "/issues/%d/labels" % q["pr"]
         pr = api(repo, "/pulls/%d" % q["pr"])
         if not current(q, pr):
@@ -397,20 +426,12 @@ def loop_check(request, get):
     if (q["repo"] not in MANAGED or target_base(q) != "develop"
             or not re.fullmatch("[0-9a-f]{64}", q["id"])):
         return
-    pr = get("/pulls/%d" % q["pr"])
-    if (not current(q, pr) or pr["mergeable"] is not True
-            or get("/branches/develop")["commit"]["sha"] != q["base"]):
+    pr = _verified_pr(q, "develop", get)
+    if not pr:
         return
-    path = "/contents/" + WORKFLOW + "?ref="
-    candidate = get(path + q["head"])
-    if (hashlib.sha256(base64.b64decode(candidate["content"])).hexdigest() not in postmerge.MANAGED
-            or get(path + q["base"])["sha"] != candidate["sha"]):
+    if not _trusted_managed_workflow(q, get):
         return
-    runs = get("/actions/runs?" + urlencode(dict(event="pull_request", head_sha=q["head"], per_page=100)))
-    if len(runs["workflow_runs"]) != runs["total_count"]:
-        return
-    history = sorted((r for r in runs["workflow_runs"] if r["path"] == WORKFLOW),
-                     key=lambda r: r["id"], reverse=True)
+    history = _workflow_runs(get, q["head"], WORKFLOW)
     if not history or history[0]["status"] != "completed":
         return
     latest = history[0]
@@ -488,14 +509,11 @@ def process_loop(request):
         return True
     # Trigger the ordinary hosted workflow once per new base. Only the
     # existing verified billing path can request a runner.
-    folder = HOME / "dispatched"
-    folder.mkdir(mode=0o700, exist_ok=True)
-    receipt = folder / ("refresh-" + request["id"])
+    receipt = _receipt_path("refresh-" + request["id"])
     if receipt.exists():
         return False
     label = "stitch-ci"
-    if not any(entry["name"] == label for entry in api(repo, "/labels?per_page=100")):
-        api(repo, "/labels", {"name": label, "color": "2451a4"}, "POST")
+    _ensure_label(repo, label)
     pr = api(repo, "/pulls/%d" % request["pr"])
     if not current(request, pr) or pr["mergeable"] is not True:
         return False

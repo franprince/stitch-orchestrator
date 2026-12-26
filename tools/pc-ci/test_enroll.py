@@ -318,3 +318,80 @@ class Managed(unittest.TestCase):
             ),
         ):
             self.assertEqual(agent.projects(), {self.repo})
+
+    def _refresh_request(self):
+        branch = "stitch/import"
+        self.pr["head"]["ref"] = self.run["head_branch"] = branch
+        self.run["pull_requests"] = [dict(self.pr, base=dict(ref="develop", sha="d" * 40))]
+        return dict(
+            repo=self.repo,
+            pr=13,
+            head=self.head,
+            base=self.base,
+            branch=branch,
+            id="c" * 64,
+            refresh=self.run["id"],
+            loop=True,
+            workflow=enroll.WORKFLOW,
+            jobs=enroll.VERIFY,
+        )
+
+    def test_process_loop_creates_label_without_description_and_touches_before_delete_post(self):
+        refresh = self._refresh_request()
+        self.pr["labels"] = [dict(name="stitch-ci")]
+        home = pathlib.Path(self.home.name)
+        receipt = home / "dispatched" / ("refresh-" + refresh["id"])
+        events = []
+
+        def fake_api(repo, path, data=None, method="GET"):
+            self.assertEqual(repo, self.repo)
+            if method == "GET":
+                if path == "/labels?per_page=100":
+                    return []
+                return self.get(path)
+            events.append((method, path, data, receipt.exists()))
+            return {}
+
+        directory = dict(projects=[self.repo], loopChecks=[refresh])
+        with (patch.object(agent, "HOME", home),
+              patch.object(agent, "api", fake_api),
+              patch.object(agent, "queue", return_value=directory)):
+            self.assertTrue(agent.process_loop(refresh))
+            self.assertFalse(agent.process_loop(refresh))
+
+        self.assertEqual(events, [
+            ("POST", "/labels", {"name": "stitch-ci", "color": "2451a4"}, False),
+            ("DELETE", "/issues/13/labels/stitch-ci", None, True),
+            ("POST", "/issues/13/labels", {"labels": ["stitch-ci"]}, True),
+        ])
+        self.assertNotIn("description", events[0][2])
+
+    def test_process_loop_rejects_unmergeable_pr_on_recheck(self):
+        refresh = self._refresh_request()
+        home = pathlib.Path(self.home.name)
+        receipt = home / "dispatched" / ("refresh-" + refresh["id"])
+        writes = []
+        pr_fetches = 0
+
+        def fake_api(repo, path, data=None, method="GET"):
+            nonlocal pr_fetches
+            self.assertEqual(repo, self.repo)
+            if method == "GET":
+                if path == "/labels?per_page=100":
+                    return [dict(name="stitch-ci")]
+                if path == "/pulls/13":
+                    pr_fetches += 1
+                    return self.pr if pr_fetches == 1 else dict(self.pr, mergeable=False)
+                return self.get(path)
+            writes.append((method, path, data))
+            return {}
+
+        directory = dict(projects=[self.repo], loopChecks=[refresh])
+        with (patch.object(agent, "HOME", home),
+              patch.object(agent, "api", fake_api),
+              patch.object(agent, "queue", return_value=directory)):
+            self.assertFalse(agent.process_loop(refresh))
+
+        self.assertEqual(pr_fetches, 2)
+        self.assertFalse(receipt.exists())
+        self.assertEqual(writes, [])

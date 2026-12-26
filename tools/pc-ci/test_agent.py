@@ -187,3 +187,50 @@ assert not agent.production_step({})
                 obj[field]=value
                 self.assertIsNone(a.decide(self.q,self.get))
                 obj[field]=original
+
+    def test_decide_short_circuits_before_branch_fetch_without_stitch_ci(self):
+        self.pr["labels"] = []
+        seen = []
+
+        def tracked_get(path):
+            seen.append(path)
+            return self.get(path)
+
+        self.assertIsNone(a.decide(self.q, tracked_get))
+        self.assertNotIn("/branches/develop", seen)
+
+    def test_process_creates_label_with_description_and_deletes_before_touch_post(self):
+        import pathlib
+        import tempfile
+        from unittest.mock import patch
+
+        self.pr["labels"].append(dict(name=a.LABEL))
+        events = []
+        with tempfile.TemporaryDirectory() as d:
+            receipt = pathlib.Path(d) / "dispatched" / "23-1"
+
+            def request(repo, path, data=None, method="GET"):
+                if method == "GET":
+                    if path.startswith("/contents/"):
+                        return {"content": a.base64.b64encode(b"format('stitch-pc-{0}', github.run_id)")}
+                    if path.startswith("/labels?"):
+                        return []
+                    return self.get(path)
+                events.append((method, path, data, receipt.exists()))
+                return {}
+
+            with (patch.object(a, "HOME", pathlib.Path(d)),
+                  patch.object(a, "api", request),
+                  patch.object(a, "queue", lambda: [self.q])):
+                self.assertTrue(a.process(self.q))
+                self.assertFalse(a.process(self.q))
+
+            self.assertEqual(events, [
+                ("POST", "/labels", {
+                    "name": a.LABEL,
+                    "color": "2451a4",
+                    "description": "Reintento privado de CI tras bloqueo de facturación",
+                }, False),
+                ("DELETE", "/issues/9/labels/" + a.LABEL, None, False),
+                ("POST", "/issues/9/labels", {"labels": [a.LABEL]}, True),
+            ])
