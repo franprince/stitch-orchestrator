@@ -421,47 +421,41 @@ jobs:
 
     @classmethod
     def _resolve_develop_base(cls, repo_root: pathlib.Path):
-        for candidate in ("refs/remotes/origin/develop", "refs/heads/develop", "develop"):
-            res = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", candidate],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip()
+        shallow = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        fetch_cmd = ["git", "-C", str(repo_root), "fetch", "--no-tags"]
+        if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+            fetch_cmd.append("--depth=1")
+        fetch_cmd.extend(["origin", "refs/heads/develop"])
         fetch = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "fetch",
-                "--no-tags",
-                "--depth=1",
-                "origin",
-                "refs/heads/develop",
-            ],
+            fetch_cmd,
             capture_output=True,
             text=True,
             check=False,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
-        if fetch.returncode == 0:
-            fetched = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "FETCH_HEAD"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if fetched.returncode == 0 and fetched.stdout.strip():
-                return fetched.stdout.strip()
-        raise RuntimeError(f"Unable to resolve develop base ref in {repo_root}")
+        if fetch.returncode != 0:
+            detail = fetch.stderr.strip() or fetch.stdout.strip()
+            raise RuntimeError(f"Unable to fetch develop base ref from origin in {repo_root}: {detail}")
+        fetched = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "FETCH_HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if fetched.returncode == 0 and fetched.stdout.strip():
+            return fetched.stdout.strip()
+        raise RuntimeError(f"Unable to resolve fetched develop base ref in {repo_root}")
 
     @classmethod
-    def _changed_ci_validator_modules(cls, repo_root: pathlib.Path):
+    def _changed_ci_validator_modules(cls, repo_root: pathlib.Path, target_ref: str = "HEAD"):
         base_ref = cls._resolve_develop_base(repo_root)
         merge_base = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", base_ref, "HEAD"],
+            ["git", "-C", str(repo_root), "merge-base", base_ref, target_ref],
             capture_output=True,
             text=True,
             check=False,
@@ -471,8 +465,12 @@ jobs:
             if merge_base.returncode == 0 and merge_base.stdout.strip()
             else base_ref
         )
+        diff_cmd = ["git", "-C", str(repo_root), "diff", "--name-only", compare_ref]
+        if target_ref != "HEAD":
+            diff_cmd.append(target_ref)
+        diff_cmd.extend(["--", *cls.CI_VALIDATOR_MODULES])
         diff = subprocess.run(
-            ["git", "-C", str(repo_root), "diff", "--name-only", compare_ref, "--", *cls.CI_VALIDATOR_MODULES],
+            diff_cmd,
             capture_output=True,
             text=True,
             check=True,
@@ -505,24 +503,6 @@ jobs:
             )
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            git(root, "init", "-q", "-b", "develop")
-            for rel in self.CI_VALIDATOR_MODULES:
-                target = root / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text("# baseline\n", encoding="utf-8")
-            git(root, "add", ".")
-            git(root, "commit", "-qm", "baseline")
-            git(root, "switch", "-qc", "feature")
-            self.assertEqual(self._changed_ci_validator_modules(root), [])
-
-            for rel in self.CI_VALIDATOR_MODULES:
-                (root / rel).write_text("# modified\n", encoding="utf-8")
-            git(root, "add", ".")
-            git(root, "commit", "-qm", "modify validators")
-            self.assertEqual(sorted(self._changed_ci_validator_modules(root)), sorted(self.CI_VALIDATOR_MODULES))
-
-        with tempfile.TemporaryDirectory() as tmp:
             base = pathlib.Path(tmp)
             upstream = base / "upstream"
             upstream.mkdir()
@@ -533,19 +513,49 @@ jobs:
                 target.write_bytes((repo_root / rel).read_bytes())
             git(upstream, "add", ".")
             git(upstream, "commit", "-qm", "develop v1")
-            git(upstream, "switch", "-qc", "feature")
-            (upstream / "README.md").write_text("feature change\n", encoding="utf-8")
-            git(upstream, "add", ".")
-            git(upstream, "commit", "-qm", "feature commit")
+            v1_sha = git(upstream, "rev-parse", "develop").stdout.strip()
 
-            git(upstream, "switch", "-q", "develop")
+            full_clone = base / "full"
+            subprocess.run(
+                ["git", "clone", "-q", f"file://{upstream}", str(full_clone)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
             for rel in self.CI_VALIDATOR_MODULES:
                 (upstream / rel).write_text(f"# updated develop v2 for {rel}\n", encoding="utf-8")
             git(upstream, "add", ".")
             git(upstream, "commit", "-qm", "develop v2")
+            v2_sha = git(upstream, "rev-parse", "develop").stdout.strip()
+            self.assertNotEqual(v1_sha, v2_sha)
 
-            git(upstream, "switch", "-q", "feature")
-            git(upstream, "merge", "-q", "--no-edit", "develop")
+            git(upstream, "switch", "-qc", "feature")
+            (upstream / "README.md").write_text("feature change\n", encoding="utf-8")
+            git(upstream, "add", ".")
+            git(upstream, "commit", "-qm", "feature commit on develop v2")
+
+            git(full_clone, "fetch", "--no-tags", "origin", "refs/heads/feature")
+            git(full_clone, "checkout", "-q", "--detach", "FETCH_HEAD")
+            self.assertEqual(git(full_clone, "rev-parse", "refs/heads/develop").stdout.strip(), v1_sha)
+            self.assertEqual(git(full_clone, "rev-parse", "refs/remotes/origin/develop").stdout.strip(), v1_sha)
+            self.assertEqual(self._resolve_develop_base(full_clone), v2_sha)
+            self.assertEqual(git(full_clone, "rev-parse", "--is-shallow-repository").stdout.strip(), "false")
+            self.assertEqual(self._changed_ci_validator_modules(full_clone), [])
+
+            git(full_clone, "update-ref", "refs/remotes/origin/develop", v1_sha)
+            git(full_clone, "update-ref", "refs/heads/develop", v1_sha)
+            for rel in self.CI_VALIDATOR_MODULES:
+                (full_clone / rel).write_bytes((repo_root / rel).read_bytes())
+            git(full_clone, "add", ".")
+            git(full_clone, "commit", "-qm", "revert validators to stale develop v1")
+            self.assertEqual(self._changed_ci_validator_modules(full_clone), sorted(self.CI_VALIDATOR_MODULES))
+
+            git(full_clone, "remote", "set-url", "origin", f"file://{base / 'missing-upstream'}")
+            with self.assertRaises(RuntimeError):
+                self._resolve_develop_base(full_clone)
+            with self.assertRaises(RuntimeError):
+                self._changed_ci_validator_modules(full_clone)
 
             shallow_root = base / "shallow"
             subprocess.run(
@@ -571,6 +581,7 @@ jobs:
                 check=False,
             )
             self.assertNotEqual(has_local_develop.returncode, 0)
+            self.assertEqual(self._resolve_develop_base(shallow_root), v2_sha)
             self.assertEqual(self._changed_ci_validator_modules(shallow_root), [])
 
             for rel in self.CI_VALIDATOR_MODULES:
@@ -581,12 +592,15 @@ jobs:
 
         with tempfile.TemporaryDirectory() as tmp:
             isolated = pathlib.Path(tmp)
-            git(isolated, "init", "-q", "-b", "feature")
+            git(isolated, "init", "-q", "-b", "develop")
             for rel in self.CI_VALIDATOR_MODULES:
                 target = isolated / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((repo_root / rel).read_bytes())
             git(isolated, "add", ".")
-            git(isolated, "commit", "-qm", "isolated shallow repo without develop or origin")
+            git(isolated, "commit", "-qm", "isolated repo with local develop only")
+            git(isolated, "switch", "-qc", "feature")
+            with self.assertRaises(RuntimeError):
+                self._resolve_develop_base(isolated)
             with self.assertRaises(RuntimeError):
                 self._changed_ci_validator_modules(isolated)
