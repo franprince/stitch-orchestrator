@@ -3,11 +3,13 @@ import { checks, inferredCI, workflows } from "./ci-config";
 import { completeCodex } from "./codex-queue";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
+import { diagnosis } from "./dependency-diagnosis";
 import { restorePlatforms } from "./dependency-lock";
-import { candidate, claimDependency, projects } from "./dependency-review";
+import { candidate, claimDependency, current, inspect, projects } from "./dependency-review";
 import type { API } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
+import { LoopEffects } from "./loop-effects";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
@@ -1652,4 +1654,223 @@ test("imported non-enabled apps stay in Dependabot scope, preserve dependency_pr
   expect(snap.recent).toHaveLength(10);
   expect(snap.recent[0]?.pr).toBe(212);
   expect(snap.recent.at(-1)?.pr).toBe(203);
+});
+
+function createBarrier(expected: number, label: string) {
+  let arrived = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return async () => {
+    arrived++;
+    if (arrived >= expected) release();
+    const timer = setTimeout(() => {
+      throw Error(`Expected ${expected} concurrent requests for ${label}, saw ${arrived}`);
+    }, 1500);
+    try {
+      await Promise.race([
+        gate,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                Error(`Expected ${expected} concurrent requests for ${label}, saw ${arrived}`),
+              ),
+            1000,
+          ),
+        ),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+test("current() and inspect() dispatch independent GitHub GET calls concurrently", async () => {
+  const f = fixture();
+  const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+  const currentBarrier = createBarrier(3, "current()");
+  const currentApi: API = async (path) => {
+    if (path === "pulls/12" || path.startsWith("pulls/12/reviews") || path === "branches/develop") {
+      await currentBarrier();
+    }
+    return f.api(path);
+  };
+  expect((await current(currentApi, x))?.number).toBe(12);
+
+  const composeFiles = [1, 2, 3].map((n) => ({
+    filename: `deploy/docker-compose.${n}.yml`,
+    sha: `${n}`.repeat(40),
+    patch: "-    image: postgres:15\n+    image: postgres:16",
+    status: "modified",
+    additions: 1,
+    deletions: 1,
+  }));
+  f.pr.changed_files = composeFiles.length;
+  f.diff.files = composeFiles;
+  const inspectPairBarrier = createBarrier(2, "inspect() commits+compare");
+  const composeBarrier = createBarrier(3, "inspect() compose files");
+  const inspectApi: API = async (path) => {
+    if (path.startsWith("pulls/12/commits") || path.startsWith("compare/")) {
+      await inspectPairBarrier();
+    }
+    const match = path.match(/^contents\/deploy\/docker-compose\.(\d)\.yml\?ref=/);
+    if (match) {
+      await composeBarrier();
+      const idx = Number(match[1]);
+      return {
+        type: "file",
+        encoding: "base64",
+        sha: `${idx}`.repeat(40),
+        content: Buffer.from(
+          idx === 2
+            ? "services:\n  db:\n    volumes:\n      - pg:/var/lib/postgresql/data\n"
+            : "services:\n  db:\n    image: postgres:16\n",
+        ).toString("base64"),
+      };
+    }
+    return f.api(path);
+  };
+  const evidence = await inspect(inspectApi, new LoopEffects(f.db), x);
+  expect(evidence?.change.files.map((file) => file.filename)).toEqual(
+    composeFiles.map((file) => file.filename),
+  );
+  expect(evidence?.change.files.map((file) => Boolean(file.postgresDataMount))).toEqual([
+    false,
+    true,
+    false,
+  ]);
+});
+
+test("dependencyCI() dispatches missing workflows and run jobs concurrently and memoizes definition() locally for skipped jobs", async () => {
+  const repo = "private-concurrent-ci";
+  const f = await nativeFixture(repo);
+  const x = { repo, pr: 12, base, head, branch: f.pr.head.ref };
+  const secondRun = {
+    ...f.run,
+    id: 43,
+    path: ".github/workflows/smoke.yml",
+    conclusion: "success",
+  };
+  f.run.conclusion = "success";
+  f.jobs[0].conclusion = "success";
+  f.jobs[0].runner_id = 7;
+  f.jobs[0].steps = [{ name: "Test", conclusion: "success" }];
+  const pushJob1 = {
+    id: 201,
+    name: "Publish one",
+    run_id: f.run.id,
+    run_attempt: 1,
+    head_sha: head,
+    status: "completed",
+    conclusion: "skipped",
+    runner_id: 0,
+    labels: [],
+    steps: [],
+  };
+  const pushJob2 = { ...pushJob1, id: 202, name: "Publish two" };
+  const pushJob3 = { ...pushJob1, id: 203, name: "Publish three" };
+  const secondJob = {
+    ...f.jobs[0],
+    id: 204,
+    name: "Smoke",
+    run_id: secondRun.id,
+  };
+  const workflowWithPushJobs =
+    f.hooks.workflow +
+    "\n  pub1:\n    name: Publish one\n    if: github.event_name == 'push'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 1\n" +
+    "  pub2:\n    name: Publish two\n    if: github.event_name == 'push'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 2\n" +
+    "  pub3:\n    name: Publish three\n    if: github.event_name == 'push'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 3\n";
+  const unrelatedYaml =
+    "name: Release\non:\n  push:\n    branches: [develop]\njobs:\n  pub:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+
+  const makeApi = () => {
+    const missingBarrier = createBarrier(3, "dependencyCI() unrelatedWorkflow");
+    const jobsBarrier = createBarrier(2, "dependencyCI() run jobs");
+    const definitionBarrier = createBarrier(2, "definition() base+head");
+    let ciDefinitionReads = 0;
+    const api: API = async (path) => {
+      if (path.startsWith("actions/workflows")) {
+        return {
+          total_count: 5,
+          workflows: [
+            { path: f.run.path, state: "active" },
+            { path: secondRun.path, state: "active" },
+            { path: ".github/workflows/rel-1.yml", state: "active" },
+            { path: ".github/workflows/rel-2.yml", state: "active" },
+            { path: ".github/workflows/rel-3.yml", state: "active" },
+          ],
+        };
+      }
+      if (path.startsWith("actions/runs?")) {
+        return { total_count: 2, workflow_runs: [f.run, secondRun] };
+      }
+      if (path.startsWith("contents/.github/workflows/rel-")) {
+        await missingBarrier();
+        return {
+          type: "file",
+          encoding: "base64",
+          sha: other,
+          content: Buffer.from(unrelatedYaml).toString("base64"),
+        };
+      }
+      if (path.startsWith(`contents/${f.run.path}?ref=`)) {
+        ciDefinitionReads++;
+        await definitionBarrier();
+        return {
+          type: "file",
+          encoding: "base64",
+          sha: other,
+          content: Buffer.from(workflowWithPushJobs).toString("base64"),
+        };
+      }
+      if (path.includes("/jobs?")) {
+        await jobsBarrier();
+        const jobs = path.includes(`/${f.run.id}/`)
+          ? [f.jobs[0], pushJob1, pushJob2, pushJob3]
+          : [secondJob];
+        return { total_count: jobs.length, jobs };
+      }
+      return f.api(path);
+    };
+    return { api, reads: () => ciDefinitionReads };
+  };
+
+  const first = makeApi();
+  expect(await dependencyCI(first.api, x)).toEqual({ state: "passed" });
+  // 3 skipped jobs in the same workflow share one definition() fetch (1 base + 1 head = 2 reads).
+  expect(first.reads()).toBe(2);
+
+  // A subsequent dependencyCI() invocation performs fresh reads with no cross-call cache.
+  const second = makeApi();
+  expect(await dependencyCI(second.api, x)).toEqual({ state: "passed" });
+  expect(second.reads()).toBe(2);
+});
+
+test("diagnosis() dispatches failed job logs concurrently and preserves deterministic finding order", async () => {
+  const x = { repo: store, pr: 12, base, head, branch: "dependabot/docker/alpine" };
+  const start = Date.parse("2026-12-23T23:54:00Z");
+  const end = Date.parse("2026-12-23T23:54:05Z");
+  const jobs = [1, 2, 3].map((n) => ({
+    workflow: ".github/workflows/ci.yml",
+    run: 500,
+    attempt: 1,
+    id: 900 + n,
+    name: `Job ${n}`,
+    steps: [{ name: "Test", start, end }],
+  }));
+  const logBarrier = createBarrier(3, "diagnosis() job logs");
+  const api: API = async (path) => {
+    const match = path.match(/^actions\/jobs\/(\d+)\/logs$/);
+    if (!match) throw Error(`Unexpected path: ${path}`);
+    await logBarrier();
+    const id = Number(match[1]);
+    // Resolve in reverse order to verify findings remain aligned with input jobs order.
+    await new Promise((r) => setTimeout(r, (904 - id) * 5));
+    return `2026-12-23T23:54:01Z AssertionError in job ${id}\n`;
+  };
+  const result = await diagnosis(api, x, [], jobs, false, false);
+  expect(result.context.findings.map((finding) => finding.job)).toEqual([901, 902, 903]);
+  expect(result.context.findings.every((finding) => finding.testFailure)).toBe(true);
 });
