@@ -216,9 +216,113 @@ function loadRepositoryTsFiles(): Map<string, string> {
   return files;
 }
 
+const removedInternalExports: readonly string[] = [
+  "src/candidate.ts:InspectSourceOptions",
+  "src/concurrency.ts:OrderedOutcome",
+  "src/config.ts:LEGACY_REPO_ALIASES",
+  "src/dashboard.ts:DashboardOptions",
+  "src/equivalence.ts:blobLimit",
+  "src/lifecycle.ts:PeriodicTaskHandle",
+  "src/lifecycle.ts:PeriodicTaskOptions",
+  "src/loop-api.ts:MAX_ETAG_CACHE",
+  "src/loop-api.ts:STITCH_MAX_PAGES",
+  "src/loop-effects.ts:Receipt",
+  "src/loop-routine.ts:RoutineKey",
+  "src/loop-targets.ts:LoopCoordinationOptions",
+  "src/policy.ts:SyncPoliciesOptions",
+  "src/queue.ts:OpenDatabaseOptions",
+  "src/stitch.ts:MAX_STITCH_BACKOFF_MS",
+  "src/stitch.ts:StitchAuthMode",
+  "src/stitch.ts:StitchContextResult",
+  "src/stitch.ts:StitchHeaderOptions",
+  "src/sync.ts:RefreshResult",
+  "src/sync.ts:SyncOptions",
+  "src/sync.ts:SyncResult",
+  "src/ui/frame.ts:UiFile",
+  "src/ui/frame.ts:VersionedAsset",
+];
+
+function statementDeclaredNames(stmt: ts.Statement): string[] {
+  const names: string[] = [];
+  if (ts.isVariableStatement(stmt)) {
+    for (const decl of stmt.declarationList.declarations) bindingNames(decl.name, names);
+  } else if (
+    (ts.isFunctionDeclaration(stmt) ||
+      ts.isClassDeclaration(stmt) ||
+      ts.isInterfaceDeclaration(stmt) ||
+      ts.isTypeAliasDeclaration(stmt) ||
+      ts.isEnumDeclaration(stmt) ||
+      ts.isModuleDeclaration(stmt)) &&
+    stmt.name
+  ) {
+    names.push(stmt.name.text);
+  }
+  return names;
+}
+
+function restoreExportsInMemory(
+  files: ReadonlyMap<string, string>,
+  entries: readonly string[],
+): Map<string, string> {
+  const targetsByFile = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    const colon = entry.indexOf(":");
+    const file = entry.slice(0, colon);
+    const symbol = entry.slice(colon + 1);
+    let symbols = targetsByFile.get(file);
+    if (!symbols) {
+      symbols = new Set();
+      targetsByFile.set(file, symbols);
+    }
+    symbols.add(symbol);
+  }
+
+  const restored = new Map(files);
+  for (const [file, symbols] of targetsByFile) {
+    const content = restored.get(file);
+    if (content === undefined) throw new Error(`Missing repository file: ${file}`);
+    const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
+    const inserts: number[] = [];
+    const matched = new Set<string>();
+
+    for (const stmt of sf.statements) {
+      if (hasModifier(stmt, ts.SyntaxKind.ExportKeyword)) continue;
+      const declared = statementDeclaredNames(stmt);
+      const hit = declared.filter((name) => symbols.has(name));
+      if (hit.length > 0) {
+        inserts.push(stmt.getStart(sf));
+        for (const name of hit) matched.add(name);
+      }
+    }
+
+    for (const symbol of symbols) {
+      if (!matched.has(symbol)) {
+        throw new Error(`Expected non-exported declaration ${file}:${symbol}`);
+      }
+    }
+
+    let updated = content;
+    for (const offset of inserts.sort((a, b) => b - a)) {
+      updated = `${updated.slice(0, offset)}export ${updated.slice(offset)}`;
+    }
+    restored.set(file, updated);
+  }
+  return restored;
+}
+
 test("production modules under src/ have no unused exports", () => {
   const unused = findUnusedExports(loadRepositoryTsFiles(), allowedUnusedExports);
   expect(unused).toEqual([]);
+});
+
+test("restoring the 23 removed internal exports in memory is caught by findUnusedExports", () => {
+  const cleanFiles = loadRepositoryTsFiles();
+  expect(findUnusedExports(cleanFiles, allowedUnusedExports)).toEqual([]);
+
+  const restoredFiles = restoreExportsInMemory(cleanFiles, removedInternalExports);
+  expect(findUnusedExports(restoredFiles, allowedUnusedExports)).toEqual(
+    [...removedInternalExports].sort(),
+  );
 });
 
 test("findUnusedExports detects unused type, interface, and constant exports", () => {
