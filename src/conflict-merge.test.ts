@@ -800,49 +800,55 @@ test("current() runs review, PR, and develop checks concurrently and rejects sta
   }
 });
 
-test("applyConflict() runs verifyCandidate() and current() concurrently and preserves verifyCandidate() error precedence", async () => {
-  const { api, prepare } = setup();
+test("applyConflict() checks current() after verifyCandidate() completes and rejects if develop moves during verification", async () => {
+  const { api, prepare, state } = setup();
   const proposal = await prepare();
   let postCommit = false;
-  const finalWave = createBarrier(4);
-  let inFinalWave = 0;
+  const currentWave = createBarrier(3);
+  let verifyFinished = false;
+  let currentStartedBeforeVerifyFinished = false;
+  let currentCallsAfterVerify = 0;
   const wrapped: API = async (route, method, body) => {
     if (method === "POST" && route === "git/commits") {
       const res = await api(route, method, body);
       postCommit = true;
       return res;
     }
+    if (postCommit && route === `compare/${base}...${result}?per_page=1`) {
+      await Bun.sleep(15);
+      state.develop = "7".repeat(40);
+      verifyFinished = true;
+      return api(route, method, body);
+    }
     if (
       postCommit &&
       (method === undefined || method === "GET") &&
-      (route === `compare/${base}...${result}?per_page=1` ||
-        route === "pulls/18" ||
+      (route === "pulls/18" ||
         route === "branches/develop" ||
         route.startsWith("pulls/18/reviews?"))
     ) {
-      inFinalWave++;
-      await finalWave();
+      if (!verifyFinished) currentStartedBeforeVerifyFinished = true;
+      else currentCallsAfterVerify++;
+      await currentWave();
     }
     return api(route, method, body);
   };
-  expect(await applyConflict(wrapped, target, proposal)).toBe(result);
-  expect(inFinalWave).toBe(4);
+  await expect(applyConflict(wrapped, target, proposal)).rejects.toThrow("Cambió el PR o develop");
+  expect(currentStartedBeforeVerifyFinished).toBe(false);
+  expect(currentCallsAfterVerify).toBe(3);
+  expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
 
-  // When both verifyCandidate() and current() reject, verifyCandidate() takes
-  // precedence even if current() settles first.
+  // When both verifyCandidate() and current() would reject, verifyCandidate()
+  // still takes precedence and prevents branch publication.
   const dual = setup();
   const dualProposal = await dual.prepare();
   dual.state.wrongBlob = true;
   dual.state.beforeUpdate = () => {
     dual.state.develop = "7".repeat(40);
   };
-  const delayedVerify: API = async (route, method, body) => {
-    if (route === `compare/${base}...${result}?per_page=1`) await Bun.sleep(20);
-    return dual.api(route, method, body);
-  };
   let caught: unknown;
   try {
-    await applyConflict(delayedVerify, target, dualProposal);
+    await applyConflict(dual.api, target, dualProposal);
   } catch (error) {
     caught = error;
   }

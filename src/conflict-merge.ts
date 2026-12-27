@@ -398,13 +398,8 @@ export async function applyConflict(api: API, target: Target, proposal: Proposal
     commit.parents[1].sha !== base
   )
     throw Error();
-  const checks = await Promise.allSettled([
-    verifyCandidate(api, proposal, commit.sha),
-    current(api, target, proposal),
-  ]);
-  for (const check of checks) {
-    if (check.status === "rejected") throw check.reason;
-  }
+  await verifyCandidate(api, proposal, commit.sha);
+  await current(api, target, proposal);
   // Only the final non-forced ref update is visible on the PR. A lost
   // response is ambiguous, so never retry it in the background.
   try {
