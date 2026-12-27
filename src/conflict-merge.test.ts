@@ -756,20 +756,29 @@ function createBarrier(expected: number) {
   };
 }
 
-test("current() runs review, PR, and develop checks concurrently and rejects stale mismatches", async () => {
+test("current() runs review and PR checks concurrently, checks develop after both, and rejects stale mismatches", async () => {
   const { api, state } = setup();
-  let wave = createBarrier(3);
+  let wave = createBarrier(2);
   let completedWaves = 0;
+  let waveCompleted = 0;
+  let developChecksAfterWave = 0;
   const wrapped: API = async (route, method, body) => {
-    if (
-      method === undefined &&
-      (route === "pulls/18" ||
-        route === "branches/develop" ||
-        route.startsWith("pulls/18/reviews?"))
-    ) {
-      await wave();
-      completedWaves++;
-      if (completedWaves === 3) wave = createBarrier(3);
+    if (method === undefined) {
+      if (route === "pulls/18" || route.startsWith("pulls/18/reviews?")) {
+        await wave();
+        completedWaves++;
+        const res = await api(route, method, body);
+        waveCompleted++;
+        if (completedWaves === 2) wave = createBarrier(2);
+        return res;
+      }
+      if (route === "branches/develop") {
+        if (waveCompleted === 2) {
+          developChecksAfterWave++;
+          waveCompleted = 0;
+        }
+        return api(route, method, body);
+      }
     }
     return api(route, method, body);
   };
@@ -779,7 +788,8 @@ test("current() runs review, PR, and develop checks concurrently and rejects sta
     texts: blocks.map((_, i) => state.texts[i]),
   });
   const proposal = await prepareConflict(wrapped, target, "luna", models, () => true);
-  expect(completedWaves).toBe(6);
+  expect(completedWaves).toBe(4);
+  expect(developChecksAfterWave).toBe(2);
   expect(proposal.base).toBe(base);
 
   for (const mutate of [
@@ -804,10 +814,12 @@ test("applyConflict() checks current() after verifyCandidate() completes and rej
   const { api, prepare, state } = setup();
   const proposal = await prepare();
   let postCommit = false;
-  const currentWave = createBarrier(3);
+  const currentWave = createBarrier(2);
   let verifyFinished = false;
   let currentStartedBeforeVerifyFinished = false;
   let currentCallsAfterVerify = 0;
+  let waveCompletedAfterVerify = 0;
+  let developCheckedAfterWave = false;
   const wrapped: API = async (route, method, body) => {
     if (method === "POST" && route === "git/commits") {
       const res = await api(route, method, body);
@@ -823,19 +835,27 @@ test("applyConflict() checks current() after verifyCandidate() completes and rej
     if (
       postCommit &&
       (method === undefined || method === "GET") &&
-      (route === "pulls/18" ||
-        route === "branches/develop" ||
-        route.startsWith("pulls/18/reviews?"))
+      (route === "pulls/18" || route.startsWith("pulls/18/reviews?"))
     ) {
       if (!verifyFinished) currentStartedBeforeVerifyFinished = true;
       else currentCallsAfterVerify++;
       await currentWave();
+      const res = await api(route, method, body);
+      waveCompletedAfterVerify++;
+      return res;
+    }
+    if (postCommit && (method === undefined || method === "GET") && route === "branches/develop") {
+      if (!verifyFinished) currentStartedBeforeVerifyFinished = true;
+      else currentCallsAfterVerify++;
+      developCheckedAfterWave = waveCompletedAfterVerify === 2;
+      return api(route, method, body);
     }
     return api(route, method, body);
   };
   await expect(applyConflict(wrapped, target, proposal)).rejects.toThrow("Cambió el PR o develop");
   expect(currentStartedBeforeVerifyFinished).toBe(false);
   expect(currentCallsAfterVerify).toBe(3);
+  expect(developCheckedAfterWave).toBe(true);
   expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
 
   // When both verifyCandidate() and current() would reject, verifyCandidate()
@@ -857,4 +877,66 @@ test("applyConflict() checks current() after verifyCandidate() completes and rej
     "El modelo no devolvió una solución completa y válida.",
   );
   expect(dual.state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+});
+
+test("applyConflict() checks branches/develop after review and PR validations and aborts publication if develop advances during the wait", async () => {
+  for (const delayedRoute of ["pulls/18/reviews?", "pulls/18"] as const) {
+    const { api, prepare, state } = setup();
+    const proposal = await prepare();
+    let postVerify = false;
+    let reviewsCompleted = false;
+    let prCompleted = false;
+    let developCheckedAfterBoth = false;
+    let markDelayedStarted!: () => void;
+    const delayedStarted = new Promise<void>((resolve) => {
+      markDelayedStarted = resolve;
+    });
+    let releaseDelayed!: () => void;
+    const delayedGate = new Promise<void>((resolve) => {
+      releaseDelayed = resolve;
+    });
+
+    const wrapped: API = async (route, method, body) => {
+      if (route === `compare/${base}...${result}?per_page=1`) {
+        const res = await api(route, method, body);
+        postVerify = true;
+        return res;
+      }
+      if (postVerify && (method === undefined || method === "GET")) {
+        if (route.startsWith("pulls/18/reviews?")) {
+          if (delayedRoute === "pulls/18/reviews?") {
+            markDelayedStarted();
+            await delayedGate;
+          }
+          const res = await api(route, method, body);
+          reviewsCompleted = true;
+          return res;
+        }
+        if (route === "pulls/18") {
+          if (delayedRoute === "pulls/18") {
+            markDelayedStarted();
+            await delayedGate;
+          }
+          const res = await api(route, method, body);
+          prCompleted = true;
+          return res;
+        }
+        if (route === "branches/develop") {
+          developCheckedAfterBoth = reviewsCompleted && prCompleted;
+          return api(route, method, body);
+        }
+      }
+      return api(route, method, body);
+    };
+
+    const applyPromise = applyConflict(wrapped, target, proposal);
+    await delayedStarted;
+    await Bun.sleep(0);
+    state.develop = "7".repeat(40);
+    releaseDelayed();
+
+    await expect(applyPromise).rejects.toThrow("Cambió el PR o develop");
+    expect(developCheckedAfterBoth).toBe(true);
+    expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+  }
 });

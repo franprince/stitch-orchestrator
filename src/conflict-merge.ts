@@ -54,11 +54,7 @@ async function current(
   expected?: Pick<Proposal, "branch" | "base" | "reportedBase">,
 ) {
   const { repo, num, sha } = target;
-  const [requested, pr, develop] = await Promise.all([
-    changesRequested(api, num),
-    api("pulls/" + num),
-    api("branches/develop"),
-  ]);
+  const [requested, pr] = await Promise.all([changesRequested(api, num), api("pulls/" + num)]);
   if (requested) throw new ConflictError(stale);
   if (
     !writablePR(pr, repo, num, sha) ||
@@ -72,7 +68,7 @@ async function current(
     throw new ConflictError(stale);
   // GitHub can flag a conflict while the PR still reports an older base.
   // Pin proposals and recheck them against the branch itself.
-  const base = develop.commit?.sha;
+  const base = (await api("branches/develop")).commit?.sha;
   if (!oid.test(base) || (expected && base !== expected.base)) throw new ConflictError(stale);
   return { pr, base };
 }
