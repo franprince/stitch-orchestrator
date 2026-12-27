@@ -86,16 +86,6 @@ export async function retryRun(
       if (workflow !== "direct") stale = true;
       return workflow;
     }),
-    mapWithConcurrency(
-      reviewPRs,
-      inspectConcurrency,
-      async (pr) => {
-        const blocked = await changesRequested(api, pr);
-        if (blocked) stale = true;
-        return blocked;
-      },
-      () => stale || !current(),
-    ),
   ]);
   if (stale || !current()) return "stale";
   if (automatic || b.direct) {
@@ -105,6 +95,15 @@ export async function retryRun(
     ]);
     if (!interruptedOk || !treeOk || !current()) return "stale";
   }
+  await mapWithConcurrency(
+    reviewPRs,
+    inspectConcurrency,
+    async (pr) => {
+      if (await changesRequested(api, pr)) stale = true;
+    },
+    () => stale || !current(),
+  );
+  if (stale || !current()) return "stale";
   await prepareLabel(api, p);
   const last = await latest();
   if (

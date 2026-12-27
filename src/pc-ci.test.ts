@@ -676,12 +676,16 @@ function createBarrier(expected: number) {
   };
 }
 
-test("retryRun runs pre-label validation reads concurrently and post-label checks in TOCTOU order", async () => {
+test("retryRun runs pre-label validation reads concurrently, checks reviews after them, and runs post-label checks in TOCTOU order", async () => {
   const s = make(true);
   const api = s.worker.client(repo);
-  const preWave = createBarrier(6);
+  const preWave = createBarrier(3);
+  const reviewWave = createBarrier(3);
   let afterLabel = false;
+  let preCompleted = 0;
   let preCount = 0;
+  let reviewCount = 0;
+  let reviewsAfterPre = true;
   const postOrder: string[] = [];
   const result = await retryRun(
     s.b,
@@ -694,11 +698,18 @@ test("retryRun runs pre-label validation reads concurrently and post-label check
         if (
           path.startsWith("actions/runs?") ||
           path === "pulls/3" ||
-          path.startsWith("contents/.github/workflows/checks.yml?ref=") ||
-          path.includes("/reviews?")
+          path.startsWith("contents/.github/workflows/checks.yml?ref=")
         ) {
           preCount++;
           await preWave();
+          const res = await api(path, method, body);
+          preCompleted++;
+          return res;
+        }
+        if (path.includes("/reviews?")) {
+          if (preCompleted < 3) reviewsAfterPre = false;
+          reviewCount++;
+          await reviewWave();
         }
       } else if (path.startsWith("actions/runs?")) {
         postOrder.push("runs:start");
@@ -722,7 +733,9 @@ test("retryRun runs pre-label validation reads concurrently and post-label check
     () => () => {},
   );
   expect(result).toBe("sent");
-  expect(preCount).toBe(6);
+  expect(preCount).toBe(3);
+  expect(reviewCount).toBe(3);
+  expect(reviewsAfterPre).toBe(true);
   expect(postOrder).toEqual([
     "runs:start",
     "runs:end",
@@ -863,6 +876,94 @@ test("retryRun checks the PR after post-label run validation and aborts if the P
   expect(prCheckedAfterRuns).toBe(true);
   expect(reserved).toBe(false);
   expect(s.writes).toEqual([]);
+});
+
+test("retryRun checks reviews after run and PR validations and aborts if changes are requested during the wait", async () => {
+  for (const delayedPath of [
+    "actions/runs?",
+    "pulls/1",
+    "contents/",
+    "jobs?",
+    "git/commits/",
+  ] as const) {
+    const s = make(true);
+    s.b.items = s.b.items.slice(0, 1);
+    s.b.pr = s.candidate.number = 1;
+    s.run.head_branch = s.candidate.head.ref = "stitch/test";
+    s.run.conclusion = "cancelled";
+    for (const job of s.jobs) job.conclusion = "cancelled";
+    Object.assign(s.candidate, { merge_commit_sha: "f".repeat(40) });
+    s.b.direct = {
+      tree: "c".repeat(40),
+      result: head,
+      branch: "stitch/test",
+      ci: { after: 4, start: Date.now() },
+    };
+    const api = s.worker.client(repo);
+    let validationCompleted = false;
+    let reviewsCheckedAfterValidation = false;
+    let changesRequestedDuringWait = false;
+    let reserved = false;
+    let markDelayedStarted!: () => void;
+    const delayedStarted = new Promise<void>((resolve) => {
+      markDelayedStarted = resolve;
+    });
+    let releaseDelayed!: () => void;
+    const delayedGate = new Promise<void>((resolve) => {
+      releaseDelayed = resolve;
+    });
+
+    const resultPromise = retryRun(
+      s.b,
+      async (path, method, body) => {
+        if (
+          (delayedPath === "actions/runs?" && path.startsWith("actions/runs?")) ||
+          (delayedPath === "pulls/1" && path === "pulls/1") ||
+          (delayedPath === "contents/" && path.startsWith("contents/")) ||
+          (delayedPath === "jobs?" && path.includes("/jobs?")) ||
+          (delayedPath === "git/commits/" && path.startsWith("git/commits/"))
+        ) {
+          markDelayedStarted();
+          await delayedGate;
+          const res = structuredClone(await api(path, method, body));
+          validationCompleted = true;
+          return res;
+        }
+        if (path.includes("/reviews?")) {
+          reviewsCheckedAfterValidation = validationCompleted;
+          if (changesRequestedDuringWait) {
+            return [
+              {
+                id: 1,
+                state: "CHANGES_REQUESTED",
+                author_association: "OWNER",
+                user: { id: 42, login: "owner" },
+              },
+            ];
+          }
+          return [];
+        }
+        return structuredClone(await api(path, method, body));
+      },
+      () => true,
+      () => {
+        reserved = true;
+        return () => {};
+      },
+      true,
+    );
+
+    await delayedStarted;
+    await Bun.sleep(0);
+    changesRequestedDuringWait = true;
+    releaseDelayed();
+
+    const result = await resultPromise;
+    expect(result).toBe("stale");
+    expect(reviewsCheckedAfterValidation).toBe(true);
+    expect(reserved).toBe(false);
+    expect(s.writes).toEqual([]);
+  }
 });
 
 test("retryRun bounds changesRequested to inspectConcurrency and stops queued reviews early", async () => {
