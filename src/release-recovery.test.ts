@@ -1146,3 +1146,32 @@ test("refresh checks the release branch after main and develop before merging", 
     reason: { code: "branches_moved" },
   });
 });
+
+test("resuming creation pending sync checks the release branch after develop and main before merging", async () => {
+  const s = fixture();
+  s.control.ref = before;
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "branches/develop") {
+      await Bun.sleep(10);
+      s.control.ref = dev;
+    }
+    return s.api(path, method, body);
+  });
+  runner.save(
+    {
+      ...s.latest(),
+      state: "creating",
+      dev: before,
+      main,
+      sha: before,
+      resumeCreation: "sync",
+    },
+    "creating",
+  );
+  await runner.tick([repo], new Date(start + minute));
+  expect(s.writes).not.toContain("merges");
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "branches_moved_during_pause" },
+  });
+});

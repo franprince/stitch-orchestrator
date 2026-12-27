@@ -665,15 +665,15 @@ export class Releases {
       x.resumeCreation = diff.behind_by ? "sync" : "pull";
     } else if (x.state === "creating" && x.resumeCreation) {
       if (
-        await branchesMoved(
+        (await branchesMoved(
           api,
           [
             ["develop", x.dev],
             ["main", x.main],
-            [branch, x.sha],
           ],
           this.concurrency,
-        )
+        )) ||
+        (await api("branches/" + branch)).commit.sha !== x.sha
       )
         return this.save(x, "blocked", "Branches moved during pause", {
           code: "branches_moved_during_pause",
