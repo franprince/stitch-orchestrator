@@ -680,10 +680,12 @@ test("retryRun runs pre-label and post-label validation reads concurrently", asy
   const s = make(true);
   const api = s.worker.client(repo);
   const preWave = createBarrier(6);
-  const postWave = createBarrier(3);
+  const postWave = createBarrier(2);
   let afterLabel = false;
   let preCount = 0;
   let postCount = 0;
+  let postCompleted = 0;
+  let developAfterPost = false;
   const result = await retryRun(
     s.b,
     async (path, method, body) => {
@@ -701,13 +703,14 @@ test("retryRun runs pre-label and post-label validation reads concurrently", asy
           preCount++;
           await preWave();
         }
-      } else if (
-        path.startsWith("actions/runs?") ||
-        path === "pulls/3" ||
-        path === "branches/develop"
-      ) {
+      } else if (path.startsWith("actions/runs?") || path === "pulls/3") {
         postCount++;
         await postWave();
+        const res = await api(path, method, body);
+        postCompleted++;
+        return res;
+      } else if (path === "branches/develop") {
+        developAfterPost = postCompleted === 2;
       }
       return api(path, method, body);
     },
@@ -716,8 +719,81 @@ test("retryRun runs pre-label and post-label validation reads concurrently", asy
   );
   expect(result).toBe("sent");
   expect(preCount).toBe(6);
-  expect(postCount).toBe(3);
+  expect(postCount).toBe(2);
+  expect(developAfterPost).toBe(true);
   expect(s.writes).toHaveLength(1);
+});
+
+test("retryRun checks branches/develop after post-label run and PR validations and aborts if develop advances", async () => {
+  for (const delayedPath of ["actions/runs?", "pulls/3"] as const) {
+    const s = make(true);
+    const api = s.worker.client(repo);
+    let afterLabel = false;
+    let developSha = base;
+    let postRunsCompleted = false;
+    let postPRCompleted = false;
+    let developCheckedAfterBoth = false;
+    let reserved = false;
+    let markDelayedStarted!: () => void;
+    const delayedStarted = new Promise<void>((resolve) => {
+      markDelayedStarted = resolve;
+    });
+    let releaseDelayed!: () => void;
+    const delayedGate = new Promise<void>((resolve) => {
+      releaseDelayed = resolve;
+    });
+
+    const resultPromise = retryRun(
+      s.b,
+      async (path, method, body) => {
+        if (path === "labels/stitch-ci") {
+          afterLabel = true;
+          return api(path, method, body);
+        }
+        if (afterLabel) {
+          if (path.startsWith("actions/runs?")) {
+            if (delayedPath === "actions/runs?") {
+              markDelayedStarted();
+              await delayedGate;
+            }
+            const res = await api(path, method, body);
+            postRunsCompleted = true;
+            return res;
+          }
+          if (path === "pulls/3") {
+            if (delayedPath === "pulls/3") {
+              markDelayedStarted();
+              await delayedGate;
+            }
+            const res = await api(path, method, body);
+            postPRCompleted = true;
+            return res;
+          }
+          if (path === "branches/develop") {
+            developCheckedAfterBoth = postRunsCompleted && postPRCompleted;
+            return { commit: { sha: developSha } };
+          }
+        }
+        return api(path, method, body);
+      },
+      () => true,
+      () => {
+        reserved = true;
+        return () => {};
+      },
+    );
+
+    await delayedStarted;
+    await Bun.sleep(0);
+    developSha = "d".repeat(40);
+    releaseDelayed();
+
+    const result = await resultPromise;
+    expect(result).toBe("stale");
+    expect(developCheckedAfterBoth).toBe(true);
+    expect(reserved).toBe(false);
+    expect(s.writes).toEqual([]);
+  }
 });
 
 test("retryRun bounds changesRequested to inspectConcurrency and stops queued reviews early", async () => {

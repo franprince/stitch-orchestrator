@@ -106,7 +106,7 @@ export async function retryRun(
     if (!interruptedOk || !treeOk || !current()) return "stale";
   }
   await prepareLabel(api, p);
-  const [last, fresh, develop] = await Promise.all([latest(), api(path), api("branches/develop")]);
+  const [last, fresh] = await Promise.all([latest(), api(path)]);
   if (
     last?.id !== run.id ||
     last.run_attempt !== run.run_attempt ||
@@ -115,7 +115,7 @@ export async function retryRun(
     last.head_repository?.full_name !== repo ||
     !matchesRunPR(last, b.pr, b.base_sha, b.head) ||
     !candidate(fresh) ||
-    develop.commit.sha !== b.base_sha ||
+    (await api("branches/develop")).commit.sha !== b.base_sha ||
     !current()
   )
     return "stale";
