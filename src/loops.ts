@@ -28,7 +28,12 @@ import { reviewSlots } from "./loop-effects";
 import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
-import { DEFAULT_STITCH_BACKOFF_MS, recordStitchLimit, stitchBackoffUntil } from "./stitch";
+import {
+  DEFAULT_STITCH_BACKOFF_MS,
+  recordStitchLimit,
+  StitchLimitCollector,
+  stitchBackoffUntil,
+} from "./stitch";
 import type { Batch } from "./worker";
 
 type DismissalError = {
@@ -1524,52 +1529,35 @@ export class Loops {
   ) {
     if (!current()) return false;
     let ok = true;
-    let hasError = false;
-    let firstError: unknown;
-    let limitError: unknown;
+    const errors = new StitchLimitCollector(this.db);
     await mapWithConcurrency(
       items,
       verifyConcurrency,
       async (item) => {
-        if (!ok || hasError || !current()) {
+        if (!ok || errors.hasError || !current()) {
           ok = false;
           return;
         }
         try {
           if (!(await check(item)) || !current()) ok = false;
         } catch (err) {
-          if (recordStitchLimit(this.db, err)) limitError ??= err;
-          if (!hasError) {
-            hasError = true;
-            firstError = err;
-          }
+          errors.add(err);
         }
       },
       () => {
-        if (hasError || !current()) ok = false;
-        return !ok || hasError;
+        if (errors.hasError || !current()) ok = false;
+        return !ok || errors.hasError;
       },
     );
-    if (limitError !== undefined) throw limitError;
-    if (hasError) throw firstError;
+    errors.throwIfFailed();
     return ok && current();
   }
 
   private async verifyParallel(checks: readonly Promise<boolean>[]) {
     const results = await Promise.allSettled(checks);
-    let limitError: unknown;
-    let firstError: unknown;
-    let hasError = false;
-    for (const res of results) {
-      if (res.status !== "rejected") continue;
-      if (recordStitchLimit(this.db, res.reason)) limitError ??= res.reason;
-      if (!hasError) {
-        hasError = true;
-        firstError = res.reason;
-      }
-    }
-    if (limitError !== undefined) throw limitError;
-    if (hasError) throw firstError;
+    const errors = new StitchLimitCollector(this.db);
+    errors.addSettled(results);
+    errors.throwIfFailed();
     return results.every((res) => res.status === "fulfilled" && res.value);
   }
 

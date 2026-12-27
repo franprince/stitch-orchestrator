@@ -341,20 +341,68 @@ async function deliverContext(
   else throw Error("Stitch contexts " + status);
 }
 
-// A caller may observe a refusal only after other concurrent requests settle.
-// Keep the original response time when the transport already recorded it.
-export function recordStitchLimit(db: Database, err: unknown, now = Date.now()): boolean {
-  if (!(err instanceof Error) || !("status" in err) || err.status !== 429) return false;
+function stitchLimitWindow(err: unknown, now: number) {
+  if (!(err instanceof Error) || !("status" in err) || err.status !== 429) return undefined;
   const receivedAt =
-    "receivedAt" in err && typeof err.receivedAt === "number" ? err.receivedAt : now;
-  const delay =
+    "receivedAt" in err && typeof err.receivedAt === "number" && Number.isFinite(err.receivedAt)
+      ? err.receivedAt
+      : now;
+  const rawDelay =
     "retryAfterMs" in err &&
     typeof err.retryAfterMs === "number" &&
     Number.isFinite(err.retryAfterMs)
       ? err.retryAfterMs
       : DEFAULT_STITCH_BACKOFF_MS;
-  recordStitchBackoff(db, receivedAt, delay);
+  const delay = Math.min(MAX_STITCH_BACKOFF_MS, Math.max(0, Math.round(rawDelay)));
+  return { receivedAt, delay, until: receivedAt + delay };
+}
+
+// A caller may observe a refusal only after other concurrent requests settle.
+// Keep the original response time when the transport already recorded it.
+export function recordStitchLimit(db: Database, err: unknown, now = Date.now()): boolean {
+  const limit = stitchLimitWindow(err, now);
+  if (!limit) return false;
+  recordStitchBackoff(db, limit.receivedAt, limit.delay);
   return true;
+}
+
+export class StitchLimitCollector {
+  private limitError: unknown;
+  private limitUntil = -Infinity;
+  private firstError: unknown;
+  private seenError = false;
+
+  constructor(private readonly db?: Database) {}
+
+  get hasError(): boolean {
+    return this.seenError;
+  }
+
+  add(err: unknown, now = Date.now()): boolean {
+    if (!this.seenError) {
+      this.seenError = true;
+      this.firstError = err;
+    }
+    const limit = stitchLimitWindow(err, now);
+    if (!limit) return false;
+    if (this.db) recordStitchLimit(this.db, err, now);
+    if (this.limitError === undefined || limit.until > this.limitUntil) {
+      this.limitError = err;
+      this.limitUntil = limit.until;
+    }
+    return true;
+  }
+
+  addSettled(results: readonly PromiseSettledResult<unknown>[], now = Date.now()): void {
+    for (const res of results) {
+      if (res.status === "rejected") this.add(res.reason, now);
+    }
+  }
+
+  throwIfFailed(): void {
+    if (this.limitError !== undefined) throw this.limitError;
+    if (this.seenError) throw this.firstError;
+  }
 }
 
 type SweepFeedbackOptions = {
@@ -462,6 +510,7 @@ export async function sweepFeedback(
       console.warn("Stitch feedback", ws, e instanceof Error ? e.message : "unknown");
       incomplete = true;
     }
+    const unwritable = new Set<string>();
     for (const pb of writableGroup) {
       if (stitchBackoffUntil(db, clock())) return;
       if (incomplete && pb.missing.size) continue;
@@ -473,7 +522,12 @@ export async function sweepFeedback(
         continue;
       }
       // The imported branch can change without changing the workspace ID.
-      if (!(await writable(b, ws))) continue;
+      if (unwritable.has(b.repo)) continue;
+      if (!(await writable(b, ws))) {
+        unwritable.add(b.repo);
+        if (stitchBackoffUntil(db, clock())) return;
+        continue;
+      }
       try {
         await deliverContext(
           db,
