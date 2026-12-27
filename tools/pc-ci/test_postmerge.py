@@ -881,6 +881,79 @@ jobs:
 
         append_only_keys: set[tuple[ast.AST, str]] = set()
         inline_container_parent: dict[tuple[ast.AST, str], tuple[ast.AST, str]] = {}
+        initial_var_bindings = dict(var_bindings)
+        container_member_keys: dict[tuple[ast.AST, str], set[tuple[ast.AST, str]]] = {}
+
+        def collect_expr_member_keys(expr: ast.AST, scope: ast.AST) -> set[tuple[ast.AST, str]]:
+            if isinstance(expr, ast.Name):
+                return {(resolve_binding_scope(expr.id, scope), expr.id)}
+            if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                found: set[tuple[ast.AST, str]] = set()
+                for elt in expr.elts:
+                    found.update(collect_expr_member_keys(elt, scope))
+                return found
+            if isinstance(expr, ast.Dict):
+                found = set()
+                for val in expr.values:
+                    if val is not None:
+                        found.update(collect_expr_member_keys(val, scope))
+                return found
+            if isinstance(expr, ast.Starred):
+                return collect_expr_member_keys(expr.value, scope)
+            if isinstance(expr, ast.IfExp):
+                return collect_expr_member_keys(expr.body, scope) | collect_expr_member_keys(expr.orelse, scope)
+            if isinstance(expr, ast.BinOp):
+                return collect_expr_member_keys(expr.left, scope) | collect_expr_member_keys(expr.right, scope)
+            if isinstance(expr, ast.Subscript):
+                root = root_subscript_name(expr)
+                return {(resolve_binding_scope(root, scope), root)} if root is not None else set()
+            if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+                found = collect_expr_member_keys(expr.elt, scope)
+                for gen in expr.generators:
+                    found.update(collect_expr_member_keys(gen.iter, scope))
+                return found
+            return set()
+
+        for b_key, bound in initial_var_bindings.items():
+            if isinstance(
+                bound,
+                (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.BinOp, ast.IfExp, ast.ListComp, ast.SetComp, ast.GeneratorExp),
+            ):
+                members = collect_expr_member_keys(bound, b_key[0])
+                if members:
+                    container_member_keys.setdefault(b_key, set()).update(members)
+
+        for m_scope, m_target, m_val in container_mutations:
+            members = collect_expr_member_keys(m_val, m_scope)
+            if not members:
+                continue
+            root_name = (
+                m_target.id
+                if isinstance(m_target, ast.Name)
+                else root_subscript_name(m_target)
+                if isinstance(m_target, ast.Subscript)
+                else None
+            )
+            if root_name is not None:
+                c_key = (resolve_binding_scope(root_name, m_scope), root_name)
+                container_member_keys.setdefault(c_key, set()).update(members)
+
+        def possible_member_keys(parent_keys: set[tuple[ast.AST, str]]) -> set[tuple[ast.AST, str]]:
+            members: set[tuple[ast.AST, str]] = set()
+            visited: set[tuple[ast.AST, str]] = set()
+            stack = list(parent_keys)
+            while stack:
+                cur = stack.pop()
+                for alias_k in alias_component(cur):
+                    if alias_k in visited:
+                        continue
+                    visited.add(alias_k)
+                    for child in container_member_keys.get(alias_k, ()):
+                        for child_alias in alias_component(child):
+                            if child_alias not in members:
+                                members.add(child_alias)
+                                stack.append(child_alias)
+            return members
         component_appends: dict[
             tuple[ast.AST, str],
             list[
@@ -1106,6 +1179,18 @@ jobs:
                     parents.update(alias_component(parent_key))
             return parents
 
+        def unresolved_container_member_targets(
+            target_expr: ast.AST, scope: ast.AST, target_keys: set[tuple[ast.AST, str]]
+        ) -> set[tuple[ast.AST, str]]:
+            parent_keys = parent_keys_for_inline_aliases(target_keys)
+            if isinstance(target_expr, ast.Subscript):
+                _, _, _, resolved_key = resolve_static_expr_meta(target_expr, scope)
+                if resolved_key is None and (root := root_subscript_name(target_expr)) is not None:
+                    parent_keys = parent_keys | alias_component((resolve_binding_scope(root, scope), root))
+            if not parent_keys:
+                return set()
+            return possible_member_keys(parent_keys) - parent_keys
+
         def apply_append_event(
             m_scope: ast.AST,
             m_target: ast.AST,
@@ -1131,11 +1216,36 @@ jobs:
                     if parent_key in var_bindings:
                         var_bindings[parent_key] = None
             else:
-                for key in target_keys | parent_keys_for_inline_aliases(target_keys):
+                parent_keys = parent_keys_for_inline_aliases(target_keys)
+                member_targets = unresolved_container_member_targets(m_target, m_scope, target_keys)
+                direct_invalidate = target_keys | parent_keys
+                for key in direct_invalidate:
                     append_only_keys.discard(key)
                     component_appends.pop(key, None)
                     if key in var_bindings:
                         var_bindings[key] = None
+                handled_members: set[tuple[ast.AST, str]] = set()
+                for member_key in member_targets - direct_invalidate:
+                    if member_key in handled_members:
+                        continue
+                    m_resolved, _, _, m_resolved_key = resolve_static_expr_meta(
+                        ast.Name(id=member_key[1], ctx=ast.Load()), member_key[0]
+                    )
+                    if isinstance(m_resolved, ast.List) and m_resolved_key is not None:
+                        comp = alias_component(member_key) | alias_component(m_resolved_key)
+                        handled_members.update(comp)
+                        append_only_keys.update(comp)
+                        entry = (m_scope, m_resolved_key, m_kind, m_val, m_path, False)
+                        for key in comp:
+                            component_appends.setdefault(key, []).append(entry)
+                    else:
+                        comp = alias_component(member_key)
+                        handled_members.update(comp)
+                        for key in comp:
+                            append_only_keys.discard(key)
+                            component_appends.pop(key, None)
+                            if key in var_bindings:
+                                var_bindings[key] = None
 
         preapplied_events: set[int] = set()
         for idx, event in enumerate(state_events):
@@ -1178,6 +1288,13 @@ jobs:
                 _, _, key, _ = event
                 bound = var_bindings.get(key)
                 if bound is None:
+                    orig_bound = initial_var_bindings.get(key)
+                    if (
+                        isinstance(orig_bound, ast.Subscript)
+                        and not isinstance(orig_bound.slice, ast.Slice)
+                        and (root := root_subscript_name(orig_bound)) is not None
+                    ):
+                        inline_container_parent[key] = (resolve_binding_scope(root, key[0]), root)
                     continue
                 _, _, _, resolved_key = resolve_static_expr_meta(bound, key[0], {key})
                 if resolved_key is not None:
@@ -1206,10 +1323,23 @@ jobs:
                             _, _, _, v_key = resolve_static_expr_meta(v_elt, v_scope)
                             if v_key is not None:
                                 add_alias_link(t_key, v_key)
+                else:
+                    u_root = (
+                        u_value.id
+                        if isinstance(u_value, ast.Name)
+                        else root_subscript_name(u_value)
+                        if isinstance(u_value, ast.Subscript)
+                        else None
+                    )
+                    if u_root is not None:
+                        parent_key = (resolve_binding_scope(u_root, u_scope), u_root)
+                        for name in target_names(u_target):
+                            inline_container_parent[(u_scope, name)] = parent_key
             elif kind == "mutate":
                 _, m_scope, m_target, _ = event
                 target_keys = resolve_mutation_keys(m_target, m_scope)
-                for key in target_keys | parent_keys_for_inline_aliases(target_keys):
+                member_targets = unresolved_container_member_targets(m_target, m_scope, target_keys)
+                for key in target_keys | parent_keys_for_inline_aliases(target_keys) | member_targets:
                     append_only_keys.discard(key)
                     component_appends.pop(key, None)
                     if key in var_bindings:
@@ -1360,7 +1490,10 @@ jobs:
             for m_scope, m_target, m_val in container_mutations:
                 if is_develop_expr(m_val, m_scope):
                     target_keys = resolve_mutation_keys(m_target, m_scope)
-                    for target_scope, target_name in target_keys | parent_keys_for_inline_aliases(target_keys):
+                    member_targets = unresolved_container_member_targets(m_target, m_scope, target_keys)
+                    for target_scope, target_name in (
+                        target_keys | parent_keys_for_inline_aliases(target_keys) | member_targets
+                    ):
                         if add_taint(target_scope, target_name):
                             changed = True
                         if isinstance(target_scope, ast.ClassDef) and target_name not in tainted_attrs:
@@ -2155,6 +2288,92 @@ jobs:
             '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", first[-1], rev_b])\n'
         )
         self.assertEqual(self._remote_or_credential_leaks(loop_group_append_after_alias_rejects_develop_in_first), expected_diff_violations)
+
+    def test_conditional_container_append_alias_mutation_propagates_to_possible_targets(self):
+        expected_diff_violations = ["git-develop-ref-dependency", "git-history-freeze:diff"]
+
+        conditional_append_alias_develop_rejects_first_last = (
+            "import subprocess\n"
+            "def compare_first_after_conditional_group_append(tmp_repo, cond, rev_b):\n"
+            '    first = ["main"]\n'
+            '    second = ["main"]\n'
+            "    groups = [first]\n"
+            "    if cond:\n"
+            "        groups.append(second)\n"
+            "    alias = groups[-1]\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", first[-1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(conditional_append_alias_develop_rejects_first_last), expected_diff_violations)
+
+        conditional_append_alias_develop_rejects_second_last = (
+            "import subprocess\n"
+            "def compare_second_after_conditional_group_append(tmp_repo, cond, rev_b):\n"
+            '    first = ["main"]\n'
+            '    second = ["main"]\n'
+            "    groups = [first]\n"
+            "    if cond:\n"
+            "        groups.append(second)\n"
+            "    alias = groups[-1]\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", second[-1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(conditional_append_alias_develop_rejects_second_last), expected_diff_violations)
+
+        conditional_append_alias_develop_allows_first_zero = (
+            "import subprocess\n"
+            "def compare_first_zero_after_conditional_group_append(tmp_repo, cond, rev_b):\n"
+            '    first = ["main"]\n'
+            '    second = ["main"]\n'
+            "    groups = [first]\n"
+            "    if cond:\n"
+            "        groups.append(second)\n"
+            "    alias = groups[-1]\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", first[0], rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", second[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(conditional_append_alias_develop_allows_first_zero), [])
+
+        conditional_append_alias_replace_rejects_first_zero = (
+            "import subprocess\n"
+            "def compare_first_zero_after_conditional_group_replace(tmp_repo, cond, rev_b):\n"
+            '    first = ["main"]\n'
+            '    second = ["main"]\n'
+            "    groups = [first]\n"
+            "    if cond:\n"
+            "        groups.append(second)\n"
+            "    alias = groups[-1]\n"
+            '    alias[0] = "develop"\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", first[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(conditional_append_alias_replace_rejects_first_zero), expected_diff_violations)
+
+        conditional_append_direct_subscript_develop_rejects_first_last = (
+            "import subprocess\n"
+            "def compare_first_after_conditional_direct_subscript(tmp_repo, cond, rev_b):\n"
+            '    first = ["main"]\n'
+            '    second = ["main"]\n'
+            "    groups = [first]\n"
+            "    if cond:\n"
+            "        groups.append(second)\n"
+            '    groups[-1].append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", first[-1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(conditional_append_direct_subscript_develop_rejects_first_last), expected_diff_violations)
+
+        unconditional_append_alias_develop_allows_first_last = (
+            "import subprocess\n"
+            "def compare_first_after_unconditional_group_append(tmp_repo, rev_b):\n"
+            '    first = ["main"]\n'
+            '    second = ["main"]\n'
+            "    groups = [first]\n"
+            "    groups.append(second)\n"
+            "    alias = groups[-1]\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", first[-1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(unconditional_append_alias_develop_allows_first_last), [])
 
     def test_private_requires_fork_flag_and_rejects_forks(self):
         repo = self.merge.repo
