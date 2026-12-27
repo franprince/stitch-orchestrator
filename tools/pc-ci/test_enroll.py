@@ -624,6 +624,8 @@ class Managed(unittest.TestCase):
     def _is_fetcher_expr(self, expr, fetchers):
         if isinstance(expr, ast.Name) and expr.id in fetchers:
             return True
+        if isinstance(expr, ast.NamedExpr):
+            return self._is_fetcher_expr(expr.value, fetchers)
         if isinstance(expr, ast.Lambda):
             inner_fetchers = fetchers - self._param_names(expr)
             for event in self._iter_function_events(expr, inner_fetchers):
@@ -644,7 +646,15 @@ class Managed(unittest.TestCase):
                 bound.add(param.arg)
         return bound
 
-    def _bound_fetcher_params(self, call, callee_def, caller_fetchers, default_fetchers=None):
+    def _bound_fetcher_params(
+        self,
+        call,
+        callee_def,
+        caller_fetchers,
+        default_fetchers=None,
+        arg_fetchers=None,
+        kw_fetchers=None,
+    ):
         if default_fetchers is None:
             default_fetchers = {"api"}
         bound = set()
@@ -656,13 +666,23 @@ class Managed(unittest.TestCase):
             if index < len(positional):
                 param_name = positional[index].arg
                 supplied.add(param_name)
-                if self._is_fetcher_expr(arg, caller_fetchers):
+                is_fetcher = (
+                    arg_fetchers[index]
+                    if arg_fetchers is not None
+                    else self._is_fetcher_expr(arg, caller_fetchers)
+                )
+                if is_fetcher:
                     bound.add(param_name)
         kw_params = {p.arg for p in callee_def.args.args} | {p.arg for p in callee_def.args.kwonlyargs}
-        for kw in call.keywords:
+        for index, kw in enumerate(call.keywords):
             if kw.arg in kw_params:
                 supplied.add(kw.arg)
-                if self._is_fetcher_expr(kw.value, caller_fetchers):
+                is_fetcher = (
+                    kw_fetchers[index]
+                    if kw_fetchers is not None
+                    else self._is_fetcher_expr(kw.value, caller_fetchers)
+                )
+                if is_fetcher:
                     bound.add(kw.arg)
         defaults = callee_def.args.defaults
         if defaults:
@@ -749,13 +769,18 @@ class Managed(unittest.TestCase):
 
             events = []
 
-            def enqueue_nested_call(call_node, nested, call_env):
+            def enqueue_nested_call(call_node, nested, call_env, arg_fetchers, kw_fetchers):
                 if id(nested) not in def_info:
                     return
                 _, def_default_env, parent_id = def_info[id(nested)]
                 parent_live_env = call_env if parent_id == scope_id else ancestors.get(parent_id, def_default_env)
                 bound = self._bound_fetcher_params(
-                    call_node, nested, call_env["fetchers"], default_fetchers=def_default_env["fetchers"]
+                    call_node,
+                    nested,
+                    call_env["fetchers"],
+                    default_fetchers=def_default_env["fetchers"],
+                    arg_fetchers=arg_fetchers,
+                    kw_fetchers=kw_fetchers,
                 )
                 nested_params = self._param_names(nested)
                 nested_env = self._filter_env(parent_live_env, nested_params)
@@ -817,10 +842,30 @@ class Managed(unittest.TestCase):
                             and expr.func.attr in ("mkdir", "touch", "exists")
                             and self._is_dispatched_path(expr.func.value, cur_env["dispatched"])
                         )
+                    arg_fetchers = []
+                    kw_fetchers = []
+                    has_api_path_arg = False
+                    dispatched_join_arg = False
+                    join_call = (
+                        isinstance(expr.func, ast.Attribute) and expr.func.attr in ("joinpath", "join")
+                    ) or (
+                        isinstance(expr.func, ast.Name) and expr.func.id in ("joinpath", "join")
+                    )
                     for arg in expr.args:
                         eval_expr(arg, cur_env)
+                        arg_fetchers.append(self._is_fetcher_expr(arg, cur_env["fetchers"]))
+                        if self._api_path_markers(arg, cur_env["paths"]):
+                            has_api_path_arg = True
+                        if join_call and (
+                            (isinstance(arg, ast.Constant) and arg.value == "dispatched")
+                            or (isinstance(arg, ast.Name) and arg.id in cur_env["dispatched"])
+                        ):
+                            dispatched_join_arg = True
                     for kw in expr.keywords:
                         eval_expr(kw.value, cur_env)
+                        kw_fetchers.append(self._is_fetcher_expr(kw.value, cur_env["fetchers"]))
+                        if self._api_path_markers(kw.value, cur_env["paths"]):
+                            has_api_path_arg = True
                     call_env = self._copy_env(cur_env)
                     events.append((
                         "call",
@@ -829,11 +874,14 @@ class Managed(unittest.TestCase):
                         {
                             "is_fetcher": callee_is_fetcher,
                             "private_funcs": callee_private_funcs,
-                            "dispatched": callee_dispatched,
+                            "dispatched": callee_dispatched or dispatched_join_arg,
+                            "arg_fetchers": arg_fetchers,
+                            "kw_fetchers": kw_fetchers,
+                            "has_api_path_arg": has_api_path_arg,
                         },
                     ))
                     for nested in callee_funcs:
-                        enqueue_nested_call(expr, nested, call_env)
+                        enqueue_nested_call(expr, nested, call_env, arg_fetchers, kw_fetchers)
                     return
                 if isinstance(expr, ast.Lambda):
                     for default in expr.args.defaults:
@@ -1230,11 +1278,7 @@ class Managed(unittest.TestCase):
             kind, sub, env = event[0], event[1], event[2]
             if kind == "call":
                 callee = event[3]
-                if callee["is_fetcher"]:
-                    call_args = list(sub.args) + [kw.value for kw in sub.keywords]
-                    if any(self._api_path_markers(arg, env["paths"]) for arg in call_args):
-                        return True
-                if self._is_dispatched_path(sub, env["dispatched"]):
+                if callee["is_fetcher"] and callee["has_api_path_arg"]:
                     return True
                 if callee["dispatched"]:
                     return True
@@ -1271,7 +1315,11 @@ class Managed(unittest.TestCase):
                         for callee in callee_info["private_funcs"]:
                             callee_def = defs[callee]
                             bound = self._global_fetchers(callee_def) | self._bound_fetcher_params(
-                                sub, callee_def, env["fetchers"]
+                                sub,
+                                callee_def,
+                                env["fetchers"],
+                                arg_fetchers=callee_info["arg_fetchers"],
+                                kw_fetchers=callee_info["kw_fetchers"],
                             )
                             if callee not in seen_fetchers or not bound.issubset(seen_fetchers[callee]):
                                 seen_fetchers.setdefault(callee, set()).update(bound)
@@ -1976,6 +2024,112 @@ class Managed(unittest.TestCase):
               '    return q["repo"]\n'
         )
         self.assertEqual(self._extracted_ci_control_helpers(fetcher_arg_reassign_to_api), {})
+
+        first_fetch_helper = (
+            '\n\ndef _trace_first_fetch(fetch, q):\n'
+            '    fetch("/pulls/%d" % q["pr"])\n'
+            '    return q["repo"]\n'
+        )
+        passed_fetcher_later_arg_to_print = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    fetch = api\n    repo = _trace_first_fetch(fetch, (fetch := print) and q)\n',
+                1,
+            )
+            + first_fetch_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_fetcher_later_arg_to_print), {"decide": ["_trace_first_fetch"]})
+
+        passed_fetcher_later_arg_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    fetch = print\n    repo = _trace_first_fetch(fetch, (fetch := api) and q)\n',
+                1,
+            )
+            + first_fetch_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_fetcher_later_arg_to_api), {})
+
+        passed_fetcher_later_arg_to_api_then_call = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    fetch = print\n    _trace_first_fetch(fetch, (fetch := api) and q)\n    repo = _trace_first_fetch(fetch, q)\n',
+                1,
+            )
+            + first_fetch_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_fetcher_later_arg_to_api_then_call), {"decide": ["_trace_first_fetch"]})
+
+        passed_fetcher_kwarg_to_print = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    fetch = api\n    repo = _trace_custom(fetch=fetch, q=(fetch := print) and q)\n',
+                1,
+            )
+            + custom_fetch_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_fetcher_kwarg_to_print), {"decide": ["_trace_custom"]})
+
+        passed_fetcher_kwarg_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    fetch = print\n    repo = _trace_custom(fetch=fetch, q=(fetch := api) and q)\n',
+                1,
+            )
+            + custom_fetch_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_fetcher_kwarg_to_api), {})
+
+        passed_fetcher_pos_then_kwarg_to_print = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    fetch = api\n    repo = _trace_first_fetch(fetch, q=(fetch := print) and q)\n',
+                1,
+            )
+            + first_fetch_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_fetcher_pos_then_kwarg_to_print), {"decide": ["_trace_first_fetch"]})
+
+        passed_fetcher_pos_then_kwarg_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    fetch = print\n    repo = _trace_first_fetch(fetch, q=(fetch := api) and q)\n',
+                1,
+            )
+            + first_fetch_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_fetcher_pos_then_kwarg_to_api), {})
+
+        nested_passed_fetcher_to_print = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_nested_passed_fetch_to_print(q)\n', 1)
+            + '\n\ndef _trace_nested_passed_fetch_to_print(q):\n'
+              '    def _run(fetch, item):\n'
+              '        fetch("/pulls/%d" % item["pr"])\n'
+              '    fetch = api\n'
+              '    _run(fetch, (fetch := print) and q)\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(nested_passed_fetcher_to_print), {"decide": ["_trace_nested_passed_fetch_to_print"]})
+
+        nested_passed_fetcher_to_api = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_nested_passed_fetch_to_api(q)\n', 1)
+            + '\n\ndef _trace_nested_passed_fetch_to_api(q):\n'
+              '    def _run(fetch, item):\n'
+              '        fetch("/pulls/%d" % item["pr"])\n'
+              '    fetch = print\n'
+              '    _run(fetch, (fetch := api) and q)\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(nested_passed_fetcher_to_api), {})
+
+        passed_path_arg_reassigned_safe = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_path_arg_reassigned_safe(q)\n', 1)
+            + '\n\ndef _trace_path_arg_reassigned_safe(q):\n'
+              '    route = "/pulls/%d" % q["pr"]\n'
+              '    api(route, (route := "safe"))\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_path_arg_reassigned_safe), {"decide": ["_trace_path_arg_reassigned_safe"]})
 
         regressed = (
             'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
