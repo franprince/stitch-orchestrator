@@ -4600,6 +4600,9 @@ dialog .selector-consent:has(input:disabled) {
 .project-section .reviewer-row + .settings-note {
   margin-top: 16px;
 }
+.project-section .settings-note + .project-field {
+  margin-top: 16px;
+}
 .project-section p + h3.settings-heading {
   margin-top: 18px;
 }
