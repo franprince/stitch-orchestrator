@@ -627,9 +627,7 @@ class Managed(unittest.TestCase):
         if isinstance(expr, ast.Lambda):
             inner_fetchers = fetchers - self._param_names(expr)
             for event in self._iter_function_events(expr, inner_fetchers):
-                if (event[0] == "call"
-                        and isinstance(event[1].func, ast.Name)
-                        and event[1].func.id in event[2]["fetchers"]):
+                if event[0] == "call" and event[3]["is_fetcher"]:
                     return True
         return False
 
@@ -782,7 +780,7 @@ class Managed(unittest.TestCase):
                 if expr is None:
                     return
                 if isinstance(expr, ast.NamedExpr):
-                    eval_expr(expr.value, cur_env)
+                    eval_expr(expr.value, cur_env, pure_alias_rhs=pure_alias_rhs)
                     if isinstance(expr.target, ast.Name):
                         self._set_env_binding(cur_env, expr.target.id, self._eval_binding(expr.value, cur_env))
                     return
@@ -793,30 +791,49 @@ class Managed(unittest.TestCase):
                         for default in expr.func.args.kw_defaults:
                             eval_expr(default, cur_env)
                         record_def(expr.func, cur_env, scope_id)
-                        for arg in expr.args:
-                            eval_expr(arg, cur_env)
-                        for kw in expr.keywords:
-                            eval_expr(kw.value, cur_env)
-                        call_env = self._copy_env(cur_env)
-                        events.append(("call", expr, call_env))
-                        enqueue_nested_call(expr, expr.func, call_env)
-                        return
-                    if isinstance(expr.func, ast.Name):
-                        for arg in expr.args:
-                            eval_expr(arg, cur_env)
-                        for kw in expr.keywords:
-                            eval_expr(kw.value, cur_env)
-                        call_env = self._copy_env(cur_env)
-                        events.append(("call", expr, call_env))
-                        for nested in call_env["funcs"].get(expr.func.id, ()):
-                            enqueue_nested_call(expr, nested, call_env)
-                        return
-                    eval_expr(expr.func, cur_env)
+                        callee_is_fetcher = False
+                        callee_funcs = {expr.func}
+                        callee_private_funcs = set()
+                        callee_dispatched = False
+                    elif isinstance(expr.func, ast.Name):
+                        callee_is_fetcher = expr.func.id in cur_env["fetchers"]
+                        callee_funcs = set(cur_env["funcs"].get(expr.func.id, ()))
+                        callee_private_funcs = set(cur_env["private_funcs"].get(expr.func.id, ()))
+                        callee_dispatched = False
+                    elif isinstance(expr.func, ast.NamedExpr) and isinstance(expr.func.target, ast.Name):
+                        eval_expr(expr.func, cur_env, pure_alias_rhs=True)
+                        target_id = expr.func.target.id
+                        callee_is_fetcher = target_id in cur_env["fetchers"]
+                        callee_funcs = set(cur_env["funcs"].get(target_id, ()))
+                        callee_private_funcs = set(cur_env["private_funcs"].get(target_id, ()))
+                        callee_dispatched = False
+                    else:
+                        eval_expr(expr.func, cur_env)
+                        callee_is_fetcher = False
+                        callee_funcs = set()
+                        callee_private_funcs = set()
+                        callee_dispatched = (
+                            isinstance(expr.func, ast.Attribute)
+                            and expr.func.attr in ("mkdir", "touch", "exists")
+                            and self._is_dispatched_path(expr.func.value, cur_env["dispatched"])
+                        )
                     for arg in expr.args:
                         eval_expr(arg, cur_env)
                     for kw in expr.keywords:
                         eval_expr(kw.value, cur_env)
-                    events.append(("call", expr, self._copy_env(cur_env)))
+                    call_env = self._copy_env(cur_env)
+                    events.append((
+                        "call",
+                        expr,
+                        call_env,
+                        {
+                            "is_fetcher": callee_is_fetcher,
+                            "private_funcs": callee_private_funcs,
+                            "dispatched": callee_dispatched,
+                        },
+                    ))
+                    for nested in callee_funcs:
+                        enqueue_nested_call(expr, nested, call_env)
                     return
                 if isinstance(expr, ast.Lambda):
                     for default in expr.args.defaults:
@@ -840,21 +857,35 @@ class Managed(unittest.TestCase):
                     events.append(("div", expr, self._copy_env(cur_env)))
                     return
                 if isinstance(expr, ast.IfExp):
-                    eval_expr(expr.test, cur_env)
+                    eval_expr(expr.test, cur_env, pure_alias_rhs=True)
                     env_a = self._copy_env(cur_env)
                     env_b = self._copy_env(cur_env)
-                    eval_expr(expr.body, env_a)
-                    eval_expr(expr.orelse, env_b)
+                    eval_expr(expr.body, env_a, pure_alias_rhs=pure_alias_rhs)
+                    eval_expr(expr.orelse, env_b, pure_alias_rhs=pure_alias_rhs)
                     cur_env.clear()
                     cur_env.update(self._join_env(env_a, env_b))
                     return
                 if isinstance(expr, ast.BoolOp):
                     if expr.values:
-                        eval_expr(expr.values[0], cur_env)
+                        non_last_pure = pure_alias_rhs or isinstance(expr.op, ast.And)
+                        eval_expr(
+                            expr.values[0],
+                            cur_env,
+                            pure_alias_rhs=non_last_pure if len(expr.values) > 1 else pure_alias_rhs,
+                        )
                         running = self._copy_env(cur_env)
-                        for val in expr.values[1:]:
-                            eval_expr(val, running)
+                        for idx, val in enumerate(expr.values[1:], start=1):
+                            is_last = idx == len(expr.values) - 1
+                            eval_expr(val, running, pure_alias_rhs=pure_alias_rhs if is_last else non_last_pure)
                             self._merge_env_into(cur_env, running)
+                    return
+                if isinstance(expr, ast.Compare):
+                    eval_expr(expr.left, cur_env, pure_alias_rhs=True)
+                    for comp in expr.comparators:
+                        eval_expr(comp, cur_env, pure_alias_rhs=True)
+                    return
+                if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+                    eval_expr(expr.operand, cur_env, pure_alias_rhs=True)
                     return
                 if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                     comp_env = self._copy_env(cur_env)
@@ -943,7 +974,7 @@ class Managed(unittest.TestCase):
                         for alias in stmt.names:
                             self._clear_env_name(cur_env, alias.asname or alias.name.split(".")[0])
                     elif isinstance(stmt, ast.Expr):
-                        eval_expr(stmt.value, cur_env)
+                        eval_expr(stmt.value, cur_env, pure_alias_rhs=True)
                     elif isinstance(stmt, ast.Return):
                         eval_expr(stmt.value, cur_env)
                         return cur_env, True
@@ -952,10 +983,10 @@ class Managed(unittest.TestCase):
                         eval_expr(stmt.cause, cur_env)
                         return cur_env, True
                     elif isinstance(stmt, ast.Assert):
-                        eval_expr(stmt.test, cur_env)
+                        eval_expr(stmt.test, cur_env, pure_alias_rhs=True)
                         eval_expr(stmt.msg, cur_env)
                     elif isinstance(stmt, ast.If):
-                        eval_expr(stmt.test, cur_env)
+                        eval_expr(stmt.test, cur_env, pure_alias_rhs=True)
                         env_a, term_a = exec_stmts(stmt.body, self._copy_env(cur_env))
                         env_b, term_b = exec_stmts(stmt.orelse, self._copy_env(cur_env))
                         if term_a and term_b:
@@ -983,11 +1014,11 @@ class Managed(unittest.TestCase):
                         loop_env = self._copy_env(cur_env)
                         while True:
                             body_env = self._copy_env(loop_env)
-                            eval_expr(stmt.test, body_env)
+                            eval_expr(stmt.test, body_env, pure_alias_rhs=True)
                             after_body, body_term = exec_stmts(stmt.body, body_env)
                             if body_term or not self._merge_env_into(loop_env, after_body):
                                 break
-                        eval_expr(stmt.test, loop_env)
+                        eval_expr(stmt.test, loop_env, pure_alias_rhs=True)
                         else_env, else_term = exec_stmts(stmt.orelse, self._copy_env(loop_env))
                         cur_env = loop_env if else_term else self._join_env(loop_env, else_env)
                     elif isinstance(stmt, (ast.With, ast.AsyncWith)):
@@ -1198,15 +1229,14 @@ class Managed(unittest.TestCase):
         for event in self._iter_function_events(node, fetchers):
             kind, sub, env = event[0], event[1], event[2]
             if kind == "call":
-                if isinstance(sub.func, ast.Name) and sub.func.id in env["fetchers"]:
+                callee = event[3]
+                if callee["is_fetcher"]:
                     call_args = list(sub.args) + [kw.value for kw in sub.keywords]
                     if any(self._api_path_markers(arg, env["paths"]) for arg in call_args):
                         return True
                 if self._is_dispatched_path(sub, env["dispatched"]):
                     return True
-                if (isinstance(sub.func, ast.Attribute)
-                        and sub.func.attr in ("mkdir", "touch", "exists")
-                        and self._is_dispatched_path(sub.func.value, env["dispatched"])):
+                if callee["dispatched"]:
                     return True
             elif kind == "div":
                 if self._is_dispatched_path(sub, env["dispatched"]):
@@ -1237,16 +1267,15 @@ class Managed(unittest.TestCase):
                     current_node, current_fetchers, module_private_funcs
                 ):
                     if event[0] == "call":
-                        sub, env = event[1], event[2]
-                        if isinstance(sub.func, ast.Name) and sub.func.id in env["private_funcs"]:
-                            for callee in env["private_funcs"][sub.func.id]:
-                                callee_def = defs[callee]
-                                bound = self._global_fetchers(callee_def) | self._bound_fetcher_params(
-                                    sub, callee_def, env["fetchers"]
-                                )
-                                if callee not in seen_fetchers or not bound.issubset(seen_fetchers[callee]):
-                                    seen_fetchers.setdefault(callee, set()).update(bound)
-                                    pending.append((callee_def, set(seen_fetchers[callee])))
+                        sub, env, callee_info = event[1], event[2], event[3]
+                        for callee in callee_info["private_funcs"]:
+                            callee_def = defs[callee]
+                            bound = self._global_fetchers(callee_def) | self._bound_fetcher_params(
+                                sub, callee_def, env["fetchers"]
+                            )
+                            if callee not in seen_fetchers or not bound.issubset(seen_fetchers[callee]):
+                                seen_fetchers.setdefault(callee, set()).update(bound)
+                                pending.append((callee_def, set(seen_fetchers[callee])))
                     elif event[0] == "escape_private":
                         for callee in event[2]:
                             callee_def = defs[callee]
@@ -1853,6 +1882,100 @@ class Managed(unittest.TestCase):
               '    return q["repo"]\n'
         )
         self.assertEqual(self._extracted_ci_control_helpers(fetcher_reassigned_to_api), {"decide": ["_trace_reassigned_fetcher_api"]})
+
+        arg_reassign_to_log = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _query_api\n    repo = handler((handler := _log_only) and q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(arg_reassign_to_log), {"decide": ["_query_api"]})
+
+        arg_reassign_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _log_only\n    repo = handler((handler := _query_api) and q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(arg_reassign_to_api), {})
+
+        kwarg_reassign_to_log = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _query_api\n    repo = handler(q=(handler := _log_only) and q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(kwarg_reassign_to_log), {"decide": ["_query_api"]})
+
+        kwarg_reassign_to_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _log_only\n    repo = handler(q=(handler := _query_api) and q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(kwarg_reassign_to_api), {})
+
+        arg_reassign_to_api_then_call = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    handler = _log_only\n    handler((handler := _query_api) and q)\n    repo = handler(q)\n',
+                1,
+            )
+            + reassigned_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(arg_reassign_to_api_then_call), {"decide": ["_query_api"]})
+
+        nested_arg_reassign_to_log = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_nested_arg_to_log(q)\n', 1)
+            + '\n\ndef _trace_nested_arg_to_log(q):\n'
+              '    def _query(item):\n'
+              '        api("/pulls/%d" % item["pr"])\n'
+              '    def _log(item):\n'
+              '        print("/pulls/%d" % item["pr"])\n'
+              '    handler = _query\n'
+              '    handler((handler := _log) and q)\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(nested_arg_reassign_to_log), {"decide": ["_trace_nested_arg_to_log"]})
+
+        nested_arg_reassign_to_api = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_nested_arg_to_api(q)\n', 1)
+            + '\n\ndef _trace_nested_arg_to_api(q):\n'
+              '    def _query(item):\n'
+              '        api("/pulls/%d" % item["pr"])\n'
+              '    def _log(item):\n'
+              '        print("/pulls/%d" % item["pr"])\n'
+              '    handler = _log\n'
+              '    handler((handler := _query) and q)\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(nested_arg_reassign_to_api), {})
+
+        fetcher_arg_reassign_to_print = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_fetcher_arg_to_print(q)\n', 1)
+            + '\n\ndef _trace_fetcher_arg_to_print(q):\n'
+              '    fetch = api\n'
+              '    fetch((fetch := print) and "/pulls/%d" % q["pr"])\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(fetcher_arg_reassign_to_print), {"decide": ["_trace_fetcher_arg_to_print"]})
+
+        fetcher_arg_reassign_to_api = (
+            source.replace('    repo = q["repo"]\n', '    repo = _trace_fetcher_arg_to_api(q)\n', 1)
+            + '\n\ndef _trace_fetcher_arg_to_api(q):\n'
+              '    fetch = print\n'
+              '    fetch((fetch := api) and "/pulls/%d" % q["pr"])\n'
+              '    return q["repo"]\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(fetcher_arg_reassign_to_api), {})
 
         regressed = (
             'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
