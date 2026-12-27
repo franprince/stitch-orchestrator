@@ -7513,6 +7513,140 @@ test("Loops URL hydration restores filters, ignores invalid params, cleans stale
   }
 });
 
+test("Loops starting a task from default Pendientes persists tab=active in the URL across reload with pending suggestions", async () => {
+  const snapshot = sampleSnapshot({ prRepos: [repo], loopRepos: [repo] });
+  const now = Date.now();
+  const remainingSolution = {
+    key: "s2",
+    rank: 2,
+    title: "Keep second suggestion",
+    problem: "Second pending issue",
+    goals: ["g1"],
+    insights: ["i2"],
+    advice: { verdict: "suggest", reason: "Clean" },
+  };
+  const initialBoard = {
+    active: 0,
+    limit: 5,
+    revision: 1,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [
+          {
+            key: "s1",
+            rank: 1,
+            title: "Start first suggestion",
+            problem: "First pending issue",
+            goals: ["g1"],
+            insights: ["i1"],
+            advice: { verdict: "suggest", reason: "Clean" },
+          },
+          remainingSolution,
+        ],
+        tasks: [],
+        dismissals: [],
+      },
+    ],
+  };
+  const boardAfterStart = {
+    active: 1,
+    limit: 5,
+    revision: 2,
+    projects: [
+      {
+        repo,
+        at: now + 1000,
+        ready: true,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [remainingSolution],
+        tasks: [
+          {
+            id: "t-started-1",
+            key: "t-started-1",
+            problem: "First pending issue",
+            title: "Start first suggestion",
+            goals: ["g1"],
+            state: "PENDING",
+            updated: now + 1000,
+          },
+        ],
+        dismissals: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    fetchImpl: async (url: string, init?: any) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        return Response.json({
+          result: "queued",
+          csrf: "csrf-next",
+          board: boardAfterStart,
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json(initialBoard);
+      }
+      return Response.json({});
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any): string =>
+    typeof el === "string" ? el : (el?.textContent || "") + (el?.children ?? []).map(text).join("");
+  const currentUrl = () => new URL("/dashboard" + h.location.search + h.location.hash, origin);
+
+  // Initial load on default Pendientes omits tab from the URL.
+  expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+
+  // Start the first task without having explicitly clicked any tab.
+  const firstCheckbox = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  firstCheckbox.checked = true;
+  firstCheckbox.onchange();
+  const startSelectionBtn = nodes(get("loop-selection")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Iniciar selección (1)"),
+  );
+  startSelectionBtn.click();
+
+  const form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+  await form.onsubmit({ preventDefault() {} });
+
+  // Panel switches to En curso and serializes tab=active into the URL.
+  expect(get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+  expect(currentUrl().searchParams.get("tab")).toBe("active");
+
+  // Reloading the resulting URL while pending suggestions remain preserves En curso.
+  const reloaded = createPanelHarness(snapshot, {
+    hash: h.location.hash,
+    search: h.location.search,
+    fetchImpl: async (url: string) => {
+      if (url === "/dashboard/loops") {
+        return Response.json(boardAfterStart);
+      }
+      return Response.json({});
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const reloadedUrl = new URL(
+    "/dashboard" + reloaded.location.search + reloaded.location.hash,
+    origin,
+  );
+  expect(reloaded.elements.get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+  expect(reloadedUrl.searchParams.get("tab")).toBe("active");
+});
+
 test("#search input debounces displayList() by 150ms and cancels pending timers on reset, mode switch, and navigation", async () => {
   const h = createPanelHarness(sampleSnapshot(), {
     hash: "#resumen",

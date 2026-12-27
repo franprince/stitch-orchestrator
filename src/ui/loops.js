@@ -1044,6 +1044,7 @@ function createLoopPanel() {
         if (isCurrent()) $("detail").close();
         if (action === "start") {
           tab = 1;
+          tabExplicit = true;
           page = 0;
         }
         loopNotice(
