@@ -694,7 +694,83 @@ class Managed(unittest.TestCase):
                 bound.add(param.arg)
         return bound
 
-    def _iter_function_events(self, root_node, initial_fetchers, module_private_funcs=None):
+    def _default_path_params(self, func_def, default_paths):
+        bound = {}
+        positional = list(func_def.args.posonlyargs) + list(func_def.args.args)
+        defaults = func_def.args.defaults
+        if defaults:
+            for param, default in zip(positional[-len(defaults):], defaults):
+                markers = self._api_path_markers(default, default_paths)
+                if markers:
+                    bound[param.arg] = markers
+        for param, default in zip(func_def.args.kwonlyargs, func_def.args.kw_defaults):
+            if default is not None:
+                markers = self._api_path_markers(default, default_paths)
+                if markers:
+                    bound[param.arg] = markers
+        return bound
+
+    def _bound_path_params(
+        self,
+        call,
+        callee_def,
+        caller_paths,
+        default_paths=None,
+        arg_paths=None,
+        kw_paths=None,
+    ):
+        if default_paths is None:
+            default_paths = {}
+        bound = {}
+        supplied = set()
+        positional = list(callee_def.args.posonlyargs) + list(callee_def.args.args)
+        seen_starred = False
+        for index, arg in enumerate(call.args):
+            markers = (
+                set(arg_paths[index])
+                if arg_paths is not None
+                else self._api_path_markers(arg, caller_paths)
+            )
+            if isinstance(arg, ast.Starred):
+                seen_starred = True
+                if callee_def.args.vararg is not None and markers:
+                    bound.setdefault(callee_def.args.vararg.arg, set()).update(markers)
+                continue
+            if not seen_starred and index < len(positional):
+                param_name = positional[index].arg
+                supplied.add(param_name)
+                if markers:
+                    bound.setdefault(param_name, set()).update(markers)
+            elif callee_def.args.vararg is not None and markers:
+                bound.setdefault(callee_def.args.vararg.arg, set()).update(markers)
+        kw_params = {p.arg for p in callee_def.args.args} | {p.arg for p in callee_def.args.kwonlyargs}
+        for index, kw in enumerate(call.keywords):
+            markers = (
+                set(kw_paths[index])
+                if kw_paths is not None
+                else self._api_path_markers(kw.value, caller_paths)
+            )
+            if kw.arg in kw_params:
+                supplied.add(kw.arg)
+                if markers:
+                    bound.setdefault(kw.arg, set()).update(markers)
+            elif callee_def.args.kwarg is not None and markers:
+                bound.setdefault(callee_def.args.kwarg.arg, set()).update(markers)
+        defaults = callee_def.args.defaults
+        if defaults:
+            for param, default in zip(positional[-len(defaults):], defaults):
+                if param.arg not in supplied:
+                    markers = self._api_path_markers(default, default_paths)
+                    if markers:
+                        bound.setdefault(param.arg, set()).update(markers)
+        for param, default in zip(callee_def.args.kwonlyargs, callee_def.args.kw_defaults):
+            if param.arg not in supplied and default is not None:
+                markers = self._api_path_markers(default, default_paths)
+                if markers:
+                    bound.setdefault(param.arg, set()).update(markers)
+        return bound
+
+    def _iter_function_events(self, root_node, initial_fetchers, module_private_funcs=None, initial_paths=None):
         seen = {}
         seen_ancestors = {}
         pending = []
@@ -745,7 +821,11 @@ class Managed(unittest.TestCase):
 
         enqueue(
             root_node,
-            self._make_env(fetchers=initial_fetchers, private_funcs=module_private_funcs or {}),
+            self._make_env(
+                paths=initial_paths,
+                fetchers=initial_fetchers,
+                private_funcs=module_private_funcs or {},
+            ),
             {},
         )
         while pending:
@@ -769,7 +849,7 @@ class Managed(unittest.TestCase):
 
             events = []
 
-            def enqueue_nested_call(call_node, nested, call_env, arg_fetchers, kw_fetchers):
+            def enqueue_nested_call(call_node, nested, call_env, arg_fetchers, kw_fetchers, arg_paths, kw_paths):
                 if id(nested) not in def_info:
                     return
                 _, def_default_env, parent_id = def_info[id(nested)]
@@ -782,9 +862,19 @@ class Managed(unittest.TestCase):
                     arg_fetchers=arg_fetchers,
                     kw_fetchers=kw_fetchers,
                 )
+                bound_paths = self._bound_path_params(
+                    call_node,
+                    nested,
+                    call_env["paths"],
+                    default_paths=def_default_env["paths"],
+                    arg_paths=arg_paths,
+                    kw_paths=kw_paths,
+                )
                 nested_params = self._param_names(nested)
                 nested_env = self._filter_env(parent_live_env, nested_params)
                 nested_env["fetchers"].update(bound)
+                for param_name, markers in bound_paths.items():
+                    nested_env["paths"].setdefault(param_name, set()).update(markers)
                 nested_ancestors = {k: self._copy_env(v) for k, v in ancestors.items()}
                 nested_ancestors[scope_id] = self._copy_env(call_env)
                 enqueue(nested, nested_env, nested_ancestors)
@@ -844,6 +934,8 @@ class Managed(unittest.TestCase):
                         )
                     arg_fetchers = []
                     kw_fetchers = []
+                    arg_paths = []
+                    kw_paths = []
                     has_api_path_arg = False
                     dispatched_join_arg = False
                     join_call = (
@@ -854,7 +946,9 @@ class Managed(unittest.TestCase):
                     for arg in expr.args:
                         eval_expr(arg, cur_env)
                         arg_fetchers.append(self._is_fetcher_expr(arg, cur_env["fetchers"]))
-                        if self._api_path_markers(arg, cur_env["paths"]):
+                        markers = self._api_path_markers(arg, cur_env["paths"])
+                        arg_paths.append(markers)
+                        if markers:
                             has_api_path_arg = True
                         if join_call and (
                             (isinstance(arg, ast.Constant) and arg.value == "dispatched")
@@ -864,7 +958,9 @@ class Managed(unittest.TestCase):
                     for kw in expr.keywords:
                         eval_expr(kw.value, cur_env)
                         kw_fetchers.append(self._is_fetcher_expr(kw.value, cur_env["fetchers"]))
-                        if self._api_path_markers(kw.value, cur_env["paths"]):
+                        markers = self._api_path_markers(kw.value, cur_env["paths"])
+                        kw_paths.append(markers)
+                        if markers:
                             has_api_path_arg = True
                     call_env = self._copy_env(cur_env)
                     events.append((
@@ -877,11 +973,13 @@ class Managed(unittest.TestCase):
                             "dispatched": callee_dispatched or dispatched_join_arg,
                             "arg_fetchers": arg_fetchers,
                             "kw_fetchers": kw_fetchers,
+                            "arg_paths": arg_paths,
+                            "kw_paths": kw_paths,
                             "has_api_path_arg": has_api_path_arg,
                         },
                     ))
                     for nested in callee_funcs:
-                        enqueue_nested_call(expr, nested, call_env, arg_fetchers, kw_fetchers)
+                        enqueue_nested_call(expr, nested, call_env, arg_fetchers, kw_fetchers, arg_paths, kw_paths)
                     return
                 if isinstance(expr, ast.Lambda):
                     for default in expr.args.defaults:
@@ -1160,8 +1258,11 @@ class Managed(unittest.TestCase):
                             self._merge_env_into(merged_parent, scope_exit_envs[parent_id])
                         nested_params = self._param_names(nested)
                         default_bound = self._default_fetcher_params(nested, def_default_env["fetchers"])
+                        default_paths = self._default_path_params(nested, def_default_env["paths"])
                         nested_env = self._filter_env(merged_parent, nested_params)
                         nested_env["fetchers"].update(default_bound)
+                        for param_name, markers in default_paths.items():
+                            nested_env["paths"].setdefault(param_name, set()).update(markers)
                         enqueue(nested, nested_env, escape_ancestors)
 
     def _module_private_funcs(self, tree):
@@ -1273,8 +1374,8 @@ class Managed(unittest.TestCase):
 
         return exec_module_stmts(tree.body, {})
 
-    def _is_extracted_ci_control_helper(self, node, fetchers):
-        for event in self._iter_function_events(node, fetchers):
+    def _is_extracted_ci_control_helper(self, node, fetchers, paths=None):
+        for event in self._iter_function_events(node, fetchers, initial_paths=paths):
             kind, sub, env = event[0], event[1], event[2]
             if kind == "call":
                 callee = event[3]
@@ -1300,42 +1401,75 @@ class Managed(unittest.TestCase):
             "loop_check": {"api", "get"},
             "process_loop": {"api"},
         }
+
+        def freeze_state(fetchers, paths):
+            return (
+                frozenset(fetchers),
+                frozenset((k, frozenset(v)) for k, v in paths.items() if v),
+            )
+
         extracted = {}
         for name, initial_fetchers in controls.items():
             self.assertIn(name, defs)
-            seen_fetchers = {}
-            pending = [(defs[name], set(initial_fetchers))]
+            seen_states = {}
+            pending = [(defs[name], set(initial_fetchers), {})]
             while pending:
-                current_node, current_fetchers = pending.pop()
+                current_node, current_fetchers, current_paths = pending.pop()
                 for event in self._iter_function_events(
-                    current_node, current_fetchers, module_private_funcs
+                    current_node, current_fetchers, module_private_funcs, initial_paths=current_paths
                 ):
                     if event[0] == "call":
                         sub, env, callee_info = event[1], event[2], event[3]
                         for callee in callee_info["private_funcs"]:
                             callee_def = defs[callee]
-                            bound = self._global_fetchers(callee_def) | self._bound_fetcher_params(
+                            bound_fetchers = self._global_fetchers(callee_def) | self._bound_fetcher_params(
                                 sub,
                                 callee_def,
                                 env["fetchers"],
                                 arg_fetchers=callee_info["arg_fetchers"],
                                 kw_fetchers=callee_info["kw_fetchers"],
                             )
-                            if callee not in seen_fetchers or not bound.issubset(seen_fetchers[callee]):
-                                seen_fetchers.setdefault(callee, set()).update(bound)
-                                pending.append((callee_def, set(seen_fetchers[callee])))
+                            bound_paths = self._bound_path_params(
+                                sub,
+                                callee_def,
+                                env["paths"],
+                                arg_paths=callee_info["arg_paths"],
+                                kw_paths=callee_info["kw_paths"],
+                            )
+                            state_key = freeze_state(bound_fetchers, bound_paths)
+                            if state_key not in seen_states.setdefault(callee, set()):
+                                seen_states[callee].add(state_key)
+                                pending.append((
+                                    callee_def,
+                                    set(bound_fetchers),
+                                    {k: set(v) for k, v in bound_paths.items()},
+                                ))
                     elif event[0] == "escape_private":
                         for callee in event[2]:
                             callee_def = defs[callee]
                             default_fetchers = self._global_fetchers(callee_def) | self._default_fetcher_params(
                                 callee_def, {"api"}
                             )
-                            if callee not in seen_fetchers or not default_fetchers.issubset(seen_fetchers[callee]):
-                                seen_fetchers.setdefault(callee, set()).update(default_fetchers)
-                                pending.append((callee_def, set(seen_fetchers[callee])))
+                            default_paths = self._default_path_params(callee_def, {})
+                            state_key = freeze_state(default_fetchers, default_paths)
+                            if state_key not in seen_states.setdefault(callee, set()):
+                                seen_states[callee].add(state_key)
+                                pending.append((
+                                    callee_def,
+                                    set(default_fetchers),
+                                    {k: set(v) for k, v in default_paths.items()},
+                                ))
             used = sorted(
-                helper for helper, helper_fetchers in seen_fetchers.items()
-                if self._is_extracted_ci_control_helper(defs[helper], helper_fetchers)
+                helper
+                for helper, states in seen_states.items()
+                if any(
+                    self._is_extracted_ci_control_helper(
+                        defs[helper],
+                        set(helper_fetchers),
+                        {k: set(v) for k, v in helper_paths},
+                    )
+                    for helper_fetchers, helper_paths in states
+                )
             )
             if used:
                 extracted[name] = used
@@ -2130,6 +2264,135 @@ class Managed(unittest.TestCase):
               '    return q["repo"]\n'
         )
         self.assertEqual(self._extracted_ci_control_helpers(passed_path_arg_reassigned_safe), {"decide": ["_trace_path_arg_reassigned_safe"]})
+
+        path_param_helper = (
+            '\n\ndef _fetch_path(fetch, path):\n'
+            '    fetch(path)\n'
+            '    return path\n'
+        )
+        passed_api_path_param = (
+            source.replace('    repo = q["repo"]\n', '    _fetch_path(get, "/pulls/%d" % q["pr"])\n    repo = q["repo"]\n', 1)
+            + path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_api_path_param), {"decide": ["_fetch_path"]})
+
+        passed_innocuous_path_param = (
+            source.replace('    repo = q["repo"]\n', '    _fetch_path(get, "/status")\n    repo = q["repo"]\n', 1)
+            + path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_innocuous_path_param), {})
+
+        passed_api_path_non_fetcher = (
+            source.replace('    repo = q["repo"]\n', '    _fetch_path(print, "/pulls/%d" % q["pr"])\n    repo = q["repo"]\n', 1)
+            + path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_api_path_non_fetcher), {})
+
+        passed_separate_fetcher_and_api_path = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    _fetch_path(print, "/pulls/%d" % q["pr"])\n    _fetch_path(get, "/status")\n    repo = q["repo"]\n',
+                1,
+            )
+            + path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_separate_fetcher_and_api_path), {})
+
+        passed_kw_api_path_param = (
+            source.replace('    repo = q["repo"]\n', '    _fetch_path(get, path="/pulls/%d" % q["pr"])\n    repo = q["repo"]\n', 1)
+            + path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_kw_api_path_param), {"decide": ["_fetch_path"]})
+
+        passed_kw_innocuous_path_param = (
+            source.replace('    repo = q["repo"]\n', '    _fetch_path(get, path="/status")\n    repo = q["repo"]\n', 1)
+            + path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_kw_innocuous_path_param), {})
+
+        default_path_param_helper = (
+            '\n\ndef _fetch_default_path(fetch, path="/pulls/1"):\n'
+            '    fetch(path)\n'
+            '    return path\n'
+        )
+        default_api_path_used = (
+            source.replace('    repo = q["repo"]\n', '    _fetch_default_path(get)\n    repo = q["repo"]\n', 1)
+            + default_path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(default_api_path_used), {"decide": ["_fetch_default_path"]})
+
+        default_api_path_overridden = (
+            source.replace('    repo = q["repo"]\n', '    _fetch_default_path(get, "/status")\n    repo = q["repo"]\n', 1)
+            + default_path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(default_api_path_overridden), {})
+
+        default_api_path_kw_overridden = (
+            source.replace('    repo = q["repo"]\n', '    _fetch_default_path(get, path="/status")\n    repo = q["repo"]\n', 1)
+            + default_path_param_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(default_api_path_kw_overridden), {})
+
+        transitive_path_helpers = (
+            '\n\ndef _leaf_fetch(fetch, route):\n'
+            '    return fetch(route)\n'
+            '\n\ndef _mid_fetch(fetch, path):\n'
+            '    return _leaf_fetch(fetch, path)\n'
+        )
+        transitive_api_path = (
+            source.replace('    repo = q["repo"]\n', '    _mid_fetch(get, "/pulls/%d" % q["pr"])\n    repo = q["repo"]\n', 1)
+            + transitive_path_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(transitive_api_path), {"decide": ["_leaf_fetch"]})
+
+        transitive_innocuous_path = (
+            source.replace('    repo = q["repo"]\n', '    _mid_fetch(get, "/status")\n    repo = q["repo"]\n', 1)
+            + transitive_path_helpers
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(transitive_innocuous_path), {})
+
+        nested_api_path_param = (
+            source.replace('    repo = q["repo"]\n', '    _nested_path_api(q, get)\n    repo = q["repo"]\n', 1)
+            + '\n\ndef _nested_path_api(q, get):\n'
+              '    def _run(fetch, path):\n'
+              '        return fetch(path)\n'
+              '    return _run(get, "/pulls/%d" % q["pr"])\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(nested_api_path_param), {"decide": ["_nested_path_api"]})
+
+        nested_innocuous_path_param = (
+            source.replace('    repo = q["repo"]\n', '    _nested_path_safe(q, get)\n    repo = q["repo"]\n', 1)
+            + '\n\ndef _nested_path_safe(q, get):\n'
+              '    def _run(fetch, path):\n'
+              '        return fetch(path)\n'
+              '    return _run(get, "/status")\n'
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(nested_innocuous_path_param), {})
+
+        path_extra_helper = (
+            '\n\ndef _fetch_path_extra(fetch, path, extra):\n'
+            '    fetch(path)\n'
+            '    return extra\n'
+        )
+        passed_path_param_reassigned_safe = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    route = "/pulls/%d" % q["pr"]\n    _fetch_path_extra(get, route, (route := "/status"))\n    repo = q["repo"]\n',
+                1,
+            )
+            + path_extra_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_path_param_reassigned_safe), {"decide": ["_fetch_path_extra"]})
+
+        passed_path_param_reassigned_api = (
+            source.replace(
+                '    repo = q["repo"]\n',
+                '    route = "/status"\n    _fetch_path_extra(get, route, (route := "/pulls/%d" % q["pr"]))\n    repo = q["repo"]\n',
+                1,
+            )
+            + path_extra_helper
+        )
+        self.assertEqual(self._extracted_ci_control_helpers(passed_path_param_reassigned_api), {})
 
         regressed = (
             'def _verified_pr(q, base, get):\n    return get("/pulls/%d" % q["pr"]) and get("/branches/" + base)\n'
