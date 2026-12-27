@@ -522,15 +522,15 @@ export class Releases {
     const p = await api("pulls/" + x.pr);
     if (!matchesCandidateTitle(x, p) || p.body !== old) return this.stop(x, "candidate_changed");
     if (
-      await branchesMoved(
+      (await branchesMoved(
         api,
         [
           ["main", x.main],
           ["develop", dev],
-          [branch, x.sha],
         ],
         this.concurrency,
-      )
+      )) ||
+      (await api("branches/" + branch)).commit.sha !== x.sha
     )
       return this.stop(x, "branches_moved");
     if (this.controls.stopped(x.repo)) return;

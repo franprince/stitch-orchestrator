@@ -1124,3 +1124,25 @@ test("refresh queries latestRun after release notes complete so a run started du
   expect(s.writes).not.toContain("pulls/353/merge");
   expect(s.latest()).toMatchObject({ state: "checking", sha: dev, ciAfter: 41 });
 });
+
+test("refresh checks the release branch after main and develop before merging", async () => {
+  const s = fixture();
+  await s.stale();
+  let developReads = 0;
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "branches/develop") {
+      developReads++;
+      if (developReads === 2) {
+        await Bun.sleep(10);
+        s.control.ref = "c".repeat(40);
+      }
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 2 * minute));
+  expect(s.writes).not.toContain("merges");
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "branches_moved" },
+  });
+});
