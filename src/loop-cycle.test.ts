@@ -3750,6 +3750,202 @@ test("a confirmed terminal repair response without a commit gets one clarificati
   }
 });
 
+test("aborting signal during an in-flight routineReview fire preserves the receipt, avoids duplicate fires, and counts hourly quota", async () => {
+  const s = reviewFixture();
+  const effects = new LoopEffects(s.db);
+  const now = Date.now();
+  for (let i = 0; i < 29; i++) {
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      `prior-review-${i}`,
+      repo,
+      "routine-review",
+      `${repo}/10${i}`,
+      now - 1000,
+      JSON.stringify({
+        id: `p${i}`,
+        session: `cse_p${i}`,
+        started: now - 1000,
+        vote: { verdict: "approve", path: "", reason: "OK." },
+      }),
+    ]);
+  }
+  expect(effects.routineDelay(repo, `${repo}/999`, now, true)).toBeUndefined();
+
+  let calls = 0;
+  let seenSignal: AbortSignal | undefined;
+  let startedFire!: () => void;
+  const fireInFlight = new Promise<void>((resolve) => {
+    startedFire = resolve;
+  });
+  let finishFire!: (response: Response) => void;
+  const request = ((_url: string, init?: RequestInit) => {
+    calls++;
+    seenSignal = init?.signal ?? undefined;
+    startedFire();
+    return new Promise<Response>((resolve, reject) => {
+      finishFire = resolve;
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const controller = new AbortController();
+  const params = {
+    purpose: "review" as const,
+    repo,
+    item: { pr: 8, head_sha: head, paths: ["src/calc.ts"] },
+    base,
+    evidence: "e-abort-in-flight",
+  };
+  const api: typeof s.api = async (path, init) => {
+    if (path.startsWith("git/matching-refs/heads/claude/review-")) return [];
+    return s.api(path, init);
+  };
+  const first = routineReview(effects, api, s.cycle.env!, request, {
+    ...params,
+    signal: controller.signal,
+  });
+  await fireInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  controller.abort();
+  expect(seenSignal?.aborted).toBeFalse();
+
+  finishFire(Response.json({ claude_code_session_id: "cse_review-1" }));
+  const firstResult = await first;
+  expect(firstResult.pending).toBeTrue();
+  expect(calls).toBe(1);
+
+  const saved = effects.receipt(
+    repo,
+    "routine-review",
+    `${repo}/8`,
+    fingerprint("review", base, head, "e-abort-in-flight"),
+  );
+  expect(saved?.state).toBe("sent");
+  expect(JSON.parse(saved?.result ?? "{}")).toMatchObject({ session: "cse_review-1" });
+
+  // Hourly quota counts the preserved routine trigger (29 prior + 1 = 30 local limit).
+  expect(effects.routineDelay(repo, `${repo}/999`, Date.now(), true)).toMatchObject({
+    limited: true,
+  });
+
+  // A subsequent review pass reuses the saved receipt without firing a duplicate session.
+  const second = await routineReview(effects, api, s.cycle.env!, request, params);
+  expect(second.pending).toBeTrue();
+  expect(calls).toBe(1);
+});
+
+test("aborting signal during an in-flight routineReview fire that fails with an independent AbortError preserves the unknown receipt and quota without refiring", async () => {
+  const s = reviewFixture();
+  const effects = new LoopEffects(s.db);
+  const now = Date.now();
+  for (let i = 0; i < 29; i++) {
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      `prior-review-err-${i}`,
+      repo,
+      "routine-review",
+      `${repo}/20${i}`,
+      now - 1000,
+      JSON.stringify({
+        id: `pe${i}`,
+        session: `cse_pe${i}`,
+        started: now - 1000,
+        vote: { verdict: "approve", path: "", reason: "OK." },
+      }),
+    ]);
+  }
+  expect(effects.routineDelay(repo, `${repo}/999`, now, true)).toBeUndefined();
+
+  let calls = 0;
+  let seenSignal: AbortSignal | undefined;
+  let startedFire!: () => void;
+  const fireInFlight = new Promise<void>((resolve) => {
+    startedFire = resolve;
+  });
+  let failFire!: (error: unknown) => void;
+  const request = ((_url: string, init?: RequestInit) => {
+    calls++;
+    seenSignal = init?.signal ?? undefined;
+    startedFire();
+    return new Promise<Response>((_resolve, reject) => {
+      failFire = reject;
+    });
+  }) as unknown as typeof fetch;
+
+  const controller = new AbortController();
+  const params = {
+    purpose: "review" as const,
+    repo,
+    item: { pr: 8, head_sha: head, paths: ["src/calc.ts"] },
+    base,
+    evidence: "e-abort-independent-error",
+  };
+  const api: typeof s.api = async (path, init) => {
+    if (path.startsWith("git/matching-refs/heads/claude/review-")) return [];
+    return s.api(path, init);
+  };
+
+  // Pre-send cancellation still aborts cleanly without claiming a receipt or firing.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const skipped = await routineReview(effects, api, s.cycle.env!, request, {
+    ...params,
+    evidence: "e-pre-send-abort",
+    signal: preAborted.signal,
+  });
+  expect(skipped.note).toBe("Revisión interrumpida. Se volverá a intentar.");
+  expect(calls).toBe(0);
+  expect(
+    effects.receipt(
+      repo,
+      "routine-review",
+      `${repo}/8`,
+      fingerprint("review", base, head, "e-pre-send-abort"),
+    ),
+  ).toBeNull();
+
+  // Once the routine POST is in flight, cycle cancellation + an independent AbortError
+  // must keep the unknown receipt and hourly quota instead of rolling back.
+  const first = routineReview(effects, api, s.cycle.env!, request, {
+    ...params,
+    signal: controller.signal,
+  });
+  await fireInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  controller.abort();
+  expect(seenSignal?.aborted).toBeFalse();
+  failFire(new DOMException("Transport aborted", "AbortError"));
+
+  const firstResult = await first;
+  expect(firstResult.note).toBe("Envío a Claude sin confirmar. No se repetirá.");
+  expect(calls).toBe(1);
+
+  const saved = effects.receipt(
+    repo,
+    "routine-review",
+    `${repo}/8`,
+    fingerprint("review", base, head, "e-abort-independent-error"),
+  );
+  expect(saved?.state).toBe("unknown");
+
+  // Hourly quota counts the preserved unknown receipt (29 prior + 1 = 30 local limit).
+  expect(effects.routineDelay(repo, `${repo}/999`, Date.now(), true)).toMatchObject({
+    limited: true,
+  });
+
+  // A subsequent review pass must preserve the uncertain receipt and not fire again.
+  const second = await routineReview(effects, api, s.cycle.env!, request, params);
+  expect(second.note).toBe("Envío a Claude sin confirmar. No se repetirá.");
+  expect(calls).toBe(1);
+});
+
 test("the subscription wait survives restart and new evidence without replaying a trigger", async () => {
   const s = reviewFixture();
   const accepted = s.cycle.request;
