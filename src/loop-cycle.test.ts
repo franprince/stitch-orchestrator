@@ -4518,6 +4518,7 @@ test("LoopCycle.advance prefetches pending Claude ref checks concurrently, caps 
       reviewed: false,
       checks: false,
       modified: false,
+      scope: { status: "ok" as const },
       updated: "2026-12-24T00:00:00Z",
       head: `stitch/t${n}`,
     });
@@ -4529,12 +4530,18 @@ test("LoopCycle.advance prefetches pending Claude ref checks concurrently, caps 
   s.board.goals = goals;
   s.board.activeInsights = activeInsights;
   s.board.etags = new Map(activeInsights.map((i) => [i.id, `etag-${i.id}`]));
+  s.google.readTask = async (_r, _b, id) => structuredClone(tasks.find((t) => t.id === id)!);
+  s.google.insight = async (_r, _b, id) => ({ state: "ACTIVE", etag: `etag-${id}` });
 
   let refInFlight = 0;
   let maxRefInFlight = 0;
   const refPaths: string[] = [];
+  let pullInFlight = 0;
+  let maxPullInFlight = 0;
+  const inspectedPulls: number[] = [];
   const delay = () => new Promise((r) => setTimeout(r, 15));
-  s.cycle.client = () => async (path) => {
+  const rowByPr = new Map(rows.map((r) => [r.num, r]));
+  s.cycle.client = () => async (path, method, data) => {
     if (path.startsWith("git/matching-refs/heads/claude/review-")) {
       refPaths.push(path);
       refInFlight++;
@@ -4542,15 +4549,61 @@ test("LoopCycle.advance prefetches pending Claude ref checks concurrently, caps 
       await delay();
       try {
         if (path.endsWith("job-2")) throw Error("transient ref error");
+        if (path.endsWith("job-1") || path.endsWith("job-3")) {
+          const branch = path.slice("git/matching-refs/".length);
+          return [{ ref: `refs/${branch}`, object: { type: "commit", sha: "d".repeat(40) } }];
+        }
         return [];
       } finally {
         refInFlight--;
       }
     }
-    throw Error("Unexpected GitHub path: " + path);
+    const pullMatch = /^pulls\/(\d+)$/.exec(path);
+    if (pullMatch) {
+      const prNum = Number(pullMatch[1]);
+      const row = rowByPr.get(prNum);
+      if (row) {
+        inspectedPulls.push(prNum);
+        pullInFlight++;
+        maxPullInFlight = Math.max(maxPullInFlight, pullInFlight);
+        await delay();
+        try {
+          return {
+            ...s.pr,
+            number: prNum,
+            head: {
+              sha: row.sha,
+              ref: row.head,
+              repo: { full_name: "franprince/" + repo },
+            },
+            base: { sha: base, ref: "develop" },
+          };
+        } finally {
+          pullInFlight--;
+        }
+      }
+    }
+    if (/^pulls\/\d+\/files\?per_page=100$/.test(path)) return s.files;
+    return s.api(path, method, data);
   };
 
   const cycle = new LoopCycle(s.db, s.cycle);
+  let inspectInFlight = 0;
+  let maxInspectInFlight = 0;
+  const inspectedTasks: string[] = [];
+  const review = (cycle as unknown as { review: LoopReview }).review;
+  const origInspect = review.inspect.bind(review);
+  review.inspect = async (...args) => {
+    inspectedTasks.push(args[2].id);
+    inspectInFlight++;
+    maxInspectInFlight = Math.max(maxInspectInFlight, inspectInFlight);
+    try {
+      return await origInspect(...args);
+    } finally {
+      inspectInFlight--;
+    }
+  };
+
   await cycle.advance({
     claimReview: () => true,
     repo,
@@ -4564,9 +4617,14 @@ test("LoopCycle.advance prefetches pending Claude ref checks concurrently, caps 
   // Only 4 pending tasks fit reviewSlots.project; all 4 ref checks run concurrently in one wave.
   expect(refPaths).toHaveLength(4);
   expect(maxRefInFlight).toBe(4);
-  expect(tasks[0].progress).toBe("Esperando el resultado de la rutina de Claude.");
+  // Both tasks with available refs run LoopReview.inspect strictly serially (max 1 in flight).
+  expect(inspectedTasks).toEqual(["t1", "t3"]);
+  expect(maxInspectInFlight).toBe(1);
+  expect(inspectedPulls).toEqual([201, 203]);
+  expect(maxPullInFlight).toBe(1);
+  expect(tasks[0].progress).toBe("Se espera un turno de revisión con Claude.");
   expect(tasks[1].progress).toBe("No se pudo verificar el resultado. Se volverá a consultar.");
-  expect(tasks[2].progress).toBe("Esperando el resultado de la rutina de Claude.");
+  expect(tasks[2].progress).toBe("Se espera un turno de revisión con Claude.");
   expect(tasks[3].progress).toBe("Esperando el resultado de la rutina de Claude.");
   expect(tasks[4].progress).toBe("En cola de revisión.");
 });
