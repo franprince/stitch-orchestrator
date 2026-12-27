@@ -141,13 +141,7 @@ export async function monitor(
   concurrency = defaultConcurrency,
 ): Promise<MonitorResult> {
   const merged = x.merge!;
-  const [list, tipResult] =
-    x.repo === "nihongo-renshuu"
-      ? await runWithConcurrency(concurrency, [
-          () => api("actions/runs?event=push&head_sha=" + merged + "&per_page=100"),
-          () => settle(() => api("commits/main")),
-        ])
-      : [await api("actions/runs?event=push&head_sha=" + merged + "&per_page=100"), undefined];
+  const list = await api("actions/runs?event=push&head_sha=" + merged + "&per_page=100");
   const runs = list.workflow_runs.filter(
     (r: any) => r.head_sha === merged && r.event === "push" && r.head_branch === "main",
   );
@@ -197,7 +191,7 @@ export async function monitor(
     return { state: "done", runUrl };
   }
   if (x.repo !== "nihongo-renshuu") return { state: "monitoring" };
-  const tip = unwrap(tipResult!);
+  const tip = await api("commits/main");
   if (
     tip.sha !== merged &&
     !(

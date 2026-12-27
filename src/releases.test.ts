@@ -1434,7 +1434,7 @@ test("parallel verification waves run independent reads concurrently within conf
   expect(queuedTracker.maxConcurrency()).toBe(3);
   expect(queued.list()[0].state).toBe("checking");
 
-  // 3. monitor() for nihongo-renshuu fetches actions/runs + commits/main and status + deployments concurrently
+  // 3. monitor() for nihongo-renshuu fetches status + deployments concurrently after commits/main
   const monitorTracker = trackConcurrency(async (path) => {
     if (path.startsWith("actions/runs?"))
       return {
@@ -1576,4 +1576,54 @@ test("parallel wave errors classify 4xx as release_refused and 5xx as retry back
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
+});
+
+test("monitor queries commits/main after actions/runs so an advancing release commit does not accept the prior deployment", async () => {
+  let mainTip: { sha: string; parents: { sha: string }[]; commit: { message: string } } = {
+    sha: "merged",
+    parents: [{ sha: "prev" }],
+    commit: { message: "Merge PR" },
+  };
+  const calls: string[] = [];
+  const res = await monitor(
+    x,
+    async (path) => {
+      calls.push(path);
+      if (path.startsWith("actions/runs?")) {
+        await Bun.sleep(15);
+        mainTip = {
+          sha: "tagged",
+          parents: [{ sha: "merged" }],
+          commit: { message: "chore(release): 1.0" },
+        };
+        calls.push("runs:resolved");
+        return {
+          workflow_runs: ["ci.yml", "release.yml"].map((file, idx) => ({
+            id: 50 + idx,
+            event: "push",
+            head_branch: "main",
+            head_sha: "merged",
+            path: ".github/workflows/" + file,
+            conclusion: "success",
+          })),
+        };
+      }
+      if (path === "commits/main") return mainTip;
+      if (path === "commits/merged/status" || path === "commits/tagged/status")
+        return { statuses: [] };
+      if (path === "deployments?environment=Production&sha=merged")
+        return [{ sha: "merged", environment: "Production", id: 5 }];
+      if (path === "deployments/5/statuses")
+        return [{ state: "success", creator: { login: "vercel[bot]" } }];
+      if (path === "deployments?environment=Production&sha=tagged") return [];
+      throw Error("unexpected " + path);
+    },
+    4,
+  );
+  expect(res.state).toBe("monitoring");
+  expect(calls.indexOf("runs:resolved")).toBeGreaterThan(-1);
+  expect(calls.indexOf("commits/main")).toBeGreaterThan(calls.indexOf("runs:resolved"));
+  expect(calls).toContain("deployments?environment=Production&sha=tagged");
+  expect(calls).not.toContain("deployments?environment=Production&sha=merged");
+  expect(calls).not.toContain("deployments/5/statuses");
 });
