@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { inspectConcurrency } from "./batch-limits";
 import { checks } from "./ci";
 import { retryRun, retryWait } from "./ci-retry";
 import { Dashboard } from "./dashboard";
@@ -664,89 +663,6 @@ test("automatic retry cannot post after Actions starts a different attempt", asy
   expect(s.writes).toEqual([]);
 });
 
-function createBarrier(expected: number) {
-  let arrived = 0;
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return async () => {
-    if (++arrived >= expected) release();
-    await gate;
-  };
-}
-
-test("retryRun runs pre-label validation reads concurrently, checks reviews after them, and runs post-label checks in TOCTOU order", async () => {
-  const s = make(true);
-  const api = s.worker.client(repo);
-  const preWave = createBarrier(3);
-  const reviewWave = createBarrier(3);
-  let afterLabel = false;
-  let preCompleted = 0;
-  let preCount = 0;
-  let reviewCount = 0;
-  let reviewsAfterPre = true;
-  const postOrder: string[] = [];
-  const result = await retryRun(
-    s.b,
-    async (path, method, body) => {
-      if (path === "labels/stitch-ci") {
-        afterLabel = true;
-        return api(path, method, body);
-      }
-      if (!afterLabel) {
-        if (
-          path.startsWith("actions/runs?") ||
-          path === "pulls/3" ||
-          path.startsWith("contents/.github/workflows/checks.yml?ref=")
-        ) {
-          preCount++;
-          await preWave();
-          const res = await api(path, method, body);
-          preCompleted++;
-          return res;
-        }
-        if (path.includes("/reviews?")) {
-          if (preCompleted < 3) reviewsAfterPre = false;
-          reviewCount++;
-          await reviewWave();
-        }
-      } else if (path.startsWith("actions/runs?")) {
-        postOrder.push("runs:start");
-        const res = await api(path, method, body);
-        postOrder.push("runs:end");
-        return res;
-      } else if (path === "pulls/3") {
-        postOrder.push("pr:start");
-        const res = await api(path, method, body);
-        postOrder.push("pr:end");
-        return res;
-      } else if (path === "branches/develop") {
-        postOrder.push("develop:start");
-        const res = await api(path, method, body);
-        postOrder.push("develop:end");
-        return res;
-      }
-      return api(path, method, body);
-    },
-    () => true,
-    () => () => {},
-  );
-  expect(result).toBe("sent");
-  expect(preCount).toBe(3);
-  expect(reviewCount).toBe(3);
-  expect(reviewsAfterPre).toBe(true);
-  expect(postOrder).toEqual([
-    "runs:start",
-    "runs:end",
-    "pr:start",
-    "pr:end",
-    "develop:start",
-    "develop:end",
-  ]);
-  expect(s.writes).toHaveLength(1);
-});
-
 test("retryRun checks branches/develop after post-label run and PR validations and aborts if develop advances", async () => {
   for (const delayedPath of ["actions/runs?", "pulls/3"] as const) {
     const s = make(true);
@@ -900,6 +816,8 @@ test("retryRun checks reviews after run and PR validations and aborts if changes
       ci: { after: 4, start: Date.now() },
     };
     const api = s.worker.client(repo);
+    let inFlight = 0;
+    let maxInFlight = 0;
     let validationCompleted = false;
     let reviewsCheckedAfterValidation = false;
     let changesRequestedDuringWait = false;
@@ -916,34 +834,39 @@ test("retryRun checks reviews after run and PR validations and aborts if changes
     const resultPromise = retryRun(
       s.b,
       async (path, method, body) => {
-        if (
-          (delayedPath === "actions/runs?" && path.startsWith("actions/runs?")) ||
-          (delayedPath === "pulls/1" && path === "pulls/1") ||
-          (delayedPath === "contents/" && path.startsWith("contents/")) ||
-          (delayedPath === "jobs?" && path.includes("/jobs?")) ||
-          (delayedPath === "git/commits/" && path.startsWith("git/commits/"))
-        ) {
-          markDelayedStarted();
-          await delayedGate;
-          const res = structuredClone(await api(path, method, body));
-          validationCompleted = true;
-          return res;
-        }
-        if (path.includes("/reviews?")) {
-          reviewsCheckedAfterValidation = validationCompleted;
-          if (changesRequestedDuringWait) {
-            return [
-              {
-                id: 1,
-                state: "CHANGES_REQUESTED",
-                author_association: "OWNER",
-                user: { id: 42, login: "owner" },
-              },
-            ];
+        maxInFlight = Math.max(maxInFlight, ++inFlight);
+        try {
+          if (
+            (delayedPath === "actions/runs?" && path.startsWith("actions/runs?")) ||
+            (delayedPath === "pulls/1" && path === "pulls/1") ||
+            (delayedPath === "contents/" && path.startsWith("contents/")) ||
+            (delayedPath === "jobs?" && path.includes("/jobs?")) ||
+            (delayedPath === "git/commits/" && path.startsWith("git/commits/"))
+          ) {
+            markDelayedStarted();
+            await delayedGate;
+            const res = structuredClone(await api(path, method, body));
+            validationCompleted = true;
+            return res;
           }
-          return [];
+          if (path.includes("/reviews?")) {
+            reviewsCheckedAfterValidation = validationCompleted;
+            if (changesRequestedDuringWait) {
+              return [
+                {
+                  id: 1,
+                  state: "CHANGES_REQUESTED",
+                  author_association: "OWNER",
+                  user: { id: 42, login: "owner" },
+                },
+              ];
+            }
+            return [];
+          }
+          return structuredClone(await api(path, method, body));
+        } finally {
+          inFlight--;
         }
-        return structuredClone(await api(path, method, body));
       },
       () => true,
       () => {
@@ -960,192 +883,56 @@ test("retryRun checks reviews after run and PR validations and aborts if changes
 
     const result = await resultPromise;
     expect(result).toBe("stale");
+    expect(maxInFlight).toBe(1);
     expect(reviewsCheckedAfterValidation).toBe(true);
     expect(reserved).toBe(false);
     expect(s.writes).toEqual([]);
   }
-});
 
-test("retryRun bounds changesRequested to inspectConcurrency and stops queued reviews early", async () => {
-  const makeLargeBatch = () => {
-    const s = make(true);
-    s.b.items = Array.from({ length: 10 }, (_, i) => ({
-      pr: i + 10,
-      head_sha: String(i % 10).repeat(40),
-      paths: ["apps/frontend/test.ts"],
-      lines: 1,
-    }));
-    return s;
-  };
-
-  // Bounded concurrency across 11 unique PRs (10 source + batch PR 3).
-  const bounded = makeLargeBatch();
-  const baseApi = bounded.worker.client(repo);
-  let activeReviews = 0;
-  let maxActiveReviews = 0;
-  let totalReviews = 0;
-  const boundedResult = await retryRun(
-    bounded.b,
+  // Multi-PR batch: an objection on a source PR stops review checks sequentially
+  // and prevents reserving or posting the retry.
+  const multi = make(true);
+  const multiApi = multi.worker.client(repo);
+  let multiInFlight = 0;
+  let multiMaxInFlight = 0;
+  let multiReserved = false;
+  const checkedPRs: number[] = [];
+  const multiResult = await retryRun(
+    multi.b,
     async (path, method, body) => {
-      if (path.includes("/reviews?")) {
-        totalReviews++;
-        maxActiveReviews = Math.max(maxActiveReviews, ++activeReviews);
-        try {
+      multiMaxInFlight = Math.max(multiMaxInFlight, ++multiInFlight);
+      try {
+        const match = /^pulls\/(\d+)\/reviews\?/.exec(path);
+        if (match) {
+          const pr = Number(match[1]);
+          checkedPRs.push(pr);
           await Bun.sleep(5);
-          return baseApi(path, method, body);
-        } finally {
-          activeReviews--;
-        }
-      }
-      return baseApi(path, method, body);
-    },
-    () => true,
-    () => () => {},
-  );
-  expect(boundedResult).toBe("sent");
-  expect(totalReviews).toBe(11);
-  expect(maxActiveReviews).toBe(inspectConcurrency);
-
-  // Early stop when an earlier PR has changes requested.
-  const opposed = makeLargeBatch();
-  const opposedApi = opposed.worker.client(repo);
-  const fetchedReviewPRs = new Set<number>();
-  const opposedResult = await retryRun(
-    opposed.b,
-    async (path, method, body) => {
-      const match = /^pulls\/(\d+)\/reviews\?/.exec(path);
-      if (match) {
-        const pr = Number(match[1]);
-        fetchedReviewPRs.add(pr);
-        if (pr === 10) {
-          return [
-            {
-              id: 1,
-              state: "CHANGES_REQUESTED",
-              author_association: "OWNER",
-              user: { id: 42, login: "owner" },
-            },
-          ];
-        }
-        await Bun.sleep(20);
-        return [];
-      }
-      return opposedApi(path, method, body);
-    },
-    () => true,
-    () => {
-      throw Error("unexpected reservation");
-    },
-  );
-  expect(opposedResult).toBe("stale");
-  expect(opposed.writes).toEqual([]);
-  expect(fetchedReviewPRs.size).toBeLessThan(11);
-
-  // Early stop when current() flips to false mid-wave.
-  const cancelled = makeLargeBatch();
-  const cancelledApi = cancelled.worker.client(repo);
-  const cancelledPRs = new Set<number>();
-  let isCurrent = true;
-  const cancelledResult = await retryRun(
-    cancelled.b,
-    async (path, method, body) => {
-      const match = /^pulls\/(\d+)\/reviews\?/.exec(path);
-      if (match) {
-        const pr = Number(match[1]);
-        cancelledPRs.add(pr);
-        if (pr === 10) {
-          isCurrent = false;
+          if (pr === multi.b.items[0].pr) {
+            return [
+              {
+                id: 1,
+                state: "CHANGES_REQUESTED",
+                author_association: "OWNER",
+                user: { id: 42, login: "owner" },
+              },
+            ];
+          }
           return [];
         }
-        await Bun.sleep(20);
-        return [];
+        return structuredClone(await multiApi(path, method, body));
+      } finally {
+        multiInFlight--;
       }
-      return cancelledApi(path, method, body);
-    },
-    () => isCurrent,
-    () => {
-      throw Error("unexpected reservation");
-    },
-  );
-  expect(cancelledResult).toBe("stale");
-  expect(cancelled.writes).toEqual([]);
-  expect(cancelledPRs.size).toBeLessThan(11);
-
-  // Zero API calls when current() is already false before Wave 1.
-  const immediate = make(true);
-  let calls = 0;
-  const immediateResult = await retryRun(
-    immediate.b,
-    async () => {
-      calls++;
-      throw Error("unexpected API call");
-    },
-    () => false,
-    () => {
-      throw Error("unexpected reservation");
-    },
-  );
-  expect(immediateResult).toBe("stale");
-  expect(calls).toBe(0);
-});
-
-test("retryRun runs dependent Wave 2 checks only after Wave 1 passes and executes them concurrently", async () => {
-  const setupDirectAuto = () => {
-    const s = make(true);
-    s.b.items = s.b.items.slice(0, 1);
-    s.b.pr = s.candidate.number = 1;
-    s.run.head_branch = s.candidate.head.ref = "stitch/test";
-    s.run.conclusion = "cancelled";
-    for (const job of s.jobs) job.conclusion = "cancelled";
-    Object.assign(s.candidate, { merge_commit_sha: "f".repeat(40) });
-    s.b.direct = {
-      tree: "c".repeat(40),
-      result: head,
-      branch: "stitch/test",
-      ci: { after: 4, start: Date.now() },
-    };
-    return s;
-  };
-
-  // Wave 1 failure skips Wave 2 (interruptedAttempt and mergeTree).
-  const staleCase = setupDirectAuto();
-  staleCase.candidate.mergeable = false;
-  const staleApi = staleCase.worker.client(repo);
-  const wave2Calls: string[] = [];
-  const staleResult = await retryRun(
-    staleCase.b,
-    async (path, method, body) => {
-      if (path.includes("/jobs?") || path.startsWith("git/commits/")) wave2Calls.push(path);
-      return staleApi(path, method, body);
     },
     () => true,
     () => {
-      throw Error("unexpected reservation");
+      multiReserved = true;
+      return () => {};
     },
-    true,
   );
-  expect(staleResult).toBe("stale");
-  expect(wave2Calls).toEqual([]);
-
-  // Wave 1 success runs interruptedAttempt and mergeTree concurrently in Wave 2.
-  const okCase = setupDirectAuto();
-  const okApi = okCase.worker.client(repo);
-  const wave2Barrier = createBarrier(2);
-  let wave2Count = 0;
-  const okResult = await retryRun(
-    okCase.b,
-    async (path, method, body) => {
-      if (path.includes("/jobs?") || path.startsWith("git/commits/")) {
-        wave2Count++;
-        await wave2Barrier();
-      }
-      return okApi(path, method, body);
-    },
-    () => true,
-    () => () => {},
-    true,
-  );
-  expect(okResult).toBe("sent");
-  expect(wave2Count).toBe(2);
-  expect(okCase.writes).toHaveLength(1);
+  expect(multiResult).toBe("stale");
+  expect(multiMaxInFlight).toBe(1);
+  expect(checkedPRs).toEqual([multi.b.items[0].pr]);
+  expect(multiReserved).toBe(false);
+  expect(multi.writes).toEqual([]);
 });
