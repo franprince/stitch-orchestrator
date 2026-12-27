@@ -5255,10 +5255,9 @@ function projectControls(initialRepo) {
   };
   const bulkChanged = (inputs) => {
     const chosen = inputs.filter((input) => input.value !== "keep");
-    const changed = eligible.filter((p) =>
+    return eligible.filter((p) =>
       chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
     ).length;
-    return { chosen, changed };
   };
   const trimValue = (value) => String(value ?? "").trim();
   function leave(origin, run) {
@@ -5285,13 +5284,13 @@ function projectControls(initialRepo) {
       let bulkInputs = [];
       const fields = providerFields(null, (inputs) => {
         bulkInputs = inputs;
-        const { chosen, changed } = bulkChanged(inputs);
+        const changed = bulkChanged(inputs);
         save.disabled = !changed;
         save.textContent = !changed
           ? "Sin cambios"
           : "Aplicar a " + changed + plural(changed, " proyecto", " proyectos");
       });
-      isDirty = () => bulkChanged(bulkInputs).changed > 0;
+      isDirty = () => bulkChanged(bulkInputs) > 0;
       syncDirty();
       editor.append(
         Object.assign(el("input"), { type: "hidden", name: "targets", value: targets }),
