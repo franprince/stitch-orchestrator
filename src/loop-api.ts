@@ -5,9 +5,9 @@ import { mapWithConcurrency } from "./concurrency";
 import { repoAliases } from "./config";
 import { fullName } from "./queue";
 import {
-  DEFAULT_STITCH_BACKOFF_MS,
   parseRetryAfterMs,
   recordStitchLimit,
+  StitchLimitCollector,
   stitchBackoffUntil,
   stitchHeaders,
 } from "./stitch";
@@ -591,31 +591,14 @@ export class StitchLoops implements LoopAPI {
         this.call(repo, base + "/insights/" + k + "?fields=" + masks.insights),
       ),
     ]);
-    let limitError: Refused | undefined;
-    let limitUntil = -1;
-    let firstError: unknown;
-    let hasError = false;
-    for (const res of [assessmentRes, tasksRes, ...insightRes]) {
-      if (res.status !== "rejected") continue;
-      if (res.reason instanceof Refused && res.reason.status === 429) {
-        const until =
-          (res.reason.receivedAt ?? 0) + (res.reason.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
-        if (!limitError || until > limitUntil) {
-          limitError = res.reason;
-          limitUntil = until;
-        }
-      }
-      if (!hasError) {
-        hasError = true;
-        firstError = res.reason;
-      }
-    }
-    if (limitError) throw limitError;
-    if (hasError) throw firstError;
-    if (assessmentRes.status === "rejected" || tasksRes.status === "rejected") throw firstError;
+    const errors = new StitchLimitCollector();
+    errors.addSettled([assessmentRes, tasksRes, ...insightRes]);
+    errors.throwIfFailed();
+    if (assessmentRes.status === "rejected") throw assessmentRes.reason;
+    if (tasksRes.status === "rejected") throw tasksRes.reason;
     const issues: Record<string, any>[] = [];
     for (const res of insightRes) {
-      if (res.status === "rejected") throw firstError;
+      if (res.status === "rejected") throw res.reason;
       issues.push(res.value);
     }
     const a = assessmentRes.value;

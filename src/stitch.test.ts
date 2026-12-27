@@ -7,6 +7,7 @@ import {
   FEEDBACK_MAX_PAGES,
   initFeedbackTable,
   recordStitchBackoff,
+  StitchLimitCollector,
   stitchBackoffUntil,
   stitchHeaders,
   sweepFeedback,
@@ -1102,4 +1103,60 @@ test("sweepFeedback skips remaining batches when the imported branch changes aft
   expect(db.query("SELECT id, state FROM feedback").all()).toEqual([
     { id: "branch-3", state: "sent" },
   ]);
+});
+
+test("StitchLimitCollector prioritizes the longest 429 deadline and optionally records backoff", () => {
+  const empty = new StitchLimitCollector();
+  expect(empty.hasError).toBe(false);
+  expect(() => empty.throwIfFailed()).not.toThrow();
+
+  const nonLimit = new StitchLimitCollector();
+  nonLimit.add(undefined);
+  nonLimit.add(Error("second"));
+  expect(nonLimit.hasError).toBe(true);
+  let caughtUndefined: unknown = "sentinel";
+  try {
+    nonLimit.throwIfFailed();
+  } catch (err) {
+    caughtUndefined = err;
+  }
+  expect(caughtUndefined).toBeUndefined();
+
+  const db = makeDb();
+  const t0 = 1_700_000_000_000;
+  const err500 = Error("Stitch 500");
+  const errShort = Object.assign(Error("Stitch 429 short"), {
+    status: 429,
+    retryAfterMs: 30_000,
+    receivedAt: t0,
+  });
+  const errLong = Object.assign(Error("Stitch 429 long"), {
+    status: 429,
+    retryAfterMs: 120_000,
+    receivedAt: t0 + 10,
+  });
+  const errDefault = Object.assign(Error("Stitch 429 default"), {
+    status: 429,
+    receivedAt: t0,
+  });
+
+  const withDb = new StitchLimitCollector(db);
+  expect(withDb.add(err500, t0)).toBe(false);
+  expect(withDb.add(errShort, t0)).toBe(true);
+  expect(stitchBackoffUntil(db, t0)).toBe(t0 + 30_000);
+  expect(withDb.add(errLong, t0)).toBe(true);
+  expect(stitchBackoffUntil(db, t0)).toBe(t0 + 10 + 120_000);
+  expect(() => withDb.throwIfFailed()).toThrow(errLong);
+
+  const withoutDb = new StitchLimitCollector();
+  withoutDb.addSettled(
+    [
+      { status: "fulfilled", value: true },
+      { status: "rejected", reason: errLong },
+      { status: "rejected", reason: errDefault },
+    ],
+    t0,
+  );
+  // Missing retryAfterMs falls back to DEFAULT_STITCH_BACKOFF_MS (300_000 > 120_010).
+  expect(() => withoutDb.throwIfFailed()).toThrow(errDefault);
 });
