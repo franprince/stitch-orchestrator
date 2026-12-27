@@ -280,12 +280,6 @@ export class LoopCycle {
       if (single || refreshGroup.length >= size) refreshAvailable = false;
       return true;
     };
-    let workspaceCheck: Promise<boolean> | undefined;
-    const workspaceOk = async () => {
-      if (!current() || board.readOnly) return false;
-      workspaceCheck ??= this.workspace(ctx);
-      return (await workspaceCheck) && current();
-    };
     const isStalled = (t: LoopTask) => {
       const subject = board.workspace + "/" + t.id;
       return Boolean(
@@ -555,7 +549,7 @@ export class LoopCycle {
       this.recent.set(visit, Date.now());
       try {
         if (row?.integrated) {
-          waiting(t, await this.finish(ctx, t, true, workspaceOk));
+          waiting(t, await this.finish(ctx, t, true));
           continue;
         }
         const {
@@ -578,7 +572,7 @@ export class LoopCycle {
         const verified = async () => {
           if (!current() || board.readOnly) return false;
           const [ok, live, insights] = await Promise.all([
-            workspaceOk(),
+            this.workspace(ctx),
             this.api.readTask(repo, board, t.id),
             Promise.all(t.insights.map((k) => this.api.insight(repo, board, k))),
           ]);
@@ -607,7 +601,7 @@ export class LoopCycle {
           continue;
         }
         if (closing) {
-          waiting(t, await this.retire(ctx, t, verified, workspaceOk));
+          waiting(t, await this.retire(ctx, t, verified));
           continue;
         }
         if (!terminal.has(t.state) && !isLive(t) && t.insights.length) {
@@ -618,7 +612,7 @@ export class LoopCycle {
           }
         }
         if (stopped(t) && terminal.has(t.state) && (!row || row.state === "CLOSED")) {
-          waiting(t, await this.finish(ctx, t, false, workspaceOk));
+          waiting(t, await this.finish(ctx, t, false));
           continue;
         }
         // Older workers could supersede an integration before creating
@@ -739,7 +733,7 @@ export class LoopCycle {
           });
         }
         if (result.action === "complete") {
-          waiting(t, await this.finish(ctx, t, true, workspaceOk));
+          waiting(t, await this.finish(ctx, t, true));
           continue;
         }
         if (result.action === "clarify" && row) {
@@ -808,7 +802,7 @@ export class LoopCycle {
             });
           waiting(t, note);
         } else if (result.action === "obsolete") {
-          waiting(t, await this.retire(ctx, t, verified, workspaceOk));
+          waiting(t, await this.retire(ctx, t, verified));
         } else waiting(t, result.note);
       } catch {
         if (signal?.aborted) {
@@ -890,6 +884,12 @@ export class LoopCycle {
         g.progressTone = "error";
       }
     }
+    let workspaceCheck: Promise<boolean> | undefined;
+    const workspaceOk = async () => {
+      if (!current() || board.readOnly) return false;
+      workspaceCheck ??= this.workspace(ctx);
+      return (await workspaceCheck) && current();
+    };
     if (toAssess.length && current()) {
       await mapWithConcurrency(
         toAssess,
@@ -993,15 +993,8 @@ export class LoopCycle {
       : "Detención solicitada sin confirmar. Se conserva el turno.";
   }
 
-  private retire(
-    ctx: Context,
-    t: LoopTask,
-    verified: () => Promise<boolean>,
-    workspaceOk: () => Promise<boolean> = () => this.workspace(ctx),
-  ) {
-    return terminal.has(t.state)
-      ? this.finish(ctx, t, false, workspaceOk)
-      : this.stop(ctx, t, verified);
+  private retire(ctx: Context, t: LoopTask, verified: () => Promise<boolean>) {
+    return terminal.has(t.state) ? this.finish(ctx, t, false) : this.stop(ctx, t, verified);
   }
 
   private async activeInsightEtag({ repo, board, current }: Context, key: string) {
@@ -1016,12 +1009,7 @@ export class LoopCycle {
     return value.etag;
   }
 
-  private async finish(
-    ctx: Context,
-    t: LoopTask,
-    integrated: boolean,
-    workspaceOk: () => Promise<boolean> = () => this.workspace(ctx),
-  ) {
+  private async finish(ctx: Context, t: LoopTask, integrated: boolean) {
     const { repo, board, current } = ctx;
     if (!current() || board.readOnly) return syncing;
     const shared = t.insights.some((key) =>
@@ -1033,7 +1021,7 @@ export class LoopCycle {
       ? []
       : t.insights.filter((key) => board.activeInsights?.some((i) => i.id === key));
     const [ok, remote, initialEtags] = await Promise.all([
-      workspaceOk(),
+      this.workspace(ctx),
       this.api.readTask(repo, board, t.id),
       Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key))),
     ]);

@@ -2628,7 +2628,6 @@ test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified r
   let opinionCalled = false;
   let pullsBeforeOpinion = 0;
   let workspaceCalls = 0;
-  let readTaskCalls = 0;
   let stitchInFlight = 0;
   let maxStitchInFlight = 0;
   let checkInFlight = 0;
@@ -2646,27 +2645,26 @@ test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified r
     workspaceCalls++;
     stitchInFlight++;
     maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
-    await delay();
-    try {
-      return await origWorkspace(r, w);
-    } finally {
-      stitchInFlight--;
-    }
-  };
-  s.google.readTask = async (r, b, id) => {
-    readTaskCalls++;
-    stitchInFlight++;
-    maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
     if (opinionCalled) {
       checkInFlight++;
       maxCheckInFlight = Math.max(maxCheckInFlight, checkInFlight);
     }
     await delay();
     try {
-      return await origReadTask(r, b, id);
+      return await origWorkspace(r, w);
     } finally {
       stitchInFlight--;
       if (opinionCalled) checkInFlight--;
+    }
+  };
+  s.google.readTask = async (r, b, id) => {
+    stitchInFlight++;
+    maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
+    await delay();
+    try {
+      return await origReadTask(r, b, id);
+    } finally {
+      stitchInFlight--;
     }
   };
   s.google.insight = async (_r, _b, id) => {
@@ -2706,12 +2704,10 @@ test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified r
   expect(pullsBeforeOpinion).toBe(1);
   // verified() runs workspaceBranch + readTask + 3 insights in parallel.
   expect(maxStitchInFlight).toBe(5);
-  // check() runs verified (readTask) + githubFeedback (2 reads) + branches/develop + pulls/8 in one parallel wave.
+  // check() runs verified + githubFeedback (2 reads) + branches/develop + pulls/8 in one parallel wave.
   expect(maxCheckInFlight).toBe(5);
-  // workspaceBranch is memoized once per LoopCycle.advance tick across initial inspect and check.
-  expect(workspaceCalls).toBe(1);
-  // 1 readTask during initial inspect + 1 during check; no duplicate verified() after check on repair.
-  expect(readTaskCalls).toBe(2);
+  // 1 workspaceBranch during initial inspect + 1 during check; no duplicate verified() after check on repair.
+  expect(workspaceCalls).toBe(2);
 });
 
 test("LoopCycle.finish parallelizes workspace, readTask, and per-insight reads per stage", async () => {
@@ -4438,87 +4434,47 @@ test("LoopReview.inspect returns verified repair results and falls back to stale
   }
 });
 
-test("LoopCycle.advance memoizes workspaceBranch once across finish tasks and waiting goal assessments", async () => {
-  const s = fixture();
-  const delay = () => new Promise((r) => setTimeout(r, 10));
-  const tasks: LoopTask[] = [1, 2, 3].map((n) => ({
-    id: `t${n}`,
-    title: `Task ${n}`,
-    assessment: `a${n}`,
-    insights: [`i${n}`],
-    goals: [`g${n}`],
-    updated: 1,
-    state: "COMPLETED",
-    pr: 100 + n,
-  }));
-  const goals: Goal[] = [1, 2, 3, 4].map((n) => ({
-    id: `g${n}`,
-    title: `Goal ${n}`,
-    health: 2,
-    updated: "2026-12-24T00:00:00Z",
-  }));
-  const activeInsights = [1, 2, 3, 4].map((n) => ({
-    id: `i${n}`,
-    title: `Insight ${n}`,
-    goals: [`g${n}`],
-    updated: 1,
-  }));
-  s.board.tasks = tasks;
-  s.board.goals = goals;
-  s.board.activeInsights = activeInsights;
-  s.board.waiting = [activeInsights[3]];
-  s.board.etags = new Map(activeInsights.map((i) => [i.id, `etag-${i.id}`]));
+test("LoopCycle.advance revalidates workspaceBranch before sensitive writes and blocks mutations when the branch changes during review", async () => {
+  for (const verdict of ["approve", "repair", "obsolete"] as const) {
+    const s = fixture();
+    const g2: Goal = {
+      id: "g2",
+      title: "Waiting goal",
+      health: 2,
+      updated: "2026-12-24T00:00:00Z",
+    };
+    const waitingInsight = { id: "i2", title: "Waiting bug", goals: ["g2"], updated: 1 };
+    s.board.goals.push(g2);
+    s.board.activeInsights?.push(waitingInsight);
+    s.board.waiting = [waitingInsight];
+    s.board.etags?.set("i2", "e2");
+    s.control.verdict = verdict;
 
-  const rows = tasks.map((t) => ({
-    repo,
-    num: t.pr!,
-    title: t.title,
-    sha: head,
-    base: "develop",
-    state: "MERGED" as const,
-    draft: false,
-    merged: true,
-    conflict: false,
-    rejected: false,
-    reviewed: true,
-    checks: true,
-    modified: false,
-    updated: "2026-12-24T00:00:00Z",
-    head: `stitch/${t.id}`,
-  }));
+    let workspaceCalls = 0;
+    const origWorkspace = s.google.workspaceBranch;
+    s.google.workspaceBranch = async (r, w) => {
+      workspaceCalls++;
+      return origWorkspace(r, w);
+    };
+    const origReadGoal = s.google.readGoal;
+    s.google.readGoal = async (r, b, id) =>
+      id === "g2" ? structuredClone(g2) : origReadGoal(r, b, id);
+    s.google.insight = async (_r, _b, id) => ({
+      state: s.control.remote,
+      etag: id === "i2" ? "e2" : "e",
+    });
+    s.control.respond = () => {
+      s.control.branch = "main";
+    };
 
-  let workspaceCalls = 0;
-  const resolved: string[] = [];
-  const assessed: string[] = [];
-  s.google.workspaceBranch = async () => {
-    workspaceCalls++;
-    await delay();
-    return "develop";
-  };
-  s.google.readTask = async (_r, _b, id) => structuredClone(tasks.find((t) => t.id === id)!);
-  s.google.readGoal = async (_r, _b, id) => structuredClone(goals.find((g) => g.id === id)!);
-  s.google.insight = async (_r, _b, id) => ({ state: "ACTIVE", etag: `etag-${id}` });
-  s.google.resolve = async (_r, _b, id) => {
-    resolved.push(id);
-  };
-  s.google.assess = async (_r, _b, id) => {
-    assessed.push(id);
-  };
+    await s.boot().tick();
 
-  const cycle = new LoopCycle(s.db, s.cycle);
-  await cycle.advance({
-    claimReview: () => true,
-    repo,
-    board: s.board,
-    tasks,
-    rows,
-    history: [],
-    current: () => true,
-  });
-
-  expect(workspaceCalls).toBe(1);
-  expect(resolved.sort()).toEqual(["i1", "i2", "i3"]);
-  expect(assessed).toEqual(["i4"]);
+    expect(s.events).toEqual(["loop_review"]);
+    expect(s.pr.merged).toBe(false);
+    expect(s.pr.state).toBe("open");
+    expect(s.messages).toEqual([]);
+    expect(workspaceCalls).toBeGreaterThanOrEqual(3);
+  }
 });
 
 test("LoopCycle.advance prefetches pending Claude ref checks concurrently, caps at 4, isolates errors, and keeps inspect serial", async () => {
