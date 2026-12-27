@@ -88,8 +88,8 @@ export interface LoopAPI {
 }
 export const ASSESSMENT_TITLE_CONCURRENCY = 4;
 export const MAX_ASSESSMENT_TITLES = 2000;
-export const STITCH_MAX_PAGES = 200;
-export const MAX_ETAG_CACHE = 256;
+const STITCH_MAX_PAGES = 200;
+const MAX_ETAG_CACHE = 256;
 const MAX_ETAG_BODY_BYTES = 512 * 1024;
 
 export class StitchContractError extends Error {

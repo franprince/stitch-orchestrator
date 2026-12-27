@@ -4,14 +4,14 @@ import { collect, type Queue, type Repo, targets } from "./queue";
 
 export const DEFAULT_SYNC_CONCURRENCY = 4;
 
-export type SyncOptions = {
+type SyncOptions = {
   concurrency?: number;
   client?: (repo: Repo) => API;
   onSync?: (repo: Repo, count: number, committed: boolean) => void;
   onError?: (repo: Repo, error: unknown) => void;
 };
 
-export type SyncResult = {
+type SyncResult = {
   repo: Repo;
   ok: boolean;
   count?: number;
@@ -19,7 +19,7 @@ export type SyncResult = {
   error?: unknown;
 };
 
-export type RefreshResult = {
+type RefreshResult = {
   ok: boolean;
   results: SyncResult[];
 };
