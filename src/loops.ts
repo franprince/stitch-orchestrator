@@ -28,7 +28,12 @@ import { reviewSlots } from "./loop-effects";
 import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
-import { DEFAULT_STITCH_BACKOFF_MS, recordStitchLimit, stitchBackoffUntil } from "./stitch";
+import {
+  DEFAULT_STITCH_BACKOFF_MS,
+  recordStitchLimit,
+  StitchLimitCollector,
+  stitchBackoffUntil,
+} from "./stitch";
 import type { Batch } from "./worker";
 
 type DismissalError = {
@@ -1524,52 +1529,35 @@ export class Loops {
   ) {
     if (!current()) return false;
     let ok = true;
-    let hasError = false;
-    let firstError: unknown;
-    let limitError: unknown;
+    const errors = new StitchLimitCollector(this.db);
     await mapWithConcurrency(
       items,
       verifyConcurrency,
       async (item) => {
-        if (!ok || hasError || !current()) {
+        if (!ok || errors.hasError || !current()) {
           ok = false;
           return;
         }
         try {
           if (!(await check(item)) || !current()) ok = false;
         } catch (err) {
-          if (recordStitchLimit(this.db, err)) limitError ??= err;
-          if (!hasError) {
-            hasError = true;
-            firstError = err;
-          }
+          errors.add(err);
         }
       },
       () => {
-        if (hasError || !current()) ok = false;
-        return !ok || hasError;
+        if (errors.hasError || !current()) ok = false;
+        return !ok || errors.hasError;
       },
     );
-    if (limitError !== undefined) throw limitError;
-    if (hasError) throw firstError;
+    errors.throwIfFailed();
     return ok && current();
   }
 
   private async verifyParallel(checks: readonly Promise<boolean>[]) {
     const results = await Promise.allSettled(checks);
-    let limitError: unknown;
-    let firstError: unknown;
-    let hasError = false;
-    for (const res of results) {
-      if (res.status !== "rejected") continue;
-      if (recordStitchLimit(this.db, res.reason)) limitError ??= res.reason;
-      if (!hasError) {
-        hasError = true;
-        firstError = res.reason;
-      }
-    }
-    if (limitError !== undefined) throw limitError;
-    if (hasError) throw firstError;
+    const errors = new StitchLimitCollector(this.db);
+    errors.addSettled(results);
+    errors.throwIfFailed();
     return results.every((res) => res.status === "fulfilled" && res.value);
   }
 
@@ -1601,59 +1589,68 @@ export class Loops {
       !current()
     )
       return;
-    for (const insight of first.insights) {
-      if (!current()) return;
-      if ((this.decisions?.dismissalRetryAt(board.workspace, insight) ?? 0) > Date.now()) continue;
-      if (
-        !this.decisions!.claimDismissal(
-          repo,
-          board.workspace,
-          insight,
-          plan.reason,
-          title,
-          first.goals,
+    let stop = false;
+    await mapWithConcurrency(
+      first.insights,
+      verifyConcurrency,
+      async (insight) => {
+        if (stop || !current()) {
+          stop = true;
+          return;
+        }
+        if ((this.decisions?.dismissalRetryAt(board.workspace, insight) ?? 0) > Date.now()) return;
+        if (
+          !this.decisions!.claimDismissal(
+            repo,
+            board.workspace,
+            insight,
+            plan.reason,
+            title,
+            first.goals,
+          )
         )
-      )
-        continue;
-      try {
-        await this.api.dismiss(repo, board, insight, plan.reason, "suggestion");
-        this.decisions!.finishDismissal(board.workspace, insight, "SENT");
-        this.dismissalErrors.get(repo)?.delete(insight);
-        board.solutions = board.solutions.filter((s) => !s.insights.includes(insight));
-      } catch (err) {
-        let state: DismissalError["state"];
-        let message: string;
-        if (err instanceof Refused && err.status === 429) {
-          const retryAt =
-            (err.receivedAt ?? Date.now()) + (err.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
-          this.decisions!.finishDismissal(board.workspace, insight, "RETRY", retryAt);
-          state = "RETRY";
-          message = "Stitch limitó los pedidos. Se volverá a verificar el descarte.";
-        } else if (err instanceof Refused) {
-          this.decisions!.finishDismissal(board.workspace, insight, "REFUSED");
-          state = "REFUSED";
-          message = "Stitch rechazó el descarte.";
-        } else {
-          state = "UNKNOWN";
-          message = "Descarte sin confirmar. Revisá la sugerencia en Stitch.";
+          return;
+        try {
+          await this.api.dismiss!(repo, board, insight, plan.reason, "suggestion");
+          this.decisions!.finishDismissal(board.workspace, insight, "SENT");
+          this.dismissalErrors.get(repo)?.delete(insight);
+          board.solutions = board.solutions.filter((s) => !s.insights.includes(insight));
+        } catch (err) {
+          stop = true;
+          let state: DismissalError["state"];
+          let message: string;
+          if (err instanceof Refused && err.status === 429) {
+            const retryAt =
+              (err.receivedAt ?? Date.now()) + (err.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
+            this.decisions!.finishDismissal(board.workspace, insight, "RETRY", retryAt);
+            state = "RETRY";
+            message = "Stitch limitó los pedidos. Se volverá a verificar el descarte.";
+          } else if (err instanceof Refused) {
+            this.decisions!.finishDismissal(board.workspace, insight, "REFUSED");
+            state = "REFUSED";
+            message = "Stitch rechazó el descarte.";
+          } else {
+            state = "UNKNOWN";
+            message = "Descarte sin confirmar. Revisá la sugerencia en Stitch.";
+          }
+          if (!this.repos.includes(repo) || !this.boards.has(repo)) return;
+          let repoErrors = this.dismissalErrors.get(repo);
+          if (!repoErrors) {
+            repoErrors = new Map();
+            this.dismissalErrors.set(repo, repoErrors);
+          }
+          repoErrors.set(insight, {
+            insight,
+            title,
+            goals: [...first.goals],
+            error: message,
+            state,
+            at: Date.now(),
+          });
         }
-        if (!this.repos.includes(repo) || !this.boards.has(repo)) return;
-        let repoErrors = this.dismissalErrors.get(repo);
-        if (!repoErrors) {
-          repoErrors = new Map();
-          this.dismissalErrors.set(repo, repoErrors);
-        }
-        repoErrors.set(insight, {
-          insight,
-          title,
-          goals: [...first.goals],
-          error: message,
-          state,
-          at: Date.now(),
-        });
-        return;
-      }
-    }
+      },
+      () => stop || !current(),
+    );
   }
 
   tick() {
