@@ -637,7 +637,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     const m = measure(s.api);
     const runner = new Releases(s.db, () => m.api, 4);
     await runner.tick([repo], new Date(start + 4 * minute));
-    expect(m.peak()).toBe(3);
+    expect(m.peak()).toBe(2);
     expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
   }
 
@@ -1015,4 +1015,21 @@ test("creating checks openReleases after the pre-PR branch verification wave", a
     blocker: 999,
     reason: { code: "open_release" },
   });
+});
+
+test("checking->merging checks branches after changesRequested completes", async () => {
+  const s = fixture();
+  await s.stale();
+  await s.tick(2);
+  await s.tick(3);
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (path.includes("reviews?")) {
+      await Bun.sleep(10);
+      s.control.head = "f".repeat(40);
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 4 * minute));
+  expect(s.writes).not.toContain("pulls/353/merge");
+  expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
 });

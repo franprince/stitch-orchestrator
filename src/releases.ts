@@ -855,21 +855,19 @@ export class Releases {
         },
       });
     if (verdict.state !== "green" || p.mergeable !== true || p.mergeable_state !== "clean") return;
-    const [requestedResult, mainBranchResult, devBranchResult] = await runWithConcurrency(
-      this.concurrency,
-      [
-        () => settle(() => changesRequested(api, x.pr!)),
-        () => settle(() => api("branches/main")),
-        () => settle(() => api("branches/develop")),
-      ],
-    );
-    if (unwrap(requestedResult))
+    if (await changesRequested(api, x.pr!))
       return this.save(x, "blocked", "Review requested", {
         code: "review_requested",
       });
     if (
-      unwrap(mainBranchResult).commit.sha !== x.main ||
-      unwrap(devBranchResult).commit.sha !== x.dev
+      await branchesMoved(
+        api,
+        [
+          ["main", x.main],
+          ["develop", x.dev],
+        ],
+        this.concurrency,
+      )
     )
       return this.save(x, "blocked", "Branches moved", {
         code: "branches_moved",
