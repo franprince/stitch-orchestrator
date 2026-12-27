@@ -442,7 +442,7 @@ function createLoopPanel() {
     set("loop", loop);
     const includeHistoryTab = tab === 3 && historyView !== "tasks";
     const tabIndex = includeHistoryTab ? 3 : tabExplicit ? tab : undefined;
-    if (tabIndex !== undefined && tabIndex > 0 && tabKeys[tabIndex]) {
+    if (tabIndex !== undefined && tabKeys[tabIndex]) {
       next.set("tab", tabKeys[tabIndex]);
     }
     if ((tab === undefined || tab === 0) && verdict && Object.hasOwn(verdicts, verdict)) {

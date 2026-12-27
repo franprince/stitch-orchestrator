@@ -7313,9 +7313,9 @@ test("Loops URL sync serializes active filters with replaceState, omits defaults
   expect(currentUrl().searchParams.get("tab")).toBe("history");
   expect(currentUrl().searchParams.get("history")).toBe("dismissed");
 
-  // Returning to default tab omits tab and history.
+  // Explicitly selecting Pendientes preserves tab=pending and clears history.
   get("loop-tabs").children[0].click();
-  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+  expect(currentUrl().searchParams.get("tab")).toBe("pending");
   expect(currentUrl().searchParams.has("history")).toBeFalse();
   expect(loopFetches).toBe(1);
 
@@ -7645,6 +7645,75 @@ test("Loops starting a task from default Pendientes persists tab=active in the U
   );
   expect(reloaded.elements.get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
   expect(reloadedUrl.searchParams.get("tab")).toBe("active");
+});
+
+test("Loops preserves explicit tab=pending across reloads when Pendientes is empty while omitting tab on automatic selection", async () => {
+  const snapshot = sampleSnapshot({ prRepos: [repo], loopRepos: [repo] });
+  const now = Date.now();
+  const board = {
+    active: 1,
+    limit: 5,
+    revision: 1,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [],
+        tasks: [
+          {
+            id: "t-act-1",
+            key: "t-act-1",
+            problem: "Active work",
+            title: "Active work",
+            goals: ["g1"],
+            state: "ACTIVE",
+            updated: now - 1000,
+          },
+        ],
+        dismissals: [],
+      },
+    ],
+  };
+  const fetchImpl = async (url: string) =>
+    url === "/dashboard/loops" ? Response.json(board) : Response.json({});
+
+  // 1. Automatic selection picks first non-empty tab (En curso) without polluting the URL.
+  const auto = createPanelHarness(snapshot, { hash: "#loops", fetchImpl });
+  await new Promise((r) => setTimeout(r, 0));
+  const autoUrl = () => new URL("/dashboard" + auto.location.search + auto.location.hash, origin);
+  expect(auto.elements.get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+  expect(autoUrl().searchParams.has("tab")).toBeFalse();
+
+  // 2. Explicitly clicking Pendientes serializes tab=pending and stays on Pendientes after reload.
+  auto.elements.get("loop-tabs").children[0].click();
+  expect(auto.elements.get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(autoUrl().searchParams.get("tab")).toBe("pending");
+
+  const reloaded = createPanelHarness(snapshot, {
+    hash: auto.location.hash,
+    search: auto.location.search,
+    fetchImpl,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const reloadedUrl = new URL(
+    "/dashboard" + reloaded.location.search + reloaded.location.hash,
+    origin,
+  );
+  expect(reloaded.elements.get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(reloadedUrl.searchParams.get("tab")).toBe("pending");
+
+  // 3. Direct ?tab=pending#loops navigation keeps tab=pending in the URL and stays on Pendientes.
+  const direct = createPanelHarness(snapshot, {
+    hash: "#loops",
+    search: "?tab=pending",
+    fetchImpl,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const directUrl = new URL("/dashboard" + direct.location.search + direct.location.hash, origin);
+  expect(direct.elements.get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(directUrl.searchParams.get("tab")).toBe("pending");
 });
 
 test("#search input debounces displayList() by 150ms and cancels pending timers on reset, mode switch, and navigation", async () => {
