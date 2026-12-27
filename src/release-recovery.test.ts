@@ -1033,3 +1033,40 @@ test("checking->merging checks branches after changesRequested completes", async
   expect(s.writes).not.toContain("pulls/353/merge");
   expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
 });
+
+test("refresh re-reads the PR after release notes and latestRun complete", async () => {
+  // 1. PR body edited while release notes generation (compare/...) is delayed
+  {
+    const s = fixture();
+    await s.stale();
+    s.db.run("DELETE FROM release_notes");
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path.startsWith("compare/") && !path.endsWith("?per_page=1")) {
+        await Bun.sleep(10);
+        s.pr.body += "\n\nManual edit during notes";
+      }
+      const res = await s.api(path, method, body);
+      return path === "pulls/353" ? structuredClone(res) : res;
+    });
+    await runner.tick([repo], new Date(start + 2 * minute));
+    expect(s.writes).not.toContain("merges");
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "candidate_changed" } });
+  }
+
+  // 2. PR body edited while latestRun (actions/runs?...) is delayed
+  {
+    const s = fixture();
+    await s.stale();
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (path.startsWith("actions/runs?")) {
+        await Bun.sleep(10);
+        s.pr.body += "\n\nManual edit during runs";
+      }
+      const res = await s.api(path, method, body);
+      return path === "pulls/353" ? structuredClone(res) : res;
+    });
+    await runner.tick([repo], new Date(start + 2 * minute));
+    expect(s.writes).not.toContain("merges");
+    expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "candidate_changed" } });
+  }
+});
