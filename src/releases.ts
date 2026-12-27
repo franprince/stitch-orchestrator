@@ -847,14 +847,8 @@ export class Releases {
         code: "review_requested",
       });
     if (
-      await branchesMoved(
-        api,
-        [
-          ["main", x.main],
-          ["develop", x.dev],
-        ],
-        this.concurrency,
-      )
+      (await api("branches/main")).commit.sha !== x.main ||
+      (await api("branches/develop")).commit.sha !== x.dev
     )
       return this.save(x, "blocked", "Branches moved", {
         code: "branches_moved",

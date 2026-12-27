@@ -1175,3 +1175,20 @@ test("resuming creation pending sync checks the release branch after develop and
     reason: { code: "branches_moved_during_pause" },
   });
 });
+
+test("checking->merging checks develop after main before merging", async () => {
+  const s = fixture();
+  await s.stale();
+  await s.tick(2);
+  await s.tick(3);
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "branches/main") {
+      await Bun.sleep(10);
+      s.control.head = "f".repeat(40);
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 4 * minute));
+  expect(s.writes).not.toContain("pulls/353/merge");
+  expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
+});
