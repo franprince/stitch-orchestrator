@@ -676,16 +676,13 @@ function createBarrier(expected: number) {
   };
 }
 
-test("retryRun runs pre-label and post-label validation reads concurrently", async () => {
+test("retryRun runs pre-label validation reads concurrently and post-label checks in TOCTOU order", async () => {
   const s = make(true);
   const api = s.worker.client(repo);
   const preWave = createBarrier(6);
-  const postWave = createBarrier(2);
   let afterLabel = false;
   let preCount = 0;
-  let postCount = 0;
-  let postCompleted = 0;
-  let developAfterPost = false;
+  const postOrder: string[] = [];
   const result = await retryRun(
     s.b,
     async (path, method, body) => {
@@ -703,14 +700,21 @@ test("retryRun runs pre-label and post-label validation reads concurrently", asy
           preCount++;
           await preWave();
         }
-      } else if (path.startsWith("actions/runs?") || path === "pulls/3") {
-        postCount++;
-        await postWave();
+      } else if (path.startsWith("actions/runs?")) {
+        postOrder.push("runs:start");
         const res = await api(path, method, body);
-        postCompleted++;
+        postOrder.push("runs:end");
+        return res;
+      } else if (path === "pulls/3") {
+        postOrder.push("pr:start");
+        const res = await api(path, method, body);
+        postOrder.push("pr:end");
         return res;
       } else if (path === "branches/develop") {
-        developAfterPost = postCompleted === 2;
+        postOrder.push("develop:start");
+        const res = await api(path, method, body);
+        postOrder.push("develop:end");
+        return res;
       }
       return api(path, method, body);
     },
@@ -719,8 +723,14 @@ test("retryRun runs pre-label and post-label validation reads concurrently", asy
   );
   expect(result).toBe("sent");
   expect(preCount).toBe(6);
-  expect(postCount).toBe(2);
-  expect(developAfterPost).toBe(true);
+  expect(postOrder).toEqual([
+    "runs:start",
+    "runs:end",
+    "pr:start",
+    "pr:end",
+    "develop:start",
+    "develop:end",
+  ]);
   expect(s.writes).toHaveLength(1);
 });
 
@@ -794,6 +804,65 @@ test("retryRun checks branches/develop after post-label run and PR validations a
     expect(reserved).toBe(false);
     expect(s.writes).toEqual([]);
   }
+});
+
+test("retryRun checks the PR after post-label run validation and aborts if the PR head changes during the wait", async () => {
+  const s = make(true);
+  const api = s.worker.client(repo);
+  let afterLabel = false;
+  let prHeadSha = head;
+  let postRunsCompleted = false;
+  let prCheckedAfterRuns = false;
+  let reserved = false;
+  let markRunsStarted!: () => void;
+  const runsStarted = new Promise<void>((resolve) => {
+    markRunsStarted = resolve;
+  });
+  let releaseRuns!: () => void;
+  const runsGate = new Promise<void>((resolve) => {
+    releaseRuns = resolve;
+  });
+
+  const resultPromise = retryRun(
+    s.b,
+    async (path, method, body) => {
+      if (path === "labels/stitch-ci") {
+        afterLabel = true;
+        return api(path, method, body);
+      }
+      if (path === "pulls/3") {
+        if (afterLabel) prCheckedAfterRuns = postRunsCompleted;
+        return {
+          ...structuredClone(s.candidate),
+          head: { ...s.candidate.head, sha: prHeadSha },
+        };
+      }
+      if (afterLabel && path.startsWith("actions/runs?")) {
+        markRunsStarted();
+        await runsGate;
+        const res = structuredClone(await api(path, method, body));
+        postRunsCompleted = true;
+        return res;
+      }
+      return structuredClone(await api(path, method, body));
+    },
+    () => true,
+    () => {
+      reserved = true;
+      return () => {};
+    },
+  );
+
+  await runsStarted;
+  await Bun.sleep(0);
+  prHeadSha = "e".repeat(40);
+  releaseRuns();
+
+  const result = await resultPromise;
+  expect(result).toBe("stale");
+  expect(prCheckedAfterRuns).toBe(true);
+  expect(reserved).toBe(false);
+  expect(s.writes).toEqual([]);
 });
 
 test("retryRun bounds changesRequested to inspectConcurrency and stops queued reviews early", async () => {
