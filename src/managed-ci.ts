@@ -34,8 +34,10 @@ async function trustedBlob(api: API, base: string): Promise<string | undefined> 
 }
 
 export async function trustedCI(api: API, base: string, head: string) {
-  const [blob, candidate] = await Promise.all([trustedBlob(api, base), api(workflowPath + head)]);
-  return Boolean(blob && candidate?.type === "file" && candidate.sha === blob);
+  const blob = await trustedBlob(api, base);
+  if (!blob) return false;
+  const candidate = await api(workflowPath + head);
+  return candidate?.type === "file" && candidate.sha === blob;
 }
 
 // Only for a non-forced branch update. The verified ancestor comparison

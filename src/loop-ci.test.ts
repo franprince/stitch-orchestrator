@@ -4,7 +4,7 @@ import { dependencyCI } from "./dependency-ci";
 import { type LoopPullAPI, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
-import { nativeRequest } from "./native-ci";
+import { nativeRequest, pushOnly } from "./native-ci";
 
 const token = process.env.GITHUB_TOKEN;
 afterEach(() => {
@@ -654,7 +654,7 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
   expect(confirmGreenCalls).toBe(0);
 });
 
-test("CI gate control modules stay free of cross-call memoization and bound intra-call concurrency", async () => {
+test("CI gate control modules stay free of memoization and speculative concurrent rewrites", async () => {
   // 1. Static scope guard across merge-enabling CI control modules.
   const gateSources = {
     "dependency-ci.ts": await Bun.file(new URL("./dependency-ci.ts", import.meta.url)).text(),
@@ -662,7 +662,8 @@ test("CI gate control modules stay free of cross-call memoization and bound intr
     "managed-ci.ts": await Bun.file(new URL("./managed-ci.ts", import.meta.url)).text(),
   };
   const forbiddenPatterns = [
-    /\bcreateLimiter\b/,
+    /from\s+["']\.\/concurrency["']/,
+    /\b(mapWithConcurrency|createLimiter)\b/,
     /\b(NativeCIMemo|createNativeCIMemo|PrefetchedCI|fetchRunJobs)\b/,
     /\bPromise\.allSettled\b/,
   ];
@@ -684,7 +685,19 @@ test("CI gate control modules stay free of cross-call memoization and bound intr
     "dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous)",
   );
 
-  // 2. trustedCI reads base and head in parallel and rejects untrusted base content.
+  const trustedCISection = gateSources["managed-ci.ts"].match(
+    /export async function trustedCI[\s\S]*?\n\}/,
+  )?.[0];
+  expect(trustedCISection).toBeDefined();
+  expect(trustedCISection).not.toMatch(/\bPromise\.all\b/);
+
+  const definitionSection = gateSources["native-ci.ts"].match(
+    /async function definition[\s\S]*?\n\}/,
+  )?.[0];
+  expect(definitionSection).toBeDefined();
+  expect(definitionSection).not.toMatch(/\bPromise\.all\b/);
+
+  // 2. trustedCI must not speculatively read head when base fails trust validation.
   const trustedCalls: string[] = [];
   const untrustedBaseApi: LoopPullAPI = async (path: string) => {
     trustedCalls.push(path);
@@ -696,22 +709,12 @@ test("CI gate control modules stay free of cross-call memoization and bound intr
         sha: "1".repeat(40),
       };
     }
-    if (path === `contents/${managedWorkflow}?ref=${sha}`) {
-      return {
-        type: "file",
-        encoding: "base64",
-        content: Buffer.from("name: untrusted\n").toString("base64"),
-        sha: "1".repeat(40),
-      };
-    }
-    throw Error(`Unexpected read: ${path}`);
+    throw Error(`Unexpected speculative read: ${path}`);
   };
   expect(await trustedCI(untrustedBaseApi, base, sha)).toBe(false);
-  expect(trustedCalls.sort()).toEqual(
-    [`contents/${managedWorkflow}?ref=${base}`, `contents/${managedWorkflow}?ref=${sha}`].sort(),
-  );
+  expect(trustedCalls).toEqual([`contents/${managedWorkflow}?ref=${base}`]);
 
-  // 3. nativeRequest bounds concurrency to 4 and stops before fetching queued runs once a run aborts.
+  // 3. nativeRequest must stop before fetching later run jobs once an earlier run is not billing-refused.
   const repo = "private-scope-test";
   const ownerRepo = `franprince/${repo}`;
   const pr = 91;
@@ -729,19 +732,16 @@ test("CI gate control modules stay free of cross-call memoization and bound intr
     pull_requests: [{ number: pr, base: { ref: "develop", sha: base }, head: { sha } }],
   });
   const nativeCalls: string[] = [];
-  const nativeBoundedApi: LoopPullAPI = async (path: string) => {
+  const nativeShortCircuitApi: LoopPullAPI = async (path: string) => {
     nativeCalls.push(path);
-    const match = path.match(/^actions\/runs\/(\d+)\/attempts\/1\/jobs\?per_page=100$/);
-    if (match) {
-      const id = Number(match[1]);
-      if (id >= 605) throw Error(`Unexpected queued read after abort: ${path}`);
+    if (path === "actions/runs/601/attempts/1/jobs?per_page=100") {
       return {
         total_count: 1,
         jobs: [
           {
-            id: 1000 + id,
-            name: `Verify ${id}`,
-            run_id: id,
+            id: 1601,
+            name: "Verify 1",
+            run_id: 601,
             run_attempt: 1,
             head_sha: sha,
             status: "completed",
@@ -753,33 +753,31 @@ test("CI gate control modules stay free of cross-call memoization and bound intr
         ],
       };
     }
-    throw Error(`Unexpected path: ${path}`);
+    throw Error(`Unexpected speculative read: ${path}`);
   };
   expect(
     await nativeRequest(
-      nativeBoundedApi,
+      nativeShortCircuitApi,
       { repo, pr, head: sha, base, branch },
-      [601, 602, 603, 604, 605].map((id, i) =>
-        makePrivateRun(id, `.github/workflows/ci-${i + 1}.yml`),
-      ),
+      [
+        makePrivateRun(601, ".github/workflows/ci-1.yml"),
+        makePrivateRun(602, ".github/workflows/ci-2.yml"),
+      ],
       new Map(),
     ),
   ).toBeUndefined();
-  expect(nativeCalls.some((p) => p.includes("/605/"))).toBe(false);
+  expect(nativeCalls).toEqual(["actions/runs/601/attempts/1/jobs?per_page=100"]);
 
-  // 4. dependencyCI bounds missing-workflow reads to 4 and stops before queued workflows once blocked.
+  // 4. dependencyCI must stop reading later missing workflows once an earlier missing workflow blocks.
   const missingReads: string[] = [];
-  const missingWorkflowBoundedApi: LoopPullAPI = async (path: string) => {
+  const missingWorkflowShortCircuitApi: LoopPullAPI = async (path: string) => {
     if (path === "actions/workflows?per_page=100") {
       return {
-        total_count: 6,
+        total_count: 3,
         workflows: [
           { path: ".github/workflows/ci.yml", state: "active" },
-          { path: ".github/workflows/missing-1.yml", state: "active" },
-          { path: ".github/workflows/missing-2.yml", state: "active" },
-          { path: ".github/workflows/missing-3.yml", state: "active" },
-          { path: ".github/workflows/missing-4.yml", state: "active" },
-          { path: ".github/workflows/missing-5.yml", state: "active" },
+          { path: ".github/workflows/missing-a.yml", state: "active" },
+          { path: ".github/workflows/missing-b.yml", state: "active" },
         ],
       };
     }
@@ -796,20 +794,41 @@ test("CI gate control modules stay free of cross-call memoization and bound intr
     }
     if (path.startsWith("contents/")) {
       missingReads.push(path);
-      if (path === `contents/.github/workflows/missing-5.yml?ref=${base}`) {
-        throw Error(`Unexpected queued read after block: ${path}`);
+      if (path === `contents/.github/workflows/missing-a.yml?ref=${base}`) {
+        return {
+          type: "file",
+          encoding: "base64",
+          content: Buffer.from("name: PR\non:\n  pull_request:\n").toString("base64"),
+          sha: "2".repeat(40),
+        };
       }
-      return {
-        type: "file",
-        encoding: "base64",
-        content: Buffer.from("name: PR\non:\n  pull_request:\n").toString("base64"),
-        sha: "2".repeat(40),
-      };
+      throw Error(`Unexpected speculative read: ${path}`);
     }
     throw Error(`Unexpected path: ${path}`);
   };
   expect(
-    await dependencyCI(missingWorkflowBoundedApi, { repo, pr, head: sha, base, branch }),
+    await dependencyCI(missingWorkflowShortCircuitApi, { repo, pr, head: sha, base, branch }),
   ).toEqual({ state: "blocked" });
-  expect(missingReads.includes(`contents/.github/workflows/missing-5.yml?ref=${base}`)).toBe(false);
+  expect(missingReads).toEqual([`contents/.github/workflows/missing-a.yml?ref=${base}`]);
+
+  // 5. pushOnly / definition must not speculatively read head when base fails validation.
+  const pushOnlyCalls: string[] = [];
+  const invalidBaseWorkflowApi: LoopPullAPI = async (path: string) => {
+    pushOnlyCalls.push(path);
+    if (path === `contents/.github/workflows/ci.yml?ref=${base}`) {
+      return {
+        type: "dir",
+      };
+    }
+    throw Error(`Unexpected speculative read: ${path}`);
+  };
+  expect(
+    await pushOnly(
+      invalidBaseWorkflowApi,
+      { repo, pr, head: sha, base, branch },
+      ".github/workflows/ci.yml",
+      "Publish",
+    ),
+  ).toBe(false);
+  expect(pushOnlyCalls).toEqual([`contents/.github/workflows/ci.yml?ref=${base}`]);
 });

@@ -7,7 +7,6 @@ import {
   unrelatedWorkflow,
   workflows,
 } from "./ci-config";
-import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
@@ -104,23 +103,16 @@ export async function dependencyCI(
     )
       return blocked;
     let matched = false;
-    const missing: string[] = [];
     for (const flow of catalog.workflows) {
       if (custom && latest.has(flow.path) && flow.state && flow.state !== "active") return blocked;
       if (latest.has(flow.path)) matched = true;
-      else if (flow.path !== "dynamic/dependabot/dependabot-updates") missing.push(flow.path);
+      else if (
+        flow.path !== "dynamic/dependabot/dependabot-updates" &&
+        !(await unrelatedWorkflow(api, flow.path, base))
+      )
+        return blocked;
     }
     if (!matched) return blocked;
-    let related = false;
-    await mapWithConcurrency(
-      missing,
-      4,
-      async (path) => {
-        if (!(await unrelatedWorkflow(api, path, base))) related = true;
-      },
-      () => related,
-    );
-    if (related) return blocked;
     if (managed) {
       if (
         !catalog.workflows.some(
@@ -140,8 +132,8 @@ export async function dependencyCI(
     const pc = await nativeRequest(api, x, current, required, previous);
     if (pc) return { state: "waiting", pc };
   }
-  const latestRuns = runs.workflow_runs.filter((r: any) => latest.get(r.path) === r.id);
-  for (const r of latestRuns) {
+  for (const r of runs.workflow_runs) {
+    if (latest.get(r.path) !== r.id) continue;
     if (
       !matchesRunPR(r, pr, base, head) ||
       !Number.isSafeInteger(r.run_attempt) ||
@@ -161,209 +153,139 @@ export async function dependencyCI(
     }
     if (r.status !== "completed") return blocked;
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
-  }
-  type RunOutcome =
-    | { state: "blocked" }
-    | { state: "waiting"; pc: PCRequest }
-    | { state: "ok"; failures: FailedJob[]; replacement?: { run: number; job: number } };
-  const skippedDefinitions = new Map<string, Promise<any>>();
-  let stopRuns = false;
-  const runOutcomes = await mapWithConcurrency(
-    latestRuns,
-    4,
-    async (r: any): Promise<RunOutcome> => {
-      const shared = managed && r.path === managedWorkflow;
-      const store =
-        (shared || repo === "asaichi-coffee") &&
-        required.has(r.path) &&
-        r.head_repository.private === true;
-      let result: any;
-      if (store && r.conclusion === "failure") {
-        result = await api(
-          "actions/runs/" + r.id + "/attempts/" + r.run_attempt + "/jobs?per_page=100",
-        );
-        const pc = result
-          ? await unstarted(api, repo, head, r, required.get(r.path), result)
-          : undefined;
-        if (pc) {
-          stopRuns = true;
-          return { state: "waiting", pc };
-        }
-      } else {
-        result = await api(runJobsPath(r.id));
-      }
+    let result: any;
+    if (store && r.conclusion === "failure") {
+      result = await api(
+        "actions/runs/" + r.id + "/attempts/" + r.run_attempt + "/jobs?per_page=100",
+      );
+      const pc = result
+        ? await unstarted(api, repo, head, r, required.get(r.path), result)
+        : undefined;
+      if (pc) return { state: "waiting", pc };
+    } else {
+      result = await api(runJobsPath(r.id));
+    }
+    if (
+      !Array.isArray(result?.jobs) ||
+      !result.total_count ||
+      result.total_count !== result.jobs.length
+    )
+      return blocked;
+    const names: string[] = [];
+    let failed = false;
+    if (custom && !(await nativeResult(api, x, r, result.jobs, previous))) return blocked;
+    for (const j of result.jobs) {
       if (
-        !Array.isArray(result?.jobs) ||
-        !result.total_count ||
-        result.total_count !== result.jobs.length
-      ) {
-        stopRuns = true;
-        return { state: "blocked" };
-      }
-      if (custom && !(await nativeResult(api, x, r, result.jobs, previous))) {
-        stopRuns = true;
-        return { state: "blocked" };
-      }
-      const skippedCandidates =
-        custom && repo !== ownRepo
-          ? result.jobs.filter(
-              (j: any) =>
-                j?.conclusion === "skipped" &&
-                j.status === "completed" &&
-                j.head_sha === head &&
-                j.run_id === r.id &&
-                j.run_attempt === r.run_attempt &&
-                !required.get(r.path)?.includes(j.name),
-            )
-          : [];
-      const exemptedSkipped = new Set<any>();
-      if (skippedCandidates.length) {
-        let nonPushOnly = false;
-        await mapWithConcurrency(
-          skippedCandidates,
-          4,
-          async (j: any) => {
-            if (await pushOnly(api, x, r.path, j.name, skippedDefinitions)) exemptedSkipped.add(j);
-            else nonPushOnly = true;
-          },
-          () => nonPushOnly,
-        );
-      }
-      const names: string[] = [];
-      const runFailures: FailedJob[] = [];
-      let runReplacement: { run: number; job: number } | undefined;
-      let failed = false;
-      for (const j of result.jobs) {
+        repo === ownRepo &&
+        r.path === ".github/workflows/container-release.yml" &&
+        j?.name === "Publish attested GHCR image" &&
+        j.conclusion === "skipped" &&
+        j.status === "completed" &&
+        j.run_id === r.id &&
+        j.run_attempt === r.run_attempt &&
+        j.head_sha === head
+      )
+        continue;
+      if (
+        custom &&
+        repo !== ownRepo &&
+        j?.conclusion === "skipped" &&
+        j.status === "completed" &&
+        j.head_sha === head &&
+        j.run_id === r.id &&
+        j.run_attempt === r.run_attempt &&
+        !required.get(r.path)?.includes(j.name) &&
+        (await pushOnly(api, x, r.path, j.name))
+      )
+        continue;
+      if (
+        j?.run_id !== r.id ||
+        j.run_attempt !== r.run_attempt ||
+        j.head_sha !== head ||
+        j.status !== "completed" ||
+        !(j.runner_id > 0) ||
+        !Array.isArray(j.steps) ||
+        !j.steps.length ||
+        !j.name ||
+        j.name === "Await integration" ||
+        !["success", "failure"].includes(j.conclusion)
+      )
+        return blocked;
+      if (shared) {
         if (
-          repo === ownRepo &&
-          r.path === ".github/workflows/container-release.yml" &&
-          j?.name === "Publish attested GHCR image" &&
-          j.conclusion === "skipped" &&
-          j.status === "completed" &&
-          j.run_id === r.id &&
-          j.run_attempt === r.run_attempt &&
-          j.head_sha === head
+          result.jobs.length !== 1 ||
+          j.name !== managedJobs[0] ||
+          !Array.isArray(j.labels) ||
+          j.labels.length !== 1
         )
-          continue;
-        if (exemptedSkipped.has(j)) continue;
+          return blocked;
+        const pc =
+          j.labels[0] === "stitch-pc-" + r.id &&
+          r.actor?.login === GITHUB_OWNER &&
+          r.run_attempt === 1 &&
+          store;
         if (
-          j?.run_id !== r.id ||
-          j.run_attempt !== r.run_attempt ||
-          j.head_sha !== head ||
-          j.status !== "completed" ||
-          !(j.runner_id > 0) ||
-          !Array.isArray(j.steps) ||
-          !j.steps.length ||
-          !j.name ||
-          j.name === "Await integration" ||
-          !["success", "failure"].includes(j.conclusion)
-        ) {
-          stopRuns = true;
-          return { state: "blocked" };
-        }
-        if (shared) {
-          if (
-            result.jobs.length !== 1 ||
-            j.name !== managedJobs[0] ||
-            !Array.isArray(j.labels) ||
-            j.labels.length !== 1
-          ) {
-            stopRuns = true;
-            return { state: "blocked" };
-          }
-          const pc =
-            j.labels[0] === "stitch-pc-" + r.id &&
-            r.actor?.login === GITHUB_OWNER &&
-            r.run_attempt === 1 &&
-            store;
-          if (
-            pc &&
-            previous &&
-            !previous.custom &&
-            r.id > previous.run &&
-            Number.isSafeInteger(j.id) &&
-            j.id > 0
+          pc &&
+          previous &&
+          !previous.custom &&
+          r.id > previous.run &&
+          Number.isSafeInteger(j.id) &&
+          j.id > 0
+        )
+          replacement = { run: r.id, job: j.id };
+        if (!pc && j.labels[0] !== "ubuntu-24.04") return blocked;
+        if (
+          j.conclusion === "success" &&
+          !j.steps.some(
+            (s: { name: string; conclusion: string }) =>
+              s.name === "Run project checks" && s.conclusion === "success",
           )
-            runReplacement = { run: r.id, job: j.id };
-          if (!pc && j.labels[0] !== "ubuntu-24.04") {
-            stopRuns = true;
-            return { state: "blocked" };
-          }
+        )
+          return blocked;
+      }
+      names.push(j.name);
+      if (j.conclusion === "failure") {
+        if (
+          !Number.isSafeInteger(j.id) ||
+          j.id < 1 ||
+          typeof j.name !== "string" ||
+          j.name.length > 200 ||
+          !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(r.path)
+        )
+          return blocked;
+        const steps: FailedJob["steps"] = [];
+        for (const step of j.steps) {
+          if (step?.conclusion !== "failure") continue;
+          const start = Date.parse(step.started_at);
+          const end = Date.parse(step.completed_at);
           if (
-            j.conclusion === "success" &&
-            !j.steps.some(
-              (s: { name: string; conclusion: string }) =>
-                s.name === "Run project checks" && s.conclusion === "success",
-            )
-          ) {
-            stopRuns = true;
-            return { state: "blocked" };
-          }
+            typeof step.name !== "string" ||
+            step.name.length > 256 ||
+            !Number.isFinite(start) ||
+            !Number.isFinite(end) ||
+            end < start
+          )
+            return blocked;
+          steps.push({ name: step.name, start, end });
         }
-        names.push(j.name);
-        if (j.conclusion === "failure") {
-          if (
-            !Number.isSafeInteger(j.id) ||
-            j.id < 1 ||
-            typeof j.name !== "string" ||
-            j.name.length > 200 ||
-            !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(r.path)
-          ) {
-            stopRuns = true;
-            return { state: "blocked" };
-          }
-          const steps: FailedJob["steps"] = [];
-          for (const step of j.steps) {
-            if (step?.conclusion !== "failure") continue;
-            const start = Date.parse(step.started_at);
-            const end = Date.parse(step.completed_at);
-            if (
-              typeof step.name !== "string" ||
-              step.name.length > 256 ||
-              !Number.isFinite(start) ||
-              !Number.isFinite(end) ||
-              end < start
-            ) {
-              stopRuns = true;
-              return { state: "blocked" };
-            }
-            steps.push({ name: step.name, start, end });
-          }
-          if (!steps.length || steps.length > 10) {
-            stopRuns = true;
-            return { state: "blocked" };
-          }
-          runFailures.push({
-            workflow: r.path,
-            run: r.id,
-            attempt: r.run_attempt,
-            id: j.id,
-            name: j.name,
-            steps,
-          });
-          failed = true;
-        }
+        if (!steps.length || steps.length > 10) return blocked;
+        failures.push({
+          workflow: r.path,
+          run: r.id,
+          attempt: r.run_attempt,
+          id: j.id,
+          name: j.name,
+          steps,
+        });
+        failed = true;
       }
-      if (
-        !names.length ||
-        required.get(r.path)?.some((name) => names.filter((n) => n === name).length !== 1)
-      ) {
-        stopRuns = true;
-        return { state: "blocked" };
-      }
-      if (failed !== (r.conclusion === "failure")) {
-        stopRuns = true;
-        return { state: "blocked" };
-      }
-      return { state: "ok", failures: runFailures, replacement: runReplacement };
-    },
-    () => stopRuns,
-  );
-  for (const outcome of runOutcomes) {
-    if (!outcome || outcome.state === "blocked") return blocked;
-    if (outcome.state === "waiting") return outcome;
-    if (outcome.replacement) replacement = outcome.replacement;
-    failures.push(...outcome.failures);
+    }
+    if (
+      !names.length ||
+      required.get(r.path)?.some((name) => names.filter((n) => n === name).length !== 1)
+    )
+      return blocked;
+    if (failed !== (r.conclusion === "failure")) return blocked;
   }
   if (failures.length > 5) return blocked;
   if (failures.length) return { state: "failed", failures: failures.sort((a, b) => a.id - b.id) };

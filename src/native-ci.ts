@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { matchesRunPR } from "./ci-config";
-import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
@@ -19,17 +18,17 @@ const pending = new Set(["pending", "queued", "waiting", "in_progress", "request
 async function definition(api: API, x: Dependency, workflow: string) {
   if (!path.test(workflow)) return;
   const prefix = "contents/" + workflow + "?ref=";
-  const [source, head] = await Promise.all([api(prefix + x.base), api(prefix + x.head)]);
+  const source = await api(prefix + x.base);
   if (
     source?.type !== "file" ||
     source.encoding !== "base64" ||
     !source.sha ||
     !source.content ||
-    source.content.length > 200000 ||
-    head?.type !== "file" ||
-    source.sha !== head.sha
+    source.content.length > 200000
   )
     return;
+  const head = await api(prefix + x.head);
+  if (head?.type !== "file" || source.sha !== head.sha) return;
   const config = Bun.YAML.parse(Buffer.from(source.content, "base64").toString()) as any;
   if (
     !config?.jobs ||
@@ -79,21 +78,8 @@ async function definition(api: API, x: Dependency, workflow: string) {
   return { routed, names, ignored, dependent };
 }
 
-type WorkflowDefinition = Awaited<ReturnType<typeof definition>>;
-
-export async function pushOnly(
-  api: API,
-  x: Dependency,
-  workflow: string,
-  job: string,
-  definitions?: Map<string, Promise<WorkflowDefinition>>,
-) {
-  let pending = definitions?.get(workflow);
-  if (!pending) {
-    pending = definition(api, x, workflow);
-    definitions?.set(workflow, pending);
-  }
-  return (await pending)?.ignored.has(job) === true;
+export async function pushOnly(api: API, x: Dependency, workflow: string, job: string) {
+  return (await definition(api, x, workflow))?.ignored.has(job) === true;
 }
 
 // A label triggers all eligible workflows. Keep their original attempts together
@@ -155,77 +141,57 @@ export async function nativeRequest(
     return;
   }
   if (!runs.every((r) => r.status === "completed" && r.conclusion === "failure")) return;
-  let aborted = false;
-  const inspected = await mapWithConcurrency(
-    runs,
-    4,
-    async (run): Promise<NativeFlow | undefined> => {
-      const result = await api(
-        "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-      );
+  const custom: NativeFlow[] = [];
+  for (const run of runs) {
+    const result = await api(
+      "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
+    );
+    if (
+      !Array.isArray(result?.jobs) ||
+      result.total_count !== result.jobs.length ||
+      !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
+    )
+      return;
+    const spec = await definition(api, x, run.path);
+    if (!spec?.routed) return;
+    const jobs: string[] = [];
+    for (const j of result.jobs) {
       if (
-        !Array.isArray(result?.jobs) ||
-        result.total_count !== result.jobs.length ||
-        !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
-      ) {
-        aborted = true;
+        j.status !== "completed" ||
+        j.run_id !== run.id ||
+        j.run_attempt !== run.run_attempt ||
+        j.head_sha !== x.head
+      )
         return;
-      }
-      const spec = await definition(api, x, run.path);
-      if (!spec?.routed) {
-        aborted = true;
-        return;
-      }
-      const jobs: string[] = [];
-      for (const j of result.jobs) {
-        if (
-          j.status !== "completed" ||
-          j.run_id !== run.id ||
-          j.run_attempt !== run.run_attempt ||
-          j.head_sha !== x.head
-        ) {
-          aborted = true;
-          return;
-        }
-        if (spec.ignored.has(j.name) && j.conclusion === "skipped") continue;
-        if (
-          typeof j.name !== "string" ||
-          !j.name ||
-          j.name === "Await integration" ||
-          j.name.length > 200 ||
-          jobs.includes(j.name)
-        ) {
-          aborted = true;
-          return;
-        }
-        jobs.push(j.name);
-      }
+      if (spec.ignored.has(j.name) && j.conclusion === "skipped") continue;
       if (
-        !jobs.length ||
-        jobs.length > 64 ||
-        [...spec.names, ...(required.get(run.path) ?? [])].some((name) => !jobs.includes(name))
-      ) {
-        aborted = true;
+        typeof j.name !== "string" ||
+        !j.name ||
+        j.name === "Await integration" ||
+        j.name.length > 200 ||
+        jobs.includes(j.name)
+      )
         return;
-      }
-      // A dependent job never starts after billing rejects its prerequisite.
-      // Keep it mandatory on the new run, even though it has no billing annotation.
-      const attempted = jobs.filter(
-        (name) =>
-          !spec.dependent.has(name) ||
-          !result.jobs.some((j: any) => j.name === name && j.conclusion === "skipped"),
-      );
-      const pc = refusedJobs(result, x.repo, x.head, run, attempted);
-      if (!pc) {
-        aborted = true;
-        return;
-      }
-      return { ...pc, workflow: run.path, jobs: jobs.sort() };
-    },
-    () => aborted,
-  );
-  if (aborted || inspected.some((flow) => !flow)) return;
-  const custom = (inspected as NativeFlow[]).sort((a, b) => a.workflow.localeCompare(b.workflow));
+      jobs.push(j.name);
+    }
+    if (
+      !jobs.length ||
+      jobs.length > 64 ||
+      [...spec.names, ...(required.get(run.path) ?? [])].some((name) => !jobs.includes(name))
+    )
+      return;
+    // A dependent job never starts after billing rejects its prerequisite.
+    // Keep it mandatory on the new run, even though it has no billing annotation.
+    const attempted = jobs.filter(
+      (name) =>
+        !spec.dependent.has(name) ||
+        !result.jobs.some((j: any) => j.name === name && j.conclusion === "skipped"),
+    );
+    const pc = refusedJobs(result, x.repo, x.head, run, attempted);
+    if (!pc) return;
+    custom.push({ ...pc, workflow: run.path, jobs: jobs.sort() });
+  }
+  custom.sort((a, b) => a.workflow.localeCompare(b.workflow));
   const { run, attempt, checkIds } = custom[0];
   return { run, attempt, checkIds, custom };
 }
