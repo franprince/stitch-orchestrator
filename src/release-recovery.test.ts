@@ -1017,6 +1017,28 @@ test("creating checks openReleases after the pre-PR branch verification wave", a
   });
 });
 
+test("creating checks the release branch after main and develop before opening the PR", async () => {
+  const s = fixture();
+  let developReads = 0;
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "branches/develop") {
+      developReads++;
+      if (developReads === 2) {
+        await Bun.sleep(10);
+        s.control.ref = "c".repeat(40);
+      }
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start));
+  expect(s.writes).toContain("git/refs");
+  expect(s.writes).not.toContain("pulls");
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "branches_moved_preparing_notes" },
+  });
+});
+
 test("checking->merging checks branches after changesRequested completes", async () => {
   const s = fixture();
   await s.stale();

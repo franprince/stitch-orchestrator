@@ -712,15 +712,15 @@ export class Releases {
       const body = this.formatReleaseNotes(x, notes);
       // Do not publish a description for a branch that moved during collection.
       if (
-        await branchesMoved(
+        (await branchesMoved(
           api,
           [
             ["main", main],
             ["develop", dev],
-            [branch, x.sha],
           ],
           this.concurrency,
-        )
+        )) ||
+        (await api("branches/" + branch)).commit.sha !== x.sha
       )
         return this.save(x, "blocked", "Branches moved while preparing notes", {
           code: "branches_moved_preparing_notes",

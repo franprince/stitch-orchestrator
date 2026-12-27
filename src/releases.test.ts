@@ -656,11 +656,7 @@ test("resume and pre-PR transitions check branches in bounded parallel waves and
     return [];
   });
   await prePrScheduler.tick([repo], date);
-  expect(prePrReads).toEqual([
-    "branches/main",
-    "branches/develop",
-    "branches/release/" + x.version,
-  ]);
+  expect(prePrReads).toEqual(["branches/main", "branches/develop"]);
   expect(prePrScheduler.list()[0]).toMatchObject({
     state: "blocked",
     message: "Branches moved while preparing notes",
