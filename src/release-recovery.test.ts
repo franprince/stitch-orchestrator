@@ -1181,14 +1181,23 @@ test("checking->merging checks develop after main before merging", async () => {
   await s.stale();
   await s.tick(2);
   await s.tick(3);
+  let afterReviews = false;
+  const branchOrder: string[] = [];
   const runner = new Releases(s.db, () => async (path, method, body) => {
-    if (!method && path === "branches/main") {
+    if (!method && path.includes("reviews?")) afterReviews = true;
+    if (!method && afterReviews && path === "branches/main") {
+      branchOrder.push("main:start");
       await Bun.sleep(10);
       s.control.head = "f".repeat(40);
+      branchOrder.push("main:end");
+    }
+    if (!method && afterReviews && path === "branches/develop") {
+      branchOrder.push("develop:start");
     }
     return s.api(path, method, body);
   });
   await runner.tick([repo], new Date(start + 4 * minute));
+  expect(branchOrder).toEqual(["main:start", "main:end", "develop:start"]);
   expect(s.writes).not.toContain("pulls/353/merge");
   expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
 });
