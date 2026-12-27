@@ -1,5 +1,7 @@
+import { inspectConcurrency } from "./batch-limits";
 import { changesRequested } from "./candidate";
 import { interruptedAttempt, interruptedCI, isOpenDevelopPR, latestRun, matchesRunPR } from "./ci";
+import { mapWithConcurrency } from "./concurrency";
 import { type API, isGitHubRefusal } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import { mergeTree, prepareLabel, requestCI } from "./original-pr";
@@ -58,33 +60,53 @@ export async function retryRun(
     p.head.sha === b.head &&
     p.base.repo?.full_name === repo &&
     p.base.sha === b.base_sha;
+  if (!current()) return "stale";
   const latest = () =>
     latestRun({ repo: b.repo, sha: b.head, branch, pr: b.pr, start: b.started }, api);
-  const run = await latest();
-  if (
-    !Number.isSafeInteger(run?.id) ||
-    run.id <= (b.direct?.ci?.after ?? b.retryAfter ?? 0) ||
-    run.status !== "completed" ||
-    (!interruptedCI(run.conclusion) && (automatic || run.conclusion !== "failure")) ||
-    run.head_repository?.full_name !== repo ||
-    !matchesRunPR(run, b.pr, b.base_sha, b.head) ||
-    (automatic && !(await interruptedAttempt(api, run)))
-  )
-    return "stale";
   const path = "pulls/" + b.pr;
-  const p = await api(path);
-  if (
-    !candidate(p) ||
-    (b.direct && (await mergeTree(api, p, b.base_sha)) !== b.direct.tree) ||
-    (await singlePRWorkflow(api, b.repo, b.base_sha)) !== "direct"
-  )
-    return "stale";
-  for (const pr of new Set([...b.items.map((i) => i.pr), b.pr!])) {
-    if (await changesRequested(api, pr)) return "stale";
+  const reviewPRs = [...new Set([...b.items.map((i) => i.pr), b.pr!])];
+  const validRun = (r: any) =>
+    Number.isSafeInteger(r?.id) &&
+    r.id > (b.direct?.ci?.after ?? b.retryAfter ?? 0) &&
+    r.status === "completed" &&
+    (interruptedCI(r.conclusion) || (!automatic && r.conclusion === "failure")) &&
+    r.head_repository?.full_name === repo &&
+    matchesRunPR(r, b.pr, b.base_sha, b.head);
+  let stale = false;
+  const [run, p] = await Promise.all([
+    latest().then((r) => {
+      if (!validRun(r)) stale = true;
+      return r;
+    }),
+    api(path).then((pr) => {
+      if (!candidate(pr)) stale = true;
+      return pr;
+    }),
+    singlePRWorkflow(api, b.repo, b.base_sha).then((workflow) => {
+      if (workflow !== "direct") stale = true;
+      return workflow;
+    }),
+    mapWithConcurrency(
+      reviewPRs,
+      inspectConcurrency,
+      async (pr) => {
+        const blocked = await changesRequested(api, pr);
+        if (blocked) stale = true;
+        return blocked;
+      },
+      () => stale || !current(),
+    ),
+  ]);
+  if (stale || !current()) return "stale";
+  if (automatic || b.direct) {
+    const [interruptedOk, treeOk] = await Promise.all([
+      automatic ? interruptedAttempt(api, run) : true,
+      b.direct ? mergeTree(api, p, b.base_sha).then((tree) => tree === b.direct!.tree) : true,
+    ]);
+    if (!interruptedOk || !treeOk || !current()) return "stale";
   }
-  if (!current()) return "stale";
   await prepareLabel(api, p);
-  const last = await latest();
+  const [last, fresh, develop] = await Promise.all([latest(), api(path), api("branches/develop")]);
   if (
     last?.id !== run.id ||
     last.run_attempt !== run.run_attempt ||
@@ -92,8 +114,8 @@ export async function retryRun(
     last.status !== "completed" ||
     last.head_repository?.full_name !== repo ||
     !matchesRunPR(last, b.pr, b.base_sha, b.head) ||
-    !candidate(await api(path)) ||
-    (await api("branches/develop")).commit.sha !== b.base_sha ||
+    !candidate(fresh) ||
+    develop.commit.sha !== b.base_sha ||
     !current()
   )
     return "stale";

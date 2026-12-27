@@ -54,8 +54,12 @@ async function current(
   expected?: Pick<Proposal, "branch" | "base" | "reportedBase">,
 ) {
   const { repo, num, sha } = target;
-  if (await changesRequested(api, num)) throw new ConflictError(stale);
-  const pr = await api("pulls/" + num);
+  const [requested, pr, develop] = await Promise.all([
+    changesRequested(api, num),
+    api("pulls/" + num),
+    api("branches/develop"),
+  ]);
+  if (requested) throw new ConflictError(stale);
   if (
     !writablePR(pr, repo, num, sha) ||
     pr.mergeable !== false ||
@@ -68,7 +72,7 @@ async function current(
     throw new ConflictError(stale);
   // GitHub can flag a conflict while the PR still reports an older base.
   // Pin proposals and recheck them against the branch itself.
-  const base = (await api("branches/develop")).commit?.sha;
+  const base = develop.commit?.sha;
   if (!oid.test(base) || (expected && base !== expected.base)) throw new ConflictError(stale);
   return { pr, base };
 }
@@ -394,8 +398,13 @@ export async function applyConflict(api: API, target: Target, proposal: Proposal
     commit.parents[1].sha !== base
   )
     throw Error();
-  await verifyCandidate(api, proposal, commit.sha);
-  await current(api, target, proposal);
+  const checks = await Promise.allSettled([
+    verifyCandidate(api, proposal, commit.sha),
+    current(api, target, proposal),
+  ]);
+  for (const check of checks) {
+    if (check.status === "rejected") throw check.reason;
+  }
   // Only the final non-forced ref update is visible on the PR. A lost
   // response is ambiguous, so never retry it in the background.
   try {

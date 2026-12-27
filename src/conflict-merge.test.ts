@@ -743,3 +743,112 @@ test("async filesystem merge keeps the event loop responsive during multi-file p
     clearImmediate(turn);
   }
 });
+
+function createBarrier(expected: number) {
+  let arrived = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return async () => {
+    if (++arrived >= expected) release();
+    await gate;
+  };
+}
+
+test("current() runs review, PR, and develop checks concurrently and rejects stale mismatches", async () => {
+  const { api, state } = setup();
+  let wave = createBarrier(3);
+  let completedWaves = 0;
+  const wrapped: API = async (route, method, body) => {
+    if (
+      method === undefined &&
+      (route === "pulls/18" ||
+        route === "branches/develop" ||
+        route.startsWith("pulls/18/reviews?"))
+    ) {
+      await wave();
+      completedWaves++;
+      if (completedWaves === 3) wave = createBarrier(3);
+    }
+    return api(route, method, body);
+  };
+  const models = new ConflictModels({}, fetch);
+  models.resolve = async (_repo, _family, blocks) => ({
+    model: "gpt-6-luna",
+    texts: blocks.map((_, i) => state.texts[i]),
+  });
+  const proposal = await prepareConflict(wrapped, target, "luna", models, () => true);
+  expect(completedWaves).toBe(6);
+  expect(proposal.base).toBe(base);
+
+  for (const mutate of [
+    (s: ReturnType<typeof setup>) =>
+      s.state.reviews.push({
+        id: 2,
+        state: "CHANGES_REQUESTED",
+        author_association: "OWNER",
+        user: { id: 42, login: "owner" },
+      }),
+    (s: ReturnType<typeof setup>) => (s.pull.head.sha = fork),
+    (s: ReturnType<typeof setup>) => (s.state.develop = "not-a-sha"),
+  ]) {
+    const s = setup();
+    mutate(s);
+    await expect(s.prepare()).rejects.toThrow("Cambió el PR o develop");
+    expect(s.state.blocks).toEqual([]);
+  }
+});
+
+test("applyConflict() runs verifyCandidate() and current() concurrently and preserves verifyCandidate() error precedence", async () => {
+  const { api, prepare } = setup();
+  const proposal = await prepare();
+  let postCommit = false;
+  const finalWave = createBarrier(4);
+  let inFinalWave = 0;
+  const wrapped: API = async (route, method, body) => {
+    if (method === "POST" && route === "git/commits") {
+      const res = await api(route, method, body);
+      postCommit = true;
+      return res;
+    }
+    if (
+      postCommit &&
+      (method === undefined || method === "GET") &&
+      (route === `compare/${base}...${result}?per_page=1` ||
+        route === "pulls/18" ||
+        route === "branches/develop" ||
+        route.startsWith("pulls/18/reviews?"))
+    ) {
+      inFinalWave++;
+      await finalWave();
+    }
+    return api(route, method, body);
+  };
+  expect(await applyConflict(wrapped, target, proposal)).toBe(result);
+  expect(inFinalWave).toBe(4);
+
+  // When both verifyCandidate() and current() reject, verifyCandidate() takes
+  // precedence even if current() settles first.
+  const dual = setup();
+  const dualProposal = await dual.prepare();
+  dual.state.wrongBlob = true;
+  dual.state.beforeUpdate = () => {
+    dual.state.develop = "7".repeat(40);
+  };
+  const delayedVerify: API = async (route, method, body) => {
+    if (route === `compare/${base}...${result}?per_page=1`) await Bun.sleep(20);
+    return dual.api(route, method, body);
+  };
+  let caught: unknown;
+  try {
+    await applyConflict(delayedVerify, target, dualProposal);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ConflictError);
+  expect((caught as Error).message).toContain(
+    "El modelo no devolvió una solución completa y válida.",
+  );
+  expect(dual.state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+});
