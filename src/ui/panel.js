@@ -5287,10 +5287,9 @@ function projectControls(initialRepo) {
         bulkInputs = inputs;
         const { chosen, changed } = bulkChanged(inputs);
         save.disabled = !changed;
-        save.textContent =
-          chosen.length && !changed
-            ? "Sin cambios"
-            : "Aplicar a " + eligible.length + plural(eligible.length, " proyecto", " proyectos");
+        save.textContent = !changed
+          ? "Sin cambios"
+          : "Aplicar a " + changed + plural(changed, " proyecto", " proyectos");
       });
       isDirty = () => bulkChanged(bulkInputs).changed > 0;
       syncDirty();
@@ -5668,10 +5667,13 @@ function healthDetail(options = {}) {
   const buttons = [];
   const panels = new Map();
   let currentTab;
+  const titleForTab = (id) => (id === "projects" ? "Configuración" : "Estado del servicio");
   const selectTab = (id, moveFocus = false, confirmed = false) => {
     if (currentTab === "projects" && id !== currentTab && !confirmed)
       return projectPanel.beforeTab(() => selectTab(id, true, true));
     currentTab = id;
+    const title = $("detail-title");
+    if (title) title.textContent = titleForTab(id);
     for (const btn of buttons) {
       const activeTab = btn.dataset.tab === id;
       btn.setAttribute("aria-selected", String(activeTab));
@@ -5725,10 +5727,7 @@ function healthDetail(options = {}) {
     }
   };
   selectTab(initial);
-  showDetail(
-    initial === "projects" ? "Configuración" : "Estado del servicio",
-    div("service-status", ...status, tablist, ...panels.values()),
-  );
+  showDetail(titleForTab(initial), div("service-status", ...status, tablist, ...panels.values()));
   projectPanel?.guard();
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);

@@ -5000,6 +5000,101 @@ test("StitchLoops.check preserves 429 rate limit when another concurrent query f
   expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
 });
 
+test("Loops.dismiss runs api.dismiss concurrently with bounded concurrency and stops queued insights on error", async () => {
+  const runMultiDismiss = async (failWith?: { insight: string; error: Error }) => {
+    const s = automaticExample(discardVote);
+    const insightIds = ["i1", "i2", "i3", "i4", "i5"];
+    s.source.solutions = [
+      {
+        ...solution("a", "i1"),
+        insights: insightIds,
+        problem: "Multi-insight discard",
+        goals: ["goal"],
+      },
+    ];
+    s.source.etags = new Map(insightIds.map((id) => [id, `etag-${id}`]));
+    s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const attempted: string[] = [];
+    const delay = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+    s.api.dismiss = async (_repo, _board, insight) => {
+      attempted.push(insight);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await delay(failWith && insight === failWith.insight ? 5 : 25);
+      try {
+        if (failWith && insight === failWith.insight) throw failWith.error;
+      } finally {
+        inFlight--;
+      }
+    };
+    await s.loops.tick();
+    return { s, attempted, maxInFlight };
+  };
+
+  // All 5 insights dismiss concurrently with concurrency capped at 4 and remove board.solutions.
+  const ok = await runMultiDismiss();
+  expect(ok.maxInFlight).toBe(4);
+  expect(ok.attempted).toHaveLength(5);
+  const okProject = ok.s.loops.view().projects[0];
+  expect(okProject.solutions).toEqual([]);
+  expect(okProject.dismissalErrors).toEqual([]);
+  expect(okProject.dismissals.filter((d) => d.state === "SENT")).toHaveLength(5);
+
+  // HTTP 429 on i2 (with healthy siblings in wave 1) stops queued i5 from being claimed or dismissed
+  // and records RETRY with retry_at in loop_dismissals while finishing healthy siblings as SENT.
+  const limited = await runMultiDismiss({
+    insight: "i2",
+    error: new Refused("Stitch 429", 429, 30_000, Date.now()),
+  });
+  expect(limited.attempted).toHaveLength(4);
+  expect(limited.attempted).not.toContain("i5");
+  const limitedRows = limited.s.db
+    .query<{ insight: string; state: string; retry_at: number }, []>(
+      "SELECT insight, state, retry_at FROM loop_dismissals ORDER BY insight",
+    )
+    .all();
+  expect(limitedRows.map((r) => r.insight)).toEqual(["i1", "i2", "i3", "i4"]);
+  expect(limitedRows.find((r) => r.insight === "i2")?.state).toBe("RETRY");
+  expect(limitedRows.find((r) => r.insight === "i2")?.retry_at).toBeGreaterThan(Date.now());
+  expect(limitedRows.filter((r) => r.state === "SENT").map((r) => r.insight)).toEqual([
+    "i1",
+    "i3",
+    "i4",
+  ]);
+
+  // Refusal across wave 1 preserves board.solutions, stops queued i5, and surfaces dismissalErrors in view().
+  const sRefused = automaticExample(discardVote);
+  const insightIds = ["i1", "i2", "i3", "i4", "i5"];
+  sRefused.source.solutions = [
+    {
+      ...solution("a", "i1"),
+      insights: insightIds,
+      problem: "Multi-insight discard refused",
+      goals: ["goal"],
+    },
+  ];
+  sRefused.source.etags = new Map(insightIds.map((id) => [id, `etag-${id}`]));
+  sRefused.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  const refusedAttempted: string[] = [];
+  sRefused.api.dismiss = async (_repo, _board, insight) => {
+    refusedAttempted.push(insight);
+    await new Promise((r) => setTimeout(r, insight === "i1" ? 5 : 25));
+    throw new Refused("Stitch 403", 403);
+  };
+  await sRefused.loops.tick();
+  expect(refusedAttempted).toHaveLength(4);
+  expect(refusedAttempted).not.toContain("i5");
+  const refusedProject = sRefused.loops.view().projects[0];
+  expect(refusedProject.solutions).toHaveLength(1);
+  expect(refusedProject.dismissalErrors.find((e) => e.insight === "i1")).toMatchObject({
+    insight: "i1",
+    state: "REFUSED",
+  });
+});
+
 test("StitchLoops.check selects the 429 error with the longest retry deadline across concurrent queries", async () => {
   const workspace = {
     name: ws,
