@@ -5195,7 +5195,10 @@ function projectControls(initialRepo) {
       if (!routine) choices.unshift(["keep", "Sin cambios"]);
       const picker = select(key, routine ? (routine[key] ?? "claude") : "keep", choices);
       picker.disabled = !routine && !eligible.length;
-      picker.onchange = () => update(inputs);
+      picker.onchange = () => {
+        update(inputs);
+        syncDirty();
+      };
       return picker;
     });
     const shortcut = (value, label) => {
@@ -5204,8 +5207,8 @@ function projectControls(initialRepo) {
         label,
         () => {
           for (const input of inputs) input.value = value;
-          dirty = true;
           update(inputs);
+          syncDirty();
         },
         label,
       );
@@ -5236,21 +5239,37 @@ function projectControls(initialRepo) {
   const mutation = createModalMutation({ actions, submitButton: save });
   form._modalMutation = mutation;
   let active;
-  let dirty = false;
+  let isDirty = () => false;
+  const confirmMessage = () =>
+    active === "*"
+      ? "Hay cambios sin guardar en los proyectos de Loops."
+      : "Hay cambios sin guardar en este proyecto.";
   const confirm = createInlineConfirm({
     message: "Hay cambios sin guardar en este proyecto.",
     cancelLabel: "Seguir editando",
     proceedLabel: "Descartar cambios",
     onProceed: (next) => next.run?.(),
   });
+  const syncDirty = () => {
+    if (!isDirty()) confirm.clear();
+  };
+  const bulkChanged = (inputs) => {
+    const chosen = inputs.filter((input) => input.value !== "keep");
+    const changed = eligible.filter((p) =>
+      chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
+    ).length;
+    return { chosen, changed };
+  };
+  const trimValue = (value) => String(value ?? "").trim();
   function leave(origin, run) {
     if (form.dataset.busy === "1" || mutation.isLocked()) return;
-    if (dirty) confirm.show({ origin, run });
+    if (isDirty()) confirm.show({ origin, run, message: confirmMessage() });
     else run();
   }
   function render(repo) {
     repoSelect.value = active = repo;
-    dirty = false;
+    isDirty = () => false;
+    syncDirty();
     mutation.setIdle();
     editor.replaceChildren();
     jumps.replaceChildren();
@@ -5263,17 +5282,18 @@ function projectControls(initialRepo) {
         .map((p) => p.repo)
         .sort()
         .join(",");
+      let bulkInputs = [];
       const fields = providerFields(null, (inputs) => {
-        const chosen = inputs.filter((input) => input.value !== "keep");
-        const changed = eligible.filter((p) =>
-          chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
-        ).length;
+        bulkInputs = inputs;
+        const { chosen, changed } = bulkChanged(inputs);
         save.disabled = !changed;
         save.textContent =
           chosen.length && !changed
             ? "Sin cambios"
             : "Aplicar a " + eligible.length + plural(eligible.length, " proyecto", " proyectos");
       });
+      isDirty = () => bulkChanged(bulkInputs).changed > 0;
+      syncDirty();
       editor.append(
         Object.assign(el("input"), { type: "hidden", name: "targets", value: targets }),
         div(
@@ -5298,6 +5318,12 @@ function projectControls(initialRepo) {
       return;
     }
     const { routine, ci, workflows } = projects.find((p) => p.repo === repo);
+    const tracked = [];
+    const track = (input, initial, normalize = (value) => String(value ?? "")) => {
+      const expected = normalize(initial);
+      tracked.push(() => normalize(input.value) !== expected);
+      return input;
+    };
     const section = (symbol, title, ...content) => {
       const heading = el("h3", "settings-heading flex", icon(symbol), title);
       heading.tabIndex = -1;
@@ -5325,11 +5351,19 @@ function projectControls(initialRepo) {
         }),
         { recent: 0, total: 0 },
       );
+      let providerInputs = [];
+      const fields = providerFields(routine, (inputs) => {
+        providerInputs = inputs;
+      });
+      for (const input of providerInputs) track(input, routine[input.name] ?? "claude");
       section(
         "loops",
         "Proveedores de Loops",
-        ...providerFields(routine, () => {}),
-        field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
+        ...fields,
+        field(
+          "Tope de Claude en 5 h",
+          track(limit("claudeLimit", routine.limit), routine.limit, trimValue),
+        ),
         div(
           "routine-usage",
           el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
@@ -5363,10 +5397,13 @@ function projectControls(initialRepo) {
           "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
         ),
       );
-    const policy = select("ci", ci, [
-      ["auto", "GitHub con respaldo en la PC"],
-      ["github", "Solo GitHub"],
-    ]);
+    const policy = track(
+      select("ci", ci, [
+        ["auto", "GitHub con respaldo en la PC"],
+        ["github", "Solo GitHub"],
+      ]),
+      ci,
+    );
     const hint = note("");
     const describe = () => {
       hint.textContent =
@@ -5374,7 +5411,10 @@ function projectControls(initialRepo) {
           ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
           : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
     };
-    policy.onchange = describe;
+    policy.onchange = () => {
+      describe();
+      syncDirty();
+    };
     describe();
     section(
       "workflow",
@@ -5410,7 +5450,10 @@ function projectControls(initialRepo) {
         "Lotes",
         div(
           "project-fields",
-          field("Máximo de intentos en 24 h", limit("batchLimit", data.quota.caps[repo])),
+          field(
+            "Máximo de intentos en 24 h",
+            track(limit("batchLimit", data.quota.caps[repo]), data.quota.caps[repo], trimValue),
+          ),
           div(
             "project-usage",
             el("strong", "", data.quota.counts[repo] + " usados en 24 h"),
@@ -5422,6 +5465,8 @@ function projectControls(initialRepo) {
         ),
       );
     } else section("layers", "Lotes", note("Este proyecto no procesa lotes."));
+    isDirty = () => tracked.some((changed) => changed());
+    syncDirty();
     body.scrollTop = 0;
   }
   repoSelect.onchange = () => {
@@ -5429,9 +5474,8 @@ function projectControls(initialRepo) {
     repoSelect.value = active;
     leave(repoSelect, () => render(next));
   };
-  editor.oninput = () => {
-    dirty = true;
-  };
+  editor.oninput = syncDirty;
+  editor.onchange = syncDirty;
   form.onsubmit = (event) => {
     event.preventDefault();
     if (!mutation.isLocked()) void submitMutation(form, save, "worker");
@@ -5442,7 +5486,10 @@ function projectControls(initialRepo) {
   return {
     form,
     guard: () =>
-      confirm.guardClose(() => dirty && !mutation.isLocked() && !form.closest("[hidden]")),
+      confirm.guardClose(
+        () => isDirty() && !mutation.isLocked() && !form.closest("[hidden]"),
+        (origin) => confirm.show({ origin, closeOnProceed: true, message: confirmMessage() }),
+      ),
     beforeTab: (run) =>
       leave(repoSelect, () => {
         render(active);
