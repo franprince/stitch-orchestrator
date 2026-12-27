@@ -5102,3 +5102,150 @@ test("StitchLoops.check preserves 429 rate limit when another concurrent query f
   expect((caught as Refused).status).toBe(429);
   expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
 });
+
+test("StitchLoops.check selects the 429 error with the longest retry deadline across concurrent queries", async () => {
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const goals = [{ name: ws + "/goals/g1", title: "Goal 1", updateTime: "2026-01-01T00:00:00Z" }];
+  const insights = [
+    {
+      name: ws + "/insights/i1",
+      title: "Insight 1",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-1",
+    },
+  ];
+  const assessment = {
+    name: ws + "/assessments/a1",
+    title: "Option 1",
+    insights: [ws + "/insights/i1"],
+    spec: { summary: "Summary 1" },
+    solutionSetInfo: { recommendedRank: 1 },
+    comparisonData: { axes: [{ risk: { level: "LOW" } }, { scope: { level: "SMALL" } }] },
+    updateTime: "2026-01-01T00:00:00Z",
+  };
+
+  for (const [firstSec, secondSec] of [
+    [30, 120],
+    [120, 30],
+  ] as const) {
+    const db = new Database(":memory:");
+    let failCheck = false;
+    let failed429 = 0;
+    const client = new StitchLoops(
+      "AQ.test",
+      () => "w",
+      () => false,
+      (async (url: string) => {
+        const path = new URL(url).pathname.slice("/v2alpha/".length);
+        if (path === ws) return Response.json(workspace);
+        if (path === ws + "/goals") return Response.json({ goals });
+        if (path === ws + "/insights") return Response.json({ insights });
+        if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
+        if (path === ws + "/assessments/a1") {
+          if (failCheck) {
+            failed429++;
+            return new Response("limited", {
+              status: 429,
+              headers: { "retry-after": String(firstSec) },
+            });
+          }
+          return Response.json(assessment);
+        }
+        if (path === ws + "/insights/i1") return Response.json(insights[0]);
+        if (path === ws + "/tasks") {
+          if (failCheck) {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            failed429++;
+            return new Response("limited", {
+              status: 429,
+              headers: { "retry-after": String(secondSec) },
+            });
+          }
+          return Response.json({ tasks: [] });
+        }
+        throw Error("Unexpected request: " + path);
+      }) as unknown as typeof fetch,
+    );
+    client.bindBackoff(db);
+
+    const board = await client.read(repo);
+    const item = board.solutions[0];
+
+    failCheck = true;
+    const before = Date.now();
+    let caught: unknown;
+    try {
+      await client.check(repo, board, item);
+    } catch (err) {
+      caught = err;
+    }
+    expect(failed429).toBe(2);
+    expect(caught).toBeInstanceOf(Refused);
+    expect((caught as Refused).status).toBe(429);
+    expect((caught as Refused).retryAfterMs).toBe(120_000);
+    expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 120_000);
+  }
+});
+
+test("Loops.verifyEach and Loops.verifyParallel select the 429 error with the longest retry deadline", async () => {
+  type VerificationHelpers = {
+    verifyEach<T>(
+      items: readonly T[],
+      current: () => boolean,
+      check: (item: T) => Promise<boolean>,
+    ): Promise<boolean>;
+    verifyParallel(checks: readonly Promise<boolean>[]): Promise<boolean>;
+  };
+
+  for (const [firstMs, secondMs] of [
+    [30_000, 120_000],
+    [120_000, 30_000],
+  ] as const) {
+    const now = Date.now();
+    const firstErr = new Refused("Stitch 429 first", 429, firstMs, now);
+    const secondErr = new Refused("Stitch 429 second", 429, secondMs, now + 15);
+    const expected = firstMs > secondMs ? firstErr : secondErr;
+
+    // Loops.verifyEach
+    const eachExample = automaticExample();
+    const eachVerifier = eachExample.loops as unknown as VerificationHelpers;
+    let caughtEach: unknown;
+    try {
+      await eachVerifier.verifyEach(
+        ["first", "second"],
+        () => true,
+        async (item) => {
+          if (item === "first") throw firstErr;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          throw secondErr;
+        },
+      );
+    } catch (err) {
+      caughtEach = err;
+    }
+    expect(caughtEach).toBe(expected);
+    expect(stitchBackoffUntil(eachExample.db, now)).toBeGreaterThanOrEqual(now + 120_000);
+
+    // Loops.verifyParallel
+    const parallelExample = automaticExample();
+    const parallelVerifier = parallelExample.loops as unknown as VerificationHelpers;
+    let caughtParallel: unknown;
+    try {
+      await parallelVerifier.verifyParallel([
+        Promise.reject(firstErr),
+        new Promise<boolean>((_resolve, reject) => {
+          setTimeout(() => reject(secondErr), 15);
+        }),
+      ]);
+    } catch (err) {
+      caughtParallel = err;
+    }
+    expect(caughtParallel).toBe(expected);
+    expect(stitchBackoffUntil(parallelExample.db, now)).toBeGreaterThanOrEqual(now + 120_000);
+  }
+});
