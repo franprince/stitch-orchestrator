@@ -579,14 +579,18 @@ jobs:
         seen_git_lists: set[int] = set()
         flow_nodes: list[tuple[ast.AST, ast.AST]] = []
         var_bindings: dict[tuple[ast.AST, str], ast.AST | None] = {}
+        binding_assign_count: dict[tuple[ast.AST, str], int] = {}
         binding_path: dict[tuple[ast.AST, str], tuple[tuple[int, int, bool], ...]] = {}
         node_path: dict[ast.AST, tuple[tuple[int, int, bool], ...]] = {}
         raw_alias_links: list[tuple[ast.AST, str, ast.AST, str]] = []
-        mutated_in_scope: list[tuple[ast.AST, str]] = []
-        append_mutations: list[
-            tuple[ast.AST, str, str, ast.AST | None, tuple[tuple[int, int, bool], ...], bool]
+        raw_unpack_assigns: list[
+            tuple[ast.AST, ast.Tuple | ast.List, ast.AST, tuple[tuple[int, int, bool], ...]]
         ] = []
-        container_mutations: list[tuple[ast.AST, str, ast.AST]] = []
+        mutated_targets: list[tuple[ast.AST, ast.AST]] = []
+        append_mutations: list[
+            tuple[ast.AST, ast.AST, str, ast.AST | None, tuple[tuple[int, int, bool], ...], bool]
+        ] = []
+        container_mutations: list[tuple[ast.AST, ast.AST, ast.AST]] = []
         next_block_id = 0
         APPEND_ONLY_CONTAINER_METHODS = {"append", "extend"}
         MUTATING_CONTAINER_METHODS = {
@@ -611,6 +615,7 @@ jobs:
             path: tuple[tuple[int, int, bool], ...] = (),
         ):
             key = (scope, name)
+            binding_assign_count[key] = binding_assign_count.get(key, 0) + 1
             if key not in var_bindings:
                 var_bindings[key] = value
                 binding_path[key] = path
@@ -693,10 +698,14 @@ jobs:
                     record_alias_links(next_scope, target, node.value)
                     if isinstance(target, ast.Name):
                         record_binding(next_scope, target.id, node.value, path)
-                    elif isinstance(target, ast.Subscript) and (root_name := root_subscript_name(target)) is not None:
-                        mutated_in_scope.append((next_scope, root_name))
-                        container_mutations.append((next_scope, root_name, node.value))
+                    elif isinstance(target, ast.Subscript) and root_subscript_name(target) is not None:
+                        mutated_targets.append((next_scope, target.value))
+                        container_mutations.append((next_scope, target.value, node.value))
                     else:
+                        if isinstance(target, (ast.Tuple, ast.List)) and not any(
+                            isinstance(elt, ast.Starred) for elt in target.elts
+                        ):
+                            raw_unpack_assigns.append((next_scope, target, node.value, path))
                         for name in target_names(target):
                             record_binding(next_scope, name, None, path)
                 if (
@@ -716,25 +725,28 @@ jobs:
                     record_alias_links(next_scope, node.target, node.value)
                 if isinstance(node.target, ast.Name):
                     record_binding(next_scope, node.target.id, node.value, path)
-                elif isinstance(node.target, ast.Subscript) and (root_name := root_subscript_name(node.target)) is not None:
-                    mutated_in_scope.append((next_scope, root_name))
+                elif isinstance(node.target, ast.Subscript) and root_subscript_name(node.target) is not None:
+                    mutated_targets.append((next_scope, node.target.value))
                     if node.value is not None:
-                        container_mutations.append((next_scope, root_name, node.value))
+                        container_mutations.append((next_scope, node.target.value, node.value))
             elif isinstance(node, ast.AugAssign):
                 if isinstance(node.target, ast.Name):
                     if isinstance(node.op, ast.Add):
-                        append_mutations.append((next_scope, node.target.id, "extend", node.value, path, True))
+                        append_mutations.append((next_scope, node.target, "extend", node.value, path, True))
                     else:
                         record_binding(next_scope, node.target.id, None, path)
-                        mutated_in_scope.append((next_scope, node.target.id))
-                    container_mutations.append((next_scope, node.target.id, node.value))
-                elif isinstance(node.target, ast.Subscript) and (root_name := root_subscript_name(node.target)) is not None:
-                    mutated_in_scope.append((next_scope, root_name))
-                    container_mutations.append((next_scope, root_name, node.value))
+                        mutated_targets.append((next_scope, node.target))
+                    container_mutations.append((next_scope, node.target, node.value))
+                elif isinstance(node.target, ast.Subscript) and root_subscript_name(node.target) is not None:
+                    if isinstance(node.op, ast.Add):
+                        append_mutations.append((next_scope, node.target, "extend", node.value, path, True))
+                    else:
+                        mutated_targets.append((next_scope, node.target.value))
+                    container_mutations.append((next_scope, node.target, node.value))
             elif isinstance(node, ast.Delete):
                 for target in node.targets:
-                    if isinstance(target, ast.Subscript) and (root_name := root_subscript_name(target)) is not None:
-                        mutated_in_scope.append((next_scope, root_name))
+                    if isinstance(target, ast.Subscript) and root_subscript_name(target) is not None:
+                        mutated_targets.append((next_scope, target.value))
                     elif isinstance(target, ast.Name):
                         record_binding(next_scope, target.id, None, path)
             elif isinstance(node, (ast.NamedExpr, ast.For, ast.AsyncFor, ast.comprehension, ast.Return)):
@@ -780,7 +792,7 @@ jobs:
                         else None
                     )
                     if mutated_name is not None and node.func.attr in MUTATING_CONTAINER_METHODS:
-                        if isinstance(node.func.value, ast.Name) and node.func.attr in APPEND_ONLY_CONTAINER_METHODS:
+                        if isinstance(node.func.value, (ast.Name, ast.Subscript)) and node.func.attr in APPEND_ONLY_CONTAINER_METHODS:
                             valid_single_arg = (
                                 len(node.args) == 1
                                 and not node.keywords
@@ -789,7 +801,7 @@ jobs:
                             append_mutations.append(
                                 (
                                     next_scope,
-                                    mutated_name,
+                                    node.func.value,
                                     node.func.attr,
                                     node.args[0] if valid_single_arg else None,
                                     path,
@@ -797,12 +809,12 @@ jobs:
                                 )
                             )
                         else:
-                            mutated_in_scope.append((next_scope, mutated_name))
+                            mutated_targets.append((next_scope, node.func.value))
                         if node.func.attr in TAINTING_CONTAINER_METHODS:
                             for arg in node.args:
-                                container_mutations.append((next_scope, mutated_name, arg))
+                                container_mutations.append((next_scope, node.func.value, arg))
                             for kw in node.keywords:
-                                container_mutations.append((next_scope, mutated_name, kw.value))
+                                container_mutations.append((next_scope, node.func.value, kw.value))
                     if isinstance(node.func.value, ast.Name):
                         git_elems = git_var_elements.get((next_scope, node.func.value.id))
                         if git_elems is not None and node.args:
@@ -839,12 +851,21 @@ jobs:
             return scope
 
         alias_neighbors: dict[tuple[ast.AST, str], set[tuple[ast.AST, str]]] = {}
+
+        def add_alias_link(key_a: tuple[ast.AST, str], key_b: tuple[ast.AST, str]) -> bool:
+            if key_a == key_b:
+                return False
+            neighbors_a = alias_neighbors.setdefault(key_a, set())
+            if key_b in neighbors_a:
+                return False
+            neighbors_a.add(key_b)
+            alias_neighbors.setdefault(key_b, set()).add(key_a)
+            return True
+
         for scope_a, name_a, scope_b, name_b in raw_alias_links:
             key_a = (resolve_binding_scope(name_a, scope_a), name_a)
             key_b = (resolve_binding_scope(name_b, scope_b), name_b)
-            if key_a != key_b:
-                alias_neighbors.setdefault(key_a, set()).add(key_b)
-                alias_neighbors.setdefault(key_b, set()).add(key_a)
+            add_alias_link(key_a, key_b)
 
         def alias_component(start: tuple[ast.AST, str]) -> set[tuple[ast.AST, str]]:
             seen_keys: set[tuple[ast.AST, str]] = {start}
@@ -857,13 +878,8 @@ jobs:
                         stack.append(nbr)
             return seen_keys
 
-        for m_scope, m_name in mutated_in_scope:
-            m_key = (resolve_binding_scope(m_name, m_scope), m_name)
-            for key in alias_component(m_key):
-                if key in var_bindings:
-                    var_bindings[key] = None
-
         append_only_keys: set[tuple[ast.AST, str]] = set()
+        inline_container_parent: dict[tuple[ast.AST, str], tuple[ast.AST, str]] = {}
         component_appends: dict[
             tuple[ast.AST, str],
             list[
@@ -1065,17 +1081,91 @@ jobs:
                 return None
             return None
 
-        for m_scope, m_name, m_kind, m_val, m_path, m_uncond in append_mutations:
-            m_key = (resolve_binding_scope(m_name, m_scope), m_name)
-            resolved, _, _, _ = resolve_static_expr_meta(ast.Name(id=m_name, ctx=ast.Load()), m_scope)
-            if isinstance(resolved, ast.List):
-                comp = alias_component(m_key)
+        def discover_derived_aliases():
+            alias_changed = True
+            while alias_changed:
+                alias_changed = False
+                for u_scope, u_target, u_value, u_path in raw_unpack_assigns:
+                    seq = resolve_sequence_elements(u_value, u_scope, u_path)
+                    if seq is not None and seq[1] and len(seq[0]) == len(u_target.elts):
+                        for t_elt, (v_elt, v_scope) in zip(u_target.elts, seq[0]):
+                            if isinstance(t_elt, ast.Name):
+                                t_key = (u_scope, t_elt.id)
+                                if (
+                                    binding_assign_count.get(t_key) == 1
+                                    and var_bindings.get(t_key) is None
+                                    and v_scope == u_scope
+                                ):
+                                    var_bindings[t_key] = v_elt
+                                    alias_changed = True
+                                _, _, _, v_key = resolve_static_expr_meta(v_elt, v_scope)
+                                if v_key is not None and add_alias_link(t_key, v_key):
+                                    alias_changed = True
+                for key, bound in list(var_bindings.items()):
+                    if bound is None:
+                        continue
+                    _, _, _, resolved_key = resolve_static_expr_meta(bound, key[0], {key})
+                    if resolved_key is not None:
+                        if add_alias_link(key, resolved_key):
+                            alias_changed = True
+                    elif (
+                        isinstance(bound, ast.Subscript)
+                        and not isinstance(bound.slice, ast.Slice)
+                        and (root := root_subscript_name(bound)) is not None
+                    ):
+                        inline_container_parent[key] = (resolve_binding_scope(root, key[0]), root)
+
+        def resolve_mutation_keys(target_expr: ast.AST, scope: ast.AST) -> set[tuple[ast.AST, str]]:
+            keys: set[tuple[ast.AST, str]] = set()
+            if isinstance(target_expr, ast.Name):
+                base_key = (resolve_binding_scope(target_expr.id, scope), target_expr.id)
+                keys.update(alias_component(base_key))
+                _, _, _, resolved_key = resolve_static_expr_meta(target_expr, scope)
+                if resolved_key is not None:
+                    keys.update(alias_component(resolved_key))
+            elif isinstance(target_expr, ast.Subscript):
+                _, _, _, resolved_key = resolve_static_expr_meta(target_expr, scope)
+                if resolved_key is not None:
+                    keys.update(alias_component(resolved_key))
+                elif (root := root_subscript_name(target_expr)) is not None:
+                    keys.update(alias_component((resolve_binding_scope(root, scope), root)))
+            return keys
+
+        def parent_keys_for_inline_aliases(keys: set[tuple[ast.AST, str]]) -> set[tuple[ast.AST, str]]:
+            parents: set[tuple[ast.AST, str]] = set()
+            for key in keys:
+                parent_key = inline_container_parent.get(key)
+                if parent_key is not None:
+                    parents.update(alias_component(parent_key))
+            return parents
+
+        discover_derived_aliases()
+
+        for m_scope, m_target in mutated_targets:
+            target_keys = resolve_mutation_keys(m_target, m_scope)
+            for key in target_keys | parent_keys_for_inline_aliases(target_keys):
+                if key in var_bindings:
+                    var_bindings[key] = None
+
+        for m_scope, m_target, m_kind, m_val, m_path, m_uncond in append_mutations:
+            resolved, _, _, resolved_key = resolve_static_expr_meta(m_target, m_scope)
+            target_keys = resolve_mutation_keys(m_target, m_scope)
+            if isinstance(resolved, ast.List) and resolved_key is not None:
+                if isinstance(m_target, ast.Name):
+                    m_key = (resolve_binding_scope(m_target.id, m_scope), m_target.id)
+                    add_alias_link(m_key, resolved_key)
+                else:
+                    m_key = resolved_key
+                comp = target_keys | alias_component(resolved_key)
                 append_only_keys.update(comp)
                 entry = (m_scope, m_key, m_kind, m_val, m_path, m_uncond)
                 for key in comp:
                     component_appends.setdefault(key, []).append(entry)
+                for parent_key in parent_keys_for_inline_aliases(comp):
+                    if parent_key in var_bindings:
+                        var_bindings[parent_key] = None
             else:
-                for key in alias_component(m_key):
+                for key in target_keys | parent_keys_for_inline_aliases(target_keys):
                     append_only_keys.discard(key)
                     component_appends.pop(key, None)
                     if key in var_bindings:
@@ -1220,10 +1310,10 @@ jobs:
             for (scope, name), elements in git_var_elements.items():
                 if is_tainted_git_cmd(elements, scope) and add_taint(scope, name):
                     changed = True
-            for m_scope, m_name, m_val in container_mutations:
+            for m_scope, m_target, m_val in container_mutations:
                 if is_develop_expr(m_val, m_scope):
-                    m_key = (resolve_binding_scope(m_name, m_scope), m_name)
-                    for target_scope, target_name in alias_component(m_key):
+                    target_keys = resolve_mutation_keys(m_target, m_scope)
+                    for target_scope, target_name in target_keys | parent_keys_for_inline_aliases(target_keys):
                         if add_taint(target_scope, target_name):
                             changed = True
                         if isinstance(target_scope, ast.ClassDef) and target_name not in tainted_attrs:
@@ -1790,6 +1880,97 @@ jobs:
             '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-1], rev_b])\n'
         )
         self.assertEqual(self._remote_or_credential_leaks(subsequent_aliased_append_develop_rejects_negative_idx), expected_diff_violations)
+
+    def test_container_extracted_alias_mutation_propagates_to_resolved_list(self):
+        expected_diff_violations = ["git-develop-ref-dependency", "git-history-freeze:diff"]
+
+        extracted_alias_append_rejects_last = (
+            "import subprocess\n"
+            "def compare_extracted_alias_last(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    groups = [branches]\n"
+            "    alias = groups[0]\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(extracted_alias_append_rejects_last), expected_diff_violations)
+
+        extracted_alias_append_allows_main = (
+            "import subprocess\n"
+            "def compare_extracted_alias_main(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    groups = [branches]\n"
+            "    alias = groups[0]\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", alias[0], rev_b])\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", groups[0][0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(extracted_alias_append_allows_main), [])
+
+        extracted_alias_augassign_rejects_last = (
+            "import subprocess\n"
+            "def compare_extracted_alias_augassign_last(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    groups = [branches]\n"
+            "    alias = groups[0]\n"
+            '    alias += ["develop"]\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(extracted_alias_augassign_rejects_last), expected_diff_violations)
+
+        extracted_alias_replace_rejects_first = (
+            "import subprocess\n"
+            "def compare_extracted_alias_replace_first(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    groups = [branches]\n"
+            "    alias = groups[0]\n"
+            '    alias[0] = "develop"\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(extracted_alias_replace_rejects_first), expected_diff_violations)
+
+        unpacked_alias_append_rejects_last = (
+            "import subprocess\n"
+            "def compare_unpacked_alias_last(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    groups = [branches]\n"
+            "    (alias,) = groups\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(unpacked_alias_append_rejects_last), expected_diff_violations)
+
+        unpacked_alias_append_allows_main = (
+            "import subprocess\n"
+            "def compare_unpacked_alias_main(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    groups = [branches]\n"
+            "    (alias,) = groups\n"
+            '    alias.append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(unpacked_alias_append_allows_main), [])
+
+        direct_subscript_append_rejects_last = (
+            "import subprocess\n"
+            "def compare_direct_subscript_last(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    groups = [branches]\n"
+            '    groups[0].append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[-1], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(direct_subscript_append_rejects_last), expected_diff_violations)
+
+        direct_subscript_append_allows_main = (
+            "import subprocess\n"
+            "def compare_direct_subscript_main(tmp_repo, rev_b):\n"
+            '    branches = ["main"]\n'
+            "    groups = [branches]\n"
+            '    groups[0].append("develop")\n'
+            '    subprocess.run(["git", "-C", str(tmp_repo), "diff", "--name-only", branches[0], rev_b])\n'
+        )
+        self.assertEqual(self._remote_or_credential_leaks(direct_subscript_append_allows_main), [])
 
     def test_private_requires_fork_flag_and_rejects_forks(self):
         repo = self.merge.repo
