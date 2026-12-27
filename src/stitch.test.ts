@@ -907,7 +907,7 @@ test("feedback verifies the imported branch again after scanning and before clai
   }
 });
 
-test("sweepFeedback deduplicates post-scan writability checks across multiple batches per repo", async () => {
+test("sweepFeedback verifies writability before each delivered batch when writable", async () => {
   const db = makeDb();
   for (let i = 1; i <= 5; i++) {
     insertBatch(db, makeBatch(`multi-${i}`, 100 + i, [i]));
@@ -938,7 +938,7 @@ test("sweepFeedback deduplicates post-scan writability checks across multiple ba
     now: 5000,
   });
 
-  expect(checks).toBe(2);
+  expect(checks).toBe(6);
   expect(posts).toBe(5);
   expect(db.query("SELECT id FROM feedback WHERE state = 'sent'").all()).toHaveLength(5);
 });
@@ -1011,7 +1011,7 @@ test("sweepFeedback post-scan false or 429 skips all batches for that repo witho
   }
 });
 
-test("sweepFeedback still enforces per-batch stopped, workspace, and backoff guards between cached batches", async () => {
+test("sweepFeedback still enforces per-batch stopped, workspace, and backoff guards between batches", async () => {
   for (const guard of ["stopped", "workspace", "backoff"] as const) {
     const db = makeDb();
     insertBatch(db, makeBatch("g-1", 11, [1]));
@@ -1062,4 +1062,44 @@ test("sweepFeedback still enforces per-batch stopped, workspace, and backoff gua
       { id: "g-2", state: "sent" },
     ]);
   }
+});
+
+test("sweepFeedback skips remaining batches when the imported branch changes after the first delivery", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("branch-1", 301, [1]));
+  insertBatch(db, makeBatch("branch-2", 302, [2]));
+  insertBatch(db, makeBatch("branch-3", 303, [3]));
+  let checks = 0;
+  let posts = 0;
+  let importedBranch = "develop";
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      posts++;
+      importedBranch = "main";
+      return Response.json({});
+    }
+    return Response.json({
+      tasks: [1, 2, 3].map((i) => ({
+        name: `task-${i}`,
+        artifacts: [
+          { pullRequest: { url: `https://github.com/franprince/nihongo-renshuu/pull/${i}` } },
+        ],
+      })),
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws-branch", "tok", {
+    request,
+    verifyWritable: async () => {
+      checks++;
+      return importedBranch === "develop";
+    },
+    now: 8000,
+  });
+
+  expect(posts).toBe(1);
+  expect(checks).toBe(3);
+  expect(db.query("SELECT id, state FROM feedback").all()).toEqual([
+    { id: "branch-3", state: "sent" },
+  ]);
 });

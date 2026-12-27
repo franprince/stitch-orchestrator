@@ -462,7 +462,7 @@ export async function sweepFeedback(
       console.warn("Stitch feedback", ws, e instanceof Error ? e.message : "unknown");
       incomplete = true;
     }
-    const postChecked = new Map<string, boolean>();
+    const unwritable = new Set<string>();
     for (const pb of writableGroup) {
       if (stitchBackoffUntil(db, clock())) return;
       if (incomplete && pb.missing.size) continue;
@@ -474,13 +474,12 @@ export async function sweepFeedback(
         continue;
       }
       // The imported branch can change without changing the workspace ID.
-      let isWritable = postChecked.get(b.repo);
-      if (isWritable === undefined) {
-        isWritable = await writable(b, ws);
-        postChecked.set(b.repo, isWritable);
+      if (unwritable.has(b.repo)) continue;
+      if (!(await writable(b, ws))) {
+        unwritable.add(b.repo);
         if (stitchBackoffUntil(db, clock())) return;
+        continue;
       }
-      if (!isWritable) continue;
       try {
         await deliverContext(
           db,
