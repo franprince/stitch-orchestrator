@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { AstraScope } from "./astra-scope";
 import { inspectSource } from "./candidate";
 import { claimCodex, completeCodex } from "./codex-queue";
+import { sensitivePatch } from "./eligibility";
 import { type API, GitHubError, selectionAPI } from "./github";
 import {
   type Board,
@@ -17,7 +18,9 @@ import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
 import { fingerprint, LoopEffects, routineActivity } from "./loop-effects";
-import { routineReview } from "./loop-routine";
+import { LoopReview } from "./loop-review";
+import { confirmRoutine, routineReview, triggerRoutine } from "./loop-routine";
+import { selectWithRoutine } from "./loop-selection";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
@@ -2482,6 +2485,130 @@ test("context invalidation between insight validation and resumption suppresses 
   }
 });
 
+test("selectWithRoutine and triggerRoutine screen sensitive payloads inline before firing", async () => {
+  const { db } = new Queue();
+  const effects = new LoopEffects(db);
+  const syntheticSensitive = ["Bearer", "x".repeat(24)].join(" ");
+  expect(sensitivePatch(syntheticSensitive)).toBeTrue();
+  let calls = 0;
+  const request = (async () => {
+    calls++;
+    return new Response(JSON.stringify({ claude_code_session_id: "cse_should_not_fire" }));
+  }) as unknown as typeof fetch;
+  const env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_select",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
+  };
+  await selectWithRoutine(
+    effects,
+    repo,
+    {
+      key: "sel-key",
+      routine: { revision: "rev-sensitive", poll: false },
+      input: JSON.stringify({ note: syntheticSensitive }),
+      count: 1,
+    },
+    {
+      env,
+      request,
+      client: () => (async () => ({ commit: { sha: base } })) as API,
+    },
+    () => true,
+  );
+  expect(calls).toBe(0);
+  expect(effects.receipt(repo, "routine-selection", "sel-key", "rev-sensitive")).toBeNull();
+
+  const blocked = await triggerRoutine(effects, {
+    key: { repo, kind: "routine-review", subject: repo + "/99", revision: "rev-blocked" },
+    config: { id: "trig_select", token: "tok" },
+    request,
+    payload: { mode: "loop-review", context: { title: syntheticSensitive } },
+  });
+  expect(blocked.fired).toBeFalse();
+  expect(blocked.receipt.state).toBe("unknown");
+  expect(calls).toBe(0);
+});
+
+test("triggerRoutine and confirmRoutine persist trigger metadata and merge receipt updates", async () => {
+  const { db } = new Queue();
+  const effects = new LoopEffects(db);
+  const key = { repo, kind: "routine-selection", subject: "sel-ok", revision: "rev-ok" };
+  let sentBody = "";
+  const request = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sentBody = String(init?.body ?? "");
+    return new Response(JSON.stringify({ claude_code_session_id: "cse_ok" }));
+  }) as unknown as typeof fetch;
+
+  const { receipt, fired } = await triggerRoutine(effects, {
+    key,
+    config: { id: "trig_ok", token: "tok" },
+    request,
+    branchPrefix: "claude/select-",
+    payload: { mode: "loop-select", base_sha: base },
+    meta: { parent: base },
+  });
+  expect(fired).toBeTrue();
+  expect(receipt.state).toBe("sent");
+  const parsedBody = JSON.parse(JSON.parse(sentBody).text);
+  expect(parsedBody.branch.startsWith("claude/select-")).toBeTrue();
+  expect(parsedBody.base).toBe("develop");
+  expect(parsedBody.base_sha).toBe(base);
+
+  const prior = receipt.result ?? "";
+  expect(confirmRoutine(effects, key, prior, { decision: { action: "defer" } })).toBeTrue();
+  expect(confirmRoutine(effects, key, prior, { decision: { action: "start" } })).toBeFalse();
+  const updated = JSON.parse(effects.receipt(repo, key.kind, key.subject, key.revision)!.result!);
+  expect(updated.session).toBe("cse_ok");
+  expect(updated.parent).toBe(base);
+  expect(updated.decision).toEqual({ action: "defer" });
+});
+
+test("concurrent polls of an expired Claude review transfer once and respect late responses", async () => {
+  for (const mode of ["absent", "late"] as const) {
+    const s = reviewFixture();
+    await s.loops.tick();
+    s.db.run(
+      "update loop_effects set created=created-3700000,result=json_set(result,'$.started',json_extract(result,'$.started')-3700000) where kind='routine-review'",
+    );
+    if (mode === "absent")
+      s.cycle.client =
+        () =>
+        async (path, ...args) =>
+          path.startsWith("git/matching-refs/") ? [] : s.api(path, ...args);
+    if (mode === "late") s.sign("verified");
+    setPolicy(new ReviewControls(s.db), "codex");
+    await Promise.all([s.boot().tick(), s.boot().tick()]);
+    const take = () => claimCodex(s.db, s.cycle.env!, () => s.api);
+    if (mode === "absent") {
+      expect(
+        s.db
+          .query(
+            "select count(*) n from loop_effects where kind='routine-review' and state='retry'",
+          )
+          .get(),
+      ).toEqual({ n: 1 });
+      const job = await take();
+      expect(job?.purpose).toBe("review");
+      expect(await take()).toBeNull();
+      await s.boot().tick();
+      expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+      await s.boot().tick();
+      expect(
+        s.db
+          .query("select count(*) n from loop_effects where kind='routine-review' and state='sent'")
+          .get(),
+      ).toEqual({ n: 2 });
+    } else {
+      expect(await take()).toBeNull();
+      expect(
+        s.db.query("select count(*) n from loop_effects where kind='routine-review'").get(),
+      ).toEqual({ n: 1 });
+    }
+    expect(s.pr.merged).toBeTrue();
+    expect(s.events.filter((x) => x.includes("/fire"))).toHaveLength(1);
+  }
+});
+
 test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified reads, and skips duplicate verified on repair", async () => {
   const s = fixture();
   s.task.insights = ["i1", "i2", "i3"];
@@ -3623,6 +3750,202 @@ test("a confirmed terminal repair response without a commit gets one clarificati
   }
 });
 
+test("aborting signal during an in-flight routineReview fire preserves the receipt, avoids duplicate fires, and counts hourly quota", async () => {
+  const s = reviewFixture();
+  const effects = new LoopEffects(s.db);
+  const now = Date.now();
+  for (let i = 0; i < 29; i++) {
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      `prior-review-${i}`,
+      repo,
+      "routine-review",
+      `${repo}/10${i}`,
+      now - 1000,
+      JSON.stringify({
+        id: `p${i}`,
+        session: `cse_p${i}`,
+        started: now - 1000,
+        vote: { verdict: "approve", path: "", reason: "OK." },
+      }),
+    ]);
+  }
+  expect(effects.routineDelay(repo, `${repo}/999`, now, true)).toBeUndefined();
+
+  let calls = 0;
+  let seenSignal: AbortSignal | undefined;
+  let startedFire!: () => void;
+  const fireInFlight = new Promise<void>((resolve) => {
+    startedFire = resolve;
+  });
+  let finishFire!: (response: Response) => void;
+  const request = ((_url: string, init?: RequestInit) => {
+    calls++;
+    seenSignal = init?.signal ?? undefined;
+    startedFire();
+    return new Promise<Response>((resolve, reject) => {
+      finishFire = resolve;
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const controller = new AbortController();
+  const params = {
+    purpose: "review" as const,
+    repo,
+    item: { pr: 8, head_sha: head, paths: ["src/calc.ts"] },
+    base,
+    evidence: "e-abort-in-flight",
+  };
+  const api: typeof s.api = async (path, init) => {
+    if (path.startsWith("git/matching-refs/heads/claude/review-")) return [];
+    return s.api(path, init);
+  };
+  const first = routineReview(effects, api, s.cycle.env!, request, {
+    ...params,
+    signal: controller.signal,
+  });
+  await fireInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  controller.abort();
+  expect(seenSignal?.aborted).toBeFalse();
+
+  finishFire(Response.json({ claude_code_session_id: "cse_review-1" }));
+  const firstResult = await first;
+  expect(firstResult.pending).toBeTrue();
+  expect(calls).toBe(1);
+
+  const saved = effects.receipt(
+    repo,
+    "routine-review",
+    `${repo}/8`,
+    fingerprint("review", base, head, "e-abort-in-flight"),
+  );
+  expect(saved?.state).toBe("sent");
+  expect(JSON.parse(saved?.result ?? "{}")).toMatchObject({ session: "cse_review-1" });
+
+  // Hourly quota counts the preserved routine trigger (29 prior + 1 = 30 local limit).
+  expect(effects.routineDelay(repo, `${repo}/999`, Date.now(), true)).toMatchObject({
+    limited: true,
+  });
+
+  // A subsequent review pass reuses the saved receipt without firing a duplicate session.
+  const second = await routineReview(effects, api, s.cycle.env!, request, params);
+  expect(second.pending).toBeTrue();
+  expect(calls).toBe(1);
+});
+
+test("aborting signal during an in-flight routineReview fire that fails with an independent AbortError preserves the unknown receipt and quota without refiring", async () => {
+  const s = reviewFixture();
+  const effects = new LoopEffects(s.db);
+  const now = Date.now();
+  for (let i = 0; i < 29; i++) {
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      `prior-review-err-${i}`,
+      repo,
+      "routine-review",
+      `${repo}/20${i}`,
+      now - 1000,
+      JSON.stringify({
+        id: `pe${i}`,
+        session: `cse_pe${i}`,
+        started: now - 1000,
+        vote: { verdict: "approve", path: "", reason: "OK." },
+      }),
+    ]);
+  }
+  expect(effects.routineDelay(repo, `${repo}/999`, now, true)).toBeUndefined();
+
+  let calls = 0;
+  let seenSignal: AbortSignal | undefined;
+  let startedFire!: () => void;
+  const fireInFlight = new Promise<void>((resolve) => {
+    startedFire = resolve;
+  });
+  let failFire!: (error: unknown) => void;
+  const request = ((_url: string, init?: RequestInit) => {
+    calls++;
+    seenSignal = init?.signal ?? undefined;
+    startedFire();
+    return new Promise<Response>((_resolve, reject) => {
+      failFire = reject;
+    });
+  }) as unknown as typeof fetch;
+
+  const controller = new AbortController();
+  const params = {
+    purpose: "review" as const,
+    repo,
+    item: { pr: 8, head_sha: head, paths: ["src/calc.ts"] },
+    base,
+    evidence: "e-abort-independent-error",
+  };
+  const api: typeof s.api = async (path, init) => {
+    if (path.startsWith("git/matching-refs/heads/claude/review-")) return [];
+    return s.api(path, init);
+  };
+
+  // Pre-send cancellation still aborts cleanly without claiming a receipt or firing.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const skipped = await routineReview(effects, api, s.cycle.env!, request, {
+    ...params,
+    evidence: "e-pre-send-abort",
+    signal: preAborted.signal,
+  });
+  expect(skipped.note).toBe("Revisión interrumpida. Se volverá a intentar.");
+  expect(calls).toBe(0);
+  expect(
+    effects.receipt(
+      repo,
+      "routine-review",
+      `${repo}/8`,
+      fingerprint("review", base, head, "e-pre-send-abort"),
+    ),
+  ).toBeNull();
+
+  // Once the routine POST is in flight, cycle cancellation + an independent AbortError
+  // must keep the unknown receipt and hourly quota instead of rolling back.
+  const first = routineReview(effects, api, s.cycle.env!, request, {
+    ...params,
+    signal: controller.signal,
+  });
+  await fireInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  controller.abort();
+  expect(seenSignal?.aborted).toBeFalse();
+  failFire(new DOMException("Transport aborted", "AbortError"));
+
+  const firstResult = await first;
+  expect(firstResult.note).toBe("Envío a Claude sin confirmar. No se repetirá.");
+  expect(calls).toBe(1);
+
+  const saved = effects.receipt(
+    repo,
+    "routine-review",
+    `${repo}/8`,
+    fingerprint("review", base, head, "e-abort-independent-error"),
+  );
+  expect(saved?.state).toBe("unknown");
+
+  // Hourly quota counts the preserved unknown receipt (29 prior + 1 = 30 local limit).
+  expect(effects.routineDelay(repo, `${repo}/999`, Date.now(), true)).toMatchObject({
+    limited: true,
+  });
+
+  // A subsequent review pass must preserve the uncertain receipt and not fire again.
+  const second = await routineReview(effects, api, s.cycle.env!, request, params);
+  expect(second.note).toBe("Envío a Claude sin confirmar. No se repetirá.");
+  expect(calls).toBe(1);
+});
+
 test("the subscription wait survives restart and new evidence without replaying a trigger", async () => {
   const s = reviewFixture();
   const accepted = s.cycle.request;
@@ -3882,4 +4205,230 @@ test("Codex handles tasks without PRs without direct model calls", async () => {
   expect(await s.take()).toBeNull();
   expect(s.events).toEqual([]);
   expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("LoopReview.inspect holds revisit when any disapproval condition holds, before wait/complete", async () => {
+  for (const mode of ["repair", "wait", "blocked", "repairOnly", "missingRegression"] as const) {
+    const s = reviewFixture(mode === "repair" || mode === "wait" ? mode : "approve");
+    const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+    const created = 100;
+    const requestKey = fingerprint(8, head);
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      fingerprint(repo, "routine-review", repo + "/8", "prior-approval"),
+      repo,
+      "routine-review",
+      repo + "/8",
+      created,
+      JSON.stringify({ pr: 8, sha: head, vote: { verdict: "approve", path: "", reason: "OK" } }),
+    ]);
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',NULL)", [
+      fingerprint(repo, "fix", "w/t", requestKey),
+      repo,
+      "fix",
+      "w/t",
+      created,
+    ]);
+    s.task.updated = created + 1;
+    const row = JSON.parse(
+      s.db
+        .query<{ data: string }, [string, number]>(
+          "SELECT data FROM metrics WHERE repo=? AND num=?",
+        )
+        .get(repo, 8)!.data,
+    );
+    const options = {
+      claimRefresh: () => true,
+      recovery: mode === "repairOnly" ? "Corregí el intento anterior." : undefined,
+      priorRegression:
+        mode === "missingRegression"
+          ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba." }
+          : undefined,
+    };
+    const first = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      mode === "blocked",
+      () => true,
+      async () => true,
+      options,
+    );
+    expect(first.action).toBe("hold");
+    s.sign("verified");
+    const result = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      mode === "blocked",
+      () => true,
+      async () => true,
+      options,
+    );
+    expect(result).toEqual({
+      action: "hold",
+      note: "Corrección solicitada. Esperando otro commit.",
+    });
+  }
+});
+
+test("LoopReview.inspect preserves wait/complete ordering before admissionOnly disapproval guard", async () => {
+  for (const mode of [
+    "wait",
+    "complete",
+    "repair",
+    "blocked",
+    "repairOnly",
+    "missingRegression",
+  ] as const) {
+    const s = fixture();
+    s.control.verdict =
+      mode === "wait" || mode === "complete" || mode === "repair" ? mode : "approve";
+    const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+    const row = JSON.parse(
+      s.db
+        .query<{ data: string }, [string, number]>(
+          "SELECT data FROM metrics WHERE repo=? AND num=?",
+        )
+        .get(repo, 8)!.data,
+    );
+    const result = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      mode === "blocked",
+      () => true,
+      async () => true,
+      {
+        claimRefresh: () => true,
+        admissionOnly: {},
+        recovery: mode === "repairOnly" ? "Corregí el intento anterior." : undefined,
+        priorRegression:
+          mode === "missingRegression"
+            ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba." }
+            : undefined,
+      },
+    );
+    expect(result).toEqual({
+      action: "hold",
+      note:
+        mode === "wait" || mode === "complete"
+          ? "Comprobar el resultado."
+          : "El lote en cola requiere una revisión aprobada del cambio actual.",
+    });
+  }
+});
+
+test("LoopReview.inspect returns verified repair results and falls back to stale across all three repair paths", async () => {
+  for (const branch of [
+    "missingRegressionWithPath",
+    "missingRegressionWithoutPath",
+    "reviewRepair",
+    "failedCI",
+  ] as const) {
+    for (const staleCheck of [false, true]) {
+      const s = fixture();
+      s.control.verdict = branch === "reviewRepair" ? "repair" : "approve";
+      if (branch === "failedCI") {
+        s.control.ci = true;
+        const origApi = s.api;
+        s.cycle.client = () => async (path, method, data) => {
+          if (path.startsWith("actions/runs/10/jobs"))
+            return {
+              total_count: 1,
+              jobs: [
+                {
+                  run_id: 10,
+                  head_sha: head,
+                  status: "completed",
+                  conclusion: "failure",
+                  name: "Verify",
+                },
+              ],
+            };
+          if (path.startsWith("actions/runs?"))
+            return {
+              total_count: 1,
+              workflow_runs: [
+                {
+                  id: 10,
+                  path: ".github/workflows/verify.yml",
+                  status: "completed",
+                  conclusion: "failure",
+                  head_sha: head,
+                  head_branch: "stitch/test",
+                  event: "pull_request",
+                  head_repository: { full_name: "franprince/" + repo },
+                  pull_requests: [
+                    { number: 8, base: { ref: "develop", sha: base }, head: { sha: head } },
+                  ],
+                },
+              ],
+            };
+          return origApi(path, method, data);
+        };
+      }
+      const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+      const row = JSON.parse(
+        s.db
+          .query<{ data: string }, [string, number]>(
+            "SELECT data FROM metrics WHERE repo=? AND num=?",
+          )
+          .get(repo, 8)!.data,
+      );
+      let verifyCalls = 0;
+      const result = await review.inspect(
+        repo,
+        s.board,
+        s.task,
+        row,
+        false,
+        () => true,
+        async () => {
+          verifyCalls++;
+          return !staleCheck || verifyCalls === 1;
+        },
+        {
+          claimRefresh: () => true,
+          priorRegression:
+            branch === "missingRegressionWithPath"
+              ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba.", path: "src/calc.ts" }
+              : branch === "missingRegressionWithoutPath"
+                ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba." }
+                : undefined,
+        },
+      );
+      if (staleCheck) {
+        expect(result).toEqual({
+          action: "hold",
+          note: "Revalidando tarea, revisión y commits.",
+        });
+      } else {
+        expect(result).toMatchObject({
+          action: "repair",
+          revision: fingerprint(8, head, base),
+          verified: true,
+        });
+        if (branch === "missingRegressionWithPath") {
+          expect(Object.hasOwn(result, "path")).toBeTrue();
+          expect(result.path).toBe("src/calc.ts");
+          expect(result.regression?.reminded).toBeTrue();
+        } else if (branch === "missingRegressionWithoutPath") {
+          expect(Object.hasOwn(result, "path")).toBeTrue();
+          expect(result.path).toBeUndefined();
+          expect(result.regression?.reminded).toBeTrue();
+        } else if (branch === "reviewRepair") {
+          expect(Object.hasOwn(result, "path")).toBeTrue();
+          expect(result.path).toBeUndefined();
+          expect(result.regression).toBeDefined();
+        } else {
+          expect(Object.hasOwn(result, "path")).toBeFalse();
+          expect(result.path).toBeUndefined();
+          expect(result.regression).toBeDefined();
+        }
+      }
+    }
+  }
 });

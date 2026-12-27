@@ -9,6 +9,7 @@ type AnthropicMessageParams = {
   input: string;
   maxOutputTokens: number;
   schema: Record<string, unknown>;
+  signal?: AbortSignal;
 };
 
 type AnthropicMessageResult = {
@@ -24,7 +25,11 @@ export async function createAnthropicMessage({
   input,
   maxOutputTokens,
   schema,
+  signal,
 }: AnthropicMessageParams): Promise<AnthropicMessageResult> {
+  // Cooperative preemption aborts the client wait; if the request already reached
+  // Anthropic, remote token billing may still occur and remains bounded by LoopBudget.
+  const timeout = AbortSignal.timeout(180_000);
   const res = await request("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
@@ -33,7 +38,7 @@ export async function createAnthropicMessage({
       "Content-Type": "application/json",
     },
     redirect: "error",
-    signal: AbortSignal.timeout(180_000),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     body: JSON.stringify({
       model,
       system: instructions,

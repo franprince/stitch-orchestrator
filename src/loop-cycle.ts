@@ -56,6 +56,7 @@ type Context = {
   rows: Row[];
   history: Batch[];
   current: () => boolean;
+  signal?: AbortSignal;
 };
 
 const unknown = "Envío sin confirmar. Esperando a Stitch.";
@@ -172,7 +173,7 @@ export class LoopCycle {
   }
 
   async advance(ctx: Context) {
-    const { board, repo, current, tasks, history } = ctx;
+    const { board, repo, current, tasks, history, signal } = ctx;
     const rows = new Map(classify(ctx.rows, history).map((r) => [r.num, r]));
     const reserved = reservations(history, repo);
     const active = new Set(board.activeInsights?.map((i) => i.id));
@@ -578,9 +579,16 @@ export class LoopCycle {
               : queuedRecovery || stranded
                 ? {}
                 : undefined,
+            signal,
           },
         );
-        if (!eligible()) return;
+        if (!eligible()) {
+          if (signal?.aborted) {
+            if (lastVisit === undefined) this.recent.delete(visit);
+            else this.recent.set(visit, lastVisit);
+          }
+          return;
+        }
         if (result.action === "merged" || (result.action === "handoff" && pending.has(t.id)))
           refreshAvailable = false;
         const reviewKey = repo + "/" + t.id;
@@ -685,6 +693,11 @@ export class LoopCycle {
           waiting(t, await this.retire(ctx, t, verified));
         } else waiting(t, result.note);
       } catch {
+        if (signal?.aborted) {
+          if (lastVisit === undefined) this.recent.delete(visit);
+          else this.recent.set(visit, lastVisit);
+          return;
+        }
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
       }
     }
@@ -754,6 +767,7 @@ export class LoopCycle {
           toRegenerate.push(g);
         }
       } catch {
+        if (signal?.aborted) return;
         g.progress = goalError;
         g.progressTone = "error";
       }
@@ -775,6 +789,7 @@ export class LoopCycle {
             goal.progress = note;
             goal.progressTone = note === refused ? "error" : "info";
           } catch {
+            if (signal?.aborted) return;
             goal.progress = goalError;
             goal.progressTone = "error";
           }
@@ -1031,6 +1046,7 @@ export class LoopCycle {
           }
           return { goal: g, subject, generation, evidence, streak, attempts };
         } catch {
+          if (ctx.signal?.aborted) return undefined;
           g.progress = goalError;
           g.progressTone = "error";
           return undefined;
@@ -1053,6 +1069,7 @@ export class LoopCycle {
     try {
       next = await this.api.read(repo);
     } catch {
+      if (ctx.signal?.aborted) return;
       for (const c of candidates) {
         c.goal.progress = goalError;
         c.goal.progressTone = "error";
@@ -1123,6 +1140,7 @@ export class LoopCycle {
           g.progress = deliveryNote(receipt.state, "Nuevo análisis solicitado.");
           g.progressTone = receipt.state === "refused" ? "error" : "info";
         } catch {
+          if (ctx.signal?.aborted) return;
           g.progress = goalError;
           g.progressTone = "error";
         }

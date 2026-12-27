@@ -290,7 +290,7 @@ export function computeProcessingCounts(
   for (const b of batches) byBatch.set(b.id, b);
 
   for (const r of rows) {
-    if (r.integrated || isExcludedDiscardedClosedPR(r, byBatch)) continue;
+    if (r.integrated || r.integration || isExcludedDiscardedClosedPR(r, byBatch)) continue;
     const targets = [result[""], result[r.repo]].filter(Boolean);
     const status = r.processing?.status;
     for (const bucket of targets) {
@@ -486,6 +486,7 @@ export function queryPRs(
 
   const filtered = rows.filter((r) => {
     if (repo && r.repo !== repo) return false;
+    if (state !== "integration" && r.integration) return false;
     if (eligibility) {
       if (
         !r.eligibility ||
