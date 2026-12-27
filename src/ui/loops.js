@@ -39,16 +39,18 @@ function createLoopPanel() {
     const [label, color] = scopeInfo(value);
     return span("badge " + color + " loop-scope", label);
   };
+  function stitchExternalLink(href, className, label) {
+    if (!href) return null;
+    const a = externalLink(href, label, icon("external"));
+    a.className = className;
+    return a;
+  }
   function stitchGoalUrl(repo, goalId) {
     if (!goalId) return "";
     return "https://stitch.google.com/loop/" + githubPath(repo) + "/loops/" + goalId;
   }
   function stitchGoalLink(repo, goalId, className, label) {
-    const href = stitchGoalUrl(repo, goalId);
-    if (!href) return null;
-    const a = externalLink(href, label, icon("external"));
-    a.className = className;
-    return a;
+    return stitchExternalLink(stitchGoalUrl(repo, goalId), className, label);
   }
   function goalHealthInfo(health) {
     if (typeof health !== "number") return null;
@@ -98,11 +100,7 @@ function createLoopPanel() {
     return stitchGoalUrl(repo, goalId) + "/insights/" + insightId;
   }
   function stitchInsightLink(repo, goalId, insightId, className, label) {
-    const href = stitchInsightUrl(repo, goalId, insightId);
-    if (!href) return null;
-    const a = externalLink(href, label, icon("external"));
-    a.className = className;
-    return a;
+    return stitchExternalLink(stitchInsightUrl(repo, goalId, insightId), className, label);
   }
   const verdicts = {
     suggest: ["Sugerida", "green", "check"],
@@ -120,6 +118,21 @@ function createLoopPanel() {
   };
   const adviceOrder = (pA, a, pB, b) =>
     error ? 0 : order.indexOf(adviceVerdict(pA, a)) - order.indexOf(adviceVerdict(pB, b));
+  async function postLoopMutation(body, { onStale, onSuccess }) {
+    const r = await postForm("/dashboard/loops", body, {
+      timeoutMs: 15000,
+      staleStatuses: [400, 409],
+    });
+    if (r.reloaded) return;
+    boardEtag = null;
+    if (r.stale) {
+      onStale?.();
+      return;
+    }
+    board = r.data.board;
+    onSuccess?.(r.data);
+    if (location.hash === "#loops") display();
+  }
   async function retryConsultation(p, s, btn) {
     if (saving || !board) return;
     saving = true;
@@ -141,24 +154,18 @@ function createLoopPanel() {
         pick: s.key,
         confirm: "retry:" + s.key,
       });
-      const r = await postForm("/dashboard/loops", body, {
-        timeoutMs: 15000,
-        staleStatuses: [400, 409],
+      await postLoopMutation(body, {
+        onStale() {
+          needsRefresh = true;
+          loopNotice(
+            "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
+            true,
+          );
+        },
+        onSuccess() {
+          loopNotice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
+        },
       });
-      if (r.reloaded) return;
-      if (r.stale) {
-        boardEtag = null;
-        needsRefresh = true;
-        loopNotice(
-          "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
-          true,
-        );
-      } else {
-        boardEtag = null;
-        board = r.data.board;
-        loopNotice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
-        if (location.hash === "#loops") display();
-      }
     } catch {
       restoreButton();
       loopNotice(
@@ -992,36 +999,29 @@ function createLoopPanel() {
         }
         setState("submitting");
         send.textContent = "Enviando…";
-        const r = await postForm("/dashboard/loops", body, {
-          timeoutMs: 15000,
-          staleStatuses: [400, 409],
+        await postLoopMutation(body, {
+          onStale() {
+            enterStaleRecovery();
+            if (!isCurrent()) loopNotice(feedback.textContent, true);
+          },
+          onSuccess(result) {
+            picks.clear();
+            if (isCurrent()) $("detail").close();
+            if (action === "start") {
+              tab = 1;
+              page = 0;
+            }
+            loopNotice(
+              {
+                queued: "Solicitud en cola. Se validará de nuevo antes de enviarla a Stitch.",
+                saved: "Configuración de Loops guardada.",
+                cancelled: "Se quitó la tarea de la cola local.",
+                archived: "Tareas archivadas. Podés restaurarlas desde el historial.",
+                restored: "Tareas restauradas en el historial.",
+              }[result.result],
+            );
+          },
         });
-        if (r.reloaded) return;
-        if (r.stale) {
-          boardEtag = null;
-          enterStaleRecovery();
-          if (!isCurrent()) loopNotice(feedback.textContent, true);
-          return;
-        }
-        const result = r.data;
-        boardEtag = null;
-        board = result.board;
-        picks.clear();
-        if (isCurrent()) $("detail").close();
-        if (action === "start") {
-          tab = 1;
-          page = 0;
-        }
-        loopNotice(
-          {
-            queued: "Solicitud en cola. Se validará de nuevo antes de enviarla a Stitch.",
-            saved: "Configuración de Loops guardada.",
-            cancelled: "Se quitó la tarea de la cola local.",
-            archived: "Tareas archivadas. Podés restaurarlas desde el historial.",
-            restored: "Tareas restauradas en el historial.",
-          }[result.result],
-        );
-        if (location.hash === "#loops") display();
       } catch {
         enterRecovery(
           "error",
