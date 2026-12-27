@@ -54,8 +54,8 @@ async function current(
   expected?: Pick<Proposal, "branch" | "base" | "reportedBase">,
 ) {
   const { repo, num, sha } = target;
-  const [requested, pr] = await Promise.all([changesRequested(api, num), api("pulls/" + num)]);
-  if (requested) throw new ConflictError(stale);
+  if (await changesRequested(api, num)) throw new ConflictError(stale);
+  const pr = await api("pulls/" + num);
   if (
     !writablePR(pr, repo, num, sha) ||
     pr.mergeable !== false ||
