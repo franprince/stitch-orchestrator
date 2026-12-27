@@ -1070,3 +1070,35 @@ test("refresh re-reads the PR after release notes and latestRun complete", async
     expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "candidate_changed" } });
   }
 });
+
+test("refresh queries latestRun after release notes complete so a run started during notes does not enable merge", async () => {
+  const s = fixture();
+  s.control.fastForward = true;
+  await s.stale();
+  s.db.run("DELETE FROM release_notes");
+  s.run.id = 41;
+  s.run.head_sha = dev;
+  s.run.pull_requests = [
+    { number: 353, head: { ref: s.pr.head.ref, sha: dev }, base: { ref: "main", sha: main } },
+  ];
+  let runStartedDuringNotes = false;
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (path.startsWith("compare/") && !path.endsWith("?per_page=1")) {
+      await Bun.sleep(10);
+      runStartedDuringNotes = true;
+    }
+    if (path.startsWith("actions/runs?")) {
+      return {
+        total_count: runStartedDuringNotes ? 1 : 0,
+        workflow_runs: runStartedDuringNotes ? [s.run] : [],
+      };
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 2 * minute));
+  expect(s.latest()).toMatchObject({ state: "checking", sha: dev, refreshed: 1 });
+  await runner.tick([repo], new Date(start + 3 * minute));
+  await runner.tick([repo], new Date(start + 4 * minute));
+  expect(s.writes).not.toContain("pulls/353/merge");
+  expect(s.latest()).toMatchObject({ state: "checking", sha: dev, ciAfter: 41 });
+});

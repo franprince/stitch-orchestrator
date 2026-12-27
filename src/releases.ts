@@ -500,17 +500,13 @@ export class Releases {
     if (!validSha(dev) || !validSha(x.dev) || !validSha(x.sha) || !validSha(x.main) || !x.pr)
       return this.stop(x, "develop_changed");
     const branch = releaseBranch(x);
-    const [forwardResult, openResult, workflowResult, requestedResult, oldResult, previousResult] =
+    const [forwardResult, openResult, workflowResult, requestedResult, oldResult] =
       await runWithConcurrency(this.concurrency, [
         () => settle(() => forward(api, x.dev!, dev)),
         () => settle(() => openReleases(api, x.repo)),
         () => settle(() => api("actions/workflows/" + workflows[x.repo])),
         () => settle(() => changesRequested(api, x.pr!)),
         () => settle(() => this.renderReleaseNotes(x, api)),
-        // A fast-forward can reuse a SHA previously checked on this PR. Require
-        // a run newer than any already present on that prospective head.
-        () =>
-          settle(() => latestRun({ repo: x.repo, pr: x.pr, base: "main", branch, sha: dev }, api)),
       ]);
     if (!unwrap(forwardResult)) return this.stop(x, "develop_changed");
     const open = unwrap(openResult);
@@ -518,7 +514,12 @@ export class Releases {
     if (unwrap(workflowResult)?.state !== "active") return this.stop(x, "ci_disabled");
     if (unwrap(requestedResult)) return this.stop(x, "review_requested");
     const old = unwrap(oldResult);
-    const previous = unwrap(previousResult);
+    // A fast-forward can reuse a SHA previously checked on this PR. Require
+    // a run newer than any already present on that prospective head.
+    const previous = await latestRun(
+      { repo: x.repo, pr: x.pr, base: "main", branch, sha: dev },
+      api,
+    );
     if (
       previous === "blocked" ||
       (previous && (!Number.isSafeInteger(previous.id) || previous.id < 1))
