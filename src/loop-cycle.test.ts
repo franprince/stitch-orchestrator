@@ -29,6 +29,7 @@ import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
 import { fromGitHub } from "./review-patch";
 import { remoteReviewTimeout } from "./review-report";
+import { stitchBackoffUntil } from "./stitch";
 import type { Batch } from "./worker";
 
 const repo = "sample-app",
@@ -2627,6 +2628,7 @@ test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified r
   let opinionCalled = false;
   let pullsBeforeOpinion = 0;
   let workspaceCalls = 0;
+  let readTaskCalls = 0;
   let stitchInFlight = 0;
   let maxStitchInFlight = 0;
   let checkInFlight = 0;
@@ -2644,26 +2646,27 @@ test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified r
     workspaceCalls++;
     stitchInFlight++;
     maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
+    await delay();
+    try {
+      return await origWorkspace(r, w);
+    } finally {
+      stitchInFlight--;
+    }
+  };
+  s.google.readTask = async (r, b, id) => {
+    readTaskCalls++;
+    stitchInFlight++;
+    maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
     if (opinionCalled) {
       checkInFlight++;
       maxCheckInFlight = Math.max(maxCheckInFlight, checkInFlight);
     }
     await delay();
     try {
-      return await origWorkspace(r, w);
-    } finally {
-      stitchInFlight--;
-      if (opinionCalled) checkInFlight--;
-    }
-  };
-  s.google.readTask = async (r, b, id) => {
-    stitchInFlight++;
-    maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
-    await delay();
-    try {
       return await origReadTask(r, b, id);
     } finally {
       stitchInFlight--;
+      if (opinionCalled) checkInFlight--;
     }
   };
   s.google.insight = async (_r, _b, id) => {
@@ -2703,10 +2706,12 @@ test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified r
   expect(pullsBeforeOpinion).toBe(1);
   // verified() runs workspaceBranch + readTask + 3 insights in parallel.
   expect(maxStitchInFlight).toBe(5);
-  // check() runs verified + githubFeedback (2 reads) + branches/develop + pulls/8 in one parallel wave.
+  // check() runs verified (readTask) + githubFeedback (2 reads) + branches/develop + pulls/8 in one parallel wave.
   expect(maxCheckInFlight).toBe(5);
-  // 1 workspaceBranch during initial inspect + 1 during check; no duplicate verified() after check on repair.
-  expect(workspaceCalls).toBe(2);
+  // workspaceBranch is memoized once per LoopCycle.advance tick across initial inspect and check.
+  expect(workspaceCalls).toBe(1);
+  // 1 readTask during initial inspect + 1 during check; no duplicate verified() after check on repair.
+  expect(readTaskCalls).toBe(2);
 });
 
 test("LoopCycle.finish parallelizes workspace, readTask, and per-insight reads per stage", async () => {
@@ -4431,4 +4436,383 @@ test("LoopReview.inspect returns verified repair results and falls back to stale
       }
     }
   }
+});
+
+test("LoopCycle.advance memoizes workspaceBranch once across finish tasks and waiting goal assessments", async () => {
+  const s = fixture();
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+  const tasks: LoopTask[] = [1, 2, 3].map((n) => ({
+    id: `t${n}`,
+    title: `Task ${n}`,
+    assessment: `a${n}`,
+    insights: [`i${n}`],
+    goals: [`g${n}`],
+    updated: 1,
+    state: "COMPLETED",
+    pr: 100 + n,
+  }));
+  const goals: Goal[] = [1, 2, 3, 4].map((n) => ({
+    id: `g${n}`,
+    title: `Goal ${n}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  const activeInsights = [1, 2, 3, 4].map((n) => ({
+    id: `i${n}`,
+    title: `Insight ${n}`,
+    goals: [`g${n}`],
+    updated: 1,
+  }));
+  s.board.tasks = tasks;
+  s.board.goals = goals;
+  s.board.activeInsights = activeInsights;
+  s.board.waiting = [activeInsights[3]];
+  s.board.etags = new Map(activeInsights.map((i) => [i.id, `etag-${i.id}`]));
+
+  const rows = tasks.map((t) => ({
+    repo,
+    num: t.pr!,
+    title: t.title,
+    sha: head,
+    base: "develop",
+    state: "MERGED" as const,
+    draft: false,
+    merged: true,
+    conflict: false,
+    rejected: false,
+    reviewed: true,
+    checks: true,
+    modified: false,
+    updated: "2026-12-24T00:00:00Z",
+    head: `stitch/${t.id}`,
+  }));
+
+  let workspaceCalls = 0;
+  const resolved: string[] = [];
+  const assessed: string[] = [];
+  s.google.workspaceBranch = async () => {
+    workspaceCalls++;
+    await delay();
+    return "develop";
+  };
+  s.google.readTask = async (_r, _b, id) => structuredClone(tasks.find((t) => t.id === id)!);
+  s.google.readGoal = async (_r, _b, id) => structuredClone(goals.find((g) => g.id === id)!);
+  s.google.insight = async (_r, _b, id) => ({ state: "ACTIVE", etag: `etag-${id}` });
+  s.google.resolve = async (_r, _b, id) => {
+    resolved.push(id);
+  };
+  s.google.assess = async (_r, _b, id) => {
+    assessed.push(id);
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks,
+    rows,
+    history: [],
+    current: () => true,
+  });
+
+  expect(workspaceCalls).toBe(1);
+  expect(resolved.sort()).toEqual(["i1", "i2", "i3"]);
+  expect(assessed).toEqual(["i4"]);
+});
+
+test("LoopCycle.advance prefetches pending Claude ref checks concurrently, caps at 4, isolates errors, and keeps inspect serial", async () => {
+  const s = fixture();
+  s.cycle.env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_review",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
+  };
+  const effects = new LoopEffects(s.db);
+  const count = 5;
+  const tasks: LoopTask[] = [];
+  const rows = [];
+  const goals: Goal[] = [];
+  const activeInsights = [];
+  for (let n = 1; n <= count; n++) {
+    const prNum = 200 + n;
+    const sha = String(n).repeat(40);
+    tasks.push({
+      id: `t${n}`,
+      title: `Task ${n}`,
+      assessment: `a${n}`,
+      insights: [`i${n}`],
+      goals: [`g${n}`],
+      updated: 1,
+      state: "COMPLETED",
+      pr: prNum,
+    });
+    goals.push({ id: `g${n}`, title: `Goal ${n}`, health: 2 });
+    activeInsights.push({ id: `i${n}`, title: `Insight ${n}`, goals: [`g${n}`], updated: 1 });
+    rows.push({
+      repo,
+      num: prNum,
+      title: `PR ${n}`,
+      sha,
+      base: "develop",
+      state: "OPEN" as const,
+      draft: false,
+      merged: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      checks: false,
+      modified: false,
+      updated: "2026-12-24T00:00:00Z",
+      head: `stitch/t${n}`,
+    });
+    await effects.once(repo, "routine-review", `${repo}/${prNum}`, `rev-${n}`, async () =>
+      JSON.stringify({ pr: prNum, sha, id: `job-${n}`, provider: "claude" }),
+    );
+  }
+  s.board.tasks = tasks;
+  s.board.goals = goals;
+  s.board.activeInsights = activeInsights;
+  s.board.etags = new Map(activeInsights.map((i) => [i.id, `etag-${i.id}`]));
+
+  let refInFlight = 0;
+  let maxRefInFlight = 0;
+  const refPaths: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 15));
+  s.cycle.client = () => async (path) => {
+    if (path.startsWith("git/matching-refs/heads/claude/review-")) {
+      refPaths.push(path);
+      refInFlight++;
+      maxRefInFlight = Math.max(maxRefInFlight, refInFlight);
+      await delay();
+      try {
+        if (path.endsWith("job-2")) throw Error("transient ref error");
+        return [];
+      } finally {
+        refInFlight--;
+      }
+    }
+    throw Error("Unexpected GitHub path: " + path);
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks,
+    rows,
+    history: [],
+    current: () => true,
+  });
+
+  // Only 4 pending tasks fit reviewSlots.project; all 4 ref checks run concurrently in one wave.
+  expect(refPaths).toHaveLength(4);
+  expect(maxRefInFlight).toBe(4);
+  expect(tasks[0].progress).toBe("Esperando el resultado de la rutina de Claude.");
+  expect(tasks[1].progress).toBe("No se pudo verificar el resultado. Se volverá a consultar.");
+  expect(tasks[2].progress).toBe("Esperando el resultado de la rutina de Claude.");
+  expect(tasks[3].progress).toBe("Esperando el resultado de la rutina de Claude.");
+  expect(tasks[4].progress).toBe("En cola de revisión.");
+});
+
+test("LoopCycle.followUp reads linked goals concurrently and stops early on stale goal or invalidation", async () => {
+  const makeStalled = (staleGoalId?: string, invalidateOnGoal?: string) => {
+    const s = fixture();
+    s.cycle.env = {
+      SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_review",
+      SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
+    };
+    const goals: Goal[] = [1, 2, 3, 4, 5].map((n) => ({
+      id: `g${n}`,
+      title: `Goal ${n}`,
+      health: 2,
+      updated: "2026-12-24T00:00:00Z",
+    }));
+    const task: LoopTask = {
+      id: "stalled-1",
+      title: "Stalled task",
+      assessment: "a1",
+      insights: ["i1"],
+      goals: goals.map((g) => g.id),
+      updated: Date.now() - 90_000_000,
+      state: "ACTIVE",
+    };
+    s.board.tasks = [task];
+    s.board.goals = goals;
+    s.board.activeInsights = [{ id: "i1", title: "Bug", goals: ["g1"], updated: 1 }];
+    s.board.etags = new Map([["i1", "etag-1"]]);
+
+    let active = true;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const readGoals: string[] = [];
+    const sentMessages: string[] = [];
+    const delay = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+
+    s.google.readGoal = async (_r, _b, id) => {
+      readGoals.push(id);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await delay(id === staleGoalId || id === invalidateOnGoal ? 5 : 25);
+      try {
+        if (id === invalidateOnGoal) active = false;
+        const g = goals.find((item) => item.id === id)!;
+        return id === staleGoalId ? { ...g, updated: "2026-12-25T00:00:00Z" } : structuredClone(g);
+      } finally {
+        inFlight--;
+      }
+    };
+    s.google.readTask = async () => structuredClone(task);
+    s.google.insight = async () => ({ state: "ACTIVE", etag: "etag-1" });
+    s.google.message = async (_r, _b, id) => {
+      sentMessages.push(id);
+      return "ok";
+    };
+    return {
+      s,
+      task,
+      getMaxInFlight: () => maxInFlight,
+      readGoals,
+      sentMessages,
+      current: () => active,
+    };
+  };
+
+  // All 5 goals fresh: concurrency capped at 4 and follow-up message sent once.
+  const okRun = makeStalled();
+  await new LoopCycle(okRun.s.db, okRun.s.cycle).advance({
+    claimReview: () => true,
+    repo,
+    board: okRun.s.board,
+    tasks: [okRun.task],
+    rows: [],
+    history: [],
+    current: okRun.current,
+  });
+  expect(okRun.getMaxInFlight()).toBe(4);
+  expect(okRun.readGoals).toHaveLength(5);
+  expect(okRun.sentMessages).toEqual(["stalled-1"]);
+
+  // Stale goal in wave 1 stops g5 from being dispatched and returns syncing without messaging.
+  const staleRun = makeStalled("g2");
+  await new LoopCycle(staleRun.s.db, staleRun.s.cycle).advance({
+    claimReview: () => true,
+    repo,
+    board: staleRun.s.board,
+    tasks: [staleRun.task],
+    rows: [],
+    history: [],
+    current: staleRun.current,
+  });
+  expect(staleRun.readGoals).toHaveLength(4);
+  expect(staleRun.readGoals).not.toContain("g5");
+  expect(staleRun.sentMessages).toEqual([]);
+  expect(staleRun.task.progress).toBe("Esperando la sincronización con Stitch.");
+
+  // Context invalidation in wave 1 stops g5 from being dispatched and suppresses messaging.
+  const invalidRun = makeStalled(undefined, "g1");
+  await new LoopCycle(invalidRun.s.db, invalidRun.s.cycle).advance({
+    claimReview: () => true,
+    repo,
+    board: invalidRun.s.board,
+    tasks: [invalidRun.task],
+    rows: [],
+    history: [],
+    current: invalidRun.current,
+  });
+  expect(invalidRun.readGoals).toHaveLength(4);
+  expect(invalidRun.readGoals).not.toContain("g5");
+  expect(invalidRun.sentMessages).toEqual([]);
+});
+
+test("LoopCycle.finish runs multi-insight resolves concurrently, stops on failure, and preserves refusal precedence and 429 backoff", async () => {
+  const runFinish = async (mode: "ok" | "mixed429AndRefused" | "network") => {
+    const s = fixture();
+    const keys = ["i1", "i2", "i3", "i4", "i5"];
+    const task: LoopTask = {
+      id: "t-finish",
+      title: "Finish task",
+      assessment: "a1",
+      insights: keys,
+      goals: ["g"],
+      updated: 1,
+      state: "COMPLETED",
+      pr: 8,
+    };
+    s.board.tasks = [task];
+    s.board.activeInsights = keys.map((id) => ({ id, title: id, goals: ["g"], updated: 1 }));
+    s.board.etags = new Map(keys.map((id) => [id, `etag-${id}`]));
+    const rows = [
+      {
+        repo,
+        num: 8,
+        title: "Finish PR",
+        sha: head,
+        base: "develop",
+        state: "MERGED" as const,
+        draft: false,
+        merged: true,
+        conflict: false,
+        rejected: false,
+        reviewed: true,
+        checks: true,
+        modified: false,
+        updated: "2026-12-24T00:00:00Z",
+        head: "stitch/t-finish",
+      },
+    ];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const attempted: string[] = [];
+    const delay = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+    s.google.readTask = async () => structuredClone(task);
+    s.google.insight = async (_r, _b, id) => ({ state: "ACTIVE", etag: `etag-${id}` });
+    s.google.resolve = async (_r, _b, id) => {
+      attempted.push(id);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const failing =
+        (mode === "mixed429AndRefused" && (id === "i2" || id === "i3")) ||
+        (mode === "network" && id === "i1");
+      await delay(failing ? 5 : 25);
+      try {
+        if (mode === "mixed429AndRefused" && id === "i2")
+          throw new Refused("Stitch 429", 429, 60_000, Date.now());
+        if (mode === "mixed429AndRefused" && id === "i3") throw new Refused("Stitch 403", 403);
+        if (mode === "network" && id === "i1") throw Error("lost network");
+      } finally {
+        inFlight--;
+      }
+    };
+    const before = Date.now();
+    await new LoopCycle(s.db, s.cycle).advance({
+      claimReview: () => true,
+      repo,
+      board: s.board,
+      tasks: [task],
+      rows,
+      history: [],
+      current: () => true,
+    });
+    return { s, task, attempted, maxInFlight, before };
+  };
+
+  // All 5 insights resolve with concurrency capped at 4.
+  const ok = await runFinish("ok");
+  expect(ok.maxInFlight).toBe(4);
+  expect(ok.attempted).toHaveLength(5);
+  expect(ok.task.progress).toBe("Esperando la sincronización con Stitch.");
+
+  // Mixed 429 + 403 in wave 1 stops i5, preserves 429 backoff, and returns refusal precedence.
+  const mixed = await runFinish("mixed429AndRefused");
+  expect(mixed.attempted).toHaveLength(4);
+  expect(mixed.attempted).not.toContain("i5");
+  expect(mixed.task.progress).toBe("Stitch rechazó la solicitud.");
+  expect(stitchBackoffUntil(mixed.s.db)).toBeGreaterThanOrEqual(mixed.before + 60_000);
+
+  // Network error in wave 1 stops i5 and reports unknown delivery.
+  const net = await runFinish("network");
+  expect(net.attempted).toHaveLength(4);
+  expect(net.attempted).not.toContain("i5");
+  expect(net.task.progress).toBe("Envío sin confirmar. Esperando a Stitch.");
 });

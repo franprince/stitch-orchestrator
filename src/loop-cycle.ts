@@ -280,6 +280,225 @@ export class LoopCycle {
       if (single || refreshGroup.length >= size) refreshAvailable = false;
       return true;
     };
+    let workspaceCheck: Promise<boolean> | undefined;
+    const workspaceOk = async () => {
+      if (!current() || board.readOnly) return false;
+      workspaceCheck ??= this.workspace(ctx);
+      return (await workspaceCheck) && current();
+    };
+    const isStalled = (t: LoopTask) => {
+      const subject = board.workspace + "/" + t.id;
+      return Boolean(
+        subscription &&
+          !t.pr &&
+          t.assessment &&
+          !t.remoteArchived &&
+          t.insights.length &&
+          t.insights.every((k) => active.has(k)) &&
+          t.goals.length &&
+          !stopped(t) &&
+          !this.effects.latest(repo, "fix", subject) &&
+          ((t.state === "ACTIVE" && t.updated > 0 && Date.now() - t.updated >= 86400000) ||
+            (t.state === "FAILED" &&
+              (!this.budget.usage().remaining || this.effects.latest(repo, "progress", subject)) &&
+              !["sent", "unknown"].includes(
+                this.effects.latest(repo, "review", subject)?.state ?? "",
+              ))),
+      );
+    };
+    type ClassifiedRow = NonNullable<ReturnType<typeof rows.get>>;
+    const reviewContext = (t: LoopTask, row: ClassifiedRow | undefined) => {
+      const batch = row?.batchId ? history.find((b) => b.id === row.batchId) : undefined;
+      const reservation = row && reserved.get(row.num);
+      const closing =
+        row?.state === "CLOSED" &&
+        this.effects.receipt(repo, "close", board.workspace + "/pr/" + row.num, row.sha);
+      const idle =
+        row?.state === "OPEN" &&
+        reservation &&
+        this.config.resume &&
+        usesReviewRoutine(repo, this.config.env ?? {}) &&
+        autonomousHold(reservation, row.num) &&
+        (reservation.items.length === 1 ||
+          reservation.items.some((i) => i.pr === row.num && i.head_sha === row.sha)) &&
+        this.config.currentHold?.(
+          reservation,
+          reservation.items.length > 1 ? row.num : undefined,
+        ) &&
+        history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id ===
+          reservation.id
+          ? reservation
+          : undefined;
+      const queuedRecovery =
+        row?.state === "OPEN" &&
+        t.state === "COMPLETED" &&
+        this.config.batches.includes(repo) &&
+        reservation?.state === "recovering" &&
+        !reservation.manual &&
+        (!batch || batch.id === reservation.id) &&
+        reservation.recovery?.some(
+          (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
+        ) &&
+        this.config.currentHold?.(reservation, row.num)
+          ? reservation
+          : undefined;
+      const held = idle ?? queuedRecovery;
+      const eligible = () =>
+        current() &&
+        (!held ||
+          this.config.currentHold?.(
+            held,
+            queuedRecovery || held.items.length > 1 ? row?.num : undefined,
+          ) === true);
+      // A queued CI reconstruction still needs current Loop admission.
+      // The existing attempt retains exclusive control of writes.
+      const retry =
+        (batch?.state === "retryQueued" || (batch?.state === "requeued" && batch.timeoutRetry)) &&
+        row?.state === "OPEN" &&
+        t.state === "COMPLETED" &&
+        this.config.batches.includes(repo) &&
+        !batch.manual &&
+        !reservation
+          ? batch
+          : undefined;
+      const inProgress =
+        !idle &&
+        !closing &&
+        !retry &&
+        !queuedRecovery &&
+        (((reservation?.state === "observing" || reservation?.state === "recovering") &&
+          row?.state === "OPEN") ||
+          Boolean(
+            batch &&
+              (!["hold", "discarded", "superseded"].includes(batch.state) ||
+                batch.recovery?.some(
+                  (r) => r.pr === t.pr && ["queued", "observing"].includes(r.status),
+                )),
+          ));
+      const stranded =
+        row?.state === "OPEN" &&
+        batch?.state === "superseded" &&
+        batch.pr &&
+        !batch.recovery?.length &&
+        (!t.insights.length || isLive(t))
+          ? batch
+          : undefined;
+      const blockedStranded = Boolean(
+        stranded &&
+          row &&
+          (!this.config.resumeStranded ||
+            !subscription ||
+            !this.config.batches.includes(repo) ||
+            t.state !== "COMPLETED" ||
+            reservation ||
+            stranded.manual ||
+            stranded.direct ||
+            stranded.reviewVerdict !== "ok" ||
+            history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id !==
+              stranded.id),
+      );
+      const mustRevise = Boolean(
+        idle &&
+          row &&
+          idle.items[0].head_sha === row.sha &&
+          (idle.reviewVerdict === "blocked" || idle.scopeRepair),
+      );
+      const blockedIdleRetry = Boolean(
+        idle &&
+          row &&
+          t.state === "COMPLETED" &&
+          !mustRevise &&
+          (!t.insights.length || isLive(t)) &&
+          !row.conflict &&
+          !row.rejected &&
+          row.codexReview !== "FINDINGS" &&
+          row.codexReview !== "CHANGES_REQUESTED" &&
+          row.reviewDecision !== "CHANGES_REQUESTED" &&
+          history.some(
+            (b) =>
+              b.repo === repo &&
+              b.recovery?.some((r) => r.pr === row.num && r.loopHead === row.sha),
+          ),
+      );
+      return {
+        batch,
+        closing,
+        idle,
+        queuedRecovery,
+        eligible,
+        retry,
+        inProgress,
+        stranded,
+        blockedStranded,
+        mustRevise,
+        blockedIdleRetry,
+      };
+    };
+    const prefetchedRefs = new Map<
+      string,
+      { ok: true; ready: boolean } | { ok: false; error: unknown }
+    >();
+    if (subscription && pending.size && !githubRetryAt() && current()) {
+      const prefetchTargets: Array<{
+        id: string;
+        row: Row;
+        jobId: string;
+        eligible: () => boolean;
+      }> = [];
+      let simChecked = 0;
+      for (const t of relevant) {
+        if (!board.tasks.some((v) => v.id === t.id)) continue;
+        if (
+          t.ambiguousPR ||
+          (t.pr && board.tasks.some((o) => o !== t && o.id !== t.id && o.pr === t.pr))
+        )
+          continue;
+        const row = t.pr ? rows.get(t.pr) : undefined;
+        if (t.pr && row?.base !== "develop") continue;
+        if (!terminal.has(t.state) && stopped(t)) {
+          const stopState = this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state;
+          if (stopState !== "retry") continue;
+        }
+        if (
+          !isStalled(t) &&
+          !terminal.has(t.state) &&
+          !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state) &&
+          (!t.insights.length || isLive(t))
+        )
+          continue;
+        if (simChecked++ >= 3 + reviewSlots.project) break;
+        if (row?.state !== "OPEN" || row.integrated || !pending.has(t.id)) continue;
+        if (!terminal.has(t.state) && !isLive(t) && t.insights.length) continue;
+        const job = prior.get(row.num);
+        if (!job) continue;
+        const state = reviewContext(t, row);
+        if (state.inProgress || state.blockedStranded || state.blockedIdleRetry) continue;
+        if (!state.eligible()) continue;
+        prefetchTargets.push({ id: t.id, row, jobId: job.id, eligible: state.eligible });
+        if (prefetchTargets.length >= reviewSlots.project) break;
+      }
+      if (prefetchTargets.length && !githubRetryAt() && current()) {
+        await mapWithConcurrency(
+          prefetchTargets,
+          reviewSlots.project,
+          async ({ id, row, jobId, eligible }) => {
+            if (githubRetryAt() || !eligible()) return;
+            const api = (this.config.client ?? loopPullAPI)(repo, row.num, row.sha);
+            const branch = "heads/claude/review-" + jobId;
+            try {
+              const refs = await api("git/matching-refs/" + branch);
+              prefetchedRefs.set(id, {
+                ok: true,
+                ready: Array.isArray(refs) && refs.some((r) => r.ref === "refs/" + branch),
+              });
+            } catch (error) {
+              prefetchedRefs.set(id, { ok: false, error });
+            }
+          },
+          () => Boolean(githubRetryAt()) || !current(),
+        );
+      }
+    }
     const holdReview = (t: LoopTask, row: Row, reason: string) => {
       this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
       this.holds.set(repo + "/" + t.id, { sha: row.sha, reason });
@@ -317,22 +536,7 @@ export class LoopCycle {
         }
       }
       const subject = board.workspace + "/" + t.id;
-      const stalled =
-        subscription &&
-        !t.pr &&
-        t.assessment &&
-        !t.remoteArchived &&
-        t.insights.length &&
-        t.insights.every((k) => active.has(k)) &&
-        t.goals.length &&
-        !stopped(t) &&
-        !this.effects.latest(repo, "fix", subject) &&
-        ((t.state === "ACTIVE" && t.updated > 0 && Date.now() - t.updated >= 86400000) ||
-          (t.state === "FAILED" &&
-            (!this.budget.usage().remaining || this.effects.latest(repo, "progress", subject)) &&
-            !["sent", "unknown"].includes(
-              this.effects.latest(repo, "review", subject)?.state ?? "",
-            )));
+      const stalled = isStalled(t);
       if (
         !stalled &&
         !terminal.has(t.state) &&
@@ -350,83 +554,31 @@ export class LoopCycle {
       const lastVisit = this.recent.get(visit);
       this.recent.set(visit, Date.now());
       try {
-        const batch = row?.batchId ? history.find((b) => b.id === row.batchId) : undefined;
         if (row?.integrated) {
-          waiting(t, await this.finish(ctx, t, true));
+          waiting(t, await this.finish(ctx, t, true, workspaceOk));
           continue;
         }
-        const reservation = row && reserved.get(row.num);
-        const closing =
-          row?.state === "CLOSED" &&
-          this.effects.receipt(repo, "close", board.workspace + "/pr/" + row.num, row.sha);
-        const idle =
-          row?.state === "OPEN" &&
-          reservation &&
-          this.config.resume &&
-          usesReviewRoutine(repo, this.config.env ?? {}) &&
-          autonomousHold(reservation, row.num) &&
-          (reservation.items.length === 1 ||
-            reservation.items.some((i) => i.pr === row.num && i.head_sha === row.sha)) &&
-          this.config.currentHold?.(
-            reservation,
-            reservation.items.length > 1 ? row.num : undefined,
-          ) &&
-          history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id ===
-            reservation.id
-            ? reservation
-            : undefined;
-        const queuedRecovery =
-          row?.state === "OPEN" &&
-          t.state === "COMPLETED" &&
-          this.config.batches.includes(repo) &&
-          reservation?.state === "recovering" &&
-          !reservation.manual &&
-          (!batch || batch.id === reservation.id) &&
-          reservation.recovery?.some(
-            (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
-          ) &&
-          this.config.currentHold?.(reservation, row.num)
-            ? reservation
-            : undefined;
-        const held = idle ?? queuedRecovery;
-        const eligible = () =>
-          current() &&
-          (!held ||
-            this.config.currentHold?.(
-              held,
-              queuedRecovery || held.items.length > 1 ? row?.num : undefined,
-            ) === true);
-        // A queued CI reconstruction still needs current Loop admission.
-        // The existing attempt retains exclusive control of writes.
-        const retry =
-          (batch?.state === "retryQueued" || (batch?.state === "requeued" && batch.timeoutRetry)) &&
-          row?.state === "OPEN" &&
-          t.state === "COMPLETED" &&
-          this.config.batches.includes(repo) &&
-          !batch.manual &&
-          !reservation
-            ? batch
-            : undefined;
-        if (
-          !idle &&
-          !closing &&
-          !retry &&
-          !queuedRecovery &&
-          (((reservation?.state === "observing" || reservation?.state === "recovering") &&
-            row?.state === "OPEN") ||
-            (batch &&
-              (!["hold", "discarded", "superseded"].includes(batch.state) ||
-                batch.recovery?.some(
-                  (r) => r.pr === t.pr && ["queued", "observing"].includes(r.status),
-                ))))
-        ) {
+        const {
+          batch,
+          closing,
+          idle,
+          queuedRecovery,
+          eligible,
+          retry,
+          inProgress,
+          stranded,
+          blockedStranded,
+          mustRevise,
+          blockedIdleRetry,
+        } = reviewContext(t, row);
+        if (inProgress) {
           waiting(t, "Integración o pausa de revisión en curso.");
           continue;
         }
         const verified = async () => {
           if (!current() || board.readOnly) return false;
           const [ok, live, insights] = await Promise.all([
-            this.workspace(ctx),
+            workspaceOk(),
             this.api.readTask(repo, board, t.id),
             Promise.all(t.insights.map((k) => this.api.insight(repo, board, k))),
           ]);
@@ -455,7 +607,7 @@ export class LoopCycle {
           continue;
         }
         if (closing) {
-          waiting(t, await this.retire(ctx, t, verified));
+          waiting(t, await this.retire(ctx, t, verified, workspaceOk));
           continue;
         }
         if (!terminal.has(t.state) && !isLive(t) && t.insights.length) {
@@ -466,33 +618,12 @@ export class LoopCycle {
           }
         }
         if (stopped(t) && terminal.has(t.state) && (!row || row.state === "CLOSED")) {
-          waiting(t, await this.finish(ctx, t, false));
+          waiting(t, await this.finish(ctx, t, false, workspaceOk));
           continue;
         }
         // Older workers could supersede an integration before creating
         // its successor. Only allow a verified return to ordinary planning.
-        const stranded =
-          row?.state === "OPEN" &&
-          batch?.state === "superseded" &&
-          batch.pr &&
-          !batch.recovery?.length &&
-          (!t.insights.length || isLive(t))
-            ? batch
-            : undefined;
-        if (
-          stranded &&
-          row &&
-          (!this.config.resumeStranded ||
-            !subscription ||
-            !this.config.batches.includes(repo) ||
-            t.state !== "COMPLETED" ||
-            reservation ||
-            stranded.manual ||
-            stranded.direct ||
-            stranded.reviewVerdict !== "ok" ||
-            history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id !==
-              stranded.id)
-        ) {
+        if (blockedStranded && stranded && row) {
           holdReview(
             t,
             row,
@@ -500,30 +631,9 @@ export class LoopCycle {
           );
           continue;
         }
-        const mustRevise =
-          idle &&
-          row &&
-          idle.items[0].head_sha === row.sha &&
-          (idle.reviewVerdict === "blocked" || idle.scopeRepair);
         // resumeLoop can release a given head only once. A second timeout
         // or inconclusive assessment supplies no defect for Stitch to fix.
-        if (
-          idle &&
-          row &&
-          t.state === "COMPLETED" &&
-          !mustRevise &&
-          (!t.insights.length || isLive(t)) &&
-          !row.conflict &&
-          !row.rejected &&
-          row.codexReview !== "FINDINGS" &&
-          row.codexReview !== "CHANGES_REQUESTED" &&
-          row.reviewDecision !== "CHANGES_REQUESTED" &&
-          history.some(
-            (b) =>
-              b.repo === repo &&
-              b.recovery?.some((r) => r.pr === row.num && r.loopHead === row.sha),
-          )
-        ) {
+        if (blockedIdleRetry && row) {
           holdReview(
             t,
             row,
@@ -548,14 +658,22 @@ export class LoopCycle {
         if (remote && pending.has(t.id)) {
           const job = prior.get(row.num)!;
           if (githubRetryAt() || !eligible()) return;
-          const api = (this.config.client ?? loopPullAPI)(repo, row.num, row.sha);
-          const branch = "heads/claude/review-" + job.id;
-          const refs = await api("git/matching-refs/" + branch);
-          if (!Array.isArray(refs) || !refs.some((r) => r.ref === "refs/" + branch)) {
+          const prefetched = prefetchedRefs.get(t.id);
+          let hasRef: boolean;
+          if (prefetched) {
+            if (!prefetched.ok) throw prefetched.error;
+            hasRef = prefetched.ready;
+          } else {
+            const api = (this.config.client ?? loopPullAPI)(repo, row.num, row.sha);
+            const branch = "heads/claude/review-" + job.id;
+            const refs = await api("git/matching-refs/" + branch);
+            hasRef = Array.isArray(refs) && refs.some((r) => r.ref === "refs/" + branch);
+          }
+          if (!eligible()) return;
+          if (!hasRef) {
             waiting(t, "Esperando el resultado de la rutina de Claude.");
             continue;
           }
-          if (!eligible()) return;
         }
         if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
@@ -621,7 +739,7 @@ export class LoopCycle {
           });
         }
         if (result.action === "complete") {
-          waiting(t, await this.finish(ctx, t, true));
+          waiting(t, await this.finish(ctx, t, true, workspaceOk));
           continue;
         }
         if (result.action === "clarify" && row) {
@@ -690,7 +808,7 @@ export class LoopCycle {
             });
           waiting(t, note);
         } else if (result.action === "obsolete") {
-          waiting(t, await this.retire(ctx, t, verified));
+          waiting(t, await this.retire(ctx, t, verified, workspaceOk));
         } else waiting(t, result.note);
       } catch {
         if (signal?.aborted) {
@@ -772,12 +890,6 @@ export class LoopCycle {
         g.progressTone = "error";
       }
     }
-    let workspaceCheck: Promise<boolean> | undefined;
-    const workspaceOk = async () => {
-      if (!current() || board.readOnly) return false;
-      workspaceCheck ??= this.workspace(ctx);
-      return (await workspaceCheck) && current();
-    };
     if (toAssess.length && current()) {
       await mapWithConcurrency(
         toAssess,
@@ -829,13 +941,27 @@ export class LoopCycle {
       )
     )
       return syncing;
+    const goals: Goal[] = [];
     for (const id of t.goals) {
       const g = board.goals.find((goal) => goal.id === id);
       if (!current() || !g || !accepting(g)) return syncing;
-      const fresh = await this.api.readGoal(repo, board, id);
-      if (!accepting(fresh) || fresh.updated !== g.updated) return syncing;
+      goals.push(g);
     }
-    if (!current() || !(await verified()) || !current()) return syncing;
+    let goalsFresh = true;
+    await mapWithConcurrency(
+      goals,
+      GOAL_CONCURRENCY,
+      async (g) => {
+        if (!goalsFresh || !current()) {
+          goalsFresh = false;
+          return;
+        }
+        const fresh = await this.api.readGoal(repo, board, g.id);
+        if (!current() || !accepting(fresh) || fresh.updated !== g.updated) goalsFresh = false;
+      },
+      () => !goalsFresh || !current(),
+    );
+    if (!goalsFresh || !current() || !(await verified()) || !current()) return syncing;
     const receipt = await this.effects.once(repo, "progress", key, "once", () =>
       this.api.message(
         repo,
@@ -867,8 +993,15 @@ export class LoopCycle {
       : "Detención solicitada sin confirmar. Se conserva el turno.";
   }
 
-  private retire(ctx: Context, t: LoopTask, verified: () => Promise<boolean>) {
-    return terminal.has(t.state) ? this.finish(ctx, t, false) : this.stop(ctx, t, verified);
+  private retire(
+    ctx: Context,
+    t: LoopTask,
+    verified: () => Promise<boolean>,
+    workspaceOk: () => Promise<boolean> = () => this.workspace(ctx),
+  ) {
+    return terminal.has(t.state)
+      ? this.finish(ctx, t, false, workspaceOk)
+      : this.stop(ctx, t, verified);
   }
 
   private async activeInsightEtag({ repo, board, current }: Context, key: string) {
@@ -883,7 +1016,12 @@ export class LoopCycle {
     return value.etag;
   }
 
-  private async finish(ctx: Context, t: LoopTask, integrated: boolean) {
+  private async finish(
+    ctx: Context,
+    t: LoopTask,
+    integrated: boolean,
+    workspaceOk: () => Promise<boolean> = () => this.workspace(ctx),
+  ) {
     const { repo, board, current } = ctx;
     if (!current() || board.readOnly) return syncing;
     const shared = t.insights.some((key) =>
@@ -895,7 +1033,7 @@ export class LoopCycle {
       ? []
       : t.insights.filter((key) => board.activeInsights?.some((i) => i.id === key));
     const [ok, remote, initialEtags] = await Promise.all([
-      this.workspace(ctx),
+      workspaceOk(),
       this.api.readTask(repo, board, t.id),
       Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key))),
     ]);
@@ -916,27 +1054,43 @@ export class LoopCycle {
       etags = await Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key)));
     }
     // Never resolve a shared issue based on one of several owners.
-    for (let i = 0; i < activeKeys.length; i++) {
-      const key = activeKeys[i];
-      const etag = etags[i];
-      if (!current() || !etag) return syncing;
-      const receipt = await this.effects.once(
-        repo,
-        integrated ? "resolve" : "dismiss",
-        board.workspace + "/" + key,
-        etag,
-        () =>
-          integrated
-            ? this.api.resolve(
-                repo,
-                board,
-                key,
-                t.pr ? "Integrado en develop · PR #" + t.pr : "Resultado de la tarea verificado.",
-              )
-            : this.api.dismiss(repo, board, key, "Trabajo descartado sin integrar."),
-      );
-      if (receipt.state !== "sent") return receipt.state === "refused" ? refused : unknown;
-    }
+    let stop = false;
+    let sawRefused = false;
+    let sawUnknown = false;
+    await mapWithConcurrency(
+      activeKeys,
+      GOAL_CONCURRENCY,
+      async (key, i) => {
+        const etag = etags[i];
+        if (stop || !current() || !etag) {
+          stop = true;
+          return;
+        }
+        const receipt = await this.effects.once(
+          repo,
+          integrated ? "resolve" : "dismiss",
+          board.workspace + "/" + key,
+          etag,
+          () =>
+            integrated
+              ? this.api.resolve(
+                  repo,
+                  board,
+                  key,
+                  t.pr ? "Integrado en develop · PR #" + t.pr : "Resultado de la tarea verificado.",
+                )
+              : this.api.dismiss(repo, board, key, "Trabajo descartado sin integrar."),
+        );
+        if (receipt.state !== "sent") {
+          stop = true;
+          if (receipt.state === "refused") sawRefused = true;
+          else sawUnknown = true;
+        }
+      },
+      () => stop || !current(),
+    );
+    if (sawRefused) return refused;
+    if (sawUnknown) return unknown;
 
     return syncing;
   }
