@@ -1602,15 +1602,16 @@ test("scope repair dispatch avoids duplicate GitHub fetches and strips transient
     await w.tick([repo]);
     expect(s.calls).toHaveLength(1);
     const count = (pred: (p: string) => boolean) => s.reads.filter(pred).length;
-    expect(count((p) => p === "pulls/23")).toBe(1);
+    expect(count((p) => p === "pulls/23")).toBe(2);
     expect(count((p) => p.startsWith("pulls/23/files"))).toBe(1);
-    expect(count((p) => p.startsWith("actions/runs?"))).toBe(1);
-    expect(count((p) => p.startsWith("pulls/23/reviews?"))).toBe(1);
+    expect(count((p) => p.startsWith("actions/runs?"))).toBe(2);
+    expect(count((p) => p.startsWith("pulls/23/reviews?"))).toBe(2);
+    expect(count((p) => p.startsWith("contents/.github/workflows/ci.yml"))).toBe(1);
     expect(count((p) => p === `compare/${base}...${source}?per_page=1`)).toBe(1);
     expect(count((p) => p === `compare/${sha("1")}...${base}?per_page=1`)).toBe(
       mode === "conflict" ? 1 : 0,
     );
-    expect(s.reads.length).toBeLessThanOrEqual(mode === "conflict" ? 10 : 9);
+    expect(s.reads.length).toBeLessThanOrEqual(mode === "conflict" ? 13 : 12);
     const rows = w.q.db.query("SELECT data FROM batches").all() as { data: string }[];
     for (const row of rows) expect(row.data).not.toContain("verifiedScopeRepair");
   }
@@ -1713,4 +1714,27 @@ test("Worker.launch revalidates mutable controls when changes are requested betw
   expect(s.calls).toEqual([]);
   expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(1);
   expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+});
+
+test("automatic dispatch revalidates mutable controls when changes are requested after planning", async () => {
+  for (const mutation of ["changes", "auto_merge", "source_ci"] as const) {
+    const s = await rejectedLoop();
+    const w = s.boot();
+    const originalLaunch = w.launch.bind(w);
+    let launched = false;
+    w.launch = async (plan, failed) => {
+      launched = true;
+      if (mutation === "changes") s.config.changes = true;
+      if (mutation === "auto_merge") s.pr.auto_merge = true;
+      if (mutation === "source_ci") s.runs.push(s.run(99, "failure"));
+      return originalLaunch(plan, failed);
+    };
+    s.reads.length = 0;
+    await w.tick([repo]);
+    expect(launched).toBeTrue();
+    expect(s.calls).toEqual([]);
+    expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
+    expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(2);
+    expect(s.reads.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(2);
+  }
 });

@@ -2118,7 +2118,7 @@ export class Worker {
       state = freshState;
     }
     const { item, finding, alternative, reviewSource } = state;
-    if (this.scope(api, repo, item, base_sha) !== "manual") return;
+    if (!item.branch || this.scope(api, repo, item, base_sha) !== "manual") return;
     const prior = alternative && isolatedFrom ? this.findById(isolatedFrom) : undefined;
     if (alternative && (!prior || !this.declinedRepair(prior))) return;
     const refusalCheck =
@@ -2140,11 +2140,29 @@ export class Worker {
             return text;
           })()
         : Promise.resolve(undefined);
-    const [refusal, resolvedSource, developBranch] = await Promise.all([
-      refusalCheck,
-      reviewSource ? Promise.resolve(reviewSource) : fromGitHub(api, repo, base_sha, item),
-      api("branches/develop"),
-    ]);
+    const [refusal, resolvedSource, developBranch, freshPull, requested, ciFailed] =
+      await Promise.all([
+        refusalCheck,
+        reviewSource ? Promise.resolve(reviewSource) : fromGitHub(api, repo, base_sha, item),
+        api("branches/develop"),
+        verified ? api("pulls/" + item.pr) : Promise.resolve(undefined),
+        verified
+          ? changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID })
+          : Promise.resolve(false),
+        verified ? sourceCI(api, repo, item, item.branch).then(Boolean) : Promise.resolve(false),
+      ]);
+    if (
+      verified &&
+      (!freshPull ||
+        !eligible(freshPull, repo, item.head_sha) ||
+        !repairSnapshot(item, freshPull) ||
+        freshPull.merged !== false ||
+        freshPull.auto_merge ||
+        freshPull.labels?.some(rejectionLabel) ||
+        requested ||
+        ciFailed)
+    )
+      return;
     if (alternative && !refusal) return;
     const prepared = prepareReview(resolvedSource);
     if (
