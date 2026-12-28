@@ -1,4 +1,4 @@
-import { checks, matchesRunPR, workflows } from "./ci-config";
+import { attemptJobsPath, checks, matchesRunPR, workflows } from "./ci-config";
 import type { API } from "./github";
 import { fullName } from "./queue";
 import type { Batch } from "./worker";
@@ -42,9 +42,7 @@ export async function unstarted(
   )
     return;
   const result =
-    payload !== undefined
-      ? (payload ?? {})
-      : await api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100");
+    payload !== undefined ? (payload ?? {}) : await api(attemptJobsPath(run.id, run.run_attempt));
   return refusedJobs(result, repo, sha, run, required);
 }
 
