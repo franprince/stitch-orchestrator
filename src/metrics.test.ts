@@ -1890,3 +1890,127 @@ test("falls back to bulk query(true) when singlePRQuery returns null pullRequest
   expect(updatedRow.preliminary?.level).toBe("complex");
   expect(metrics.syncStatuses()[0]).toMatchObject({ repo, state: "ok", error: null });
 });
+
+test("preserves concurrent singlePRQuery MERGED response when an earlier singlePRQuery returns null pullRequest", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+  const mergedUpdated = new Date(baseTime - 120_000).toISOString();
+
+  const pr51Initial = makePR(51, {
+    updatedAt: olderUpdated,
+    headRefOid: "sha-51-v1",
+    baseRefName: "develop",
+    baseRefOid: "base-v1",
+    mergeable: "MERGEABLE",
+  });
+  const pr52Initial = makePR(52, {
+    updatedAt: olderUpdated,
+    headRefOid: "sha-52-v1",
+    baseRefName: "develop",
+    baseRefOid: "base-v1",
+    mergeable: "MERGEABLE",
+  });
+
+  await metrics.sync(repo, (async () =>
+    pageResponse([pr51Initial, pr52Initial], false, null)) as unknown as typeof fetch);
+  expect(metrics.pullRows(repo, 52)[0].state).toBe("OPEN");
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+
+  const singleFetched: number[] = [];
+  let bulkCalls = 0;
+  let releaseMergedResponse!: () => void;
+  const waitForNullFirst = new Promise<void>((resolve) => {
+    releaseMergedResponse = resolve;
+  });
+
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query OpenPRConflicts")) {
+      return pageResponse(
+        [
+          {
+            number: 51,
+            state: "OPEN",
+            updatedAt: olderUpdated,
+            headRefName: pr51Initial.headRefName,
+            headRefOid: "sha-51-v2",
+            baseRefName: "develop",
+            baseRefOid: "base-v2",
+            isCrossRepository: false,
+            mergeable: "CONFLICTING",
+          },
+          {
+            number: 52,
+            state: "OPEN",
+            updatedAt: olderUpdated,
+            headRefName: pr52Initial.headRefName,
+            headRefOid: "sha-52-v2",
+            baseRefName: "develop",
+            baseRefOid: "base-v2",
+            isCrossRepository: false,
+            mergeable: "MERGEABLE",
+          },
+        ],
+        false,
+        null,
+      );
+    }
+    if (body.query.includes("query PR(")) {
+      singleFetched.push(body.variables.num);
+      if (body.variables.num === 51) {
+        // Resolve the null response first, then let PR #52's MERGED response arrive.
+        setTimeout(() => releaseMergedResponse(), 10);
+        return Response.json({ data: { repository: { pullRequest: null } } });
+      }
+      await waitForNullFirst;
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: makePR(52, {
+              state: "MERGED",
+              updatedAt: mergedUpdated,
+              headRefOid: "sha-52-v2",
+              baseRefName: "develop",
+              baseRefOid: "base-v2",
+              mergeable: "UNKNOWN",
+            }),
+          },
+        },
+      });
+    }
+    if (body.query.includes("states:[OPEN]")) {
+      bulkCalls++;
+      // Bulk fallback only queries OPEN PRs, so merged PR #52 is absent.
+      return pageResponse(
+        [
+          makePR(51, {
+            updatedAt: olderUpdated,
+            headRefOid: "sha-51-v2",
+            baseRefName: "develop",
+            baseRefOid: "base-v2",
+            mergeable: "CONFLICTING",
+          }),
+        ],
+        false,
+        null,
+      );
+    }
+    return pageResponse(
+      [makePR(900, { state: "MERGED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+      true,
+      "c-stale",
+    );
+  }) as unknown as typeof fetch);
+
+  expect(singleFetched).toEqual([51, 52]);
+  expect(bulkCalls).toBe(1);
+  const recoveredOpen = metrics.pullRows(repo, 51)[0];
+  expect(recoveredOpen.sha).toBe("sha-51-v2");
+  expect(recoveredOpen.conflict).toBeTrue();
+  const mergedRow = metrics.pullRows(repo, 52)[0];
+  expect(mergedRow.state).toBe("MERGED");
+  expect(mergedRow.sha).toBe("sha-52-v2");
+  expect(mergedRow.updated).toBe(mergedUpdated);
+});

@@ -741,7 +741,7 @@ export class Metrics {
               try {
                 if (hasDriftedError || useBulkOpenFallback || stopped(repo)) return;
                 const result = await graphql(singlePRQuery, { num });
-                if (hasDriftedError || useBulkOpenFallback || stopped(repo)) return;
+                if (hasDriftedError || stopped(repo)) return;
                 const full = result.pullRequest;
                 if (!full) {
                   useBulkOpenFallback = true;
