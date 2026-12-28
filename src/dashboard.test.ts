@@ -6675,7 +6675,11 @@ function resolveHeadlessBrowser(
   return browser;
 }
 
-function buildHeadlessBrowserArgs(url: string, userDataDir: string): string[] {
+function buildHeadlessBrowserArgs(
+  url: string,
+  userDataDir: string,
+  windowSize = "1280,620",
+): string[] {
   return [
     "--headless",
     "--disable-gpu",
@@ -6686,7 +6690,7 @@ function buildHeadlessBrowserArgs(url: string, userDataDir: string): string[] {
     "--disable-background-networking",
     "--no-proxy-server",
     `--user-data-dir=${userDataDir}`,
-    "--window-size=1280,620",
+    `--window-size=${windowSize}`,
     "--dump-dom",
     url,
   ];
@@ -7033,6 +7037,186 @@ test(
     }
   },
   HEADLESS_BROWSER_TEST_TIMEOUT_MS,
+);
+
+test(
+  "tablet release grid stacks to one column and reserves right inset for pixel rocket without text overlap",
+  async () => {
+    const { send, login } = setup();
+    await login();
+    const html = await (await send("")).text();
+    const publicationMatch = html.match(
+      /<section\b[^>]*\bid="publication"[^>]*>[\s\S]*?<\/section>/,
+    );
+    expect(publicationMatch).not.toBeNull();
+    const publicationHtml = publicationMatch![0];
+
+    const css = uiText("panel.css");
+    const desktopCss = stripMaxWidthMediaBlocks(css);
+    const baseSchedule = desktopCss.match(/(?:^|\n)\.schedule\s*\{([^}]*)\}/);
+    expect(baseSchedule).not.toBeNull();
+    expect(baseSchedule?.[1]).toMatch(/padding:\s*24px\s+calc\(7%\s*\+\s*\d+px\)\s+24px\s+24px;/);
+
+    const media990Start = css.indexOf("@media (max-width: 990px) {");
+    expect(media990Start).toBeGreaterThan(-1);
+    const media990End = css.indexOf("@media (max-width: 860px) {", media990Start);
+    expect(media990End).toBeGreaterThan(media990Start);
+    const media990 = css.slice(media990Start, media990End);
+    expect(media990).toMatch(/\.release-grid\s*\{\s*grid-template-columns:\s*1fr;\s*\}/);
+    expect(media990).toMatch(
+      /\.schedule\s*\{[^}]*padding:\s*24px\s+calc\(7%\s*\+\s*\d+px\)\s+24px\s+24px;[^}]*\}/,
+    );
+    expect(media990).toMatch(
+      /\.pixel-rocket\s*\{[^}]*width:\s*82px;[^}]*top:\s*50%;[^}]*right:\s*7%;[^}]*\}/,
+    );
+    expect(media990).not.toContain("width: 38%");
+    expect(media990).not.toContain("top: 56%");
+
+    const media760Start = css.indexOf("@media (max-width: 760px) {");
+    expect(media760Start).toBeGreaterThan(-1);
+    const media760Next = css.indexOf("@media (max-width: 760px) {", media760Start + 1);
+    expect(media760Next).toBeGreaterThan(media760Start);
+    const media760 = css.slice(media760Start, media760Next);
+    expect(media760).toMatch(
+      /\.schedule\s*\{[^}]*padding:\s*14px\s+calc\(12%\s*\+\s*\d+px\)\s+14px\s+20px;[^}]*\}/,
+    );
+
+    const browser = resolveHeadlessBrowser();
+    if (browser) {
+      const commonCss = uiText("common.css");
+      const fixtureHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>${commonCss}\n${css}</style>
+</head>
+<body>
+  <main class="wrap">
+    ${publicationHtml}
+  </main>
+  <pre id="layout-report"></pre>
+  <script>
+    const nextRelease = document.getElementById("next-release");
+    const nextDay = document.getElementById("next-release-day");
+    const nextRepo = document.getElementById("next-release-repo");
+    const projects = document.getElementById("projects");
+    nextRelease.textContent = "21:00 ART";
+    nextDay.textContent = "miércoles, 28 ene";
+    nextRepo.textContent = "franprince/stitch-orchestrator-release-pipeline y 3 más";
+    nextRepo.hidden = false;
+    projects.innerHTML =
+      '<div class="release-row"><strong>stitch-orchestrator</strong></div>' +
+      '<div class="release-row"><strong>companion-service</strong></div>';
+
+    const publication = document.getElementById("publication");
+    const grid = publication.querySelector(".release-grid");
+    const schedule = publication.querySelector(".schedule");
+    const rocket = publication.querySelector(".pixel-rocket");
+    const label = schedule.querySelector(".flex");
+    const rect = (el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const overlap = (a, b) => {
+      const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+      const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+      return { width: w, height: h };
+    };
+    const rocketRect = rect(rocket);
+    const items = {
+      label: rect(label),
+      nextRelease: rect(nextRelease),
+      nextDay: rect(nextDay),
+      nextRepo: rect(nextRepo),
+    };
+    const overlaps = Object.fromEntries(
+      Object.entries(items).map(([k, r]) => [k, overlap(r, rocketRect)]),
+    );
+    const gridStyle = getComputedStyle(grid);
+    const scheduleRect = rect(schedule);
+    const projectsRect = rect(projects);
+
+    publication.classList.add("unscheduled");
+    const unscheduled = {
+      scheduleDisplay: getComputedStyle(schedule).display,
+      releasePathDisplay: getComputedStyle(publication.querySelector(".release-path")).display,
+      gridDisplay: getComputedStyle(grid).display,
+    };
+    publication.classList.remove("unscheduled");
+
+    document.getElementById("layout-report").textContent = JSON.stringify({
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      gridDisplay: gridStyle.display,
+      gridTemplateColumns: gridStyle.gridTemplateColumns,
+      scheduleRect,
+      projectsRect,
+      rocketRect,
+      items,
+      overlaps,
+      unscheduled,
+    });
+  </script>
+</body>
+</html>`;
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch() {
+          return new Response(fixtureHtml, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        },
+      });
+      try {
+        const viewports = [
+          { size: "768,1024", stackedGrid: true },
+          { size: "820,1024", stackedGrid: true },
+          { size: "960,900", stackedGrid: true },
+          { size: "375,812", stackedGrid: false },
+        ];
+        for (const vp of viewports) {
+          const { stdout, stderr, exitCode, userDataDir } = await runHeadlessBrowser({
+            browser,
+            timeoutMs: HEADLESS_BROWSER_TIMEOUT_MS,
+            buildArgs: (dir) =>
+              buildHeadlessBrowserArgs(`http://127.0.0.1:${server.port}/`, dir, vp.size),
+          });
+          expect(existsSync(userDataDir)).toBeFalse();
+          if (exitCode !== 0) {
+            throw new Error(
+              `Headless browser (${vp.size}) exited with code ${exitCode}: ${stderr.slice(0, 500)}`,
+            );
+          }
+          const reportMatch = stdout.match(/<pre id="layout-report">([\s\S]*?)<\/pre>/);
+          expect(reportMatch).not.toBeNull();
+          const report = JSON.parse(reportMatch![1].replaceAll("&quot;", '"'));
+
+          // Rocket must be visible and every text block inside .schedule must clear it with zero overlap.
+          expect(report.rocketRect.width).toBeGreaterThan(70);
+          for (const key of ["label", "nextRelease", "nextDay", "nextRepo"] as const) {
+            expect(report.items[key].width).toBeGreaterThan(80);
+            expect(report.overlaps[key].width).toBe(0);
+            expect(report.items[key].right).toBeLessThanOrEqual(report.rocketRect.left + 0.5);
+          }
+
+          // Tablet widths (768..960px) stack .release-grid to a single column above #projects.
+          expect(report.projectsRect.top).toBeGreaterThanOrEqual(report.scheduleRect.bottom - 1);
+          if (vp.stackedGrid) {
+            expect(report.gridDisplay).toBe("grid");
+            expect(report.gridTemplateColumns.trim().split(/\s+/).length).toBe(1);
+          }
+
+          // .unscheduled state continues to hide .schedule and .release-path.
+          expect(report.unscheduled.scheduleDisplay).toBe("none");
+          expect(report.unscheduled.releasePathDisplay).toBe("none");
+          expect(report.unscheduled.gridDisplay).toBe("block");
+        }
+      } finally {
+        server.stop(true);
+      }
+    }
+  },
+  HEADLESS_BROWSER_TEST_TIMEOUT_MS * 2,
 );
 
 test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
