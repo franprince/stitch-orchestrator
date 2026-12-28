@@ -1789,3 +1789,47 @@ test("direct Worker.launch re-checks PR state after reading files and aborts if 
   expect(filesIndex).toBeGreaterThanOrEqual(0);
   expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
 });
+
+test("continueScope re-checks PR state after reading files and does not publish scope-repair eligibility if auto_merge is enabled during file reads", async () => {
+  const s = await rejectedLoop();
+  const w = s.boot();
+  const integration: Batch = {
+    id: "backup",
+    repo,
+    base_sha: base,
+    head: sha("6"),
+    pr: 333,
+    started: Date.now(),
+    session: "verified",
+    reviewVerdict: "ok",
+    pc: { run: 42, attempt: 1, checkIds: [2] },
+    recoveryChecked: Date.now(),
+    attempt: 1,
+    state: "waiting",
+    items: [{ pr: 332, head_sha: sha("7"), paths: ["src/demo.ts"] }],
+  };
+  w.save(integration, "waiting", pcWait);
+  w.q.db.run("UPDATE pr_eligibility SET updated=0");
+  let enabledAutoMerge = false;
+  s.config.onRead = (path) => {
+    if (!path.startsWith("pulls/23/files")) return;
+    s.pr.auto_merge = true;
+    enabledAutoMerge = true;
+  };
+  s.reads.length = 0;
+  await w.tick([repo]);
+  expect(enabledAutoMerge).toBeTrue();
+  expect(s.calls).toEqual([]);
+  const eligibility = s
+    .boot()
+    .eligibility()
+    .get(repo + ":23:" + source);
+  expect(eligibility?.status).not.toBe("eligible");
+  expect(eligibility?.status === "waiting" ? eligibility.reason : undefined).not.toBe(
+    "scope-repair",
+  );
+  const filesIndex = s.reads.findIndex((p) => p.startsWith("pulls/23/files"));
+  const pullAfterFilesIndex = s.reads.lastIndexOf("pulls/23");
+  expect(filesIndex).toBeGreaterThanOrEqual(0);
+  expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
+});

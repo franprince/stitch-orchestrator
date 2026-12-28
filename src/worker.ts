@@ -4226,8 +4226,7 @@ export class Worker {
     const { num, sha } = next;
     try {
       const api = this.client(repo);
-      const source = await inspectSource(api, repo, num, sha);
-      const { item } = source;
+      const { item } = await inspectSource(api, repo, num, sha);
       if (!item) {
         this.recordEligibility(repo, num, sha, {
           status: "waiting",
@@ -4242,7 +4241,7 @@ export class Worker {
       // guards. Publish one outcome, after the asynchronous checks finish.
       if (
         this.scope(api, repo, item, base) === "manual" &&
-        (await this.repairPlan(repo, item, base, undefined, { pull: source.pull })) &&
+        (await this.repairPlan(repo, item, base)) &&
         this.repairEnabled(repo, item)
       ) {
         this.recordEligibility(repo, num, sha, {
