@@ -166,7 +166,7 @@ export class BookmarkGroup {
     const match = (m: Member) => m.pr === pr && m.sha === sha;
     return !!(
       active?.members.some(match) ||
-      (!active && ((waiting && match(waiting.member)) || separate?.some(match)))
+      (!active && ((waiting && match(waiting.member)) || (separate?.[0] && match(separate[0]))))
     );
   }
   // Only an individually selected fallback can use the original PR path.
@@ -197,7 +197,7 @@ export class BookmarkGroup {
   private done(split = false) {
     const group = this.state.active!;
     if (split) {
-      this.state.separate = group.members;
+      this.state.separate = [...group.members, ...(this.state.separate ?? [])];
       this.state.since = this.now;
     }
     if (group.pr && group.head)
@@ -209,19 +209,19 @@ export class BookmarkGroup {
         group.head,
         group.base,
       ).save();
+    if (this.state.separate?.length) this.state.since = this.now;
     delete this.state.active;
     this.save();
   }
   async advance(heads: Map<number, string>) {
     const valid = (m: Member) => heads.get(m.pr) === m.sha;
     const state = this.state;
-    if (state.separate?.length) {
+    if (!state.active && state.separate?.length) {
       const first = state.separate[0];
       if (this.now - (state.since ?? 0) > 45 * 60000) state.separate.shift();
       state.separate = state.separate.filter(valid);
       if (first !== state.separate[0]) state.since = this.now;
       this.save();
-      if (state.separate.length) return;
     }
     if (
       state.waiting &&
@@ -229,10 +229,20 @@ export class BookmarkGroup {
     )
       delete state.waiting;
     if (!state.active) {
+      // A billing-only task is waiting on its own proof. It cannot join
+      // a batch or reserve the entire project while the PC is unavailable.
       const chosen = compatible(
-        this.offers.filter((o) => valid(member(o))),
+        this.offers.filter(
+          (o) => valid(member(o)) && !state.separate?.some((m) => matches(m, o.item)),
+        ),
         this.size,
       );
+      if (state.separate?.length && chosen.length < 2) {
+        if (chosen.length && !state.waiting)
+          state.waiting = { member: member(chosen[0]), since: this.now, base: chosen[0].base };
+        this.save();
+        return;
+      }
       if (!chosen.length) {
         if (!state.waiting && this.individualChecks.length) {
           state.separate = this.individualChecks.slice(0, 1);

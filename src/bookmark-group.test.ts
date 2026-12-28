@@ -247,3 +247,23 @@ test("a large first candidate cannot displace two compatible smaller PRs", () =>
   const big = { ...first, item: { ...first.item, pr: 10, head_sha: sha(10), lines: 1900 } };
   expect(compatible([big, ...s.offers], 4)).toEqual(s.offers);
 });
+
+test("an individual billing wait does not block an independent group or authorize a second individual job", async () => {
+  const s = fixture();
+  s.heads.set(10, sha(10));
+  const waiting = s.boot();
+  waiting.individual(10, sha(10));
+  await waiting.advance(s.heads);
+  expect(s.boot().solo(10, sha(10))).toBeTrue();
+  await s.tick(1);
+  expect(s.calls).toEqual([]);
+  expect(s.boot().priority(8, sha(8))).toBeTrue();
+  await s.tick();
+  expect(s.calls).toEqual(["POST git/trees", "POST git/commits", "POST git/refs", "POST pulls"]);
+  expect(s.boot().solo(10, sha(10))).toBeFalse();
+  await s.tick();
+  s.config.job = "success";
+  await s.tick();
+  expect(s.calls.at(-1)).toBe("PUT pulls/20/merge");
+  expect(s.boot().solo(10, sha(10))).toBeTrue();
+});

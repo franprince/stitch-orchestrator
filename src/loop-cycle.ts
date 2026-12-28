@@ -264,6 +264,30 @@ export class LoopCycle {
         )
           synchronized.add(row.num);
       }
+    // Keep space for collecting pending reviews and rotating the backlog.
+    // A receipt ranks a task, never authorizes it. inspect rechecks the
+    // current patch, task, feedback and base before offering it to a group.
+    const readyMembers = new Set<string>();
+    if (group) {
+      for (const t of relevant
+        .filter((t) => t.state === "COMPLETED" && t.pr)
+        .sort((a, b) => seen(a) - seen(b))) {
+        const n = t.pr!;
+        const row = rows.get(n);
+        const job = prior.get(n);
+        if (
+          row?.state !== "OPEN" ||
+          row.draft ||
+          row.conflict ||
+          row.rejected ||
+          t.ambiguousPR ||
+          t.remoteArchived
+        )
+          continue;
+        if (job?.sha === row.sha && job.approved) readyMembers.add(t.id);
+        if (readyMembers.size === 2) break;
+      }
+    }
     const priority = (t: LoopTask) => {
       const sha = t.pr && rows.get(t.pr)?.sha;
       if (t.pr && sha) {
@@ -274,7 +298,15 @@ export class LoopCycle {
         // changed task once before the PC check expires.
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
       }
+      if (readyMembers.has(t.id)) return 1.5;
       if (pending.has(t.id)) return 1;
+      if (
+        group &&
+        t.state === "COMPLETED" &&
+        t.pr &&
+        !this.recent.has(board.workspace + "/" + t.id)
+      )
+        return 0.75;
       return t.pr && synchronized.has(t.pr) ? 0.5 : 0;
     };
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));

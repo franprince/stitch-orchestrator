@@ -11,3 +11,4 @@
 11. Separate reported billing interruptions from defect handling, use the existing dispatcher and confirmation path, and require a completed task before merge.
 12. Change the managed runner expression and pin both workflow generations. Use a repository variable driven by the PC's verified annotation and clock. Accept direct jobs only through the current Loop queue, authenticate them independently, and test expiration, recovery and refusal. Deploy both sides before enabling the workflow and observe ordinary work without dispatching a work PR by hand.
 13. Persist the selected heads and base, combine GitHub test merges in a separate namespace, reuse the managed CI gate, and revalidate inputs before merging. Test in-memory publication and stale, failing and paused work.
+14. Prioritize up to two approved current heads for regrouping, retain pending individual work, and keep other review slots available.
