@@ -1698,3 +1698,19 @@ test("Worker.launch rejects foreign, forged, and mutated verified scope repair s
   await w.launch(ownPlan);
   expect(mutated.calls).toEqual([]);
 });
+
+test("Worker.launch revalidates mutable controls when changes are requested between plan and launch on the same worker", async () => {
+  type LaunchPlan = Parameters<Worker["launch"]>[0];
+  const s = await rejectedLoop();
+  const w = s.boot();
+  const plan: LaunchPlan | undefined = await w.plan(repo);
+  expect(plan?.scopeRepair).toBeDefined();
+  if (!plan?.scopeRepair) throw Error("expected scope repair plan");
+
+  s.config.changes = true;
+  s.reads.length = 0;
+  await w.launch(plan);
+  expect(s.calls).toEqual([]);
+  expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(1);
+  expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+});

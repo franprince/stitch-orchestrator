@@ -392,6 +392,7 @@ export class Worker {
   private readonly store: BatchStore;
   private readonly planNotes = new PlanningNotes();
   private readonly verifiedScopeRepairs = new WeakMap<Plan, VerifiedScopeRepair>();
+  private activeDispatchScopeRepair?: { plan: Plan; verified: VerifiedScopeRepair };
   nextPlanningExpiry(now: number) {
     return this.planNotes.nextExpiry(now);
   }
@@ -2336,6 +2337,12 @@ export class Worker {
   }
 
   async launch(input: Plan, failed?: number | Batch) {
+    const dispatchVerified =
+      this.activeDispatchScopeRepair?.plan === input
+        ? this.activeDispatchScopeRepair.verified
+        : undefined;
+    this.activeDispatchScopeRepair = undefined;
+    this.verifiedScopeRepairs.delete(input);
     const { astraBatch, resumeRepair, automaticReview, ...plan } = input;
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
     if (this.controls.stopped(plan.repo)) return;
@@ -2348,7 +2355,7 @@ export class Worker {
       return;
     if (plan.scopeRepair) {
       if (astraBatch !== undefined || failedPR || resumeRepair || plan.items.length !== 1) return;
-      return this.launchScopeRepair(plan, this.consumeVerifiedScopeRepair(input));
+      return this.launchScopeRepair(plan, dispatchVerified);
     }
     if (
       !plan.items.every((item) =>
@@ -4258,6 +4265,7 @@ export class Worker {
         );
       } else plan = await this.nextPlan(r);
       if (!plan) return;
+      const verifiedScopeRepair = this.consumeVerifiedScopeRepair(plan);
       // A request may arrive while the ordinary planner is reading GitHub.
       if (
         this.requests
@@ -4279,7 +4287,14 @@ export class Worker {
         plan.items.length > latest.batchSize
       )
         return;
-      await this.launch(plan);
+      this.activeDispatchScopeRepair = verifiedScopeRepair
+        ? { plan, verified: verifiedScopeRepair }
+        : undefined;
+      try {
+        await this.launch(plan);
+      } finally {
+        this.activeDispatchScopeRepair = undefined;
+      }
       return;
     }
     const b = pending;
