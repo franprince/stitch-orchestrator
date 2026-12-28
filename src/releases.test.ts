@@ -667,15 +667,11 @@ test("tick runs distinct repositories concurrently up to the configured bound", 
   const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
   const makeDelayedClient = (
     delays: Record<string, number>,
-    tracker: {
-      activeRepos: Map<string, number>;
-      peak: number;
-      perRepo: Record<string, number>;
-    },
+    tracker: { active: number; peak: number; perRepo: Record<string, number> },
   ) => {
     return (r: string) => async (path: string) => {
-      tracker.activeRepos.set(r, (tracker.activeRepos.get(r) ?? 0) + 1);
-      tracker.peak = Math.max(tracker.peak, tracker.activeRepos.size);
+      tracker.active++;
+      tracker.peak = Math.max(tracker.peak, tracker.active);
       tracker.perRepo[r] = (tracker.perRepo[r] ?? 0) + 1;
       try {
         await Bun.sleep(delays[r] ?? 15);
@@ -687,19 +683,13 @@ test("tick runs distinct repositories concurrently up to the configured bound", 
         if (path === "pulls") return { number: 77 };
         return [];
       } finally {
-        const remaining = (tracker.activeRepos.get(r) ?? 1) - 1;
-        if (remaining <= 0) tracker.activeRepos.delete(r);
-        else tracker.activeRepos.set(r, remaining);
+        tracker.active--;
       }
     };
   };
 
   // Default concurrency (4): all 4 repos overlap and finish near slowest single repo
-  const parallelTracker = {
-    activeRepos: new Map<string, number>(),
-    peak: 0,
-    perRepo: {} as Record<string, number>,
-  };
+  const parallelTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
   const delays = {
     "nihongo-renshuu": 20,
     "asaichi-coffee": 15,
@@ -712,11 +702,7 @@ test("tick runs distinct repositories concurrently up to the configured bound", 
   const parallelMs = performance.now() - startParallel;
 
   // Serial baseline (concurrency = 1) for direct comparison
-  const serialTracker = {
-    activeRepos: new Map<string, number>(),
-    peak: 0,
-    perRepo: {} as Record<string, number>,
-  };
+  const serialTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
   const serial = new Releases(new Queue().db, makeDelayedClient(delays, serialTracker), 1);
   const startSerial = performance.now();
   await serial.tick(repos, date);
@@ -733,12 +719,8 @@ test("tick runs distinct repositories concurrently up to the configured bound", 
     "checking",
   ]);
 
-  // Explicit bound override (concurrency = 2): never exceeds 2 concurrent repos
-  const boundedTracker = {
-    activeRepos: new Map<string, number>(),
-    peak: 0,
-    perRepo: {} as Record<string, number>,
-  };
+  // Explicit bound override (concurrency = 2): never exceeds 2 concurrent API calls
+  const boundedTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
   const bounded = new Releases(new Queue().db, makeDelayedClient(delays, boundedTracker), 2);
   await bounded.tick(repos, date);
   expect(boundedTracker.peak).toBe(2);
@@ -1620,4 +1602,84 @@ test("monitor queries commits/main after actions/runs so an advancing release co
   expect(calls).toContain("deployments?environment=Production&sha=tagged");
   expect(calls).not.toContain("deployments?environment=Production&sha=merged");
   expect(calls).not.toContain("deployments/5/statuses");
+});
+
+test("tick shares the concurrency limit across repositories and internal read waves", async () => {
+  const twoRepos = ["nihongo-renshuu", "asaichi-coffee"];
+  const makeQueuedClient = () => {
+    let activeCalls = 0;
+    let peakCalls = 0;
+    const client = (): API => async (path) => {
+      activeCalls++;
+      peakCalls = Math.max(peakCalls, activeCalls);
+      try {
+        await Bun.sleep(12);
+        if (path.startsWith("branches/"))
+          return { commit: { sha: path === "branches/main" ? base : dev } };
+        if (path.startsWith("compare/")) return range;
+        if (path.startsWith("actions/workflows/")) return { state: "active" };
+        if (path === "git/refs") return { object: { sha: dev } };
+        if (path === "pulls") return { number: 77 };
+        return [];
+      } finally {
+        activeCalls--;
+      }
+    };
+    return { client, peakCalls: () => peakCalls };
+  };
+
+  // 1. Two repositories with concurrency = 2 must never run 4 simultaneous queries
+  const twoRepoTracker = makeQueuedClient();
+  const twoRepoScheduler = new Releases(new Queue().db, twoRepoTracker.client, 2);
+  await twoRepoScheduler.tick(twoRepos, date);
+  const twoRepoPeakCalls = twoRepoTracker.peakCalls();
+  expect(twoRepoPeakCalls).toBe(2);
+  expect(twoRepoScheduler.list().map((item) => item.state)).toEqual(["checking", "checking"]);
+
+  // 2. Explicit tick() concurrency override (2 on a concurrency = 4 instance) caps total queries at 2
+  const overrideTracker = makeQueuedClient();
+  const overrideScheduler = new Releases(new Queue().db, overrideTracker.client, 4);
+  await overrideScheduler.tick(twoRepos, date, 2);
+  const overrideTickPeakCalls = overrideTracker.peakCalls();
+  expect(overrideTickPeakCalls).toBe(2);
+  expect(overrideScheduler.list().map((item) => item.state)).toEqual(["checking", "checking"]);
+
+  // 3. Two repositories in 3-way reconcile waves with concurrency = 3 share the 3-call budget
+  let reconcileActive = 0;
+  let reconcilePeakCalls = 0;
+  const reconcileDb = new Queue().db;
+  const reconcileScheduler = new Releases(
+    reconcileDb,
+    () => async (path) => {
+      reconcileActive++;
+      reconcilePeakCalls = Math.max(reconcilePeakCalls, reconcileActive);
+      try {
+        await Bun.sleep(12);
+        if (path.startsWith("branches/"))
+          return { commit: { sha: path === "branches/main" ? base : dev } };
+        return [];
+      } finally {
+        reconcileActive--;
+      }
+    },
+    3,
+  );
+  for (const r of twoRepos) {
+    reconcileDb.run("INSERT INTO releases VALUES(?,?,?)", [
+      r,
+      "reconcile-cap",
+      JSON.stringify({
+        repo: r,
+        version: "reconcile-cap",
+        state: "creating",
+        start: +date,
+        main: base,
+        dev,
+        write: { op: "ref", at: +date - 120000 },
+      }),
+    ]);
+  }
+  await reconcileScheduler.tick(twoRepos, date);
+  expect(reconcilePeakCalls).toBe(3);
+  expect(reconcileScheduler.list().map((item) => item.state)).toEqual(["creating", "creating"]);
 });
