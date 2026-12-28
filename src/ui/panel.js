@@ -1354,7 +1354,8 @@ function buildViewUrl(activeFilters) {
   };
   set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
   const hash = location.hash || "";
-  const inWorkspace = hash !== "#releases" && hash !== "#loops";
+  const inLoops = hash === "#loops";
+  const inWorkspace = hash !== "#releases" && !inLoops;
   if (inWorkspace) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
@@ -1372,6 +1373,8 @@ function buildViewUrl(activeFilters) {
         set(id, $(id).value);
       }
     }
+  } else if (inLoops) {
+    loopPanel.serializeUrl(next);
   }
   const qs = next.toString();
   return "/dashboard" + (qs ? "?" + qs : "") + hash;
@@ -1392,7 +1395,11 @@ function hydrateFromUrl(urlParams) {
   const repoParam = urlParams.get("repo");
   if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
   const hash = location.hash || "";
-  if (hash === "#releases" || hash === "#loops") return;
+  if (hash === "#releases") return;
+  if (hash === "#loops") {
+    loopPanel.hydrateUrl(urlParams);
+    return;
+  }
   const integrated = hash === integratedHash;
   loose = overview() && urlParams.get("loose") === "1";
   const groups = overview() && !loose;
@@ -3027,6 +3034,9 @@ async function sendMutation(url, fields, options = {}) {
     if (staleStatuses.includes(res.status)) {
       return { outcome: "stale", status: res.status, data: payload };
     }
+    if (res.status === 400) {
+      return { outcome: "validation_error", status: res.status, data: payload };
+    }
     if (res.ok) {
       return { outcome: "ok", status: res.status, data: payload };
     }
@@ -3118,7 +3128,10 @@ function createModalMutation(options = {}) {
     status.replaceChildren();
     alert.textContent = error;
     restoreCloseLabel();
-    if (defaultSubmit) defaultSubmit.hidden = false;
+    if (defaultSubmit) {
+      defaultSubmit.hidden = false;
+      defaultSubmit.disabled = false;
+    }
   }
 
   function setStatus(message = "") {
@@ -4531,14 +4544,26 @@ function isReleaseBusy(release) {
 function releaseBusyMessage(repo, withPeriod = true) {
   return "Ya hay una release en curso para " + repo + (withPeriod ? "." : "");
 }
+function hasReleaseTargetOptions(target = $("target")) {
+  if (!target) return false;
+  if (target.options) return target.options.length > 0;
+  return Boolean(target.children?.length);
+}
 function confirmRepo() {
-  const repo = $("target").value;
-  const latest = latestReleaseFor(repo);
+  const target = $("target");
+  const repo = target.value;
+  const latest = repo ? latestReleaseFor(repo) : null;
   const busy = isReleaseBusy(latest);
   $("confirmRepo").value = repo;
-  $("warning").textContent = busy
-    ? releaseBusyMessage(repo, false)
-    : "Publicar en producción · " + repo;
+  if (!repo) {
+    $("warning").textContent = hasReleaseTargetOptions(target)
+      ? "Elegí un proyecto habilitado para crear una release."
+      : "No hay proyectos habilitados para crear una release.";
+  } else {
+    $("warning").textContent = busy
+      ? releaseBusyMessage(repo, false)
+      : "Publicar en producción · " + repo;
+  }
   $("submit").disabled = busy || !repo;
   if (typeof syncReleaseModal === "function") syncReleaseModal(repo, busy, latest);
 }
@@ -4567,6 +4592,13 @@ function onboardingEntries() {
   ]);
 }
 const hasOnboardingAlert = () => onboardingEntries().some(([, info]) => info.error);
+function syncFormRevision(form, revision) {
+  const value = String(revision ?? 0);
+  for (const input of form.querySelectorAll?.('input[name="revision"]') ?? []) input.value = value;
+  const named = form.elements?.revision;
+  if (named && "value" in named) named.value = value;
+  if (form._revisionInput && "value" in form._revisionInput) form._revisionInput.value = value;
+}
 function workerForm(className, action = "/dashboard/worker") {
   const form = el("form", className);
   form.method = "post";
@@ -4575,7 +4607,9 @@ function workerForm(className, action = "/dashboard/worker") {
     ["csrf", data.csrf],
     ["revision", data.quota?.revision ?? 0],
   ]) {
-    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+    const input = Object.assign(el("input"), { type: "hidden", name, value });
+    if (name === "revision") form._revisionInput = input;
+    form.append(input);
   }
   return form;
 }
@@ -4731,6 +4765,26 @@ function settingsGroup(label, summary, ...content) {
     ...content,
   );
 }
+function normalizeNonNegativeInt(value) {
+  const text = String(value ?? "");
+  return /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, "") : text;
+}
+function normalizeNumericInput(input) {
+  if (input?.type !== "number") return;
+  const raw = String(input.value ?? "");
+  const normalized = normalizeNonNegativeInt(raw);
+  if (normalized !== raw) input.value = normalized;
+}
+function normalizeNumericInputs(form) {
+  const fromQuery = form.querySelectorAll?.('input[type="number"]') ?? [];
+  const fromElements =
+    form.elements && typeof form.elements[Symbol.iterator] === "function"
+      ? [...form.elements]
+      : Object.values(form.elements || {});
+  for (const control of new Set([...fromQuery, ...fromElements])) {
+    normalizeNumericInput(control);
+  }
+}
 function firstInvalidControl(form) {
   const match = form.querySelector?.("input:invalid, select:invalid, textarea:invalid");
   if (match?.validity && !match.validity.valid) return match;
@@ -4788,6 +4842,7 @@ function reviewControls(...intro) {
     if (input.tagName === "SELECT")
       for (let i = min; i <= max; i++) input.add(new Option(String(i), String(i)));
     Object.assign(input, { name, value, required: true });
+    if (input.type === "number") input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", title);
     const description = el("small", "", detail);
     description.id = "hint-" + name;
@@ -4921,6 +4976,7 @@ function reviewControls(...intro) {
       inputMode: "numeric",
       placeholder: "Auto",
     });
+    input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", label);
     quota.append(el("label", "", span("", label), span("muted", String(count)), input));
     return input;
@@ -4987,6 +5043,7 @@ function reviewControls(...intro) {
   form.onsubmit = (event) => {
     event.preventDefault();
     if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
     if (typeof form.checkValidity === "function" && !form.checkValidity()) {
       const invalid = firstInvalidControl(form);
       if (invalid) {
@@ -5151,7 +5208,10 @@ function providerSummary(routine) {
   return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
 }
 function projectControls(initialRepo) {
-  const projects = data.projectSettings;
+  let projects = [];
+  let loops = [];
+  let eligible = [];
+  let choices = [];
   const form = workerForm("review-controls project-controls");
   const body = div("dialog-body");
   const editor = div("project-editor");
@@ -5166,7 +5226,7 @@ function projectControls(initialRepo) {
     return input;
   }
   function limit(name, value) {
-    return Object.assign(el("input"), {
+    const input = Object.assign(el("input"), {
       name,
       type: "number",
       min: 0,
@@ -5176,16 +5236,25 @@ function projectControls(initialRepo) {
       placeholder: "Sin tope propio",
       value: value ?? "",
     });
+    input.onblur = () => normalizeNumericInput(input);
+    return input;
   }
-  const loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
-  const eligible = loops.filter((p) => p.routine);
-  const choices = projects.map((p) => [p.repo, p.repo]);
-  if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
-  const repoSelect = select(
-    "repo",
-    choices.some(([key]) => key === initialRepo) ? initialRepo : choices[0][0],
-    choices,
-  );
+  const repoSelect = select("repo", "", []);
+  const syncFromSnapshot = (preferred) => {
+    projects = data.projectSettings ?? [];
+    loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
+    eligible = loops.filter((p) => p.routine);
+    choices = projects.map((p) => [p.repo, p.repo]);
+    if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
+    repoSelect.replaceChildren();
+    for (const [key, title] of choices)
+      repoSelect.append(Object.assign(el("option", "", title), { value: key }));
+    const target = choices.some(([key]) => key === preferred) ? preferred : (choices[0]?.[0] ?? "");
+    repoSelect.value = target;
+    syncFormRevision(form, data.quota?.revision ?? 0);
+    return target;
+  };
+  syncFromSnapshot(initialRepo);
   const providerFields = (routine, update) => {
     const inputs = loopRoles.map(([key]) => {
       const choices = [
@@ -5195,7 +5264,10 @@ function projectControls(initialRepo) {
       if (!routine) choices.unshift(["keep", "Sin cambios"]);
       const picker = select(key, routine ? (routine[key] ?? "claude") : "keep", choices);
       picker.disabled = !routine && !eligible.length;
-      picker.onchange = () => update(inputs);
+      picker.onchange = () => {
+        update(inputs);
+        syncDirty();
+      };
       return picker;
     });
     const shortcut = (value, label) => {
@@ -5204,8 +5276,8 @@ function projectControls(initialRepo) {
         label,
         () => {
           for (const input of inputs) input.value = value;
-          dirty = true;
           update(inputs);
+          syncDirty();
         },
         label,
       );
@@ -5236,21 +5308,54 @@ function projectControls(initialRepo) {
   const mutation = createModalMutation({ actions, submitButton: save });
   form._modalMutation = mutation;
   let active;
-  let dirty = false;
+  let isDirty = () => false;
+  const confirmMessage = () =>
+    active === "*"
+      ? "Hay cambios sin guardar en los proyectos de Loops."
+      : "Hay cambios sin guardar en este proyecto.";
   const confirm = createInlineConfirm({
     message: "Hay cambios sin guardar en este proyecto.",
     cancelLabel: "Seguir editando",
     proceedLabel: "Descartar cambios",
     onProceed: (next) => next.run?.(),
   });
+  const syncDirty = () => {
+    if (!isDirty()) confirm.clear();
+  };
+  const bulkChanged = (inputs) => {
+    const chosen = inputs.filter((input) => input.value !== "keep");
+    return eligible.filter((p) =>
+      chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
+    ).length;
+  };
+  const trimValue = (value) => String(value ?? "").trim();
+  function resetLock(preferred = active) {
+    if (!mutation.isLocked()) return;
+    syncFromSnapshot(preferred);
+    save.disabled = false;
+    mutation.setIdle();
+  }
   function leave(origin, run) {
-    if (form.dataset.busy === "1" || mutation.isLocked()) return;
-    if (dirty) confirm.show({ origin, run });
-    else run();
+    if (form.dataset.busy === "1") return;
+    if (isDirty()) {
+      confirm.show({
+        origin,
+        run: () => {
+          resetLock();
+          run();
+        },
+        message: confirmMessage(),
+      });
+      return;
+    }
+    resetLock();
+    run();
   }
   function render(repo) {
+    if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
-    dirty = false;
+    isDirty = () => false;
+    syncDirty();
     mutation.setIdle();
     editor.replaceChildren();
     jumps.replaceChildren();
@@ -5263,17 +5368,17 @@ function projectControls(initialRepo) {
         .map((p) => p.repo)
         .sort()
         .join(",");
+      let bulkInputs = [];
       const fields = providerFields(null, (inputs) => {
-        const chosen = inputs.filter((input) => input.value !== "keep");
-        const changed = eligible.filter((p) =>
-          chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
-        ).length;
+        bulkInputs = inputs;
+        const changed = bulkChanged(inputs);
         save.disabled = !changed;
-        save.textContent =
-          chosen.length && !changed
-            ? "Sin cambios"
-            : "Aplicar a " + eligible.length + plural(eligible.length, " proyecto", " proyectos");
+        save.textContent = !changed
+          ? "Sin cambios"
+          : "Aplicar a " + changed + plural(changed, " proyecto", " proyectos");
       });
+      isDirty = () => bulkChanged(bulkInputs) > 0;
+      syncDirty();
       editor.append(
         Object.assign(el("input"), { type: "hidden", name: "targets", value: targets }),
         div(
@@ -5297,7 +5402,15 @@ function projectControls(initialRepo) {
       body.scrollTop = 0;
       return;
     }
-    const { routine, ci, workflows } = projects.find((p) => p.repo === repo);
+    const entry = projects.find((p) => p.repo === repo);
+    if (!entry) return;
+    const { routine, ci, workflows } = entry;
+    const tracked = [];
+    const track = (input, initial, normalize = (value) => String(value ?? "")) => {
+      const expected = normalize(initial);
+      tracked.push(() => normalize(input.value) !== expected);
+      return input;
+    };
     const section = (symbol, title, ...content) => {
       const heading = el("h3", "settings-heading flex", icon(symbol), title);
       heading.tabIndex = -1;
@@ -5325,11 +5438,19 @@ function projectControls(initialRepo) {
         }),
         { recent: 0, total: 0 },
       );
+      let providerInputs = [];
+      const fields = providerFields(routine, (inputs) => {
+        providerInputs = inputs;
+      });
+      for (const input of providerInputs) track(input, routine[input.name] ?? "claude");
       section(
         "loops",
         "Proveedores de Loops",
-        ...providerFields(routine, () => {}),
-        field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
+        ...fields,
+        field(
+          "Tope de Claude en 5 h",
+          track(limit("claudeLimit", routine.limit), routine.limit, trimValue),
+        ),
         div(
           "routine-usage",
           el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
@@ -5363,10 +5484,13 @@ function projectControls(initialRepo) {
           "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
         ),
       );
-    const policy = select("ci", ci, [
-      ["auto", "GitHub con respaldo en la PC"],
-      ["github", "Solo GitHub"],
-    ]);
+    const policy = track(
+      select("ci", ci, [
+        ["auto", "GitHub con respaldo en la PC"],
+        ["github", "Solo GitHub"],
+      ]),
+      ci,
+    );
     const hint = note("");
     const describe = () => {
       hint.textContent =
@@ -5374,7 +5498,10 @@ function projectControls(initialRepo) {
           ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
           : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
     };
-    policy.onchange = describe;
+    policy.onchange = () => {
+      describe();
+      syncDirty();
+    };
     describe();
     section(
       "workflow",
@@ -5410,7 +5537,10 @@ function projectControls(initialRepo) {
         "Lotes",
         div(
           "project-fields",
-          field("Máximo de intentos en 24 h", limit("batchLimit", data.quota.caps[repo])),
+          field(
+            "Máximo de intentos en 24 h",
+            track(limit("batchLimit", data.quota.caps[repo]), data.quota.caps[repo], trimValue),
+          ),
           div(
             "project-usage",
             el("strong", "", data.quota.counts[repo] + " usados en 24 h"),
@@ -5422,6 +5552,8 @@ function projectControls(initialRepo) {
         ),
       );
     } else section("layers", "Lotes", note("Este proyecto no procesa lotes."));
+    isDirty = () => tracked.some((changed) => changed());
+    syncDirty();
     body.scrollTop = 0;
   }
   repoSelect.onchange = () => {
@@ -5429,12 +5561,13 @@ function projectControls(initialRepo) {
     repoSelect.value = active;
     leave(repoSelect, () => render(next));
   };
-  editor.oninput = () => {
-    dirty = true;
-  };
+  editor.oninput = syncDirty;
+  editor.onchange = syncDirty;
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!mutation.isLocked()) void submitMutation(form, save, "worker");
+    if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
+    void submitMutation(form, save, "worker");
   };
   body.append(div("project-nav", field("Proyecto", repoSelect), jumps), editor);
   form.append(body, div("modal-footer", confirm.node, mutation.feedback, actions));
@@ -5442,7 +5575,10 @@ function projectControls(initialRepo) {
   return {
     form,
     guard: () =>
-      confirm.guardClose(() => dirty && !mutation.isLocked() && !form.closest("[hidden]")),
+      confirm.guardClose(
+        () => isDirty() && !mutation.isLocked() && !form.closest("[hidden]"),
+        (origin) => confirm.show({ origin, closeOnProceed: true, message: confirmMessage() }),
+      ),
     beforeTab: (run) =>
       leave(repoSelect, () => {
         render(active);
@@ -5621,10 +5757,13 @@ function healthDetail(options = {}) {
   const buttons = [];
   const panels = new Map();
   let currentTab;
+  const titleForTab = (id) => (id === "projects" ? "Configuración" : "Estado del servicio");
   const selectTab = (id, moveFocus = false, confirmed = false) => {
     if (currentTab === "projects" && id !== currentTab && !confirmed)
       return projectPanel.beforeTab(() => selectTab(id, true, true));
     currentTab = id;
+    const title = $("detail-title");
+    if (title) title.textContent = titleForTab(id);
     for (const btn of buttons) {
       const activeTab = btn.dataset.tab === id;
       btn.setAttribute("aria-selected", String(activeTab));
@@ -5678,10 +5817,7 @@ function healthDetail(options = {}) {
     }
   };
   selectTab(initial);
-  showDetail(
-    initial === "projects" ? "Configuración" : "Estado del servicio",
-    div("service-status", ...status, tablist, ...panels.values()),
-  );
+  showDetail(titleForTab(initial), div("service-status", ...status, tablist, ...panels.values()));
   projectPanel?.guard();
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
@@ -5949,6 +6085,8 @@ async function submitMutation(form, submitter, kind) {
   if (form.dataset.busy === "1") return;
   const inModal = Boolean($("modal")?.contains?.(form));
   if (kind === "release" && inModal && !validateReleaseRetryBeforeSubmit()) return;
+  if (kind === "worker" && typeof normalizeNumericInputs === "function")
+    normalizeNumericInputs(form);
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
@@ -6003,7 +6141,7 @@ async function submitMutation(form, submitter, kind) {
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
       timeoutMs: kind === "recover" ? 45000 : 15000,
-      staleStatuses: [400, 409],
+      staleStatuses: kind === "worker" ? [409] : [400, 409],
       includeCsrf: false,
     });
     if (result.outcome === "session_expired") {
@@ -6123,6 +6261,13 @@ async function submitMutation(form, submitter, kind) {
       guard.release();
       restoreReleaseTarget(body.get("repo"));
       refreshedModal = true;
+    } else if (
+      currentRelease() &&
+      payload?.snapshot &&
+      modalMutation?.isLocked?.() &&
+      hasReleaseTargetOptions()
+    ) {
+      $("target").disabled = false;
     }
     if (currentRelease() && !modalMutation) $("warning").textContent = message;
   } catch {

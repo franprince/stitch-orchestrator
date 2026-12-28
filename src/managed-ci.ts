@@ -11,21 +11,24 @@ export const managedWorkflow = ".github/workflows/stitch-ci.yml";
 export const managedJobs = ["Stitch verify"];
 // Pin the reviewed file distributed with the dispatcher. A matching name
 // alone is insufficient to admit a new project or a self-hosted execution.
+const routedHash = "1368a63c9ca3570013c6615bde81338ee2a06f9c8b847334f0c94ea201557c4f";
+const routedHashes = new Set([routedHash]);
 const managedHashes = new Set([
+  routedHash,
   "202d396e8e7edef227e66b3fa0aa6b0d3975aef9876d38f234a9872ee4e42f19",
   "319b9e38ceb72d83d2ddf37ccd26eabe5ce76e17ce9294a09b03d506b7e0b0a0",
   // Bookmark #98 predates native toolchain setup and uses single quotes.
   "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
 ]);
 const workflowPath = "contents/" + managedWorkflow + "?ref=";
-async function trustedBlob(api: API, base: string): Promise<string | undefined> {
+async function trustedBlob(api: API, base: string, routed = false): Promise<string | undefined> {
   const source = await api(workflowPath + base);
   if (
     source?.type !== "file" ||
     source.encoding !== "base64" ||
     !source.content ||
     !source.sha ||
-    !managedHashes.has(
+    !(routed ? routedHashes : managedHashes).has(
       createHash("sha256").update(Buffer.from(source.content, "base64")).digest("hex"),
     )
   )
@@ -38,6 +41,16 @@ export async function trustedCI(api: API, base: string, head: string) {
   if (!blob) return false;
   const candidate = await api(workflowPath + head);
   return candidate?.type === "file" && candidate.sha === blob;
+}
+
+// A PR opened on the previous pinned template may adopt only the reviewed
+// upgrade from develop. Its own workflow must still equal its original base.
+export async function canUpgradeCI(api: API, target: Dependency, live: string, changed: string) {
+  return (
+    target.repo === "bookmark-save" &&
+    (await trustedBlob(api, live, true)) === changed &&
+    (await trustedCI(api, target.base, target.head))
+  );
 }
 
 // Only for a non-forced branch update. The verified ancestor comparison

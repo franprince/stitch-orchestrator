@@ -12,9 +12,9 @@ import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
 import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
-import { canAdoptCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
+import { canAdoptCI, canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
-import { decision, prepareReview } from "./primary-review";
+import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
 import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
@@ -38,16 +38,7 @@ const instructions = [
   "obsolete solo si evidencia concreta confirma que el objetivo ya se cumplió por otra vía o el trabajo perdió valor. Un conflicto, fallo de CI o título parecido no es prueba de obsolescencia.",
   "wait si hay riesgo sensible, incertidumbre o faltan datos. path debe ser una ruta del diff o vacío. reason en español, hasta 500 caracteres, sin código, enlaces ni secretos.",
 ].join("\n");
-const schema = {
-  type: "object",
-  properties: {
-    verdict: { type: "string", enum: verdicts },
-    path: { type: "string" },
-    reason: { type: "string" },
-  },
-  required: ["verdict", "path", "reason"],
-  additionalProperties: false,
-};
+const schema = decisionSchema(verdicts);
 type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "resume" | "clarify" | "repair" | "obsolete" | "merged";
   note: string;
@@ -77,9 +68,10 @@ export class LoopReview {
     input: string,
     paths: string[],
     current: () => boolean,
+    signal?: AbortSignal,
   ) {
     const env = this.config.env ?? {};
-    if (input.length > 300_000) return;
+    if (signal?.aborted || input.length > 300_000) return;
     const pc = this.effects.prefersCodex(repo, "reviewer");
     if (!pc && !loopModelAvailable(repo, env)) return;
     const task =
@@ -92,6 +84,7 @@ export class LoopReview {
       subject,
       key,
       async () => {
+        if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
         if (!current() || this.effects.prefersCodex(repo, "reviewer")) throw Error("Stale");
         const reply = await loopOpinion(
           repo,
@@ -104,6 +97,7 @@ export class LoopReview {
             schemaName: "loop_review",
             schema,
             maxOutputTokens: 4096,
+            signal,
           },
         );
         const value = decision(reply.text, verdicts, paths);
@@ -121,6 +115,7 @@ export class LoopReview {
           ? JSON.stringify({ provider: "codex", purpose: "task", input: JSON.parse(input) })
           : undefined,
       },
+      signal,
     );
     if (result.state === "sent" && result.result) {
       const answer = JSON.parse(result.result);
@@ -152,11 +147,13 @@ export class LoopReview {
       priorRegression,
       claimRefresh,
       admissionOnly,
+      signal,
     }: {
       recovery?: string;
       priorRegression?: Regression;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
       admissionOnly?: { base?: string };
+      signal?: AbortSignal;
     },
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
@@ -195,6 +192,7 @@ export class LoopReview {
         JSON.stringify({ task, closedPR: row?.num, head: row?.sha }),
         [],
         current,
+        signal,
       );
       if (!vote) return pc ? hold("Sin dictamen confirmado de Codex en la PC.") : noVote();
       if (vote.verdict === "complete" && t.state === "COMPLETED" && t.outcome && !t.pr)
@@ -384,6 +382,7 @@ export class LoopReview {
     // ancestry before reviewing the live target. Never substitute the old
     // snapshot for the base used by the diff, routine, CI or final check.
     let addedWorkflow: string | undefined;
+    let changedWorkflow: string | undefined;
     const verifyBase = async () => {
       const ancestry = await api("compare/" + target + "..." + base + "?per_page=1");
       const additions = Array.isArray(ancestry?.files)
@@ -391,6 +390,12 @@ export class LoopReview {
         : [];
       if (additions.length === 1 && additions[0].status === "added" && oid.test(additions[0].sha))
         addedWorkflow = additions[0].sha;
+      if (
+        additions.length === 1 &&
+        additions[0].status === "modified" &&
+        oid.test(additions[0].sha)
+      )
+        changedWorkflow = additions[0].sha;
       return (
         ancestry?.base_commit?.sha === target &&
         ancestry.merge_base_commit?.sha === target &&
@@ -525,13 +530,14 @@ export class LoopReview {
           regression,
           ...(repairOnly && { repairOnly }),
         },
+        signal,
       });
       if (!result.vote)
         return { ...hold(result.note), pending: result.pending, queued: result.queued };
       vote = result.vote;
       routineProof = result.proof;
       codex = !!result.codex;
-    } else vote = await this.opinion(repo, subject, input, item.paths, current);
+    } else vote = await this.opinion(repo, subject, input, item.paths, current, signal);
     if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");
@@ -671,7 +677,10 @@ export class LoopReview {
       const privatePR = pull.head.repo?.private === true && pull.base.repo?.private === true;
       let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
       let adopt = false;
-      if (privatePR && !previous) {
+      if (privatePR && changedWorkflow && repo === "bookmark-save") {
+        adopt = await canUpgradeCI(api, old, base, changedWorkflow);
+        if (!adopt) return hold("Falta verificar el cambio del workflow de CI.");
+      } else if (privatePR && !previous) {
         if (addedWorkflow) {
           adopt = await canAdoptCI(api, old, base, addedWorkflow);
           if (!adopt) return hold("Falta verificar la incorporación del workflow de CI.");

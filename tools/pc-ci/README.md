@@ -6,6 +6,24 @@ El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesi
 
 En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir los PRs de ese proyecto de la cola de respaldo. **GitHub con respaldo en la PC** vuelve a habilitar la consulta. El ajuste no cancela trabajos en curso ni altera los checks necesarios, la instalación de workflows, la revisión con Codex, las releases o el post-merge.
 
+## Ruta directa de Bookmark Save
+
+El timer de usuario `stitch-billing.timer` consulta al worker y a GitHub cada minuto. Ante un rechazo de facturación verificado en el último PR de Stitch del proyecto privado, registra el run y su vencimiento en la variable de Actions `STITCH_PC_BILLING`. La hora se calcula desde el inicio del intento alojado. El timer borra la variable al vencer el plazo de una hora, al pausar el proyecto o al elegir **Solo GitHub**. Requiere la PC conectada, acceso SSH al worker y permisos locales de escritura de variables del repositorio. Un reinicio conserva la hora original.
+
+La plantilla de `develop` elige `stitch-direct-ID` para los nuevos checks de ramas internas `stitch/` del propietario o Stitch. El agente espera la aprobación y la solicitud del worker para iniciar la VM. Comprueba ambos commits, la plantilla, el actor, el único job y su etiqueta. La ruta directa conserva el mismo run y exige el paso **Run project checks**. El rechazo inicial que activó el modo sigue su respaldo habitual con `stitch-ci-pc`. Al vencer el plazo se prueba GitHub con el próximo trabajo real. Las releases, el post-merge y Dependabot conservan su ruta.
+
+Instalá el worker y el agente actualizado entre trabajos. Actualizá el workflow de Bookmark Save con la plantilla exacta de este directorio mediante un PR verificado. Desde la raíz del orquestador ejecutá lo siguiente.
+
+```sh
+install -m 600 tools/pc-ci/billing.py ~/.local/share/stitch-ci/
+install -m 644 tools/pc-ci/stitch-billing.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-billing.timer
+journalctl --user -u stitch-billing.service -n 10
+```
+
+Para desactivar el cambio elegí **Solo GitHub** y comprobá que desaparezca la variable antes de detener el timer. Si la PC está desconectada, los trabajos directos pueden quedar en cola hasta que se reconecte. Conservá el agente actualizado para los pedidos en curso.
+
 ## Cuenta del agente
 
 El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor predeterminado `franprince`. Debe coincidir con la cuenta personal configurada en el worker y en la sesión de GitHub de la PC. Una cuenta inválida impide el arranque. Los proyectos de otro propietario se descartan. No compartas el directorio de reservas entre cuentas. Para actualizar, instalá juntos `agent.py`, `enroll.py`, `native.py` y `postmerge.py` entre jobs y reiniciá `stitch-ci.service`. La verificación especial de producción de Asaichi sigue limitada a la cuenta original.
@@ -100,6 +118,23 @@ Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz d
 Si el resumen de GitHub no confirma un respaldo de **Stitch verify**, la PC lee todos los checks y estados del commit, las anotaciones de facturación y los pasos reales. Confirma por SSH con `bun src/loop-checks.ts ID` solo el pedido vigente, ligado al PR, rama, base, punta, ejecución y job. La lectura de un job ya terminado puede esperar hasta 30 minutos si la VM está ocupada. El comprobante dura tres minutos y tiene prioridad en el próximo ciclo. Los pedidos de ejecución y de etiquetas siguen venciendo a los tres minutos. El worker vuelve a verificar la aprobación, los jobs y el estado de merge. Un check adicional fallido o pendiente impide la confirmación. Buscá **Loop CI** en el registro del servicio.
 
 Si el propio PR conserva la base de un respaldo anterior, el worker puede pedir a GitHub actualizar la rama de Stitch después de verificar la aprobación contra la base vigente. Una respuesta incierta queda reservada en `loop_effects` como `loop-update-branch`. Si el PR ya está actualizado pero solo hay ejecuciones de otra base, la PC pide una ejecución normal con `stitch-ci` una vez por pedido. Ante una respuesta incierta revisá la reserva `dispatched/refresh-ID` y Actions antes de intervenir. El respaldo sigue requiriendo un rechazo de facturación para la nueva base. Si una corrección llegó con la base anterior y todavía no se registró su respaldo, el worker comprueba que GitHub no inició el job de ese PR y ese par de commits. Solo usa esa evidencia para actualizar la rama.
+
+## Pausa por temperatura
+
+En Linux con sensores Intel `coretemp`, podés activar el monitor para todos los proyectos del agente. Instalalo desde la raíz del repo entre jobs. Conservá los límites locales de CPU y memoria. Este archivo reemplaza el control anterior de arranque con el mismo nombre.
+
+```bash
+install -m 600 tools/pc-ci/thermal.py ~/.local/share/stitch-ci/
+mkdir -p ~/.config/systemd/user/stitch-ci.service.d
+install -m 644 tools/pc-ci/60-startup-headroom.conf ~/.config/systemd/user/stitch-ci.service.d/
+systemctl --user daemon-reload
+systemctl --user restart stitch-ci.service
+journalctl --user -u stitch-ci.service -f
+```
+
+El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. A partir de 80 °C o si falla la lectura, suspende el grupo del agente, incluida la VM activa. El monitor sigue ejecutándose. Para arrancar o continuar exige un minuto seguido por debajo de 70 °C, con carga media de un minuto menor que 6 y al menos 16 GiB disponibles. Si falta el sensor, queda en espera. Los registros indican `waiting to start`, `started`, `paused` y `resumed`.
+
+La suspensión conserva los procesos. Los plazos de GitHub, las conexiones y los temporizadores de los jobs siguen corriendo. Si vence un plazo, revisá el resultado real en Actions y la reserva antes de reintentar. El monitor no cambia los estados de GitHub. Para volver al servicio sin monitor, entre jobs mové el archivo `60-startup-headroom.conf` fuera del directorio de configuración, recargá systemd y reiniciá el servicio.
 
 ## Operación
 
