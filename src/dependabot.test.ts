@@ -1810,6 +1810,21 @@ test("current() discards PRs with requested changes even when branches/develop f
   await expect(current(api, x)).rejects.toThrow("branch lookup failed");
 });
 
+test("current() rejects on incomplete branches/develop responses when no changes are requested", async () => {
+  for (const response of [null, undefined, {}, { commit: null }]) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    const api: API = async (path) => {
+      if (path === "branches/develop") return response;
+      return f.api(path);
+    };
+    await expect(current(api, x)).rejects.toThrow(TypeError);
+
+    f.reviews.push({ state: "CHANGES_REQUESTED", author_association: "OWNER", user: { id: 1 } });
+    expect(await current(api, x)).toBeUndefined();
+  }
+});
+
 test("inspect() discards PRs with invalid commits even when compare fails", async () => {
   for (const mode of ["unverified", "head-mismatch", "empty", "unrecorded-human"] as const) {
     const f = fixture();

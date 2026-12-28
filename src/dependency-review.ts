@@ -80,7 +80,7 @@ export async function current(api: API, x: Dependency) {
   if (blockedResult.status === "rejected") throw blockedResult.reason;
   if (blockedResult.value) return;
   if (branchResult.status === "rejected") throw branchResult.reason;
-  if (branchResult.value?.commit?.sha === x.base) return p;
+  if (branchResult.value.commit.sha === x.base) return p;
 }
 
 const manifest =
