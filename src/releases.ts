@@ -614,12 +614,8 @@ export class Releases {
     }
     let first: unknown;
     if (x.state === "queued") {
-      const [devRes, mainRes] = await runWithConcurrency(concurrency, [
-        () => settle(() => api("branches/develop")),
-        () => settle(() => api("branches/main")),
-      ]);
-      const dev = unwrap(devRes).commit.sha,
-        main = unwrap(mainRes).commit.sha;
+      const dev = (await api("branches/develop")).commit.sha,
+        main = (await api("branches/main")).commit.sha;
       const diff = await api(comparison(main, dev));
       if (!Number.isSafeInteger(diff.ahead_by) || diff.ahead_by < 0)
         throw Error("Invalid release comparison");

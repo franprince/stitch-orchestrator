@@ -1378,7 +1378,7 @@ function trackConcurrency(handler: API, delayMs = 8) {
 }
 
 test("parallel verification waves run independent reads concurrently within configured bounds", async () => {
-  // 1. queued creation caps its 2-way pre-write guard wave to the configured concurrency bound (1)
+  // 1. queued creation runs sequentially at concurrency = 1
   const boundedTracker = trackConcurrency(async (path) => {
     if (path.startsWith("branches/"))
       return { commit: { sha: path === "branches/main" ? base : dev } };
@@ -1394,7 +1394,7 @@ test("parallel verification waves run independent reads concurrently within conf
   expect(boundedTracker.maxConcurrency()).toBe(1);
   expect(queuedBound.list()[0].state).toBe("checking");
 
-  // 2. queued creation runs branch reads and pre-write guards concurrently (fails if serial)
+  // 2. queued creation keeps branch reads and pre-write guards sequential even at concurrency = 4
   const queuedTracker = trackConcurrency(async (path) => {
     if (path.startsWith("branches/"))
       return { commit: { sha: path === "branches/main" ? base : dev } };
@@ -1407,7 +1407,7 @@ test("parallel verification waves run independent reads concurrently within conf
   const queued = new Releases(new Queue().db, () => queuedTracker.api, 4);
   queued.enqueue(repo, "parallel-queued", date);
   await queued.tick([repo], date);
-  expect(queuedTracker.maxConcurrency()).toBe(2);
+  expect(queuedTracker.maxConcurrency()).toBe(1);
   expect(queued.list()[0].state).toBe("checking");
 
   // 3. monitor() for nihongo-renshuu fetches status + deployments concurrently after commits/main
@@ -1644,10 +1644,58 @@ test("tick shares the concurrency limit across repositories and internal read wa
   expect(overrideTickPeakCalls).toBe(2);
   expect(overrideScheduler.list().map((item) => item.state)).toEqual(["checking", "checking"]);
 
-  // 3. Two repositories in 2-way queued branch waves with concurrency = 3 share the 3-call budget
-  const threeCapTracker = makeQueuedClient();
-  const threeCapScheduler = new Releases(new Queue().db, threeCapTracker.client, 3);
-  await threeCapScheduler.tick(twoRepos, date);
-  expect(threeCapTracker.peakCalls()).toBe(3);
+  // 3. Two repositories in 2-way checking entry waves with concurrency = 3 share the 3-call budget
+  let checkingActive = 0;
+  let checkingPeak = 0;
+  const checkingDb = new Queue().db;
+  const threeCapScheduler = new Releases(
+    checkingDb,
+    (r) => async (path) => {
+      checkingActive++;
+      checkingPeak = Math.max(checkingPeak, checkingActive);
+      try {
+        await Bun.sleep(12);
+        if (path === "pulls/77")
+          return {
+            number: 77,
+            state: "open",
+            draft: false,
+            merged: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            base: { ref: "main", sha: base, repo: { full_name: "franprince/" + r } },
+            head: {
+              ref: "release/checking-budget",
+              sha: dev,
+              repo: { full_name: "franprince/" + r },
+            },
+          };
+        if (path === "branches/develop") return { commit: { sha: dev } };
+        if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+        return [];
+      } finally {
+        checkingActive--;
+      }
+    },
+    3,
+  );
+  for (const r of twoRepos) {
+    checkingDb.run("INSERT INTO releases VALUES(?,?,?)", [
+      r,
+      "checking-budget",
+      JSON.stringify({
+        repo: r,
+        version: "checking-budget",
+        state: "checking",
+        start: +date,
+        pr: 77,
+        main: base,
+        dev,
+        sha: dev,
+      }),
+    ]);
+  }
+  await threeCapScheduler.tick(twoRepos, new Date(+date - 600000));
+  expect(checkingPeak).toBe(3);
   expect(threeCapScheduler.list().map((item) => item.state)).toEqual(["checking", "checking"]);
 });

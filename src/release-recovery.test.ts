@@ -94,11 +94,11 @@ test("read retries and timeout are pinned at enqueue and survive restarts", asyn
   const tick = (minutes: number) => make().tick([repo], new Date(start + minutes * minute));
   await tick(0);
   await tick(1);
-  expect(calls).toBe(2);
+  expect(calls).toBe(1);
   expect(r.list()[0]).toMatchObject({ failures: 1, retryAt: start + 2 * minute });
   await tick(2);
   await tick(5);
-  expect(calls).toBe(4);
+  expect(calls).toBe(2);
   expect(r.list()[0].retryAt).toBe(start + 6 * minute);
   await tick(6);
   expect(r.list()[0]).toMatchObject({ state: "blocked", reason: { code: "retry_exhausted" } });
@@ -1886,4 +1886,35 @@ test("reconcile checks main after validating the release branch for non-merge wr
       reason: { code: "write_unconfirmed" },
     });
   }
+});
+
+test("queued creation queries main after develop so main catching up skips creation without writes", async () => {
+  const s = fixture();
+  s.r.enqueue(repo, "original", new Date(start));
+  let mainSha = main;
+  const queuedMainOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "branches/develop") {
+      queuedMainOrder.push("develop:start");
+      await Bun.sleep(10);
+      mainSha = before;
+      queuedMainOrder.push("develop:end");
+      return { commit: { sha: before } };
+    }
+    if (!method && path === "branches/main") {
+      queuedMainOrder.push("main:start");
+      return { commit: { sha: mainSha } };
+    }
+    if (!method && path.startsWith("compare/" + before + "..." + before)) {
+      return { ahead_by: 0, behind_by: 0, files: [], commits: [] };
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start));
+  expect(queuedMainOrder).toEqual(["develop:start", "develop:end", "main:start"]);
+  expect(s.writes).toEqual([]);
+  expect(s.latest()).toMatchObject({
+    state: "skipped",
+    reason: { code: "no_changes" },
+  });
 });
