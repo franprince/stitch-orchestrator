@@ -63,7 +63,7 @@
     {
       "includes": ["src/ui/scope-repair.js"],
       "javascript": {
-        "globals": ["active", "stopped"]
+        "globals": ["active", "module", "stopped"]
       },
       "linter": {
         "rules": {

@@ -43,6 +43,46 @@ describe("src/ui/scope-repair.js", () => {
     expect(source).not.toMatch(/\b(document|window)\b|\b(el|div|span|icon|button)\s*\(/);
   });
 
+  test("loading scope-repair.js does not mutate globalThis", () => {
+    const exportedNames = [
+      "isProjectPaused",
+      "declinedFirstScopeRepair",
+      "scopeRepairTrack",
+      "scopeRepairVerdict",
+    ] as const;
+    const saved = exportedNames.map(
+      (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+    );
+    try {
+      for (const name of exportedNames) {
+        delete (globalThis as Record<string, unknown>)[name];
+      }
+      const keysBefore = new Set(Reflect.ownKeys(globalThis));
+
+      const api = loadScopeRepair(["repo-a"]);
+      expect(api.isProjectPaused({ repo: "repo-a", state: "awaiting" })).toBe(true);
+
+      const keysAfter = Reflect.ownKeys(globalThis);
+      expect(keysAfter.filter((key) => !keysBefore.has(key))).toEqual([]);
+      for (const name of exportedNames) {
+        expect(Object.hasOwn(globalThis, name)).toBe(false);
+      }
+
+      const sentinel = () => "sentinel";
+      (globalThis as Record<string, unknown>).scopeRepairTrack = sentinel;
+      loadScopeRepair(["repo-b"]);
+      expect((globalThis as Record<string, unknown>).scopeRepairTrack).toBe(sentinel);
+    } finally {
+      for (const [name, descriptor] of saved) {
+        if (descriptor) {
+          Object.defineProperty(globalThis, name, descriptor);
+        } else {
+          delete (globalThis as Record<string, unknown>)[name];
+        }
+      }
+    }
+  });
+
   test("isProjectPaused checks active states, waitingOnPC, and stopped(repo)", () => {
     const api = loadScopeRepair(["repo-a"]);
     expect(api.isProjectPaused({ repo: "repo-a", state: "awaiting" })).toBe(true);

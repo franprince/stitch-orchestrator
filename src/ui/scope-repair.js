@@ -111,7 +111,11 @@ function scopeRepairVerdict(batch) {
                       ];
 }
 
-globalThis.isProjectPaused = isProjectPaused;
-globalThis.declinedFirstScopeRepair = declinedFirstScopeRepair;
-globalThis.scopeRepairTrack = scopeRepairTrack;
-globalThis.scopeRepairVerdict = scopeRepairVerdict;
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    isProjectPaused,
+    declinedFirstScopeRepair,
+    scopeRepairTrack,
+    scopeRepairVerdict,
+  };
+}
