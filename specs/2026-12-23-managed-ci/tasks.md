@@ -18,3 +18,5 @@ Local verification on 2026-12-25 against develop at 527a45b passed the frozen in
 - [x] Document installation and rollout checks separately from local verification.
 
 The local tests simulate GitHub billing annotations, a queued job without an assigned runner, exact job confirmation, test failure, policy changes and expiration. Production verification separately requires a signed worker build, the pinned workflow on develop, an active user timer and a live direct job in the same run as the original request.
+
+- [x] Simulate combined CI dispatch, restart, failed and stale checks, parent mismatches, source isolation, review holds and a successful merge. Verify live routing separately.
