@@ -8,3 +8,9 @@
 Local gates passed on Bun 1.4.5 with 966 Bun tests and 34 PC tests. Live verification used Bookmark Save #98. GitHub refused the hosted job before startup, the PC ran the frontend and backend checks on the merge, and the service linked the successful run to the original commit after restart. The application deployment stayed unchanged.
 
 - [x] Check migration rollback, version stamping, indexed PC pickup, ordering and overlap across repositories and sibling PRs.
+
+- [x] Add optional continuous temperature supervision and document installation.
+- [x] Check sensor failures, thresholds, sustained recovery and process group isolation.
+- [x] Run repository gates including the Linux pause and resume test.
+
+Local verification passed with 1,221 Bun tests and 66 PC tests. The live rollout uses the merged files between jobs on the PC.
