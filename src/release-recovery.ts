@@ -195,11 +195,10 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
     delete x.write;
     return "creating";
   }
-  const [branchResult, mainResult, devResult, openResult] = await runWithConcurrency(concurrency, [
+  const [branchResult, mainResult, devResult] = await runWithConcurrency(concurrency, [
     () => settle(() => api("branches/" + branch)),
     () => settle(() => api("branches/main")),
     () => settle(() => api("branches/develop")),
-    () => settle(() => (w.body ? openReleases(api, x.repo) : Promise.resolve(undefined))),
   ]);
   const tip = unwrap(branchResult).commit.sha;
   if (
@@ -210,7 +209,7 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
     !w.body
   )
     return;
-  const open = unwrap(openResult) ?? [];
+  const open = await openReleases(api, x.repo);
   if (open.length !== 1) return;
   const pr = open[0].number;
   if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;

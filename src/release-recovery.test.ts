@@ -643,7 +643,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
   }
 
-  // 3. reconcile() runs independent branch + openReleases lookups concurrently for op="pull"
+  // 3. reconcile() runs independent branch lookups concurrently for op="pull"
   {
     const s = fixture();
     await s.tick(0);
@@ -659,7 +659,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     };
     const m = measure(s.api);
     expect(await reconcile(x, m.api, 4)).toBe("checking");
-    expect(m.peak()).toBe(4);
+    expect(m.peak()).toBe(3);
     expect(x.pr).toBe(353);
   }
 
@@ -1407,4 +1407,66 @@ test("refresh checks open releases after validating develop advance before mergi
     state: "blocked",
     reason: { code: "open_release" },
   });
+});
+
+test("reconcile checks open releases after validating branches for pull and notes writes", async () => {
+  // 1. op="pull": delaying branches/develop while another release PR opens blocks with write_unconfirmed
+  {
+    const s = fixture();
+    s.control.lost = "pulls";
+    await s.tick(0);
+    expect(s.latest().write?.op).toBe("pull");
+    const priorWrites = s.writes.length;
+    const pullReconcileOrder: string[] = [];
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (!method && path === "branches/develop") {
+        pullReconcileOrder.push("develop:start");
+        await Bun.sleep(10);
+        s.control.extra = true;
+        pullReconcileOrder.push("develop:end");
+      }
+      if (!method && path.startsWith("pulls?")) {
+        pullReconcileOrder.push("open:start");
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + minute));
+    expect(pullReconcileOrder).toEqual(["develop:start", "develop:end", "open:start"]);
+    expect(s.writes.slice(priorWrites)).toEqual([]);
+    expect(s.latest()).toMatchObject({
+      state: "blocked",
+      reason: { code: "write_unconfirmed" },
+    });
+  }
+
+  // 2. op="notes": delaying branches/develop while another release PR opens blocks with write_unconfirmed
+  {
+    const s = fixture();
+    await s.stale();
+    await s.tick(2);
+    s.control.lost = "pulls/353";
+    await s.tick(3);
+    expect(s.latest().write?.op).toBe("notes");
+    const priorWrites = s.writes.length;
+    const notesReconcileOrder: string[] = [];
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (!method && path === "branches/develop") {
+        notesReconcileOrder.push("develop:start");
+        await Bun.sleep(10);
+        s.control.extra = true;
+        notesReconcileOrder.push("develop:end");
+      }
+      if (!method && path.startsWith("pulls?")) {
+        notesReconcileOrder.push("open:start");
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 4 * minute));
+    expect(notesReconcileOrder).toEqual(["develop:start", "develop:end", "open:start"]);
+    expect(s.writes.slice(priorWrites)).toEqual([]);
+    expect(s.latest()).toMatchObject({
+      state: "blocked",
+      reason: { code: "write_unconfirmed" },
+    });
+  }
 });
