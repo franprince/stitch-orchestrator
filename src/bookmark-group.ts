@@ -20,6 +20,7 @@ type Group = {
   members: Member[];
   id: string;
   created: number;
+  lastPCWait?: number;
   head?: string;
   pr?: number;
 };
@@ -285,7 +286,11 @@ export class BookmarkGroup {
       offered.length === g.members.length &&
       compatible(offered, this.size).length === g.members.length;
     if (!this.current()) return;
-    const expired = this.now - g.created > 60 * 60000;
+    // While the PC has no capacity, keep the exact candidate. A saved request
+    // alone cannot extend this deadline. Never retain a group beyond one day.
+    const hour = 60 * 60000;
+    const expired =
+      this.now - (g.lastPCWait ?? g.created) > hour || this.now - g.created > 24 * hour;
     const stale = !g.members.every(valid) || !(await current()) || expired;
     if (!this.current()) return;
     if (!g.pr && stale) {
@@ -382,7 +387,14 @@ export class BookmarkGroup {
       !this.current()
     )
       return;
-    const fallback = loopFallback(this.db, repo, pr, branch, head, g.base);
+    const fallback = {
+      ...loopFallback(this.db, repo, pr, branch, head, g.base),
+      onPCWait: () => {
+        if (!this.current()) return;
+        g.lastPCWait = this.now;
+        this.save();
+      },
+    };
     const ci = stale ? "stale" : await loopCI(client, repo, pr, head, g.base, branch, fallback);
     if (!this.current()) return;
     if (ci === "stale" || ci === "failed") {

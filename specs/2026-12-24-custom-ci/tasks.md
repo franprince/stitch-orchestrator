@@ -14,3 +14,8 @@ Local gates passed on Bun 1.4.5 with 966 Bun tests and 34 PC tests. Live verific
 - [x] Run repository gates including the Linux pause and resume test.
 
 Local verification passed with 1,221 Bun tests and 66 PC tests. The live rollout uses the merged files between jobs on the PC.
+
+- [x] Size each guest and test capacity boundaries and thermal recovery.
+- [x] Verify service installation and preserve the local authentication guard.
+
+The service was installed between jobs. Live job assignment and automatic integration are checked separately in the rollout report.
