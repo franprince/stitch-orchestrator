@@ -22,12 +22,12 @@ export const dashboardJsFiles = [
   "panel.js",
 ] as const;
 
-export type UiFile = (typeof dashboardCssFiles)[number] | (typeof dashboardJsFiles)[number];
+type UiFile = (typeof dashboardCssFiles)[number] | (typeof dashboardJsFiles)[number];
 
 export const uiText = (file: UiFile, dir = import.meta.dir) =>
   readFileSync(dir + "/" + file, "utf8");
 
-export type VersionedAsset = {
+type VersionedAsset = {
   name: string;
   path: string;
   queryPath: string;
