@@ -25592,6 +25592,164 @@ test("HTTP 400 validation errors keep settings forms recoverable and HTTP 409 do
   expect(submittedRev2).toBe(String(freshRev2));
 });
 
+test("HTTP 400 remains a stale conflict for non-Configuración mutations (recover, release, release-settings)", async () => {
+  const snap = sampleSnapshot({
+    csrf: "csrf-non-settings",
+    repos: [repo],
+    publish: [repo],
+    stopped: [],
+    releases: [
+      {
+        repo,
+        version: "nightly-2026-12-27",
+        state: "failed",
+        start: Date.now() - 120_000,
+        updated: Date.now() - 60_000,
+        retryAt: null,
+      },
+    ],
+    releaseSettings: {
+      [repo]: {
+        revision: 1,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  let fetchHandler: (url: string, init?: RequestInit) => Promise<Response> = async () =>
+    Response.json({ ok: false, error: "Error" }, { status: 400 });
+
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url: string, init?: RequestInit) => fetchHandler(url, init),
+  });
+
+  const detail = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detail.contains = (node: any) => {
+    let cur = node;
+    while (cur) {
+      if (cur === detail || cur === detailContent) return true;
+      cur = cur._parent;
+    }
+    return false;
+  };
+
+  const wireForm = (form: any, action: string) => {
+    form.setAttribute("action", action);
+    form.isConnected = true;
+    form.querySelectorAll = (sel: string) => {
+      if (sel.includes('type="number"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.type === "number");
+      if (sel.includes('name="csrf"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.name === "csrf");
+      if (sel.includes('type="submit"'))
+        return collectNodes(
+          form,
+          (n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"),
+        );
+      return [];
+    };
+  };
+
+  const assertStale400 = (form: any, submitBtn: any, expectedMessage: string) => {
+    const alert = collectNodes(form, (n) => String(n.className).includes("modal-alert"))[0];
+    const refreshBtn = collectNodes(
+      form,
+      (n) => n.tagName === "BUTTON" && collectText(n).includes("Actualizar panel"),
+    )[0];
+    expect(collectText(alert)).toContain(expectedMessage);
+    expect(form._modalMutation.isLocked()).toBeTrue();
+    expect(submitBtn.hidden).toBeTrue();
+    expect(submitBtn.disabled).toBeTrue();
+    expect(refreshBtn).toBeDefined();
+    expect(String(refreshBtn.className)).toContain("primary");
+  };
+
+  // 1. Batch recovery (kind === "recover"): HTTP 400 locks modal as stale conflict.
+  const recoverForm = h.api.modalRetryForm({
+    kind: "recover",
+    fields: [["id", "held-400"]],
+    label: "Reintentar lote",
+    hint: "Verifica el lote antes de encolar.",
+  });
+  h.api.showDetail("Lote held-40", recoverForm);
+  wireForm(recoverForm, "/dashboard/batch-recover");
+  const recoverSubmit = collectNodes(
+    recoverForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  fetchHandler = async () =>
+    Response.json(
+      { ok: false, result: "invalid-path", reason: "Ruta inválida", error: "Ruta inválida" },
+      { status: 400 },
+    );
+  await h.api.submitMutation(recoverForm, recoverSubmit, "recover");
+  assertStale400(recoverForm, recoverSubmit, "Ruta inválida");
+
+  // 2. Release retry in detail modal (kind === "release"): HTTP 400 locks modal as stale conflict.
+  const releaseRetryForm = h.api.modalRetryForm({
+    kind: "release",
+    fields: [
+      ["repo", repo],
+      ["confirm", repo],
+      ["retry", "nightly-2026-12-27"],
+    ],
+    label: "Reintentar release",
+    hint: "Reintenta la release fallida.",
+  });
+  h.api.showDetail("Release · " + repo, releaseRetryForm);
+  wireForm(releaseRetryForm, "/dashboard/release");
+  const releaseRetrySubmit = collectNodes(
+    releaseRetryForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  fetchHandler = async () =>
+    Response.json({ result: "invalid", error: "Proyecto no habilitado" }, { status: 400 });
+  await h.api.submitMutation(releaseRetryForm, releaseRetrySubmit, "release");
+  assertStale400(releaseRetryForm, releaseRetrySubmit, "Proyecto no habilitado");
+
+  // 3. Release policy settings (kind === "release-settings"): HTTP 400 locks modal as stale conflict.
+  h.api.editReleasePolicy(repo);
+  const rsForm = collectNodes(detailContent, (n) => n.tagName === "FORM")[0];
+  wireForm(rsForm, "/dashboard/release-settings");
+  const rsSubmit = collectNodes(rsForm, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+  fetchHandler = async () =>
+    Response.json(
+      { result: "invalid", error: "Revisá los días, el horario y los límites." },
+      { status: 400 },
+    );
+  await h.api.submitMutation(rsForm, rsSubmit, "release-settings");
+  assertStale400(rsForm, rsSubmit, "Revisá los días, el horario y los límites.");
+
+  // 4. Manual release modal (#modal, kind === "release"): HTTP 400 locks modal as stale conflict.
+  const manualRelease = createReleaseModal409Harness(snap, async () =>
+    Response.json({ result: "invalid", error: "Proyecto no habilitado" }, { status: 400 }),
+  );
+  manualRelease.getEl("new").onclick();
+  await manualRelease.env.submitMutation(
+    manualRelease.modalForm,
+    manualRelease.modalSubmit,
+    "release",
+  );
+  const manualAlert = manualRelease
+    .walk(manualRelease.modalForm)
+    .find((n) => n.getAttribute?.("role") === "alert");
+  const manualRefresh = manualRelease
+    .walk(manualRelease.modalForm)
+    .find((n) => n.tagName === "BUTTON" && manualRelease.textOf(n).includes("Actualizar panel"));
+  expect(manualRelease.textOf(manualAlert)).toContain("Proyecto no habilitado");
+  expect(manualRelease.modalForm._modalMutation.isLocked()).toBeTrue();
+  expect(manualRelease.modalSubmit.hidden).toBeTrue();
+  expect(manualRelease.modalSubmit.disabled).toBeTrue();
+  expect(manualRefresh).toBeDefined();
+});
+
 test("Loops taskDetail renders Stitch outcome callout for FAILED and PR-less COMPLETED tasks, omits empty outcomes, and keeps plain-text safety", async () => {
   const now = Date.now();
   const failedOutcome =

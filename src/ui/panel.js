@@ -6140,7 +6140,7 @@ async function submitMutation(form, submitter, kind) {
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
       timeoutMs: kind === "recover" ? 45000 : 15000,
-      staleStatuses: [409],
+      staleStatuses: kind === "worker" ? [409] : [400, 409],
       includeCsrf: false,
     });
     if (result.outcome === "session_expired") {
