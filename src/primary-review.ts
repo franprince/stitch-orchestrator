@@ -17,6 +17,19 @@ export function reviewMode(repo: string, env: Record<string, string | undefined>
   return mode;
 }
 
+export function decisionSchema(verdicts: readonly string[]) {
+  return {
+    type: "object",
+    properties: {
+      verdict: { type: "string", enum: [...verdicts] },
+      path: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["verdict", "path", "reason"],
+    additionalProperties: false,
+  };
+}
+
 export function decision<V extends string>(text: string, allowed: readonly V[], paths: string[]) {
   // Never infer a verdict from prose or an example embedded in a diff.
   const d = JSON.parse(text);

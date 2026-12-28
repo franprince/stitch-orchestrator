@@ -71,6 +71,7 @@ type Review = {
     repairOnly?: string;
     regression?: RegressionContext;
   };
+  signal?: AbortSignal;
 };
 
 export function routineVote(body: string, paths: string[], allowObsolete: boolean) {
@@ -103,6 +104,7 @@ type RoutineTrigger = {
   branchPrefix?: string;
   offer?: string;
   beforeFire?: () => void;
+  signal?: AbortSignal;
 };
 
 export async function triggerRoutine(
@@ -116,6 +118,7 @@ export async function triggerRoutine(
     branchPrefix = "claude/review-",
     offer,
     beforeFire,
+    signal,
   }: RoutineTrigger,
 ) {
   let fired = false;
@@ -137,11 +140,19 @@ export async function triggerRoutine(
       if (sensitivePatch(body)) throw Error("Sensitive routine metadata");
       fired = true;
       const started = Date.now();
-      const session = await fireRoutine(effects.budget, config.id, config.token, body, request);
+      const session = await fireRoutine(
+        effects.budget,
+        config.id,
+        config.token,
+        body,
+        request,
+        signal,
+      );
       if (!session) throw Error("Unconfirmed routine trigger");
       return JSON.stringify({ id, session, started, ...meta });
     },
     { trigger: config.id, codexOffer: offer },
+    signal,
   );
   return { receipt, fired };
 }
@@ -181,7 +192,18 @@ export async function routineReview(
   api: API,
   env: Env,
   request: typeof fetch,
-  { repo, item, base, purpose, evidence, legacyEvidence, context, proof, claimRefresh }: Review,
+  {
+    repo,
+    item,
+    base,
+    purpose,
+    evidence,
+    legacyEvidence,
+    context,
+    proof,
+    claimRefresh,
+    signal,
+  }: Review,
 ) {
   const config = routineCredentials(repo, env);
   const subject = repo + "/" + item.pr;
@@ -278,7 +300,9 @@ export async function routineReview(
         payload: { mode: "loop-review", purpose, ...job, ...target, context },
         meta: { pr: item.pr, sha: item.head_sha, refreshBase, proof, autonomous: true },
         offer,
+        signal,
       });
+  if (receipt.state === "aborted") return { note: "Revisión interrumpida. Se volverá a intentar." };
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry" && receipt.result)
     return { note: "En cola para Codex en la PC.", queued: true };
