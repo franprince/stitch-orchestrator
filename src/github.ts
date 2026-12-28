@@ -604,3 +604,30 @@ export function postMergeAPI(repo: string, request = fetch): API {
     return api(path);
   };
 }
+
+// The managed Loop integrator can publish a new candidate only in Bookmark
+// Save's dedicated namespace. Source branches and develop have no ref writer.
+export function bookmarkPublisher(id: string, request = fetch): API {
+  if (!/^[a-f0-9]{32}$/.test(id)) throw Error("Invalid group");
+  const api = repository("bookmark-save", request);
+  const branch = "stitch/integration-" + id;
+  const ref = "refs/heads/" + branch;
+  return (path, method = "GET", body) => {
+    const data = body as Record<string, unknown> | undefined;
+    if (
+      (method === "GET" &&
+        (path === "branches/develop" ||
+          path === "git/ref/heads/" + branch ||
+          /^git\/commits\/[a-f0-9]{40}$/.test(path) ||
+          /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path) ||
+          /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path))) ||
+      (method === "POST" &&
+        (path === "git/trees" ||
+          path === "git/commits" ||
+          (path === "git/refs" && data?.ref === ref && /^[a-f0-9]{40}$/.test(String(data.sha))) ||
+          (path === "pulls" && data?.head === branch && data.base === "develop")))
+    )
+      return api(path, method, body);
+    throw Error("Invalid integration operation");
+  };
+}
