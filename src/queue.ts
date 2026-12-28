@@ -76,7 +76,7 @@ export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) 
 
 export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
-export interface OpenDatabaseOptions {
+interface OpenDatabaseOptions {
   readonly?: boolean;
   readwrite?: boolean;
   create?: boolean;

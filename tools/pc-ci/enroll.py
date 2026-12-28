@@ -121,7 +121,7 @@ def latest_run(runs, pr, repo, base, head):
     return max(rows, key=lambda r: r["id"]) if rows else None
 
 
-def green(run, job):
+def green(run, job, direct=False):
     return (
         run["status"] == "completed"
         and run["conclusion"] == "success"
@@ -132,7 +132,8 @@ def green(run, job):
         and job["head_sha"] == run["head_sha"]
         and job["name"] == VERIFY[0]
         and job["runner_id"] > 0
-        and job["labels"] in (["ubuntu-24.04"], ["stitch-pc-%d" % run["id"]])
+        and (job["labels"] == ["stitch-direct-%d" % run["id"]] if direct
+             else job["labels"] in (["ubuntu-24.04"], ["stitch-pc-%d" % run["id"]]))
         and any(s["name"] == "Run project checks" and s["conclusion"] == "success" for s in job["steps"])
     )
 

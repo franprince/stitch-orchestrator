@@ -431,3 +431,95 @@ class Managed(unittest.TestCase):
                 self.assertEqual(result, "pending")
                 self.assertFalse(lock.exists())
                 self.assertEqual(len(self.writes), 3)
+
+    def test_real_refusal_only_and_no_sliding_expiry(self):
+        import billing
+        self.repo = self.info["full_name"] = billing.REPO
+        agent.MANAGED.add(self.repo)
+        self.pr["head"]["ref"] = self.run["head_branch"] = "stitch/feature"
+        self.run.update(conclusion="failure", created_at="2026-12-28T16:00:00Z")
+        self.job.update(conclusion="failure", runner_id=0, runner_name="", steps=[])
+        now = billing.timestamp(self.run["created_at"])
+        self.assertEqual(billing.refusal(self.repo, self.run, self.get, now + 1), now + 3600)
+        self.assertFalse(billing.refusal(self.repo, self.run, self.get, now + 3600))
+        for obj, key, value in [
+            (self.job, "runner_id", 2), (self.job, "steps", [{"name": "Tests"}]),
+            (self.job, "labels", ["stitch-direct-76"]), (self.run, "conclusion", "success"),
+            (self.info, "private", False), (self.run, "event", "push"),
+            (self.data["/check-runs/88/annotations"][0], "message", "Tests failed"),
+        ]:
+            with self.subTest(key=key), patch.dict(obj, {key: value}):
+                self.assertFalse(billing.refusal(self.repo, self.run, self.get, now + 1))
+
+    def test_direct_job_is_scoped_and_confirmation_requires_real_success(self):
+        import billing
+        self.repo = self.info["full_name"] = billing.REPO
+        agent.MANAGED.add(self.repo)
+        branch = self.pr["head"]["ref"] = self.run["head_branch"] = "stitch/feature"
+        self.run.update(status="queued", conclusion=None)
+        self.job.update(status="queued", conclusion=None, runner_id=None, labels=["stitch-direct-76"], steps=[])
+        pc = dict(run=76, attempt=1, checkIds=[88], direct=True)
+        target = dict(repo=self.repo, branch=branch, pr=13, base=self.base, head=self.head)
+        q = dict(target, **pc, workflow=enroll.WORKFLOW, jobs=enroll.VERIFY, loop=True)
+        self.assertEqual(agent.decide(q, self.get), "stitch-direct-76")
+        for obj, key, value in [
+            (self.job, "id", 89), (self.job, "status", "in_progress"),
+            (self.job, "labels", ["stitch-direct-77"]), (self.job, "runner_id", 5),
+            (self.run, "actor", dict(login="other")), (self.run, "run_attempt", 2),
+            (self.source, "content", "YmFk"), (q, "head", "d"*40), (self.pr, "number", 14),
+            (self.pr, "draft", True), (self.pr, "labels", [dict(name="hold")]),
+        ]:
+            with self.subTest(key=key), patch.dict(obj, {key: value}):
+                self.assertIsNone(agent.decide(q, self.get))
+        self.run.update(status="completed", conclusion="success")
+        self.job.update(status="completed", conclusion="success", runner_id=2,
+                        steps=[dict(name="Run project checks", conclusion="success")])
+        request = dict(target, run=76, job=88, original=pc, id="c"*64)
+        path = "/commits/" + self.head
+        self.data[path+"/status?per_page=100"] = dict(total_count=0, statuses=[])
+        self.data[path+"/check-runs?filter=all&per_page=100"] = dict(total_count=1, check_runs=[self.job])
+        self.assertEqual(agent.loop_check(request, self.get), "confirm")
+        for obj, key, value in [
+            (self.job, "steps", []), (self.job, "labels", ["stitch-pc-76"]),
+            (pc, "direct", False), (pc, "checkIds", [89]), (self.job, "conclusion", "failure"),
+        ]:
+            with self.subTest(key=key), patch.dict(obj, {key: value}):
+                self.assertIsNone(agent.loop_check(request, self.get))
+
+    def test_billing_route_expires_and_probes_hosted_without_replaying_old_refusal(self):
+        import billing
+        self.repo = self.info["full_name"] = billing.REPO
+        agent.MANAGED.add(self.repo)
+        self.pr["head"]["ref"] = self.run["head_branch"] = "stitch/feature"
+        self.run.update(conclusion="failure", created_at="2026-12-28T16:00:00Z")
+        self.job.update(conclusion="failure", runner_id=0, runner_name="", steps=[])
+        now = billing.timestamp(self.run["created_at"])
+        variables = []
+
+        def api(repo, path, data=None, method="GET"):
+            self.assertEqual(repo, self.repo)
+            if method == "POST":
+                self.assertEqual(path, "/actions/variables")
+                self.assertEqual(variables, [])
+                variables.append(data)
+            elif method == "DELETE":
+                self.assertEqual(path, "/actions/variables/" + billing.NAME)
+                variables.clear()
+            elif path.startswith("/actions/variables?"):
+                return dict(total_count=len(variables), variables=variables)
+            elif path.startswith("/actions/workflows/"):
+                return dict(workflow_runs=self.runs)
+            else:
+                return self.get(path)
+
+        self.assertIsNone(billing.reconcile(False, api, now))
+        self.assertEqual(billing.reconcile(True, api, now+1), "pc")
+        self.assertIsNone(billing.reconcile(True, api, now+3599))
+        self.assertEqual(billing.reconcile(True, api, now+3600), "github")
+        self.assertIsNone(billing.reconcile(True, api, now+3601))
+        self.run.update(created_at="2026-12-28T17:00:01Z", conclusion="success")
+        self.assertIsNone(billing.reconcile(True, api, now+3602))
+        self.assertEqual(variables, [])
+        self.run.update(conclusion="failure")
+        self.assertEqual(billing.reconcile(True, api, now+3603), "pc")
+        self.assertEqual(billing.reconcile(False, api, now+3604), "github")
