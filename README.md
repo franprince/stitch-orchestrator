@@ -82,6 +82,8 @@ Si el diagnóstico sigue sin resolverse, pide una ejecución de confirmación de
 
 ## CI de respaldo en la PC
 
+Si el panel muestra **CI en la PC** sin avance, revisá también el [monitor de temperatura](tools/pc-ci/README.md#pausa-por-temperatura). En equipos con el monitor instalado, el agente y la VM se pausan a los 80 °C o si se pierde la lectura. El panel sigue mostrando el estado de GitHub. El registro local indica cuándo se reanuda el trabajo.
+
 Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos y los PRs sin revisión quedan fuera del respaldo de lotes. Las releases verificadas de Asaichi Coffee tienen un control separado.
 
 El [respaldo después del merge](tools/pc-ci/#checks-después-del-merge) también cubre las puntas de `develop` y `main` de los demás proyectos privados activos con checks compatibles. Usa el SHA integrado y publica el resultado verificado en GitHub como **Stitch post-merge / RAMA**. Si el proyecto solo tiene CI de PR compatible, la PC solicita primero un intento en GitHub desde una rama aislada. Las ramas de despliegue se mantienen intactas.
