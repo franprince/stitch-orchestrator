@@ -37,7 +37,7 @@ export function routineActivity(db: Database, now = Date.now()) {
     .all(now - 600000, now - 5 * hour);
   return new Map(rows.map((row) => [row.repo, row]));
 }
-export type Receipt = {
+type Receipt = {
   state: "sent" | "unknown" | "retry" | "refused";
   result: string | null;
   created: number;
@@ -48,6 +48,14 @@ export const delay = (attempts: number) =>
   Math.min(60, 5 * 2 ** Math.min(4, attempts - 1)) * 60_000;
 export const nextRetryAt = (receipt: Pick<Receipt, "created" | "attempts" | "retry_at">) =>
   Math.max(receipt.created + delay(receipt.attempts), receipt.retry_at ?? 0);
+
+export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (!signal?.aborted) return false;
+  if (error === signal.reason) return true;
+  return (
+    typeof error === "object" && error !== null && "name" in error && error.name === "AbortError"
+  );
+}
 
 // Remote effects and paid verdicts use a write-ahead receipt. Only an
 // explicit refusal permits another send. Reads may prove completion after
@@ -70,6 +78,9 @@ export class LoopEffects {
       created INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,result TEXT
     );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created);
     CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created);
+    CREATE INDEX IF NOT EXISTS idx_loop_effects_repo_kind_created ON loop_effects(repo,kind,created);
+    CREATE INDEX IF NOT EXISTS idx_loop_effects_codex_retry ON loop_effects(state,created)
+      WHERE state='retry' AND json_extract(result,'$.provider')='codex';
     CREATE TABLE IF NOT EXISTS loop_effect_retries(id TEXT PRIMARY KEY,retry_at INTEGER NOT NULL)`);
   }
   receipt(repo: string, kind: string, subject: string, revision: string) {
@@ -265,7 +276,9 @@ export class LoopEffects {
     revision: string,
     run: () => Promise<string> | Promise<void>,
     routine?: { trigger: string; codexOffer?: string },
+    signal?: AbortSignal,
   ) {
+    if (signal?.aborted) return { state: "aborted" as const, result: null };
     const id = fingerprint(repo, kind, subject, revision);
     const now = Date.now();
     const read = this.db.query<Receipt, [string]>(
@@ -339,6 +352,7 @@ export class LoopEffects {
           .immediate()
       : claim();
     if ("note" in claimed) return { state: "deferred" as const, result: null, note: claimed.note };
+    const isRoutine = Boolean(routine && kind !== "review");
     if (claimed.changes) {
       try {
         const result = await run();
@@ -348,6 +362,25 @@ export class LoopEffects {
         ]);
         this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
       } catch (error) {
+        // Routine triggers only check cancellation before sending; once claimed,
+        // an in-flight independent AbortError must preserve the unknown receipt.
+        if (!isRoutine && isAbortError(error, signal)) {
+          if (prior) {
+            this.db.run(
+              "UPDATE loop_effects SET state=?,result=?,created=?,attempts=? WHERE id=? AND state='unknown'",
+              [prior.state, prior.result, prior.created, prior.attempts, id],
+            );
+            if (prior.retry_at > 0) {
+              this.db.run("INSERT OR REPLACE INTO loop_effect_retries(id,retry_at) VALUES(?,?)", [
+                id,
+                prior.retry_at,
+              ]);
+            }
+          } else {
+            this.db.run("DELETE FROM loop_effects WHERE id=? AND state='unknown'", [id]);
+          }
+          return { state: "aborted" as const, result: null };
+        }
         if (error instanceof Refused && error.status !== 429) {
           this.db.run(
             "UPDATE loop_effects SET state='refused',result=? WHERE id=? AND state='unknown'",

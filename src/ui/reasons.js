@@ -13,7 +13,7 @@ const releaseStates = {
 
 const batchReasons = {
   result_timeout:
-    "Claude no devolvió resultado después de una hora. Revisá la sesión o esperá la recuperación automática.",
+    "Claude no devolvió resultado después de una hora. El worker busca respuestas tardías y puede reintentar una vez los lotes automáticos con sesión confirmada.",
   missing_session_id:
     "Claude no confirmó el identificador de sesión. Revisá el lote antes de reintentar.",
   review_blocked:
@@ -81,7 +81,7 @@ const batchReasons = {
   missing_opus_routine:
     "Falta configurar la rutina de Opus para reintentar tras el fallo de CI. Configurá las credenciales de Opus del proyecto.",
   ci_retry_queued:
-    "Falló el CI. La corrección con Opus quedó en cola esperando el próximo cupo del proyecto.",
+    "Falló el CI. La corrección con Opus sigue en cola. El worker verifica el alcance, las aprobaciones y el cupo antes de enviarla.",
   ci_state_changed:
     "Cambió el estado del CI mientras el lote esperaba turno. Revisá el PR de integración en GitHub.",
   review_required:

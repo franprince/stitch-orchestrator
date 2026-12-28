@@ -86,7 +86,7 @@ export function createLoopTargets(deps: LoopTargetsDeps): NonNullable<Worker["lo
   };
 }
 
-export interface LoopCoordinationOptions {
+interface LoopCoordinationOptions {
   worker: Worker;
   dashboard: Pick<Dashboard, "loopTargetsDeps" | "metrics" | "scopes"> & {
     loops?: Loops;

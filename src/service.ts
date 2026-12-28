@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync } from "node:fs";
+import { mapWithConcurrency } from "./concurrency";
 import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
@@ -108,6 +109,7 @@ if (cmd === "refresh-release") {
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
           resumeStranded: (batch, num, sha, base, current) =>
             resumeStranded(worker, batch, num, sha, base, current),
+          canRetryTimeout: (batch) => worker.canRetryTimeout(batch),
           currentHold: (batch, queuedPR) => worker.currentLoopHold(batch, queuedPR),
         },
         env: process.env,
@@ -201,37 +203,39 @@ if (cmd === "refresh-release") {
     name: "reconcile-pulls",
     intervalMs: 300_000,
     run: async () => {
-      for (const r of [...batches]) {
-        if (lifecycle.isStopping) return;
-        try {
-          if (stopped(r)) continue;
-          const moved = await retarget(r, worker.client(r));
-          if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
-        } catch (e) {
-          console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
-        }
-        try {
+      await mapWithConcurrency(
+        [...batches],
+        3,
+        async (r) => {
           if (lifecycle.isStopping) return;
-          const closed = await maintainPulls(worker, r);
-          if (closed.length) console.log("Retired superseded integrations", r, closed);
-        } catch {
-          console.warn("PR maintenance deferred", r);
-        }
-      }
-      for (const r of releaseRepos) {
-        if (lifecycle.isStopping) return;
-        try {
-          if (
-            stopped(r) ||
-            worker.projectCIWait(r) ||
-            worker.findActive().some((b) => b.repo === r)
-          )
-            continue;
-          if (await releases.maintain(r)) panel.wake();
-        } catch {
-          console.warn("Release maintenance deferred", r);
-        }
-      }
+          try {
+            if (stopped(r)) return;
+            const moved = await retarget(r, worker.client(r));
+            if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
+          } catch (e) {
+            console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
+          }
+          try {
+            if (lifecycle.isStopping) return;
+            const closed = await maintainPulls(worker, r);
+            if (closed.length) console.log("Retired superseded integrations", r, closed);
+          } catch {
+            console.warn("PR maintenance deferred", r);
+          }
+        },
+        () => lifecycle.isStopping,
+      );
+      if (lifecycle.isStopping) return;
+      await releases.maintainRepos(releaseRepos, {
+        concurrency: 3,
+        shouldStop: () => lifecycle.isStopping,
+        shouldSkip: (r) =>
+          stopped(r) ||
+          Boolean(worker.projectCIWait(r)) ||
+          worker.findActive().some((b) => b.repo === r),
+        onEnqueued: () => panel.wake(),
+        onError: (r) => console.warn("Release maintenance deferred", r),
+      });
     },
   });
   const resolvedWorkspace = (repo: string) =>
