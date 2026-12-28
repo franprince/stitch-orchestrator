@@ -25226,6 +25226,151 @@ test("failed list fetch with keepRows rolls back filters, mode, chips, and URL, 
   expect(retriedParams.get("category")).toBe("reviewed");
 });
 
+test("rolling back a failed repo dropdown change restores repo-dependent UI without an extra list fetch and Reintentar reapplies it", async () => {
+  const initial = sampleSnapshot();
+  const extraRepo = "other-repo";
+  initial.repos = [repo, extraRepo];
+  initial.prRepos = [repo, extraRepo];
+  initial.batchRepos = [repo, extraRepo];
+  initial.publish = [repo];
+  initial.summary = {
+    "": {
+      ...initial.summary[""],
+      open: 12,
+      unassigned: 2,
+    },
+    [repo]: {
+      ...initial.summary[""],
+      open: 9,
+      unassigned: 1,
+    },
+    [extraRepo]: {
+      ...initial.summary[""],
+      open: 3,
+      unassigned: 1,
+    },
+  };
+  const baseCharts = initial.charts[""];
+  initial.charts = {
+    "": {
+      ...baseCharts,
+      open: { total: 12, counts: Array(14).fill(0) },
+    },
+    [repo]: {
+      ...baseCharts,
+      open: { total: 9, counts: Array(14).fill(0) },
+    },
+    [extraRepo]: {
+      ...baseCharts,
+      open: { total: 3, counts: Array(14).fill(0) },
+    },
+  };
+
+  // 1. On #resumen: changing repo dropdown to extraRepo fails -> restores #repo-label, #new, overview board, and does not issue an extra list fetch.
+  let failFetch = false;
+  let overviewListFetches = 0;
+  const overviewHarness = createPanelHarness(initial, {
+    hash: "#resumen",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/batches" || u.pathname === "/dashboard/prs") {
+        overviewListFetches++;
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(
+          u.pathname === "/dashboard/batches"
+            ? queryBatches(initial._allBatches, initial._allRows, u.searchParams)
+            : queryPRs(initial._allRows, initial._allBatches, u.searchParams),
+        );
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(overviewHarness.elements.get("repo").value).toBe("");
+  expect(overviewHarness.elements.get("repo-label").textContent).toBe("Todos los proyectos");
+  expect(overviewHarness.elements.get("new").disabled).toBeFalse();
+  const initialBoardText = collectText(overviewHarness.elements.get("project-board"));
+  expect(initialBoardText).toContain(repo);
+  expect(initialBoardText).toContain(extraRepo);
+
+  const fetchesBefore = overviewListFetches;
+  failFetch = true;
+  overviewHarness.elements.get("repo").value = extraRepo;
+  overviewHarness.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Only the single failed request was issued — rollback must not trigger another list fetch.
+  expect(overviewListFetches).toBe(fetchesBefore + 1);
+  expect(overviewHarness.elements.get("repo").value).toBe("");
+  expect(overviewHarness.elements.get("repo-label").textContent).toBe("Todos los proyectos");
+  expect(overviewHarness.elements.get("new").disabled).toBeFalse();
+  expect(overviewHarness.location.search).toBe("");
+  const rolledBackBoardText = collectText(overviewHarness.elements.get("project-board"));
+  expect(rolledBackBoardText).toContain(repo);
+  expect(rolledBackBoardText).toContain(extraRepo);
+
+  // Clicking Reintentar reapplies extraRepo and updates repo-dependent UI once the backend recovers.
+  failFetch = false;
+  overviewHarness.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(overviewListFetches).toBe(fetchesBefore + 2);
+  expect(overviewHarness.elements.get("repo").value).toBe(extraRepo);
+  expect(overviewHarness.elements.get("repo-label").textContent).toBe(extraRepo);
+  expect(overviewHarness.elements.get("new").disabled).toBeTrue();
+  const retriedBoardText = collectText(overviewHarness.elements.get("project-board"));
+  expect(retriedBoardText).toContain(extraRepo);
+  expect(retriedBoardText).not.toContain(repo);
+
+  // 2. On #prs: changing repo dropdown to extraRepo fails -> restores #repo-label and #metrics counts without issuing an extra list fetch.
+  let prsListFetches = 0;
+  failFetch = false;
+  const prsHarness = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        prsListFetches++;
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(queryPRs(initial._allRows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const openMetricLabel = () =>
+    prsHarness.elements
+      .get("metrics")
+      .children.find((b: any) => b.dataset?.filter === "open")
+      ?.getAttribute("aria-label");
+  expect(prsHarness.elements.get("repo-label").textContent).toBe("Todos los proyectos");
+  expect(openMetricLabel()).toBe("Abiertos · 12");
+
+  const prsFetchesBefore = prsListFetches;
+  failFetch = true;
+  prsHarness.elements.get("repo").value = extraRepo;
+  prsHarness.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(prsListFetches).toBe(prsFetchesBefore + 1);
+  expect(prsHarness.elements.get("repo").value).toBe("");
+  expect(prsHarness.elements.get("repo-label").textContent).toBe("Todos los proyectos");
+  expect(openMetricLabel()).toBe("Abiertos · 12");
+  expect(prsHarness.location.search).toBe("");
+
+  failFetch = false;
+  prsHarness.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(prsListFetches).toBe(prsFetchesBefore + 2);
+  expect(prsHarness.elements.get("repo").value).toBe(extraRepo);
+  expect(prsHarness.elements.get("repo-label").textContent).toBe(extraRepo);
+  expect(openMetricLabel()).toBe("Abiertos · 3");
+  expect(new URLSearchParams(prsHarness.location.search).get("repo")).toBe(extraRepo);
+});
+
 test("batchDetail renders warning callout with role=alert and working Reintentar button on fetch failure for cached and non-cached modals", async () => {
   const snapshot = sampleSnapshot();
   let failFetch = true;

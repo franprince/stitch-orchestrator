@@ -2342,11 +2342,13 @@ async function displayList(prefetched) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
     if (attemptedState.hash !== location.hash) return;
     const keepRows = committedListState?.hash === attemptedState.hash;
+    const repoChanged = keepRows && attemptedState.repo !== committedListState.repo;
     const retry = () => {
       if (seq !== listSeq || location.hash !== attemptedState.hash) return;
       applyListState(attemptedState);
       updatePressed();
-      void displayList();
+      if (repoChanged) display();
+      else void displayList();
     };
     if (keepRows) {
       applyListState(committedListState);
@@ -2355,6 +2357,7 @@ async function displayList(prefetched) {
       prevBtn.disabled = page === 0;
       nextBtn.disabled = page + 1 >= listPages;
       pendingListState = committedListState;
+      if (repoChanged) display(undefined, true);
       updatePressed();
       syncListToolbar(
         overview() && !loose,
