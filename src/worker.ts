@@ -2140,17 +2140,15 @@ export class Worker {
             return text;
           })()
         : Promise.resolve(undefined);
-    const [refusal, resolvedSource, developBranch, freshPull, requested, ciFailed] =
-      await Promise.all([
-        refusalCheck,
-        reviewSource ? Promise.resolve(reviewSource) : fromGitHub(api, repo, base_sha, item),
-        api("branches/develop"),
-        verified ? api("pulls/" + item.pr) : Promise.resolve(undefined),
-        verified
-          ? changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID })
-          : Promise.resolve(false),
-        verified ? sourceCI(api, repo, item, item.branch).then(Boolean) : Promise.resolve(false),
-      ]);
+    const [refusal, resolvedSource, freshPull, requested, ciFailed] = await Promise.all([
+      refusalCheck,
+      reviewSource ? Promise.resolve(reviewSource) : fromGitHub(api, repo, base_sha, item),
+      verified ? api("pulls/" + item.pr) : Promise.resolve(undefined),
+      verified
+        ? changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID })
+        : Promise.resolve(false),
+      verified ? sourceCI(api, repo, item, item.branch).then(Boolean) : Promise.resolve(false),
+    ]);
     if (
       verified &&
       (!freshPull ||
@@ -2167,7 +2165,7 @@ export class Worker {
     const prepared = prepareReview(resolvedSource);
     if (
       prepared.sha256 !== finding.evidence ||
-      developBranch.commit.sha !== base_sha ||
+      (await api("branches/develop")).commit.sha !== base_sha ||
       !this.repairEnabled(repo, item)
     )
       return;

@@ -83,6 +83,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     job: "success",
     hostedJob: {} as Record<string, unknown>,
     onJobs: () => {},
+    onRead: undefined as ((path: string) => Promise<void> | void) | undefined,
     resultTree: tree,
     proposed: "adjusted",
     applied: "original",
@@ -129,7 +130,10 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
   });
   const api: API = async (path, method, data: any) => {
     if (method) writes.push(method + " " + path);
-    else reads.push(path);
+    else {
+      reads.push(path);
+      if (config.onRead) await config.onRead(path);
+    }
     if (path === "branches/develop") return { commit: { sha: config.base } };
     if (path === "pulls/23") return structuredClone(pr);
     if (path === "pulls?state=open&base=develop&per_page=100&page=1")
@@ -1737,4 +1741,24 @@ test("automatic dispatch revalidates mutable controls when changes are requested
     expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(2);
     expect(s.reads.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(2);
   }
+});
+
+test("scope repair launch checks develop after fetching evidence and aborts if develop advances", async () => {
+  const s = await rejectedLoop();
+  const evidencePath = `compare/${base}...${source}?per_page=1`;
+  let advanced = false;
+  s.config.onRead = async (path) => {
+    if (path !== evidencePath) return;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    s.config.base = sha("9");
+    advanced = true;
+  };
+  s.reads.length = 0;
+  await s.boot().tick([repo]);
+  expect(advanced).toBeTrue();
+  expect(s.calls).toEqual([]);
+  const evidenceIndex = s.reads.lastIndexOf(evidencePath);
+  const developIndex = s.reads.lastIndexOf("branches/develop");
+  expect(evidenceIndex).toBeGreaterThanOrEqual(0);
+  expect(developIndex).toBeGreaterThan(evidenceIndex);
 });
