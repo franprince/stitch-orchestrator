@@ -4,7 +4,13 @@ import { apiQuotas } from "./api-quotas";
 import { mapWithConcurrency } from "./concurrency";
 import { repoAliases } from "./config";
 import { fullName } from "./queue";
-import { parseRetryAfterMs, recordStitchLimit, stitchBackoffUntil, stitchHeaders } from "./stitch";
+import {
+  parseRetryAfterMs,
+  recordStitchLimit,
+  StitchLimitCollector,
+  stitchBackoffUntil,
+  stitchHeaders,
+} from "./stitch";
 
 export const ownRepo = "stitch-orchestrator";
 type GoalProgressTone = "healthy" | "info" | "blocked" | "error";
@@ -82,8 +88,8 @@ export interface LoopAPI {
 }
 export const ASSESSMENT_TITLE_CONCURRENCY = 4;
 export const MAX_ASSESSMENT_TITLES = 2000;
-export const STITCH_MAX_PAGES = 200;
-export const MAX_ETAG_CACHE = 256;
+const STITCH_MAX_PAGES = 200;
+const MAX_ETAG_CACHE = 256;
 const MAX_ETAG_BODY_BYTES = 512 * 1024;
 
 export class StitchContractError extends Error {
@@ -577,18 +583,31 @@ export class StitchLoops implements LoopAPI {
   async check(repo: string, board: Board, item: Solution) {
     const base = "workspaces/" + board.workspace;
     await this.verify(repo, board.workspace);
-    const [a, ...issues] = await Promise.all([
+    const filter = item.insights.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
+    const [assessmentRes, tasksRes, ...insightRes] = await Promise.allSettled([
       this.call(repo, base + "/assessments/" + item.id + "?fields=" + masks.assessments),
+      this.list(repo, base + "/", "tasks", filter),
       ...item.insights.map((k) =>
         this.call(repo, base + "/insights/" + k + "?fields=" + masks.insights),
       ),
     ]);
+    const errors = new StitchLimitCollector();
+    errors.addSettled([assessmentRes, tasksRes, ...insightRes]);
+    errors.throwIfFailed();
+    if (assessmentRes.status === "rejected") throw assessmentRes.reason;
+    if (tasksRes.status === "rejected") throw tasksRes.reason;
+    const issues: Record<string, any>[] = [];
+    for (const res of insightRes) {
+      if (res.status === "rejected") throw res.reason;
+      issues.push(res.value);
+    }
+    const a = assessmentRes.value;
+    const tasks = tasksRes.value;
     const map = new Map(issues.map((i) => [id(i.name, base + "/insights"), i]));
     if (item.insights.some((k) => board.etags?.has(k) && board.etags.get(k) !== map.get(k)?.etag))
       return false;
     if (solution(base, a, map, board.goals)?.key !== item.key) return false;
-    const filter = item.insights.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
-    return (await this.list(repo, base + "/", "tasks", filter)).length === 0;
+    return tasks.length === 0;
   }
 
   private resource(board: Board, kind: "tasks" | "insights" | "goals", key: string) {

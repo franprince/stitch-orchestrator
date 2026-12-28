@@ -144,7 +144,8 @@ export async function reconcile(x: Release, api: API) {
       const commit = await api("commits/" + tip);
       if (commit.sha !== tip || !mergeOf(commit, x.sha, w.target)) return;
     } else if (!(await forward(api, x.sha, tip))) return;
-    if (!openCandidate({ ...x, sha: tip }, await api("pulls/" + x.pr))) return;
+    const pull = x.pr ? await api("pulls/" + x.pr) : undefined;
+    if (!openCandidate({ ...x, sha: tip }, pull)) return;
     applyRefresh(x, tip);
     return "checking";
   }
@@ -153,24 +154,26 @@ export async function reconcile(x: Release, api: API) {
     if (tip !== x.dev) return;
     x.sha = tip;
     x.resumeCreation = w.sync ? "sync" : "pull";
-  } else if (w.op === "sync") {
+    delete x.write;
+    return "creating";
+  }
+  if (w.op === "sync") {
     const commit = await api("commits/" + tip);
     if (commit.sha !== tip || !mergeOf(commit, x.dev, x.main)) return;
     x.sha = tip;
     x.resumeCreation = "pull";
-  } else {
-    if (tip !== x.sha || !w.body) return;
-    const open = await openReleases(api, x.repo);
-    if (open.length !== 1) return;
-    const pr = open[0].number;
-    if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;
-    const p = await api("pulls/" + pr);
-    if (!matchesCandidateDigest({ ...x, pr }, p, w.body)) return;
-    x.pr = pr;
-    delete x.notesFrom;
     delete x.write;
-    return "checking";
+    return "creating";
   }
+  if (tip !== x.sha || !w.body) return;
+  const open = await openReleases(api, x.repo);
+  if (open.length !== 1) return;
+  const pr = open[0].number;
+  if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;
+  const p = await api("pulls/" + pr);
+  if (!matchesCandidateDigest({ ...x, pr }, p, w.body)) return;
+  x.pr = pr;
+  delete x.notesFrom;
   delete x.write;
-  return "creating";
+  return "checking";
 }
