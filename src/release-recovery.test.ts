@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { checks, workflows } from "./ci-config";
 import { type API, GitHubError } from "./github";
 import { requests } from "./pc-queue";
@@ -1305,4 +1307,52 @@ test("resuming creation pending sync checks main after develop before merging", 
     state: "blocked",
     reason: { code: "branches_moved_during_pause" },
   });
+});
+
+test("service release maintenance keeps explicit concurrency cap of 3 repositories", async () => {
+  const serviceSource = readFileSync(join(import.meta.dir, "service.ts"), "utf8");
+  const maintainCall = serviceSource.match(
+    /releases\.maintainRepos\(\s*releaseRepos\s*,\s*\{([\s\S]*?)\}\s*\)/,
+  );
+  expect(maintainCall).not.toBeNull();
+  const concurrencyMatch = maintainCall?.[1].match(/\bconcurrency\s*:\s*(\d+)\b/);
+  const serviceConcurrency = concurrencyMatch ? Number(concurrencyMatch[1]) : undefined;
+
+  const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
+  const fixtures = Object.fromEntries(repos.map((name) => [name, fixture(name)]));
+  const db = new Queue().db;
+  const runner = new Releases(db, (name) => fixtures[name].api);
+  for (const name of repos) {
+    runner.enqueue(name, "original", new Date(start));
+    await runner.tick([name], new Date(start));
+    const latest = runner.list().find((item) => item.repo === name)!;
+    runner.save(latest, "skipped", "verified", { code: "prepared" });
+    fixtures[name].control.head = dev;
+    expect(await runner.maintain(name, new Date(start + minute))).toBeFalse();
+  }
+  const activeRepos = new Map<string, number>();
+  let peakRepos = 0;
+  runner.client = (name) =>
+    runner.controls.guard(name, async (path, method, body) => {
+      activeRepos.set(name, (activeRepos.get(name) ?? 0) + 1);
+      peakRepos = Math.max(peakRepos, activeRepos.size);
+      try {
+        await Bun.sleep(10);
+        return await fixtures[name].api(path, method, body);
+      } finally {
+        const left = (activeRepos.get(name) ?? 1) - 1;
+        if (left <= 0) activeRepos.delete(name);
+        else activeRepos.set(name, left);
+      }
+    });
+  const enqueued: string[] = [];
+  await runner.maintainRepos(repos, {
+    now: new Date(start + 17 * minute),
+    ...(serviceConcurrency === undefined ? {} : { concurrency: serviceConcurrency }),
+    onEnqueued: (name) => enqueued.push(name),
+  });
+  expect(peakRepos).toBeLessThanOrEqual(3);
+  expect(peakRepos).toBe(3);
+  expect(serviceConcurrency).toBe(3);
+  expect(enqueued.sort()).toEqual([...repos].sort());
 });

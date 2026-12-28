@@ -226,6 +226,7 @@ if (cmd === "refresh-release") {
       );
       if (lifecycle.isStopping) return;
       await releases.maintainRepos(releaseRepos, {
+        concurrency: 3,
         shouldStop: () => lifecycle.isStopping,
         shouldSkip: (r) =>
           stopped(r) ||
