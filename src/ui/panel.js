@@ -3040,6 +3040,9 @@ async function sendMutation(url, fields, options = {}) {
     if (staleStatuses.includes(res.status)) {
       return { outcome: "stale", status: res.status, data: payload };
     }
+    if (res.status === 400) {
+      return { outcome: "validation_error", status: res.status, data: payload };
+    }
     if (res.ok) {
       return { outcome: "ok", status: res.status, data: payload };
     }
@@ -3131,7 +3134,10 @@ function createModalMutation(options = {}) {
     status.replaceChildren();
     alert.textContent = error;
     restoreCloseLabel();
-    if (defaultSubmit) defaultSubmit.hidden = false;
+    if (defaultSubmit) {
+      defaultSubmit.hidden = false;
+      defaultSubmit.disabled = false;
+    }
   }
 
   function setStatus(message = "") {
@@ -4594,6 +4600,13 @@ function onboardingEntries() {
   ]);
 }
 const hasOnboardingAlert = () => onboardingEntries().some(([, info]) => info.error);
+function syncFormRevision(form, revision) {
+  const value = String(revision ?? 0);
+  for (const input of form.querySelectorAll?.('input[name="revision"]') ?? []) input.value = value;
+  const named = form.elements?.revision;
+  if (named && "value" in named) named.value = value;
+  if (form._revisionInput && "value" in form._revisionInput) form._revisionInput.value = value;
+}
 function workerForm(className, action = "/dashboard/worker") {
   const form = el("form", className);
   form.method = "post";
@@ -4602,7 +4615,9 @@ function workerForm(className, action = "/dashboard/worker") {
     ["csrf", data.csrf],
     ["revision", data.quota?.revision ?? 0],
   ]) {
-    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+    const input = Object.assign(el("input"), { type: "hidden", name, value });
+    if (name === "revision") form._revisionInput = input;
+    form.append(input);
   }
   return form;
 }
@@ -4758,6 +4773,26 @@ function settingsGroup(label, summary, ...content) {
     ...content,
   );
 }
+function normalizeNonNegativeInt(value) {
+  const text = String(value ?? "");
+  return /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, "") : text;
+}
+function normalizeNumericInput(input) {
+  if (input?.type !== "number") return;
+  const raw = String(input.value ?? "");
+  const normalized = normalizeNonNegativeInt(raw);
+  if (normalized !== raw) input.value = normalized;
+}
+function normalizeNumericInputs(form) {
+  const fromQuery = form.querySelectorAll?.('input[type="number"]') ?? [];
+  const fromElements =
+    form.elements && typeof form.elements[Symbol.iterator] === "function"
+      ? [...form.elements]
+      : Object.values(form.elements || {});
+  for (const control of new Set([...fromQuery, ...fromElements])) {
+    normalizeNumericInput(control);
+  }
+}
 function firstInvalidControl(form) {
   const match = form.querySelector?.("input:invalid, select:invalid, textarea:invalid");
   if (match?.validity && !match.validity.valid) return match;
@@ -4815,6 +4850,7 @@ function reviewControls(...intro) {
     if (input.tagName === "SELECT")
       for (let i = min; i <= max; i++) input.add(new Option(String(i), String(i)));
     Object.assign(input, { name, value, required: true });
+    if (input.type === "number") input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", title);
     const description = el("small", "", detail);
     description.id = "hint-" + name;
@@ -4948,6 +4984,7 @@ function reviewControls(...intro) {
       inputMode: "numeric",
       placeholder: "Auto",
     });
+    input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", label);
     quota.append(el("label", "", span("", label), span("muted", String(count)), input));
     return input;
@@ -5014,6 +5051,7 @@ function reviewControls(...intro) {
   form.onsubmit = (event) => {
     event.preventDefault();
     if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
     if (typeof form.checkValidity === "function" && !form.checkValidity()) {
       const invalid = firstInvalidControl(form);
       if (invalid) {
@@ -5178,7 +5216,10 @@ function providerSummary(routine) {
   return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
 }
 function projectControls(initialRepo) {
-  const projects = data.projectSettings;
+  let projects = [];
+  let loops = [];
+  let eligible = [];
+  let choices = [];
   const form = workerForm("review-controls project-controls");
   const body = div("dialog-body");
   const editor = div("project-editor");
@@ -5193,7 +5234,7 @@ function projectControls(initialRepo) {
     return input;
   }
   function limit(name, value) {
-    return Object.assign(el("input"), {
+    const input = Object.assign(el("input"), {
       name,
       type: "number",
       min: 0,
@@ -5203,16 +5244,25 @@ function projectControls(initialRepo) {
       placeholder: "Sin tope propio",
       value: value ?? "",
     });
+    input.onblur = () => normalizeNumericInput(input);
+    return input;
   }
-  const loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
-  const eligible = loops.filter((p) => p.routine);
-  const choices = projects.map((p) => [p.repo, p.repo]);
-  if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
-  const repoSelect = select(
-    "repo",
-    choices.some(([key]) => key === initialRepo) ? initialRepo : choices[0][0],
-    choices,
-  );
+  const repoSelect = select("repo", "", []);
+  const syncFromSnapshot = (preferred) => {
+    projects = data.projectSettings ?? [];
+    loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
+    eligible = loops.filter((p) => p.routine);
+    choices = projects.map((p) => [p.repo, p.repo]);
+    if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
+    repoSelect.replaceChildren();
+    for (const [key, title] of choices)
+      repoSelect.append(Object.assign(el("option", "", title), { value: key }));
+    const target = choices.some(([key]) => key === preferred) ? preferred : (choices[0]?.[0] ?? "");
+    repoSelect.value = target;
+    syncFormRevision(form, data.quota?.revision ?? 0);
+    return target;
+  };
+  syncFromSnapshot(initialRepo);
   const providerFields = (routine, update) => {
     const inputs = loopRoles.map(([key]) => {
       const choices = [
@@ -5287,12 +5337,30 @@ function projectControls(initialRepo) {
     ).length;
   };
   const trimValue = (value) => String(value ?? "").trim();
+  function resetLock(preferred = active) {
+    if (!mutation.isLocked()) return;
+    syncFromSnapshot(preferred);
+    save.disabled = false;
+    mutation.setIdle();
+  }
   function leave(origin, run) {
-    if (form.dataset.busy === "1" || mutation.isLocked()) return;
-    if (isDirty()) confirm.show({ origin, run, message: confirmMessage() });
-    else run();
+    if (form.dataset.busy === "1") return;
+    if (isDirty()) {
+      confirm.show({
+        origin,
+        run: () => {
+          resetLock();
+          run();
+        },
+        message: confirmMessage(),
+      });
+      return;
+    }
+    resetLock();
+    run();
   }
   function render(repo) {
+    if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
     isDirty = () => false;
     syncDirty();
@@ -5342,7 +5410,9 @@ function projectControls(initialRepo) {
       body.scrollTop = 0;
       return;
     }
-    const { routine, ci, workflows } = projects.find((p) => p.repo === repo);
+    const entry = projects.find((p) => p.repo === repo);
+    if (!entry) return;
+    const { routine, ci, workflows } = entry;
     const tracked = [];
     const track = (input, initial, normalize = (value) => String(value ?? "")) => {
       const expected = normalize(initial);
@@ -5503,7 +5573,9 @@ function projectControls(initialRepo) {
   editor.onchange = syncDirty;
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!mutation.isLocked()) void submitMutation(form, save, "worker");
+    if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
+    void submitMutation(form, save, "worker");
   };
   body.append(div("project-nav", field("Proyecto", repoSelect), jumps), editor);
   form.append(body, div("modal-footer", confirm.node, mutation.feedback, actions));
@@ -6021,6 +6093,8 @@ async function submitMutation(form, submitter, kind) {
   if (form.dataset.busy === "1") return;
   const inModal = Boolean($("modal")?.contains?.(form));
   if (kind === "release" && inModal && !validateReleaseRetryBeforeSubmit()) return;
+  if (kind === "worker" && typeof normalizeNumericInputs === "function")
+    normalizeNumericInputs(form);
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
@@ -6075,7 +6149,7 @@ async function submitMutation(form, submitter, kind) {
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
       timeoutMs: kind === "recover" ? 45000 : 15000,
-      staleStatuses: [400, 409],
+      staleStatuses: kind === "worker" ? [409] : [400, 409],
       includeCsrf: false,
     });
     if (result.outcome === "session_expired") {
