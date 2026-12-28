@@ -19,3 +19,14 @@ Require real hosted evidence first. When a managed project only has PR checks, r
 ## Queue storage
 
 Only a successful initialization of all core worker tables may mark schema version 1. A read-only PC poll returns eligible requests oldest first. Any newer batch for a shared source PR in the same repository supersedes the request, regardless of its state.
+
+## PC temperature during CI
+
+Fran requested continuous monitoring, merge and rollout on the runner PC. Status is Done.
+The startup check alone cannot protect a running VM. On this Intel host, the optional
+systemd override must sample the hottest coretemp package every two seconds, including
+during blocking operations. At 80 °C or on unreadable telemetry, pause the dispatcher
+and its VM together. Leave unrelated services running. Start or resume after a continuous
+minute below 70 °C with one-minute load below 6 and at least 16 GiB available. Require
+fresh samples after a monitoring gap. Log transitions, preserve the same job and leave
+GitHub timeouts, billing evidence, approvals and external results unchanged.

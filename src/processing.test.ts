@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
+import type { ClassifiedRow } from "./dashboard-query";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
@@ -1867,5 +1868,101 @@ test("persisted Astra error stays blocked without retry timer, makes no new prov
     verdict: "allow",
     model: "Astra",
     base,
+  });
+});
+
+test("Dashboard snapshot and default listPRs exclude persisted open integration PRs from queue counts while state=integration exposes them", async () => {
+  const { panel, worker, pr, sync, save } = fixture();
+  await sync([pr(1)], repo);
+  save(1, "checking", { pr: 901, head: sha(901) });
+  await sync([], other);
+
+  const activeIntegration: ClassifiedRow = {
+    repo,
+    num: 901,
+    title: "Integrar lote activo",
+    sha: sha(901),
+    base: "develop",
+    updated: "2026-12-16T02:00:00Z",
+    state: "OPEN",
+    draft: false,
+    modified: false,
+    reviewed: false,
+    rejected: false,
+    githubReviewed: false,
+    conflict: false,
+    integrated: false,
+    batchId: "batch-1",
+    originBatchId: "batch-1",
+    batch: undefined,
+    preliminary: undefined,
+    eligibility: undefined,
+    canMerge: false,
+    integration: true,
+    processing: {
+      status: "active",
+      reason: "El worker comprueba el CI y la integración del lote.",
+    },
+  };
+  const driftedIntegration: ClassifiedRow = {
+    ...activeIntegration,
+    repo: other,
+    num: 902,
+    title: "Integración en borrador",
+    sha: sha(902),
+    draft: true,
+    modified: true,
+    batchId: undefined,
+    originBatchId: "batch-old",
+    processing: {
+      status: "manual",
+      reason: "La integración ya no coincide con el lote registrado.",
+    },
+  };
+  worker.q.db.run("INSERT OR REPLACE INTO open_integrations VALUES(?,?)", [
+    repo,
+    JSON.stringify([activeIntegration]),
+  ]);
+  worker.q.db.run("INSERT OR REPLACE INTO open_integrations VALUES(?,?)", [
+    other,
+    JSON.stringify([driftedIntegration]),
+  ]);
+
+  const snapshot = panel.snapshot("csrf");
+  expect(snapshot.summary[repo]).toMatchObject({ open: 1, integrations: 1 });
+  expect(snapshot.processingCounts[repo]).toEqual({
+    "": 1,
+    eligible: 0,
+    active: 1,
+    blocked: 0,
+    manual: 0,
+    closed: 0,
+  });
+  expect(snapshot.summary[other]).toMatchObject({ open: 0, integrations: 1 });
+  expect(snapshot.processingCounts[other]).toEqual({
+    "": 0,
+    eligible: 0,
+    active: 0,
+    blocked: 0,
+    manual: 0,
+    closed: 0,
+  });
+  expect(snapshot.unmergedTotal).toBe(1);
+  expect(snapshot.rows.map((r) => r.num)).toEqual([1]);
+
+  const defaultList = panel.listPRs(new URLSearchParams("integrated=0&hideDiscarded=1"));
+  expect(defaultList.items.map((r) => r.num)).toEqual([1]);
+  expect(defaultList.unmergedTotal).toBe(1);
+  expect(defaultList.processingCounts).toEqual(snapshot.processingCounts[""]);
+
+  const integrationList = panel.listPRs(new URLSearchParams("state=integration"));
+  expect(integrationList.items.map((r) => r.num)).toEqual([901, 902]);
+  expect(integrationList.processingCounts).toEqual({
+    "": 2,
+    eligible: 0,
+    active: 1,
+    blocked: 0,
+    manual: 1,
+    closed: 0,
   });
 });
