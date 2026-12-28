@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 import native
 import production
 import postmerge
-from enroll import OWNER, PROJECT, SETUP, VERIFY, WORKFLOW, green, reconcile
+from enroll import OWNER, PROJECT, SETUP, TEMPLATE, VERIFY, WORKFLOW, green, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
 LABEL = "stitch-ci-pc"
@@ -233,6 +233,15 @@ def rejected(q, run, jobs, get):
     return bool(ids) and sorted(ids) == sorted(q["checkIds"]) and sorted(seen) == sorted(q["jobs"])
 
 
+def direct_run(q, run):
+    actor = run.get("actor") or {}
+    return (q["repo"] == OWNER + "/bookmark-save" and q.get("loop") is True
+            and q["branch"].startswith("stitch/") and same_run(q, run)
+            and len(run["pull_requests"]) == 1 and run["run_attempt"] == 1
+            and (actor.get("login") == OWNER or
+                 (actor.get("login") == "google-labs-stitch[bot]" and actor.get("id") == 315546542)))
+
+
 def decide(q, get):
     repo = q["repo"]
     base = target_base(q)
@@ -277,6 +286,23 @@ def decide(q, get):
             if original["actor"]["login"] != OWNER:
                 return
         elif get(path + q["base"])["sha"] != candidate["sha"]:
+            return
+        if q.get("direct"):
+            # This job was queued by the pinned selector. Never relabel it or
+            # start a different run on the authority of a stale queue entry.
+            if (content != TEMPLATE or latest != original or not direct_run(q, latest)
+                    or latest["status"] != "queued" or q["attempt"] != 1):
+                return
+            target = "stitch-direct-%d" % latest["id"]
+            payload = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
+            if payload["total_count"] != 1 or len(payload["jobs"]) != 1:
+                return
+            job = payload["jobs"][0]
+            if (job["status"] == "queued" and job["labels"] == [target] and job["runner_id"] in (None, 0)
+                    and not job.get("runner_name") and job["run_id"] == latest["id"] and job["run_attempt"] == 1
+                    and job["head_sha"] == q["head"] and job["name"] == VERIFY[0]
+                    and [job["id"]] == q["checkIds"]):
+                return target
             return
     elif q.get("dependabot") and not trusted_dependency(q, get):
         return
@@ -436,19 +462,26 @@ def loop_check(request, get):
                 return "refresh"
         return
     if (not same_run(q, latest) or latest["id"] != q["run"] or latest["run_attempt"] != 1
-            or latest["actor"]["login"] != OWNER or latest["conclusion"] != "success"
-            or pr["mergeable_state"] != "clean" or len(history) < 2):
+            or latest["conclusion"] != "success" or pr["mergeable_state"] != "clean"):
         return
     original = q["original"]
-    if (history[1]["id"] != original["run"] or original["run"] >= latest["id"]
+    direct = original.get("direct") is True
+    if direct:
+        if (not direct_run(q, latest) or original["run"] != latest["id"]
+                or original["checkIds"] != [q["job"]] or original["attempt"] != 1
+                or base64.b64decode(candidate["content"]) != TEMPLATE):
+            return
+    elif (len(history) < 2 or latest["actor"]["login"] != OWNER
+            or history[1]["id"] != original["run"] or original["run"] >= latest["id"]
             or len(original["checkIds"]) != 1):
         return
     jobs = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
     if jobs["total_count"] != 1 or len(jobs["jobs"]) != 1:
         return
     job = jobs["jobs"][0]
-    if (job["id"] != q["job"] or job["labels"] != ["stitch-pc-%d" % latest["id"]]
-            or not green(latest, job)):
+    expected = ("stitch-direct-%d" if direct else "stitch-pc-%d") % latest["id"]
+    if (job["id"] != q["job"] or job["labels"] != [expected]
+            or not green(latest, job, direct=direct)):
         return
 
     # Earlier bases may also have billing refusals. Prove every failed
@@ -466,7 +499,7 @@ def loop_check(request, get):
     if any(c["conclusion"] not in ("success", "failure") for c in items):
         return
     failed = {c["id"] for c in items if c["conclusion"] == "failure"}
-    if not failed.issuperset(original["checkIds"]):
+    if not direct and not failed.issuperset(original["checkIds"]):
         return
     for run in history[1:]:
         if run["conclusion"] != "failure":
