@@ -100,6 +100,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     result: sha("e"),
   };
   const writes: string[] = [],
+    reads: string[] = [],
     calls: any[] = [],
     runs: any[] = [],
     commits: any[] = [];
@@ -128,6 +129,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
   });
   const api: API = async (path, method, data: any) => {
     if (method) writes.push(method + " " + path);
+    else reads.push(path);
     if (path === "branches/develop") return { commit: { sha: config.base } };
     if (path === "pulls/23") return structuredClone(pr);
     if (path === "pulls?state=open&base=develop&per_page=100&page=1")
@@ -415,6 +417,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     api,
     calls,
     commits,
+    reads,
     writes,
   };
 }
@@ -1566,4 +1569,82 @@ test("source cancellation with failed steps or a different PR cannot release a r
     expect(s.writes).toEqual([]);
     expect(s.calls).toEqual([]);
   }
+});
+
+test("scope repair dispatch avoids duplicate GitHub fetches and strips transient handoff state", async () => {
+  for (const mode of ["standard", "conflict", "recovery", "queued"] as const) {
+    const s = await rejectedLoop(mode === "recovery", mode === "conflict");
+    if (mode === "queued") {
+      const w = s.boot();
+      const integration: Batch = {
+        id: "backup",
+        repo,
+        base_sha: base,
+        head: sha("6"),
+        pr: 333,
+        started: Date.now(),
+        session: "verified",
+        reviewVerdict: "ok",
+        pc: { run: 42, attempt: 1, checkIds: [2] },
+        recoveryChecked: Date.now(),
+        attempt: 1,
+        state: "waiting",
+        items: [{ pr: 332, head_sha: sha("7"), paths: ["src/demo.ts"] }],
+      };
+      w.save(integration, "waiting", pcWait);
+      w.q.db.run("UPDATE pr_eligibility SET updated=0");
+      await w.tick([repo]);
+      expect(s.calls).toEqual([]);
+      w.save(integration, "done");
+    }
+    s.reads.length = 0;
+    const w = s.boot();
+    await w.tick([repo]);
+    expect(s.calls).toHaveLength(1);
+    const count = (pred: (p: string) => boolean) => s.reads.filter(pred).length;
+    expect(count((p) => p === "pulls/23")).toBe(1);
+    expect(count((p) => p.startsWith("pulls/23/files"))).toBe(1);
+    expect(count((p) => p.startsWith("actions/runs?"))).toBe(1);
+    expect(count((p) => p.startsWith("pulls/23/reviews?"))).toBe(1);
+    expect(count((p) => p === `compare/${base}...${source}?per_page=1`)).toBe(1);
+    expect(count((p) => p === `compare/${sha("1")}...${base}?per_page=1`)).toBe(
+      mode === "conflict" ? 1 : 0,
+    );
+    expect(s.reads.length).toBeLessThanOrEqual(mode === "conflict" ? 10 : 9);
+    const rows = w.q.db.query("SELECT data FROM batches").all() as { data: string }[];
+    for (const row of rows) expect(row.data).not.toContain("verifiedScopeRepair");
+  }
+});
+
+test("direct Worker.launch without a verified scope repair handoff runs full validation and reuses source.pull", async () => {
+  const plainPlan = {
+    repo,
+    base_sha: base,
+    items: [{ pr: 23, head_sha: source, branch, paths: ["src/style.css"], lines: 2 }],
+    scopeRepair: {
+      finding: { head: source, evidence: sha("0"), reason: "stale placeholder" },
+      alternative: false,
+    },
+  };
+
+  const s = await rejectedLoop();
+  s.reads.length = 0;
+  const w = s.boot();
+  await w.launch(plainPlan);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].scope_finding).toBe("missing validation");
+  expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(1);
+  expect(s.reads.filter((p) => p.startsWith("pulls/23/files"))).toHaveLength(1);
+  expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+  expect(s.reads.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(1);
+  expect(s.reads.filter((p) => p.startsWith("contents/.github/workflows/ci.yml"))).toHaveLength(1);
+  const rows = w.q.db.query("SELECT data FROM batches").all() as { data: string }[];
+  for (const row of rows) expect(row.data).not.toContain("verifiedScopeRepair");
+
+  const blocked = await rejectedLoop();
+  blocked.config.changes = true;
+  blocked.reads.length = 0;
+  await blocked.boot().launch(plainPlan);
+  expect(blocked.calls).toEqual([]);
+  expect(blocked.reads.filter((p) => p === "pulls/23")).toHaveLength(1);
 });

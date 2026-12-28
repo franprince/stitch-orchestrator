@@ -110,7 +110,13 @@ import {
   reviewCredentials,
   type Selector,
 } from "./review-model";
-import { correctedSource, fromGitHub, oid, type Patch } from "./review-patch";
+import {
+  correctedSource,
+  fromGitHub,
+  oid,
+  type Patch,
+  type Source as ReviewSource,
+} from "./review-patch";
 import {
   blockedReview,
   classifyPR,
@@ -182,6 +188,17 @@ export type RetryCIContext = {
   hasNewerBatch: NewerBatchLookup;
   hasPendingRequest: (repo: Repo, pr: number) => boolean;
 };
+type VerifiedScopeRepair = {
+  item: Item;
+  finding: ScopeFinding;
+  alternative: boolean;
+  reviewSource?: ReviewSource;
+};
+type RepairPlanCache = {
+  pull?: Awaited<ReturnType<API>>;
+  changesRequested?: boolean;
+  sourceCI?: boolean;
+};
 type Plan = Pick<
   Batch,
   | "repo"
@@ -194,7 +211,12 @@ type Plan = Pick<
   | "isolatedFrom"
   | "manual"
   | "scopeRepair"
-> & { astraBatch?: string; resumeRepair?: number; automaticReview?: boolean };
+> & {
+  astraBatch?: string;
+  resumeRepair?: number;
+  automaticReview?: boolean;
+  verifiedScopeRepair?: VerifiedScopeRepair;
+};
 type IneligibleRecoveryCode =
   | "paused"
   | "not-hold"
@@ -1046,7 +1068,11 @@ export class Worker {
     // against the final base again if develop moves during planning.
     const limit = createLimiter(inspectConcurrency);
     const limitedApi: API = (...args) => limit(() => api(...args));
-    let branchTip: Promise<string> | undefined;
+    let branchTip: Promise<string> | undefined =
+      !priority && candidates.length && !this.controls.stopped(r)
+        ? limitedApi("branches/develop").then((branch) => branch.commit.sha)
+        : undefined;
+    branchTip?.catch(() => {});
     const scopeBase = () => {
       if (priority) return Promise.resolve(priority.base_sha);
       branchTip ??= limitedApi("branches/develop").then((branch) => branch.commit.sha);
@@ -1110,7 +1136,10 @@ export class Worker {
         const { item } = source;
         if (!this.admitted(limitedApi, r, item, base)) {
           if (priority) return "continue";
-          earlyReturn = await this.repairPlan(r, item, base, undefined, source.pull);
+          earlyReturn = await this.repairPlan(r, item, base, undefined, {
+            pull: source.pull,
+            sourceCI: Boolean(failure),
+          });
           return earlyReturn ? "stop" : "continue";
         }
         if (failure === "waiting") {
@@ -1312,9 +1341,10 @@ export class Worker {
       if (requested) return { kind: "reject", reason: "GitHub registra cambios solicitados." };
       return { kind: "ready", item, latest, base_sha, failure };
     }
-    const [requested, base_sha] = await Promise.all([
+    const [requested, base_sha, prefetchedFailure] = await Promise.all([
       changesRequested(api, num, { ownerId: this.env.DASHBOARD_OWNER_ID }),
       ctx.getBase(),
+      !needsBaseForPC ? sourceCI(api, repo, item, latest.head.ref) : Promise.resolve(undefined),
     ]);
     if (signal?.aborted) return { kind: "aborted" };
     if (requested) return { kind: "reject", reason: "GitHub registra cambios solicitados." };
@@ -1347,7 +1377,9 @@ export class Worker {
             attempt: parent.pc.attempt,
           }
         : undefined;
-    const failure = await sourceCI(api, repo, item, latest.head.ref, previousPC);
+    const failure = needsBaseForPC
+      ? await sourceCI(api, repo, item, latest.head.ref, previousPC)
+      : prefetchedFailure;
     if (signal?.aborted) return { kind: "aborted" };
     return { kind: "ready", item, latest, base_sha, previousPC, failure };
   }
@@ -1366,7 +1398,9 @@ export class Worker {
         const source = await inspectSource(api, r, queued.num, queued.sha);
         if (source.item) {
           const base = (await api("branches/develop")).commit.sha;
-          const plan = await this.repairPlan(r, source.item, base, undefined, source.pull);
+          const plan = await this.repairPlan(r, source.item, base, undefined, {
+            pull: source.pull,
+          });
           if (plan) return plan;
         }
         // Refresh against the new head, base, or automation setting through
@@ -1510,7 +1544,11 @@ export class Worker {
         let plan: Plan | undefined;
         if (!this.admitted(api, r, res.item, res.base_sha, reject)) {
           if (parent && !manual && !parent.pr && !parent.previous_pr) {
-            plan = await this.repairPlan(r, res.item, res.base_sha, parent.id, res.latest);
+            plan = await this.repairPlan(r, res.item, res.base_sha, parent.id, {
+              pull: res.latest,
+              changesRequested: false,
+              sourceCI: res.previousPC ? undefined : Boolean(res.failure),
+            });
           }
         } else if (res.failure === "waiting") {
           this.note(r, { status: "blocked", reason: sourceCIWaiting }, request);
@@ -1947,7 +1985,7 @@ export class Worker {
     item: Item,
     base: string,
     isolatedFrom?: string,
-    cachedPull?: Awaited<ReturnType<API>>,
+    cached?: RepairPlanCache,
   ): Promise<Plan | undefined> {
     if (!item.branch || item.incomplete || item.exampleBlobs || inspectionOnly(item)) return;
     const finding = this.astraScope.finding(repo, item, base);
@@ -1980,26 +2018,35 @@ export class Worker {
       return;
     }
     const api = this.client(repo);
-    const p = cachedPull ?? (await api("pulls/" + item.pr));
+    const p = cached?.pull ?? (await api("pulls/" + item.pr));
     if (
       !eligible(p, repo, item.head_sha) ||
       !repairSnapshot(item, p) ||
       p.merged !== false ||
       p.auto_merge ||
       p.labels?.some(rejectionLabel) ||
-      (await changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID })) ||
-      (await sourceCI(api, repo, item, item.branch)) ||
-      (await singlePRWorkflow(api, repo, base)) !== "direct"
+      cached?.changesRequested === true ||
+      cached?.sourceCI === true
     )
       return;
-    if (item.conflict) {
+    const [requested, ciFailed, workflow, reviewSource] = await Promise.all([
+      cached?.changesRequested === false
+        ? Promise.resolve(false)
+        : changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID }),
+      cached?.sourceCI === false
+        ? Promise.resolve(false)
+        : sourceCI(api, repo, item, item.branch).then(Boolean),
+      singlePRWorkflow(api, repo, base),
+      item.conflict ? fromGitHub(api, repo, base, item) : Promise.resolve(undefined),
+    ]);
+    if (requested || ciFailed || workflow !== "direct") return;
+    if (reviewSource) {
       // A dirty flag alone says nothing about which files conflicted. Only
       // propose resolutions for overlapping edits in the pinned evidence.
-      const source = await fromGitHub(api, repo, base, item);
       if (
-        !source.concurrent.length ||
-        source.concurrent.some((f) => f.status !== "modified") ||
-        prepareReview(source).sha256 !== finding.evidence
+        !reviewSource.concurrent.length ||
+        reviewSource.concurrent.some((f) => f.status !== "modified") ||
+        prepareReview(reviewSource).sha256 !== finding.evidence
       )
         return;
     }
@@ -2009,46 +2056,67 @@ export class Worker {
       base_sha: base,
       isolatedFrom,
       scopeRepair: { finding, alternative },
+      verifiedScopeRepair: { item, finding, alternative, reviewSource },
     };
   }
 
-  private async launchScopeRepair(plan: Plan) {
+  private async launchScopeRepair(plan: Plan, verified?: VerifiedScopeRepair) {
     const { repo, base_sha, isolatedFrom } = plan;
     const api = this.client(repo);
-    const source = await inspectSource(api, repo, plan.items[0].pr, plan.items[0].head_sha);
-    if (!source.item) return;
-    const item = source.item;
-    const fresh = await this.repairPlan(repo, item, base_sha, isolatedFrom);
-    if (!fresh?.scopeRepair || this.scope(api, repo, item, base_sha) !== "manual") return;
-    const { finding, alternative } = fresh.scopeRepair;
-    const prior = alternative && isolatedFrom ? this.findById(isolatedFrom) : undefined;
-    let refusal: string | undefined;
-    if (alternative) {
-      if (!prior || !this.declinedRepair(prior)) return;
-      const refs = await api("git/matching-refs/heads/" + branch(prior));
-      const head = refs.find((x: any) => x.ref === "refs/heads/" + branch(prior))?.object?.sha;
-      if (!oid.test(head)) return;
-      const c = await api("commits/" + head);
-      if (c.sha !== head || resultCheck(prior, c)?.reason.code !== "review_blocked") return;
-      refusal = c.commit.message
-        .split("\n")
-        .slice(1)
-        .filter((line: string) => !line.startsWith("Claude-Session:"))
-        .join("\n")
-        .trim();
-      if (!refusal || refusal.length > 5000 || sensitivePatch(refusal)) return;
+    let state = verified;
+    if (!state) {
+      const source = await inspectSource(api, repo, plan.items[0].pr, plan.items[0].head_sha);
+      if (!source.item) return;
+      const fresh = await this.repairPlan(repo, source.item, base_sha, isolatedFrom, {
+        pull: source.pull,
+      });
+      if (!fresh?.scopeRepair || !fresh.verifiedScopeRepair) return;
+      state = fresh.verifiedScopeRepair;
     }
-    const prepared = prepareReview(await fromGitHub(api, repo, base_sha, item));
+    const { item, finding, alternative, reviewSource } = state;
+    if (this.scope(api, repo, item, base_sha) !== "manual") return;
+    const prior = alternative && isolatedFrom ? this.findById(isolatedFrom) : undefined;
+    if (alternative && (!prior || !this.declinedRepair(prior))) return;
+    const refusalCheck =
+      alternative && prior
+        ? (async (): Promise<string | undefined> => {
+            const refs = await api("git/matching-refs/heads/" + branch(prior));
+            const head = refs.find((x: any) => x.ref === "refs/heads/" + branch(prior))?.object
+              ?.sha;
+            if (!oid.test(head)) return;
+            const c = await api("commits/" + head);
+            if (c.sha !== head || resultCheck(prior, c)?.reason.code !== "review_blocked") return;
+            const text = c.commit.message
+              .split("\n")
+              .slice(1)
+              .filter((line: string) => !line.startsWith("Claude-Session:"))
+              .join("\n")
+              .trim();
+            if (!text || text.length > 5000 || sensitivePatch(text)) return;
+            return text;
+          })()
+        : Promise.resolve(undefined);
+    const [refusal, resolvedSource, developBranch] = await Promise.all([
+      refusalCheck,
+      reviewSource ? Promise.resolve(reviewSource) : fromGitHub(api, repo, base_sha, item),
+      api("branches/develop"),
+    ]);
+    if (alternative && !refusal) return;
+    const prepared = prepareReview(resolvedSource);
     if (
       prepared.sha256 !== finding.evidence ||
-      (await api("branches/develop")).commit.sha !== base_sha ||
+      developBranch.commit.sha !== base_sha ||
       !this.repairEnabled(repo, item)
     )
       return;
     const { id, token } = reviewCredentials(repo, "opus", this.env);
     if (loopBudget(this.q.db).routineRetryAt(id)) return;
     const b: Batch = {
-      ...fresh,
+      repo,
+      items: [item],
+      base_sha,
+      isolatedFrom,
+      scopeRepair: { finding, alternative },
       id: randomBytes(16).toString("hex"),
       attempt: 1,
       started: Date.now(),
@@ -2225,7 +2293,7 @@ export class Worker {
   }
 
   async launch(
-    { astraBatch, resumeRepair, automaticReview, ...plan }: Plan,
+    { astraBatch, resumeRepair, automaticReview, verifiedScopeRepair, ...plan }: Plan,
     failed?: number | Batch,
   ) {
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
@@ -2239,7 +2307,7 @@ export class Worker {
       return;
     if (plan.scopeRepair) {
       if (astraBatch !== undefined || failedPR || resumeRepair || plan.items.length !== 1) return;
-      return this.launchScopeRepair(plan);
+      return this.launchScopeRepair(plan, verifiedScopeRepair);
     }
     if (
       !plan.items.every((item) =>
@@ -4096,7 +4164,8 @@ export class Worker {
     const { num, sha } = next;
     try {
       const api = this.client(repo);
-      const { item } = await inspectSource(api, repo, num, sha);
+      const source = await inspectSource(api, repo, num, sha);
+      const { item } = source;
       if (!item) {
         this.recordEligibility(repo, num, sha, {
           status: "waiting",
@@ -4111,7 +4180,7 @@ export class Worker {
       // guards. Publish one outcome, after the asynchronous checks finish.
       if (
         this.scope(api, repo, item, base) === "manual" &&
-        (await this.repairPlan(repo, item, base)) &&
+        (await this.repairPlan(repo, item, base, undefined, { pull: source.pull })) &&
         this.repairEnabled(repo, item)
       ) {
         this.recordEligibility(repo, num, sha, {
