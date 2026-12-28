@@ -23,3 +23,5 @@ Fran requested implementation, merge, deployment and automatic verification. For
 ## Combined Bookmark Save PRs
 
 Select compatible, approved and completed Loop changes before updating branches. Combine only distinct reviewed paths from GitHub merge trees with verified parents on the same develop. Keep original heads intact. Limit each group to the configured size and current review capacity. Require a successful combined check, current approvals and unchanged inputs before a merge preserving ancestry. Keep billing recovery for individual tasks. Reconcile the selected group after restart and separate failures.
+
+An individual billing confirmation may stay pending while two or more independent completed changes form a group. Keep the waiting PR out of the group and revalidate it when the group finishes.
