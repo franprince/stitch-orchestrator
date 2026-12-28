@@ -4592,6 +4592,13 @@ function onboardingEntries() {
   ]);
 }
 const hasOnboardingAlert = () => onboardingEntries().some(([, info]) => info.error);
+function syncFormRevision(form, revision) {
+  const value = String(revision ?? 0);
+  for (const input of form.querySelectorAll?.('input[name="revision"]') ?? []) input.value = value;
+  const named = form.elements?.revision;
+  if (named && "value" in named) named.value = value;
+  if (form._revisionInput && "value" in form._revisionInput) form._revisionInput.value = value;
+}
 function workerForm(className, action = "/dashboard/worker") {
   const form = el("form", className);
   form.method = "post";
@@ -4600,7 +4607,9 @@ function workerForm(className, action = "/dashboard/worker") {
     ["csrf", data.csrf],
     ["revision", data.quota?.revision ?? 0],
   ]) {
-    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+    const input = Object.assign(el("input"), { type: "hidden", name, value });
+    if (name === "revision") form._revisionInput = input;
+    form.append(input);
   }
   return form;
 }
@@ -5199,7 +5208,10 @@ function providerSummary(routine) {
   return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
 }
 function projectControls(initialRepo) {
-  const projects = data.projectSettings;
+  let projects = [];
+  let loops = [];
+  let eligible = [];
+  let choices = [];
   const form = workerForm("review-controls project-controls");
   const body = div("dialog-body");
   const editor = div("project-editor");
@@ -5227,15 +5239,22 @@ function projectControls(initialRepo) {
     input.onblur = () => normalizeNumericInput(input);
     return input;
   }
-  const loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
-  const eligible = loops.filter((p) => p.routine);
-  const choices = projects.map((p) => [p.repo, p.repo]);
-  if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
-  const repoSelect = select(
-    "repo",
-    choices.some(([key]) => key === initialRepo) ? initialRepo : choices[0][0],
-    choices,
-  );
+  const repoSelect = select("repo", "", []);
+  const syncFromSnapshot = (preferred) => {
+    projects = data.projectSettings ?? [];
+    loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
+    eligible = loops.filter((p) => p.routine);
+    choices = projects.map((p) => [p.repo, p.repo]);
+    if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
+    repoSelect.replaceChildren();
+    for (const [key, title] of choices)
+      repoSelect.append(Object.assign(el("option", "", title), { value: key }));
+    const target = choices.some(([key]) => key === preferred) ? preferred : (choices[0]?.[0] ?? "");
+    repoSelect.value = target;
+    syncFormRevision(form, data.quota?.revision ?? 0);
+    return target;
+  };
+  syncFromSnapshot(initialRepo);
   const providerFields = (routine, update) => {
     const inputs = loopRoles.map(([key]) => {
       const choices = [
@@ -5310,8 +5329,9 @@ function projectControls(initialRepo) {
     ).length;
   };
   const trimValue = (value) => String(value ?? "").trim();
-  function resetLock() {
+  function resetLock(preferred = active) {
     if (!mutation.isLocked()) return;
+    syncFromSnapshot(preferred);
     save.disabled = false;
     mutation.setIdle();
   }
@@ -5332,6 +5352,7 @@ function projectControls(initialRepo) {
     run();
   }
   function render(repo) {
+    if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
     isDirty = () => false;
     syncDirty();
@@ -5381,7 +5402,9 @@ function projectControls(initialRepo) {
       body.scrollTop = 0;
       return;
     }
-    const { routine, ci, workflows } = projects.find((p) => p.repo === repo);
+    const entry = projects.find((p) => p.repo === repo);
+    if (!entry) return;
+    const { routine, ci, workflows } = entry;
     const tracked = [];
     const track = (input, initial, normalize = (value) => String(value ?? "")) => {
       const expected = normalize(initial);

@@ -25464,6 +25464,132 @@ test("HTTP 400 validation errors keep settings forms recoverable and HTTP 409 do
   expect(
     collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
   ).toHaveLength(1);
+
+  // 6. Proyectos: resetting a stale 409 form rebuilds hidden revision and displayed project settings
+  // from the returned snapshot so subsequent saves send the new revision and succeed.
+  h.api.healthDetail({ tab: "projects", repo });
+  const pPanelRebuild = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pFormRebuild = collectNodes(pPanelRebuild, (n) => n.tagName === "FORM")[0];
+  const pSubmitRebuild = collectNodes(
+    pFormRebuild,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pEditorRebuild = collectNodes(pFormRebuild, (n) =>
+    String(n.className).includes("project-editor"),
+  )[0];
+  const pConfirmRebuild = collectNodes(pFormRebuild, (n) =>
+    String(n.className).includes("pause-confirm"),
+  )[0];
+  const pTabRebuild = (id: string) =>
+    collectNodes(detailContent, (n) => n.id === "service-tab-" + id)[0];
+
+  const baseRev = settings.quota.revision ?? 0;
+  const freshRev1 = baseRev + 1;
+  const freshProjectSettings1 = settings.projectSettings.map((entry) =>
+    entry.repo === repo
+      ? {
+          ...entry,
+          ci: "github" as const,
+          routine: entry.routine ? { ...entry.routine, limit: 19 } : entry.routine,
+        }
+      : entry.repo === "spoty-stats"
+        ? { ...entry, ci: "github" as const }
+        : entry,
+  );
+  const freshSnap1 = sampleSnapshot({
+    csrf: "csrf-rebuild-1",
+    quota: {
+      ...settings.quota,
+      revision: freshRev1,
+      caps: { ...settings.quota.caps, [repo]: 8 },
+    },
+    projectSettings: freshProjectSettings1,
+    selectors: settings.selectors,
+  });
+
+  // Dirty the form, submit, and receive HTTP 409 with freshSnap1.
+  wireFormTree(pFormRebuild);
+  const rebuildClaudeBefore = collectNodes(pFormRebuild, (n) => n.name === "claudeLimit")[0];
+  rebuildClaudeBefore.value = "77";
+  pEditorRebuild.oninput();
+  fetchHandler = async () =>
+    Response.json({ result: "stale", snapshot: freshSnap1 }, { status: 409 });
+  await h.api.submitMutation(pFormRebuild, pSubmitRebuild, "worker");
+  expect(pFormRebuild._modalMutation.isLocked()).toBeTrue();
+
+  // Switch tab to Estado, confirm discarding edits, and return to Proyectos.
+  pTabRebuild("status").click();
+  expect(pConfirmRebuild.hidden).toBeFalse();
+  collectNodes(
+    pConfirmRebuild,
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Descartar cambios",
+  )[0].onclick();
+  pTabRebuild("projects").click();
+
+  // Controls must now reflect freshSnap1's revision and settings.
+  const revInputAfterTab = collectNodes(pFormRebuild, (n) => n.name === "revision")[0];
+  expect(String(revInputAfterTab.value)).toBe(String(freshRev1));
+  const rebuildClaudeAfter = collectNodes(pFormRebuild, (n) => n.name === "claudeLimit")[0];
+  const rebuildBatchAfter = collectNodes(pFormRebuild, (n) => n.name === "batchLimit")[0];
+  const rebuildCiAfter = collectNodes(pFormRebuild, (n) => n.name === "ci")[0];
+  expect(String(rebuildClaudeAfter.value)).toBe("19");
+  expect(String(rebuildBatchAfter.value)).toBe("8");
+  expect(rebuildCiAfter.value).toBe("github");
+  expect(pSubmitRebuild.disabled).toBeFalse();
+
+  // Submitting now sends freshRev1 and succeeds with HTTP 200.
+  let submittedRev1 = "";
+  fetchHandler = async (_url, init) => {
+    submittedRev1 = new URLSearchParams(String(init?.body ?? "")).get("revision") ?? "";
+    return Response.json({ result: "project", snapshot: freshSnap1 }, { status: 200 });
+  };
+  wireFormTree(pFormRebuild);
+  await h.api.submitMutation(pFormRebuild, pSubmitRebuild, "worker");
+  expect(submittedRev1).toBe(String(freshRev1));
+
+  // Trigger another HTTP 409 with freshRev2 and switch to spoty-stats via repoSelect.
+  const pPanelRebuild2 = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pFormRebuild2 = collectNodes(pPanelRebuild2, (n) => n.tagName === "FORM")[0];
+  const pSubmitRebuild2 = collectNodes(
+    pFormRebuild2,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pRepoSelectRebuild2 = collectNodes(pFormRebuild2, (n) => n.name === "repo")[0];
+  const freshRev2 = baseRev + 2;
+  const freshSnap2 = sampleSnapshot({
+    csrf: "csrf-rebuild-2",
+    quota: {
+      ...settings.quota,
+      revision: freshRev2,
+      caps: { ...settings.quota.caps, [repo]: 8 },
+    },
+    projectSettings: freshProjectSettings1.map((entry) =>
+      entry.repo === "spoty-stats" ? { ...entry, ci: "auto" as const } : entry,
+    ),
+    selectors: settings.selectors,
+  });
+  fetchHandler = async () =>
+    Response.json({ result: "stale", snapshot: freshSnap2 }, { status: 409 });
+  wireFormTree(pFormRebuild2);
+  await h.api.submitMutation(pFormRebuild2, pSubmitRebuild2, "worker");
+  expect(pFormRebuild2._modalMutation.isLocked()).toBeTrue();
+
+  pRepoSelectRebuild2.value = "spoty-stats";
+  pRepoSelectRebuild2.onchange();
+  expect(pFormRebuild2._modalMutation.isLocked()).toBeFalse();
+  const revInputAfterSwitch = collectNodes(pFormRebuild2, (n) => n.name === "revision")[0];
+  const spotyCiAfterSwitch = collectNodes(pFormRebuild2, (n) => n.name === "ci")[0];
+  expect(String(revInputAfterSwitch.value)).toBe(String(freshRev2));
+  expect(spotyCiAfterSwitch.value).toBe("auto");
+
+  let submittedRev2 = "";
+  fetchHandler = async (_url, init) => {
+    submittedRev2 = new URLSearchParams(String(init?.body ?? "")).get("revision") ?? "";
+    return Response.json({ result: "project", snapshot: freshSnap2 }, { status: 200 });
+  };
+  wireFormTree(pFormRebuild2);
+  await h.api.submitMutation(pFormRebuild2, pSubmitRebuild2, "worker");
+  expect(submittedRev2).toBe(String(freshRev2));
 });
 
 test("Loops taskDetail renders Stitch outcome callout for FAILED and PR-less COMPLETED tasks, omits empty outcomes, and keeps plain-text safety", async () => {
