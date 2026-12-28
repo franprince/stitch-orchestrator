@@ -56,7 +56,7 @@ import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "
 const origin = DASHBOARD_ORIGIN;
 const random = () => randomBytes(32).toString("hex");
 
-export type DashboardRelease = Pick<
+type DashboardRelease = Pick<
   Release,
   | "repo"
   | "version"
