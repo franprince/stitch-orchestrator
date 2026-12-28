@@ -39,7 +39,7 @@ class ThermalTests(unittest.TestCase):
     @patch("thermal.launch")
     def test_startup_needs_continuous_headroom(self, launch):
         guard = thermal.Supervisor()
-        for now, bad in enumerate([None, (70, 1, 20), (60, 6, 20), (60, 1, 15)]):
+        for now, bad in enumerate([None, (70, 1, 20), (60, 1, .99)]):
             guard.tick(now * 4, COOL)
             guard.tick(now * 4 + 2, bad)
             self.assertIsNone(guard.cool_since)
@@ -49,6 +49,75 @@ class ThermalTests(unittest.TestCase):
         launch.assert_not_called()
         guard.tick(160, COOL)
         launch.assert_called_once()
+
+    def test_adaptive_guests_leave_headroom(self):
+        self.assertEqual(thermal.size((60, 1, 32), 16, None, None), (4, 6144))
+        self.assertEqual(thermal.size((60, 1, 6), 16, 1, None), (1, 3072))
+        self.assertEqual(thermal.size((60, 1, 5.9), 16, 4, None), (1, 2560))
+        self.assertEqual(thermal.size((60, 1, 4), 16, 4, None), (1, 2048))
+        self.assertEqual(thermal.size((60, 14, 32), 16, None, None), (2, 6144))
+        self.assertEqual(thermal.size((72, 1, 32), 16, None, 4700), (1, 4096))
+        for reading in [(80, 1, 20), (70, 16, 20), (70, 1, 3.99)]:
+            self.assertIsNone(thermal.size(reading, 16, 1, None))
+        self.assertIsNone(thermal.size(COOL, 8, 1, 2559))
+
+    def test_service_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            group = Path(tmp)
+            for key, value in [("cpu.max", "100000 100000"), ("memory.current", 256),
+                               ("memory.high", 8192), ("memory.max", 10240)]:
+                (group / key).write_text(str(value if isinstance(value, str) else value * thermal.MIB))
+            self.assertEqual(thermal.service_memory(group), 7936)
+            self.assertEqual(thermal.quota(group), 1)
+            (group / "cpu.max").write_text("max 100000")
+            (group / "memory.high").write_text("max")
+            self.assertIsNone(thermal.quota(group))
+            self.assertEqual(thermal.service_memory(group), 9984)
+
+    @patch("thermal.launch")
+    def test_limited_dispatcher_resumes_without_reserving_another_vm(self, launch):
+        guard = thermal.Supervisor(limited=True)
+        low = (75, 11, 1.5)
+        for now, reading in enumerate([low, low, None, low, low, (76, 11, 5), low, low]):
+            guard.tick(now * 2, reading)
+        launch.assert_not_called()
+        guard.tick(16, low)
+        launch.assert_called_once()
+        with patch("os.killpg") as send:
+            guard.tick(18, (80, 1, 20))
+            send.assert_called_with(launch.return_value.pid, signal.SIGSTOP)
+            for now in (20, 22, 26, 28):
+                guard.tick(now, low)
+                self.assertTrue(guard.paused)
+            guard.tick(30, low)
+            send.assert_called_with(launch.return_value.pid, signal.SIGCONT)
+
+    @patch.dict(os.environ, {"STITCH_MONITORED": "1", "XDG_RUNTIME_DIR": tempfile.gettempdir()})
+    @patch("thermal.capacity")
+    @patch("subprocess.run")
+    def test_jit_checks_before_registration_and_launch(self, run, capacity):
+        import agent
+        with patch("agent.api") as api:
+            capacity.side_effect = RuntimeError
+            with self.assertRaises(RuntimeError):
+                agent.run_vm("repo", "job")
+            api.assert_not_called()
+            for second in (RuntimeError(), (1, 3072)):
+                api.reset_mock()
+                api.side_effect = [{"runner": {"id": 9}, "encoded_jit_config": "dummy"},
+                                   {"runners": []}]
+                capacity.side_effect = [(2, 4096), second]
+                if isinstance(second, Exception):
+                    with self.assertRaises(RuntimeError):
+                        agent.run_vm("repo", "job")
+                    run.assert_not_called()
+                    self.assertEqual(api.call_count, 2)
+                else:
+                    agent.run_vm("repo", "job")
+                    env = run.call_args.kwargs["env"]
+                    self.assertEqual(env["STITCH_CPUS"], "1")
+                    self.assertEqual(env["STITCH_MIB"], "3072")
+                    self.assertNotIn("STITCH_MONITORED", env)
 
     def wait_for_state(self, pids, stopped):
         deadline = time.monotonic() + 3

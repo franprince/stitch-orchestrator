@@ -19,3 +19,11 @@ If Stitch reports a failed task due to Actions billing, allow an approved privat
 ## Billing-aware routing for Bookmark Save
 
 Fran requested implementation, merge, deployment and automatic verification. For private Bookmark Save Loop PRs, remember a proven hosted billing refusal for one hour. During that window queue the first check directly on the PC. Return to GitHub automatically for the next check at expiry. Only a new billing refusal can reopen the window. Preserve explicit GitHub-only mode, pauses, independent approval, exact commit and workflow checks, disposable execution and real failure handling. Never use a probe result to approve a different commit.
+
+## Combined Bookmark Save PRs
+
+Select compatible, approved and completed Loop changes before updating branches. Combine only distinct reviewed paths from GitHub merge trees with verified parents on the same develop. Keep original heads intact. Limit each group to the configured size and current review capacity. Require a successful combined check, current approvals and unchanged inputs before a merge preserving ancestry. Keep billing recovery for individual tasks. Reconcile the selected group after restart and separate failures.
+
+An individual billing confirmation may stay pending while two or more independent completed changes form a group. Keep the waiting PR out of the group and revalidate it when the group finishes.
+
+An integration with a live PC request may wait for capacity for up to 24 hours from creation. Give it one hour from the last observed queue or unstarted request to finish. A running check, stale database row or unrelated run cannot refresh the clock. Withdraw invalidated inputs immediately. Keep the GitHub job timeout and require fresh positive evidence before merging.
