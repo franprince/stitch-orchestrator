@@ -1785,3 +1785,108 @@ test("reconciles pending PR conflict status from UNKNOWN to CONFLICTING without 
     expect(updatedRow.preliminary?.level).toBe("complex");
   }
 });
+
+test("falls back to bulk query(true) when singlePRQuery returns null pullRequest and recovers updated revision and conflict", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+
+  const pr41Initial = makePR(41, {
+    updatedAt: olderUpdated,
+    headRefOid: "sha-41-v1",
+    baseRefName: "develop",
+    baseRefOid: "base-v1",
+    mergeable: "MERGEABLE",
+  });
+  const pr42Initial = makePR(42, {
+    updatedAt: olderUpdated,
+    headRefOid: "sha-42-v1",
+    baseRefName: "develop",
+    baseRefOid: "base-v1",
+    mergeable: "MERGEABLE",
+  });
+
+  await metrics.sync(repo, (async () =>
+    pageResponse([pr41Initial, pr42Initial], false, null)) as unknown as typeof fetch);
+  expect(metrics.pullRows(repo, 41)[0]).toMatchObject({
+    sha: "sha-41-v1",
+    baseSha: "base-v1",
+    conflict: false,
+  });
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+
+  const singleFetched: number[] = [];
+  let bulkCalls = 0;
+
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query OpenPRConflicts")) {
+      return pageResponse(
+        [
+          {
+            number: 41,
+            state: "OPEN",
+            updatedAt: olderUpdated,
+            headRefName: pr41Initial.headRefName,
+            headRefOid: "sha-41-v2",
+            baseRefName: "develop",
+            baseRefOid: "base-v2",
+            isCrossRepository: false,
+            mergeable: "CONFLICTING",
+          },
+          {
+            number: 42,
+            state: "OPEN",
+            updatedAt: olderUpdated,
+            headRefName: pr42Initial.headRefName,
+            headRefOid: "sha-42-v1",
+            baseRefName: "develop",
+            baseRefOid: "base-v1",
+            isCrossRepository: false,
+            mergeable: "MERGEABLE",
+          },
+        ],
+        false,
+        null,
+      );
+    }
+    if (body.query.includes("query PR(")) {
+      singleFetched.push(body.variables.num);
+      return Response.json({ data: { repository: { pullRequest: null } } });
+    }
+    if (body.query.includes("states:[OPEN]")) {
+      bulkCalls++;
+      return pageResponse(
+        [
+          makePR(41, {
+            updatedAt: olderUpdated,
+            headRefOid: "sha-41-v2",
+            baseRefName: "develop",
+            baseRefOid: "base-v2",
+            mergeable: "CONFLICTING",
+          }),
+          pr42Initial,
+        ],
+        false,
+        null,
+      );
+    }
+    return pageResponse(
+      [makePR(900, { state: "MERGED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+      true,
+      "c-stale",
+    );
+  }) as unknown as typeof fetch);
+
+  expect(singleFetched).toEqual([41]);
+  expect(bulkCalls).toBe(1);
+  const updatedRow = metrics.pullRows(repo, 41)[0];
+  expect(updatedRow.sha).toBe("sha-41-v2");
+  expect(updatedRow.baseSha).toBe("base-v2");
+  expect(updatedRow.modified).toBeTrue();
+  expect(updatedRow.conflict).toBeTrue();
+  expect(updatedRow.preliminary?.reasons).toContain("conflict");
+  expect(updatedRow.preliminary?.level).toBe("complex");
+  expect(metrics.syncStatuses()[0]).toMatchObject({ repo, state: "ok", error: null });
+});

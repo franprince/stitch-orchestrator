@@ -742,12 +742,12 @@ export class Metrics {
                 if (hasDriftedError || useBulkOpenFallback || stopped(repo)) return;
                 const result = await graphql(singlePRQuery, { num });
                 if (hasDriftedError || useBulkOpenFallback || stopped(repo)) return;
-                if (!("pullRequest" in result)) {
+                const full = result.pullRequest;
+                if (!full) {
                   useBulkOpenFallback = true;
                   return;
                 }
-                const full = result.pullRequest;
-                if (full && !full.isCrossRepository && full.headRefName.startsWith("stitch/")) {
+                if (!full.isCrossRepository && full.headRefName.startsWith("stitch/")) {
                   if (pending.get(full.number)?.state === "MERGED" && full.state !== "MERGED")
                     return;
                   pending.set(full.number, full);
