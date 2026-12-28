@@ -109,6 +109,7 @@ if (cmd === "refresh-release") {
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
           resumeStranded: (batch, num, sha, base, current) =>
             resumeStranded(worker, batch, num, sha, base, current),
+          canRetryTimeout: (batch) => worker.canRetryTimeout(batch),
           currentHold: (batch, queuedPR) => worker.currentLoopHold(batch, queuedPR),
         },
         env: process.env,
