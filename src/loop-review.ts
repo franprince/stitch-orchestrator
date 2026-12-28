@@ -14,7 +14,7 @@ import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
 import { canAdoptCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
-import { decision, prepareReview } from "./primary-review";
+import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
 import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
@@ -38,16 +38,7 @@ const instructions = [
   "obsolete solo si evidencia concreta confirma que el objetivo ya se cumplió por otra vía o el trabajo perdió valor. Un conflicto, fallo de CI o título parecido no es prueba de obsolescencia.",
   "wait si hay riesgo sensible, incertidumbre o faltan datos. path debe ser una ruta del diff o vacío. reason en español, hasta 500 caracteres, sin código, enlaces ni secretos.",
 ].join("\n");
-const schema = {
-  type: "object",
-  properties: {
-    verdict: { type: "string", enum: verdicts },
-    path: { type: "string" },
-    reason: { type: "string" },
-  },
-  required: ["verdict", "path", "reason"],
-  additionalProperties: false,
-};
+const schema = decisionSchema(verdicts);
 type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "resume" | "clarify" | "repair" | "obsolete" | "merged";
   note: string;
