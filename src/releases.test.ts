@@ -1644,58 +1644,74 @@ test("tick shares the concurrency limit across repositories and internal read wa
   expect(overrideTickPeakCalls).toBe(2);
   expect(overrideScheduler.list().map((item) => item.state)).toEqual(["checking", "checking"]);
 
-  // 3. Two repositories in 2-way checking entry waves with concurrency = 3 share the 3-call budget
-  let checkingActive = 0;
-  let checkingPeak = 0;
-  const checkingDb = new Queue().db;
+  // 3. Two repositories in 2-way refresh read waves with concurrency = 3 share the 3-call budget
+  let refreshActive = 0;
+  let refreshPeak = 0;
+  const refreshBase = "a".repeat(40);
+  const refreshDev = "b".repeat(40);
+  const nextDev = "d".repeat(40);
+  const refreshDb = new Queue().db;
   const threeCapScheduler = new Releases(
-    checkingDb,
+    refreshDb,
     (r) => async (path) => {
-      checkingActive++;
-      checkingPeak = Math.max(checkingPeak, checkingActive);
+      refreshActive++;
+      refreshPeak = Math.max(refreshPeak, refreshActive);
+      const pr = {
+        number: 77,
+        state: "open",
+        draft: false,
+        merged: false,
+        mergeable: true,
+        mergeable_state: "clean",
+        base: { ref: "main", sha: refreshBase, repo: { full_name: "franprince/" + r } },
+        head: {
+          ref: "release/refresh-budget",
+          sha: refreshDev,
+          repo: { full_name: "franprince/" + r },
+        },
+      };
       try {
         await Bun.sleep(12);
-        if (path === "pulls/77")
+        if (path === "pulls/77") return pr;
+        if (path === "branches/develop") return { commit: { sha: nextDev } };
+        if (path.startsWith("compare/") && path.endsWith("?per_page=1"))
           return {
-            number: 77,
-            state: "open",
-            draft: false,
-            merged: false,
-            mergeable: true,
-            mergeable_state: "clean",
-            base: { ref: "main", sha: base, repo: { full_name: "franprince/" + r } },
-            head: {
-              ref: "release/checking-budget",
-              sha: dev,
-              repo: { full_name: "franprince/" + r },
-            },
+            base_commit: { sha: refreshDev },
+            merge_base_commit: { sha: refreshDev },
+            status: "ahead",
+            ahead_by: 1,
+            behind_by: 0,
           };
-        if (path === "branches/develop") return { commit: { sha: dev } };
-        if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+        if (path.startsWith("pulls?")) return [pr];
+        if (path.startsWith("actions/workflows/")) return { state: "disabled_manually" };
+        if (path.startsWith("compare/")) return range;
         return [];
       } finally {
-        checkingActive--;
+        refreshActive--;
       }
     },
     3,
   );
   for (const r of twoRepos) {
-    checkingDb.run("INSERT INTO releases VALUES(?,?,?)", [
+    refreshDb.run("INSERT INTO releases VALUES(?,?,?)", [
       r,
-      "checking-budget",
+      "refresh-budget",
       JSON.stringify({
         repo: r,
-        version: "checking-budget",
+        version: "refresh-budget",
         state: "checking",
         start: +date,
         pr: 77,
-        main: base,
-        dev,
-        sha: dev,
+        main: refreshBase,
+        dev: refreshDev,
+        sha: refreshDev,
       }),
     ]);
   }
   await threeCapScheduler.tick(twoRepos, new Date(+date - 600000));
-  expect(checkingPeak).toBe(3);
-  expect(threeCapScheduler.list().map((item) => item.state)).toEqual(["checking", "checking"]);
+  expect(refreshPeak).toBe(3);
+  expect(threeCapScheduler.list().map((item) => item.reason?.code)).toEqual([
+    "ci_disabled",
+    "ci_disabled",
+  ]);
 });

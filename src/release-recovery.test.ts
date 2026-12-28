@@ -622,6 +622,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
   {
     const s = fixture();
     await s.tick(0);
+    s.db.run("DELETE FROM release_notes");
     s.control.head = dev;
     const m = measure(s.api);
     const runner = new Releases(s.db, () => m.api, 3);
@@ -630,7 +631,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     expect(s.latest()).toMatchObject({ state: "checking", sha: synced, refreshed: 1 });
   }
 
-  // 2. checking -> merging runs entry reads and post-gate guards concurrently
+  // 2. checking -> merging validates PR, develop, reviews, and branches sequentially
   {
     const s = fixture();
     await s.stale();
@@ -639,7 +640,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     const m = measure(s.api);
     const runner = new Releases(s.db, () => m.api, 4);
     await runner.tick([repo], new Date(start + 4 * minute));
-    expect(m.peak()).toBe(2);
+    expect(m.peak()).toBe(1);
     expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
   }
 
@@ -1916,5 +1917,44 @@ test("queued creation queries main after develop so main catching up skips creat
   expect(s.latest()).toMatchObject({
     state: "skipped",
     reason: { code: "no_changes" },
+  });
+});
+
+test("checking queries develop after validating the PR so advancing develop refreshes instead of blocking", async () => {
+  const s = fixture();
+  await s.tick(0);
+  s.run.head_sha = before;
+  s.run.pull_requests[0].head.sha = before;
+  const priorWrites = s.writes.length;
+  let pullReads = 0;
+  let devReads = 0;
+  const checkingDevOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "pulls/353") {
+      pullReads++;
+      if (pullReads === 1) {
+        checkingDevOrder.push("pull:start");
+        await Bun.sleep(10);
+        s.control.head = dev;
+        checkingDevOrder.push("pull:end");
+      }
+    }
+    if (!method && path === "branches/develop") {
+      devReads++;
+      if (devReads === 1) {
+        checkingDevOrder.push("develop:start");
+      }
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 2 * minute));
+  expect(checkingDevOrder).toEqual(["pull:start", "pull:end", "develop:start"]);
+  expect(s.writes.slice(priorWrites)).toEqual(["merges"]);
+  expect(s.latest()).toMatchObject({
+    state: "checking",
+    pr: 353,
+    dev,
+    sha: synced,
+    refreshed: 1,
   });
 });

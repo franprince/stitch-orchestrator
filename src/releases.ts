@@ -754,13 +754,7 @@ export class Releases {
         code: "release_ci",
         params: { state: "blocked" },
       });
-    const [p, devResult] =
-      x.state !== "merging" && !x.notesFrom
-        ? await runWithConcurrency(concurrency, [
-            () => api("pulls/" + x.pr),
-            () => settle(() => api("branches/develop")),
-          ])
-        : [await api("pulls/" + x.pr), undefined];
+    const p = await api("pulls/" + x.pr);
     if (
       (p.number !== undefined && p.number !== x.pr) ||
       p.head.repo?.full_name !== repo ||
@@ -784,7 +778,7 @@ export class Releases {
       return this.stop(x, "candidate_changed");
     if (x.notesFrom) return this.updateNotes(x, api, now);
     if (p.number === x.pr) {
-      const dev = unwrap(devResult!).commit.sha;
+      const dev = (await api("branches/develop")).commit.sha;
       if (dev !== x.dev) return this.refresh(x, api, dev, now, concurrency);
     }
     const verdict = await gate(x, api);
