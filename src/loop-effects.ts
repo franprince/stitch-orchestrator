@@ -164,11 +164,12 @@ export class LoopEffects {
   recentReviews(repo: string) {
     return this.db
       .query<
-        { pr: number; sha: string; id: string; created: number; pending: number },
+        { pr: number; sha: string; id: string; created: number; pending: number; approved: number },
         [string, number]
       >(
         `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha,
           json_extract(result,'$.id') id, created,
+          json_extract(result,'$.vote.verdict')='approve' approved,
           (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
         FROM loop_effects e
         WHERE repo=? AND kind='routine-review' AND created>? AND state='sent'

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { maxAutoMergeLines } from "./batch-limits";
+import type { BookmarkGroup } from "./bookmark-group";
 import { inspectSource, writablePR } from "./candidate";
 import { dependencyCI } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
@@ -146,11 +147,13 @@ export class LoopReview {
       recovery,
       priorRegression,
       claimRefresh,
+      group,
       admissionOnly,
       signal,
     }: {
       recovery?: string;
       priorRegression?: Regression;
+      group?: BookmarkGroup;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
       admissionOnly?: { base?: string };
       signal?: AbortSignal;
@@ -663,6 +666,38 @@ export class LoopReview {
         pull.base.repo.full_name !== fullName(repo))
     )
       return hold("Falta verificar el proyecto privado.");
+    if (group && !group.solo(num, sha)) {
+      if (billing || revisit) {
+        group.individual(num, sha);
+        return hold("Esperando turno de verificación individual.");
+      }
+      if (
+        t.state !== "COMPLETED" ||
+        t.remoteArchived ||
+        row.scope?.status !== "ok" ||
+        !item.branch?.startsWith("stitch/") ||
+        item.branch.startsWith("stitch/integration-") ||
+        pull.head.repo?.private !== true ||
+        pull.base.repo?.private !== true ||
+        pull.base.repo.full_name !== fullName(repo)
+      )
+        return hold("Falta validar la fuente del lote.");
+      const sourceCheck = async () => {
+        const p = await check();
+        if (
+          p?.mergeable === true &&
+          p.requested_reviewers?.length === 0 &&
+          p.requested_teams?.length === 0 &&
+          p.head.repo?.private === true &&
+          p.base.repo?.private === true &&
+          p.base.repo.full_name === fullName(repo)
+        )
+          return p;
+      };
+      if (!(await sourceCheck())) return stale();
+      group.offer({ item, base, check: sourceCheck });
+      return hold("Aprobado para integrar en lote. Esperando selección y CI.");
+    }
     const fallback = loopFallback(this.db, repo, num, item.branch!, sha, base);
     // A labeled retry on a stale PR can still target the old merge ref.
     // Only synchronize approved managed PRs with an unstarted check or
