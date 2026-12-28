@@ -8,7 +8,7 @@ import {
   missingJobs,
   workflows,
 } from "./ci";
-import { mapWithConcurrency } from "./concurrency";
+import { createLimiter, mapWithConcurrency, runWithConcurrency } from "./concurrency";
 import { type API, changesRequested, GitHubError, github, githubRetryAt } from "./github";
 import { pcWait } from "./pc-ci";
 import { builtins, fullName, type Repo } from "./queue";
@@ -93,6 +93,19 @@ async function branchesMoved(
   return false;
 }
 const defaultConcurrency = 4;
+type Limiter = ReturnType<typeof createLimiter>;
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+const settle = <T>(fn: () => Promise<T>): Promise<Settled<T>> =>
+  Promise.resolve()
+    .then(fn)
+    .then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error }),
+    );
+const unwrap = <T>(result: Settled<T>): T => {
+  if (!result.ok) throw result.error;
+  return result.value;
+};
 
 export async function gate(x: Release, api: API): Promise<GateResult> {
   if (!x.pr) return { state: "blocked" };
@@ -220,6 +233,10 @@ export class Releases {
       CREATE TABLE IF NOT EXISTS release_notes(repo TEXT,version TEXT,base TEXT,head TEXT,notes TEXT NOT NULL,PRIMARY KEY(repo,version));
     `);
   }
+  private limitedApi(repo: Repo, limit?: Limiter): API {
+    const raw = this.client(repo);
+    return limit ? (path, method, data) => limit(() => raw(path, method, data)) : raw;
+  }
   notes(repo: Repo, version: string) {
     const row = this.db
       .query<{ notes: string }, [string, string]>(
@@ -267,12 +284,13 @@ export class Releases {
        LIMIT ?`,
     );
     const uniqueRepos = [...new Set(repos)];
+    const limit = createLimiter(concurrency);
     await mapWithConcurrency(uniqueRepos, concurrency, async (repo) => {
       for (const row of query.all(repo, 12)) {
         if (this.controls.stopped(repo)) break;
         const x = JSON.parse(row.data) as Release;
         try {
-          await this.describe(x, this.client(repo));
+          await this.describe(x, this.limitedApi(repo, limit));
         } catch {
           console.warn("Release history unavailable", repo, x.version);
         }
@@ -456,7 +474,13 @@ export class Releases {
       ]);
     this.save(x, "checking");
   }
-  private async refresh(x: Release, api: API, dev: string, now: number) {
+  private async refresh(
+    x: Release,
+    api: API,
+    dev: string,
+    now: number,
+    concurrency = this.concurrency,
+  ) {
     if (
       !validSha(dev) ||
       !validSha(x.dev) ||
@@ -466,13 +490,16 @@ export class Releases {
       !(await forward(api, x.dev, dev))
     )
       return this.stop(x, "develop_changed");
+    const branch = releaseBranch(x);
     const open = await openReleases(api, x.repo);
     if (open.length !== 1 || open[0].number !== x.pr) return this.stop(x, "open_release");
-    if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
-      return this.stop(x, "ci_disabled");
+    const [workflowResult, oldResult] = await runWithConcurrency(concurrency, [
+      () => settle(() => api("actions/workflows/" + workflows[x.repo])),
+      () => settle(() => this.renderReleaseNotes(x, api)),
+    ]);
+    if (unwrap(workflowResult)?.state !== "active") return this.stop(x, "ci_disabled");
     if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
-    const old = await this.renderReleaseNotes(x, api);
-    const branch = releaseBranch(x);
+    const old = unwrap(oldResult);
     // A fast-forward can reuse a SHA previously checked on this PR. Require
     // a run newer than any already present on that prospective head.
     const previous = await latestRun(
@@ -487,11 +514,9 @@ export class Releases {
     const p = await api("pulls/" + x.pr);
     if (!matchesCandidateTitle(x, p) || p.body !== old) return this.stop(x, "candidate_changed");
     if (
-      await branchesMoved(api, [
-        ["main", x.main],
-        ["develop", dev],
-        [branch, x.sha],
-      ])
+      (await api("branches/main")).commit.sha !== x.main ||
+      (await api("branches/develop")).commit.sha !== dev ||
+      (await api("branches/" + branch)).commit.sha !== x.sha
     )
       return this.stop(x, "branches_moved");
     if (this.controls.stopped(x.repo)) return;
@@ -522,7 +547,7 @@ export class Releases {
     delete x.notesFrom;
     this.save(x, "checking");
   }
-  async step(x: Release, now: number) {
+  async step(x: Release, now: number, concurrency = this.concurrency, limit?: Limiter) {
     if (this.controls.stopped(x.repo)) return;
     const policy = x.policy ?? defaultPolicy;
     if (this.controls.elapsed(x.repo, x.start, now) > policy.timeoutMinutes * 60000) {
@@ -545,7 +570,7 @@ export class Releases {
     delete x.lastError;
     delete x.failures;
     try {
-      await this.advance(x, now);
+      await this.advance(x, now, concurrency, limit);
       if ((retrying || x.ciUrl) && JSON.stringify(x) !== (this.expected.get(x) ?? previous))
         this.save(x, x.state, x.message, x.reason);
     } catch (error) {
@@ -568,8 +593,8 @@ export class Releases {
       this.save(x, x.state);
     }
   }
-  private async advance(x: Release, now: number) {
-    const api = this.client(x.repo),
+  private async advance(x: Release, now: number, concurrency = this.concurrency, limit?: Limiter) {
+    const api = this.limitedApi(x.repo, limit ?? createLimiter(concurrency)),
       branch = releaseBranch(x),
       repo = fullName(x.repo);
     if (x.write) {
@@ -590,7 +615,7 @@ export class Releases {
       const open = await openReleases(api, x.repo);
       if (open.length) return this.resumeOpen(x, api, open, main);
       if (x.onlyPR) return this.stop(x, "candidate_changed");
-      if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
+      if ((await api("actions/workflows/" + workflows[x.repo]))?.state !== "active")
         return this.save(x, "blocked", "CI disabled", { code: "ci_disabled" });
       if (
         (await api("git/matching-refs/heads/" + branch)).some(
@@ -661,11 +686,9 @@ export class Releases {
       const body = this.formatReleaseNotes(x, notes);
       // Do not publish a description for a branch that moved during collection.
       if (
-        await branchesMoved(api, [
-          ["main", main],
-          ["develop", dev],
-          [branch, x.sha],
-        ])
+        (await api("branches/main")).commit.sha !== main ||
+        (await api("branches/develop")).commit.sha !== dev ||
+        (await api("branches/" + branch)).commit.sha !== x.sha
       )
         return this.save(x, "blocked", "Branches moved while preparing notes", {
           code: "branches_moved_preparing_notes",
@@ -747,7 +770,7 @@ export class Releases {
     if (x.notesFrom) return this.updateNotes(x, api, now);
     if (p.number === x.pr) {
       const dev = (await api("branches/develop")).commit.sha;
-      if (dev !== x.dev) return this.refresh(x, api, dev, now);
+      if (dev !== x.dev) return this.refresh(x, api, dev, now, concurrency);
     }
     const verdict = await gate(x, api);
     if (verdict.runUrl) x.ciUrl = verdict.runUrl;
@@ -786,10 +809,8 @@ export class Releases {
         code: "review_requested",
       });
     if (
-      await branchesMoved(api, [
-        ["main", x.main],
-        ["develop", x.dev],
-      ])
+      (await api("branches/main")).commit.sha !== x.main ||
+      (await api("branches/develop")).commit.sha !== x.dev
     )
       return this.save(x, "blocked", "Branches moved", {
         code: "branches_moved",
@@ -823,7 +844,7 @@ export class Releases {
   // Coalesce a burst of merges. A restart just starts a new quiet period.
   // The durable version identifies the candidate and develop tip even if
   // another poll or process tries to enqueue the same maintenance request.
-  async maintain(repo: Repo, now = new Date()) {
+  async maintain(repo: Repo, now = new Date(), limit?: Limiter) {
     const policy = this.policies.view([repo], now)[repo];
     if (
       !policy.scheduled ||
@@ -847,7 +868,7 @@ export class Releases {
       )
     )
       return false;
-    const api = this.client(repo);
+    const api = this.limitedApi(repo, limit);
     const sha = (await api("branches/develop")).commit.sha;
     if (!validSha(sha) || sha === prior.dev) {
       this.observedDevelop.delete(repo);
@@ -859,8 +880,11 @@ export class Releases {
       return false;
     }
     if (+now - seen.since < 15 * 60000) return false;
-    const p = await api("pulls/" + prior.pr);
-    if (!openCandidate(prior, p) || (await changesRequested(api, prior.pr))) return false;
+    if (
+      !openCandidate(prior, await api("pulls/" + prior.pr)) ||
+      (await changesRequested(api, prior.pr))
+    )
+      return false;
     const current = this.listRecentPerRepo([repo], 1)[0];
     if (
       JSON.stringify(current) !== JSON.stringify(prior) ||
@@ -868,6 +892,35 @@ export class Releases {
     )
       return false;
     return this.enqueue(repo, "maintain-" + prior.pr + "-" + sha, now, prior.pr);
+  }
+  async maintainRepos(
+    repos: readonly Repo[],
+    options?: {
+      now?: Date;
+      concurrency?: number;
+      shouldStop?: () => boolean;
+      shouldSkip?: (repo: Repo) => boolean;
+      onEnqueued?: (repo: Repo) => void;
+      onError?: (repo: Repo, error: unknown) => void;
+    },
+  ) {
+    const uniqueRepos = [...new Set(repos)];
+    const concurrency = options?.concurrency ?? this.concurrency;
+    const limit = createLimiter(concurrency);
+    await mapWithConcurrency(
+      uniqueRepos,
+      concurrency,
+      async (r) => {
+        if (options?.shouldStop?.()) return;
+        try {
+          if (options?.shouldSkip?.(r)) return;
+          if (await this.maintain(r, options?.now ?? new Date(), limit)) options?.onEnqueued?.(r);
+        } catch (error) {
+          options?.onError?.(r, error);
+        }
+      },
+      options?.shouldStop,
+    );
   }
   async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
     const uniqueRepos = [...new Set(repos)];
@@ -881,11 +934,12 @@ export class Releases {
       if (items) items.push(x);
       else byRepo.set(x.repo, [x]);
     }
+    const limit = createLimiter(concurrency);
     await mapWithConcurrency([...byRepo.values()], concurrency, async (items) => {
       for (const x of items) {
         try {
           this.expected.set(x, JSON.stringify(x));
-          await this.step(x, now.getTime());
+          await this.step(x, now.getTime(), concurrency, limit);
         } catch (e) {
           console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
         }

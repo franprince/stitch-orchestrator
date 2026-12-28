@@ -905,7 +905,7 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect((await state()).quota).toEqual(quota);
   expect((await send("/worker", { ...save, csrf }, "https://example.org")).status).toBe(403);
   expect((await send("/worker", { ...save, csrf: "wrong" })).status).toBe(403);
-  for (const limit of ["00", "-1", "1.5", "1e2", "10000", "", "NaN"])
+  for (const limit of ["-1", "1.5", "1e2", "10000", "", "NaN"])
     expect((await send("/worker", { ...save, csrf, limit })).status).toBe(400);
   expect((await send("/worker", { ...save, csrf, "cap.other": "1" })).status).toBe(400);
   expect((await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status).toBe(400);
@@ -2700,6 +2700,15 @@ function createPanelHarness(
         }
         return false;
       },
+      closest(sel: string) {
+        if (sel !== "[hidden]") return null;
+        let cur: any = this;
+        while (cur) {
+          if (cur.hidden) return cur;
+          cur = cur._parent ?? null;
+        }
+        return null;
+      },
       addEventListener(type: string, fn: (e?: any) => void, eventOpts?: { once?: boolean }) {
         const list = listeners.get(type) ?? [];
         list.push({ fn, once: eventOpts?.once });
@@ -2957,6 +2966,7 @@ function createPanelHarness(
       getSearchTimer: () => searchTimer,
       getDetailAbort: () => detailAbort,
       getDetailSeq: () => detailSeq,
+      getDetailBeforeClose: () => detailBeforeClose,
     };`,
   );
 
@@ -6675,7 +6685,11 @@ function resolveHeadlessBrowser(
   return browser;
 }
 
-function buildHeadlessBrowserArgs(url: string, userDataDir: string): string[] {
+function buildHeadlessBrowserArgs(
+  url: string,
+  userDataDir: string,
+  windowSize = "1280,620",
+): string[] {
   return [
     "--headless",
     "--disable-gpu",
@@ -6686,7 +6700,7 @@ function buildHeadlessBrowserArgs(url: string, userDataDir: string): string[] {
     "--disable-background-networking",
     "--no-proxy-server",
     `--user-data-dir=${userDataDir}`,
-    "--window-size=1280,620",
+    `--window-size=${windowSize}`,
     "--dump-dom",
     url,
   ];
@@ -7033,6 +7047,186 @@ test(
     }
   },
   HEADLESS_BROWSER_TEST_TIMEOUT_MS,
+);
+
+test(
+  "tablet release grid stacks to one column and reserves right inset for pixel rocket without text overlap",
+  async () => {
+    const { send, login } = setup();
+    await login();
+    const html = await (await send("")).text();
+    const publicationMatch = html.match(
+      /<section\b[^>]*\bid="publication"[^>]*>[\s\S]*?<\/section>/,
+    );
+    expect(publicationMatch).not.toBeNull();
+    const publicationHtml = publicationMatch![0];
+
+    const css = uiText("panel.css");
+    const desktopCss = stripMaxWidthMediaBlocks(css);
+    const baseSchedule = desktopCss.match(/(?:^|\n)\.schedule\s*\{([^}]*)\}/);
+    expect(baseSchedule).not.toBeNull();
+    expect(baseSchedule?.[1]).toMatch(/padding:\s*24px\s+calc\(7%\s*\+\s*\d+px\)\s+24px\s+24px;/);
+
+    const media990Start = css.indexOf("@media (max-width: 990px) {");
+    expect(media990Start).toBeGreaterThan(-1);
+    const media990End = css.indexOf("@media (max-width: 860px) {", media990Start);
+    expect(media990End).toBeGreaterThan(media990Start);
+    const media990 = css.slice(media990Start, media990End);
+    expect(media990).toMatch(/\.release-grid\s*\{\s*grid-template-columns:\s*1fr;\s*\}/);
+    expect(media990).toMatch(
+      /\.schedule\s*\{[^}]*padding:\s*24px\s+calc\(7%\s*\+\s*\d+px\)\s+24px\s+24px;[^}]*\}/,
+    );
+    expect(media990).toMatch(
+      /\.pixel-rocket\s*\{[^}]*width:\s*82px;[^}]*top:\s*50%;[^}]*right:\s*7%;[^}]*\}/,
+    );
+    expect(media990).not.toContain("width: 38%");
+    expect(media990).not.toContain("top: 56%");
+
+    const media760Start = css.indexOf("@media (max-width: 760px) {");
+    expect(media760Start).toBeGreaterThan(-1);
+    const media760Next = css.indexOf("@media (max-width: 760px) {", media760Start + 1);
+    expect(media760Next).toBeGreaterThan(media760Start);
+    const media760 = css.slice(media760Start, media760Next);
+    expect(media760).toMatch(
+      /\.schedule\s*\{[^}]*padding:\s*14px\s+calc\(12%\s*\+\s*\d+px\)\s+14px\s+20px;[^}]*\}/,
+    );
+
+    const browser = resolveHeadlessBrowser();
+    if (browser) {
+      const commonCss = uiText("common.css");
+      const fixtureHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>${commonCss}\n${css}</style>
+</head>
+<body>
+  <main class="wrap">
+    ${publicationHtml}
+  </main>
+  <pre id="layout-report"></pre>
+  <script>
+    const nextRelease = document.getElementById("next-release");
+    const nextDay = document.getElementById("next-release-day");
+    const nextRepo = document.getElementById("next-release-repo");
+    const projects = document.getElementById("projects");
+    nextRelease.textContent = "21:00 ART";
+    nextDay.textContent = "miércoles, 28 ene";
+    nextRepo.textContent = "franprince/stitch-orchestrator-release-pipeline y 3 más";
+    nextRepo.hidden = false;
+    projects.innerHTML =
+      '<div class="release-row"><strong>stitch-orchestrator</strong></div>' +
+      '<div class="release-row"><strong>companion-service</strong></div>';
+
+    const publication = document.getElementById("publication");
+    const grid = publication.querySelector(".release-grid");
+    const schedule = publication.querySelector(".schedule");
+    const rocket = publication.querySelector(".pixel-rocket");
+    const label = schedule.querySelector(".flex");
+    const rect = (el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const overlap = (a, b) => {
+      const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+      const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+      return { width: w, height: h };
+    };
+    const rocketRect = rect(rocket);
+    const items = {
+      label: rect(label),
+      nextRelease: rect(nextRelease),
+      nextDay: rect(nextDay),
+      nextRepo: rect(nextRepo),
+    };
+    const overlaps = Object.fromEntries(
+      Object.entries(items).map(([k, r]) => [k, overlap(r, rocketRect)]),
+    );
+    const gridStyle = getComputedStyle(grid);
+    const scheduleRect = rect(schedule);
+    const projectsRect = rect(projects);
+
+    publication.classList.add("unscheduled");
+    const unscheduled = {
+      scheduleDisplay: getComputedStyle(schedule).display,
+      releasePathDisplay: getComputedStyle(publication.querySelector(".release-path")).display,
+      gridDisplay: getComputedStyle(grid).display,
+    };
+    publication.classList.remove("unscheduled");
+
+    document.getElementById("layout-report").textContent = JSON.stringify({
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      gridDisplay: gridStyle.display,
+      gridTemplateColumns: gridStyle.gridTemplateColumns,
+      scheduleRect,
+      projectsRect,
+      rocketRect,
+      items,
+      overlaps,
+      unscheduled,
+    });
+  </script>
+</body>
+</html>`;
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch() {
+          return new Response(fixtureHtml, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        },
+      });
+      try {
+        const viewports = [
+          { size: "768,1024", stackedGrid: true },
+          { size: "820,1024", stackedGrid: true },
+          { size: "960,900", stackedGrid: true },
+          { size: "375,812", stackedGrid: false },
+        ];
+        for (const vp of viewports) {
+          const { stdout, stderr, exitCode, userDataDir } = await runHeadlessBrowser({
+            browser,
+            timeoutMs: HEADLESS_BROWSER_TIMEOUT_MS,
+            buildArgs: (dir) =>
+              buildHeadlessBrowserArgs(`http://127.0.0.1:${server.port}/`, dir, vp.size),
+          });
+          expect(existsSync(userDataDir)).toBeFalse();
+          if (exitCode !== 0) {
+            throw new Error(
+              `Headless browser (${vp.size}) exited with code ${exitCode}: ${stderr.slice(0, 500)}`,
+            );
+          }
+          const reportMatch = stdout.match(/<pre id="layout-report">([\s\S]*?)<\/pre>/);
+          expect(reportMatch).not.toBeNull();
+          const report = JSON.parse(reportMatch![1].replaceAll("&quot;", '"'));
+
+          // Rocket must be visible and every text block inside .schedule must clear it with zero overlap.
+          expect(report.rocketRect.width).toBeGreaterThan(70);
+          for (const key of ["label", "nextRelease", "nextDay", "nextRepo"] as const) {
+            expect(report.items[key].width).toBeGreaterThan(80);
+            expect(report.overlaps[key].width).toBe(0);
+            expect(report.items[key].right).toBeLessThanOrEqual(report.rocketRect.left + 0.5);
+          }
+
+          // Tablet widths (768..960px) stack .release-grid to a single column above #projects.
+          expect(report.projectsRect.top).toBeGreaterThanOrEqual(report.scheduleRect.bottom - 1);
+          if (vp.stackedGrid) {
+            expect(report.gridDisplay).toBe("grid");
+            expect(report.gridTemplateColumns.trim().split(/\s+/).length).toBe(1);
+          }
+
+          // .unscheduled state continues to hide .schedule and .release-path.
+          expect(report.unscheduled.scheduleDisplay).toBe("none");
+          expect(report.unscheduled.releasePathDisplay).toBe("none");
+          expect(report.unscheduled.gridDisplay).toBe("block");
+        }
+      } finally {
+        server.stop(true);
+      }
+    }
+  },
+  HEADLESS_BROWSER_TEST_TIMEOUT_MS * 2,
 );
 
 test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
@@ -13470,6 +13664,19 @@ test("sendMutation always sends Accept: application/json and classifies outcomes
   expect(
     await sendMutation("/dashboard/resolve", { action: "observe" }, { staleStatuses: [409] }),
   ).toMatchObject({ outcome: "stale", status: 409 });
+
+  nextResponse = () =>
+    Response.json({ result: "invalid", error: "Límites inválidos" }, { status: 400 });
+  expect(
+    await sendMutation("/dashboard/worker", { action: "save" }, { staleStatuses: [409] }),
+  ).toMatchObject({
+    outcome: "validation_error",
+    status: 400,
+    data: { result: "invalid", error: "Límites inválidos" },
+  });
+  expect(
+    await sendMutation("/dashboard/resolve", { action: "observe" }, { staleStatuses: [400, 409] }),
+  ).toMatchObject({ outcome: "stale", status: 400 });
 
   nextResponse = () =>
     Response.json({ error: "stale csrf", code: "csrf_mismatch" }, { status: 403 });
@@ -24336,6 +24543,315 @@ test("all Loop reviewers change together, preserving policy and rejecting stale 
   expect(controls.read().projects?.["bookmark-save"].reviewer).toBe("claude");
 });
 
+test("#loop-settings passes active loop repo on #loops and falls back on all-loops, off-tab, unlisted, and empty projectSettings", async () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_ID: "trig_three",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  const settings = panel.snapshot("test");
+  const snapshot = sampleSnapshot({
+    quota: settings.quota,
+    projectSettings: settings.projectSettings,
+    loopRepos: [repo, "spoty-stats"],
+  });
+  const makeProject = (name: string, goalId: string, title: string) => ({
+    repo: name,
+    at: Date.now() - 10_000,
+    goals: [{ id: goalId, title }],
+    solutions: [],
+    waiting: [],
+    dismissed: [],
+    tasks: [],
+  });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 1,
+    syncCycle: 1,
+    githubSyncing: false,
+    projects: [
+      makeProject(repo, "g-repo", "Loop principal"),
+      makeProject("spoty-stats", "g-spoty", "Loop Spoty"),
+      makeProject("unlisted-app", "g-unlisted", "Loop sin config"),
+    ],
+  };
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const openSettingsRepo = () => {
+    get("detail").open = false;
+    get("loop-settings").click();
+    const projectPanel = collectNodes(
+      get("detail-content"),
+      (n) => n.id === "service-panel-projects",
+    )[0];
+    expect(projectPanel.hidden).toBeFalse();
+    return collectNodes(projectPanel, (n) => n.name === "repo")[0].value;
+  };
+
+  expect(get("repo").value).toBe("");
+
+  // 1. Desktop sidebar loop selection scopes Configuración -> Proyectos to that project.
+  const spotyBtn = collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:spoty-stats/g-spoty",
+  )[0];
+  expect(spotyBtn).toBeDefined();
+  spotyBtn.click();
+  expect(openSettingsRepo()).toBe("spoty-stats");
+
+  // 2. Mobile #loop-select selection updates the active loop project passed to Configuración.
+  get("loop-select").onchange({ target: { value: repo + "/g-repo" } });
+  expect(openSettingsRepo()).toBe(repo);
+
+  // 3. Selecting "Todos los loops" falls back to "*" when #repo is empty.
+  const allBtn = collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:all",
+  )[0];
+  expect(allBtn).toBeDefined();
+  allBtn.click();
+  expect(openSettingsRepo()).toBe("*");
+
+  // 4. Outside #loops, stale loop selection does not override #repo.
+  collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:spoty-stats/g-spoty",
+  )[0].click();
+  h.location.hash = "#resumen";
+  expect(openSettingsRepo()).toBe("*");
+  get("repo").value = repo;
+  expect(openSettingsRepo()).toBe(repo);
+
+  // 5. Unlisted active loop repo falls back safely to "*" in projectControls.
+  h.location.hash = "#loops";
+  get("repo").value = "";
+  get("loop-select").onchange({ target: { value: "unlisted-app/g-unlisted" } });
+  expect(openSettingsRepo()).toBe("*");
+
+  // 6. When projectSettings is empty, #loop-settings still routes to Límites.
+  const noProjectsSnap = sampleSnapshot({
+    quota: settings.quota,
+    projectSettings: [],
+    loopRepos: [repo, "spoty-stats"],
+  });
+  const hNoProjects = createPanelHarness(noProjectsSnap, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(noProjectsSnap),
+  });
+  await hNoProjects.api.refresh();
+  hNoProjects.elements.get("loop-select").onchange({ target: { value: "spoty-stats/g-spoty" } });
+  hNoProjects.elements.get("loop-settings").click();
+  const limitsTab = collectNodes(
+    hNoProjects.elements.get("detail-content"),
+    (n) => n.id === "service-tab-limits",
+  )[0];
+  expect(limitsTab.getAttribute("aria-selected")).toBe("true");
+});
+
+test("projectControls derives dirtiness from form values, clears stale confirm on revert, and uses mode-aware copy", () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_two",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, "bookmark-save", ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  panel.loops.wake = () => {};
+  expect(
+    panel.changeWorker(
+      new URLSearchParams({
+        action: "project",
+        revision: "0",
+        repo,
+        ci: "github",
+        reviewer: "claude",
+        batchLimit: "2",
+        claudeLimit: "5",
+      }),
+    ),
+  ).toBe("project");
+
+  const snapshot = panel.snapshot("test");
+  const openModal = (overrides: Record<string, any> = {}) => {
+    const h = createPanelHarness(
+      sampleSnapshot({
+        quota: snapshot.quota,
+        projectSettings: snapshot.projectSettings,
+        loopRepos: snapshot.loopRepos,
+        ...overrides,
+      }),
+    );
+    h.elements.get("loop-settings").click();
+    const content = h.elements.get("detail-content");
+    const form = collectNodes(content, (n) => n.id === "service-panel-projects")[0];
+    const editor = collectNodes(
+      form,
+      (n) => typeof n.className === "string" && n.className.includes("project-editor"),
+    )[0];
+    const confirm = collectNodes(form, (n) => n.getAttribute?.("role") === "alert")[0];
+    const statusTab = collectNodes(content, (n) => n.id === "service-tab-status")[0];
+    const projectsTab = collectNodes(content, (n) => n.id === "service-tab-projects")[0];
+    const save = collectNodes(form, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+    const field = (name: string) => collectNodes(form, (n) => n.name === name)[0];
+    const btn = (label: string) =>
+      collectNodes(form, (n) => n.tagName === "BUTTON" && collectText(n) === label)[0];
+    return { h, form, editor, confirm, statusTab, projectsTab, save, field, btn };
+  };
+
+  // 1. Bulk no-op shortcut ("Todo con Claude" when all eligible projects already use Claude)
+  // disables submit as "Sin cambios" and allows tab switch, repo switch, and modal close.
+  {
+    const { h, confirm, statusTab, projectsTab, save, field, btn } = openModal();
+    expect(field("repo").value).toBe("*");
+    btn("Todo con Claude").click();
+    expect(save.disabled).toBeTrue();
+    expect(save.textContent).toBe("Sin cambios");
+    expect(confirm.hidden).toBeTrue();
+
+    // Tab switch succeeds immediately without showing confirm
+    statusTab.click();
+    expect(confirm.hidden).toBeTrue();
+    expect(statusTab.getAttribute("aria-selected")).toBe("true");
+    projectsTab.click();
+    expect(projectsTab.getAttribute("aria-selected")).toBe("true");
+
+    // Modal close guard allows immediate close
+    btn("Todo con Claude").click();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    expect(confirm.hidden).toBeTrue();
+
+    // Repo switch succeeds immediately without showing confirm
+    field("repo").value = repo;
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeTrue();
+  }
+
+  // 2. Bulk real change shows plural warning copy and clears it when reverted.
+  {
+    const { h, confirm, statusTab, save, field, btn } = openModal();
+    btn("Todo con Codex").click();
+    expect(save.disabled).toBeFalse();
+    expect(save.textContent).toBe("Aplicar a 2 proyectos");
+
+    // Tab switch blocked with plural copy
+    statusTab.click();
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en los proyectos de Loops.");
+    expect(statusTab.getAttribute("aria-selected")).toBe("false");
+
+    // Reverting via "Todo con Claude" (no-op) clears stale confirm banner
+    btn("Todo con Claude").click();
+    expect(save.disabled).toBeTrue();
+    expect(save.textContent).toBe("Sin cambios");
+    expect(confirm.hidden).toBeTrue();
+
+    // Changing a single role select blocks modal close with plural copy; reverting to "keep" clears it
+    field("reviewer").value = "codex";
+    field("reviewer").onchange();
+    expect(save.disabled).toBeFalse();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en los proyectos de Loops.");
+
+    field("reviewer").value = "keep";
+    field("reviewer").onchange();
+    expect(save.disabled).toBeTrue();
+    expect(confirm.hidden).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+  }
+
+  // 3. Bulk mode with zero eligible projects never reports dirty.
+  {
+    const noEligible = snapshot.projectSettings.map((p: any) => ({ ...p, routine: null }));
+    const { h, confirm, statusTab, save, field } = openModal({ projectSettings: noEligible });
+    expect(field("repo").value).toBe("*");
+    expect(save.disabled).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    statusTab.click();
+    expect(confirm.hidden).toBeTrue();
+    expect(statusTab.getAttribute("aria-selected")).toBe("true");
+  }
+
+  // 4. Single-project mode shows singular copy on edits, normalizes numeric limits, and clears on revert.
+  {
+    const { h, editor, confirm, statusTab, save, field, btn } = openModal();
+    field("repo").value = repo;
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeTrue();
+
+    // No-op shortcut in single-project mode does not dirty the form
+    btn("Todo con Claude").click();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    expect(confirm.hidden).toBeTrue();
+
+    // Provider shortcut edit triggers singular warning and clears when reverted
+    btn("Todo con Codex").click();
+    statusTab.click();
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    btn("Todo con Claude").click();
+    expect(confirm.hidden).toBeTrue();
+
+    // CI policy edit triggers singular warning on repo switch and clears when reverted
+    field("ci").value = "auto";
+    field("ci").onchange();
+    field("repo").value = "*";
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    field("ci").value = "github";
+    field("ci").onchange();
+    expect(confirm.hidden).toBeTrue();
+
+    // Numeric limits (claudeLimit and batchLimit) compare trimmed strings and clear on revert
+    field("claudeLimit").value = "12";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    field("claudeLimit").value = " 5 ";
+    editor.oninput();
+    expect(confirm.hidden).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+
+    field("batchLimit").value = "";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    field("batchLimit").value = "2";
+    editor.onchange();
+    expect(confirm.hidden).toBeTrue();
+
+    // Confirming "Descartar cambios" on modal close closes #detail
+    field("batchLimit").value = "9";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(h.elements.get("detail").open).toBeTrue();
+    btn("Descartar cambios").click();
+    expect(h.elements.get("detail").open).toBeFalse();
+  }
+});
+
 test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, scopes notices to loops, and preserves refresh icon", async () => {
   const snap = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-retry-1" });
   const makeBoard = (
@@ -24553,6 +25069,983 @@ test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, s
   h.window.onhashchange();
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("leading-zero integers normalize cleanly on /dashboard/worker while bounds and negatives remain rejected", async () => {
+  const { panel, send, login } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_zero",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
+  });
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo],
+    new StitchLoops(
+      "test",
+      () => "",
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: panel.batchRepos },
+  );
+  panel.loops.wake = () => {};
+  await login();
+  const { csrf, quota, loopCapacity } = await (await send("/data")).json();
+
+  // Leading-zero values in claudeLimit and batchLimit save as normalized integers.
+  const projectRes = await send(
+    "/worker",
+    {
+      action: "project",
+      repo,
+      revision: String(quota.revision),
+      ci: "auto",
+      reviewer: "claude",
+      selection: "claude",
+      opinion: "claude",
+      claudeLimit: "05",
+      batchLimit: "05",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(projectRes.status).toBe(200);
+  const afterProject = (await projectRes.json()).snapshot;
+  expect(afterProject.projectSettings.find((p: any) => p.repo === repo)?.routine?.limit).toBe(5);
+  expect(afterProject.quota.caps[repo]).toBe(5);
+
+  // Leading-zero values in global limit, cap.*, busySeconds, idleSeconds, singleMinutes, loopLimit, and loopCredit save cleanly.
+  const saveRes = await send(
+    "/worker",
+    {
+      action: "save",
+      revision: String(afterProject.quota.revision),
+      limit: "05",
+      ["cap." + repo]: "00",
+      busySeconds: "030",
+      idleSeconds: "060",
+      singleMinutes: "00",
+      loopRevision: String(loopCapacity.revision),
+      loopLimit: "07",
+      loopCredit: "0048",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(saveRes.status).toBe(200);
+  const afterSave = (await saveRes.json()).snapshot;
+  expect(afterSave.quota).toMatchObject({
+    limit: 5,
+    busySeconds: 30,
+    idleSeconds: 60,
+    singleMinutes: 0,
+    caps: { [repo]: 0 },
+  });
+  expect(afterSave.loopCapacity).toMatchObject({
+    limit: 7,
+    credit: { limit: 48 },
+  });
+  expect(panel.loops.settings().limit).toBe(7);
+  expect(panel.loops.budget.limit).toBe(48);
+
+  // Boundary leading-zero values for loopLimit ([1, 20]) and loopCredit ([0, 9999]) normalize and persist.
+  const minLoopRes = await send(
+    "/worker",
+    {
+      action: "save",
+      revision: String(afterSave.quota.revision),
+      limit: "5",
+      loopRevision: String(afterSave.loopCapacity.revision),
+      loopLimit: "01",
+      loopCredit: "00",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(minLoopRes.status).toBe(200);
+  const afterMinLoop = (await minLoopRes.json()).snapshot;
+  expect(afterMinLoop.loopCapacity).toMatchObject({
+    limit: 1,
+    credit: { limit: 0 },
+  });
+
+  const maxLoopRes = await send(
+    "/worker",
+    {
+      action: "save",
+      revision: String(afterMinLoop.quota.revision),
+      limit: "5",
+      loopRevision: String(afterMinLoop.loopCapacity.revision),
+      loopLimit: "020",
+      loopCredit: "09999",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(maxLoopRes.status).toBe(200);
+  const afterMaxLoop = (await maxLoopRes.json()).snapshot;
+  expect(afterMaxLoop.loopCapacity).toMatchObject({
+    limit: 20,
+    credit: { limit: 9999 },
+  });
+  expect(panel.loops.settings().limit).toBe(20);
+  expect(panel.loops.budget.limit).toBe(9999);
+
+  // Out-of-range and negative values still return HTTP 400 Límites inválidos.
+  const invalidCases: Record<string, string>[] = [
+    { limit: "-1" },
+    { limit: "10000" },
+    { limit: "010000" },
+    { ["cap." + repo]: "-1" },
+    { ["cap." + repo]: "10000" },
+    { busySeconds: "014" },
+    { loopLimit: "0" },
+    { loopLimit: "00" },
+    { loopLimit: "21" },
+    { loopLimit: "021" },
+    { loopLimit: "-1" },
+    { loopLimit: "1.5" },
+    { loopLimit: "" },
+    { loopCredit: "-1" },
+    { loopCredit: "10000" },
+    { loopCredit: "010000" },
+    { loopCredit: "1.5" },
+    { loopCredit: "" },
+  ];
+  for (const bad of invalidCases) {
+    const res = await send(
+      "/worker",
+      {
+        action: "save",
+        revision: String(afterMaxLoop.quota.revision),
+        limit: "5",
+        loopRevision: String(afterMaxLoop.loopCapacity.revision),
+        loopLimit: "20",
+        loopCredit: "9999",
+        csrf,
+        ...bad,
+      },
+      origin,
+      { accept: "application/json" },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ result: "invalid", error: "Límites inválidos" });
+  }
+  expect(panel.worker.controls.read().limit).toBe(5);
+  expect(panel.loops.settings().limit).toBe(20);
+  expect(panel.loops.budget.limit).toBe(9999);
+});
+
+test("HTTP 400 validation errors keep settings forms recoverable and HTTP 409 does not block Proyectos navigation", async () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_nav",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_ID: "trig_nav2",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
+  });
+  const settings = panel.snapshot("csrf-initial");
+  const snap = sampleSnapshot({
+    csrf: "csrf-initial",
+    quota: settings.quota,
+    projectSettings: settings.projectSettings,
+    selectors: settings.selectors,
+  });
+
+  let fetchHandler: (url: string, init?: RequestInit) => Promise<Response> = async () =>
+    Response.json(
+      { result: "invalid", error: "Límites inválidos", snapshot: snap },
+      { status: 400 },
+    );
+  const postedBodies: URLSearchParams[] = [];
+
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (init?.body instanceof URLSearchParams) postedBodies.push(init.body);
+      return fetchHandler(url, init);
+    },
+  });
+
+  const detail = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detail.contains = (node: any) => {
+    let cur = node;
+    while (cur) {
+      if (cur === detail || cur === detailContent) return true;
+      cur = cur._parent;
+    }
+    return false;
+  };
+  detailContent.querySelector = (sel: string) =>
+    sel === '.service-tab[aria-selected="true"]'
+      ? (collectNodes(
+          detailContent,
+          (n) =>
+            String(n.className).includes("service-tab") &&
+            n.getAttribute("aria-selected") === "true",
+        )[0] ?? null)
+      : null;
+
+  const wireFormTree = (form: any) => {
+    form.setAttribute("action", "/dashboard/worker");
+    form.isConnected = true;
+    form.querySelectorAll = (sel: string) => {
+      if (sel.includes('type="number"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.type === "number");
+      if (sel.includes('name="csrf"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.name === "csrf");
+      if (sel.includes('type="submit"'))
+        return collectNodes(
+          form,
+          (n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"),
+        );
+      return [];
+    };
+  };
+
+  // 1. Proyectos: HTTP 400 keeps submit visible & enabled, does not lock, and allows edit + resubmit with 05 normalization.
+  h.api.healthDetail({ tab: "projects", repo });
+  const projectPanel = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const projectForm = collectNodes(projectPanel, (n) => n.tagName === "FORM")[0];
+  wireFormTree(projectForm);
+  const projectSubmit = collectNodes(
+    projectForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const projectAlert = collectNodes(projectForm, (n) =>
+    String(n.className).includes("modal-alert"),
+  )[0];
+  const claudeInput = collectNodes(projectForm, (n) => n.name === "claudeLimit")[0];
+  const batchInput = collectNodes(projectForm, (n) => n.name === "batchLimit")[0];
+
+  claudeInput.value = "-1";
+  await h.api.submitMutation(projectForm, projectSubmit, "worker");
+  expect(collectText(projectAlert)).toContain("Límites inválidos");
+  expect(projectForm._modalMutation.isLocked()).toBeFalse();
+  expect(projectSubmit.hidden).toBeFalse();
+  expect(projectSubmit.disabled).toBeFalse();
+
+  // Client normalizes "05" on blur and before submit, and retry succeeds without closing modal.
+  claudeInput.value = "05";
+  claudeInput.onblur();
+  expect(claudeInput.value).toBe("5");
+  batchInput.value = "05";
+  fetchHandler = async () =>
+    Response.json({
+      result: "project",
+      snapshot: { ...snap, csrf: "csrf-2" },
+    });
+  await h.api.submitMutation(projectForm, projectSubmit, "worker");
+  expect(batchInput.value).toBe("5");
+  expect(postedBodies[postedBodies.length - 1]?.get("claudeLimit")).toBe("5");
+  expect(postedBodies[postedBodies.length - 1]?.get("batchLimit")).toBe("5");
+
+  // 2. Límites globales: HTTP 400 keeps Guardar cambios visible & enabled and allows immediate resubmit.
+  h.api.healthDetail({ tab: "limits" });
+  const limitsPanel = collectNodes(detailContent, (n) => n.id === "service-panel-limits")[0];
+  const limitsForm = collectNodes(limitsPanel, (n) => n.tagName === "FORM")[0];
+  wireFormTree(limitsForm);
+  const limitsSubmit = collectNodes(
+    limitsForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const limitsAlert = collectNodes(limitsForm, (n) => n.getAttribute("role") === "alert")[0];
+  const limitInput = collectNodes(limitsForm, (n) => n.name === "limit")[0];
+
+  fetchHandler = async () =>
+    Response.json(
+      { result: "invalid", error: "Límites inválidos", snapshot: snap },
+      { status: 400 },
+    );
+  limitInput.value = "-1";
+  await h.api.submitMutation(limitsForm, limitsSubmit, "worker");
+  expect(collectText(limitsAlert)).toContain("Límites inválidos");
+  expect(limitsForm._modalMutation.isLocked()).toBeFalse();
+  expect(limitsSubmit.hidden).toBeFalse();
+  expect(limitsSubmit.disabled).toBeFalse();
+
+  limitInput.value = "05";
+  fetchHandler = async () =>
+    Response.json({ result: "save", snapshot: { ...snap, csrf: "csrf-3" } });
+  await h.api.submitMutation(limitsForm, limitsSubmit, "worker");
+  expect(limitInput.value).toBe("5");
+  expect(postedBodies[postedBodies.length - 1]?.get("limit")).toBe("5");
+
+  // 3. Pausa: HTTP 400 keeps pause action buttons enabled and form unlocked.
+  h.api.healthDetail({ tab: "pause" });
+  const pausePanel = collectNodes(detailContent, (n) => n.id === "service-panel-pause")[0];
+  const pauseForm = collectNodes(pausePanel, (n) => n.tagName === "FORM")[0];
+  wireFormTree(pauseForm);
+  const pauseSubmit = collectNodes(
+    pauseForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pauseAlert = collectNodes(pauseForm, (n) => n.getAttribute("role") === "alert")[0];
+  fetchHandler = async () =>
+    Response.json(
+      { result: "invalid", error: "Límites inválidos", snapshot: snap },
+      { status: 400 },
+    );
+  await h.api.submitMutation(pauseForm, pauseSubmit, "worker");
+  expect(collectText(pauseAlert)).toContain("Límites inválidos");
+  expect(pauseForm._modalMutation.isLocked()).toBeFalse();
+  expect(pauseSubmit.disabled).toBeFalse();
+
+  // 4. Proyectos: HTTP 409 locks submit with Actualizar panel, but tabs, project selector, and Selector de modelos stay clickable and reset locked state.
+  h.api.healthDetail({ tab: "projects", repo });
+  const pPanel409 = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pForm409 = collectNodes(pPanel409, (n) => n.tagName === "FORM")[0];
+  wireFormTree(pForm409);
+  const pSubmit409 = collectNodes(
+    pForm409,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const repoSelect = collectNodes(pForm409, (n) => n.name === "repo")[0];
+  const tabBtn = (id: string) =>
+    collectNodes(detailContent, (n) => n.id === "service-tab-" + id)[0];
+
+  // Trigger HTTP 409 stale lock.
+  fetchHandler = async () =>
+    Response.json({ result: "stale", snapshot: { ...snap, csrf: "csrf-409" } }, { status: 409 });
+  await h.api.submitMutation(pForm409, pSubmit409, "worker");
+  expect(pForm409._modalMutation.isLocked()).toBeTrue();
+  expect(pSubmit409.hidden).toBeTrue();
+  expect(pSubmit409.disabled).toBeTrue();
+
+  // While busy, navigation must remain blocked.
+  pForm409.dataset.busy = "1";
+  tabBtn("status").click();
+  expect(pPanel409.hidden).toBeFalse();
+  delete pForm409.dataset.busy;
+
+  // Switching to Estado tab works while locked and resets Proyectos locked state.
+  tabBtn("status").click();
+  expect(collectNodes(detailContent, (n) => n.id === "service-panel-status")[0].hidden).toBeFalse();
+  expect(pForm409._modalMutation.isLocked()).toBeFalse();
+  expect(pSubmit409.hidden).toBeFalse();
+  expect(pSubmit409.disabled).toBeFalse();
+
+  // Return to Proyectos, lock again with 409, then switch projects via repoSelect.onchange.
+  tabBtn("projects").click();
+  await h.api.submitMutation(pForm409, pSubmit409, "worker");
+  expect(pForm409._modalMutation.isLocked()).toBeTrue();
+  repoSelect.value = "spoty-stats";
+  repoSelect.onchange();
+  expect(repoSelect.value).toBe("spoty-stats");
+  expect(pForm409._modalMutation.isLocked()).toBeFalse();
+  expect(pSubmit409.hidden).toBeFalse();
+  expect(pSubmit409.disabled).toBeFalse();
+
+  // Switch back to repo (which has a selector), lock with 409, and click Selector de modelos.
+  repoSelect.value = repo;
+  repoSelect.onchange();
+  await h.api.submitMutation(pForm409, pSubmit409, "worker");
+  expect(pForm409._modalMutation.isLocked()).toBeTrue();
+  const modelsBtn = collectNodes(
+    pForm409,
+    (n) => n.tagName === "BUTTON" && collectText(n).includes("Selector de modelos"),
+  )[0];
+  expect(modelsBtn).toBeDefined();
+  modelsBtn.click();
+  expect(pForm409._modalMutation.isLocked()).toBeFalse();
+  expect(
+    collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
+  ).toHaveLength(1);
+
+  // 5. Proyectos: after HTTP 409 with unsaved edits, navigation prompts for confirmation;
+  // cancelling preserves the edits and stale lock, and confirming releases the lock and navigates.
+  h.api.healthDetail({ tab: "projects", repo });
+  const pPanelDirty = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pFormDirty = collectNodes(pPanelDirty, (n) => n.tagName === "FORM")[0];
+  wireFormTree(pFormDirty);
+  const pSubmitDirty = collectNodes(
+    pFormDirty,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pEditorDirty = collectNodes(pFormDirty, (n) =>
+    String(n.className).includes("project-editor"),
+  )[0];
+  const pRepoSelectDirty = collectNodes(pFormDirty, (n) => n.name === "repo")[0];
+  const pConfirmDirty = collectNodes(pFormDirty, (n) =>
+    String(n.className).includes("pause-confirm"),
+  )[0];
+  const cancelConfirmBtn = () =>
+    collectNodes(
+      pConfirmDirty,
+      (n) => n.tagName === "BUTTON" && collectText(n) === "Seguir editando",
+    )[0];
+  const proceedConfirmBtn = () =>
+    collectNodes(
+      pConfirmDirty,
+      (n) => n.tagName === "BUTTON" && collectText(n) === "Descartar cambios",
+    )[0];
+
+  const markDirtyAndLock409 = async (value: string) => {
+    wireFormTree(pFormDirty);
+    const input = collectNodes(pFormDirty, (n) => n.name === "claudeLimit")[0];
+    input.value = value;
+    pEditorDirty.oninput();
+    fetchHandler = async () =>
+      Response.json({ result: "stale", snapshot: { ...snap, csrf: "csrf-409" } }, { status: 409 });
+    await h.api.submitMutation(pFormDirty, pSubmitDirty, "worker");
+    expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+    return input;
+  };
+
+  // 5a. Tab switch after 409 with unsaved edits
+  const dirtyClaude1 = await markDirtyAndLock409("12");
+  tabBtn("status").click();
+  expect(pConfirmDirty.hidden).toBeFalse();
+  expect(pPanelDirty.hidden).toBeFalse();
+  expect(collectNodes(detailContent, (n) => n.id === "service-panel-status")[0].hidden).toBeTrue();
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude1.value).toBe("12");
+
+  // Cancel keeps edits, stays on Proyectos, and keeps the 409 lock intact.
+  cancelConfirmBtn().onclick();
+  expect(pConfirmDirty.hidden).toBeTrue();
+  expect(pPanelDirty.hidden).toBeFalse();
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(pSubmitDirty.hidden).toBeTrue();
+  expect(dirtyClaude1.value).toBe("12");
+
+  // Confirm discards edits, releases the lock, and switches to Estado.
+  tabBtn("status").click();
+  expect(pConfirmDirty.hidden).toBeFalse();
+  proceedConfirmBtn().onclick();
+  expect(pConfirmDirty.hidden).toBeTrue();
+  expect(collectNodes(detailContent, (n) => n.id === "service-panel-status")[0].hidden).toBeFalse();
+  expect(pFormDirty._modalMutation.isLocked()).toBeFalse();
+  expect(pSubmitDirty.hidden).toBeFalse();
+  expect(pSubmitDirty.disabled).toBeFalse();
+
+  // 5b. Project selector switch after 409 with unsaved edits
+  tabBtn("projects").click();
+  const dirtyClaude2 = await markDirtyAndLock409("34");
+  pRepoSelectDirty.value = "spoty-stats";
+  pRepoSelectDirty.onchange();
+  expect(pConfirmDirty.hidden).toBeFalse();
+  expect(pRepoSelectDirty.value).toBe(repo);
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude2.value).toBe("34");
+
+  cancelConfirmBtn().onclick();
+  expect(pConfirmDirty.hidden).toBeTrue();
+  expect(pRepoSelectDirty.value).toBe(repo);
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude2.value).toBe("34");
+
+  pRepoSelectDirty.value = "spoty-stats";
+  pRepoSelectDirty.onchange();
+  proceedConfirmBtn().onclick();
+  expect(pRepoSelectDirty.value).toBe("spoty-stats");
+  expect(pFormDirty._modalMutation.isLocked()).toBeFalse();
+  expect(pSubmitDirty.hidden).toBeFalse();
+  expect(pSubmitDirty.disabled).toBeFalse();
+
+  // 5c. Selector de modelos link after 409 with unsaved edits
+  pRepoSelectDirty.value = repo;
+  pRepoSelectDirty.onchange();
+  const dirtyClaude3 = await markDirtyAndLock409("56");
+  const dirtyModelsBtn = collectNodes(
+    pFormDirty,
+    (n) => n.tagName === "BUTTON" && collectText(n).includes("Selector de modelos"),
+  )[0];
+  expect(dirtyModelsBtn).toBeDefined();
+  dirtyModelsBtn.click();
+  expect(pConfirmDirty.hidden).toBeFalse();
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude3.value).toBe("56");
+  expect(
+    collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
+  ).toHaveLength(0);
+
+  cancelConfirmBtn().onclick();
+  expect(pConfirmDirty.hidden).toBeTrue();
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude3.value).toBe("56");
+  expect(
+    collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
+  ).toHaveLength(0);
+
+  dirtyModelsBtn.click();
+  proceedConfirmBtn().onclick();
+  expect(pFormDirty._modalMutation.isLocked()).toBeFalse();
+  expect(
+    collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
+  ).toHaveLength(1);
+
+  // 6. Proyectos: resetting a stale 409 form rebuilds hidden revision and displayed project settings
+  // from the returned snapshot so subsequent saves send the new revision and succeed.
+  h.api.healthDetail({ tab: "projects", repo });
+  const pPanelRebuild = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pFormRebuild = collectNodes(pPanelRebuild, (n) => n.tagName === "FORM")[0];
+  const pSubmitRebuild = collectNodes(
+    pFormRebuild,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pEditorRebuild = collectNodes(pFormRebuild, (n) =>
+    String(n.className).includes("project-editor"),
+  )[0];
+  const pConfirmRebuild = collectNodes(pFormRebuild, (n) =>
+    String(n.className).includes("pause-confirm"),
+  )[0];
+  const pTabRebuild = (id: string) =>
+    collectNodes(detailContent, (n) => n.id === "service-tab-" + id)[0];
+
+  const baseRev = settings.quota.revision ?? 0;
+  const freshRev1 = baseRev + 1;
+  const freshProjectSettings1 = settings.projectSettings.map((entry) =>
+    entry.repo === repo
+      ? {
+          ...entry,
+          ci: "github" as const,
+          routine: entry.routine ? { ...entry.routine, limit: 19 } : entry.routine,
+        }
+      : entry.repo === "spoty-stats"
+        ? { ...entry, ci: "github" as const }
+        : entry,
+  );
+  const freshSnap1 = sampleSnapshot({
+    csrf: "csrf-rebuild-1",
+    quota: {
+      ...settings.quota,
+      revision: freshRev1,
+      caps: { ...settings.quota.caps, [repo]: 8 },
+    },
+    projectSettings: freshProjectSettings1,
+    selectors: settings.selectors,
+  });
+
+  // Dirty the form, submit, and receive HTTP 409 with freshSnap1.
+  wireFormTree(pFormRebuild);
+  const rebuildClaudeBefore = collectNodes(pFormRebuild, (n) => n.name === "claudeLimit")[0];
+  rebuildClaudeBefore.value = "77";
+  pEditorRebuild.oninput();
+  fetchHandler = async () =>
+    Response.json({ result: "stale", snapshot: freshSnap1 }, { status: 409 });
+  await h.api.submitMutation(pFormRebuild, pSubmitRebuild, "worker");
+  expect(pFormRebuild._modalMutation.isLocked()).toBeTrue();
+
+  // Switch tab to Estado, confirm discarding edits, and return to Proyectos.
+  pTabRebuild("status").click();
+  expect(pConfirmRebuild.hidden).toBeFalse();
+  collectNodes(
+    pConfirmRebuild,
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Descartar cambios",
+  )[0].onclick();
+  pTabRebuild("projects").click();
+
+  // Controls must now reflect freshSnap1's revision and settings.
+  const revInputAfterTab = collectNodes(pFormRebuild, (n) => n.name === "revision")[0];
+  expect(String(revInputAfterTab.value)).toBe(String(freshRev1));
+  const rebuildClaudeAfter = collectNodes(pFormRebuild, (n) => n.name === "claudeLimit")[0];
+  const rebuildBatchAfter = collectNodes(pFormRebuild, (n) => n.name === "batchLimit")[0];
+  const rebuildCiAfter = collectNodes(pFormRebuild, (n) => n.name === "ci")[0];
+  expect(String(rebuildClaudeAfter.value)).toBe("19");
+  expect(String(rebuildBatchAfter.value)).toBe("8");
+  expect(rebuildCiAfter.value).toBe("github");
+  expect(pSubmitRebuild.disabled).toBeFalse();
+
+  // Submitting now sends freshRev1 and succeeds with HTTP 200.
+  let submittedRev1 = "";
+  fetchHandler = async (_url, init) => {
+    submittedRev1 = new URLSearchParams(String(init?.body ?? "")).get("revision") ?? "";
+    return Response.json({ result: "project", snapshot: freshSnap1 }, { status: 200 });
+  };
+  wireFormTree(pFormRebuild);
+  await h.api.submitMutation(pFormRebuild, pSubmitRebuild, "worker");
+  expect(submittedRev1).toBe(String(freshRev1));
+
+  // Trigger another HTTP 409 with freshRev2 and switch to spoty-stats via repoSelect.
+  const pPanelRebuild2 = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pFormRebuild2 = collectNodes(pPanelRebuild2, (n) => n.tagName === "FORM")[0];
+  const pSubmitRebuild2 = collectNodes(
+    pFormRebuild2,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pRepoSelectRebuild2 = collectNodes(pFormRebuild2, (n) => n.name === "repo")[0];
+  const freshRev2 = baseRev + 2;
+  const freshSnap2 = sampleSnapshot({
+    csrf: "csrf-rebuild-2",
+    quota: {
+      ...settings.quota,
+      revision: freshRev2,
+      caps: { ...settings.quota.caps, [repo]: 8 },
+    },
+    projectSettings: freshProjectSettings1.map((entry) =>
+      entry.repo === "spoty-stats" ? { ...entry, ci: "auto" as const } : entry,
+    ),
+    selectors: settings.selectors,
+  });
+  fetchHandler = async () =>
+    Response.json({ result: "stale", snapshot: freshSnap2 }, { status: 409 });
+  wireFormTree(pFormRebuild2);
+  await h.api.submitMutation(pFormRebuild2, pSubmitRebuild2, "worker");
+  expect(pFormRebuild2._modalMutation.isLocked()).toBeTrue();
+
+  pRepoSelectRebuild2.value = "spoty-stats";
+  pRepoSelectRebuild2.onchange();
+  expect(pFormRebuild2._modalMutation.isLocked()).toBeFalse();
+  const revInputAfterSwitch = collectNodes(pFormRebuild2, (n) => n.name === "revision")[0];
+  const spotyCiAfterSwitch = collectNodes(pFormRebuild2, (n) => n.name === "ci")[0];
+  expect(String(revInputAfterSwitch.value)).toBe(String(freshRev2));
+  expect(spotyCiAfterSwitch.value).toBe("auto");
+
+  let submittedRev2 = "";
+  fetchHandler = async (_url, init) => {
+    submittedRev2 = new URLSearchParams(String(init?.body ?? "")).get("revision") ?? "";
+    return Response.json({ result: "project", snapshot: freshSnap2 }, { status: 200 });
+  };
+  wireFormTree(pFormRebuild2);
+  await h.api.submitMutation(pFormRebuild2, pSubmitRebuild2, "worker");
+  expect(submittedRev2).toBe(String(freshRev2));
+});
+
+test("HTTP 400 remains a stale conflict for non-Configuración mutations (recover, release, release-settings)", async () => {
+  const snap = sampleSnapshot({
+    csrf: "csrf-non-settings",
+    repos: [repo],
+    publish: [repo],
+    stopped: [],
+    releases: [
+      {
+        repo,
+        version: "nightly-2026-12-27",
+        state: "failed",
+        start: Date.now() - 120_000,
+        updated: Date.now() - 60_000,
+        retryAt: null,
+      },
+    ],
+    releaseSettings: {
+      [repo]: {
+        revision: 1,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  let fetchHandler: (url: string, init?: RequestInit) => Promise<Response> = async () =>
+    Response.json({ ok: false, error: "Error" }, { status: 400 });
+
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url: string, init?: RequestInit) => fetchHandler(url, init),
+  });
+
+  const detail = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detail.contains = (node: any) => {
+    let cur = node;
+    while (cur) {
+      if (cur === detail || cur === detailContent) return true;
+      cur = cur._parent;
+    }
+    return false;
+  };
+
+  const wireForm = (form: any, action: string) => {
+    form.setAttribute("action", action);
+    form.isConnected = true;
+    form.querySelectorAll = (sel: string) => {
+      if (sel.includes('type="number"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.type === "number");
+      if (sel.includes('name="csrf"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.name === "csrf");
+      if (sel.includes('type="submit"'))
+        return collectNodes(
+          form,
+          (n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"),
+        );
+      return [];
+    };
+  };
+
+  const assertStale400 = (form: any, submitBtn: any, expectedMessage: string) => {
+    const alert = collectNodes(form, (n) => String(n.className).includes("modal-alert"))[0];
+    const refreshBtn = collectNodes(
+      form,
+      (n) => n.tagName === "BUTTON" && collectText(n).includes("Actualizar panel"),
+    )[0];
+    expect(collectText(alert)).toContain(expectedMessage);
+    expect(form._modalMutation.isLocked()).toBeTrue();
+    expect(submitBtn.hidden).toBeTrue();
+    expect(submitBtn.disabled).toBeTrue();
+    expect(refreshBtn).toBeDefined();
+    expect(String(refreshBtn.className)).toContain("primary");
+  };
+
+  // 1. Batch recovery (kind === "recover"): HTTP 400 locks modal as stale conflict.
+  const recoverForm = h.api.modalRetryForm({
+    kind: "recover",
+    fields: [["id", "held-400"]],
+    label: "Reintentar lote",
+    hint: "Verifica el lote antes de encolar.",
+  });
+  h.api.showDetail("Lote held-40", recoverForm);
+  wireForm(recoverForm, "/dashboard/batch-recover");
+  const recoverSubmit = collectNodes(
+    recoverForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  fetchHandler = async () =>
+    Response.json(
+      { ok: false, result: "invalid-path", reason: "Ruta inválida", error: "Ruta inválida" },
+      { status: 400 },
+    );
+  await h.api.submitMutation(recoverForm, recoverSubmit, "recover");
+  assertStale400(recoverForm, recoverSubmit, "Ruta inválida");
+
+  // 2. Release retry in detail modal (kind === "release"): HTTP 400 locks modal as stale conflict.
+  const releaseRetryForm = h.api.modalRetryForm({
+    kind: "release",
+    fields: [
+      ["repo", repo],
+      ["confirm", repo],
+      ["retry", "nightly-2026-12-27"],
+    ],
+    label: "Reintentar release",
+    hint: "Reintenta la release fallida.",
+  });
+  h.api.showDetail("Release · " + repo, releaseRetryForm);
+  wireForm(releaseRetryForm, "/dashboard/release");
+  const releaseRetrySubmit = collectNodes(
+    releaseRetryForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  fetchHandler = async () =>
+    Response.json({ result: "invalid", error: "Proyecto no habilitado" }, { status: 400 });
+  await h.api.submitMutation(releaseRetryForm, releaseRetrySubmit, "release");
+  assertStale400(releaseRetryForm, releaseRetrySubmit, "Proyecto no habilitado");
+
+  // 3. Release policy settings (kind === "release-settings"): HTTP 400 locks modal as stale conflict.
+  h.api.editReleasePolicy(repo);
+  const rsForm = collectNodes(detailContent, (n) => n.tagName === "FORM")[0];
+  wireForm(rsForm, "/dashboard/release-settings");
+  const rsSubmit = collectNodes(rsForm, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+  fetchHandler = async () =>
+    Response.json(
+      { result: "invalid", error: "Revisá los días, el horario y los límites." },
+      { status: 400 },
+    );
+  await h.api.submitMutation(rsForm, rsSubmit, "release-settings");
+  assertStale400(rsForm, rsSubmit, "Revisá los días, el horario y los límites.");
+
+  // 4. Manual release modal (#modal, kind === "release"): HTTP 400 locks modal as stale conflict.
+  const manualRelease = createReleaseModal409Harness(snap, async () =>
+    Response.json({ result: "invalid", error: "Proyecto no habilitado" }, { status: 400 }),
+  );
+  manualRelease.getEl("new").onclick();
+  await manualRelease.env.submitMutation(
+    manualRelease.modalForm,
+    manualRelease.modalSubmit,
+    "release",
+  );
+  const manualAlert = manualRelease
+    .walk(manualRelease.modalForm)
+    .find((n) => n.getAttribute?.("role") === "alert");
+  const manualRefresh = manualRelease
+    .walk(manualRelease.modalForm)
+    .find((n) => n.tagName === "BUTTON" && manualRelease.textOf(n).includes("Actualizar panel"));
+  expect(manualRelease.textOf(manualAlert)).toContain("Proyecto no habilitado");
+  expect(manualRelease.modalForm._modalMutation.isLocked()).toBeTrue();
+  expect(manualRelease.modalSubmit.hidden).toBeTrue();
+  expect(manualRelease.modalSubmit.disabled).toBeTrue();
+  expect(manualRefresh).toBeDefined();
+});
+
+test("submitMutation limits pre-submit numeric normalization to Configuración (worker) forms and preserves original values for other operations", async () => {
+  const { panel } = setup("42");
+  const settings = panel.snapshot("csrf-norm-scope");
+  const targetRepo = settings.projectSettings[0]?.repo ?? repo;
+  const snap = sampleSnapshot({
+    csrf: "csrf-norm-scope",
+    repos: [targetRepo],
+    publish: [targetRepo],
+    quota: settings.quota,
+    projectSettings: settings.projectSettings,
+    selectors: settings.selectors,
+    running: null,
+    waiting: [],
+    held: [
+      {
+        id: "held-norm",
+        repo: targetRepo,
+        prs: [1],
+        items: [{ pr: 1, title: "Held PR", head: "sha-norm", state: "open" }],
+        state: "hold",
+        reason: "manual",
+        started: Date.now() - 60_000,
+        updated: Date.now() - 30_000,
+      },
+    ],
+    stopped: [],
+    releases: [
+      {
+        repo: targetRepo,
+        version: "nightly-2026-12-27",
+        state: "failed",
+        start: Date.now() - 120_000,
+        updated: Date.now() - 60_000,
+        retryAt: null,
+      },
+    ],
+    releaseSettings: {
+      [targetRepo]: {
+        revision: 1,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  const sentBodies: { url: string; params: URLSearchParams }[] = [];
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      sentBodies.push({ url, params: new URLSearchParams(String(init?.body ?? "")) });
+      return Response.json({ ok: true, data: snap }, { status: 200 });
+    },
+  });
+
+  const detail = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detail.contains = (node: any) => {
+    let cur = node;
+    while (cur) {
+      if (cur === detail || cur === detailContent) return true;
+      cur = cur._parent;
+    }
+    return false;
+  };
+
+  const wireForm = (form: any, action: string) => {
+    form.setAttribute("action", action);
+    form.isConnected = true;
+    form.querySelectorAll = (sel: string) => {
+      if (sel.includes('type="number"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.type === "number");
+      if (sel.includes('name="csrf"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.name === "csrf");
+      if (sel.includes('type="submit"'))
+        return collectNodes(
+          form,
+          (n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"),
+        );
+      return [];
+    };
+  };
+
+  // 1. Release settings (kind === "release-settings"): original values are preserved.
+  h.api.editReleasePolicy(targetRepo);
+  const rsForm = collectNodes(detailContent, (n) => n.tagName === "FORM")[0];
+  wireForm(rsForm, "/dashboard/release-settings");
+  const timeoutInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "timeoutMinutes",
+  )[0];
+  const retriesInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "retries",
+  )[0];
+  const retryMinutesInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "retryMinutes",
+  )[0];
+  timeoutInput.value = "060";
+  retriesInput.value = "02";
+  retryMinutesInput.value = "05";
+  const rsSubmit = collectNodes(rsForm, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+  await h.api.submitMutation(rsForm, rsSubmit, "release-settings");
+  expect(timeoutInput.value).toBe("060");
+  expect(retriesInput.value).toBe("02");
+  expect(retryMinutesInput.value).toBe("05");
+  expect(sentBodies[0]?.params.get("timeoutMinutes")).toBe("060");
+  expect(sentBodies[0]?.params.get("retries")).toBe("02");
+  expect(sentBodies[0]?.params.get("retryMinutes")).toBe("05");
+
+  // 2. Batch recovery (kind === "recover"): original values are preserved.
+  const recoverForm = h.api.modalRetryForm({
+    kind: "recover",
+    fields: [["id", "held-norm"]],
+    label: "Reintentar lote",
+    hint: "Verifica el lote antes de encolar.",
+  });
+  const recoverNumber = Object.assign(h.document.createElement("input"), {
+    type: "number",
+    name: "attempt",
+    value: "03",
+  });
+  recoverForm.append(recoverNumber);
+  h.api.showDetail("Lote held-norm", recoverForm);
+  wireForm(recoverForm, "/dashboard/batch-recover");
+  const recoverSubmit = collectNodes(
+    recoverForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(recoverForm, recoverSubmit, "recover");
+  expect(recoverNumber.value).toBe("03");
+  expect(sentBodies[1]?.params.get("attempt")).toBe("03");
+
+  // 3. Release retry (kind === "release"): original values are preserved.
+  const releaseForm = h.api.modalRetryForm({
+    kind: "release",
+    fields: [
+      ["repo", targetRepo],
+      ["confirm", targetRepo],
+      ["retry", "nightly-2026-12-27"],
+    ],
+    label: "Reintentar release",
+    hint: "Reintenta la release fallida.",
+  });
+  const releaseNumber = Object.assign(h.document.createElement("input"), {
+    type: "number",
+    name: "window",
+    value: "04",
+  });
+  releaseForm.append(releaseNumber);
+  h.api.showDetail("Release · " + targetRepo, releaseForm);
+  wireForm(releaseForm, "/dashboard/release");
+  const releaseSubmit = collectNodes(
+    releaseForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(releaseForm, releaseSubmit, "release");
+  expect(releaseNumber.value).toBe("04");
+  expect(sentBodies[2]?.params.get("window")).toBe("04");
+
+  // 4. Configuración (kind === "worker"): leading-zero numeric inputs are normalized before submit.
+  h.api.healthDetail({ tab: "projects", repo: targetRepo });
+  const projectPanel = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const workerForm = collectNodes(projectPanel, (n) => n.tagName === "FORM")[0];
+  wireForm(workerForm, "/dashboard/worker");
+  const workerLimit = collectNodes(
+    workerForm,
+    (n) => n.tagName === "INPUT" && n.type === "number" && n.name === "batchLimit",
+  )[0];
+  workerLimit.value = "05";
+  const workerSubmit = collectNodes(
+    workerForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(workerForm, workerSubmit, "worker");
+  expect(workerLimit.value).toBe("5");
+  expect(sentBodies[3]?.params.get("batchLimit")).toBe("5");
 });
 
 test("Loops taskDetail renders Stitch outcome callout for FAILED and PR-less COMPLETED tasks, omits empty outcomes, and keeps plain-text safety", async () => {

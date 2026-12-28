@@ -2455,8 +2455,20 @@ function createLoopPanel() {
     display();
     $("loop-search").focus();
   };
+  function activeSettingsRepo() {
+    if (location.hash === "#loops" && loop) {
+      const match = (board?.projects || []).find(
+        (p) => loop === p.repo || loop.startsWith(p.repo + "/"),
+      );
+      if (match) return match.repo;
+    }
+    return $("repo").value;
+  }
   $("loop-settings").onclick = () =>
-    healthDetail({ tab: data.projectSettings?.length ? "projects" : "limits" });
+    healthDetail({
+      tab: data.projectSettings?.length ? "projects" : "limits",
+      repo: activeSettingsRepo(),
+    });
   $("loop-import").onclick = importApps;
   $("loop-prev").onclick = () => {
     page--;

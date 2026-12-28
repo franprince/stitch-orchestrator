@@ -88,7 +88,7 @@ export function routineVote(body: string, paths: string[], allowObsolete: boolea
   return vote;
 }
 
-export type RoutineKey = {
+type RoutineKey = {
   repo: string;
   kind: string;
   subject: string;
