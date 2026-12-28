@@ -689,7 +689,24 @@ export class Metrics {
           ).pullRequests;
           for (const p of nodes) {
             if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) continue;
-            if (pending.has(p.number)) continue;
+            const queued = pending.get(p.number);
+            if (queued) {
+              if (queued.state === "MERGED") continue;
+              if (
+                queued.state === "OPEN" &&
+                queued.headRefOid === p.headRefOid &&
+                queued.baseRefOid === p.baseRefOid &&
+                queued.baseRefName === p.baseRefName &&
+                queued.updatedAt === p.updatedAt
+              ) {
+                if (queued.mergeable !== p.mergeable) {
+                  pending.set(p.number, { ...queued, mergeable: p.mergeable });
+                }
+              } else {
+                driftedNums.add(p.number);
+              }
+              continue;
+            }
             const existing = old.get(repo, p.number) as { data: string } | null;
             const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
             if (previous?.state === "MERGED") continue;
@@ -731,6 +748,8 @@ export class Metrics {
                 }
                 const full = result.pullRequest;
                 if (full && !full.isCrossRepository && full.headRefName.startsWith("stitch/")) {
+                  if (pending.get(full.number)?.state === "MERGED" && full.state !== "MERGED")
+                    return;
                   pending.set(full.number, full);
                   conflictPatches.delete(full.number);
                 }
@@ -762,14 +781,10 @@ export class Metrics {
               })
             ).pullRequests;
             for (const p of nodes) {
-              if (
-                !p.isCrossRepository &&
-                p.headRefName.startsWith("stitch/") &&
-                !pending.has(p.number)
-              ) {
-                pending.set(p.number, p);
-                conflictPatches.delete(p.number);
-              }
+              if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) continue;
+              if (pending.get(p.number)?.state === "MERGED") continue;
+              pending.set(p.number, p);
+              conflictPatches.delete(p.number);
             }
             bulkAfter = pageInfo.hasNextPage ? pageInfo.endCursor : null;
             if (!bulkAfter) break;

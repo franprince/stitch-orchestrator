@@ -1592,3 +1592,196 @@ test("moreFiles skips pagination and reuses cached scope/eligibility/preliminary
   expect(moreFilesCalls).toBe(1);
   expect(metrics.pullRows(repo, 55)[0].baseSha).toBe("base-55-v2");
 });
+
+test("reconciles pending PR conflict status from UNKNOWN to CONFLICTING without revision change across lightweight and bulk fallback queries", async () => {
+  // Path 1: lightweight OpenPRConflicts updates an already-pending PR from UNKNOWN to CONFLICTING.
+  {
+    const db = new Database(":memory:");
+    const metrics = new Metrics(db);
+    const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+    const recentUpdated = new Date(baseTime - 60_000).toISOString();
+
+    const olderPR = makePR(41, {
+      updatedAt: olderUpdated,
+      headRefOid: "sha-41",
+      baseRefName: "develop",
+      baseRefOid: "base-v1",
+      mergeable: "MERGEABLE",
+    });
+    const recentPRUnknown = makePR(42, {
+      updatedAt: recentUpdated,
+      headRefOid: "sha-42",
+      baseRefName: "develop",
+      baseRefOid: "base-v1",
+      mergeable: "UNKNOWN",
+    });
+
+    await metrics.sync(repo, (async () =>
+      pageResponse([olderPR], false, null)) as unknown as typeof fetch);
+    db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+
+    let singleFetches = 0;
+    await metrics.sync(repo, (async (_url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      if (body.query.includes("query PR(")) {
+        singleFetches++;
+        return Response.json({ data: { repository: { pullRequest: null } } });
+      }
+      if (body.query.includes("query OpenPRConflicts")) {
+        return pageResponse(
+          [
+            {
+              number: recentPRUnknown.number,
+              state: "OPEN",
+              updatedAt: recentUpdated,
+              headRefName: recentPRUnknown.headRefName,
+              headRefOid: "sha-42",
+              baseRefName: "develop",
+              baseRefOid: "base-v1",
+              isCrossRepository: false,
+              mergeable: "CONFLICTING",
+            },
+            {
+              number: olderPR.number,
+              state: "OPEN",
+              updatedAt: olderUpdated,
+              headRefName: olderPR.headRefName,
+              headRefOid: "sha-41",
+              baseRefName: "develop",
+              baseRefOid: "base-v1",
+              isCrossRepository: false,
+              mergeable: "MERGEABLE",
+            },
+          ],
+          false,
+          null,
+        );
+      }
+      return pageResponse(
+        [
+          recentPRUnknown,
+          makePR(900, {
+            state: "MERGED",
+            updatedAt: new Date(baseTime - 600_000).toISOString(),
+          }),
+        ],
+        true,
+        "c-stale",
+      );
+    }) as unknown as typeof fetch);
+
+    expect(singleFetches).toBe(0);
+    const updatedRow = metrics.pullRows(repo, 42)[0];
+    expect(updatedRow.sha).toBe("sha-42");
+    expect(updatedRow.conflict).toBeTrue();
+    expect(updatedRow.preliminary?.reasons).toContain("conflict");
+    expect(updatedRow.preliminary?.level).toBe("complex");
+  }
+
+  // Path 2: bulk query(true) fallback updates an already-pending PR from UNKNOWN to CONFLICTING.
+  {
+    const db = new Database(":memory:");
+    const metrics = new Metrics(db);
+    const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+    const recentUpdated = new Date(baseTime - 60_000).toISOString();
+
+    const olderPRs = [1, 2, 3, 4, 5].map((num) =>
+      makePR(num, {
+        updatedAt: olderUpdated,
+        headRefOid: `sha-${num}`,
+        baseRefName: "develop",
+        baseRefOid: "base-v1",
+        mergeable: "MERGEABLE",
+      }),
+    );
+    const recentPRUnknown = makePR(60, {
+      updatedAt: recentUpdated,
+      headRefOid: "sha-60",
+      baseRefName: "develop",
+      baseRefOid: "base-v2",
+      mergeable: "UNKNOWN",
+    });
+
+    await metrics.sync(repo, (async () =>
+      pageResponse(olderPRs, false, null)) as unknown as typeof fetch);
+    db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+
+    let bulkCalls = 0;
+    await metrics.sync(repo, (async (_url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      if (body.query.includes("query OpenPRConflicts")) {
+        return pageResponse(
+          [
+            {
+              number: recentPRUnknown.number,
+              state: "OPEN",
+              updatedAt: recentUpdated,
+              headRefName: recentPRUnknown.headRefName,
+              headRefOid: "sha-60",
+              baseRefName: "develop",
+              baseRefOid: "base-v2",
+              isCrossRepository: false,
+              mergeable: "UNKNOWN",
+            },
+            ...olderPRs.map((p) => ({
+              number: p.number,
+              state: "OPEN",
+              updatedAt: olderUpdated,
+              headRefName: p.headRefName,
+              headRefOid: p.headRefOid,
+              baseRefName: "develop",
+              baseRefOid: "base-v2", // drifted (>4 PRs triggers bulk fallback)
+              isCrossRepository: false,
+              mergeable: "MERGEABLE",
+            })),
+          ],
+          false,
+          null,
+        );
+      }
+      if (body.query.includes("states:[OPEN]")) {
+        bulkCalls++;
+        return pageResponse(
+          [
+            makePR(60, {
+              updatedAt: recentUpdated,
+              headRefOid: "sha-60",
+              baseRefName: "develop",
+              baseRefOid: "base-v2",
+              mergeable: "CONFLICTING",
+            }),
+            ...olderPRs.map((p) =>
+              makePR(p.number, {
+                updatedAt: olderUpdated,
+                headRefOid: p.headRefOid,
+                baseRefName: "develop",
+                baseRefOid: "base-v2",
+                mergeable: "MERGEABLE",
+              }),
+            ),
+          ],
+          false,
+          null,
+        );
+      }
+      return pageResponse(
+        [
+          recentPRUnknown,
+          makePR(901, {
+            state: "MERGED",
+            updatedAt: new Date(baseTime - 600_000).toISOString(),
+          }),
+        ],
+        true,
+        "c-stale",
+      );
+    }) as unknown as typeof fetch);
+
+    expect(bulkCalls).toBe(1);
+    const updatedRow = metrics.pullRows(repo, 60)[0];
+    expect(updatedRow.sha).toBe("sha-60");
+    expect(updatedRow.conflict).toBeTrue();
+    expect(updatedRow.preliminary?.reasons).toContain("conflict");
+    expect(updatedRow.preliminary?.level).toBe("complex");
+  }
+});
