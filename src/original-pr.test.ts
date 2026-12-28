@@ -83,6 +83,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     job: "success",
     hostedJob: {} as Record<string, unknown>,
     onJobs: () => {},
+    onRead: undefined as ((path: string) => Promise<void> | void) | undefined,
     resultTree: tree,
     proposed: "adjusted",
     applied: "original",
@@ -100,6 +101,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     result: sha("e"),
   };
   const writes: string[] = [],
+    reads: string[] = [],
     calls: any[] = [],
     runs: any[] = [],
     commits: any[] = [];
@@ -128,6 +130,10 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
   });
   const api: API = async (path, method, data: any) => {
     if (method) writes.push(method + " " + path);
+    else {
+      reads.push(path);
+      if (config.onRead) await config.onRead(path);
+    }
     if (path === "branches/develop") return { commit: { sha: config.base } };
     if (path === "pulls/23") return structuredClone(pr);
     if (path === "pulls?state=open&base=develop&per_page=100&page=1")
@@ -415,6 +421,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     api,
     calls,
     commits,
+    reads,
     writes,
   };
 }
@@ -1576,4 +1583,263 @@ test("source cancellation with failed steps or a different PR cannot release a r
     expect(s.writes).toEqual([]);
     expect(s.calls).toEqual([]);
   }
+});
+
+test("scope repair dispatch avoids duplicate GitHub fetches and strips transient handoff state", async () => {
+  for (const mode of ["standard", "conflict", "recovery", "queued"] as const) {
+    const s = await rejectedLoop(mode === "recovery", mode === "conflict");
+    if (mode === "queued") {
+      const w = s.boot();
+      const integration: Batch = {
+        id: "backup",
+        repo,
+        base_sha: base,
+        head: sha("6"),
+        pr: 333,
+        started: Date.now(),
+        session: "verified",
+        reviewVerdict: "ok",
+        pc: { run: 42, attempt: 1, checkIds: [2] },
+        recoveryChecked: Date.now(),
+        attempt: 1,
+        state: "waiting",
+        items: [{ pr: 332, head_sha: sha("7"), paths: ["src/demo.ts"] }],
+      };
+      w.save(integration, "waiting", pcWait);
+      w.q.db.run("UPDATE pr_eligibility SET updated=0");
+      await w.tick([repo]);
+      expect(s.calls).toEqual([]);
+      w.save(integration, "done");
+    }
+    s.reads.length = 0;
+    const w = s.boot();
+    await w.tick([repo]);
+    expect(s.calls).toHaveLength(1);
+    const count = (pred: (p: string) => boolean) => s.reads.filter(pred).length;
+    expect(count((p) => p === "pulls/23")).toBe(2);
+    expect(count((p) => p.startsWith("pulls/23/files"))).toBe(1);
+    expect(count((p) => p.startsWith("actions/runs?"))).toBe(2);
+    expect(count((p) => p.startsWith("pulls/23/reviews?"))).toBe(2);
+    expect(count((p) => p.startsWith("contents/.github/workflows/ci.yml"))).toBe(1);
+    expect(count((p) => p === `compare/${base}...${source}?per_page=1`)).toBe(1);
+    expect(count((p) => p === `compare/${sha("1")}...${base}?per_page=1`)).toBe(
+      mode === "conflict" ? 1 : 0,
+    );
+    expect(s.reads.length).toBeLessThanOrEqual(mode === "conflict" ? 13 : 12);
+    const rows = w.q.db.query("SELECT data FROM batches").all() as { data: string }[];
+    for (const row of rows) expect(row.data).not.toContain("verifiedScopeRepair");
+  }
+});
+
+test("direct Worker.launch without a verified scope repair handoff runs full validation and re-checks PR state after reading files", async () => {
+  const plainPlan = {
+    repo,
+    base_sha: base,
+    items: [{ pr: 23, head_sha: source, branch, paths: ["src/style.css"], lines: 2 }],
+    scopeRepair: {
+      finding: { head: source, evidence: sha("0"), reason: "stale placeholder" },
+      alternative: false,
+    },
+  };
+
+  const s = await rejectedLoop();
+  s.reads.length = 0;
+  const w = s.boot();
+  await w.launch(plainPlan);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].scope_finding).toBe("missing validation");
+  expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
+  expect(s.reads.filter((p) => p.startsWith("pulls/23/files"))).toHaveLength(1);
+  expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+  expect(s.reads.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(1);
+  expect(s.reads.filter((p) => p.startsWith("contents/.github/workflows/ci.yml"))).toHaveLength(1);
+  const rows = w.q.db.query("SELECT data FROM batches").all() as { data: string }[];
+  for (const row of rows) expect(row.data).not.toContain("verifiedScopeRepair");
+
+  const blocked = await rejectedLoop();
+  blocked.config.changes = true;
+  blocked.reads.length = 0;
+  await blocked.boot().launch(plainPlan);
+  expect(blocked.calls).toEqual([]);
+  expect(blocked.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
+});
+
+test("Worker.launch rejects foreign, forged, and mutated verified scope repair state when changes are requested", async () => {
+  type LaunchPlan = Parameters<Worker["launch"]>[0];
+  const donor = await rejectedLoop();
+  const foreignPlan: LaunchPlan | undefined = await donor.boot().plan(repo);
+  expect(foreignPlan?.scopeRepair).toBeDefined();
+  if (!foreignPlan?.scopeRepair) throw Error("expected scope repair plan");
+
+  // 1. A plan verified by another Worker instance must not bypass changesRequested.
+  const blockedForeign = await rejectedLoop();
+  blockedForeign.config.changes = true;
+  blockedForeign.reads.length = 0;
+  await blockedForeign.boot().launch(foreignPlan);
+  expect(blockedForeign.calls).toEqual([]);
+  expect(blockedForeign.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+
+  // 2. An externally forged verifiedScopeRepair payload on a plan must be ignored.
+  const blockedForged = await rejectedLoop();
+  blockedForged.config.changes = true;
+  blockedForged.reads.length = 0;
+  const forgedPlan = Object.assign(
+    {
+      repo,
+      base_sha: base,
+      items: [{ pr: 23, head_sha: source, branch, paths: ["src/style.css"], lines: 2 }],
+      scopeRepair: foreignPlan.scopeRepair,
+    },
+    {
+      verifiedScopeRepair: {
+        item: { pr: 23, head_sha: source, branch, paths: ["src/style.css"], lines: 2 },
+        finding: foreignPlan.scopeRepair.finding,
+        alternative: false,
+      },
+    },
+  );
+  await blockedForged.boot().launch(forgedPlan);
+  expect(blockedForged.calls).toEqual([]);
+  expect(blockedForged.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+
+  // 3. Mutating an internally verified plan (PR/commit mismatch) must force re-validation.
+  const mutated = await rejectedLoop();
+  const w = mutated.boot();
+  const ownPlan: LaunchPlan | undefined = await w.plan(repo);
+  expect(ownPlan?.scopeRepair).toBeDefined();
+  if (!ownPlan?.scopeRepair) throw Error("expected own scope repair plan");
+  mutated.config.changes = true;
+  ownPlan.items[0].head_sha = sha("9");
+  await w.launch(ownPlan);
+  expect(mutated.calls).toEqual([]);
+});
+
+test("Worker.launch revalidates mutable controls when changes are requested between plan and launch on the same worker", async () => {
+  type LaunchPlan = Parameters<Worker["launch"]>[0];
+  const s = await rejectedLoop();
+  const w = s.boot();
+  const plan: LaunchPlan | undefined = await w.plan(repo);
+  expect(plan?.scopeRepair).toBeDefined();
+  if (!plan?.scopeRepair) throw Error("expected scope repair plan");
+
+  s.config.changes = true;
+  s.reads.length = 0;
+  await w.launch(plan);
+  expect(s.calls).toEqual([]);
+  expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
+  expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+});
+
+test("automatic dispatch revalidates mutable controls when changes are requested after planning", async () => {
+  for (const mutation of ["changes", "auto_merge", "source_ci"] as const) {
+    const s = await rejectedLoop();
+    const w = s.boot();
+    const originalLaunch = w.launch.bind(w);
+    let launched = false;
+    w.launch = async (plan, failed) => {
+      launched = true;
+      if (mutation === "changes") s.config.changes = true;
+      if (mutation === "auto_merge") s.pr.auto_merge = true;
+      if (mutation === "source_ci") s.runs.push(s.run(99, "failure"));
+      return originalLaunch(plan, failed);
+    };
+    s.reads.length = 0;
+    await w.tick([repo]);
+    expect(launched).toBeTrue();
+    expect(s.calls).toEqual([]);
+    expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
+    expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(2);
+    expect(s.reads.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(2);
+  }
+});
+
+test("scope repair launch checks develop after fetching evidence and aborts if develop advances", async () => {
+  const s = await rejectedLoop();
+  const evidencePath = `compare/${base}...${source}?per_page=1`;
+  let advanced = false;
+  s.config.onRead = async (path) => {
+    if (path !== evidencePath) return;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    s.config.base = sha("9");
+    advanced = true;
+  };
+  s.reads.length = 0;
+  await s.boot().tick([repo]);
+  expect(advanced).toBeTrue();
+  expect(s.calls).toEqual([]);
+  const evidenceIndex = s.reads.lastIndexOf(evidencePath);
+  const developIndex = s.reads.lastIndexOf("branches/develop");
+  expect(evidenceIndex).toBeGreaterThanOrEqual(0);
+  expect(developIndex).toBeGreaterThan(evidenceIndex);
+});
+
+test("direct Worker.launch re-checks PR state after reading files and aborts if auto_merge is enabled during file reads", async () => {
+  const plainPlan = {
+    repo,
+    base_sha: base,
+    items: [{ pr: 23, head_sha: source, branch, paths: ["src/style.css"], lines: 2 }],
+    scopeRepair: {
+      finding: { head: source, evidence: sha("0"), reason: "stale placeholder" },
+      alternative: false,
+    },
+  };
+  const s = await rejectedLoop();
+  let enabledAutoMerge = false;
+  s.config.onRead = (path) => {
+    if (!path.startsWith("pulls/23/files")) return;
+    s.pr.auto_merge = true;
+    enabledAutoMerge = true;
+  };
+  s.reads.length = 0;
+  await s.boot().launch(plainPlan);
+  expect(enabledAutoMerge).toBeTrue();
+  expect(s.calls).toEqual([]);
+  const filesIndex = s.reads.findIndex((p) => p.startsWith("pulls/23/files"));
+  const pullAfterFilesIndex = s.reads.lastIndexOf("pulls/23");
+  expect(filesIndex).toBeGreaterThanOrEqual(0);
+  expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
+});
+
+test("continueScope re-checks PR state after reading files and does not publish scope-repair eligibility if auto_merge is enabled during file reads", async () => {
+  const s = await rejectedLoop();
+  const w = s.boot();
+  const integration: Batch = {
+    id: "backup",
+    repo,
+    base_sha: base,
+    head: sha("6"),
+    pr: 333,
+    started: Date.now(),
+    session: "verified",
+    reviewVerdict: "ok",
+    pc: { run: 42, attempt: 1, checkIds: [2] },
+    recoveryChecked: Date.now(),
+    attempt: 1,
+    state: "waiting",
+    items: [{ pr: 332, head_sha: sha("7"), paths: ["src/demo.ts"] }],
+  };
+  w.save(integration, "waiting", pcWait);
+  w.q.db.run("UPDATE pr_eligibility SET updated=0");
+  let enabledAutoMerge = false;
+  s.config.onRead = (path) => {
+    if (!path.startsWith("pulls/23/files")) return;
+    s.pr.auto_merge = true;
+    enabledAutoMerge = true;
+  };
+  s.reads.length = 0;
+  await w.tick([repo]);
+  expect(enabledAutoMerge).toBeTrue();
+  expect(s.calls).toEqual([]);
+  const eligibility = s
+    .boot()
+    .eligibility()
+    .get(repo + ":23:" + source);
+  expect(eligibility?.status).not.toBe("eligible");
+  expect(eligibility?.status === "waiting" ? eligibility.reason : undefined).not.toBe(
+    "scope-repair",
+  );
+  const filesIndex = s.reads.findIndex((p) => p.startsWith("pulls/23/files"));
+  const pullAfterFilesIndex = s.reads.lastIndexOf("pulls/23");
+  expect(filesIndex).toBeGreaterThanOrEqual(0);
+  expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
 });
