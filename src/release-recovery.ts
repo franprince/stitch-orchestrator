@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { runWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import type { PCRequest } from "./pc-ci";
 import { fullName } from "./queue";
@@ -122,24 +121,9 @@ export function applyRefresh(x: Release, sha: string) {
   delete x.pc;
 }
 
-const defaultConcurrency = 4;
-
-type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
-const settle = <T>(fn: () => Promise<T>): Promise<Settled<T>> =>
-  Promise.resolve()
-    .then(fn)
-    .then(
-      (value) => ({ ok: true as const, value }),
-      (error) => ({ ok: false as const, error }),
-    );
-const unwrap = <T>(result: Settled<T>): T => {
-  if (!result.ok) throw result.error;
-  return result.value;
-};
-
 // Resolve only positive evidence. A missing ref, PR or merge can still be
 // an in-flight request. A restart must never turn it into a second write.
-export async function reconcile(x: Release, api: API, concurrency = defaultConcurrency) {
+export async function reconcile(x: Release, api: API) {
   const w = x.write;
   if (!w || !validSha(x.main) || !validSha(x.dev)) return;
   if (w.op === "merge") {
@@ -152,12 +136,8 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
     return "monitoring";
   }
   const branch = releaseBranch(x);
-  const [branchResult, mainResult] = await runWithConcurrency(concurrency, [
-    () => settle(() => api("branches/" + branch)),
-    () => settle(() => api("branches/main")),
-  ]);
-  const tip = unwrap(branchResult).commit.sha;
-  if (!validSha(tip) || unwrap(mainResult).commit.sha !== x.main) return;
+  const tip = (await api("branches/" + branch)).commit.sha;
+  if (!validSha(tip) || (await api("branches/main")).commit.sha !== x.main) return;
   if (w.op === "refresh") {
     if (!w.target || !x.sha || tip === x.sha) return;
     if (tip !== w.target) {

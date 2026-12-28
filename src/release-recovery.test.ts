@@ -643,7 +643,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
   }
 
-  // 3. reconcile() runs independent branch lookups concurrently for op="pull"
+  // 3. reconcile() validates branch lookups sequentially for op="pull"
   {
     const s = fixture();
     await s.tick(0);
@@ -658,8 +658,8 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
       write: { op: "pull", at: start, body: digest(s.pr.body) },
     };
     const m = measure(s.api);
-    expect(await reconcile(x, m.api, 4)).toBe("checking");
-    expect(m.peak()).toBe(2);
+    expect(await reconcile(x, m.api)).toBe("checking");
+    expect(m.peak()).toBe(1);
     expect(x.pr).toBe(353);
   }
 
@@ -1792,6 +1792,93 @@ test("reconcile checks develop after validating main for ref, sync, pull, and no
       `${op}:main:start`,
       `${op}:main:end`,
       `${op}:develop:start`,
+    ]);
+    expect(s.writes.slice(priorWrites)).toEqual([]);
+    expect(s.latest()).toMatchObject({
+      state: "blocked",
+      reason: { code: "write_unconfirmed" },
+    });
+  }
+});
+
+test("reconcile checks main after validating the release branch for non-merge writes", async () => {
+  const nextMain = "9".repeat(40);
+  const cases = [
+    {
+      op: "ref" as const,
+      setup: async () => {
+        const s = fixture();
+        s.control.lost = "git/refs";
+        await s.tick(0);
+        return { s, nextMinute: 1 };
+      },
+    },
+    {
+      op: "sync" as const,
+      setup: async () => {
+        const s = fixture();
+        s.control.behind = true;
+        s.control.lost = "merges";
+        await s.tick(0);
+        return { s, nextMinute: 1 };
+      },
+    },
+    {
+      op: "pull" as const,
+      setup: async () => {
+        const s = fixture();
+        s.control.lost = "pulls";
+        await s.tick(0);
+        return { s, nextMinute: 1 };
+      },
+    },
+    {
+      op: "notes" as const,
+      setup: async () => {
+        const s = fixture();
+        await s.stale();
+        await s.tick(2);
+        s.control.lost = "pulls/353";
+        await s.tick(3);
+        return { s, nextMinute: 4 };
+      },
+    },
+    {
+      op: "refresh" as const,
+      setup: async () => {
+        const s = fixture();
+        await s.stale();
+        s.control.lost = "merges";
+        await s.tick(2);
+        return { s, nextMinute: 3 };
+      },
+    },
+  ];
+
+  for (const { op, setup } of cases) {
+    const { s, nextMinute } = await setup();
+    expect(s.latest().write?.op).toBe(op);
+    const priorWrites = s.writes.length;
+    let mainAdvanced = false;
+    const reconcileReleaseMainOrder: string[] = [];
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (!method && path === "branches/release/original") {
+        reconcileReleaseMainOrder.push(`${op}:release:start`);
+        await Bun.sleep(10);
+        mainAdvanced = true;
+        reconcileReleaseMainOrder.push(`${op}:release:end`);
+      }
+      if (!method && path === "branches/main") {
+        reconcileReleaseMainOrder.push(`${op}:main:start`);
+        return { commit: { sha: mainAdvanced ? nextMain : main } };
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + nextMinute * minute));
+    expect(reconcileReleaseMainOrder).toEqual([
+      `${op}:release:start`,
+      `${op}:release:end`,
+      `${op}:main:start`,
     ]);
     expect(s.writes.slice(priorWrites)).toEqual([]);
     expect(s.latest()).toMatchObject({

@@ -608,7 +608,7 @@ export class Releases {
       repo = fullName(x.repo);
     if (x.write) {
       if (now < x.write.at + 60000) return;
-      const next = await reconcile(x, api, concurrency);
+      const next = await reconcile(x, api);
       if (!next) return this.stop(x, "write_unconfirmed");
       return this.save(x, next);
     }

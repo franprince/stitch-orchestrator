@@ -1644,42 +1644,10 @@ test("tick shares the concurrency limit across repositories and internal read wa
   expect(overrideTickPeakCalls).toBe(2);
   expect(overrideScheduler.list().map((item) => item.state)).toEqual(["checking", "checking"]);
 
-  // 3. Two repositories in 3-way reconcile waves with concurrency = 3 share the 3-call budget
-  let reconcileActive = 0;
-  let reconcilePeakCalls = 0;
-  const reconcileDb = new Queue().db;
-  const reconcileScheduler = new Releases(
-    reconcileDb,
-    () => async (path) => {
-      reconcileActive++;
-      reconcilePeakCalls = Math.max(reconcilePeakCalls, reconcileActive);
-      try {
-        await Bun.sleep(12);
-        if (path.startsWith("branches/"))
-          return { commit: { sha: path === "branches/main" ? base : dev } };
-        return [];
-      } finally {
-        reconcileActive--;
-      }
-    },
-    3,
-  );
-  for (const r of twoRepos) {
-    reconcileDb.run("INSERT INTO releases VALUES(?,?,?)", [
-      r,
-      "reconcile-cap",
-      JSON.stringify({
-        repo: r,
-        version: "reconcile-cap",
-        state: "creating",
-        start: +date,
-        main: base,
-        dev,
-        write: { op: "ref", at: +date - 120000 },
-      }),
-    ]);
-  }
-  await reconcileScheduler.tick(twoRepos, date);
-  expect(reconcilePeakCalls).toBe(3);
-  expect(reconcileScheduler.list().map((item) => item.state)).toEqual(["creating", "creating"]);
+  // 3. Two repositories in 2-way queued branch waves with concurrency = 3 share the 3-call budget
+  const threeCapTracker = makeQueuedClient();
+  const threeCapScheduler = new Releases(new Queue().db, threeCapTracker.client, 3);
+  await threeCapScheduler.tick(twoRepos, date);
+  expect(threeCapTracker.peakCalls()).toBe(3);
+  expect(threeCapScheduler.list().map((item) => item.state)).toEqual(["checking", "checking"]);
 });
