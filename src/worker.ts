@@ -2110,9 +2110,7 @@ export class Worker {
     if (!state) {
       const source = await inspectSource(api, repo, plan.items[0].pr, plan.items[0].head_sha);
       if (!source.item) return;
-      const fresh = await this.repairPlan(repo, source.item, base_sha, isolatedFrom, {
-        pull: source.pull,
-      });
+      const fresh = await this.repairPlan(repo, source.item, base_sha, isolatedFrom);
       const freshState = fresh ? this.consumeVerifiedScopeRepair(fresh) : undefined;
       if (!fresh?.scopeRepair || !freshState) return;
       state = freshState;

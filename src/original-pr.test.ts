@@ -1621,7 +1621,7 @@ test("scope repair dispatch avoids duplicate GitHub fetches and strips transient
   }
 });
 
-test("direct Worker.launch without a verified scope repair handoff runs full validation and reuses source.pull", async () => {
+test("direct Worker.launch without a verified scope repair handoff runs full validation and re-checks PR state after reading files", async () => {
   const plainPlan = {
     repo,
     base_sha: base,
@@ -1638,7 +1638,7 @@ test("direct Worker.launch without a verified scope repair handoff runs full val
   await w.launch(plainPlan);
   expect(s.calls).toHaveLength(1);
   expect(s.calls[0].scope_finding).toBe("missing validation");
-  expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(1);
+  expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
   expect(s.reads.filter((p) => p.startsWith("pulls/23/files"))).toHaveLength(1);
   expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
   expect(s.reads.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(1);
@@ -1651,7 +1651,7 @@ test("direct Worker.launch without a verified scope repair handoff runs full val
   blocked.reads.length = 0;
   await blocked.boot().launch(plainPlan);
   expect(blocked.calls).toEqual([]);
-  expect(blocked.reads.filter((p) => p === "pulls/23")).toHaveLength(1);
+  expect(blocked.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
 });
 
 test("Worker.launch rejects foreign, forged, and mutated verified scope repair state when changes are requested", async () => {
@@ -1716,7 +1716,7 @@ test("Worker.launch revalidates mutable controls when changes are requested betw
   s.reads.length = 0;
   await w.launch(plan);
   expect(s.calls).toEqual([]);
-  expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(1);
+  expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
   expect(s.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
 });
 
@@ -1761,4 +1761,31 @@ test("scope repair launch checks develop after fetching evidence and aborts if d
   const developIndex = s.reads.lastIndexOf("branches/develop");
   expect(evidenceIndex).toBeGreaterThanOrEqual(0);
   expect(developIndex).toBeGreaterThan(evidenceIndex);
+});
+
+test("direct Worker.launch re-checks PR state after reading files and aborts if auto_merge is enabled during file reads", async () => {
+  const plainPlan = {
+    repo,
+    base_sha: base,
+    items: [{ pr: 23, head_sha: source, branch, paths: ["src/style.css"], lines: 2 }],
+    scopeRepair: {
+      finding: { head: source, evidence: sha("0"), reason: "stale placeholder" },
+      alternative: false,
+    },
+  };
+  const s = await rejectedLoop();
+  let enabledAutoMerge = false;
+  s.config.onRead = (path) => {
+    if (!path.startsWith("pulls/23/files")) return;
+    s.pr.auto_merge = true;
+    enabledAutoMerge = true;
+  };
+  s.reads.length = 0;
+  await s.boot().launch(plainPlan);
+  expect(enabledAutoMerge).toBeTrue();
+  expect(s.calls).toEqual([]);
+  const filesIndex = s.reads.findIndex((p) => p.startsWith("pulls/23/files"));
+  const pullAfterFilesIndex = s.reads.lastIndexOf("pulls/23");
+  expect(filesIndex).toBeGreaterThanOrEqual(0);
+  expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
 });
