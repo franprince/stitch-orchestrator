@@ -15,3 +15,7 @@ A repaired Stitch head may have no saved request on the stale base. The worker m
 An approved private Loop PR can predate managed CI. Require the verified ancestor comparison to show the pinned workflow added on develop, its absence on the reviewed head, an active single workflow, and a complete inventory with no runs or one matching unstarted refusal. Permit only a pinned branch update. A changed workflow, executed job, ambiguous read or stale review cannot authorize it. Require new review and CI after the update.
 
 If Stitch reports a failed task due to Actions billing, allow an approved private managed PR to reach CI without reporting a code defect. A task summary never proves billing. Require the PC to verify the refusal and replacement on the current pair before asking Stitch to finish the task. Keep failed tasks out of merge and batch admission. Never repeat a confirmed or uncertain repair.
+
+## Billing-aware routing for Bookmark Save
+
+Fran requested implementation, merge, deployment and automatic verification. For private Bookmark Save Loop PRs, remember a proven hosted billing refusal for one hour. During that window queue the first check directly on the PC. Return to GitHub automatically for the next check at expiry. Only a new billing refusal can reopen the window. Preserve explicit GitHub-only mode, pauses, independent approval, exact commit and workflow checks, disposable execution and real failure handling. Never use a probe result to approve a different commit.
