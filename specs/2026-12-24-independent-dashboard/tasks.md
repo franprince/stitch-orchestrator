@@ -29,3 +29,5 @@
 - Passed 979 Bun tests, 53 Python tests, Biome and type checking. A production read-only run selected the verified #221 UI digest after #222 changed only non-UI inputs. The live timer must be updated from the reviewed version after merge.
 
 - [x] 8. Check default and custom owner settings, invalid URLs, UI links and PC filtering. Verify both images and the local agent separately after merge.
+
+- [x] Verify immutable assets, private JSON, nonce changes and mismatched UI and worker revisions. The combined tree for #256 and #276 passed 1,123 Bun tests and 56 offline PC CI tests locally. Production rollout remains separate.

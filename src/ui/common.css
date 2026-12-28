@@ -44,6 +44,9 @@ dd {
 [hidden] {
   display: none !important;
 }
+.icon-symbols {
+  position: absolute;
+}
 button,
 input,
 select {

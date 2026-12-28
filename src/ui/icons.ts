@@ -42,7 +42,7 @@ const paths = {
   branch:
     "M6 3v12m0 0a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm12-6a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 0c0 7-9 3-9 9",
 };
-export const symbols = `<svg aria-hidden="true" width="0" height="0" style="position:absolute"><defs>
+export const symbols = `<svg aria-hidden="true" width="0" height="0" class="icon-symbols"><defs>
   ${Object.entries(paths)
     .map(([id, d]) => `<symbol id="i-${id}" viewBox="0 0 24 24"><path d="${d}"/></symbol>`)
     .join("")}

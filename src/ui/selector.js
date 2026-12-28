@@ -8,11 +8,15 @@ function postSelector(body) {
   });
 }
 
-function selectorDetail() {
+function selectorDetail(initialRepo) {
+  const scoped = typeof initialRepo === "string";
+  const backToSettings = () =>
+    healthDetail(scoped ? { tab: "projects", repo: activeRepo } : { tab: "status" });
   const projects = data.selectors;
   const projectSelect = el("select");
   for (const { repo } of projects) projectSelect.add(new Option(repo, repo));
-  if (projects.some((s) => s.repo === $("repo").value)) projectSelect.value = $("repo").value;
+  const repo = scoped ? initialRepo : $("repo").value;
+  if (projects.some((s) => s.repo === repo)) projectSelect.value = repo;
   const section = div("selector-panel");
   const editor = div("selector-editor");
   let activeRepo = projectSelect.value;
@@ -21,15 +25,15 @@ function selectorDetail() {
   let currentConfirm = null;
   const back = button(
     "text-link",
-    "Volver a Estado del servicio",
+    scoped ? "Volver a Configuración" : "Volver a Estado del servicio",
     () => {
       if (isCurrentDirty()) {
         requestDiscardConfirm({ type: "back", origin: back });
         return;
       }
-      healthDetail({ tab: "status" });
+      backToSettings();
     },
-    "← Estado del servicio",
+    scoped ? "← Configuración" : "← Estado del servicio",
   );
   section.append(back, el("label", "", "Proyecto", projectSelect), editor);
   function renderSelector(savedMessage = "") {
@@ -54,7 +58,7 @@ function selectorDetail() {
       },
       onProceed: (next) => {
         if (next.type === "back") {
-          healthDetail({ tab: "status" });
+          backToSettings();
         } else if (next.type !== "close") {
           projectSelect.value = next.repo;
           renderSelector();

@@ -12,3 +12,21 @@
 8. Add `#wait-summary` below `.toolbar` in `src/page.ts` and `renderWaitSummary(groups)` in `src/ui/processing.js` (registered in `biome.json`), styling both slim strips in `src/ui/panel.css` and `src/ui/processing.css` for desktop and narrow viewports. Update in-app help, `README.md`, and `src/dashboard.test.ts` to cover Resumen/empty-hash visibility, paused and empty states, `#releases` continuity, and Dokploy card placement.
 
 Keep SQL in BatchStore, use shared schema predicates and let PlanningNotes own note keys. Derive the page contract from Dashboard.snapshot and compare script reads with a fixture.
+
+9. For criteria 10–11, separate local Git limits in `src/conflict-merge.ts` from test equivalence. Verify tree sizes and bounded blob reads, retain clean merges, trim surrounding context only when needed, and bound replacements and final files. Exercise both PR shapes and rejection paths in `src/conflict-merge.test.ts`. Update the operator guide and dashboard help.
+
+10. For 12–14 extend ReviewControls and the dashboard snapshot and mutation. Filter PR pickup in pc-queue. Add a project form and scoped shortcuts to the existing accessible service dialog. Verify real preview saves and stale revisions, small viewports and legacy data.
+
+11. For criterion 15, extend the project menu with an explicit all-project choice and an independent reviewer-only action. Compare the listed targets against current Loop membership and routine availability. Test stale forms, persistence, isolation and preview interactions. Check the PR, merge to develop, verify both images and release worker before UI.
+
+## Loop providers by role
+
+Extend project policy validation, snapshot and editor with backward compatible fields. Test mixed updates, stale revisions, the bulk editor and project detail.
+
+## Recovery from stalled reviews
+
+Reuse the protected recovery route and the worker queue, serializing with pollers. Add a confirmation in the batch footer, show the potential subscription cost and keep unrelated recovery guards. Provide a separate Loop verification action and display the current stage.
+
+## Loops URL filter persistence
+
+12. For criteria 16–17, add `serializeUrl(next)` and `hydrateUrl(urlParams)` to `createLoopPanel()` in `src/ui/loops.js`, track `tabExplicit` (preserving explicit `pending` and post-start `active` selections while omitting automatic tab fallback), declare `syncUrl` in `biome.json`, and delegate `#loops` serialization/hydration in `src/ui/panel.js`. Invoke `syncUrl()` inside `display()` after stale-loop validation and page clamping. Cover serialization, hydration, invalid/cross-tab cleanup, stale-loop fallback, page clamping, explicit `tab=pending`, and repo/section clearing in `src/dashboard.test.ts`, and update `README.md`, `src/page.ts` help copy, and Chōwa records.

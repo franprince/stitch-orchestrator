@@ -38,7 +38,7 @@ type Pull = Row & {
     | "routine"
     | "running"
     | "stitch"
-    | { reason: string };
+    | { reason: string; progress?: boolean };
   loopPR?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
@@ -54,6 +54,7 @@ type Context = {
   stopped: string[];
   publishing: string[];
   worker: Worker;
+  policies?: ReturnType<Worker["controls"]["read"]>["projects"];
   hasNewerBatch?: NewerBatchLookup;
 };
 
@@ -157,6 +158,9 @@ function reviewLimit(repo: string, quota: Context["quota"]) {
   if (!quota.order.includes(repo)) return "El cupo restante está reservado para otros proyectos.";
 }
 
+const githubOnly =
+  "CI pendiente en GitHub. El respaldo en la PC está desactivado para los PRs de este proyecto.";
+
 const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
 
 // Classify a snapshot without making GitHub calls or changing dispatch decisions.
@@ -168,6 +172,7 @@ export function processingFor({
   stopped,
   publishing,
   worker,
+  policies,
   hasNewerBatch,
 }: Context) {
   const byId = new Map(history.map((b) => [b.id, b]));
@@ -187,7 +192,9 @@ export function processingFor({
       const pc = !stop && !active ? worker.projectCIWait(repo, batches, hasNewerBatch) : undefined;
       const pcReason =
         pc &&
-        `Espera el CI en la PC del PR #${pc.pr} hasta las ${localTime.format(pc.until)} ART como máximo.`;
+        (policies?.[repo]?.ci === "github"
+          ? githubOnly
+          : `Espera el CI en la PC del PR #${pc.pr} hasta las ${localTime.format(pc.until)} ART como máximo.`);
       return [
         repo,
         {
@@ -217,16 +224,18 @@ export function processingFor({
             : { reason: "Cupo de modelos por API en cero. Revisá los límites del worker." }),
         }
       : undefined;
-  function reviewProgress(pending: Pull["pendingReview"]): Processing | undefined {
-    if (typeof pending === "object") return blocked(pending.reason);
+  function reviewProgress(pending: Pull["pendingReview"], repo: string): Processing | undefined {
+    if (typeof pending === "object")
+      return pending.progress
+        ? { status: "active", reason: pending.reason }
+        : blocked(pending.reason);
     if (pending === "api") return exhausted;
     if (pending === "stitch")
       return {
         status: "active",
         reason: "Stitch está trabajando en la tarea del PR. Se verificará el próximo commit.",
       };
-    if (pending === "codex-queued")
-      return eligible("Cupo de Claude agotado. En cola para Codex en la PC.");
+    if (pending === "codex-queued") return eligible("En cola para Codex en la PC.");
     if (pending === "codex-running")
       return {
         status: "active",
@@ -236,7 +245,12 @@ export function processingFor({
       return blocked("Revisión de Codex sin confirmar. No se repetirá.");
     if (pending === "running")
       return { status: "active", reason: "Esperando el resultado de la rutina de Claude." };
-    if (pending === "routine") return eligible("En cola de revisión con la rutina de Claude.");
+    if (pending === "routine")
+      return eligible(
+        policies?.[repo]?.reviewer === "codex"
+          ? "En cola de revisión con Codex en la PC."
+          : "En cola de revisión con la rutina de Claude.",
+      );
   }
   function processing(row: Pull): Processing | undefined {
     if (row.integrated) return;
@@ -276,7 +290,7 @@ export function processingFor({
         return { status: "active", reason: row.loopBlock, until: row.loopRetryAt };
       return blocked(row.loopBlock);
     }
-    const reviewWait = reviewProgress(row.pendingReview);
+    const reviewWait = reviewProgress(row.pendingReview, row.repo);
     if (repo === ownRepo && row.loopPR) {
       if (row.reviewAction?.status === "unknown")
         return blocked("Pedido a Codex sin confirmar. No se repetirá.");
@@ -332,6 +346,7 @@ export function processingFor({
     const { stop, limit, active, pc, pcReason } = project;
     if (batch && waitingOnPC(batch)) {
       if (stop) return blocked(stop);
+      if (policies?.[row.repo]?.ci === "github") return blocked(githubOnly);
       const deadline = pc?.batchId === batch.id ? pc.until : undefined;
       return {
         status: "active",
@@ -470,6 +485,8 @@ export function processingFor({
           reason: stop || limit,
           batchId: active?.id,
         };
+      if (pc && policies?.[repo]?.ci === "github")
+        return { ...base, status: "blocked", batchId: pc.batchId, reason: githubOnly };
       if (pc)
         return {
           ...base,

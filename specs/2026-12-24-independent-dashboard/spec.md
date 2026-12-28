@@ -23,3 +23,5 @@ The two-service plan was approved before this implementation request. The PR cov
 8. Keep the most recent dashboard-only merge eligible across later unrelated merges only when the UI inputs still match develop. Never select an image from a mixed merge or replay an already handled rollout.
 
 9. Use the configured personal GitHub owner for worker reads, links and PC membership. Reject profile URLs and foreign projects. Use the same validated HTTPS origin for dashboard requests and OAuth. Preserve default behavior, deployment identities and the pinned Asaichi production check.
+
+10. Version CSS and classic JavaScript at startup by content. Keep the snapshot and nonce in private, uncached HTML. Serve immutable assets independently through the existing UI and worker routes even when their revisions differ.

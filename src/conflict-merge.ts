@@ -5,7 +5,7 @@ import { inspectConcurrency } from "./batch-limits";
 import { changesRequested, reviewable, sourceScope, writablePR } from "./candidate";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { Conflict, ConflictModels, Family } from "./conflict-model";
-import { blobHash, blobLimit, readBlob } from "./equivalence";
+import { blobHash, readBlob } from "./equivalence";
 import type { API } from "./github";
 import { publishCorrection } from "./original-pr";
 import { oid } from "./review-patch";
@@ -34,7 +34,12 @@ export type Proposal = {
 
 export class ConflictError extends Error {}
 const stale = "Cambió el PR o develop, o GitHub ya no confirma el conflicto. Actualizá el panel.";
-const maxContextBytes = 300000;
+// Local three-way merges need whole files. The model receives only conflict blocks and nearby lines.
+const MiB = 1024 * 1024;
+const maxFileBytes = 2 * MiB;
+const maxInputBytes = 12 * MiB;
+const maxContextBytes = 300_000;
+const maxReplacementBytes = 128 * 1024;
 const invalid = "El modelo no devolvió una solución completa y válida. No se modificó el PR.";
 const markers = /^(?:<{7}|>{7}|\|{7}|={7})(?:\s|$)/m;
 
@@ -87,6 +92,44 @@ async function tree(api: API, ref: string) {
 
 function same(a?: Entry, b?: Entry) {
   return a?.mode === b?.mode && a?.sha === b?.sha;
+}
+
+function checkFileSize(path: string, size: number) {
+  if (!Number.isSafeInteger(size) || size < 0)
+    throw new ConflictError(`No se pudo verificar el tamaño de ${path}.`);
+  if (size > maxFileBytes)
+    throw new ConflictError(
+      `${path} supera el límite local de ${maxFileBytes / MiB} MiB. Revisá el archivo manualmente.`,
+    );
+}
+
+async function readVersion(api: API, entry: Entry) {
+  const text = await readBlob(api, entry.sha, entry.size);
+  if (text === undefined || Buffer.byteLength(text) !== entry.size)
+    throw new ConflictError(
+      `No se pudo verificar el contenido de ${entry.path} como texto UTF-8. Revisá el archivo en GitHub.`,
+    );
+  return text;
+}
+
+// Shorten optional context by whole lines. Never clip a conflict or the Git output.
+function fitContext(blocks: Conflict[]) {
+  for (const lines of [6, 3, 1, 0]) {
+    if (Buffer.byteLength(JSON.stringify(blocks)) <= maxContextBytes) return;
+    for (const block of blocks) {
+      block.before = lines
+        ? block.before
+            .split("\n")
+            .slice(-lines - 1)
+            .join("\n")
+        : "";
+      block.after = block.after.split("\n", lines).join("\n");
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(blocks)) > maxContextBytes)
+    throw new ConflictError(
+      `Los bloques en conflicto superan el límite de ${maxContextBytes} bytes. Resolvelos manualmente.`,
+    );
 }
 
 // Git returns the conflict count as the exit status (capped at 127).
@@ -186,7 +229,8 @@ export async function prepareConflict(
   const changes: Change[] = [];
   const blocks: Conflict[] = [];
   const pending: { path: string; parts: string[]; start: number }[] = [];
-  const conflicting: { path: string; a?: Entry; b: Entry; c: Entry }[] = [];
+  const overlapping: { path: string; a?: Entry; b: Entry; c: Entry }[] = [];
+  let inputBytes = 0;
   for (const path of changed) {
     const a = original.entries.get(path),
       b = head.entries.get(path),
@@ -207,26 +251,31 @@ export async function prepareConflict(
       throw new ConflictError(
         `${path} se eliminó en ${b ? "develop" : "el PR"} y se modificó en la otra rama. Decidí manualmente si conservarlo.`,
       );
-    if ([a, b, c].some((e) => e && e.size > blobLimit))
+    for (const entry of [a, b, c]) {
+      if (!entry) continue;
+      checkFileSize(path, entry.size);
+      inputBytes += entry.size;
+    }
+    if (inputBytes > maxInputBytes)
       throw new ConflictError(
-        `${path} supera el límite de ${blobLimit / 1024} KiB. Resolvé el conflicto manualmente.`,
+        `Las versiones que Git necesita combinar superan el límite total de ${maxInputBytes / MiB} MiB. Resolvé el PR manualmente.`,
       );
-    conflicting.push({ path, a, b, c });
+    overlapping.push({ path, a, b, c });
   }
   // Each file requires up to three blobs. Share the cap across files.
   const limitRead = createLimiter(inspectConcurrency);
   const merged = await mapWithConcurrency(
-    conflicting,
+    overlapping,
     inspectConcurrency,
     async ({ path, a, b, c }) => {
-      const texts = await Promise.all(
-        [b, a, c].map((e) => (e ? limitRead(() => readBlob(api, e.sha)) : "")),
+      const [pr, ancestor, develop] = await Promise.all(
+        [b, a, c].map((e) => (e ? limitRead(() => readVersion(api, e)) : "")),
       );
-      if (!texts.every((s): s is string => s !== undefined))
-        throw new ConflictError(
-          `No se pudo verificar el contenido de ${path} como texto UTF-8. Revisá el archivo en GitHub.`,
-        );
-      const parts = await mergeFile(path, texts[0], texts[1], texts[2]);
+      const parts = await mergeFile(path, pr, ancestor, develop);
+      // Every fourth part is fixed, even if the model deletes all conflicting lines.
+      let fixedBytes = 0;
+      for (let i = 0; i < parts.length; i += 4) fixedBytes += Buffer.byteLength(parts[i]);
+      checkFileSize(path, fixedBytes);
       return { path, parts };
     },
   );
@@ -240,7 +289,7 @@ export async function prepareConflict(
         pr: parts[i + 1],
         ancestor: parts[i + 2],
         develop: parts[i + 3],
-        after: parts[i + 4].split("\n").slice(0, 12).join("\n"),
+        after: parts[i + 4].split("\n", 12).join("\n"),
       });
     }
   }
@@ -248,10 +297,7 @@ export async function prepareConflict(
     throw new ConflictError(
       `Git no encontró bloques de texto en conflicto con develop (${base.slice(0, 7)}). Actualizá el panel y revisá el PR en GitHub.`,
     );
-  if (Buffer.byteLength(JSON.stringify(blocks)) > maxContextBytes)
-    throw new ConflictError(
-      `Los conflictos y su contexto superan el límite de ${maxContextBytes} bytes. Resolvelos manualmente.`,
-    );
+  fitContext(blocks);
   const revision = { branch: pr.head.ref, base, reportedBase };
   await current(api, target, revision);
   const { model, texts } = await models.resolve(repo, family, blocks, authorized).catch(() => {
@@ -275,10 +321,15 @@ export async function prepareConflict(
   });
   for (const { path, parts, start } of pending) {
     let content = parts[0];
-    for (let i = 4; i < parts.length; i += 4)
-      content += resolved[start + i / 4 - 1].text + parts[i];
-    if (markers.test(content) || Buffer.byteLength(content) > blobLimit)
-      throw new ConflictError(invalid);
+    let replacementBytes = 0;
+    for (let i = 4; i < parts.length; i += 4) {
+      const text = resolved[start + i / 4 - 1].text;
+      replacementBytes += Buffer.byteLength(text);
+      if (replacementBytes > maxReplacementBytes) throw new ConflictError(invalid);
+      content += text + parts[i];
+    }
+    checkFileSize(path, Buffer.byteLength(content));
+    if (markers.test(content)) throw new ConflictError(invalid);
     if (blobHash(Buffer.from(content)) !== develop.entries.get(path)?.sha)
       changes.push({ path, mode: "100644", type: "blob", content });
   }

@@ -4,6 +4,7 @@ import { inspectConcurrency } from "./batch-limits";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
+import type { LoopBudget } from "./loop-budget";
 import { ModelHTTPError } from "./openai-responses";
 import { decision, type PrimaryReview, prepareReview } from "./primary-review";
 import { fullName } from "./queue";
@@ -37,6 +38,8 @@ export type CloudBatch = Batch & {
   primaryReviews: PrimaryReview[];
 };
 type Context = {
+  budget: LoopBudget;
+  deferRoutine: (until: number) => void;
   api: API;
   request: typeof fetch;
   env: Settings;
@@ -91,7 +94,7 @@ async function fire(ctx: Context, b: CloudBatch, job: Job, validation: boolean):
       : {}),
   });
   const started = Date.now();
-  const session = await fireRoutine(config.id, config.token, text, ctx.request);
+  const session = await fireRoutine(ctx.budget, config.id, config.token, text, ctx.request);
   if (!session) throw Error("Sesión de revisión inválida");
   return { id, session, started };
 }
@@ -154,6 +157,7 @@ async function send(
   ctx: Context,
   b: CloudBatch,
   item: Batch["items"][number],
+  job: Job,
   fn: () => Promise<void>,
 ) {
   await ctx.beforeSend(item);
@@ -163,7 +167,11 @@ async function send(
     await fn();
   } catch (error) {
     if (!isRejected(error)) throw error;
-    // No session was created. The job stays pending for the next cycle.
+    // Only defer this job. Other jobs may still have results to collect.
+    if (error.retryAt) {
+      job.retryAt = error.retryAt;
+      ctx.deferRoutine(error.retryAt);
+    }
     console.warn("Review dispatch rejected", b.repo, b.id, error.message);
   }
   b.cloud.phase = "review";
@@ -210,7 +218,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
       if (job.feedback.verdict === "pending") return;
       if (job.feedback.verdict === undefined) {
         if (job.commentId || !job.requestCodex) return;
-        await send(ctx, b, item, async () => {
+        await send(ctx, b, item, job, async () => {
           job.commentId = await requestCodex(ctx.api, job);
         });
         return;
@@ -236,7 +244,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
           throw Error("Cambió la propuesta de Astra");
         job.primary = b.astra.proposal;
       } else {
-        await send(ctx, b, item, async () => {
+        await send(ctx, b, item, job, async () => {
           try {
             job.primary = await reviewAstra(ctx.request, keyValue, plan.evidence, item.paths);
             delete job.retryAt;
@@ -251,7 +259,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
       }
     } else {
       if (!job.task) {
-        await send(ctx, b, item, async () => {
+        await send(ctx, b, item, job, async () => {
           job.task = await fire(ctx, b, job, false);
         });
         return;
@@ -291,7 +299,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
   let validation: PrimaryReview["validation"];
   if (primary.verdict === "block" || feedback.verdict === "block" || validateComment) {
     if (!job.validating) {
-      await send(ctx, b, item, async () => {
+      await send(ctx, b, item, job, async () => {
         job.validating = await fire(ctx, b, job, true);
       });
       return;

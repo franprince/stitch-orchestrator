@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import { baseChangedDuringCI } from "./auto-recovery";
 import { inspectConcurrency, maxBatchSize } from "./batch-limits";
 import { reviewsUnchanged } from "./cloud-review";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
 import { fullName, Queue, type Repo } from "./queue";
 
@@ -9,6 +11,8 @@ import { type Batch, Worker } from "./worker";
 const repo: Repo = "spoty-stats";
 const workerInternal = {
   inputs: "inputs",
+  inspectIndividualCandidate: "inspectIndividualCandidate",
+  nextPlan: "nextPlan",
   useOriginal: "useOriginal",
   verifyCorrections: "verifyCorrections",
 } as const;
@@ -697,5 +701,628 @@ test("reviewsUnchanged() and Worker.verifyCorrections() execute with bounded con
     const { maxInFlight } = tracker.metrics();
     expect(maxInFlight).toBeGreaterThan(1);
     expect(maxInFlight).toBeLessThanOrEqual(inspectConcurrency);
+  }
+});
+
+function makeTimedWaveAPI(
+  delayMs: number,
+  handler: (path: string, method?: string, body?: unknown) => unknown,
+) {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let calls = 0;
+  let waves = 0;
+  const log: { path: string; method: string }[] = [];
+  const pendingResolvers: (() => void)[] = [];
+  let flushScheduled = false;
+
+  const waitWave = () =>
+    new Promise<void>((resolve) => {
+      pendingResolvers.push(resolve);
+      if (!flushScheduled) {
+        flushScheduled = true;
+        setTimeout(() => {
+          flushScheduled = false;
+          waves++;
+          const batch = pendingResolvers.splice(0);
+          for (const r of batch) r();
+        }, delayMs);
+      }
+    });
+
+  const api: API = async (path, method = "GET", body) => {
+    calls++;
+    log.push({ path, method });
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    try {
+      await waitWave();
+      return await handler(path, method, body);
+    } finally {
+      inFlight--;
+    }
+  };
+
+  return {
+    api,
+    metrics: () => ({ calls, waves, maxInFlight, log }),
+  };
+}
+
+function makePlannablePull(
+  pr: number,
+  headSha: string,
+  createdAt: string,
+  overrides: Record<string, any> = {},
+) {
+  return makePull(pr, headSha, {
+    created_at: createdAt,
+    changed_files: 1,
+    additions: 10,
+    deletions: 2,
+    ...overrides,
+  });
+}
+
+test("15-candidate nextPlan and fillPlan finish within 14 waves and 80ms at 5ms RTT with zero duplicate pulls/{num} fetches", async () => {
+  const items = makeItems(maxBatchSize);
+  const pulls = items.map((item, idx) =>
+    makePlannablePull(item.pr, item.head_sha, new Date(Date.UTC(2026, 0, 1, 0, idx)).toISOString()),
+  );
+
+  const buildApi = () =>
+    makeTimedWaveAPI(5, (path) => {
+      if (path.startsWith("pulls?state=open")) return pulls;
+      if (path === "branches/develop") return { commit: { sha: baseSha } };
+      if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+      const filesMatch = path.match(/^pulls\/(\d+)\/files\?/);
+      if (filesMatch) {
+        const pr = Number(filesMatch[1]);
+        const item = items.find((i) => i.pr === pr)!;
+        return [{ filename: item.paths[0], status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+      }
+      if (path.includes("/reviews?")) return [];
+      const pullMatch = path.match(/^pulls\/(\d+)$/);
+      if (pullMatch) {
+        const pr = Number(pullMatch[1]);
+        return pulls.find((p) => p.number === pr)!;
+      }
+      throw Error(`Unexpected path: ${path}`);
+    });
+
+  // 1. 15 manual priority candidates in nextPlan()
+  {
+    const tracker = buildApi();
+    const q = new Queue(":memory:");
+    const worker = new ApprovedWorker(q, () => tracker.api);
+    worker.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(worker.controls.read().revision),
+        limit: "15",
+        batchSize: String(maxBatchSize),
+      }),
+      [repo],
+    );
+    for (const item of items) {
+      worker.requests.enqueue({ repo, num: item.pr, sha: item.head_sha });
+    }
+
+    const t0 = performance.now();
+    const plan = await worker[workerInternal.nextPlan](repo);
+    const elapsedMs = performance.now() - t0;
+
+    expect(plan?.items.map((i) => i.pr)).toEqual(items.map((i) => i.pr));
+    const { waves, maxInFlight, log } = tracker.metrics();
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(inspectConcurrency);
+    expect(waves).toBeLessThanOrEqual(14);
+    expect(waves * 5).toBeLessThan(80);
+    expect(elapsedMs).toBeLessThan(250);
+    for (const item of items) {
+      const pullFetches = log.filter((c) => c.method === "GET" && c.path === `pulls/${item.pr}`);
+      expect(pullFetches).toHaveLength(1);
+    }
+  }
+
+  // 2. 15 queued candidates in plan()/fillPlan()
+  {
+    const tracker = buildApi();
+    const q = new Queue(":memory:");
+    const worker = new ApprovedWorker(q, () => tracker.api);
+    worker.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(worker.controls.read().revision),
+        limit: "15",
+        batchSize: String(maxBatchSize),
+      }),
+      [repo],
+    );
+
+    const t0 = performance.now();
+    const plan = await worker.plan(repo);
+    const elapsedMs = performance.now() - t0;
+
+    expect(plan?.items.map((i) => i.pr)).toEqual(items.map((i) => i.pr));
+    const { waves, maxInFlight, log } = tracker.metrics();
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(inspectConcurrency);
+    expect(waves).toBeLessThanOrEqual(14);
+    expect(waves * 5).toBeLessThan(80);
+    expect(elapsedMs).toBeLessThan(250);
+    for (const item of items) {
+      const pullFetches = log.filter((c) => c.method === "GET" && c.path === `pulls/${item.pr}`);
+      expect(pullFetches).toHaveLength(1);
+    }
+  }
+});
+
+test("single-candidate nextPlan stops dispatching remaining candidates once higher-priority winner is confirmed", async () => {
+  const items = makeItems(maxBatchSize);
+  const pulls = items.map((item, idx) =>
+    makePlannablePull(
+      item.pr,
+      item.head_sha,
+      new Date(Date.UTC(2026, 0, 1, 0, idx)).toISOString(),
+      // Mark PR #101 (index 1) with auto_merge so if it were committed out of order it would be rejected.
+      idx === 1 ? { auto_merge: { enabled_by: { login: "owner" } } } : {},
+    ),
+  );
+  const fetchedPulls: number[] = [];
+
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return pulls;
+    if (path === "branches/develop") return { commit: { sha: baseSha } };
+    if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+    if (path.includes("/reviews?")) return [];
+    const filesMatch = path.match(/^pulls\/(\d+)\/files\?/);
+    if (filesMatch) {
+      const pr = Number(filesMatch[1]);
+      const item = items.find((i) => i.pr === pr)!;
+      return [{ filename: item.paths[0], status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+    }
+    const pullMatch = path.match(/^pulls\/(\d+)$/);
+    if (pullMatch) {
+      const pr = Number(pullMatch[1]);
+      fetchedPulls.push(pr);
+      // Let candidate 1 resolve faster than candidate 0 to verify deferred side effects.
+      await Bun.sleep(pr === items[1].pr ? 1 : 8);
+      return pulls.find((p) => p.number === pr)!;
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+
+  const q = new Queue(":memory:");
+  const worker = new ApprovedWorker(q, () => api);
+  worker.controls.change(
+    new URLSearchParams({
+      action: "save",
+      revision: String(worker.controls.read().revision),
+      limit: "6",
+      batchSize: "1",
+    }),
+    [repo],
+  );
+  for (const item of items) {
+    worker.requests.enqueue({ repo, num: item.pr, sha: item.head_sha });
+  }
+
+  const plan = await worker[workerInternal.nextPlan](repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([items[0].pr]);
+  // Candidates beyond the initial concurrency window must never be dispatched.
+  expect(fetchedPulls.length).toBeLessThanOrEqual(inspectConcurrency);
+  expect(fetchedPulls.some((pr) => pr >= items[inspectConcurrency].pr)).toBeFalse();
+  // Candidate 1 must NOT have been rejected in SQLite since candidate 0 won ahead of it.
+  expect(worker.requests.pending(repo).some((r) => r.num === items[1].pr)).toBeTrue();
+});
+
+test("nextPlan + priority fillPlan reuses pulls/{num} cache with at most one fetch per (repo, pr, sha) and deterministic out-of-order selection", async () => {
+  const items = makeItems(8);
+  // Assign creation times so FIFO order is items[2], items[3], items[4], items[5], items[6], items[7]
+  // while items[0] and items[1] are manual priority requests.
+  const pulls = items.map((item, idx) =>
+    makePlannablePull(item.pr, item.head_sha, new Date(Date.UTC(2026, 0, 1, 0, idx)).toISOString()),
+  );
+  const pullFetchCounts = new Map<number, number>();
+
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return pulls;
+    if (path === "branches/develop") return { commit: { sha: baseSha } };
+    if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+    if (path.includes("/reviews?")) return [];
+    const filesMatch = path.match(/^pulls\/(\d+)\/files\?/);
+    if (filesMatch) {
+      const pr = Number(filesMatch[1]);
+      const item = items.find((i) => i.pr === pr)!;
+      // Inverted delays so higher PR numbers complete much faster than lower PR numbers.
+      const idx = items.findIndex((i) => i.pr === pr);
+      await Bun.sleep((items.length - idx) * 4);
+      return [{ filename: item.paths[0], status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+    }
+    const pullMatch = path.match(/^pulls\/(\d+)$/);
+    if (pullMatch) {
+      const pr = Number(pullMatch[1]);
+      pullFetchCounts.set(pr, (pullFetchCounts.get(pr) ?? 0) + 1);
+      const idx = items.findIndex((i) => i.pr === pr);
+      await Bun.sleep((items.length - idx) * 3);
+      return pulls.find((p) => p.number === pr)!;
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+
+  const q = new Queue(":memory:");
+  const worker = new ApprovedWorker(q, () => api);
+  worker.controls.change(
+    new URLSearchParams({
+      action: "save",
+      revision: String(worker.controls.read().revision),
+      limit: "6",
+      batchSize: "6",
+    }),
+    [repo],
+  );
+  // Queue items[1] first, then items[0] so manual priority order is [items[1], items[0]]
+  // followed by FIFO queued candidates [items[2], items[3], items[4], items[5]].
+  worker.requests.enqueue({ repo, num: items[1].pr, sha: items[1].head_sha });
+  worker.requests.enqueue({ repo, num: items[0].pr, sha: items[0].head_sha });
+
+  const plan = await worker[workerInternal.nextPlan](repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([
+    items[1].pr,
+    items[0].pr,
+    items[2].pr,
+    items[3].pr,
+    items[4].pr,
+    items[5].pr,
+  ]);
+  for (const [pr, count] of pullFetchCounts) {
+    expect(count, `PR #${pr} fetched ${count} times`).toBe(1);
+  }
+});
+
+test("re-reads pulls/{num} once when mergeable is null in individual inspection and priority fillPlan, and fetches once when defined", async () => {
+  const items = makeItems(3);
+
+  const runScenario = async (mode: "individual" | "individual-first" | "priority-fill") => {
+    const pulls = items.map((item, idx) =>
+      makePlannablePull(
+        item.pr,
+        item.head_sha,
+        new Date(Date.UTC(2026, 0, 1, 0, idx)).toISOString(),
+      ),
+    );
+    const conflictPr = mode === "individual-first" ? items[0].pr : items[1].pr;
+    const pullFetchCounts = new Map<number, number>();
+
+    const api: API = async (path) => {
+      if (path.startsWith("pulls?state=open")) return pulls;
+      if (path === "branches/develop") return { commit: { sha: baseSha } };
+      if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+      if (path.includes("/reviews?")) return [];
+      const filesMatch = path.match(/^pulls\/(\d+)\/files\?/);
+      if (filesMatch) {
+        const pr = Number(filesMatch[1]);
+        const item = items.find((i) => i.pr === pr)!;
+        return [{ filename: item.paths[0], status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+      }
+      const pullMatch = path.match(/^pulls\/(\d+)$/);
+      if (pullMatch) {
+        const pr = Number(pullMatch[1]);
+        const count = (pullFetchCounts.get(pr) ?? 0) + 1;
+        pullFetchCounts.set(pr, count);
+        const base = pulls.find((p) => p.number === pr)!;
+        if (pr === conflictPr) {
+          return count === 1
+            ? { ...base, mergeable: null, mergeable_state: "unknown" }
+            : { ...base, mergeable: false, mergeable_state: "dirty" };
+        }
+        return base;
+      }
+      throw Error(`Unexpected path: ${path}`);
+    };
+
+    const q = new Queue(":memory:");
+    const worker = new ApprovedWorker(q, () => api);
+    worker.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(worker.controls.read().revision),
+        limit: "6",
+        batchSize: "6",
+      }),
+      [repo],
+    );
+
+    if (mode === "priority-fill") {
+      worker.requests.enqueue({ repo, num: items[0].pr, sha: items[0].head_sha });
+    } else {
+      for (const item of items) {
+        worker.requests.enqueue({ repo, num: item.pr, sha: item.head_sha });
+      }
+    }
+
+    const plan = await worker[workerInternal.nextPlan](repo);
+    return { plan, pullFetchCounts };
+  };
+
+  // 1. Individual inspection: second manual PR returns mergeable=null then dirty -> not grouped
+  {
+    const { plan, pullFetchCounts } = await runScenario("individual");
+    expect(plan?.items.map((i) => i.pr)).toEqual([items[0].pr, items[2].pr]);
+    expect(pullFetchCounts.get(items[0].pr)).toBe(1);
+    expect(pullFetchCounts.get(items[1].pr)).toBe(2);
+    expect(pullFetchCounts.get(items[2].pr)).toBe(1);
+  }
+
+  // 2. Individual inspection: first manual PR returns mergeable=null then dirty -> standalone conflict, not grouped
+  {
+    const { plan, pullFetchCounts } = await runScenario("individual-first");
+    expect(plan?.items.map((i) => i.pr)).toEqual([items[0].pr]);
+    expect(plan?.items[0]?.conflict).toBeTrue();
+    expect(pullFetchCounts.get(items[0].pr)).toBe(2);
+  }
+
+  // 3. Priority fillPlan: queued sibling returns mergeable=null then dirty -> not grouped
+  {
+    const { plan, pullFetchCounts } = await runScenario("priority-fill");
+    expect(plan?.items.map((i) => i.pr)).toEqual([items[0].pr, items[2].pr]);
+    expect(pullFetchCounts.get(items[0].pr)).toBe(1);
+    expect(pullFetchCounts.get(items[1].pr)).toBe(2);
+    expect(pullFetchCounts.get(items[2].pr)).toBe(1);
+  }
+});
+
+test("fillPlan runs scope checks in queue order and never starts one beyond a full batch", async () => {
+  const pulls = makeItems(2).map((item, i) =>
+    makePlannablePull(item.pr, item.head_sha, new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString()),
+  );
+  const inspected: number[] = [];
+  const checked: number[] = [];
+  class TrackingWorker extends Worker {
+    protected override scope(_api: API, _repo: Repo, item: { pr: number }) {
+      checked.push(item.pr);
+      return "allow" as const;
+    }
+  }
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return pulls;
+    if (path === "branches/develop") return { commit: { sha: baseSha } };
+    if (path.startsWith("actions/runs?")) return { total_count: 0, workflow_runs: [] };
+    const pull = pulls.find((p) => path === "pulls/" + p.number);
+    if (pull) return pull;
+    if (path.includes("/files?")) {
+      const pr = Number(path.split("/")[1]);
+      inspected.push(pr);
+      if (pr === pulls[0].number) await Bun.sleep(10);
+      return [
+        { filename: "src/file-" + pr + ".ts", status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" },
+      ];
+    }
+    throw Error("Unexpected path " + path);
+  };
+  const worker = new TrackingWorker(new Queue(":memory:"), () => api);
+  worker.controls.change(
+    new URLSearchParams({
+      action: "save",
+      revision: String(worker.controls.read().revision),
+      limit: "15",
+      batchSize: "1",
+    }),
+    [repo],
+  );
+  const plan = await worker.plan(repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([pulls[0].number]);
+  expect(inspected).toHaveLength(2);
+  expect(checked).toEqual([pulls[0].number]);
+});
+
+test("inspectIndividualCandidate short-circuits pullReject before getBase and sourceCI, merges !parent/manual preflight, and defers sourceCI on recovery", async () => {
+  const pr = 201;
+  const headSha = sha("1");
+  const oldBaseSha = sha("a");
+  const newBaseSha = sha("b");
+
+  const makeCtx = (
+    pullOverrides: Record<string, unknown>,
+    opts: {
+      changesRequested?: boolean;
+      onBase?: () => void;
+      onRuns?: () => void;
+    } = {},
+  ) => {
+    const pull = {
+      ...makePlannablePull(pr, headSha, "2026-01-01T00:00:00Z", pullOverrides),
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    let baseCalls = 0;
+    let runsCalls = 0;
+    const events: string[] = [];
+    const api: API = async (path) => {
+      if (path === `pulls/${pr}`) return pull;
+      if (path.startsWith(`pulls/${pr}/files?`)) {
+        return [{ filename: "src/a.ts", status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+      }
+      if (path.startsWith(`pulls/${pr}/reviews?`)) {
+        events.push("reviews");
+        return opts.changesRequested
+          ? [{ state: "CHANGES_REQUESTED", author_association: "OWNER", user: { id: 1 } }]
+          : [];
+      }
+      if (path.startsWith("actions/runs?")) {
+        runsCalls++;
+        events.push("sourceCI");
+        opts.onRuns?.();
+        return { total_count: 0, workflow_runs: [] };
+      }
+      throw Error(`Unexpected path: ${path}`);
+    };
+    const open = {
+      rows: [pull],
+      hasIntegrating: () => false,
+      integrating: () => false,
+    };
+    const ctx = {
+      api,
+      pullCache: new Map(),
+      getBase: async () => {
+        baseCalls++;
+        events.push("getBase");
+        opts.onBase?.();
+        return newBaseSha;
+      },
+      checkPriorReady: async () => true,
+    };
+    return {
+      open,
+      ctx,
+      counts: () => ({ baseCalls, runsCalls, events }),
+    };
+  };
+
+  const request = { repo, num: pr, sha: headSha, manual: true, created: Date.now() };
+
+  // 1. pullReject short-circuits before getBase() and sourceCI()
+  {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const { open, ctx, counts } = makeCtx({ auto_merge: { enabled_by: { login: "owner" } } });
+    const res = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      undefined,
+      true,
+      open,
+      ctx,
+    );
+    expect(res).toEqual({
+      kind: "reject",
+      reason: "GitHub tiene activado el auto-merge del PR.",
+    });
+    expect(counts().baseCalls).toBe(0);
+    expect(counts().runsCalls).toBe(0);
+  }
+  {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const { open, ctx, counts } = makeCtx(
+      { auto_merge: { enabled_by: { login: "owner" } } },
+      { changesRequested: true },
+    );
+    const res = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      undefined,
+      true,
+      open,
+      ctx,
+    );
+    expect(res).toEqual({
+      kind: "reject",
+      reason: "GitHub registra cambios solicitados.",
+    });
+    expect(counts().baseCalls).toBe(0);
+    expect(counts().runsCalls).toBe(0);
+  }
+
+  // 2. Merged !parent and manual (!needsBaseForPC) branches run preflight and reject on CHANGES_REQUESTED
+  const nonPcParent: Batch = {
+    repo,
+    id: "parent-non-pc",
+    base_sha: oldBaseSha,
+    state: "hold",
+    started: Date.now(),
+    pr,
+    head: headSha,
+    attempt: 1,
+    items: [{ pr, head_sha: headSha, paths: ["src/a.ts"] }],
+  };
+  for (const parent of [undefined, nonPcParent]) {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const ok = makeCtx({});
+    const ready = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      parent,
+      true,
+      ok.open,
+      ok.ctx,
+    );
+    expect(ready.kind).toBe("ready");
+    expect(ok.counts().baseCalls).toBe(1);
+    expect(ok.counts().runsCalls).toBe(1);
+
+    const blocked = makeCtx({}, { changesRequested: true });
+    const rejected = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      parent,
+      true,
+      blocked.open,
+      blocked.ctx,
+    );
+    expect(rejected).toEqual({
+      kind: "reject",
+      reason: "GitHub registra cambios solicitados.",
+    });
+  }
+
+  // 3. Recovery fallthrough defers sourceCI() until after getBase() and skips it when rejected early
+  const pcParent: Batch = {
+    repo,
+    id: "parent-pc",
+    base_sha: oldBaseSha,
+    state: "hold",
+    message: baseChangedDuringCI,
+    started: Date.now(),
+    pr,
+    head: headSha,
+    attempt: 1,
+    reviewVerdict: "ok",
+    session: "cse_1",
+    direct: {
+      branch: `stitch/pr-${pr}`,
+      result: headSha,
+      tree: sha("t"),
+      ci: { after: 0, start: 0, pending: false },
+    },
+    pc: { run: 77, attempt: 1, checkIds: [1] },
+    items: [{ pr, head_sha: headSha, paths: ["src/a.ts"] }],
+  };
+  {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const rejectedCtx = makeCtx({}, { changesRequested: true });
+    const res = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      pcParent,
+      true,
+      rejectedCtx.open,
+      rejectedCtx.ctx,
+    );
+    expect(res).toEqual({
+      kind: "reject",
+      reason: "GitHub registra cambios solicitados.",
+    });
+    expect(rejectedCtx.counts().baseCalls).toBe(1);
+    expect(rejectedCtx.counts().runsCalls).toBe(0);
+  }
+  {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const okCtx = makeCtx({});
+    const res = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      pcParent,
+      true,
+      okCtx.open,
+      okCtx.ctx,
+    );
+    expect(res.kind).toBe("ready");
+    if (res.kind === "ready") {
+      expect(res.previousPC).toEqual({
+        base: oldBaseSha,
+        head: headSha,
+        branch: `stitch/pr-${pr}`,
+        run: 77,
+        attempt: 1,
+      });
+    }
+    const { baseCalls, runsCalls, events } = okCtx.counts();
+    expect(baseCalls).toBe(1);
+    expect(runsCalls).toBe(1);
+    expect(events.indexOf("getBase")).toBeLessThan(events.indexOf("sourceCI"));
   }
 });

@@ -1979,7 +1979,7 @@ dialog .review-action {
     radial-gradient(ellipse at 90% 100%, #533477, transparent 70%),
     linear-gradient(105deg, #222039, #252042);
   border: 1px solid #41375b;
-  padding: 24px;
+  padding: 24px calc(7% + 105px) 24px 24px;
   position: relative;
   isolation: isolate;
   overflow: hidden;
@@ -3265,18 +3265,19 @@ dialog .pink {
     font-size: 31px;
   }
   .release-grid {
-    grid-template-columns: 1fr 1.7fr;
+    grid-template-columns: 1fr;
   }
   #projects {
     grid-template-columns: 1fr;
   }
   .schedule {
-    padding: 24px;
+    padding: 24px calc(7% + 98px) 24px 24px;
     width: auto;
   }
   .pixel-rocket {
-    width: 38%;
-    top: 56%;
+    width: 82px;
+    top: 50%;
+    right: 7%;
   }
 }
 @media (max-width: 860px) {
@@ -3484,7 +3485,7 @@ dialog .pink {
   }
   .schedule {
     margin-bottom: 12px;
-    padding: 14px 20px;
+    padding: 14px calc(12% + 94px) 14px 20px;
   }
   .schedule strong {
     font-size: 23px;
@@ -4471,4 +4472,149 @@ dialog .selector-consent:has(input:disabled) {
   dialog .dialog-body .resolution-panel .dialog-actions {
     position: static;
   }
+}
+
+.service-tabs:has(#service-tab-projects) {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.board-identity {
+  display: grid;
+  min-width: 0;
+  padding-block: 6px;
+}
+.board-grid .board-settings {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: start;
+  color: var(--muted);
+  font-size: 12px;
+  min-height: 26px;
+}
+.board-settings .icon {
+  width: 14px;
+}
+.project-controls {
+  margin-bottom: 0;
+}
+.project-section {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.project-section .settings-heading {
+  margin: 0 0 14px;
+}
+.project-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 14px;
+}
+.project-field,
+.project-usage,
+.routine-usage,
+.project-workflow {
+  display: grid;
+  align-content: center;
+  gap: 6px;
+  min-width: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.project-field {
+  margin: 0;
+  color: var(--muted);
+}
+.routine-usage {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--inset);
+  border-radius: 9px;
+}
+.project-workflow {
+  margin-top: 10px;
+  gap: 2px;
+}
+.project-section a {
+  margin-top: 12px;
+  width: fit-content;
+  color: var(--blue);
+}
+.project-section a .icon {
+  width: 14px;
+}
+@media (max-width: 600px) {
+  .hero .actions:has(#loop-settings:not([hidden])) {
+    flex-wrap: wrap;
+  }
+  .hero .actions:has(#new:not([hidden])):has(#loop-settings:not([hidden])) .picker {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .hero .actions:has(#loop-settings:not([hidden])) button {
+    flex: auto;
+  }
+  .service-tabs:has(#service-tab-projects) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.project-nav {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+.project-nav .project-field {
+  flex: 1 1 230px;
+}
+.project-jumps {
+  flex-wrap: wrap;
+  gap: 16px;
+  min-height: 38px;
+}
+.project-jumps .text-link {
+  font-size: 13px;
+  gap: 5px;
+}
+.project-jumps .icon {
+  width: 15px;
+}
+.project-section h3 {
+  scroll-margin: 12px;
+}
+@media (max-width: 420px) {
+  .service-tabs:has(#service-tab-projects) .service-tab {
+    font-size: 12px;
+    padding-inline: 3px;
+  }
+}
+.reviewer-row {
+  justify-content: space-between;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.reviewer-row span:last-child {
+  text-align: right;
+}
+.project-section .reviewer-row + .settings-note {
+  margin-top: 16px;
+}
+.project-section .settings-note + .project-field {
+  margin-top: 16px;
+}
+.project-section p + h3.settings-heading {
+  margin-top: 18px;
+}
+@media (max-width: 375px) {
+  .project-controls select {
+    font-size: 13px;
+  }
+}
+
+.provider-shortcuts {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 12px;
 }

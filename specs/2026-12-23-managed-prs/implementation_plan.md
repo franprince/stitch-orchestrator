@@ -10,3 +10,9 @@
 1. Test interrupted reads and finished runs with the worker's simulated GitHub clients and persisted SQLite state.
 2. Defer transient read errors in the review and candidate paths. Reuse the guarded manual retry in ci-retry.ts and worker.ts with a durable limit and a strict interrupted-run condition.
 3. Verify restart, stale evidence, conflicting reviews, pauses, failure and fresh success. Update operator and dashboard help, then run the repository checks.
+
+## Automatic progress
+
+1. Reproduce direct CI starvation, expired sessions and stale Loop approvals with the worker and Loop fixtures.
+2. Yield the project on direct admission waits. Reuse the waiting poll, Loop admission-only review, timeout preflight and atomic launch. Keep the automatic candidate in memory until all checks pass.
+3. Check restart, late results, blocked sources and independent progress, update the dashboard and guide, and run local gates. Production remains read-only.

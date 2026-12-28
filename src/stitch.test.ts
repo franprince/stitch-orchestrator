@@ -1,10 +1,15 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import {
+  DEFAULT_STITCH_BACKOFF_MS,
   FEEDBACK_BASE_BACKOFF_MS,
   FEEDBACK_MAX_ATTEMPTS,
   FEEDBACK_MAX_PAGES,
   initFeedbackTable,
+  recordStitchBackoff,
+  StitchLimitCollector,
+  stitchBackoffUntil,
+  stitchHeaders,
   sweepFeedback,
 } from "./stitch";
 import type { Batch } from "./worker";
@@ -356,7 +361,7 @@ test("legacy feedback table migrates safely without losing sent or unknown rows"
   ]);
 });
 
-test("401/403/429 clear lock for retry while 500 and network errors never double-post", async () => {
+test("401/403/429 persist retry backoff and 429 records shared loop_backoff while 500 and network errors never double-post", async () => {
   const db = makeDb();
   for (const status of [401, 403, 429]) {
     insertBatch(db, makeBatch("retry-" + status, status, [status]));
@@ -366,13 +371,17 @@ test("401/403/429 clear lock for retry while 500 and network errors never double
 
   const postCounts = new Map<string, number>();
   let failRetryables = true;
+  let fail429 = true;
   const mock = (async (_url: string, options: any) => {
     if (options?.method === "POST") {
       const id = JSON.parse(options.body).annotations.batch as string;
       postCounts.set(id, (postCounts.get(id) ?? 0) + 1);
       if (id === "err-500") return new Response("fail", { status: 500 });
       if (id === "err-net") throw Error("network timeout");
-      if (failRetryables && id.startsWith("retry-")) {
+      if (fail429 && id === "retry-429") {
+        return new Response("rate", { status: 429, headers: { "Retry-After": "120" } });
+      }
+      if (failRetryables && id.startsWith("retry-") && id !== "retry-429") {
         return new Response("auth/rate", { status: Number(id.split("-")[1]) });
       }
       return Response.json({});
@@ -391,14 +400,24 @@ test("401/403/429 clear lock for retry while 500 and network errors never double
     });
   }) as unknown as typeof fetch;
 
+  const t0 = 2_000_000;
   await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", {
     request: mock,
+    now: t0,
   });
 
-  // 401/403/429 locks deleted; 500 -> unknown; network error -> sending
-  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-401")).toBeNull();
+  // Order is b.rowid DESC: err-net (5), err-500 (4), retry-429 (3) triggers global loop_backoff,
+  // stopping retry-403 (2) and retry-401 (1) before posting during the same sweep.
+  expect(
+    db.query("SELECT state, attempts, next_retry FROM feedback WHERE id=?").get("retry-429"),
+  ).toEqual({
+    state: "retry",
+    attempts: 1,
+    next_retry: t0 + 120_000,
+  });
+  expect(stitchBackoffUntil(db, t0)).toBe(t0 + 120_000);
   expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-403")).toBeNull();
-  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-429")).toBeNull();
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-401")).toBeNull();
   expect((db.query("SELECT state FROM feedback WHERE id=?").get("err-500") as any).state).toBe(
     "unknown",
   );
@@ -406,10 +425,43 @@ test("401/403/429 clear lock for retry while 500 and network errors never double
     "sending",
   );
 
-  // Second sweep: 401/403/429 succeed; err-500 and err-net are NEVER re-posted
+  // While 429 cooldown is active, a second sweep skips entirely
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", {
+    request: mock,
+    now: t0 + 60_000,
+  });
+  expect(postCounts.get("retry-429")).toBe(1);
+  expect(postCounts.get("retry-403") ?? 0).toBe(0);
+
+  // After cooldown expires: 429 succeeds, 403 and 401 persist durable retry rows with backoff
+  fail429 = false;
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", {
+    request: mock,
+    now: t0 + 120_000,
+  });
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-429")).toEqual({
+    state: "sent",
+  });
+  expect(
+    db.query("SELECT state, attempts, next_retry FROM feedback WHERE id=?").get("retry-403"),
+  ).toEqual({
+    state: "retry",
+    attempts: 1,
+    next_retry: t0 + 120_000 + FEEDBACK_BASE_BACKOFF_MS,
+  });
+  expect(
+    db.query("SELECT state, attempts, next_retry FROM feedback WHERE id=?").get("retry-401"),
+  ).toEqual({
+    state: "retry",
+    attempts: 1,
+    next_retry: t0 + 120_000 + FEEDBACK_BASE_BACKOFF_MS,
+  });
+
+  // Once backoff expires, all retryables succeed; err-500 and err-net are NEVER re-posted
   failRetryables = false;
   await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", {
     request: mock,
+    now: t0 + 120_000 + FEEDBACK_BASE_BACKOFF_MS,
   });
 
   expect(postCounts.get("retry-401")).toBe(2);
@@ -589,4 +641,522 @@ test("a failed second page delivers only batches with every source accounted for
   expect(pages).toBe(2);
   expect(delivered).toEqual(["complete"]);
   expect(db.query("SELECT id FROM feedback").all()).toEqual([{ id: "complete" }]);
+});
+
+test("GET /tasks sends fields projection, omits empty pageToken, and uses json:false headers", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("b1", 10, [1]));
+  const seenUrls: string[] = [];
+  const seenHeaders: Record<string, string>[] = [];
+  const request = (async (url: string, init: RequestInit) => {
+    seenUrls.push(url);
+    seenHeaders.push((init.headers ?? {}) as Record<string, string>);
+    return Response.json({ tasks: [] });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "AQ.key", {
+    request,
+    now: 1000,
+  });
+
+  const parsed = new URL(seenUrls[0]);
+  expect(parsed.searchParams.get("pageSize")).toBe("100");
+  expect(parsed.searchParams.get("fields")).toBe(
+    "nextPageToken,tasks(name,artifacts(pullRequest(url)))",
+  );
+  expect(parsed.searchParams.has("pageToken")).toBe(false);
+  expect(seenHeaders[0]["Content-Type"]).toBeUndefined();
+  expect(seenHeaders[0]["x-goog-api-key"]).toBe("AQ.key");
+});
+
+test("truncated pagination skips partial delivery for multi-PR batches", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("multi", 10, [1, 2]));
+  let posts = 0;
+  let page = 0;
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      posts++;
+      return Response.json({});
+    }
+    page++;
+    return Response.json({
+      nextPageToken: "page-" + (page + 1),
+      tasks: [
+        {
+          name: "task-1",
+          artifacts: [
+            { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/1" } },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", { request, now: 1000 });
+  expect(page).toBe(FEEDBACK_MAX_PAGES);
+  expect(posts).toBe(0);
+  expect(db.query("SELECT id FROM feedback WHERE id='multi'").get()).toBeNull();
+});
+
+test("nihongo-renshuu matches legacy japanese-practice PR URLs", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("legacy-jp", 55, [12], "nihongo-renshuu"));
+  let postedData = "";
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      postedData = JSON.parse(String(init.body)).data;
+      return Response.json({});
+    }
+    return Response.json({
+      tasks: [
+        {
+          name: "jp-task",
+          artifacts: [
+            { pullRequest: { url: "https://github.com/franprince/japanese-practice/pull/12" } },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", { request, now: 1000 });
+  expect(JSON.parse(postedData).tasks).toEqual(["jp-task"]);
+  expect(JSON.parse(postedData).sources).toEqual([
+    "https://github.com/franprince/nihongo-renshuu/pull/12",
+  ]);
+});
+
+test("sweepFeedback skips all requests while loop_backoff is active", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("b1", 10, [1]));
+  const now = 5_000_000;
+  recordStitchBackoff(db, now, DEFAULT_STITCH_BACKOFF_MS);
+  let calls = 0;
+  const request = (async () => {
+    calls++;
+    return Response.json({ tasks: [] });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", { request, now });
+  expect(calls).toBe(0);
+});
+
+test("stitchHeaders honors explicit authMode, STITCH_AUTH_MODE, and json:false", () => {
+  const prev = process.env.STITCH_AUTH_MODE;
+  process.env.STITCH_AUTH_MODE = "api-key";
+  try {
+    expect(stitchHeaders("plain-token")).toEqual({
+      "Content-Type": "application/json",
+      "x-goog-api-key": "plain-token",
+    });
+    expect(stitchHeaders("AQ.token", { authMode: "bearer", json: false })).toEqual({
+      Authorization: "Bearer AQ.token",
+    });
+  } finally {
+    if (prev === undefined) delete process.env.STITCH_AUTH_MODE;
+    else process.env.STITCH_AUTH_MODE = prev;
+  }
+});
+
+test("sweepFeedback anchors 429 cooldowns to response arrival time rather than scan start", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("slow-429", 99, [99]));
+  let responseAt = 0;
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      responseAt = Date.now();
+      return new Response("limited", { status: 429, headers: { "Retry-After": "1" } });
+    }
+    return Response.json({
+      tasks: [
+        {
+          name: "task-99",
+          artifacts: [
+            { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/99" } },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", { request });
+  const row = db
+    .query<{ state: string; next_retry: number }, [string]>(
+      "SELECT state, next_retry FROM feedback WHERE id=?",
+    )
+    .get("slow-429")!;
+  expect(row.state).toBe("retry");
+  expect(row.next_retry).toBeGreaterThanOrEqual(responseAt + 990);
+  expect(stitchBackoffUntil(db, responseAt)).toBeGreaterThanOrEqual(responseAt + 990);
+});
+
+test("sweepFeedback skips read-only workspaces and records loop_backoff on verifyWritable 429", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("ro-1", 10, [1]));
+  let requests = 0;
+  const request = (async () => {
+    requests++;
+    return Response.json({ tasks: [] });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws-ro", "tok", {
+    request,
+    verifyWritable: async () => false,
+    now: 1000,
+  });
+  expect(requests).toBe(0);
+  expect(db.query("SELECT id FROM feedback").all()).toEqual([]);
+
+  const rateLimited = Object.assign(Error("Stitch 429"), { status: 429, retryAfterMs: 600_000 });
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws-ro", "tok", {
+    request,
+    verifyWritable: async () => {
+      throw rateLimited;
+    },
+    now: 2000,
+  });
+  expect(requests).toBe(0);
+  expect(stitchBackoffUntil(db, 2000)).toBe(602_000);
+});
+
+test("sweepFeedback rechecks stopped() and workspace mapping immediately before POST /contexts", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("recheck-1", 20, [2]));
+  let activeWs = "ws-ok";
+  let isStopped = false;
+  let posts = 0;
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      posts++;
+      return Response.json({});
+    }
+    isStopped = true;
+    activeWs = "ws-moved";
+    return Response.json({
+      tasks: [
+        {
+          name: "task-2",
+          artifacts: [
+            { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/2" } },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => activeWs, "tok", {
+    request,
+    stopped: () => isStopped,
+    now: 5000,
+  });
+  expect(posts).toBe(0);
+  expect(db.query("SELECT id FROM feedback").all()).toEqual([]);
+});
+
+test("feedback leaves the batch untouched when a cooldown starts during pagination", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("paused", 10, [1]));
+  let requests = 0;
+  const request = (async (_url: string) => {
+    requests++;
+    recordStitchBackoff(db);
+    return Response.json(requests === 1 ? { nextPageToken: "next" } : {});
+  }) as typeof fetch;
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", { request });
+  expect(requests).toBe(1);
+  expect(db.query("SELECT * FROM feedback").all()).toEqual([]);
+});
+
+test("feedback verifies the imported branch again after scanning and before claiming a send", async () => {
+  for (const change of ["main", "limited", "removed", "paused"]) {
+    const db = makeDb();
+    insertBatch(db, makeBatch("import", 10, [1]));
+    let checks = 0,
+      posts = 0,
+      paused = false,
+      workspace = "ws";
+    const request = (async (_url: string, init: RequestInit) => {
+      if (init.method === "POST") posts++;
+      return Response.json({
+        tasks: [
+          {
+            name: "t",
+            artifacts: [
+              { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/1" } },
+            ],
+          },
+        ],
+      });
+    }) as typeof fetch;
+    await sweepFeedback(db, ["nihongo-renshuu"], () => workspace, "tok", {
+      request,
+      stopped: () => paused,
+      verifyWritable: async () => {
+        if (++checks === 1) return true;
+        if (change === "limited") throw Object.assign(Error("Stitch 429"), { status: 429 });
+        if (change === "removed") workspace = "";
+        if (change === "paused") paused = true;
+        return change !== "main";
+      },
+    });
+    expect(checks).toBe(2);
+    expect(posts).toBe(0);
+    expect(db.query("SELECT * FROM feedback").all()).toEqual([]);
+    expect(!!stitchBackoffUntil(db)).toBe(change === "limited");
+  }
+});
+
+test("sweepFeedback verifies writability before each delivered batch when writable", async () => {
+  const db = makeDb();
+  for (let i = 1; i <= 5; i++) {
+    insertBatch(db, makeBatch(`multi-${i}`, 100 + i, [i]));
+  }
+  let checks = 0;
+  let posts = 0;
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      posts++;
+      return Response.json({});
+    }
+    return Response.json({
+      tasks: [1, 2, 3, 4, 5].map((i) => ({
+        name: `task-${i}`,
+        artifacts: [
+          { pullRequest: { url: `https://github.com/franprince/nihongo-renshuu/pull/${i}` } },
+        ],
+      })),
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws-multi", "tok", {
+    request,
+    verifyWritable: async () => {
+      checks++;
+      return true;
+    },
+    now: 5000,
+  });
+
+  expect(checks).toBe(6);
+  expect(posts).toBe(5);
+  expect(db.query("SELECT id FROM feedback WHERE state = 'sent'").all()).toHaveLength(5);
+});
+
+test("sweepFeedback post-scan false or 429 skips all batches for that repo without repeating checks", async () => {
+  for (const mode of ["false", "429"] as const) {
+    const db = makeDb();
+    insertBatch(db, makeBatch("r2-b1", 201, [3], "asaichi-coffee"));
+    insertBatch(db, makeBatch("r1-b1", 101, [1], "nihongo-renshuu"));
+    insertBatch(db, makeBatch("r1-b2", 102, [2], "nihongo-renshuu"));
+    const checksByRepo = new Map<string, number>();
+    let posts = 0;
+    const request = (async (_url: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        posts++;
+        return Response.json({});
+      }
+      return Response.json({
+        tasks: [
+          {
+            name: "task-1",
+            artifacts: [
+              { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/1" } },
+            ],
+          },
+          {
+            name: "task-2",
+            artifacts: [
+              { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/2" } },
+            ],
+          },
+          {
+            name: "task-3",
+            artifacts: [
+              { pullRequest: { url: "https://github.com/franprince/asaichi-coffee/pull/3" } },
+            ],
+          },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    await sweepFeedback(db, ["nihongo-renshuu", "asaichi-coffee"], () => "ws-shared", "tok", {
+      request,
+      verifyWritable: async (repo) => {
+        const count = (checksByRepo.get(repo) ?? 0) + 1;
+        checksByRepo.set(repo, count);
+        if (repo === "nihongo-renshuu" && count === 2) {
+          if (mode === "429") throw Object.assign(Error("Stitch 429"), { status: 429 });
+          return false;
+        }
+        return true;
+      },
+      now: 6000,
+    });
+
+    expect(checksByRepo.get("nihongo-renshuu")).toBe(2);
+    if (mode === "429") {
+      expect(checksByRepo.get("asaichi-coffee")).toBe(1);
+      expect(posts).toBe(0);
+      expect(db.query("SELECT id FROM feedback").all()).toEqual([]);
+      expect(stitchBackoffUntil(db, 6000)).toBeGreaterThan(6000);
+    } else {
+      expect(checksByRepo.get("asaichi-coffee")).toBe(2);
+      expect(posts).toBe(1);
+      expect(db.query("SELECT id FROM feedback WHERE state = 'sent'").all()).toEqual([
+        { id: "r2-b1" },
+      ]);
+      expect(stitchBackoffUntil(db, 6000)).toBe(0);
+    }
+  }
+});
+
+test("sweepFeedback still enforces per-batch stopped, workspace, and backoff guards between batches", async () => {
+  for (const guard of ["stopped", "workspace", "backoff"] as const) {
+    const db = makeDb();
+    insertBatch(db, makeBatch("g-1", 11, [1]));
+    insertBatch(db, makeBatch("g-2", 12, [2]));
+    let checks = 0;
+    let posts = 0;
+    let isStopped = false;
+    let activeWs = "ws-guard";
+    const request = (async (_url: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        posts++;
+        if (guard === "stopped") isStopped = true;
+        if (guard === "workspace") activeWs = "ws-other";
+        if (guard === "backoff") recordStitchBackoff(db, 7000, 60_000);
+        return Response.json({});
+      }
+      return Response.json({
+        tasks: [
+          {
+            name: "task-1",
+            artifacts: [
+              { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/1" } },
+            ],
+          },
+          {
+            name: "task-2",
+            artifacts: [
+              { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/2" } },
+            ],
+          },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    await sweepFeedback(db, ["nihongo-renshuu"], () => activeWs, "tok", {
+      request,
+      stopped: () => isStopped,
+      verifyWritable: async () => {
+        checks++;
+        return true;
+      },
+      now: 7000,
+    });
+
+    expect(checks).toBe(2);
+    expect(posts).toBe(1);
+    expect(db.query("SELECT id, state FROM feedback").all()).toEqual([
+      { id: "g-2", state: "sent" },
+    ]);
+  }
+});
+
+test("sweepFeedback skips remaining batches when the imported branch changes after the first delivery", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("branch-1", 301, [1]));
+  insertBatch(db, makeBatch("branch-2", 302, [2]));
+  insertBatch(db, makeBatch("branch-3", 303, [3]));
+  let checks = 0;
+  let posts = 0;
+  let importedBranch = "develop";
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      posts++;
+      importedBranch = "main";
+      return Response.json({});
+    }
+    return Response.json({
+      tasks: [1, 2, 3].map((i) => ({
+        name: `task-${i}`,
+        artifacts: [
+          { pullRequest: { url: `https://github.com/franprince/nihongo-renshuu/pull/${i}` } },
+        ],
+      })),
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws-branch", "tok", {
+    request,
+    verifyWritable: async () => {
+      checks++;
+      return importedBranch === "develop";
+    },
+    now: 8000,
+  });
+
+  expect(posts).toBe(1);
+  expect(checks).toBe(3);
+  expect(db.query("SELECT id, state FROM feedback").all()).toEqual([
+    { id: "branch-3", state: "sent" },
+  ]);
+});
+
+test("StitchLimitCollector prioritizes the longest 429 deadline and optionally records backoff", () => {
+  const empty = new StitchLimitCollector();
+  expect(empty.hasError).toBe(false);
+  expect(() => empty.throwIfFailed()).not.toThrow();
+
+  const nonLimit = new StitchLimitCollector();
+  nonLimit.add(undefined);
+  nonLimit.add(Error("second"));
+  expect(nonLimit.hasError).toBe(true);
+  let caughtUndefined: unknown = "sentinel";
+  try {
+    nonLimit.throwIfFailed();
+  } catch (err) {
+    caughtUndefined = err;
+  }
+  expect(caughtUndefined).toBeUndefined();
+
+  const db = makeDb();
+  const t0 = 1_700_000_000_000;
+  const err500 = Error("Stitch 500");
+  const errShort = Object.assign(Error("Stitch 429 short"), {
+    status: 429,
+    retryAfterMs: 30_000,
+    receivedAt: t0,
+  });
+  const errLong = Object.assign(Error("Stitch 429 long"), {
+    status: 429,
+    retryAfterMs: 120_000,
+    receivedAt: t0 + 10,
+  });
+  const errDefault = Object.assign(Error("Stitch 429 default"), {
+    status: 429,
+    receivedAt: t0,
+  });
+
+  const withDb = new StitchLimitCollector(db);
+  expect(withDb.add(err500, t0)).toBe(false);
+  expect(withDb.add(errShort, t0)).toBe(true);
+  expect(stitchBackoffUntil(db, t0)).toBe(t0 + 30_000);
+  expect(withDb.add(errLong, t0)).toBe(true);
+  expect(stitchBackoffUntil(db, t0)).toBe(t0 + 10 + 120_000);
+  expect(() => withDb.throwIfFailed()).toThrow(errLong);
+
+  const withoutDb = new StitchLimitCollector();
+  withoutDb.addSettled(
+    [
+      { status: "fulfilled", value: true },
+      { status: "rejected", reason: errLong },
+      { status: "rejected", reason: errDefault },
+    ],
+    t0,
+  );
+  // Missing retryAfterMs falls back to DEFAULT_STITCH_BACKOFF_MS (300_000 > 120_010).
+  expect(() => withoutDb.throwIfFailed()).toThrow(errDefault);
 });

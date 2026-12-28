@@ -986,6 +986,7 @@ test("an explicit routine quota refusal backs off and only one accepted session 
   await f.worker.tick();
   expect(f.prompts).toHaveLength(1);
   f.db.run("UPDATE loop_effects SET created=0 WHERE kind='routine-dependency'");
+  f.db.run("UPDATE loop_provider_cooldown SET until=0");
   await f.restart().tick();
   await f.worker.tick();
   expect(f.prompts).toHaveLength(2);

@@ -53,6 +53,7 @@ export async function loopOpinion(
     schemaName: string;
     schema: Record<string, unknown>;
     maxOutputTokens: number;
+    signal?: AbortSignal;
   },
   useAstra = false,
 ) {
@@ -73,5 +74,6 @@ export async function loopOpinion(
     input: params.input,
     maxOutputTokens: params.maxOutputTokens,
     schema: params.schema,
+    signal: params.signal,
   });
 }

@@ -33,6 +33,8 @@ curl -sS -o /dev/null -w '%{http_code}\\n' https://stitch.franprince.dev/dashboa
 curl -fsS https://stitch.franprince.dev/health
 ```
 
+La UI sirve CSS y JavaScript con nombres derivados del contenido en `/dashboard?asset=<nombre>`. Conservá el parámetro en el proxy y en la clave de caché. El worker y la vista previa sirven sus propias versiones en `/assets/<nombre>`. Al actualizar, recargá el panel si una pestaña solicita una versión anterior y recibe 404. Solo los recursos versionados se almacenan como inmutables durante un año. El HTML y los datos privados del panel quedan fuera de la caché.
+
 Esperá la cabecera de la UI, un 401 y el estado del worker, respectivamente. Recargá el panel con la sesión anterior, abrí el lote y comprobá la continuidad del estado, el cupo, los ciclos y la identidad de la tarea. La UI devuelve 503 si falla la lectura autenticada o faltan datos esenciales. Una sesión vencida vuelve a la pantalla de acceso.
 
 ## Cambios posteriores y reversión

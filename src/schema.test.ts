@@ -132,3 +132,32 @@ test("PC pickup respects sibling overlap, other repositories and oldest-first or
   insert(makeBatch("latest", 13, "done"));
   expect(requests(db, [first.repo]).map((x) => x.pr)).toEqual([14]);
 });
+
+test("GitHub-only PR checks leave other repositories eligible for PC fallback", () => {
+  const { db } = new Queue();
+  const controls = new ReviewControls(db);
+  ensureWorkerSchema(db);
+  const repos = ["asaichi-coffee", "nihongo-renshuu"];
+  for (const repo of repos)
+    db.run("INSERT INTO batches VALUES(?,?)", [
+      repo,
+      JSON.stringify(makeBatch(repo, 1, "hold", repo)),
+    ]);
+  const change = (ci: string) =>
+    controls.changeProject(
+      new URLSearchParams({
+        repo: repos[0],
+        ci,
+        action: "project",
+        batchLimit: "",
+        revision: String(controls.read().revision),
+      }),
+      repos,
+      repos,
+      () => false,
+    );
+  expect(change("github")).toBe("project");
+  expect(requests(db, repos).map((x) => x.repo)).toEqual(["franprince/nihongo-renshuu"]);
+  expect(change("auto")).toBe("project");
+  expect(requests(db, repos)).toHaveLength(2);
+});

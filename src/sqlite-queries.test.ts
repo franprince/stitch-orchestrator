@@ -517,6 +517,14 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
   }
   const baselineSnapshot = {
     prRepos,
+    projectSettings: [
+      { repo: "nihongo-renshuu", ci: "auto", workflows: [{ file: "ci.yml", jobs: ["Verify"] }] },
+      {
+        repo: "spoty-stats",
+        ci: "auto",
+        workflows: [{ file: "deployment-persistence.yml", jobs: ["verify"] }],
+      },
+    ],
     rows: baselineInitialPRs.items,
     rowsTotal: baselineInitialPRs.total,
     unmergedTotal: baselineInitialPRs.unmergedTotal,

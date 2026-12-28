@@ -1,14 +1,16 @@
 import { mkdirSync, readFileSync } from "node:fs";
+import { mapWithConcurrency } from "./concurrency";
 import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
 import { ServiceLifecycle } from "./lifecycle";
+import { ownRepo, WrongProject } from "./loop-api";
 import { LoopApps } from "./loop-apps";
 import { wireLoopCoordination } from "./loop-targets";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
-import { notifyPolicy } from "./policy";
+import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
@@ -107,6 +109,7 @@ if (cmd === "refresh-release") {
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
           resumeStranded: (batch, num, sha, base, current) =>
             resumeStranded(worker, batch, num, sha, base, current),
+          canRetryTimeout: (batch) => worker.canRetryTimeout(batch),
           currentHold: (batch, queuedPR) => worker.currentLoopHold(batch, queuedPR),
         },
         env: process.env,
@@ -200,54 +203,92 @@ if (cmd === "refresh-release") {
     name: "reconcile-pulls",
     intervalMs: 300_000,
     run: async () => {
-      for (const r of [...batches]) {
-        if (lifecycle.isStopping) return;
-        try {
-          if (stopped(r)) continue;
-          const moved = await retarget(r, worker.client(r));
-          if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
-        } catch (e) {
-          console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
-        }
-        try {
+      await mapWithConcurrency(
+        [...batches],
+        3,
+        async (r) => {
           if (lifecycle.isStopping) return;
-          const closed = await maintainPulls(worker, r);
-          if (closed.length) console.log("Retired superseded integrations", r, closed);
-        } catch {
-          console.warn("PR maintenance deferred", r);
-        }
-      }
-      for (const r of releaseRepos) {
-        if (lifecycle.isStopping) return;
-        try {
-          if (
-            stopped(r) ||
-            worker.projectCIWait(r) ||
-            worker.findActive().some((b) => b.repo === r)
-          )
-            continue;
-          if (await releases.maintain(r)) panel.wake();
-        } catch {
-          console.warn("Release maintenance deferred", r);
-        }
-      }
+          try {
+            if (stopped(r)) return;
+            const moved = await retarget(r, worker.client(r));
+            if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
+          } catch (e) {
+            console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
+          }
+          try {
+            if (lifecycle.isStopping) return;
+            const closed = await maintainPulls(worker, r);
+            if (closed.length) console.log("Retired superseded integrations", r, closed);
+          } catch {
+            console.warn("PR maintenance deferred", r);
+          }
+        },
+        () => lifecycle.isStopping,
+      );
+      if (lifecycle.isStopping) return;
+      await mapWithConcurrency(
+        releaseRepos,
+        3,
+        async (r) => {
+          if (lifecycle.isStopping) return;
+          try {
+            if (
+              stopped(r) ||
+              worker.projectCIWait(r) ||
+              worker.findActive().some((b) => b.repo === r)
+            )
+              return;
+            if (await releases.maintain(r)) panel.wake();
+          } catch {
+            console.warn("Release maintenance deferred", r);
+          }
+        },
+        () => lifecycle.isStopping,
+      );
     },
   });
+  const resolvedWorkspace = (repo: string) =>
+    workspace(repo) || panel.loopApps?.workspaceFor(repo) || "";
   initFeedbackTable(worker.q.db);
   const feedbackTask = lifecycle.schedule({
     name: "feedback",
     intervalMs: 300_000,
     run: async () => {
-      await sweepFeedback(worker.q.db, enabled, workspace, token, {
+      const policyRepos = [...new Set([...enabled, ...(panel.loopApps?.repos ?? [])])].filter(
+        (r) => r !== ownRepo,
+      );
+      await syncPolicies({
+        db: worker.q.db,
+        repos: policyRepos,
+        configuredWorkspace: workspace,
+        importedWorkspace: (r) => panel.loopApps?.workspaceFor(r) || "",
+        verifyImportedWritable: async (r, ws) =>
+          !!panel.loopApps && (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop",
+        token,
+        stopped: (r) => lifecycle.isStopping || stopped(r),
+      });
+      if (lifecycle.isStopping) return;
+      await sweepFeedback(worker.q.db, enabled, resolvedWorkspace, token, {
         request: fetch,
         stopped: (r) => lifecycle.isStopping || stopped(r),
+        verifyWritable: async (r, ws) => {
+          if (workspace(r)) return workspace(r) === ws;
+          if (!panel.loopApps || panel.loopApps.workspaceFor(r) !== ws) return false;
+          try {
+            return (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop";
+          } catch (err) {
+            if (err instanceof WrongProject) return false;
+            throw err;
+          }
+        },
       });
     },
   });
   if (process.env.GITHUB_TOKEN && additions.length) void onboardTask.start();
   if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length))
     void reconcileTask.start();
-  if (process.env.GITHUB_TOKEN && token && enabled.length) void feedbackTask.start();
+  if (process.env.GITHUB_TOKEN && token && (enabled.length || panel.loopApps))
+    void feedbackTask.start();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
     void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
