@@ -123,7 +123,7 @@ export function requests(
         )
         .all(project, Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
-        const { run, attempt, checkIds, custom, inactive } = JSON.parse(pc);
+        const { run, attempt, checkIds, custom, inactive, direct } = JSON.parse(pc);
         if (inactive) continue;
         if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
           continue;
@@ -143,6 +143,7 @@ export function requests(
           run,
           attempt,
           checkIds,
+          ...(direct === true && { direct: true }),
         });
       }
     }
@@ -241,6 +242,9 @@ if (import.meta.main) {
       JSON.stringify(
         process.argv[2] === "managed"
           ? {
+              billingRouting: activeProjects(db, enabled, true)
+                .filter((repo) => repo === "bookmark-save")
+                .map(fullName),
               loopChecks: pendingChecks(db, managedProjects(db, enabled)),
               projects: managedProjects(db, enabled).map(fullName),
               production: productionRequest(db, enabled, releases),

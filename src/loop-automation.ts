@@ -152,6 +152,7 @@ export class LoopDecisions {
       CREATE TABLE IF NOT EXISTS loop_decisions (
         key TEXT PRIMARY KEY, repo TEXT NOT NULL, created INTEGER NOT NULL, evidence TEXT NOT NULL, result TEXT
       );
+      CREATE INDEX IF NOT EXISTS idx_loop_decisions_created ON loop_decisions(created);
       CREATE TABLE IF NOT EXISTS loop_preferences (
         profile TEXT PRIMARY KEY, learned INTEGER NOT NULL
       );

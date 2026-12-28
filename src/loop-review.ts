@@ -12,9 +12,9 @@ import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
 import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
-import { canAdoptCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
+import { canAdoptCI, canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
-import { decision, prepareReview } from "./primary-review";
+import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
 import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
@@ -38,16 +38,7 @@ const instructions = [
   "obsolete solo si evidencia concreta confirma que el objetivo ya se cumplió por otra vía o el trabajo perdió valor. Un conflicto, fallo de CI o título parecido no es prueba de obsolescencia.",
   "wait si hay riesgo sensible, incertidumbre o faltan datos. path debe ser una ruta del diff o vacío. reason en español, hasta 500 caracteres, sin código, enlaces ni secretos.",
 ].join("\n");
-const schema = {
-  type: "object",
-  properties: {
-    verdict: { type: "string", enum: verdicts },
-    path: { type: "string" },
-    reason: { type: "string" },
-  },
-  required: ["verdict", "path", "reason"],
-  additionalProperties: false,
-};
+const schema = decisionSchema(verdicts);
 type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "resume" | "clarify" | "repair" | "obsolete" | "merged";
   note: string;
@@ -391,6 +382,7 @@ export class LoopReview {
     // ancestry before reviewing the live target. Never substitute the old
     // snapshot for the base used by the diff, routine, CI or final check.
     let addedWorkflow: string | undefined;
+    let changedWorkflow: string | undefined;
     const verifyBase = async () => {
       const ancestry = await api("compare/" + target + "..." + base + "?per_page=1");
       const additions = Array.isArray(ancestry?.files)
@@ -398,6 +390,12 @@ export class LoopReview {
         : [];
       if (additions.length === 1 && additions[0].status === "added" && oid.test(additions[0].sha))
         addedWorkflow = additions[0].sha;
+      if (
+        additions.length === 1 &&
+        additions[0].status === "modified" &&
+        oid.test(additions[0].sha)
+      )
+        changedWorkflow = additions[0].sha;
       return (
         ancestry?.base_commit?.sha === target &&
         ancestry.merge_base_commit?.sha === target &&
@@ -679,7 +677,10 @@ export class LoopReview {
       const privatePR = pull.head.repo?.private === true && pull.base.repo?.private === true;
       let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
       let adopt = false;
-      if (privatePR && !previous) {
+      if (privatePR && changedWorkflow && repo === "bookmark-save") {
+        adopt = await canUpgradeCI(api, old, base, changedWorkflow);
+        if (!adopt) return hold("Falta verificar el cambio del workflow de CI.");
+      } else if (privatePR && !previous) {
         if (addedWorkflow) {
           adopt = await canAdoptCI(api, old, base, addedWorkflow);
           if (!adopt) return hold("Falta verificar la incorporación del workflow de CI.");

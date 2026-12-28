@@ -37,7 +37,7 @@ export function routineActivity(db: Database, now = Date.now()) {
     .all(now - 600000, now - 5 * hour);
   return new Map(rows.map((row) => [row.repo, row]));
 }
-export type Receipt = {
+type Receipt = {
   state: "sent" | "unknown" | "retry" | "refused";
   result: string | null;
   created: number;
@@ -78,6 +78,7 @@ export class LoopEffects {
       created INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,result TEXT
     );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created);
     CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created);
+    CREATE INDEX IF NOT EXISTS idx_loop_effects_repo_kind_created ON loop_effects(repo,kind,created);
     CREATE INDEX IF NOT EXISTS idx_loop_effects_codex_retry ON loop_effects(state,created)
       WHERE state='retry' AND json_extract(result,'$.provider')='codex';
     CREATE TABLE IF NOT EXISTS loop_effect_retries(id TEXT PRIMARY KEY,retry_at INTEGER NOT NULL)`);
