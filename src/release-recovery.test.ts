@@ -1205,26 +1205,28 @@ test("checking->merging checks develop after main before merging", async () => {
 test("creating checks develop after main before opening the PR", async () => {
   const s = fixture();
   let createdRef = false;
-  const branchOrder: string[] = [];
+  const prePrBranchOrder: string[] = [];
   const runner = new Releases(s.db, () => async (path, method, body) => {
     if (method === "POST" && path === "git/refs") {
       createdRef = true;
     }
     if (!method && createdRef && path === "branches/main") {
-      branchOrder.push("main:start");
+      prePrBranchOrder.push("main:start");
       await Bun.sleep(10);
       s.control.head = "f".repeat(40);
-      branchOrder.push("main:end");
+      prePrBranchOrder.push("main:end");
     }
     if (!method && createdRef && path === "branches/develop") {
-      branchOrder.push("develop:start");
+      prePrBranchOrder.push("develop:start");
+    }
+    if (!method && createdRef && path === "branches/release/original") {
+      prePrBranchOrder.push("release:start");
     }
     return s.api(path, method, body);
   });
   await runner.tick([repo], new Date(start));
-  expect(branchOrder).toEqual(["main:start", "main:end", "develop:start"]);
-  expect(s.writes).toContain("git/refs");
-  expect(s.writes).not.toContain("pulls");
+  expect(prePrBranchOrder).toEqual(["main:start", "main:end", "develop:start"]);
+  expect(s.writes).toEqual(["git/refs"]);
   expect(s.latest()).toMatchObject({
     state: "blocked",
     reason: { code: "branches_moved_preparing_notes" },
@@ -1234,26 +1236,30 @@ test("creating checks develop after main before opening the PR", async () => {
 test("refresh checks develop after main before merging", async () => {
   const s = fixture();
   await s.stale();
+  const priorWrites = s.writes.length;
   let developReads = 0;
-  const branchOrder: string[] = [];
+  const refreshBranchOrder: string[] = [];
   const runner = new Releases(s.db, () => async (path, method, body) => {
     if (!method && path === "branches/main") {
-      branchOrder.push("main:start");
+      refreshBranchOrder.push("main:start");
       await Bun.sleep(10);
       s.control.head = "f".repeat(40);
-      branchOrder.push("main:end");
+      refreshBranchOrder.push("main:end");
     }
     if (!method && path === "branches/develop") {
       developReads++;
       if (developReads === 2) {
-        branchOrder.push("develop:start");
+        refreshBranchOrder.push("develop:start");
       }
+    }
+    if (!method && path === "branches/release/original") {
+      refreshBranchOrder.push("release:start");
     }
     return s.api(path, method, body);
   });
   await runner.tick([repo], new Date(start + 2 * minute));
-  expect(branchOrder).toEqual(["main:start", "main:end", "develop:start"]);
-  expect(s.writes).not.toContain("merges");
+  expect(refreshBranchOrder).toEqual(["main:start", "main:end", "develop:start"]);
+  expect(s.writes.slice(priorWrites)).toEqual([]);
   expect(s.latest()).toMatchObject({
     state: "blocked",
     reason: { code: "branches_moved" },
