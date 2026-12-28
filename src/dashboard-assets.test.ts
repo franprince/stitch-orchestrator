@@ -364,7 +364,7 @@ test("standalone stitch-ui CSS and JS load with 200 under deploy/dokploy-ui.yml 
 });
 
 test("editing any UI CSS or JS file rotates the versioned asset URL on rebuild/restart", () => {
-  expect(dashboardCssFiles.length + dashboardJsFiles.length).toBe(15);
+  expect(dashboardCssFiles.length + dashboardJsFiles.length).toBe(16);
 
   const dir = mkdtempSync(join(tmpdir(), "stitch-ui-assets-"));
   try {

@@ -1,25 +1,5 @@
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
-function isProjectPaused(b) {
-  return (
-    (active.includes(b.state) || Boolean(b.waitingOnPC)) &&
-    typeof stopped === "function" &&
-    stopped(b.repo)
-  );
-}
-
-function isDeclinedFirstScopeRepair(b) {
-  return Boolean(
-    b?.scopeRepair &&
-      !b.scopeRepair.alternative &&
-      !b.scopeRepair.publishing &&
-      b.state === "waiting" &&
-      !b.pr &&
-      (b.reason?.code === "review_blocked" ||
-        b.message === "Claude bloqueó el lote durante la revisión."),
-  );
-}
-
 function mapReason(b) {
   if (b.scopeRepair) {
     if (isProjectPaused(b))
@@ -31,7 +11,7 @@ function mapReason(b) {
     if (b.state === "hold")
       return "Corrección de alcance en pausa. Revisá el motivo antes de continuar.";
     if (b.state === "waiting")
-      return isDeclinedFirstScopeRepair(b)
+      return declinedFirstScopeRepair(b)
         ? "Opus rechazó el primer intento de corrección. El worker puede evaluar una única alternativa independiente."
         : "Corrección de alcance detenida. No se ejecutará un reintento automático.";
     if (b.state === "recovering")
@@ -121,50 +101,12 @@ function batchMap(b) {
   const reviewer = modelName(b) || (repair ? "Opus" : "Sin registro");
   let nodes;
   if (repair) {
-    const repairPhase = paused
-      ? "stopped"
-      : b.state === "superseded" && b.scopeRepair.published
-        ? "complete"
-        : b.state === "superseded"
-          ? "replaced"
-          : b.state === "awaiting" && b.scopeRepair.publishing
-            ? "current"
-            : b.state === "waiting" || b.state === "hold"
-              ? "stopped"
-              : "waiting";
-    const repairDestination =
-      paused || b.state === "hold"
-        ? "En pausa"
-        : b.state === "recovering"
-          ? "En cola"
-          : repairPhase === "complete"
-            ? "Publicada"
-            : repairPhase === "replaced"
-              ? "Reemplazada"
-              : repairPhase === "current"
-                ? "Publicando"
-                : repairPhase === "stopped"
-                  ? "Detenida"
-                  : "Pendiente";
-    const repairCaption =
-      paused || b.state === "hold"
-        ? "En pausa"
-        : b.state === "superseded" && b.scopeRepair.published
-          ? "Corrección"
-          : b.state === "superseded"
-            ? "Reemplazado"
-            : b.state === "waiting"
-              ? "Detenido"
-              : b.state === "recovering"
-                ? "En recuperación"
-                : b.state === "awaiting" && b.scopeRepair.publishing
-                  ? "Publicando"
-                  : b.state === "awaiting" && b.scopeRepair.alternative
-                    ? "Alternativa"
-                    : b.state === "awaiting"
-                      ? "Corrección"
-                      : "Sin actividad";
-    const repairBranch = b.scopeRepair.branch || b.originalBranch || "Rama del PR";
+    const {
+      phase: repairPhase,
+      caption: repairDestination,
+      branch: repairBranch,
+    } = scopeRepairTrack(b);
+    const [repairCaption] = scopeRepairVerdict(b);
     const repairBranchLabel =
       (b.scopeRepair.branch || b.originalBranch) && typeof branchLink === "function"
         ? branchLink(b.repo, repairBranch)

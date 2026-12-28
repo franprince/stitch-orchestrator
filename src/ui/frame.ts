@@ -11,6 +11,7 @@ export const dashboardCssFiles = [
 
 export const dashboardJsFiles = [
   "classification.js",
+  "scope-repair.js",
   "batch-map.js",
   "loops.js",
   "selector.js",

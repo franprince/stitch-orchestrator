@@ -203,19 +203,8 @@ const reviewModels = {
   terra: "Terra",
   fable: "Fable",
 };
-function declinedFirstScopeRepair(batch) {
-  return Boolean(
-    batch?.scopeRepair &&
-      !batch.scopeRepair.alternative &&
-      !batch.scopeRepair.publishing &&
-      batch.state === "waiting" &&
-      !batch.pr &&
-      (batch.reason?.code === "review_blocked" ||
-        batch.message === "Claude bloqueó el lote durante la revisión."),
-  );
-}
 function batchStage(batch) {
-  if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
+  if (isProjectPaused(batch))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
   if (batch.scopeRepair) {
     if (batch.state === "awaiting") {
@@ -454,64 +443,7 @@ function verdictLabel(batch, item) {
     if (item.reviewAction?.status === "sent") return span("verdict blue", "Solicitada");
   }
   if (batch?.scopeRepair) {
-    const paused =
-      (active.includes(batch.state) || Boolean(batch.waitingOnPC)) && stopped(batch.repo);
-    const [label, color, symbol, title] = paused
-      ? [
-          "En pausa",
-          "orange",
-          "pause",
-          "Corrección de alcance en pausa hasta que se reanude el proyecto.",
-        ]
-      : batch.state === "superseded" && batch.scopeRepair.published
-        ? ["Corrección", "green", "check", "Corrección publicada en la rama del PR de origen."]
-        : batch.state === "superseded"
-          ? [
-              "Reemplazado",
-              "muted",
-              "reject",
-              "Este intento de corrección de alcance fue reemplazado y ya no está vigente.",
-            ]
-          : batch.state === "hold"
-            ? ["En pausa", "orange", "pause", "Corrección de alcance en pausa."]
-            : batch.state === "waiting"
-              ? [
-                  "Detenido",
-                  "orange",
-                  "pause",
-                  declinedFirstScopeRepair(batch)
-                    ? "Opus rechazó el primer intento. Puede evaluarse una única alternativa."
-                    : "Corrección de alcance detenida.",
-                ]
-              : batch.state === "recovering"
-                ? [
-                    "En recuperación",
-                    "blue",
-                    "refresh",
-                    "Llegó un nuevo commit en el PR. La recuperación está en cola para reevaluarlo.",
-                  ]
-                : batch.state === "awaiting" && batch.scopeRepair.publishing
-                  ? [
-                      "Publicando",
-                      "blue",
-                      "clock",
-                      "Confirmando publicación en la rama del PR de origen.",
-                    ]
-                  : batch.state === "awaiting" && batch.scopeRepair.alternative
-                    ? [
-                        "Alternativa",
-                        "purple",
-                        "refresh",
-                        "Opus busca una alternativa independiente.",
-                      ]
-                    : batch.state === "awaiting"
-                      ? ["Corrección", "purple", "refresh", "Opus prepara una corrección aislada."]
-                      : [
-                          "Sin actividad",
-                          "muted",
-                          "clock",
-                          "Intento de corrección de alcance inactivo.",
-                        ];
+    const [label, color, symbol, title] = scopeRepairVerdict(batch);
     const result = span("flex verdict " + color, icon(symbol), label);
     result.title = title;
     return result;
@@ -787,37 +719,6 @@ function progress(batch) {
           : "current";
   const merge = merged ? "complete" : state === "merging" ? "current" : "waiting";
   return { ci, merge };
-}
-function scopeRepairTrack(batch) {
-  const paused =
-    (active.includes(batch.state) || Boolean(batch.waitingOnPC)) && stopped(batch.repo);
-  const phase = paused
-    ? "stopped"
-    : batch.state === "superseded" && batch.scopeRepair.published
-      ? "complete"
-      : batch.state === "superseded"
-        ? "replaced"
-        : batch.state === "awaiting" && batch.scopeRepair.publishing
-          ? "current"
-          : batch.state === "waiting" || batch.state === "hold"
-            ? "stopped"
-            : "waiting";
-  const caption =
-    paused || batch.state === "hold"
-      ? "En pausa"
-      : batch.state === "recovering"
-        ? "En cola"
-        : phase === "complete"
-          ? "Publicada"
-          : phase === "replaced"
-            ? "Reemplazada"
-            : phase === "current"
-              ? "Publicando"
-              : phase === "stopped"
-                ? "Detenida"
-                : "Pendiente";
-  const branch = batch.scopeRepair.branch || batch.originalBranch || "Rama del PR";
-  return { phase, caption, branch };
 }
 function pipeline(batch) {
   if (batch.scopeRepair) {

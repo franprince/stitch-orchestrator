@@ -2528,6 +2528,7 @@ test("panel formatters localize all structured reasons, legacy English rows, and
 });
 
 const classificationSource = uiText("classification.js");
+const scopeRepairSource = uiText("scope-repair.js");
 const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
 const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
 const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
@@ -2909,6 +2910,7 @@ function createPanelHarness(
     "clearTimeout",
     "setInterval",
     `${classificationSource}
+    ${scopeRepairSource}
     ${batchMapSource}
     ${loopsSource}
     ${selectorSource}
@@ -6288,6 +6290,7 @@ test("panel #detail before-close hook guards dirty selector dismiss/cancel and k
     "clearTimeout",
     "setInterval",
     `${classificationSource}
+    ${scopeRepairSource}
     ${batchMapSource}
     ${loopsSource}
     ${selectorSource}
@@ -12538,6 +12541,7 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     "clearTimeout",
     "setInterval",
     `${classificationSource}
+    ${scopeRepairSource}
     ${batchMapSource}
     ${loopsSource}
     ${processingSource}
@@ -16089,6 +16093,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     "setInterval",
     "onRefreshHook",
     `${classificationSource}
+    ${scopeRepairSource}
     ${batchMapSource}
     ${loopsSource}
     ${selectorSource}
@@ -19222,6 +19227,7 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     "setInterval",
     `${uiText("reasons.js")}
     ${uiText("classification.js")}
+    ${uiText("scope-repair.js")}
     ${uiText("batch-map.js")}
     ${uiText("loops.js")}
     ${uiText("processing.js")}
@@ -20133,6 +20139,7 @@ test("conflictDialog preserves polling DOM/focus, retries transient status error
     "clearTimeout",
     "setInterval",
     `${classificationSource}
+    ${scopeRepairSource}
     ${batchMapSource}
     ${loopsSource}
     ${selectorSource}
@@ -22615,6 +22622,7 @@ test("release retry handoff updates #modal .dialog-body intro and restores on cl
     "clearTimeout",
     "setInterval",
     `${classificationSource}
+    ${scopeRepairSource}
     ${reasonsSource}
     ${batchMapSource}
     ${loopsSource}
@@ -25495,7 +25503,7 @@ function createReleaseModal409Harness(
     "createConflictsDialog",
     "createUnblockDialog",
     "buildBatchMap",
-    panelSource + "\nreturn { submitMutation, openReleaseModal };",
+    `${scopeRepairSource}\n${panelSource}\nreturn { submitMutation, openReleaseModal };`,
   );
 
   const env = run(
