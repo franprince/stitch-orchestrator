@@ -4531,14 +4531,26 @@ function isReleaseBusy(release) {
 function releaseBusyMessage(repo, withPeriod = true) {
   return "Ya hay una release en curso para " + repo + (withPeriod ? "." : "");
 }
+function hasReleaseTargetOptions(target = $("target")) {
+  if (!target) return false;
+  if (target.options) return target.options.length > 0;
+  return Boolean(target.children?.length);
+}
 function confirmRepo() {
-  const repo = $("target").value;
-  const latest = latestReleaseFor(repo);
+  const target = $("target");
+  const repo = target.value;
+  const latest = repo ? latestReleaseFor(repo) : null;
   const busy = isReleaseBusy(latest);
   $("confirmRepo").value = repo;
-  $("warning").textContent = busy
-    ? releaseBusyMessage(repo, false)
-    : "Publicar en producción · " + repo;
+  if (!repo) {
+    $("warning").textContent = hasReleaseTargetOptions(target)
+      ? "Elegí un proyecto habilitado para crear una release."
+      : "No hay proyectos habilitados para crear una release.";
+  } else {
+    $("warning").textContent = busy
+      ? releaseBusyMessage(repo, false)
+      : "Publicar en producción · " + repo;
+  }
   $("submit").disabled = busy || !repo;
   if (typeof syncReleaseModal === "function") syncReleaseModal(repo, busy, latest);
 }
@@ -6122,6 +6134,13 @@ async function submitMutation(form, submitter, kind) {
       guard.release();
       restoreReleaseTarget(body.get("repo"));
       refreshedModal = true;
+    } else if (
+      currentRelease() &&
+      payload?.snapshot &&
+      modalMutation?.isLocked?.() &&
+      hasReleaseTargetOptions()
+    ) {
+      $("target").disabled = false;
     }
     if (currentRelease() && !modalMutation) $("warning").textContent = message;
   } catch {
