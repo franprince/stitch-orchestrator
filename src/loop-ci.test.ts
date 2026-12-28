@@ -2,8 +2,9 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { dependencyCI } from "./dependency-ci";
 import { type LoopPullAPI, loopPullAPI } from "./github";
+import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
-import { loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
+import { canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import { nativeRequest } from "./native-ci";
 
 const token = process.env.GITHUB_TOKEN;
@@ -798,4 +799,99 @@ test("CI gate control modules stay free of memoization and speculative concurren
     await dependencyCI(missingWorkflowShortCircuitApi, { repo, pr, head: sha, base, branch }),
   ).toEqual({ state: "blocked" });
   expect(missingReads).toEqual([`contents/.github/workflows/missing-a.yml?ref=${base}`]);
+});
+
+test("Bookmark Save direct jobs need the approved pair, job identity and real checks", async () => {
+  const repo = "bookmark-save";
+  const subject = { repo, head: sha, base, branch, pr: 17 };
+  const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  const run = {
+    id: 87,
+    head_sha: sha,
+    head_branch: branch,
+    event: "pull_request",
+    head_repository: { full_name: "franprince/bookmark-save", private: true },
+    actor: { login: "google-labs-stitch[bot]", id: 315546542 },
+    run_attempt: 1,
+    path: managedWorkflow,
+    pull_requests: [{ number: 17, head: { sha }, base: { sha: base, ref: "develop" } }],
+    status: "queued",
+    conclusion: "",
+  };
+  const job = {
+    id: 97,
+    run_id: 87,
+    run_attempt: 1,
+    head_sha: sha,
+    name: "Stitch verify",
+    labels: ["stitch-direct-87"],
+    runner_id: null as number | null,
+    status: "queued",
+    conclusion: "",
+    steps: [] as { name: string; conclusion: string; started_at?: string; completed_at?: string }[],
+  };
+  const api: LoopPullAPI = async (path) => {
+    if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
+    if (path.startsWith("actions/workflows?"))
+      return { total_count: 1, workflows: [{ path: managedWorkflow, state: "active" }] };
+    if (path.startsWith("commits/")) return [];
+    if (path.startsWith("actions/runs/87/")) return { total_count: 1, jobs: [job] };
+    if (path.startsWith("contents/" + managedWorkflow))
+      return {
+        type: "file",
+        encoding: "base64",
+        sha: base,
+        content: Buffer.from(yaml).toString("base64"),
+      };
+    throw Error(path);
+  };
+  expect(await canUpgradeCI(api, subject, sha, base)).toBeTrue();
+  expect(await canUpgradeCI(api, subject, sha, sha)).toBeFalse();
+  expect(await canUpgradeCI(api, { ...subject, repo: "other" }, sha, base)).toBeFalse();
+  const db = new Database(":memory:");
+  const saved = () => loopFallback(db, repo, 17, branch, sha, base);
+  const inspect = () => loopCI(api, repo, 17, sha, base, branch, saved());
+  const pc = { run: 87, attempt: 1, checkIds: [97], direct: true as const };
+  expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc });
+  expect(await dependencyCI(api, { ...subject, pr: 18 })).toEqual({ state: "blocked" });
+  expect(await dependencyCI(api, { ...subject, base: sha })).toEqual({ state: "blocked" });
+  run.actor.id = 1;
+  expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc: undefined });
+  run.actor.id = 315546542;
+  job.labels = ["ubuntu-24.04"];
+  expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc: undefined });
+  job.labels = ["stitch-direct-87"];
+  expect(await inspect()).toBe("blocked");
+  expect(saved().previous).toEqual(pc);
+  run.status = job.status = "in_progress";
+  job.runner_id = 33;
+  expect(await inspect()).toBe("blocked");
+  expect(saved().previous).toEqual(pc);
+  expect(await dependencyCI(api, subject, pc)).toEqual({ state: "waiting", pc });
+  run.status = job.status = "completed";
+  run.conclusion = job.conclusion = "success";
+  expect(await dependencyCI(api, subject, pc)).toEqual({ state: "blocked" });
+  job.steps = [{ name: "Run project checks", conclusion: "success" }];
+  expect(await dependencyCI(api, subject)).toEqual({ state: "blocked" });
+  expect(await dependencyCI(api, subject, { ...pc, checkIds: [99] })).toEqual({ state: "blocked" });
+  expect(await dependencyCI(api, subject, pc)).toEqual({
+    state: "passed",
+    replacement: { run: 87, job: 97 },
+  });
+  expect(await inspect()).toBe("blocked");
+  const [request] = pendingChecks(db, [repo]);
+  expect(request).toMatchObject({ original: pc, run: 87, job: 97 });
+  expect(confirmChecks(db, request.id)).toBeTrue();
+  expect(await inspect()).toBe("passed");
+  db.close();
+  run.conclusion = job.conclusion = "failure";
+  job.steps = [
+    {
+      name: "Run project checks",
+      conclusion: "failure",
+      started_at: "2026-12-28T16:01:20Z",
+      completed_at: "2026-12-28T16:03:20Z",
+    },
+  ];
+  expect((await dependencyCI(api, subject, pc)).state).toBe("failed");
 });

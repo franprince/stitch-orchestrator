@@ -6,6 +6,24 @@ El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesi
 
 En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir los PRs de ese proyecto de la cola de respaldo. **GitHub con respaldo en la PC** vuelve a habilitar la consulta. El ajuste no cancela trabajos en curso ni altera los checks necesarios, la instalación de workflows, la revisión con Codex, las releases o el post-merge.
 
+## Ruta directa de Bookmark Save
+
+El timer de usuario `stitch-billing.timer` consulta al worker y a GitHub cada minuto. Ante un rechazo de facturación verificado en el último PR de Stitch del proyecto privado, registra el run y su vencimiento en la variable de Actions `STITCH_PC_BILLING`. La hora se calcula desde el inicio del intento alojado. El timer borra la variable al vencer el plazo de una hora, al pausar el proyecto o al elegir **Solo GitHub**. Requiere la PC conectada, acceso SSH al worker y permisos locales de escritura de variables del repositorio. Un reinicio conserva la hora original.
+
+La plantilla de `develop` elige `stitch-direct-ID` para los nuevos checks de ramas internas `stitch/` del propietario o Stitch. El agente espera la aprobación y la solicitud del worker para iniciar la VM. Comprueba ambos commits, la plantilla, el actor, el único job y su etiqueta. La ruta directa conserva el mismo run y exige el paso **Run project checks**. El rechazo inicial que activó el modo sigue su respaldo habitual con `stitch-ci-pc`. Al vencer el plazo se prueba GitHub con el próximo trabajo real. Las releases, el post-merge y Dependabot conservan su ruta.
+
+Instalá el worker y el agente actualizado entre trabajos. Actualizá el workflow de Bookmark Save con la plantilla exacta de este directorio mediante un PR verificado. Desde la raíz del orquestador ejecutá lo siguiente.
+
+```sh
+install -m 600 tools/pc-ci/billing.py ~/.local/share/stitch-ci/
+install -m 644 tools/pc-ci/stitch-billing.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-billing.timer
+journalctl --user -u stitch-billing.service -n 10
+```
+
+Para desactivar el cambio elegí **Solo GitHub** y comprobá que desaparezca la variable antes de detener el timer. Si la PC está desconectada, los trabajos directos pueden quedar en cola hasta que se reconecte. Conservá el agente actualizado para los pedidos en curso.
+
 ## Cuenta del agente
 
 El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor predeterminado `franprince`. Debe coincidir con la cuenta personal configurada en el worker y en la sesión de GitHub de la PC. Una cuenta inválida impide el arranque. Los proyectos de otro propietario se descartan. No compartas el directorio de reservas entre cuentas. Para actualizar, instalá juntos `agent.py`, `enroll.py`, `native.py` y `postmerge.py` entre jobs y reiniciá `stitch-ci.service`. La verificación especial de producción de Asaichi sigue limitada a la cuenta original.

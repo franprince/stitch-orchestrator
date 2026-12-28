@@ -905,7 +905,7 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect((await state()).quota).toEqual(quota);
   expect((await send("/worker", { ...save, csrf }, "https://example.org")).status).toBe(403);
   expect((await send("/worker", { ...save, csrf: "wrong" })).status).toBe(403);
-  for (const limit of ["00", "-1", "1.5", "1e2", "10000", "", "NaN"])
+  for (const limit of ["-1", "1.5", "1e2", "10000", "", "NaN"])
     expect((await send("/worker", { ...save, csrf, limit })).status).toBe(400);
   expect((await send("/worker", { ...save, csrf, "cap.other": "1" })).status).toBe(400);
   expect((await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status).toBe(400);
@@ -13673,6 +13673,19 @@ test("sendMutation always sends Accept: application/json and classifies outcomes
   ).toMatchObject({ outcome: "stale", status: 409 });
 
   nextResponse = () =>
+    Response.json({ result: "invalid", error: "Límites inválidos" }, { status: 400 });
+  expect(
+    await sendMutation("/dashboard/worker", { action: "save" }, { staleStatuses: [409] }),
+  ).toMatchObject({
+    outcome: "validation_error",
+    status: 400,
+    data: { result: "invalid", error: "Límites inválidos" },
+  });
+  expect(
+    await sendMutation("/dashboard/resolve", { action: "observe" }, { staleStatuses: [400, 409] }),
+  ).toMatchObject({ outcome: "stale", status: 400 });
+
+  nextResponse = () =>
     Response.json({ error: "stale csrf", code: "csrf_mismatch" }, { status: 403 });
   expect(await sendMutation("/dashboard/worker", { action: "pause" })).toMatchObject({
     outcome: "csrf_mismatch",
@@ -25593,6 +25606,983 @@ test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, s
   h.window.onhashchange();
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("leading-zero integers normalize cleanly on /dashboard/worker while bounds and negatives remain rejected", async () => {
+  const { panel, send, login } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_zero",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
+  });
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo],
+    new StitchLoops(
+      "test",
+      () => "",
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: panel.batchRepos },
+  );
+  panel.loops.wake = () => {};
+  await login();
+  const { csrf, quota, loopCapacity } = await (await send("/data")).json();
+
+  // Leading-zero values in claudeLimit and batchLimit save as normalized integers.
+  const projectRes = await send(
+    "/worker",
+    {
+      action: "project",
+      repo,
+      revision: String(quota.revision),
+      ci: "auto",
+      reviewer: "claude",
+      selection: "claude",
+      opinion: "claude",
+      claudeLimit: "05",
+      batchLimit: "05",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(projectRes.status).toBe(200);
+  const afterProject = (await projectRes.json()).snapshot;
+  expect(afterProject.projectSettings.find((p: any) => p.repo === repo)?.routine?.limit).toBe(5);
+  expect(afterProject.quota.caps[repo]).toBe(5);
+
+  // Leading-zero values in global limit, cap.*, busySeconds, idleSeconds, singleMinutes, loopLimit, and loopCredit save cleanly.
+  const saveRes = await send(
+    "/worker",
+    {
+      action: "save",
+      revision: String(afterProject.quota.revision),
+      limit: "05",
+      ["cap." + repo]: "00",
+      busySeconds: "030",
+      idleSeconds: "060",
+      singleMinutes: "00",
+      loopRevision: String(loopCapacity.revision),
+      loopLimit: "07",
+      loopCredit: "0048",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(saveRes.status).toBe(200);
+  const afterSave = (await saveRes.json()).snapshot;
+  expect(afterSave.quota).toMatchObject({
+    limit: 5,
+    busySeconds: 30,
+    idleSeconds: 60,
+    singleMinutes: 0,
+    caps: { [repo]: 0 },
+  });
+  expect(afterSave.loopCapacity).toMatchObject({
+    limit: 7,
+    credit: { limit: 48 },
+  });
+  expect(panel.loops.settings().limit).toBe(7);
+  expect(panel.loops.budget.limit).toBe(48);
+
+  // Boundary leading-zero values for loopLimit ([1, 20]) and loopCredit ([0, 9999]) normalize and persist.
+  const minLoopRes = await send(
+    "/worker",
+    {
+      action: "save",
+      revision: String(afterSave.quota.revision),
+      limit: "5",
+      loopRevision: String(afterSave.loopCapacity.revision),
+      loopLimit: "01",
+      loopCredit: "00",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(minLoopRes.status).toBe(200);
+  const afterMinLoop = (await minLoopRes.json()).snapshot;
+  expect(afterMinLoop.loopCapacity).toMatchObject({
+    limit: 1,
+    credit: { limit: 0 },
+  });
+
+  const maxLoopRes = await send(
+    "/worker",
+    {
+      action: "save",
+      revision: String(afterMinLoop.quota.revision),
+      limit: "5",
+      loopRevision: String(afterMinLoop.loopCapacity.revision),
+      loopLimit: "020",
+      loopCredit: "09999",
+      csrf,
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(maxLoopRes.status).toBe(200);
+  const afterMaxLoop = (await maxLoopRes.json()).snapshot;
+  expect(afterMaxLoop.loopCapacity).toMatchObject({
+    limit: 20,
+    credit: { limit: 9999 },
+  });
+  expect(panel.loops.settings().limit).toBe(20);
+  expect(panel.loops.budget.limit).toBe(9999);
+
+  // Out-of-range and negative values still return HTTP 400 Límites inválidos.
+  const invalidCases: Record<string, string>[] = [
+    { limit: "-1" },
+    { limit: "10000" },
+    { limit: "010000" },
+    { ["cap." + repo]: "-1" },
+    { ["cap." + repo]: "10000" },
+    { busySeconds: "014" },
+    { loopLimit: "0" },
+    { loopLimit: "00" },
+    { loopLimit: "21" },
+    { loopLimit: "021" },
+    { loopLimit: "-1" },
+    { loopLimit: "1.5" },
+    { loopLimit: "" },
+    { loopCredit: "-1" },
+    { loopCredit: "10000" },
+    { loopCredit: "010000" },
+    { loopCredit: "1.5" },
+    { loopCredit: "" },
+  ];
+  for (const bad of invalidCases) {
+    const res = await send(
+      "/worker",
+      {
+        action: "save",
+        revision: String(afterMaxLoop.quota.revision),
+        limit: "5",
+        loopRevision: String(afterMaxLoop.loopCapacity.revision),
+        loopLimit: "20",
+        loopCredit: "9999",
+        csrf,
+        ...bad,
+      },
+      origin,
+      { accept: "application/json" },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ result: "invalid", error: "Límites inválidos" });
+  }
+  expect(panel.worker.controls.read().limit).toBe(5);
+  expect(panel.loops.settings().limit).toBe(20);
+  expect(panel.loops.budget.limit).toBe(9999);
+});
+
+test("HTTP 400 validation errors keep settings forms recoverable and HTTP 409 does not block Proyectos navigation", async () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_nav",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_ID: "trig_nav2",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_TOKEN: "private-token",
+  });
+  const settings = panel.snapshot("csrf-initial");
+  const snap = sampleSnapshot({
+    csrf: "csrf-initial",
+    quota: settings.quota,
+    projectSettings: settings.projectSettings,
+    selectors: settings.selectors,
+  });
+
+  let fetchHandler: (url: string, init?: RequestInit) => Promise<Response> = async () =>
+    Response.json(
+      { result: "invalid", error: "Límites inválidos", snapshot: snap },
+      { status: 400 },
+    );
+  const postedBodies: URLSearchParams[] = [];
+
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (init?.body instanceof URLSearchParams) postedBodies.push(init.body);
+      return fetchHandler(url, init);
+    },
+  });
+
+  const detail = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detail.contains = (node: any) => {
+    let cur = node;
+    while (cur) {
+      if (cur === detail || cur === detailContent) return true;
+      cur = cur._parent;
+    }
+    return false;
+  };
+  detailContent.querySelector = (sel: string) =>
+    sel === '.service-tab[aria-selected="true"]'
+      ? (collectNodes(
+          detailContent,
+          (n) =>
+            String(n.className).includes("service-tab") &&
+            n.getAttribute("aria-selected") === "true",
+        )[0] ?? null)
+      : null;
+
+  const wireFormTree = (form: any) => {
+    form.setAttribute("action", "/dashboard/worker");
+    form.isConnected = true;
+    form.querySelectorAll = (sel: string) => {
+      if (sel.includes('type="number"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.type === "number");
+      if (sel.includes('name="csrf"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.name === "csrf");
+      if (sel.includes('type="submit"'))
+        return collectNodes(
+          form,
+          (n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"),
+        );
+      return [];
+    };
+  };
+
+  // 1. Proyectos: HTTP 400 keeps submit visible & enabled, does not lock, and allows edit + resubmit with 05 normalization.
+  h.api.healthDetail({ tab: "projects", repo });
+  const projectPanel = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const projectForm = collectNodes(projectPanel, (n) => n.tagName === "FORM")[0];
+  wireFormTree(projectForm);
+  const projectSubmit = collectNodes(
+    projectForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const projectAlert = collectNodes(projectForm, (n) =>
+    String(n.className).includes("modal-alert"),
+  )[0];
+  const claudeInput = collectNodes(projectForm, (n) => n.name === "claudeLimit")[0];
+  const batchInput = collectNodes(projectForm, (n) => n.name === "batchLimit")[0];
+
+  claudeInput.value = "-1";
+  await h.api.submitMutation(projectForm, projectSubmit, "worker");
+  expect(collectText(projectAlert)).toContain("Límites inválidos");
+  expect(projectForm._modalMutation.isLocked()).toBeFalse();
+  expect(projectSubmit.hidden).toBeFalse();
+  expect(projectSubmit.disabled).toBeFalse();
+
+  // Client normalizes "05" on blur and before submit, and retry succeeds without closing modal.
+  claudeInput.value = "05";
+  claudeInput.onblur();
+  expect(claudeInput.value).toBe("5");
+  batchInput.value = "05";
+  fetchHandler = async () =>
+    Response.json({
+      result: "project",
+      snapshot: { ...snap, csrf: "csrf-2" },
+    });
+  await h.api.submitMutation(projectForm, projectSubmit, "worker");
+  expect(batchInput.value).toBe("5");
+  expect(postedBodies[postedBodies.length - 1]?.get("claudeLimit")).toBe("5");
+  expect(postedBodies[postedBodies.length - 1]?.get("batchLimit")).toBe("5");
+
+  // 2. Límites globales: HTTP 400 keeps Guardar cambios visible & enabled and allows immediate resubmit.
+  h.api.healthDetail({ tab: "limits" });
+  const limitsPanel = collectNodes(detailContent, (n) => n.id === "service-panel-limits")[0];
+  const limitsForm = collectNodes(limitsPanel, (n) => n.tagName === "FORM")[0];
+  wireFormTree(limitsForm);
+  const limitsSubmit = collectNodes(
+    limitsForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const limitsAlert = collectNodes(limitsForm, (n) => n.getAttribute("role") === "alert")[0];
+  const limitInput = collectNodes(limitsForm, (n) => n.name === "limit")[0];
+
+  fetchHandler = async () =>
+    Response.json(
+      { result: "invalid", error: "Límites inválidos", snapshot: snap },
+      { status: 400 },
+    );
+  limitInput.value = "-1";
+  await h.api.submitMutation(limitsForm, limitsSubmit, "worker");
+  expect(collectText(limitsAlert)).toContain("Límites inválidos");
+  expect(limitsForm._modalMutation.isLocked()).toBeFalse();
+  expect(limitsSubmit.hidden).toBeFalse();
+  expect(limitsSubmit.disabled).toBeFalse();
+
+  limitInput.value = "05";
+  fetchHandler = async () =>
+    Response.json({ result: "save", snapshot: { ...snap, csrf: "csrf-3" } });
+  await h.api.submitMutation(limitsForm, limitsSubmit, "worker");
+  expect(limitInput.value).toBe("5");
+  expect(postedBodies[postedBodies.length - 1]?.get("limit")).toBe("5");
+
+  // 3. Pausa: HTTP 400 keeps pause action buttons enabled and form unlocked.
+  h.api.healthDetail({ tab: "pause" });
+  const pausePanel = collectNodes(detailContent, (n) => n.id === "service-panel-pause")[0];
+  const pauseForm = collectNodes(pausePanel, (n) => n.tagName === "FORM")[0];
+  wireFormTree(pauseForm);
+  const pauseSubmit = collectNodes(
+    pauseForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pauseAlert = collectNodes(pauseForm, (n) => n.getAttribute("role") === "alert")[0];
+  fetchHandler = async () =>
+    Response.json(
+      { result: "invalid", error: "Límites inválidos", snapshot: snap },
+      { status: 400 },
+    );
+  await h.api.submitMutation(pauseForm, pauseSubmit, "worker");
+  expect(collectText(pauseAlert)).toContain("Límites inválidos");
+  expect(pauseForm._modalMutation.isLocked()).toBeFalse();
+  expect(pauseSubmit.disabled).toBeFalse();
+
+  // 4. Proyectos: HTTP 409 locks submit with Actualizar panel, but tabs, project selector, and Selector de modelos stay clickable and reset locked state.
+  h.api.healthDetail({ tab: "projects", repo });
+  const pPanel409 = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pForm409 = collectNodes(pPanel409, (n) => n.tagName === "FORM")[0];
+  wireFormTree(pForm409);
+  const pSubmit409 = collectNodes(
+    pForm409,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const repoSelect = collectNodes(pForm409, (n) => n.name === "repo")[0];
+  const tabBtn = (id: string) =>
+    collectNodes(detailContent, (n) => n.id === "service-tab-" + id)[0];
+
+  // Trigger HTTP 409 stale lock.
+  fetchHandler = async () =>
+    Response.json({ result: "stale", snapshot: { ...snap, csrf: "csrf-409" } }, { status: 409 });
+  await h.api.submitMutation(pForm409, pSubmit409, "worker");
+  expect(pForm409._modalMutation.isLocked()).toBeTrue();
+  expect(pSubmit409.hidden).toBeTrue();
+  expect(pSubmit409.disabled).toBeTrue();
+
+  // While busy, navigation must remain blocked.
+  pForm409.dataset.busy = "1";
+  tabBtn("status").click();
+  expect(pPanel409.hidden).toBeFalse();
+  delete pForm409.dataset.busy;
+
+  // Switching to Estado tab works while locked and resets Proyectos locked state.
+  tabBtn("status").click();
+  expect(collectNodes(detailContent, (n) => n.id === "service-panel-status")[0].hidden).toBeFalse();
+  expect(pForm409._modalMutation.isLocked()).toBeFalse();
+  expect(pSubmit409.hidden).toBeFalse();
+  expect(pSubmit409.disabled).toBeFalse();
+
+  // Return to Proyectos, lock again with 409, then switch projects via repoSelect.onchange.
+  tabBtn("projects").click();
+  await h.api.submitMutation(pForm409, pSubmit409, "worker");
+  expect(pForm409._modalMutation.isLocked()).toBeTrue();
+  repoSelect.value = "spoty-stats";
+  repoSelect.onchange();
+  expect(repoSelect.value).toBe("spoty-stats");
+  expect(pForm409._modalMutation.isLocked()).toBeFalse();
+  expect(pSubmit409.hidden).toBeFalse();
+  expect(pSubmit409.disabled).toBeFalse();
+
+  // Switch back to repo (which has a selector), lock with 409, and click Selector de modelos.
+  repoSelect.value = repo;
+  repoSelect.onchange();
+  await h.api.submitMutation(pForm409, pSubmit409, "worker");
+  expect(pForm409._modalMutation.isLocked()).toBeTrue();
+  const modelsBtn = collectNodes(
+    pForm409,
+    (n) => n.tagName === "BUTTON" && collectText(n).includes("Selector de modelos"),
+  )[0];
+  expect(modelsBtn).toBeDefined();
+  modelsBtn.click();
+  expect(pForm409._modalMutation.isLocked()).toBeFalse();
+  expect(
+    collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
+  ).toHaveLength(1);
+
+  // 5. Proyectos: after HTTP 409 with unsaved edits, navigation prompts for confirmation;
+  // cancelling preserves the edits and stale lock, and confirming releases the lock and navigates.
+  h.api.healthDetail({ tab: "projects", repo });
+  const pPanelDirty = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pFormDirty = collectNodes(pPanelDirty, (n) => n.tagName === "FORM")[0];
+  wireFormTree(pFormDirty);
+  const pSubmitDirty = collectNodes(
+    pFormDirty,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pEditorDirty = collectNodes(pFormDirty, (n) =>
+    String(n.className).includes("project-editor"),
+  )[0];
+  const pRepoSelectDirty = collectNodes(pFormDirty, (n) => n.name === "repo")[0];
+  const pConfirmDirty = collectNodes(pFormDirty, (n) =>
+    String(n.className).includes("pause-confirm"),
+  )[0];
+  const cancelConfirmBtn = () =>
+    collectNodes(
+      pConfirmDirty,
+      (n) => n.tagName === "BUTTON" && collectText(n) === "Seguir editando",
+    )[0];
+  const proceedConfirmBtn = () =>
+    collectNodes(
+      pConfirmDirty,
+      (n) => n.tagName === "BUTTON" && collectText(n) === "Descartar cambios",
+    )[0];
+
+  const markDirtyAndLock409 = async (value: string) => {
+    wireFormTree(pFormDirty);
+    const input = collectNodes(pFormDirty, (n) => n.name === "claudeLimit")[0];
+    input.value = value;
+    pEditorDirty.oninput();
+    fetchHandler = async () =>
+      Response.json({ result: "stale", snapshot: { ...snap, csrf: "csrf-409" } }, { status: 409 });
+    await h.api.submitMutation(pFormDirty, pSubmitDirty, "worker");
+    expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+    return input;
+  };
+
+  // 5a. Tab switch after 409 with unsaved edits
+  const dirtyClaude1 = await markDirtyAndLock409("12");
+  tabBtn("status").click();
+  expect(pConfirmDirty.hidden).toBeFalse();
+  expect(pPanelDirty.hidden).toBeFalse();
+  expect(collectNodes(detailContent, (n) => n.id === "service-panel-status")[0].hidden).toBeTrue();
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude1.value).toBe("12");
+
+  // Cancel keeps edits, stays on Proyectos, and keeps the 409 lock intact.
+  cancelConfirmBtn().onclick();
+  expect(pConfirmDirty.hidden).toBeTrue();
+  expect(pPanelDirty.hidden).toBeFalse();
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(pSubmitDirty.hidden).toBeTrue();
+  expect(dirtyClaude1.value).toBe("12");
+
+  // Confirm discards edits, releases the lock, and switches to Estado.
+  tabBtn("status").click();
+  expect(pConfirmDirty.hidden).toBeFalse();
+  proceedConfirmBtn().onclick();
+  expect(pConfirmDirty.hidden).toBeTrue();
+  expect(collectNodes(detailContent, (n) => n.id === "service-panel-status")[0].hidden).toBeFalse();
+  expect(pFormDirty._modalMutation.isLocked()).toBeFalse();
+  expect(pSubmitDirty.hidden).toBeFalse();
+  expect(pSubmitDirty.disabled).toBeFalse();
+
+  // 5b. Project selector switch after 409 with unsaved edits
+  tabBtn("projects").click();
+  const dirtyClaude2 = await markDirtyAndLock409("34");
+  pRepoSelectDirty.value = "spoty-stats";
+  pRepoSelectDirty.onchange();
+  expect(pConfirmDirty.hidden).toBeFalse();
+  expect(pRepoSelectDirty.value).toBe(repo);
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude2.value).toBe("34");
+
+  cancelConfirmBtn().onclick();
+  expect(pConfirmDirty.hidden).toBeTrue();
+  expect(pRepoSelectDirty.value).toBe(repo);
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude2.value).toBe("34");
+
+  pRepoSelectDirty.value = "spoty-stats";
+  pRepoSelectDirty.onchange();
+  proceedConfirmBtn().onclick();
+  expect(pRepoSelectDirty.value).toBe("spoty-stats");
+  expect(pFormDirty._modalMutation.isLocked()).toBeFalse();
+  expect(pSubmitDirty.hidden).toBeFalse();
+  expect(pSubmitDirty.disabled).toBeFalse();
+
+  // 5c. Selector de modelos link after 409 with unsaved edits
+  pRepoSelectDirty.value = repo;
+  pRepoSelectDirty.onchange();
+  const dirtyClaude3 = await markDirtyAndLock409("56");
+  const dirtyModelsBtn = collectNodes(
+    pFormDirty,
+    (n) => n.tagName === "BUTTON" && collectText(n).includes("Selector de modelos"),
+  )[0];
+  expect(dirtyModelsBtn).toBeDefined();
+  dirtyModelsBtn.click();
+  expect(pConfirmDirty.hidden).toBeFalse();
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude3.value).toBe("56");
+  expect(
+    collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
+  ).toHaveLength(0);
+
+  cancelConfirmBtn().onclick();
+  expect(pConfirmDirty.hidden).toBeTrue();
+  expect(pFormDirty._modalMutation.isLocked()).toBeTrue();
+  expect(dirtyClaude3.value).toBe("56");
+  expect(
+    collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
+  ).toHaveLength(0);
+
+  dirtyModelsBtn.click();
+  proceedConfirmBtn().onclick();
+  expect(pFormDirty._modalMutation.isLocked()).toBeFalse();
+  expect(
+    collectNodes(detailContent, (n) => String(n.className).includes("selector-panel")),
+  ).toHaveLength(1);
+
+  // 6. Proyectos: resetting a stale 409 form rebuilds hidden revision and displayed project settings
+  // from the returned snapshot so subsequent saves send the new revision and succeed.
+  h.api.healthDetail({ tab: "projects", repo });
+  const pPanelRebuild = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pFormRebuild = collectNodes(pPanelRebuild, (n) => n.tagName === "FORM")[0];
+  const pSubmitRebuild = collectNodes(
+    pFormRebuild,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pEditorRebuild = collectNodes(pFormRebuild, (n) =>
+    String(n.className).includes("project-editor"),
+  )[0];
+  const pConfirmRebuild = collectNodes(pFormRebuild, (n) =>
+    String(n.className).includes("pause-confirm"),
+  )[0];
+  const pTabRebuild = (id: string) =>
+    collectNodes(detailContent, (n) => n.id === "service-tab-" + id)[0];
+
+  const baseRev = settings.quota.revision ?? 0;
+  const freshRev1 = baseRev + 1;
+  const freshProjectSettings1 = settings.projectSettings.map((entry) =>
+    entry.repo === repo
+      ? {
+          ...entry,
+          ci: "github" as const,
+          routine: entry.routine ? { ...entry.routine, limit: 19 } : entry.routine,
+        }
+      : entry.repo === "spoty-stats"
+        ? { ...entry, ci: "github" as const }
+        : entry,
+  );
+  const freshSnap1 = sampleSnapshot({
+    csrf: "csrf-rebuild-1",
+    quota: {
+      ...settings.quota,
+      revision: freshRev1,
+      caps: { ...settings.quota.caps, [repo]: 8 },
+    },
+    projectSettings: freshProjectSettings1,
+    selectors: settings.selectors,
+  });
+
+  // Dirty the form, submit, and receive HTTP 409 with freshSnap1.
+  wireFormTree(pFormRebuild);
+  const rebuildClaudeBefore = collectNodes(pFormRebuild, (n) => n.name === "claudeLimit")[0];
+  rebuildClaudeBefore.value = "77";
+  pEditorRebuild.oninput();
+  fetchHandler = async () =>
+    Response.json({ result: "stale", snapshot: freshSnap1 }, { status: 409 });
+  await h.api.submitMutation(pFormRebuild, pSubmitRebuild, "worker");
+  expect(pFormRebuild._modalMutation.isLocked()).toBeTrue();
+
+  // Switch tab to Estado, confirm discarding edits, and return to Proyectos.
+  pTabRebuild("status").click();
+  expect(pConfirmRebuild.hidden).toBeFalse();
+  collectNodes(
+    pConfirmRebuild,
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Descartar cambios",
+  )[0].onclick();
+  pTabRebuild("projects").click();
+
+  // Controls must now reflect freshSnap1's revision and settings.
+  const revInputAfterTab = collectNodes(pFormRebuild, (n) => n.name === "revision")[0];
+  expect(String(revInputAfterTab.value)).toBe(String(freshRev1));
+  const rebuildClaudeAfter = collectNodes(pFormRebuild, (n) => n.name === "claudeLimit")[0];
+  const rebuildBatchAfter = collectNodes(pFormRebuild, (n) => n.name === "batchLimit")[0];
+  const rebuildCiAfter = collectNodes(pFormRebuild, (n) => n.name === "ci")[0];
+  expect(String(rebuildClaudeAfter.value)).toBe("19");
+  expect(String(rebuildBatchAfter.value)).toBe("8");
+  expect(rebuildCiAfter.value).toBe("github");
+  expect(pSubmitRebuild.disabled).toBeFalse();
+
+  // Submitting now sends freshRev1 and succeeds with HTTP 200.
+  let submittedRev1 = "";
+  fetchHandler = async (_url, init) => {
+    submittedRev1 = new URLSearchParams(String(init?.body ?? "")).get("revision") ?? "";
+    return Response.json({ result: "project", snapshot: freshSnap1 }, { status: 200 });
+  };
+  wireFormTree(pFormRebuild);
+  await h.api.submitMutation(pFormRebuild, pSubmitRebuild, "worker");
+  expect(submittedRev1).toBe(String(freshRev1));
+
+  // Trigger another HTTP 409 with freshRev2 and switch to spoty-stats via repoSelect.
+  const pPanelRebuild2 = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const pFormRebuild2 = collectNodes(pPanelRebuild2, (n) => n.tagName === "FORM")[0];
+  const pSubmitRebuild2 = collectNodes(
+    pFormRebuild2,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  const pRepoSelectRebuild2 = collectNodes(pFormRebuild2, (n) => n.name === "repo")[0];
+  const freshRev2 = baseRev + 2;
+  const freshSnap2 = sampleSnapshot({
+    csrf: "csrf-rebuild-2",
+    quota: {
+      ...settings.quota,
+      revision: freshRev2,
+      caps: { ...settings.quota.caps, [repo]: 8 },
+    },
+    projectSettings: freshProjectSettings1.map((entry) =>
+      entry.repo === "spoty-stats" ? { ...entry, ci: "auto" as const } : entry,
+    ),
+    selectors: settings.selectors,
+  });
+  fetchHandler = async () =>
+    Response.json({ result: "stale", snapshot: freshSnap2 }, { status: 409 });
+  wireFormTree(pFormRebuild2);
+  await h.api.submitMutation(pFormRebuild2, pSubmitRebuild2, "worker");
+  expect(pFormRebuild2._modalMutation.isLocked()).toBeTrue();
+
+  pRepoSelectRebuild2.value = "spoty-stats";
+  pRepoSelectRebuild2.onchange();
+  expect(pFormRebuild2._modalMutation.isLocked()).toBeFalse();
+  const revInputAfterSwitch = collectNodes(pFormRebuild2, (n) => n.name === "revision")[0];
+  const spotyCiAfterSwitch = collectNodes(pFormRebuild2, (n) => n.name === "ci")[0];
+  expect(String(revInputAfterSwitch.value)).toBe(String(freshRev2));
+  expect(spotyCiAfterSwitch.value).toBe("auto");
+
+  let submittedRev2 = "";
+  fetchHandler = async (_url, init) => {
+    submittedRev2 = new URLSearchParams(String(init?.body ?? "")).get("revision") ?? "";
+    return Response.json({ result: "project", snapshot: freshSnap2 }, { status: 200 });
+  };
+  wireFormTree(pFormRebuild2);
+  await h.api.submitMutation(pFormRebuild2, pSubmitRebuild2, "worker");
+  expect(submittedRev2).toBe(String(freshRev2));
+});
+
+test("HTTP 400 remains a stale conflict for non-Configuración mutations (recover, release, release-settings)", async () => {
+  const snap = sampleSnapshot({
+    csrf: "csrf-non-settings",
+    repos: [repo],
+    publish: [repo],
+    stopped: [],
+    releases: [
+      {
+        repo,
+        version: "nightly-2026-12-27",
+        state: "failed",
+        start: Date.now() - 120_000,
+        updated: Date.now() - 60_000,
+        retryAt: null,
+      },
+    ],
+    releaseSettings: {
+      [repo]: {
+        revision: 1,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  let fetchHandler: (url: string, init?: RequestInit) => Promise<Response> = async () =>
+    Response.json({ ok: false, error: "Error" }, { status: 400 });
+
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url: string, init?: RequestInit) => fetchHandler(url, init),
+  });
+
+  const detail = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detail.contains = (node: any) => {
+    let cur = node;
+    while (cur) {
+      if (cur === detail || cur === detailContent) return true;
+      cur = cur._parent;
+    }
+    return false;
+  };
+
+  const wireForm = (form: any, action: string) => {
+    form.setAttribute("action", action);
+    form.isConnected = true;
+    form.querySelectorAll = (sel: string) => {
+      if (sel.includes('type="number"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.type === "number");
+      if (sel.includes('name="csrf"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.name === "csrf");
+      if (sel.includes('type="submit"'))
+        return collectNodes(
+          form,
+          (n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"),
+        );
+      return [];
+    };
+  };
+
+  const assertStale400 = (form: any, submitBtn: any, expectedMessage: string) => {
+    const alert = collectNodes(form, (n) => String(n.className).includes("modal-alert"))[0];
+    const refreshBtn = collectNodes(
+      form,
+      (n) => n.tagName === "BUTTON" && collectText(n).includes("Actualizar panel"),
+    )[0];
+    expect(collectText(alert)).toContain(expectedMessage);
+    expect(form._modalMutation.isLocked()).toBeTrue();
+    expect(submitBtn.hidden).toBeTrue();
+    expect(submitBtn.disabled).toBeTrue();
+    expect(refreshBtn).toBeDefined();
+    expect(String(refreshBtn.className)).toContain("primary");
+  };
+
+  // 1. Batch recovery (kind === "recover"): HTTP 400 locks modal as stale conflict.
+  const recoverForm = h.api.modalRetryForm({
+    kind: "recover",
+    fields: [["id", "held-400"]],
+    label: "Reintentar lote",
+    hint: "Verifica el lote antes de encolar.",
+  });
+  h.api.showDetail("Lote held-40", recoverForm);
+  wireForm(recoverForm, "/dashboard/batch-recover");
+  const recoverSubmit = collectNodes(
+    recoverForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  fetchHandler = async () =>
+    Response.json(
+      { ok: false, result: "invalid-path", reason: "Ruta inválida", error: "Ruta inválida" },
+      { status: 400 },
+    );
+  await h.api.submitMutation(recoverForm, recoverSubmit, "recover");
+  assertStale400(recoverForm, recoverSubmit, "Ruta inválida");
+
+  // 2. Release retry in detail modal (kind === "release"): HTTP 400 locks modal as stale conflict.
+  const releaseRetryForm = h.api.modalRetryForm({
+    kind: "release",
+    fields: [
+      ["repo", repo],
+      ["confirm", repo],
+      ["retry", "nightly-2026-12-27"],
+    ],
+    label: "Reintentar release",
+    hint: "Reintenta la release fallida.",
+  });
+  h.api.showDetail("Release · " + repo, releaseRetryForm);
+  wireForm(releaseRetryForm, "/dashboard/release");
+  const releaseRetrySubmit = collectNodes(
+    releaseRetryForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  fetchHandler = async () =>
+    Response.json({ result: "invalid", error: "Proyecto no habilitado" }, { status: 400 });
+  await h.api.submitMutation(releaseRetryForm, releaseRetrySubmit, "release");
+  assertStale400(releaseRetryForm, releaseRetrySubmit, "Proyecto no habilitado");
+
+  // 3. Release policy settings (kind === "release-settings"): HTTP 400 locks modal as stale conflict.
+  h.api.editReleasePolicy(repo);
+  const rsForm = collectNodes(detailContent, (n) => n.tagName === "FORM")[0];
+  wireForm(rsForm, "/dashboard/release-settings");
+  const rsSubmit = collectNodes(rsForm, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+  fetchHandler = async () =>
+    Response.json(
+      { result: "invalid", error: "Revisá los días, el horario y los límites." },
+      { status: 400 },
+    );
+  await h.api.submitMutation(rsForm, rsSubmit, "release-settings");
+  assertStale400(rsForm, rsSubmit, "Revisá los días, el horario y los límites.");
+
+  // 4. Manual release modal (#modal, kind === "release"): HTTP 400 locks modal as stale conflict.
+  const manualRelease = createReleaseModal409Harness(snap, async () =>
+    Response.json({ result: "invalid", error: "Proyecto no habilitado" }, { status: 400 }),
+  );
+  manualRelease.getEl("new").onclick();
+  await manualRelease.env.submitMutation(
+    manualRelease.modalForm,
+    manualRelease.modalSubmit,
+    "release",
+  );
+  const manualAlert = manualRelease
+    .walk(manualRelease.modalForm)
+    .find((n) => n.getAttribute?.("role") === "alert");
+  const manualRefresh = manualRelease
+    .walk(manualRelease.modalForm)
+    .find((n) => n.tagName === "BUTTON" && manualRelease.textOf(n).includes("Actualizar panel"));
+  expect(manualRelease.textOf(manualAlert)).toContain("Proyecto no habilitado");
+  expect(manualRelease.modalForm._modalMutation.isLocked()).toBeTrue();
+  expect(manualRelease.modalSubmit.hidden).toBeTrue();
+  expect(manualRelease.modalSubmit.disabled).toBeTrue();
+  expect(manualRefresh).toBeDefined();
+});
+
+test("submitMutation limits pre-submit numeric normalization to Configuración (worker) forms and preserves original values for other operations", async () => {
+  const { panel } = setup("42");
+  const settings = panel.snapshot("csrf-norm-scope");
+  const targetRepo = settings.projectSettings[0]?.repo ?? repo;
+  const snap = sampleSnapshot({
+    csrf: "csrf-norm-scope",
+    repos: [targetRepo],
+    publish: [targetRepo],
+    quota: settings.quota,
+    projectSettings: settings.projectSettings,
+    selectors: settings.selectors,
+    running: null,
+    waiting: [],
+    held: [
+      {
+        id: "held-norm",
+        repo: targetRepo,
+        prs: [1],
+        items: [{ pr: 1, title: "Held PR", head: "sha-norm", state: "open" }],
+        state: "hold",
+        reason: "manual",
+        started: Date.now() - 60_000,
+        updated: Date.now() - 30_000,
+      },
+    ],
+    stopped: [],
+    releases: [
+      {
+        repo: targetRepo,
+        version: "nightly-2026-12-27",
+        state: "failed",
+        start: Date.now() - 120_000,
+        updated: Date.now() - 60_000,
+        retryAt: null,
+      },
+    ],
+    releaseSettings: {
+      [targetRepo]: {
+        revision: 1,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  const sentBodies: { url: string; params: URLSearchParams }[] = [];
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      sentBodies.push({ url, params: new URLSearchParams(String(init?.body ?? "")) });
+      return Response.json({ ok: true, data: snap }, { status: 200 });
+    },
+  });
+
+  const detail = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detail.contains = (node: any) => {
+    let cur = node;
+    while (cur) {
+      if (cur === detail || cur === detailContent) return true;
+      cur = cur._parent;
+    }
+    return false;
+  };
+
+  const wireForm = (form: any, action: string) => {
+    form.setAttribute("action", action);
+    form.isConnected = true;
+    form.querySelectorAll = (sel: string) => {
+      if (sel.includes('type="number"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.type === "number");
+      if (sel.includes('name="csrf"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.name === "csrf");
+      if (sel.includes('type="submit"'))
+        return collectNodes(
+          form,
+          (n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"),
+        );
+      return [];
+    };
+  };
+
+  // 1. Release settings (kind === "release-settings"): original values are preserved.
+  h.api.editReleasePolicy(targetRepo);
+  const rsForm = collectNodes(detailContent, (n) => n.tagName === "FORM")[0];
+  wireForm(rsForm, "/dashboard/release-settings");
+  const timeoutInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "timeoutMinutes",
+  )[0];
+  const retriesInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "retries",
+  )[0];
+  const retryMinutesInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "retryMinutes",
+  )[0];
+  timeoutInput.value = "060";
+  retriesInput.value = "02";
+  retryMinutesInput.value = "05";
+  const rsSubmit = collectNodes(rsForm, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+  await h.api.submitMutation(rsForm, rsSubmit, "release-settings");
+  expect(timeoutInput.value).toBe("060");
+  expect(retriesInput.value).toBe("02");
+  expect(retryMinutesInput.value).toBe("05");
+  expect(sentBodies[0]?.params.get("timeoutMinutes")).toBe("060");
+  expect(sentBodies[0]?.params.get("retries")).toBe("02");
+  expect(sentBodies[0]?.params.get("retryMinutes")).toBe("05");
+
+  // 2. Batch recovery (kind === "recover"): original values are preserved.
+  const recoverForm = h.api.modalRetryForm({
+    kind: "recover",
+    fields: [["id", "held-norm"]],
+    label: "Reintentar lote",
+    hint: "Verifica el lote antes de encolar.",
+  });
+  const recoverNumber = Object.assign(h.document.createElement("input"), {
+    type: "number",
+    name: "attempt",
+    value: "03",
+  });
+  recoverForm.append(recoverNumber);
+  h.api.showDetail("Lote held-norm", recoverForm);
+  wireForm(recoverForm, "/dashboard/batch-recover");
+  const recoverSubmit = collectNodes(
+    recoverForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(recoverForm, recoverSubmit, "recover");
+  expect(recoverNumber.value).toBe("03");
+  expect(sentBodies[1]?.params.get("attempt")).toBe("03");
+
+  // 3. Release retry (kind === "release"): original values are preserved.
+  const releaseForm = h.api.modalRetryForm({
+    kind: "release",
+    fields: [
+      ["repo", targetRepo],
+      ["confirm", targetRepo],
+      ["retry", "nightly-2026-12-27"],
+    ],
+    label: "Reintentar release",
+    hint: "Reintenta la release fallida.",
+  });
+  const releaseNumber = Object.assign(h.document.createElement("input"), {
+    type: "number",
+    name: "window",
+    value: "04",
+  });
+  releaseForm.append(releaseNumber);
+  h.api.showDetail("Release · " + targetRepo, releaseForm);
+  wireForm(releaseForm, "/dashboard/release");
+  const releaseSubmit = collectNodes(
+    releaseForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(releaseForm, releaseSubmit, "release");
+  expect(releaseNumber.value).toBe("04");
+  expect(sentBodies[2]?.params.get("window")).toBe("04");
+
+  // 4. Configuración (kind === "worker"): leading-zero numeric inputs are normalized before submit.
+  h.api.healthDetail({ tab: "projects", repo: targetRepo });
+  const projectPanel = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const workerForm = collectNodes(projectPanel, (n) => n.tagName === "FORM")[0];
+  wireForm(workerForm, "/dashboard/worker");
+  const workerLimit = collectNodes(
+    workerForm,
+    (n) => n.tagName === "INPUT" && n.type === "number" && n.name === "batchLimit",
+  )[0];
+  workerLimit.value = "05";
+  const workerSubmit = collectNodes(
+    workerForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(workerForm, workerSubmit, "worker");
+  expect(workerLimit.value).toBe("5");
+  expect(sentBodies[3]?.params.get("batchLimit")).toBe("5");
 });
 
 test("Loops taskDetail renders Stitch outcome callout for FAILED and PR-less COMPLETED tasks, omits empty outcomes, and keeps plain-text safety", async () => {
