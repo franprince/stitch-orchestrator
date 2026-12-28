@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checks, workflows } from "./ci-config";
@@ -1641,4 +1641,88 @@ test("queued creation checks matching refs after validating CI workflow before c
     state: "blocked",
     reason: { code: "existing_branch" },
   });
+});
+
+test("maintainRepos captures the current time when each repository starts unless now is explicit", async () => {
+  const firstRepo = "nihongo-renshuu";
+  const waitingRepo = "asaichi-coffee";
+  const setup = () => {
+    const fixtures: Record<string, ReturnType<typeof fixture>> = {
+      [firstRepo]: fixture(firstRepo),
+      [waitingRepo]: fixture(waitingRepo),
+    };
+    const db = new Queue().db;
+    const runner = new Releases(db, (name) => fixtures[name].api, 1);
+    return { fixtures, runner };
+  };
+
+  const t0 = start + minute;
+  try {
+    // 1. Without explicit `now`, a waiting repo must not inherit the batch start time.
+    const { fixtures, runner } = setup();
+    for (const name of [firstRepo, waitingRepo] as const) {
+      runner.enqueue(name, "original", new Date(start));
+      await runner.tick([name], new Date(start));
+      const latest = runner.list().find((item) => item.repo === name)!;
+      runner.save(latest, "skipped", "verified", { code: "prepared" });
+      fixtures[name].control.head = dev;
+    }
+
+    let delayed = false;
+    runner.client = (name) =>
+      runner.controls.guard(name, async (path, method, body) => {
+        if (!delayed && name === firstRepo && !method && path === "branches/develop") {
+          delayed = true;
+          await Bun.sleep(10);
+          setSystemTime(new Date(t0 + 2 * minute));
+        }
+        return fixtures[name].api(path, method, body);
+      });
+
+    setSystemTime(new Date(t0));
+    await runner.maintainRepos([firstRepo, waitingRepo], { concurrency: 1 });
+
+    // 15 minutes after batch start, only 13 minutes have elapsed since waitingRepo started.
+    const earlyWaitingEnqueue = await runner.maintain(waitingRepo, new Date(t0 + 15 * minute));
+    expect(earlyWaitingEnqueue).toBeFalse();
+    expect(runner.listActive([waitingRepo])).toEqual([]);
+
+    // 15 minutes after waitingRepo actually started (t0 + 2m), it is eligible to enqueue.
+    const readyWaitingEnqueue = await runner.maintain(waitingRepo, new Date(t0 + 17 * minute));
+    expect(readyWaitingEnqueue).toBeTrue();
+    expect(runner.listActive([waitingRepo])).toHaveLength(1);
+
+    // 2. With explicit `now`, all repos in the batch use the caller-supplied timestamp.
+    const explicit = setup();
+    for (const name of [firstRepo, waitingRepo] as const) {
+      explicit.runner.enqueue(name, "original", new Date(start));
+      await explicit.runner.tick([name], new Date(start));
+      const latest = explicit.runner.list().find((item) => item.repo === name)!;
+      explicit.runner.save(latest, "skipped", "verified", { code: "prepared" });
+      explicit.fixtures[name].control.head = dev;
+    }
+    let explicitDelayed = false;
+    explicit.runner.client = (name) =>
+      explicit.runner.controls.guard(name, async (path, method, body) => {
+        if (!explicitDelayed && name === firstRepo && !method && path === "branches/develop") {
+          explicitDelayed = true;
+          await Bun.sleep(10);
+          setSystemTime(new Date(t0 + 2 * minute));
+        }
+        return explicit.fixtures[name].api(path, method, body);
+      });
+
+    setSystemTime(new Date(t0));
+    await explicit.runner.maintainRepos([firstRepo, waitingRepo], {
+      concurrency: 1,
+      now: new Date(t0),
+    });
+    const explicitWaitingEnqueue = await explicit.runner.maintain(
+      waitingRepo,
+      new Date(t0 + 15 * minute),
+    );
+    expect(explicitWaitingEnqueue).toBeTrue();
+  } finally {
+    setSystemTime();
+  }
 });

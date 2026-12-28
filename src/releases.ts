@@ -924,7 +924,6 @@ export class Releases {
     },
   ) {
     const uniqueRepos = [...new Set(repos)];
-    const now = options?.now ?? new Date();
     const concurrency = options?.concurrency ?? this.concurrency;
     const limit = createLimiter(concurrency);
     await mapWithConcurrency(
@@ -934,7 +933,7 @@ export class Releases {
         if (options?.shouldStop?.()) return;
         try {
           if (options?.shouldSkip?.(r)) return;
-          if (await this.maintain(r, now, limit)) options?.onEnqueued?.(r);
+          if (await this.maintain(r, options?.now ?? new Date(), limit)) options?.onEnqueued?.(r);
         } catch (error) {
           options?.onError?.(r, error);
         }
