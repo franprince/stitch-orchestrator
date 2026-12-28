@@ -39,6 +39,7 @@ import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
+import { parseNonNegativeInt } from "./quota";
 import type { OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { publishing, type Releases } from "./releases";
@@ -714,11 +715,10 @@ export class Dashboard {
         const settings = loops?.settings();
         const credit = form.get("loopCredit");
         if ([...form.keys()].some((k) => k.startsWith("loopMode."))) return "invalid";
+        const parsedCredit = credit === null ? null : parseNonNegativeInt(credit, 0, 9999);
         if (
           credit !== null &&
-          (raw === null ||
-            !/^(0|[1-9]\d{0,3})$/.test(credit) ||
-            form.getAll("loopCredit").length !== 1)
+          (raw === null || parsedCredit === null || form.getAll("loopCredit").length !== 1)
         )
           return "invalid";
         if (raw !== null) {
@@ -732,12 +732,12 @@ export class Dashboard {
           settings &&
           raw !== null &&
           (Number(raw) !== settings.limit ||
-            (credit !== null && Number(credit) !== loops.budget.limit))
+            (parsedCredit !== null && parsedCredit !== loops.budget.limit))
         ) {
           loops.saveLimit(
             Number(raw),
             settings.revision,
-            credit === null ? undefined : Number(credit),
+            parsedCredit === null ? undefined : parsedCredit,
           );
           loopChanged = true;
         }
