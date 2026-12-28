@@ -37,7 +37,7 @@ export function routineActivity(db: Database, now = Date.now()) {
     .all(now - 600000, now - 5 * hour);
   return new Map(rows.map((row) => [row.repo, row]));
 }
-export type Receipt = {
+type Receipt = {
   state: "sent" | "unknown" | "retry" | "refused";
   result: string | null;
   created: number;
