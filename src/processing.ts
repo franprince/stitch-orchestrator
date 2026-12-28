@@ -38,7 +38,7 @@ type Pull = Row & {
     | "routine"
     | "running"
     | "stitch"
-    | { reason: string };
+    | { reason: string; progress?: boolean };
   loopPR?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
@@ -225,7 +225,10 @@ export function processingFor({
         }
       : undefined;
   function reviewProgress(pending: Pull["pendingReview"], repo: string): Processing | undefined {
-    if (typeof pending === "object") return blocked(pending.reason);
+    if (typeof pending === "object")
+      return pending.progress
+        ? { status: "active", reason: pending.reason }
+        : blocked(pending.reason);
     if (pending === "api") return exhausted;
     if (pending === "stitch")
       return {

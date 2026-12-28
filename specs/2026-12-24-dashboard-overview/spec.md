@@ -46,8 +46,8 @@ Preserve atomic batch and job changes, conditional recovery and note expiry. Che
 ## Project settings (Fran's follow-up)
 
 12. Open Configuración from the project picker area or a specific overview row. Keep the repository selected across saves. Group its batch allowance, Claude activity and cap, Loop reviewer, CI policy, workflows and batch selector together. Distinguish shared limits and unavailable features. Preserve the existing worker controls and support older snapshots.
-13. Save only the named project with server-side scope, availability, field and revision checks. Keep GitHub checks mandatory. Allow suppressing new PC fallback requests for PRs independently of release and post-merge work. Keep workflow and job definitions under server control.
-14. Verify project isolation, keyboard and phone layouts, documentation and local gates. No production changes.
+13. Save only the named project with server-side scope, availability, field and revision checks. Keep GitHub checks mandatory. Allow suppressing new PC fallback requests for PRs independently of release and post-merge work. Keep workflow and job definitions under server control. Return recoverable inline validation errors on HTTP 400 so operators can correct and resubmit without refreshing, and reserve stale revision locks (`Actualizar panel`) for HTTP 409 conflicts while keeping non-busy navigation away from `Proyectos` unblocked (with unsaved-changes confirmation when dirty).
+14. Verify project isolation, validation/stale recovery, keyboard and phone layouts, documentation and local gates. No production changes.
 
 ## All Loop projects
 
@@ -56,3 +56,16 @@ Preserve atomic batch and job changes, conditional recovery and note expiry. Che
 ## Loop providers by role
 
 Offer per-project and bulk controls for each Loop role and shortcuts for all three. Leave unselected roles and unrelated settings unchanged. Show saved values and support a manual switch back after quota reset.
+
+## Recovery from stalled reviews
+
+Support an explicit, confirmed retry in the detail for a timed-out integration session without a PR. Never retry an uncertain dispatch. Recheck for late results, moved or superseded sources and pauses before enqueue and dispatch. Preserve history, approvals, CI and quotas. Show an actionable status for stalled Loop PRs.
+
+## Loops URL filter persistence
+
+16. Extend the dashboard URL query-parameter router (`buildViewUrl`, `syncUrl`, `hydrateFromUrl`) to `#loops` using `repo`, `loop` (`<repo>/<goalId>`), `tab` (`pending`, `active`, `review`, `history`), `advice` (`suggest`, `review`, `stale`, `reject`, `waiting`, separate from PR `verdict`), `history` (`tasks`, `archived`, `dismissed`), `q` (trimmed `#loop-search`), and `page` (0-based integer). Update the URL in place via `history.replaceState` without triggering extra network fetches.
+17. Omit default/automatic parameters so unfiltered `#loops` stays clean (`/dashboard#loops`), while preserving explicit tab selections — including explicit `tab=pending` when **Pendientes** is empty and `tab=active` after starting a task — and always pairing non-default `history` sub-views with `tab=history`. Enforce cross-tab rules (`advice` only on **Pendientes**, `history` only on **Historial**), safely ignore and strip invalid or cross-tab parameters, clamp out-of-range `page` values to the last available page, clear removed `loop` parameters (and `page`) after showing the existing stale-loop notice, and clear Loops-specific parameters on `#repo` or section switches. Keep `#resumen`, `#prs`, and `#releases` URL behavior unchanged.
+
+## Settings validation recovery and modal navigation
+
+18. Separate HTTP 400 validation errors from HTTP 409 stale revision conflicts across **Configuración** forms (`Proyectos`, `Límites globales`, and `Pausa`): keep submit buttons visible and enabled on HTTP 400 so operators can edit and resubmit inline, reserve the stale lock (`Actualizar panel`) for HTTP 409 conflicts, allow non-busy navigation away from stale `Proyectos` forms (`Estado`, `Límites globales`, `Pausa`, project selector, and `Selector de modelos`) with `Seguir editando` / `Descartar cambios` confirmation when dirty and lock reset on leave, and normalize leading-zero non-negative integers consistently on client inputs and server validation while enforcing all existing min/max/integer bounds and CSRF/revision checks.

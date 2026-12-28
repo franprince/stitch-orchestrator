@@ -157,7 +157,7 @@ export function pullCacheKey(repo: Repo, pr: number, sha: string) {
   return `${repo}:${pr}:${sha}`;
 }
 
-export type InspectSourceOptions = {
+type InspectSourceOptions = {
   pullCache?: PullCache;
   signal?: AbortSignal;
 };

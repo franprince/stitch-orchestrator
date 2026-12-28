@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { baseChangedDuringCI } from "./auto-recovery";
 import { inspectConcurrency, maxBatchSize } from "./batch-limits";
 import { reviewsUnchanged } from "./cloud-review";
 import { ApprovedWorker } from "./fixtures/approved-worker";
@@ -10,6 +11,7 @@ import { type Batch, Worker } from "./worker";
 const repo: Repo = "spoty-stats";
 const workerInternal = {
   inputs: "inputs",
+  inspectIndividualCandidate: "inspectIndividualCandidate",
   nextPlan: "nextPlan",
   useOriginal: "useOriginal",
   verifyCorrections: "verifyCorrections",
@@ -1113,4 +1115,214 @@ test("fillPlan runs scope checks in queue order and never starts one beyond a fu
   expect(plan?.items.map((i) => i.pr)).toEqual([pulls[0].number]);
   expect(inspected).toHaveLength(2);
   expect(checked).toEqual([pulls[0].number]);
+});
+
+test("inspectIndividualCandidate short-circuits pullReject before getBase and sourceCI, merges !parent/manual preflight, and defers sourceCI on recovery", async () => {
+  const pr = 201;
+  const headSha = sha("1");
+  const oldBaseSha = sha("a");
+  const newBaseSha = sha("b");
+
+  const makeCtx = (
+    pullOverrides: Record<string, unknown>,
+    opts: {
+      changesRequested?: boolean;
+      onBase?: () => void;
+      onRuns?: () => void;
+    } = {},
+  ) => {
+    const pull = {
+      ...makePlannablePull(pr, headSha, "2026-01-01T00:00:00Z", pullOverrides),
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    let baseCalls = 0;
+    let runsCalls = 0;
+    const events: string[] = [];
+    const api: API = async (path) => {
+      if (path === `pulls/${pr}`) return pull;
+      if (path.startsWith(`pulls/${pr}/files?`)) {
+        return [{ filename: "src/a.ts", status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }];
+      }
+      if (path.startsWith(`pulls/${pr}/reviews?`)) {
+        events.push("reviews");
+        return opts.changesRequested
+          ? [{ state: "CHANGES_REQUESTED", author_association: "OWNER", user: { id: 1 } }]
+          : [];
+      }
+      if (path.startsWith("actions/runs?")) {
+        runsCalls++;
+        events.push("sourceCI");
+        opts.onRuns?.();
+        return { total_count: 0, workflow_runs: [] };
+      }
+      throw Error(`Unexpected path: ${path}`);
+    };
+    const open = {
+      rows: [pull],
+      hasIntegrating: () => false,
+      integrating: () => false,
+    };
+    const ctx = {
+      api,
+      pullCache: new Map(),
+      getBase: async () => {
+        baseCalls++;
+        events.push("getBase");
+        opts.onBase?.();
+        return newBaseSha;
+      },
+      checkPriorReady: async () => true,
+    };
+    return {
+      open,
+      ctx,
+      counts: () => ({ baseCalls, runsCalls, events }),
+    };
+  };
+
+  const request = { repo, num: pr, sha: headSha, manual: true, created: Date.now() };
+
+  // 1. pullReject short-circuits before getBase() and sourceCI()
+  {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const { open, ctx, counts } = makeCtx({ auto_merge: { enabled_by: { login: "owner" } } });
+    const res = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      undefined,
+      true,
+      open,
+      ctx,
+    );
+    expect(res).toEqual({
+      kind: "reject",
+      reason: "GitHub tiene activado el auto-merge del PR.",
+    });
+    expect(counts().baseCalls).toBe(0);
+    expect(counts().runsCalls).toBe(0);
+  }
+  {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const { open, ctx, counts } = makeCtx(
+      { auto_merge: { enabled_by: { login: "owner" } } },
+      { changesRequested: true },
+    );
+    const res = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      undefined,
+      true,
+      open,
+      ctx,
+    );
+    expect(res).toEqual({
+      kind: "reject",
+      reason: "GitHub registra cambios solicitados.",
+    });
+    expect(counts().baseCalls).toBe(0);
+    expect(counts().runsCalls).toBe(0);
+  }
+
+  // 2. Merged !parent and manual (!needsBaseForPC) branches run preflight and reject on CHANGES_REQUESTED
+  const nonPcParent: Batch = {
+    repo,
+    id: "parent-non-pc",
+    base_sha: oldBaseSha,
+    state: "hold",
+    started: Date.now(),
+    pr,
+    head: headSha,
+    attempt: 1,
+    items: [{ pr, head_sha: headSha, paths: ["src/a.ts"] }],
+  };
+  for (const parent of [undefined, nonPcParent]) {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const ok = makeCtx({});
+    const ready = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      parent,
+      true,
+      ok.open,
+      ok.ctx,
+    );
+    expect(ready.kind).toBe("ready");
+    expect(ok.counts().baseCalls).toBe(1);
+    expect(ok.counts().runsCalls).toBe(1);
+
+    const blocked = makeCtx({}, { changesRequested: true });
+    const rejected = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      parent,
+      true,
+      blocked.open,
+      blocked.ctx,
+    );
+    expect(rejected).toEqual({
+      kind: "reject",
+      reason: "GitHub registra cambios solicitados.",
+    });
+  }
+
+  // 3. Recovery fallthrough defers sourceCI() until after getBase() and skips it when rejected early
+  const pcParent: Batch = {
+    repo,
+    id: "parent-pc",
+    base_sha: oldBaseSha,
+    state: "hold",
+    message: baseChangedDuringCI,
+    started: Date.now(),
+    pr,
+    head: headSha,
+    attempt: 1,
+    reviewVerdict: "ok",
+    session: "cse_1",
+    direct: {
+      branch: `stitch/pr-${pr}`,
+      result: headSha,
+      tree: sha("t"),
+      ci: { after: 0, start: 0, pending: false },
+    },
+    pc: { run: 77, attempt: 1, checkIds: [1] },
+    items: [{ pr, head_sha: headSha, paths: ["src/a.ts"] }],
+  };
+  {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const rejectedCtx = makeCtx({}, { changesRequested: true });
+    const res = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      pcParent,
+      true,
+      rejectedCtx.open,
+      rejectedCtx.ctx,
+    );
+    expect(res).toEqual({
+      kind: "reject",
+      reason: "GitHub registra cambios solicitados.",
+    });
+    expect(rejectedCtx.counts().baseCalls).toBe(1);
+    expect(rejectedCtx.counts().runsCalls).toBe(0);
+  }
+  {
+    const worker = new ApprovedWorker(new Queue(":memory:"));
+    const okCtx = makeCtx({});
+    const res = await worker[workerInternal.inspectIndividualCandidate](
+      request,
+      pcParent,
+      true,
+      okCtx.open,
+      okCtx.ctx,
+    );
+    expect(res.kind).toBe("ready");
+    if (res.kind === "ready") {
+      expect(res.previousPC).toEqual({
+        base: oldBaseSha,
+        head: headSha,
+        branch: `stitch/pr-${pr}`,
+        run: 77,
+        attempt: 1,
+      });
+    }
+    const { baseCalls, runsCalls, events } = okCtx.counts();
+    expect(baseCalls).toBe(1);
+    expect(runsCalls).toBe(1);
+    expect(events.indexOf("getBase")).toBeLessThan(events.indexOf("sourceCI"));
+  }
 });

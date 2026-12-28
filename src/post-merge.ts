@@ -1,3 +1,4 @@
+import { attemptJobsPath } from "./ci-config";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
@@ -92,11 +93,8 @@ function summarize(job: ActionsJob): Job {
 }
 
 type Evidence = { run: Run; workflow: Workflow; refused: number[] };
-function runJobsPath(run: Pick<Run, "id" | "run_attempt">) {
-  return "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100";
-}
 async function inspect(api: API, run: Run): Promise<Evidence> {
-  const result = await api(runJobsPath(run));
+  const result = await api(attemptJobsPath(run.id, run.run_attempt));
   const rows: ActionsJob[] = result.jobs;
   requireEvidence(Array.isArray(rows) && rows.length === result.total_count);
   const refused: number[] = [];
@@ -201,7 +199,8 @@ async function workflows(
   const sorted = matching.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   for (const run of sorted) requireEvidence(positive(run.id) && positive(run.run_attempt));
   return mapWithConcurrency(sorted, jobConcurrency, async (run) => {
-    if (githubRetryAt()) throw new GitHubError(429, "GET", runJobsPath(run));
+    if (githubRetryAt())
+      throw new GitHubError(429, "GET", attemptJobsPath(run.id, run.run_attempt));
     return inspect(api, run);
   });
 }

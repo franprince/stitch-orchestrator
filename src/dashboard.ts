@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
+import { resultTimedOut } from "./auto-recovery";
 import { BlockResolutions } from "./block-resolution";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
@@ -38,6 +39,7 @@ import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
+import { parseNonNegativeInt } from "./quota";
 import type { OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { publishing, type Releases } from "./releases";
@@ -54,7 +56,7 @@ import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "
 const origin = DASHBOARD_ORIGIN;
 const random = () => randomBytes(32).toString("hex");
 
-export type DashboardRelease = Pick<
+type DashboardRelease = Pick<
   Release,
   | "repo"
   | "version"
@@ -157,7 +159,7 @@ function actionResponse(
   return Response.json({ ...body, csrf: session.csrf }, { headers });
 }
 
-export interface DashboardOptions {
+interface DashboardOptions {
   bindWorker?: boolean;
 }
 
@@ -425,6 +427,12 @@ export class Dashboard {
         ...row,
         pendingReview,
         ...(loopPR && { loopPR: true }),
+        ...(active &&
+          loopPR &&
+          !loopManual &&
+          !project?.wait &&
+          !paused &&
+          !isStopped(row.repo) && { canRecheckLoop: true }),
         ...(loopBlock && { loopBlock }),
         ...(commitBlock?.retryAt &&
           !commitBlock.hideRetry &&
@@ -707,11 +715,10 @@ export class Dashboard {
         const settings = loops?.settings();
         const credit = form.get("loopCredit");
         if ([...form.keys()].some((k) => k.startsWith("loopMode."))) return "invalid";
+        const parsedCredit = credit === null ? null : parseNonNegativeInt(credit, 0, 9999);
         if (
           credit !== null &&
-          (raw === null ||
-            !/^(0|[1-9]\d{0,3})$/.test(credit) ||
-            form.getAll("loopCredit").length !== 1)
+          (raw === null || parsedCredit === null || form.getAll("loopCredit").length !== 1)
         )
           return "invalid";
         if (raw !== null) {
@@ -725,12 +732,12 @@ export class Dashboard {
           settings &&
           raw !== null &&
           (Number(raw) !== settings.limit ||
-            (credit !== null && Number(credit) !== loops.budget.limit))
+            (parsedCredit !== null && parsedCredit !== loops.budget.limit))
         ) {
           loops.saveLimit(
             Number(raw),
             settings.revision,
-            credit === null ? undefined : Number(credit),
+            parsedCredit === null ? undefined : parsedCredit,
           );
           loopChanged = true;
         }
@@ -870,9 +877,13 @@ export class Dashboard {
         ...batch,
         retryHead: enabled && this.worker.canRetryCI(raw, retryContext) ? raw.head : undefined,
         recoveryEligibility:
-          batch.state === "hold" && enabled
+          enabled && (batch.state === "hold" || (batch.state === "waiting" && resultTimedOut(raw)))
             ? this.worker.recoveryEligibility(raw, {
                 stopped: isStopped(batch.repo),
+                paused: retryContext.paused,
+                pending:
+                  resultTimedOut(raw) &&
+                  raw.items.some((i) => retryContext.hasPendingRequest(raw.repo, i.pr)),
                 hasNewer: hasNewerBatch(raw),
               })
             : undefined,
@@ -1251,6 +1262,26 @@ export class Dashboard {
         return respond("", 502);
       }
     }
+    if (path === "/dashboard/recheck-loop") {
+      const target = parsePrTarget(form);
+      const ok =
+        target &&
+        this.scopes.includes(target.repo) &&
+        this.reviewRows(
+          this.worker.listForRepos([target.repo]),
+          this.metrics.pullRows(target.repo, target.num),
+        ).some((row) => row.num === target.num && row.sha === target.sha && row.canRecheckLoop) &&
+        this.loops?.recheck(target.repo, target.num, target.sha);
+      return actionResponse(session, headers, ok ? "retried" : "stale", {
+        rotate: true,
+        onSuccess: () => {
+          if (ok) {
+            this.loops?.wake();
+            this.wake();
+          }
+        },
+      });
+    }
     if (path === "/dashboard/retry-scope") {
       const result = this.retryScope(form);
       return actionResponse(session, headers, result, {
@@ -1411,7 +1442,16 @@ export class Dashboard {
       let reason: string | undefined =
         "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.";
       try {
-        const res = await this.worker.recover(batch, proof, authorized);
+        const res =
+          form.get("retry") === "timeout" && !proof
+            ? await this.worker.retryTimeout(
+                id,
+                () =>
+                  authorized() &&
+                  this.batchRepos.includes(batch.repo) &&
+                  this.repos.includes(batch.repo),
+              )
+            : await this.worker.recover(batch, proof, authorized);
         code = res.code;
         ok = res.ok;
         reason = res.reason;

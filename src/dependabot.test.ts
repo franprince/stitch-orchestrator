@@ -1055,7 +1055,12 @@ async function imported(repo: string) {
     new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url),
   ).text();
   if (repo === "bookmark-save")
+    // Reconstruct the exact pre-routing workflow from Bookmark Save #98.
     f.hooks.workflow = f.hooks.workflow
+      .replace(
+        /\(github\.event\.repository\.private[\s\S]*?\|\| (?=github\.event\.action == 'labeled')/,
+        "",
+      )
       .replace(
         / {6}- name: Install native test dependencies[\s\S]*?(?= {6}- name: Run project checks)/,
         "",
