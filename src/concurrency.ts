@@ -126,7 +126,7 @@ export async function runWithConcurrency<const T extends readonly (() => Promise
   };
 }
 
-export type OrderedOutcome = "continue" | "stop" | undefined;
+type OrderedOutcome = "continue" | "stop" | undefined;
 
 export async function runOrderedWithConcurrency<T, R>(
   items: readonly T[],
