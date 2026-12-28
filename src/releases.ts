@@ -488,13 +488,12 @@ export class Releases {
     )
       return this.stop(x, "develop_changed");
     const branch = releaseBranch(x);
-    const [openResult, workflowResult, oldResult] = await runWithConcurrency(this.concurrency, [
-      () => settle(() => openReleases(api, x.repo)),
+    const open = await openReleases(api, x.repo);
+    if (open.length !== 1 || open[0].number !== x.pr) return this.stop(x, "open_release");
+    const [workflowResult, oldResult] = await runWithConcurrency(this.concurrency, [
       () => settle(() => api("actions/workflows/" + workflows[x.repo])),
       () => settle(() => this.renderReleaseNotes(x, api)),
     ]);
-    const open = unwrap(openResult);
-    if (open.length !== 1 || open[0].number !== x.pr) return this.stop(x, "open_release");
     if (unwrap(workflowResult)?.state !== "active") return this.stop(x, "ci_disabled");
     if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
     const old = unwrap(oldResult);

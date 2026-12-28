@@ -1561,3 +1561,31 @@ test("maintain checks reviews after validating the candidate PR", async () => {
   expect(runner.list()).toHaveLength(1);
   expect(runner.listActive([repo])).toEqual([]);
 });
+
+test("refresh checks workflow state after validating open releases before merging", async () => {
+  const s = fixture();
+  await s.stale();
+  const priorWrites = s.writes.length;
+  let workflowState = "active";
+  const refreshWorkflowOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path.startsWith("pulls?")) {
+      refreshWorkflowOrder.push("open:start");
+      await Bun.sleep(10);
+      workflowState = "disabled_manually";
+      refreshWorkflowOrder.push("open:end");
+    }
+    if (!method && path.startsWith("actions/workflows/")) {
+      refreshWorkflowOrder.push("workflow:start");
+      return { state: workflowState };
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 2 * minute));
+  expect(refreshWorkflowOrder).toEqual(["open:start", "open:end", "workflow:start"]);
+  expect(s.writes.slice(priorWrites)).toEqual([]);
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "ci_disabled" },
+  });
+});
