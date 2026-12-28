@@ -2700,6 +2700,15 @@ function createPanelHarness(
         }
         return false;
       },
+      closest(sel: string) {
+        if (sel !== "[hidden]") return null;
+        let cur: any = this;
+        while (cur) {
+          if (cur.hidden) return cur;
+          cur = cur._parent ?? null;
+        }
+        return null;
+      },
       addEventListener(type: string, fn: (e?: any) => void, eventOpts?: { once?: boolean }) {
         const list = listeners.get(type) ?? [];
         list.push({ fn, once: eventOpts?.once });
@@ -2957,6 +2966,7 @@ function createPanelHarness(
       getSearchTimer: () => searchTimer,
       getDetailAbort: () => detailAbort,
       getDetailSeq: () => detailSeq,
+      getDetailBeforeClose: () => detailBeforeClose,
     };`,
   );
 
@@ -6675,7 +6685,11 @@ function resolveHeadlessBrowser(
   return browser;
 }
 
-function buildHeadlessBrowserArgs(url: string, userDataDir: string): string[] {
+function buildHeadlessBrowserArgs(
+  url: string,
+  userDataDir: string,
+  windowSize = "1280,620",
+): string[] {
   return [
     "--headless",
     "--disable-gpu",
@@ -6686,7 +6700,7 @@ function buildHeadlessBrowserArgs(url: string, userDataDir: string): string[] {
     "--disable-background-networking",
     "--no-proxy-server",
     `--user-data-dir=${userDataDir}`,
-    "--window-size=1280,620",
+    `--window-size=${windowSize}`,
     "--dump-dom",
     url,
   ];
@@ -7033,6 +7047,186 @@ test(
     }
   },
   HEADLESS_BROWSER_TEST_TIMEOUT_MS,
+);
+
+test(
+  "tablet release grid stacks to one column and reserves right inset for pixel rocket without text overlap",
+  async () => {
+    const { send, login } = setup();
+    await login();
+    const html = await (await send("")).text();
+    const publicationMatch = html.match(
+      /<section\b[^>]*\bid="publication"[^>]*>[\s\S]*?<\/section>/,
+    );
+    expect(publicationMatch).not.toBeNull();
+    const publicationHtml = publicationMatch![0];
+
+    const css = uiText("panel.css");
+    const desktopCss = stripMaxWidthMediaBlocks(css);
+    const baseSchedule = desktopCss.match(/(?:^|\n)\.schedule\s*\{([^}]*)\}/);
+    expect(baseSchedule).not.toBeNull();
+    expect(baseSchedule?.[1]).toMatch(/padding:\s*24px\s+calc\(7%\s*\+\s*\d+px\)\s+24px\s+24px;/);
+
+    const media990Start = css.indexOf("@media (max-width: 990px) {");
+    expect(media990Start).toBeGreaterThan(-1);
+    const media990End = css.indexOf("@media (max-width: 860px) {", media990Start);
+    expect(media990End).toBeGreaterThan(media990Start);
+    const media990 = css.slice(media990Start, media990End);
+    expect(media990).toMatch(/\.release-grid\s*\{\s*grid-template-columns:\s*1fr;\s*\}/);
+    expect(media990).toMatch(
+      /\.schedule\s*\{[^}]*padding:\s*24px\s+calc\(7%\s*\+\s*\d+px\)\s+24px\s+24px;[^}]*\}/,
+    );
+    expect(media990).toMatch(
+      /\.pixel-rocket\s*\{[^}]*width:\s*82px;[^}]*top:\s*50%;[^}]*right:\s*7%;[^}]*\}/,
+    );
+    expect(media990).not.toContain("width: 38%");
+    expect(media990).not.toContain("top: 56%");
+
+    const media760Start = css.indexOf("@media (max-width: 760px) {");
+    expect(media760Start).toBeGreaterThan(-1);
+    const media760Next = css.indexOf("@media (max-width: 760px) {", media760Start + 1);
+    expect(media760Next).toBeGreaterThan(media760Start);
+    const media760 = css.slice(media760Start, media760Next);
+    expect(media760).toMatch(
+      /\.schedule\s*\{[^}]*padding:\s*14px\s+calc\(12%\s*\+\s*\d+px\)\s+14px\s+20px;[^}]*\}/,
+    );
+
+    const browser = resolveHeadlessBrowser();
+    if (browser) {
+      const commonCss = uiText("common.css");
+      const fixtureHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>${commonCss}\n${css}</style>
+</head>
+<body>
+  <main class="wrap">
+    ${publicationHtml}
+  </main>
+  <pre id="layout-report"></pre>
+  <script>
+    const nextRelease = document.getElementById("next-release");
+    const nextDay = document.getElementById("next-release-day");
+    const nextRepo = document.getElementById("next-release-repo");
+    const projects = document.getElementById("projects");
+    nextRelease.textContent = "21:00 ART";
+    nextDay.textContent = "miércoles, 28 ene";
+    nextRepo.textContent = "franprince/stitch-orchestrator-release-pipeline y 3 más";
+    nextRepo.hidden = false;
+    projects.innerHTML =
+      '<div class="release-row"><strong>stitch-orchestrator</strong></div>' +
+      '<div class="release-row"><strong>companion-service</strong></div>';
+
+    const publication = document.getElementById("publication");
+    const grid = publication.querySelector(".release-grid");
+    const schedule = publication.querySelector(".schedule");
+    const rocket = publication.querySelector(".pixel-rocket");
+    const label = schedule.querySelector(".flex");
+    const rect = (el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const overlap = (a, b) => {
+      const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+      const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+      return { width: w, height: h };
+    };
+    const rocketRect = rect(rocket);
+    const items = {
+      label: rect(label),
+      nextRelease: rect(nextRelease),
+      nextDay: rect(nextDay),
+      nextRepo: rect(nextRepo),
+    };
+    const overlaps = Object.fromEntries(
+      Object.entries(items).map(([k, r]) => [k, overlap(r, rocketRect)]),
+    );
+    const gridStyle = getComputedStyle(grid);
+    const scheduleRect = rect(schedule);
+    const projectsRect = rect(projects);
+
+    publication.classList.add("unscheduled");
+    const unscheduled = {
+      scheduleDisplay: getComputedStyle(schedule).display,
+      releasePathDisplay: getComputedStyle(publication.querySelector(".release-path")).display,
+      gridDisplay: getComputedStyle(grid).display,
+    };
+    publication.classList.remove("unscheduled");
+
+    document.getElementById("layout-report").textContent = JSON.stringify({
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      gridDisplay: gridStyle.display,
+      gridTemplateColumns: gridStyle.gridTemplateColumns,
+      scheduleRect,
+      projectsRect,
+      rocketRect,
+      items,
+      overlaps,
+      unscheduled,
+    });
+  </script>
+</body>
+</html>`;
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch() {
+          return new Response(fixtureHtml, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        },
+      });
+      try {
+        const viewports = [
+          { size: "768,1024", stackedGrid: true },
+          { size: "820,1024", stackedGrid: true },
+          { size: "960,900", stackedGrid: true },
+          { size: "375,812", stackedGrid: false },
+        ];
+        for (const vp of viewports) {
+          const { stdout, stderr, exitCode, userDataDir } = await runHeadlessBrowser({
+            browser,
+            timeoutMs: HEADLESS_BROWSER_TIMEOUT_MS,
+            buildArgs: (dir) =>
+              buildHeadlessBrowserArgs(`http://127.0.0.1:${server.port}/`, dir, vp.size),
+          });
+          expect(existsSync(userDataDir)).toBeFalse();
+          if (exitCode !== 0) {
+            throw new Error(
+              `Headless browser (${vp.size}) exited with code ${exitCode}: ${stderr.slice(0, 500)}`,
+            );
+          }
+          const reportMatch = stdout.match(/<pre id="layout-report">([\s\S]*?)<\/pre>/);
+          expect(reportMatch).not.toBeNull();
+          const report = JSON.parse(reportMatch![1].replaceAll("&quot;", '"'));
+
+          // Rocket must be visible and every text block inside .schedule must clear it with zero overlap.
+          expect(report.rocketRect.width).toBeGreaterThan(70);
+          for (const key of ["label", "nextRelease", "nextDay", "nextRepo"] as const) {
+            expect(report.items[key].width).toBeGreaterThan(80);
+            expect(report.overlaps[key].width).toBe(0);
+            expect(report.items[key].right).toBeLessThanOrEqual(report.rocketRect.left + 0.5);
+          }
+
+          // Tablet widths (768..960px) stack .release-grid to a single column above #projects.
+          expect(report.projectsRect.top).toBeGreaterThanOrEqual(report.scheduleRect.bottom - 1);
+          if (vp.stackedGrid) {
+            expect(report.gridDisplay).toBe("grid");
+            expect(report.gridTemplateColumns.trim().split(/\s+/).length).toBe(1);
+          }
+
+          // .unscheduled state continues to hide .schedule and .release-path.
+          expect(report.unscheduled.scheduleDisplay).toBe("none");
+          expect(report.unscheduled.releasePathDisplay).toBe("none");
+          expect(report.unscheduled.gridDisplay).toBe("block");
+        }
+      } finally {
+        server.stop(true);
+      }
+    }
+  },
+  HEADLESS_BROWSER_TEST_TIMEOUT_MS * 2,
 );
 
 test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
@@ -24334,6 +24528,315 @@ test("all Loop reviewers change together, preserving policy and rejecting stale 
   expect(save("3", "claude")).toBe("reviewers");
   expect(controls.read().projects?.["bookmark-save"].selection).toBe("codex");
   expect(controls.read().projects?.["bookmark-save"].reviewer).toBe("claude");
+});
+
+test("#loop-settings passes active loop repo on #loops and falls back on all-loops, off-tab, unlisted, and empty projectSettings", async () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_ID: "trig_three",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  const settings = panel.snapshot("test");
+  const snapshot = sampleSnapshot({
+    quota: settings.quota,
+    projectSettings: settings.projectSettings,
+    loopRepos: [repo, "spoty-stats"],
+  });
+  const makeProject = (name: string, goalId: string, title: string) => ({
+    repo: name,
+    at: Date.now() - 10_000,
+    goals: [{ id: goalId, title }],
+    solutions: [],
+    waiting: [],
+    dismissed: [],
+    tasks: [],
+  });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 1,
+    syncCycle: 1,
+    githubSyncing: false,
+    projects: [
+      makeProject(repo, "g-repo", "Loop principal"),
+      makeProject("spoty-stats", "g-spoty", "Loop Spoty"),
+      makeProject("unlisted-app", "g-unlisted", "Loop sin config"),
+    ],
+  };
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const openSettingsRepo = () => {
+    get("detail").open = false;
+    get("loop-settings").click();
+    const projectPanel = collectNodes(
+      get("detail-content"),
+      (n) => n.id === "service-panel-projects",
+    )[0];
+    expect(projectPanel.hidden).toBeFalse();
+    return collectNodes(projectPanel, (n) => n.name === "repo")[0].value;
+  };
+
+  expect(get("repo").value).toBe("");
+
+  // 1. Desktop sidebar loop selection scopes Configuración -> Proyectos to that project.
+  const spotyBtn = collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:spoty-stats/g-spoty",
+  )[0];
+  expect(spotyBtn).toBeDefined();
+  spotyBtn.click();
+  expect(openSettingsRepo()).toBe("spoty-stats");
+
+  // 2. Mobile #loop-select selection updates the active loop project passed to Configuración.
+  get("loop-select").onchange({ target: { value: repo + "/g-repo" } });
+  expect(openSettingsRepo()).toBe(repo);
+
+  // 3. Selecting "Todos los loops" falls back to "*" when #repo is empty.
+  const allBtn = collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:all",
+  )[0];
+  expect(allBtn).toBeDefined();
+  allBtn.click();
+  expect(openSettingsRepo()).toBe("*");
+
+  // 4. Outside #loops, stale loop selection does not override #repo.
+  collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:spoty-stats/g-spoty",
+  )[0].click();
+  h.location.hash = "#resumen";
+  expect(openSettingsRepo()).toBe("*");
+  get("repo").value = repo;
+  expect(openSettingsRepo()).toBe(repo);
+
+  // 5. Unlisted active loop repo falls back safely to "*" in projectControls.
+  h.location.hash = "#loops";
+  get("repo").value = "";
+  get("loop-select").onchange({ target: { value: "unlisted-app/g-unlisted" } });
+  expect(openSettingsRepo()).toBe("*");
+
+  // 6. When projectSettings is empty, #loop-settings still routes to Límites.
+  const noProjectsSnap = sampleSnapshot({
+    quota: settings.quota,
+    projectSettings: [],
+    loopRepos: [repo, "spoty-stats"],
+  });
+  const hNoProjects = createPanelHarness(noProjectsSnap, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(noProjectsSnap),
+  });
+  await hNoProjects.api.refresh();
+  hNoProjects.elements.get("loop-select").onchange({ target: { value: "spoty-stats/g-spoty" } });
+  hNoProjects.elements.get("loop-settings").click();
+  const limitsTab = collectNodes(
+    hNoProjects.elements.get("detail-content"),
+    (n) => n.id === "service-tab-limits",
+  )[0];
+  expect(limitsTab.getAttribute("aria-selected")).toBe("true");
+});
+
+test("projectControls derives dirtiness from form values, clears stale confirm on revert, and uses mode-aware copy", () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_two",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, "bookmark-save", ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  panel.loops.wake = () => {};
+  expect(
+    panel.changeWorker(
+      new URLSearchParams({
+        action: "project",
+        revision: "0",
+        repo,
+        ci: "github",
+        reviewer: "claude",
+        batchLimit: "2",
+        claudeLimit: "5",
+      }),
+    ),
+  ).toBe("project");
+
+  const snapshot = panel.snapshot("test");
+  const openModal = (overrides: Record<string, any> = {}) => {
+    const h = createPanelHarness(
+      sampleSnapshot({
+        quota: snapshot.quota,
+        projectSettings: snapshot.projectSettings,
+        loopRepos: snapshot.loopRepos,
+        ...overrides,
+      }),
+    );
+    h.elements.get("loop-settings").click();
+    const content = h.elements.get("detail-content");
+    const form = collectNodes(content, (n) => n.id === "service-panel-projects")[0];
+    const editor = collectNodes(
+      form,
+      (n) => typeof n.className === "string" && n.className.includes("project-editor"),
+    )[0];
+    const confirm = collectNodes(form, (n) => n.getAttribute?.("role") === "alert")[0];
+    const statusTab = collectNodes(content, (n) => n.id === "service-tab-status")[0];
+    const projectsTab = collectNodes(content, (n) => n.id === "service-tab-projects")[0];
+    const save = collectNodes(form, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+    const field = (name: string) => collectNodes(form, (n) => n.name === name)[0];
+    const btn = (label: string) =>
+      collectNodes(form, (n) => n.tagName === "BUTTON" && collectText(n) === label)[0];
+    return { h, form, editor, confirm, statusTab, projectsTab, save, field, btn };
+  };
+
+  // 1. Bulk no-op shortcut ("Todo con Claude" when all eligible projects already use Claude)
+  // disables submit as "Sin cambios" and allows tab switch, repo switch, and modal close.
+  {
+    const { h, confirm, statusTab, projectsTab, save, field, btn } = openModal();
+    expect(field("repo").value).toBe("*");
+    btn("Todo con Claude").click();
+    expect(save.disabled).toBeTrue();
+    expect(save.textContent).toBe("Sin cambios");
+    expect(confirm.hidden).toBeTrue();
+
+    // Tab switch succeeds immediately without showing confirm
+    statusTab.click();
+    expect(confirm.hidden).toBeTrue();
+    expect(statusTab.getAttribute("aria-selected")).toBe("true");
+    projectsTab.click();
+    expect(projectsTab.getAttribute("aria-selected")).toBe("true");
+
+    // Modal close guard allows immediate close
+    btn("Todo con Claude").click();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    expect(confirm.hidden).toBeTrue();
+
+    // Repo switch succeeds immediately without showing confirm
+    field("repo").value = repo;
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeTrue();
+  }
+
+  // 2. Bulk real change shows plural warning copy and clears it when reverted.
+  {
+    const { h, confirm, statusTab, save, field, btn } = openModal();
+    btn("Todo con Codex").click();
+    expect(save.disabled).toBeFalse();
+    expect(save.textContent).toBe("Aplicar a 2 proyectos");
+
+    // Tab switch blocked with plural copy
+    statusTab.click();
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en los proyectos de Loops.");
+    expect(statusTab.getAttribute("aria-selected")).toBe("false");
+
+    // Reverting via "Todo con Claude" (no-op) clears stale confirm banner
+    btn("Todo con Claude").click();
+    expect(save.disabled).toBeTrue();
+    expect(save.textContent).toBe("Sin cambios");
+    expect(confirm.hidden).toBeTrue();
+
+    // Changing a single role select blocks modal close with plural copy; reverting to "keep" clears it
+    field("reviewer").value = "codex";
+    field("reviewer").onchange();
+    expect(save.disabled).toBeFalse();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en los proyectos de Loops.");
+
+    field("reviewer").value = "keep";
+    field("reviewer").onchange();
+    expect(save.disabled).toBeTrue();
+    expect(confirm.hidden).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+  }
+
+  // 3. Bulk mode with zero eligible projects never reports dirty.
+  {
+    const noEligible = snapshot.projectSettings.map((p: any) => ({ ...p, routine: null }));
+    const { h, confirm, statusTab, save, field } = openModal({ projectSettings: noEligible });
+    expect(field("repo").value).toBe("*");
+    expect(save.disabled).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    statusTab.click();
+    expect(confirm.hidden).toBeTrue();
+    expect(statusTab.getAttribute("aria-selected")).toBe("true");
+  }
+
+  // 4. Single-project mode shows singular copy on edits, normalizes numeric limits, and clears on revert.
+  {
+    const { h, editor, confirm, statusTab, save, field, btn } = openModal();
+    field("repo").value = repo;
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeTrue();
+
+    // No-op shortcut in single-project mode does not dirty the form
+    btn("Todo con Claude").click();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    expect(confirm.hidden).toBeTrue();
+
+    // Provider shortcut edit triggers singular warning and clears when reverted
+    btn("Todo con Codex").click();
+    statusTab.click();
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    btn("Todo con Claude").click();
+    expect(confirm.hidden).toBeTrue();
+
+    // CI policy edit triggers singular warning on repo switch and clears when reverted
+    field("ci").value = "auto";
+    field("ci").onchange();
+    field("repo").value = "*";
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    field("ci").value = "github";
+    field("ci").onchange();
+    expect(confirm.hidden).toBeTrue();
+
+    // Numeric limits (claudeLimit and batchLimit) compare trimmed strings and clear on revert
+    field("claudeLimit").value = "12";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    field("claudeLimit").value = " 5 ";
+    editor.oninput();
+    expect(confirm.hidden).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+
+    field("batchLimit").value = "";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    field("batchLimit").value = "2";
+    editor.onchange();
+    expect(confirm.hidden).toBeTrue();
+
+    // Confirming "Descartar cambios" on modal close closes #detail
+    field("batchLimit").value = "9";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(h.elements.get("detail").open).toBeTrue();
+    btn("Descartar cambios").click();
+    expect(h.elements.get("detail").open).toBeFalse();
+  }
 });
 
 test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, scopes notices to loops, and preserves refresh icon", async () => {
