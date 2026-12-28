@@ -1648,3 +1648,53 @@ test("direct Worker.launch without a verified scope repair handoff runs full val
   expect(blocked.calls).toEqual([]);
   expect(blocked.reads.filter((p) => p === "pulls/23")).toHaveLength(1);
 });
+
+test("Worker.launch rejects foreign, forged, and mutated verified scope repair state when changes are requested", async () => {
+  type LaunchPlan = Parameters<Worker["launch"]>[0];
+  const donor = await rejectedLoop();
+  const foreignPlan: LaunchPlan | undefined = await donor.boot().plan(repo);
+  expect(foreignPlan?.scopeRepair).toBeDefined();
+  if (!foreignPlan?.scopeRepair) throw Error("expected scope repair plan");
+
+  // 1. A plan verified by another Worker instance must not bypass changesRequested.
+  const blockedForeign = await rejectedLoop();
+  blockedForeign.config.changes = true;
+  blockedForeign.reads.length = 0;
+  await blockedForeign.boot().launch(foreignPlan);
+  expect(blockedForeign.calls).toEqual([]);
+  expect(blockedForeign.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+
+  // 2. An externally forged verifiedScopeRepair payload on a plan must be ignored.
+  const blockedForged = await rejectedLoop();
+  blockedForged.config.changes = true;
+  blockedForged.reads.length = 0;
+  const forgedPlan = Object.assign(
+    {
+      repo,
+      base_sha: base,
+      items: [{ pr: 23, head_sha: source, branch, paths: ["src/style.css"], lines: 2 }],
+      scopeRepair: foreignPlan.scopeRepair,
+    },
+    {
+      verifiedScopeRepair: {
+        item: { pr: 23, head_sha: source, branch, paths: ["src/style.css"], lines: 2 },
+        finding: foreignPlan.scopeRepair.finding,
+        alternative: false,
+      },
+    },
+  );
+  await blockedForged.boot().launch(forgedPlan);
+  expect(blockedForged.calls).toEqual([]);
+  expect(blockedForged.reads.filter((p) => p.startsWith("pulls/23/reviews?"))).toHaveLength(1);
+
+  // 3. Mutating an internally verified plan (PR/commit mismatch) must force re-validation.
+  const mutated = await rejectedLoop();
+  const w = mutated.boot();
+  const ownPlan: LaunchPlan | undefined = await w.plan(repo);
+  expect(ownPlan?.scopeRepair).toBeDefined();
+  if (!ownPlan?.scopeRepair) throw Error("expected own scope repair plan");
+  mutated.config.changes = true;
+  ownPlan.items[0].head_sha = sha("9");
+  await w.launch(ownPlan);
+  expect(mutated.calls).toEqual([]);
+});

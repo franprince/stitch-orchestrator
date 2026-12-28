@@ -189,6 +189,11 @@ export type RetryCIContext = {
   hasPendingRequest: (repo: Repo, pr: number) => boolean;
 };
 type VerifiedScopeRepair = {
+  repo: Repo;
+  base_sha: string;
+  isolatedFrom?: string;
+  pr: number;
+  head_sha: string;
   item: Item;
   finding: ScopeFinding;
   alternative: boolean;
@@ -215,7 +220,6 @@ type Plan = Pick<
   astraBatch?: string;
   resumeRepair?: number;
   automaticReview?: boolean;
-  verifiedScopeRepair?: VerifiedScopeRepair;
 };
 type IneligibleRecoveryCode =
   | "paused"
@@ -387,6 +391,7 @@ export class Worker {
   // them to decide whether to launch a review.
   private readonly store: BatchStore;
   private readonly planNotes = new PlanningNotes();
+  private readonly verifiedScopeRepairs = new WeakMap<Plan, VerifiedScopeRepair>();
   nextPlanningExpiry(now: number) {
     return this.planNotes.nextExpiry(now);
   }
@@ -1588,6 +1593,11 @@ export class Worker {
               astraBatch: request.astraBatch,
               automaticReview: isAutomatic,
             };
+            const verified = this.verifiedScopeRepairs.get(plan);
+            if (verified) {
+              this.verifiedScopeRepairs.delete(plan);
+              this.verifiedScopeRepairs.set(winner, verified);
+            }
             return "stop";
           }
           if (inspected >= maxBatchSize) return "stop";
@@ -2050,14 +2060,46 @@ export class Worker {
       )
         return;
     }
-    return {
+    const plan: Plan = {
       repo,
       items: [item],
       base_sha: base,
       isolatedFrom,
       scopeRepair: { finding, alternative },
-      verifiedScopeRepair: { item, finding, alternative, reviewSource },
     };
+    this.verifiedScopeRepairs.set(plan, {
+      repo,
+      base_sha: base,
+      isolatedFrom,
+      pr: item.pr,
+      head_sha: item.head_sha,
+      item: { ...item },
+      finding: { ...finding },
+      alternative,
+      reviewSource,
+    });
+    return plan;
+  }
+
+  private consumeVerifiedScopeRepair(plan: Plan): VerifiedScopeRepair | undefined {
+    const verified = this.verifiedScopeRepairs.get(plan);
+    if (!verified) return undefined;
+    this.verifiedScopeRepairs.delete(plan);
+    const requested = plan.items.length === 1 ? plan.items[0] : undefined;
+    if (
+      !requested ||
+      verified.repo !== plan.repo ||
+      verified.base_sha !== plan.base_sha ||
+      verified.isolatedFrom !== plan.isolatedFrom ||
+      verified.pr !== requested.pr ||
+      verified.head_sha !== requested.head_sha ||
+      verified.finding.head !== plan.scopeRepair?.finding.head ||
+      verified.finding.evidence !== plan.scopeRepair?.finding.evidence ||
+      verified.finding.reason !== plan.scopeRepair?.finding.reason ||
+      verified.alternative !== plan.scopeRepair?.alternative
+    )
+      return undefined;
+    return verified;
   }
 
   private async launchScopeRepair(plan: Plan, verified?: VerifiedScopeRepair) {
@@ -2070,8 +2112,9 @@ export class Worker {
       const fresh = await this.repairPlan(repo, source.item, base_sha, isolatedFrom, {
         pull: source.pull,
       });
-      if (!fresh?.scopeRepair || !fresh.verifiedScopeRepair) return;
-      state = fresh.verifiedScopeRepair;
+      const freshState = fresh ? this.consumeVerifiedScopeRepair(fresh) : undefined;
+      if (!fresh?.scopeRepair || !freshState) return;
+      state = freshState;
     }
     const { item, finding, alternative, reviewSource } = state;
     if (this.scope(api, repo, item, base_sha) !== "manual") return;
@@ -2292,10 +2335,8 @@ export class Worker {
     await this.useOriginal(b, api, c);
   }
 
-  async launch(
-    { astraBatch, resumeRepair, automaticReview, verifiedScopeRepair, ...plan }: Plan,
-    failed?: number | Batch,
-  ) {
+  async launch(input: Plan, failed?: number | Batch) {
+    const { astraBatch, resumeRepair, automaticReview, ...plan } = input;
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
     if (this.controls.stopped(plan.repo)) return;
     if (
@@ -2307,7 +2348,7 @@ export class Worker {
       return;
     if (plan.scopeRepair) {
       if (astraBatch !== undefined || failedPR || resumeRepair || plan.items.length !== 1) return;
-      return this.launchScopeRepair(plan, verifiedScopeRepair);
+      return this.launchScopeRepair(plan, this.consumeVerifiedScopeRepair(input));
     }
     if (
       !plan.items.every((item) =>
