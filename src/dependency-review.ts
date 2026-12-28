@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { mapWithConcurrency } from "./concurrency";
+import { runOrderedWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { dependencyCI, type FailedJob } from "./dependency-ci";
 import { type DependencyFile, diagnosis, failureKey } from "./dependency-diagnosis";
@@ -183,11 +183,11 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
   const mounts = new Map<string, boolean>();
   let invalidCompose = false;
   if (composeFiles.length) {
-    await mapWithConcurrency(
+    await runOrderedWithConcurrency(
       composeFiles,
       4,
-      async ({ filename, sha }) => {
-        const file = await api("contents/" + filename + "?ref=" + x.head);
+      ({ filename }) => api("contents/" + filename + "?ref=" + x.head),
+      (file, { filename, sha }) => {
         if (
           file.sha !== sha ||
           file.encoding !== "base64" ||
@@ -195,14 +195,13 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
           file.content.length > 256000
         ) {
           invalidCompose = true;
-          return;
+          return "stop";
         }
         mounts.set(
           filename,
           /:\/var\/lib\/postgresql\/data\b/.test(Buffer.from(file.content, "base64").toString()),
         );
       },
-      () => invalidCompose,
     );
     if (invalidCompose) return;
   }

@@ -1835,3 +1835,115 @@ test("inspect() discards PRs with invalid commits even when compare fails", asyn
     "compare failed",
   );
 });
+
+test("inspect() discards PRs with an invalid earlier Compose file even when a later Compose read fails concurrently", async () => {
+  const makeComposeDiff = () => [
+    {
+      filename: "deploy/docker-compose.1.yml",
+      sha: "1".repeat(40),
+      patch: "-    image: postgres:15\n+    image: postgres:16",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+    },
+    {
+      filename: "deploy/docker-compose.2.yml",
+      sha: "2".repeat(40),
+      patch: "-    image: postgres:15\n+    image: postgres:16",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+    },
+  ];
+
+  // First Compose file is invalid while the second Compose read rejects concurrently (even faster):
+  // discard must take priority without throwing.
+  for (const mode of ["sha", "encoding", "empty", "oversized"] as const) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    const composeFiles = makeComposeDiff();
+    f.pr.changed_files = composeFiles.length;
+    f.diff.files = composeFiles;
+    const barrier = createBarrier(2, `inspect() invalid compose (${mode}) + failing later compose`);
+    const api: API = async (path) => {
+      if (path.startsWith("contents/deploy/docker-compose.1.yml?ref=")) {
+        await barrier();
+        // Resolve after the second Compose request has already rejected.
+        await new Promise((r) => setTimeout(r, 10));
+        return {
+          type: "file",
+          sha: mode === "sha" ? "9".repeat(40) : "1".repeat(40),
+          encoding: mode === "encoding" ? "utf-8" : "base64",
+          content:
+            mode === "empty"
+              ? ""
+              : mode === "oversized"
+                ? "A".repeat(256001)
+                : Buffer.from("services:\n  db:\n    image: postgres:16\n").toString("base64"),
+        };
+      }
+      if (path.startsWith("contents/deploy/docker-compose.2.yml?ref=")) {
+        await barrier();
+        throw Error(`later compose read failed (${mode})`);
+      }
+      return f.api(path);
+    };
+    expect(await inspect(api, new LoopEffects(f.db), x)).toBeUndefined();
+  }
+
+  // When the first Compose file is valid and the second fails, the error must still propagate.
+  {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    const composeFiles = makeComposeDiff();
+    f.pr.changed_files = composeFiles.length;
+    f.diff.files = composeFiles;
+    const api: API = async (path) => {
+      if (path.startsWith("contents/deploy/docker-compose.1.yml?ref=")) {
+        return {
+          type: "file",
+          sha: "1".repeat(40),
+          encoding: "base64",
+          content: Buffer.from("services:\n  db:\n    image: postgres:16\n").toString("base64"),
+        };
+      }
+      if (path.startsWith("contents/deploy/docker-compose.2.yml?ref=")) {
+        throw Error("second compose read failed");
+      }
+      return f.api(path);
+    };
+    await expect(inspect(api, new LoopEffects(f.db), x)).rejects.toThrow(
+      "second compose read failed",
+    );
+  }
+
+  // When the first Compose read fails (even slower) and the second is invalid, the first error must propagate.
+  {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    const composeFiles = makeComposeDiff();
+    f.pr.changed_files = composeFiles.length;
+    f.diff.files = composeFiles;
+    const barrier = createBarrier(2, "inspect() failing first compose + invalid second compose");
+    const api: API = async (path) => {
+      if (path.startsWith("contents/deploy/docker-compose.1.yml?ref=")) {
+        await barrier();
+        await new Promise((r) => setTimeout(r, 10));
+        throw Error("first compose read failed");
+      }
+      if (path.startsWith("contents/deploy/docker-compose.2.yml?ref=")) {
+        await barrier();
+        return {
+          type: "file",
+          sha: "9".repeat(40),
+          encoding: "base64",
+          content: Buffer.from("services:\n  db:\n    image: postgres:16\n").toString("base64"),
+        };
+      }
+      return f.api(path);
+    };
+    await expect(inspect(api, new LoopEffects(f.db), x)).rejects.toThrow(
+      "first compose read failed",
+    );
+  }
+});
