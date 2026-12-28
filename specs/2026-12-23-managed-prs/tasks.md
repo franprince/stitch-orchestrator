@@ -13,3 +13,11 @@
 - [x] Verify restart, refusal and success paths, update help and run local checks.
 
 Local verification used Bun 1.4.5, frozen dependencies, strict Biome checks, TypeScript, 962 Bun tests and 24 offline PC dispatcher tests. Simulated GitHub and Claude responses covered the recovery paths. No live runs or production rollout.
+
+## Automatic progress
+
+- [x] Reproduce the stalled paths with simulated providers.
+- [x] Verify independent dispatch, Loop revalidation and a single guarded timeout retry.
+- [x] Update operator guidance, verify safeguards and run local checks.
+
+Bun 1.4.5 passed frozen installation, Biome, type checking and 1,238 tests. The PC dispatcher passed 66 tests. Local fixtures covered simultaneous ticks, restarts, a failed SQLite claim, changed feedback, delayed results and missing approvals. Production inspection was read-only. Rollout and live recovery remain unverified.
