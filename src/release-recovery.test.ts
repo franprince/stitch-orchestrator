@@ -1201,3 +1201,61 @@ test("checking->merging checks develop after main before merging", async () => {
   expect(s.writes).not.toContain("pulls/353/merge");
   expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "branches_moved" } });
 });
+
+test("creating checks develop after main before opening the PR", async () => {
+  const s = fixture();
+  let createdRef = false;
+  const branchOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (method === "POST" && path === "git/refs") {
+      createdRef = true;
+    }
+    if (!method && createdRef && path === "branches/main") {
+      branchOrder.push("main:start");
+      await Bun.sleep(10);
+      s.control.head = "f".repeat(40);
+      branchOrder.push("main:end");
+    }
+    if (!method && createdRef && path === "branches/develop") {
+      branchOrder.push("develop:start");
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start));
+  expect(branchOrder).toEqual(["main:start", "main:end", "develop:start"]);
+  expect(s.writes).toContain("git/refs");
+  expect(s.writes).not.toContain("pulls");
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "branches_moved_preparing_notes" },
+  });
+});
+
+test("refresh checks develop after main before merging", async () => {
+  const s = fixture();
+  await s.stale();
+  let developReads = 0;
+  const branchOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "branches/main") {
+      branchOrder.push("main:start");
+      await Bun.sleep(10);
+      s.control.head = "f".repeat(40);
+      branchOrder.push("main:end");
+    }
+    if (!method && path === "branches/develop") {
+      developReads++;
+      if (developReads === 2) {
+        branchOrder.push("develop:start");
+      }
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 2 * minute));
+  expect(branchOrder).toEqual(["main:start", "main:end", "develop:start"]);
+  expect(s.writes).not.toContain("merges");
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "branches_moved" },
+  });
+});

@@ -522,14 +522,8 @@ export class Releases {
     const p = await api("pulls/" + x.pr);
     if (!matchesCandidateTitle(x, p) || p.body !== old) return this.stop(x, "candidate_changed");
     if (
-      (await branchesMoved(
-        api,
-        [
-          ["main", x.main],
-          ["develop", dev],
-        ],
-        this.concurrency,
-      )) ||
+      (await api("branches/main")).commit.sha !== x.main ||
+      (await api("branches/develop")).commit.sha !== dev ||
       (await api("branches/" + branch)).commit.sha !== x.sha
     )
       return this.stop(x, "branches_moved");
@@ -712,14 +706,8 @@ export class Releases {
       const body = this.formatReleaseNotes(x, notes);
       // Do not publish a description for a branch that moved during collection.
       if (
-        (await branchesMoved(
-          api,
-          [
-            ["main", main],
-            ["develop", dev],
-          ],
-          this.concurrency,
-        )) ||
+        (await api("branches/main")).commit.sha !== main ||
+        (await api("branches/develop")).commit.sha !== dev ||
         (await api("branches/" + branch)).commit.sha !== x.sha
       )
         return this.save(x, "blocked", "Branches moved while preparing notes", {

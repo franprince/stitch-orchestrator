@@ -637,7 +637,7 @@ test("resume and pre-PR transitions check branches in bounded parallel waves and
     message: "Branches moved during pause",
   });
 
-  // 3. Pre-PR check blocks when main moves without creating the PR.
+  // 3. Pre-PR check short-circuits when main moves without querying develop or release branch.
   const prePrReads: string[] = [];
   let createdRef = false;
   const prePrScheduler = new Releases(new Queue().db, () => async (path, method) => {
@@ -656,7 +656,7 @@ test("resume and pre-PR transitions check branches in bounded parallel waves and
     return [];
   });
   await prePrScheduler.tick([repo], date);
-  expect(prePrReads).toEqual(["branches/main", "branches/develop"]);
+  expect(prePrReads).toEqual(["branches/main"]);
   expect(prePrScheduler.list()[0]).toMatchObject({
     state: "blocked",
     message: "Branches moved while preparing notes",
