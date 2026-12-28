@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { autonomousHold, reservations } from "./auto-recovery";
+import { BookmarkGroup } from "./bookmark-group";
 import { mapWithConcurrency } from "./concurrency";
-import { githubRetryAt, loopPullAPI } from "./github";
+import { GitHubError, githubRetryAt, loopPullAPI } from "./github";
 import {
   accepting,
   type Board,
@@ -233,16 +234,48 @@ export class LoopCycle {
     // Give a verified PC response a chance before it expires. inspect()
     // still checks the live base, approval and jobs before any merge.
     const ready = freshChecks(this.db, repo);
+    const group =
+      repo === "bookmark-save" && subscription && !this.config.batches.includes(repo)
+        ? new BookmarkGroup(
+            this.db,
+            this.effects,
+            board.workspace,
+            this.config.batchSize?.() ?? 1,
+            () => current() && !board.readOnly && !signal?.aborted,
+          )
+        : undefined;
+    // Resume work already synchronized by an older worker. This affects
+    // scheduling only. The new commit still needs an independent review.
+    const synchronized = new Set<number>();
+    if (group)
+      for (const t of relevant) {
+        const row = t.pr ? rows.get(t.pr) : undefined;
+        if (row?.state !== "OPEN" || row.sha === prior.get(row.num)?.sha) continue;
+        const update = this.effects.latest(
+          repo,
+          "loop-update-branch",
+          board.workspace + "/pr/" + row.num,
+        );
+        if (
+          update?.state === "sent" &&
+          update.created > Date.now() - 3600000 &&
+          update.result !== row.sha &&
+          !this.recent.has(board.workspace + "/" + t.id)
+        )
+          synchronized.add(row.num);
+      }
     const priority = (t: LoopTask) => {
       const sha = t.pr && rows.get(t.pr)?.sha;
       if (t.pr && sha) {
         if (this.requested.get(repo + "/" + t.pr) === sha) return 4;
         if (ready.get(t.pr) === sha) return 3;
+        if (group?.priority(t.pr, sha)) return 2;
         // The completion request is already acknowledged. Revisit the
         // changed task once before the PC check expires.
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
       }
-      return Number(pending.has(t.id));
+      if (pending.has(t.id)) return 1;
+      return t.pr && synchronized.has(t.pr) ? 0.5 : 0;
     };
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;
@@ -268,7 +301,8 @@ export class LoopCycle {
         if (this.effects.pendingRefresh(repo, base)) return false;
         refreshBase = base;
       }
-      const size = this.config.batches.includes(repo) ? (this.config.batchSize?.() ?? 1) : 1;
+      const size =
+        group || this.config.batches.includes(repo) ? (this.config.batchSize?.() ?? 1) : 1;
       const single =
         isolated || item.conflict || item.incomplete || inspectionOnly(item) || largeChange(item);
       if (
@@ -702,6 +736,7 @@ export class LoopCycle {
             priorRegression:
               row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
             claimRefresh,
+            group,
             admissionOnly: retry
               ? { base: retry.timeoutRetry ? undefined : retry.base_sha }
               : queuedRecovery || stranded || expired
@@ -827,6 +862,37 @@ export class LoopCycle {
           return;
         }
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
+      }
+    }
+    if (group && current() && !board.readOnly) {
+      try {
+        const heads = new Map<number, string>();
+        for (const t of relevant) {
+          const row = t.pr ? rows.get(t.pr) : undefined;
+          if (
+            row?.state === "OPEN" &&
+            !row.draft &&
+            !row.conflict &&
+            !row.rejected &&
+            !t.ambiguousPR &&
+            row.base === "develop" &&
+            (t.state === "COMPLETED" || t.state === "FAILED") &&
+            board.tasks.filter((other) => other.pr === row.num).length === 1
+          )
+            heads.set(row.num, row.sha);
+        }
+        await group.advance(heads);
+        for (const t of relevant)
+          if (t.pr && group.description(t.pr)) waiting(t, group.description(t.pr)!);
+      } catch (error) {
+        console.warn(
+          "Bookmark Save integration deferred",
+          error instanceof GitHubError
+            ? error.message
+            : error instanceof Error
+              ? error.name
+              : "unknown",
+        );
       }
     }
     const toAssess: Array<{ goal: Goal; issue: string }> = [];
