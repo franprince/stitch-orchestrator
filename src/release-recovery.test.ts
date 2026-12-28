@@ -1356,3 +1356,29 @@ test("service release maintenance keeps explicit concurrency cap of 3 repositori
   expect(serviceConcurrency).toBe(3);
   expect(enqueued.sort()).toEqual([...repos].sort());
 });
+
+test("refresh checks reviews after validating develop advance before merging", async () => {
+  const s = fixture();
+  await s.stale();
+  const priorWrites = s.writes.length;
+  const refreshReviewOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path.startsWith("compare/") && path.endsWith("?per_page=1")) {
+      refreshReviewOrder.push("forward:start");
+      await Bun.sleep(10);
+      s.control.requested = true;
+      refreshReviewOrder.push("forward:end");
+    }
+    if (!method && path.startsWith("pulls/353/reviews?")) {
+      refreshReviewOrder.push("reviews:start");
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 2 * minute));
+  expect(refreshReviewOrder).toEqual(["forward:start", "forward:end", "reviews:start"]);
+  expect(s.writes.slice(priorWrites)).toEqual([]);
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "review_requested" },
+  });
+});

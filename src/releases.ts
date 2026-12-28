@@ -481,19 +481,20 @@ export class Releases {
     if (!validSha(dev) || !validSha(x.dev) || !validSha(x.sha) || !validSha(x.main) || !x.pr)
       return this.stop(x, "develop_changed");
     const branch = releaseBranch(x);
-    const [forwardResult, openResult, workflowResult, requestedResult, oldResult] =
-      await runWithConcurrency(this.concurrency, [
+    const [forwardResult, openResult, workflowResult, oldResult] = await runWithConcurrency(
+      this.concurrency,
+      [
         () => settle(() => forward(api, x.dev!, dev)),
         () => settle(() => openReleases(api, x.repo)),
         () => settle(() => api("actions/workflows/" + workflows[x.repo])),
-        () => settle(() => changesRequested(api, x.pr!)),
         () => settle(() => this.renderReleaseNotes(x, api)),
-      ]);
+      ],
+    );
     if (!unwrap(forwardResult)) return this.stop(x, "develop_changed");
     const open = unwrap(openResult);
     if (open.length !== 1 || open[0].number !== x.pr) return this.stop(x, "open_release");
     if (unwrap(workflowResult)?.state !== "active") return this.stop(x, "ci_disabled");
-    if (unwrap(requestedResult)) return this.stop(x, "review_requested");
+    if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
     const old = unwrap(oldResult);
     // A fast-forward can reuse a SHA previously checked on this PR. Require
     // a run newer than any already present on that prospective head.
