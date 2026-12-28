@@ -659,7 +659,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     };
     const m = measure(s.api);
     expect(await reconcile(x, m.api, 4)).toBe("checking");
-    expect(m.peak()).toBe(3);
+    expect(m.peak()).toBe(2);
     expect(x.pr).toBe(353);
   }
 
@@ -1724,5 +1724,79 @@ test("maintainRepos captures the current time when each repository starts unless
     expect(explicitWaitingEnqueue).toBeTrue();
   } finally {
     setSystemTime();
+  }
+});
+
+test("reconcile checks develop after validating main for ref, sync, pull, and notes writes", async () => {
+  const cases = [
+    {
+      op: "ref" as const,
+      setup: async () => {
+        const s = fixture();
+        s.control.lost = "git/refs";
+        await s.tick(0);
+        return { s, nextDev: dev, nextMinute: 1 };
+      },
+    },
+    {
+      op: "sync" as const,
+      setup: async () => {
+        const s = fixture();
+        s.control.behind = true;
+        s.control.lost = "merges";
+        await s.tick(0);
+        return { s, nextDev: dev, nextMinute: 1 };
+      },
+    },
+    {
+      op: "pull" as const,
+      setup: async () => {
+        const s = fixture();
+        s.control.lost = "pulls";
+        await s.tick(0);
+        return { s, nextDev: dev, nextMinute: 1 };
+      },
+    },
+    {
+      op: "notes" as const,
+      setup: async () => {
+        const s = fixture();
+        await s.stale();
+        await s.tick(2);
+        s.control.lost = "pulls/353";
+        await s.tick(3);
+        return { s, nextDev: "f".repeat(40), nextMinute: 4 };
+      },
+    },
+  ];
+
+  for (const { op, setup } of cases) {
+    const { s, nextDev, nextMinute } = await setup();
+    expect(s.latest().write?.op).toBe(op);
+    const priorWrites = s.writes.length;
+    const reconcileMainDevOrder: string[] = [];
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (!method && path === "branches/main") {
+        reconcileMainDevOrder.push(`${op}:main:start`);
+        await Bun.sleep(10);
+        s.control.head = nextDev;
+        reconcileMainDevOrder.push(`${op}:main:end`);
+      }
+      if (!method && path === "branches/develop") {
+        reconcileMainDevOrder.push(`${op}:develop:start`);
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + nextMinute * minute));
+    expect(reconcileMainDevOrder).toEqual([
+      `${op}:main:start`,
+      `${op}:main:end`,
+      `${op}:develop:start`,
+    ]);
+    expect(s.writes.slice(priorWrites)).toEqual([]);
+    expect(s.latest()).toMatchObject({
+      state: "blocked",
+      reason: { code: "write_unconfirmed" },
+    });
   }
 });

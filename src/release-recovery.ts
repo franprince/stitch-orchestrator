@@ -152,13 +152,13 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
     return "monitoring";
   }
   const branch = releaseBranch(x);
+  const [branchResult, mainResult] = await runWithConcurrency(concurrency, [
+    () => settle(() => api("branches/" + branch)),
+    () => settle(() => api("branches/main")),
+  ]);
+  const tip = unwrap(branchResult).commit.sha;
+  if (!validSha(tip) || unwrap(mainResult).commit.sha !== x.main) return;
   if (w.op === "refresh") {
-    const [branchResult, mainResult] = await runWithConcurrency(concurrency, [
-      () => settle(() => api("branches/" + branch)),
-      () => settle(() => api("branches/main")),
-    ]);
-    const tip = unwrap(branchResult).commit.sha;
-    if (!validSha(tip) || unwrap(mainResult).commit.sha !== x.main) return;
     if (!w.target || !x.sha || tip === x.sha) return;
     if (tip !== w.target) {
       const commit = await api("commits/" + tip);
@@ -169,46 +169,23 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
     applyRefresh(x, tip);
     return "checking";
   }
-  if (w.op === "ref" || w.op === "sync") {
-    const [branchResult, mainResult, devResult] = await runWithConcurrency(concurrency, [
-      () => settle(() => api("branches/" + branch)),
-      () => settle(() => api("branches/main")),
-      () => settle(() => api("branches/develop")),
-    ]);
-    const tip = unwrap(branchResult).commit.sha;
-    if (
-      !validSha(tip) ||
-      unwrap(mainResult).commit.sha !== x.main ||
-      unwrap(devResult).commit.sha !== x.dev
-    )
-      return;
-    if (w.op === "ref") {
-      if (tip !== x.dev) return;
-      x.sha = tip;
-      x.resumeCreation = w.sync ? "sync" : "pull";
-    } else {
-      const commit = await api("commits/" + tip);
-      if (commit.sha !== tip || !mergeOf(commit, x.dev, x.main)) return;
-      x.sha = tip;
-      x.resumeCreation = "pull";
-    }
+  if ((await api("branches/develop")).commit.sha !== x.dev) return;
+  if (w.op === "ref") {
+    if (tip !== x.dev) return;
+    x.sha = tip;
+    x.resumeCreation = w.sync ? "sync" : "pull";
     delete x.write;
     return "creating";
   }
-  const [branchResult, mainResult, devResult] = await runWithConcurrency(concurrency, [
-    () => settle(() => api("branches/" + branch)),
-    () => settle(() => api("branches/main")),
-    () => settle(() => api("branches/develop")),
-  ]);
-  const tip = unwrap(branchResult).commit.sha;
-  if (
-    !validSha(tip) ||
-    unwrap(mainResult).commit.sha !== x.main ||
-    unwrap(devResult).commit.sha !== x.dev ||
-    tip !== x.sha ||
-    !w.body
-  )
-    return;
+  if (w.op === "sync") {
+    const commit = await api("commits/" + tip);
+    if (commit.sha !== tip || !mergeOf(commit, x.dev, x.main)) return;
+    x.sha = tip;
+    x.resumeCreation = "pull";
+    delete x.write;
+    return "creating";
+  }
+  if (tip !== x.sha || !w.body) return;
   const open = await openReleases(api, x.repo);
   if (open.length !== 1) return;
   const pr = open[0].number;
