@@ -24530,6 +24530,121 @@ test("all Loop reviewers change together, preserving policy and rejecting stale 
   expect(controls.read().projects?.["bookmark-save"].reviewer).toBe("claude");
 });
 
+test("#loop-settings passes active loop repo on #loops and falls back on all-loops, off-tab, unlisted, and empty projectSettings", async () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_ID: "trig_three",
+    SPOTY_STATS_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  const settings = panel.snapshot("test");
+  const snapshot = sampleSnapshot({
+    quota: settings.quota,
+    projectSettings: settings.projectSettings,
+    loopRepos: [repo, "spoty-stats"],
+  });
+  const makeProject = (name: string, goalId: string, title: string) => ({
+    repo: name,
+    at: Date.now() - 10_000,
+    goals: [{ id: goalId, title }],
+    solutions: [],
+    waiting: [],
+    dismissed: [],
+    tasks: [],
+  });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 1,
+    syncCycle: 1,
+    githubSyncing: false,
+    projects: [
+      makeProject(repo, "g-repo", "Loop principal"),
+      makeProject("spoty-stats", "g-spoty", "Loop Spoty"),
+      makeProject("unlisted-app", "g-unlisted", "Loop sin config"),
+    ],
+  };
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const openSettingsRepo = () => {
+    get("detail").open = false;
+    get("loop-settings").click();
+    const projectPanel = collectNodes(
+      get("detail-content"),
+      (n) => n.id === "service-panel-projects",
+    )[0];
+    expect(projectPanel.hidden).toBeFalse();
+    return collectNodes(projectPanel, (n) => n.name === "repo")[0].value;
+  };
+
+  expect(get("repo").value).toBe("");
+
+  // 1. Desktop sidebar loop selection scopes Configuración -> Proyectos to that project.
+  const spotyBtn = collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:spoty-stats/g-spoty",
+  )[0];
+  expect(spotyBtn).toBeDefined();
+  spotyBtn.click();
+  expect(openSettingsRepo()).toBe("spoty-stats");
+
+  // 2. Mobile #loop-select selection updates the active loop project passed to Configuración.
+  get("loop-select").onchange({ target: { value: repo + "/g-repo" } });
+  expect(openSettingsRepo()).toBe(repo);
+
+  // 3. Selecting "Todos los loops" falls back to "*" when #repo is empty.
+  const allBtn = collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:all",
+  )[0];
+  expect(allBtn).toBeDefined();
+  allBtn.click();
+  expect(openSettingsRepo()).toBe("*");
+
+  // 4. Outside #loops, stale loop selection does not override #repo.
+  collectNodes(
+    get("loop-groups"),
+    (n) => n.dataset?.focusKey === "loop-group:spoty-stats/g-spoty",
+  )[0].click();
+  h.location.hash = "#resumen";
+  expect(openSettingsRepo()).toBe("*");
+  get("repo").value = repo;
+  expect(openSettingsRepo()).toBe(repo);
+
+  // 5. Unlisted active loop repo falls back safely to "*" in projectControls.
+  h.location.hash = "#loops";
+  get("repo").value = "";
+  get("loop-select").onchange({ target: { value: "unlisted-app/g-unlisted" } });
+  expect(openSettingsRepo()).toBe("*");
+
+  // 6. When projectSettings is empty, #loop-settings still routes to Límites.
+  const noProjectsSnap = sampleSnapshot({
+    quota: settings.quota,
+    projectSettings: [],
+    loopRepos: [repo, "spoty-stats"],
+  });
+  const hNoProjects = createPanelHarness(noProjectsSnap, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(noProjectsSnap),
+  });
+  await hNoProjects.api.refresh();
+  hNoProjects.elements.get("loop-select").onchange({ target: { value: "spoty-stats/g-spoty" } });
+  hNoProjects.elements.get("loop-settings").click();
+  const limitsTab = collectNodes(
+    hNoProjects.elements.get("detail-content"),
+    (n) => n.id === "service-tab-limits",
+  )[0];
+  expect(limitsTab.getAttribute("aria-selected")).toBe("true");
+});
+
 test("projectControls derives dirtiness from form values, clears stale confirm on revert, and uses mode-aware copy", () => {
   const { panel } = setup("42", {
     NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",

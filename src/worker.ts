@@ -194,7 +194,7 @@ type Plan = Pick<
   | "isolatedFrom"
   | "manual"
   | "scopeRepair"
-> & { astraBatch?: string; resumeRepair?: number; automaticReview?: boolean };
+> & { astraBatch?: string; resumeRepair?: number; automaticReview?: boolean; expired?: Batch };
 type IneligibleRecoveryCode =
   | "paused"
   | "not-hold"
@@ -2222,7 +2222,7 @@ export class Worker {
   }
 
   async launch(
-    { astraBatch, resumeRepair, automaticReview, ...plan }: Plan,
+    { astraBatch, resumeRepair, automaticReview, expired, ...plan }: Plan,
     failed?: number | Batch,
   ) {
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
@@ -2254,7 +2254,9 @@ export class Worker {
         classification: classifyPR(item, selector),
       })),
       attempt:
-        previous_pr || (plan.recoveredFrom && this.findById(plan.recoveredFrom)?.timeoutRetry)
+        previous_pr ||
+        expired ||
+        (plan.recoveredFrom && this.findById(plan.recoveredFrom)?.timeoutRetry)
           ? 2
           : 1,
       previous_pr,
@@ -2401,9 +2403,14 @@ export class Worker {
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.findById(b.recoveredFrom);
           const repair = prior?.state === "retryQueued" && !prior.pr;
-          if (!prior || (!repair && prior.state !== "requeued"))
+          if (
+            !prior ||
+            (expired
+              ? prior.id !== expired.id || !this.canRetryTimeout(expired)
+              : !repair && prior.state !== "requeued")
+          )
             throw Error("Recovery already claimed");
-          if (prior.timeoutRetry) {
+          if (expired || prior.timeoutRetry) {
             if (
               b.attempt !== 2 ||
               prior.repo !== b.repo ||
@@ -2421,7 +2428,14 @@ export class Worker {
               )
             )
               throw Error("Timed out batch changed");
-            this.save(prior, "superseded", "Reintento manual en el lote " + b.id.slice(0, 7) + ".");
+            this.save(
+              prior,
+              "superseded",
+              (expired ? "Reintento automático" : "Reintento manual") +
+                " en el lote " +
+                b.id.slice(0, 7) +
+                ".",
+            );
           } else
             this.save(
               prior,
@@ -3379,12 +3393,13 @@ export class Worker {
           return this.save(b, "hold", "Candidate or inputs stale", {
             code: "candidate_or_inputs_stale",
           });
-        if (!this.admitted(api, b.repo, source.item, b.base_sha)) return;
+        if (!this.admitted(api, b.repo, source.item, b.base_sha))
+          return "waitingForAdmission" as const;
         items = [source.item];
         const failure = await sourceCI(api, b.repo, source.item, b.direct.branch);
-        if (!failure || failure === "waiting") return;
+        if (!failure || failure === "waiting") return "waitingForAdmission" as const;
         if (!b.manual && this.loopAdmission?.(b.repo, b.pr!, b.head!, b.base_sha) === false)
-          return "waitingForLoop" as const;
+          return "waitingForAdmission" as const;
         inputs.failures.push(failure);
       }
       await this.launch(
@@ -3466,8 +3481,22 @@ export class Worker {
     return true;
   }
 
-  // A timeout is not a failed review. A new session needs explicit consent,
-  // and a delayed result still belongs exclusively to the original batch.
+  // Keep the original session in rotation until its replacement can be
+  // claimed. Loop can renew admission without acquiring any write rights.
+  canRetryTimeout(b: Batch) {
+    return (
+      b.state === "waiting" &&
+      resultTimedOut(b) &&
+      !b.manual &&
+      !b.items.some((i) => i.queuedReview?.manual) &&
+      this.batchElapsed(b) > 3600000 &&
+      b.items.length <= this.controls.read().batchSize &&
+      this.store.snapshot(b.id) === JSON.stringify(b) &&
+      this.recoveryEligibility(b).eligible
+    );
+  }
+
+  // Serialize dashboard requests with automatic recovery and late results.
   async retryTimeout(id: string, authorized: () => boolean): Promise<RecoverResult> {
     while (this.running) await this.running.catch(() => {});
     const task = this.queueTimeout(id, authorized);
@@ -3967,6 +3996,7 @@ export class Worker {
       waiting = waitingCandidates.filter((b) => !hasNewerBatch(b));
     }
     const checked = new Set<Repo>();
+    const expired = new Map<Repo, Batch>();
     waiting.sort((a, b) => (a.recoveryChecked ?? 0) - (b.recoveryChecked ?? 0));
     for (const b of waiting) {
       if (checked.has(b.repo) || !this.hasSlot(b.repo) || this.controls.stopped(b.repo)) continue;
@@ -3990,7 +4020,7 @@ export class Worker {
               delete b.recoveryChecked;
               b.state = "awaiting";
               await this.step(b, false, participants);
-            }
+            } else if (this.canRetryTimeout(b)) expired.set(b.repo, b);
           }
         } else await this.step(b, false, participants);
       } catch (error) {
@@ -4024,7 +4054,7 @@ export class Worker {
         group.map(async (repo) => {
           this.planNotes.startPlanning(repo);
           try {
-            await this.dispatch(repo, participants);
+            await this.dispatch(repo, participants, expired.get(repo));
           } finally {
             this.planNotes.finishPlanning(repo);
           }
@@ -4126,46 +4156,62 @@ export class Worker {
     }
   }
 
-  private async dispatch(r: Repo, participants: Repo[]) {
+  private async dispatch(r: Repo, participants: Repo[], expired?: Batch) {
     this.planNotes.clear(r);
     if (this.projectCIWait(r)) return this.continueScope(r, participants);
     const pending = this.findPending(r);
-    if (!pending || (pending.state === "retryQueued" && pending.pr)) {
-      let plan: Plan | undefined;
-      if (pending) {
-        if ((await this.step(pending, true, participants)) !== "waitingForLoop") return;
-        // A corrected original head can be a new queue entry. Reserve the
-        // entire PR until its retry is replaced, even across worker restarts.
-        if (this.requests.pending(r).length) return;
-        const reserved = this.store.listPending(r);
-        plan = await this.plan(
-          r,
-          false,
-          new Set(reserved.flatMap((b) => b.items.map((i) => i.pr))),
-        );
-      } else plan = await this.nextPlan(r);
-      if (!plan) return;
-      // A request may arrive while the ordinary planner is reading GitHub.
+    let reserved: Set<number> | undefined;
+    if (pending) {
+      if (pending.state !== "retryQueued" || !pending.pr)
+        return this.dispatchRecovery(pending, participants);
+      if ((await this.step(pending, true, participants)) !== "waitingForAdmission") return;
+      // A corrected original head can be a new queue entry. Reserve the
+      // entire PR until its retry is replaced, even across worker restarts.
+      if (this.requests.pending(r).length) return;
+      reserved = new Set(this.store.listPending(r).flatMap((b) => b.items.map((i) => i.pr)));
+    }
+    if (
+      expired &&
+      !this.requests.pending(r).length &&
+      !expired.items.some((i) => reserved?.has(i.pr))
+    ) {
+      // A missing approval or a late result must not take the project's
+      // turn away from independent PRs. Only launch persists a replacement.
+      await this.dispatchRecovery(expired, participants);
       if (
-        this.requests
-          .pending(r)
-          .some((x) =>
-            plan.items.some(
-              (i) =>
-                i.pr === x.num &&
-                i.head_sha === x.sha &&
-                !(i.queuedReview?.manual || (plan.manual && plan.items.length === 1)),
-            ),
-          )
+        !this.canLaunch(r, participants) ||
+        this.store.snapshot(expired.id) !== JSON.stringify(expired)
       )
         return;
-      if (!this.canLaunch(r, participants, plan.items.length)) return;
-      await this.launch(plan);
-      return;
     }
-    const b = pending;
-    const api = this.client(b.repo);
-    if (b.timeoutRetry) {
+    const plan: Plan | undefined = reserved
+      ? await this.plan(r, false, reserved)
+      : await this.nextPlan(r);
+    if (!plan) return;
+    // A request may arrive while the ordinary planner is reading GitHub.
+    if (
+      this.requests
+        .pending(r)
+        .some((x) =>
+          plan.items.some(
+            (i) =>
+              i.pr === x.num &&
+              i.head_sha === x.sha &&
+              !(i.queuedReview?.manual || (plan.manual && plan.items.length === 1)),
+          ),
+        )
+    )
+      return;
+    if (!this.canLaunch(r, participants, plan.items.length)) return;
+    await this.launch(plan);
+  }
+
+  private async dispatchRecovery(source: Batch, participants: Repo[]) {
+    const expired = source.state === "waiting" ? source : undefined;
+    const b = expired ? { ...expired, timeoutRetry: true as const } : source;
+    const r = b.repo;
+    const api = this.client(r);
+    if (b.timeoutRetry && !expired) {
       if (this.hasNewerBatchForPRs(b)) {
         this.store.replaceIfCurrent(b.id, JSON.stringify(b), {
           ...b,
@@ -4178,6 +4224,11 @@ export class Worker {
     }
     const base_sha =
       b.state === "retryQueued" ? b.base_sha : (await api("branches/develop")).commit.sha;
+    if (
+      expired &&
+      b.items.some((i) => this.loopAdmission?.(r, i.pr, i.head_sha, base_sha) === false)
+    )
+      return;
     const updated = { ...b, base_sha };
     if (b.timeoutRetry) {
       const fresh: Item[] = [];
@@ -4189,6 +4240,7 @@ export class Worker {
           batchExclusion(fresh, item) ||
           (b.items.length > 1 && (item.conflict || item.incomplete || inspectionOnly(item)))
         ) {
+          if (expired) return;
           delete b.timeoutRetry;
           this.save(b, "hold", "Cambió el alcance del lote. Revisá los PRs de origen.");
           return;
@@ -4204,6 +4256,7 @@ export class Worker {
       (b.proof && !(await verifyTest(updated, b.proof, api))) ||
       (b.state === "requeued" && !b.proof && !b.timeoutRetry)
     ) {
+      if (expired) return;
       if (b.timeoutRetry) {
         delete b.timeoutRetry;
         return this.save(b, "hold", "Cambió un PR o su revisión. Revisá los PRs de origen.");
@@ -4223,13 +4276,14 @@ export class Worker {
     if ((await this.openPRs(b.repo, api)).integrating(parent ? parent.pr : undefined)) return;
     if (
       b.timeoutRetry &&
-      ((await this.resumeLateResult(b, api)) ||
+      ((expired ? await this.hasLateResult(b, api) : await this.resumeLateResult(b, api)) ||
         !oid.test(base_sha) ||
         (await api("branches/develop")).commit.sha !== base_sha)
     )
       return;
     if (!this.canLaunch(r, participants, b.timeoutRetry ? b.items.length : undefined)) return;
     await this.launch({
+      expired,
       repo: b.repo,
       base_sha,
       items: updated.items,
