@@ -1589,3 +1589,29 @@ test("refresh checks workflow state after validating open releases before mergin
     reason: { code: "ci_disabled" },
   });
 });
+
+test("queued creation checks workflow state after validating open releases before creating the branch", async () => {
+  const s = fixture();
+  let workflowState = "active";
+  const queuedWorkflowOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path.startsWith("pulls?")) {
+      queuedWorkflowOrder.push("open:start");
+      await Bun.sleep(10);
+      workflowState = "disabled_manually";
+      queuedWorkflowOrder.push("open:end");
+    }
+    if (!method && path.startsWith("actions/workflows/")) {
+      queuedWorkflowOrder.push("workflow:start");
+      return { state: workflowState };
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start));
+  expect(queuedWorkflowOrder).toEqual(["open:start", "open:end", "workflow:start"]);
+  expect(s.writes).toEqual([]);
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "ci_disabled" },
+  });
+});

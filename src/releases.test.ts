@@ -1396,7 +1396,7 @@ function trackConcurrency(handler: API, delayMs = 8) {
 }
 
 test("parallel verification waves run independent reads concurrently within configured bounds", async () => {
-  // 1. queued creation caps its 3-way pre-write guard wave to the configured concurrency bound (2)
+  // 1. queued creation caps its 2-way pre-write guard wave to the configured concurrency bound (1)
   const boundedTracker = trackConcurrency(async (path) => {
     if (path.startsWith("branches/"))
       return { commit: { sha: path === "branches/main" ? base : dev } };
@@ -1406,10 +1406,10 @@ test("parallel verification waves run independent reads concurrently within conf
     if (path === "pulls") return { number: 15 };
     return [];
   });
-  const queuedBound = new Releases(new Queue().db, () => boundedTracker.api, 2);
+  const queuedBound = new Releases(new Queue().db, () => boundedTracker.api, 1);
   queuedBound.enqueue(repo, x.version, date);
   await queuedBound.tick([repo], date);
-  expect(boundedTracker.maxConcurrency()).toBe(2);
+  expect(boundedTracker.maxConcurrency()).toBe(1);
   expect(queuedBound.list()[0].state).toBe("checking");
 
   // 2. queued creation runs branch reads and pre-write guards concurrently (fails if serial)
@@ -1425,7 +1425,7 @@ test("parallel verification waves run independent reads concurrently within conf
   const queued = new Releases(new Queue().db, () => queuedTracker.api, 4);
   queued.enqueue(repo, "parallel-queued", date);
   await queued.tick([repo], date);
-  expect(queuedTracker.maxConcurrency()).toBe(3);
+  expect(queuedTracker.maxConcurrency()).toBe(2);
   expect(queued.list()[0].state).toBe("checking");
 
   // 3. monitor() for nihongo-renshuu fetches status + deployments concurrently after commits/main

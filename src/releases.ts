@@ -613,17 +613,13 @@ export class Releases {
         throw Error("Invalid release comparison");
       if (!diff.behind_by) first = diff;
       if (diff.ahead_by === 0) return this.save(x, "skipped", "No changes", { code: "no_changes" });
-      if (x.onlyPR) {
-        const open = await openReleases(api, x.repo);
-        if (open.length) return this.resumeOpen(x, api, open, main);
-        return this.stop(x, "candidate_changed");
-      }
-      const [open, workflowResult, refsResult] = await runWithConcurrency(this.concurrency, [
-        () => openReleases(api, x.repo),
+      const open = await openReleases(api, x.repo);
+      if (open.length) return this.resumeOpen(x, api, open, main);
+      if (x.onlyPR) return this.stop(x, "candidate_changed");
+      const [workflowResult, refsResult] = await runWithConcurrency(this.concurrency, [
         () => settle(() => api("actions/workflows/" + workflows[x.repo])),
         () => settle(() => api("git/matching-refs/heads/" + branch)),
       ]);
-      if (open.length) return this.resumeOpen(x, api, open, main);
       if (unwrap(workflowResult)?.state !== "active")
         return this.save(x, "blocked", "CI disabled", { code: "ci_disabled" });
       if (unwrap(refsResult).some((r: any) => r.ref === "refs/heads/" + branch))
