@@ -438,6 +438,15 @@ export class Worker {
     return !budget.activeRepos.includes(repo) && budget.activeRepos.length < budget.parallelBatches;
   }
 
+  private canLaunch(repo: Repo, participants: Repo[], maxItems?: number) {
+    const latest = this.budget(participants);
+    return (
+      this.hasSlot(repo, latest) &&
+      latest.order.includes(repo) &&
+      (maxItems === undefined || maxItems <= latest.batchSize)
+    );
+  }
+
   private readonly astraScope: AstraScope;
   scopeDecision(repo: Repo, pr: number, head: string) {
     return this.astraScope.latest(repo, pr, head);
@@ -1316,44 +1325,35 @@ export class Worker {
           ? "GitHub tiene activado el auto-merge del PR."
           : undefined;
     if (latest.mergeable === false || latest.mergeable_state === "dirty") item.conflict = true;
+    const requestedChanges = "GitHub registra cambios solicitados.";
+    const hasChangesRequested = () =>
+      changesRequested(api, num, { ownerId: this.env.DASHBOARD_OWNER_ID });
     if (pullReject) {
-      const requested = await changesRequested(api, num, {
-        ownerId: this.env.DASHBOARD_OWNER_ID,
-      });
+      const requested = await hasChangesRequested();
       if (signal?.aborted) return { kind: "aborted" };
       return {
         kind: "reject",
-        reason: requested ? "GitHub registra cambios solicitados." : pullReject,
+        reason: requested ? requestedChanges : pullReject,
       };
     }
-    if (!parent) {
+    const needsBaseForPC = Boolean(parent?.pc && parent.direct && approvedOriginalCI(parent, sha));
+    if (!parent || (!needsBaseForPC && manual)) {
       const [requested, base_sha, failure] = await Promise.all([
-        changesRequested(api, num, { ownerId: this.env.DASHBOARD_OWNER_ID }),
+        hasChangesRequested(),
         ctx.getBase(),
         sourceCI(api, repo, item, latest.head.ref),
       ]);
       if (signal?.aborted) return { kind: "aborted" };
-      if (requested) return { kind: "reject", reason: "GitHub registra cambios solicitados." };
-      return { kind: "ready", item, latest, base_sha, failure };
-    }
-    const needsBaseForPC = Boolean(parent.pc && parent.direct && approvedOriginalCI(parent, sha));
-    if (!needsBaseForPC && manual) {
-      const [requested, base_sha, failure] = await Promise.all([
-        changesRequested(api, num, { ownerId: this.env.DASHBOARD_OWNER_ID }),
-        ctx.getBase(),
-        sourceCI(api, repo, item, latest.head.ref),
-      ]);
-      if (signal?.aborted) return { kind: "aborted" };
-      if (requested) return { kind: "reject", reason: "GitHub registra cambios solicitados." };
+      if (requested) return { kind: "reject", reason: requestedChanges };
       return { kind: "ready", item, latest, base_sha, failure };
     }
     const [requested, base_sha, prefetchedFailure] = await Promise.all([
-      changesRequested(api, num, { ownerId: this.env.DASHBOARD_OWNER_ID }),
+      hasChangesRequested(),
       ctx.getBase(),
       !needsBaseForPC ? sourceCI(api, repo, item, latest.head.ref) : Promise.resolve(undefined),
     ]);
     if (signal?.aborted) return { kind: "aborted" };
-    if (requested) return { kind: "reject", reason: "GitHub registra cambios solicitados." };
+    if (requested) return { kind: "reject", reason: requestedChanges };
     // The recovery may have been queued before a restart or a base change.
     if (!manual) {
       if (this.loopAdmission?.(repo, num, sha, base_sha) === false) return { kind: "skip" };
@@ -4280,13 +4280,7 @@ export class Worker {
           )
       )
         return;
-      const latest = this.budget(participants);
-      if (
-        !this.hasSlot(r, latest) ||
-        !latest.order.includes(r) ||
-        plan.items.length > latest.batchSize
-      )
-        return;
+      if (!this.canLaunch(r, participants, plan.items.length)) return;
       this.activeDispatchScopeRepair = verifiedScopeRepair
         ? { plan, verified: verifiedScopeRepair }
         : undefined;
@@ -4362,13 +4356,7 @@ export class Worker {
         (await api("branches/develop")).commit.sha !== base_sha)
     )
       return;
-    const latest = this.budget(participants);
-    if (
-      !this.hasSlot(r, latest) ||
-      !latest.order.includes(r) ||
-      (b.timeoutRetry && b.items.length > latest.batchSize)
-    )
-      return;
+    if (!this.canLaunch(r, participants, b.timeoutRetry ? b.items.length : undefined)) return;
     await this.launch({
       repo: b.repo,
       base_sha,
