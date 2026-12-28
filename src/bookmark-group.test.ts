@@ -21,6 +21,7 @@ function fixture() {
   let branch = "";
   const config = {
     live: true,
+    refused: false,
     changed: false,
     more: false,
     merge: true,
@@ -117,8 +118,8 @@ function fixture() {
       head_branch: branch,
       run_attempt: 1,
       actor: { login: GITHUB_OWNER },
-      status: config.job === "queued" ? "queued" : "completed",
-      conclusion: config.job === "queued" ? null : config.job,
+      status: ["queued", "in_progress"].includes(config.job) ? config.job : "completed",
+      conclusion: ["queued", "in_progress"].includes(config.job) ? null : config.job,
       pull_requests: [{ number: 20, head: { sha: head }, base: { ref: "develop", sha: base } }],
     };
     if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
@@ -134,18 +135,20 @@ function fixture() {
             name: "Stitch verify",
             status: run.status,
             conclusion: run.conclusion,
-            labels: ["stitch-direct-40"],
-            runner_id: run.conclusion ? 23 : 0,
-            steps: run.conclusion
-              ? [
-                  {
-                    name: "Run project checks",
-                    conclusion: run.conclusion,
-                    started_at: "2026-12-01T00:00:00Z",
-                    completed_at: "2026-12-01T00:05:00Z",
-                  },
-                ]
-              : [],
+            check_run_url: "https://api.github.com/repos/" + fullName(repo) + "/check-runs/50",
+            labels: config.refused ? ["ubuntu-24.04"] : ["stitch-direct-40"],
+            runner_id: run.conclusion && !config.refused ? 23 : 0,
+            steps:
+              run.conclusion && !config.refused
+                ? [
+                    {
+                      name: "Run project checks",
+                      conclusion: run.conclusion,
+                      started_at: "2026-12-01T00:00:00Z",
+                      completed_at: "2026-12-01T00:05:00Z",
+                    },
+                  ]
+                : [],
           },
         ],
       };
@@ -266,4 +269,42 @@ test("an individual billing wait does not block an independent group or authoriz
   await s.tick();
   expect(s.calls.at(-1)).toBe("PUT pulls/20/merge");
   expect(s.boot().solo(10, sha(10))).toBeTrue();
+});
+
+test("live PC queue survives restarts past one hour, without extending a running job", async () => {
+  const hour = 3600000;
+  for (const outcome of ["success", "timeout", "stale", "failure", "ceiling"]) {
+    const s = fixture();
+    await s.tick();
+    for (let i = 1; i <= (outcome === "ceiling" ? 48 : 3); i++) await s.tick(2, (i * hour) / 2);
+    expect(s.calls).toHaveLength(4);
+    if (outcome === "ceiling") await s.tick(2, 24 * hour + 2);
+    else if (outcome === "timeout") {
+      s.config.job = "in_progress";
+      await s.tick(2, 2 * hour);
+      await s.tick(2, 2.5 * hour + 1);
+    } else {
+      if (outcome === "stale") s.heads.set(8, sha(44));
+      else s.config.job = outcome;
+      await s.tick(2, 2 * hour);
+    }
+    expect(s.calls.slice(4)).toEqual([
+      outcome === "success" ? "PUT pulls/20/merge" : "PATCH pulls/20",
+    ]);
+  }
+});
+
+test("an unstarted hosted attempt can wait for the PC but cannot authorize merge", async () => {
+  const s = fixture();
+  await s.tick();
+  s.config.refused = true;
+  s.config.job = "failure";
+  for (const minute of [20, 40, 65]) await s.tick(2, minute * 60000);
+  expect(s.calls).toHaveLength(4);
+  expect(s.db.query("SELECT pc FROM loop_pc WHERE pr=20").get()).toEqual({
+    pc: JSON.stringify({ run: 40, attempt: 1, checkIds: [50] }),
+  });
+  s.config.base = sha(44);
+  await s.tick(2, 70 * 60000);
+  expect(s.calls.slice(4)).toEqual(["PATCH pulls/20"]);
 });
