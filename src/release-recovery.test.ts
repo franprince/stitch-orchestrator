@@ -704,7 +704,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
       onEnqueued: (name) => enqueued.push(name),
     });
     expect(peakRepos).toBe(2);
-    expect(peakCalls).toBeGreaterThan(2);
+    expect(peakCalls).toBe(2);
     expect(enqueued.sort()).toEqual([...repos].sort());
   }
 });
@@ -1534,4 +1534,30 @@ test("reconcile checks the PR after validating commit and forward advance for re
     expect(s.writes.slice(priorWrites)).toEqual([]);
     expect(refreshForwardOrder).toEqual(["forward:start", "forward:end", "pull:start"]);
   }
+});
+
+test("maintain checks reviews after validating the candidate PR", async () => {
+  const s = fixture();
+  await s.tick(0);
+  s.r.save(s.latest(), "skipped", "verified", { code: "prepared" });
+  s.control.head = dev;
+  const maintainReviewOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "pulls/353") {
+      maintainReviewOrder.push("pull:start");
+      await Bun.sleep(10);
+      s.control.requested = true;
+      maintainReviewOrder.push("pull:end");
+    }
+    if (!method && path.startsWith("pulls/353/reviews")) {
+      maintainReviewOrder.push("reviews:start");
+    }
+    return s.api(path, method, body);
+  });
+  expect(await runner.maintain(repo, new Date(start + 2 * minute))).toBeFalse();
+  const enqueued = await runner.maintain(repo, new Date(start + 17 * minute));
+  expect(enqueued).toBeFalse();
+  expect(maintainReviewOrder).toEqual(["pull:start", "pull:end", "reviews:start"]);
+  expect(runner.list()).toHaveLength(1);
+  expect(runner.listActive([repo])).toEqual([]);
 });

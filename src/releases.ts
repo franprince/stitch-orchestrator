@@ -892,11 +892,11 @@ export class Releases {
       return false;
     }
     if (+now - seen.since < 15 * 60000) return false;
-    const [p, requestedResult] = await runWithConcurrency(this.concurrency, [
-      () => api("pulls/" + prior.pr),
-      () => settle(() => changesRequested(api, prior.pr!)),
-    ]);
-    if (!openCandidate(prior, p) || unwrap(requestedResult)) return false;
+    if (
+      !openCandidate(prior, await api("pulls/" + prior.pr)) ||
+      (await changesRequested(api, prior.pr))
+    )
+      return false;
     const current = this.listRecentPerRepo([repo], 1)[0];
     if (
       JSON.stringify(current) !== JSON.stringify(prior) ||
