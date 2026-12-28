@@ -6,7 +6,7 @@ import type { Batch } from "./worker";
 export const pcWait = "GitHub no inició los checks. Esperando verificación de cupo desde la PC.";
 type Refusal = { run: number; attempt: number; checkIds: number[] };
 export type NativeFlow = Refusal & { workflow: string; jobs: string[] };
-export type PCRequest = Refusal & { custom?: NativeFlow[] };
+export type PCRequest = Refusal & { custom?: NativeFlow[]; direct?: true };
 export function waitingOnPC(b: Batch): b is Batch & { pc: PCRequest; pr: number; head: string } {
   return (
     (b.state === "hold" || b.state === "waiting") &&
