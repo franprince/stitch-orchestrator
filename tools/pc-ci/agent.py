@@ -332,6 +332,10 @@ def decide(q, get):
 
 
 def run_vm(repo, target):
+    monitored = os.environ.get("STITCH_MONITORED") == "1"
+    if monitored:
+        import thermal
+        thermal.capacity()  # Defer before registering a JIT runner.
     name = "stitch-" + secrets.token_hex(8)
     response = api(repo, "/actions/runners/generate-jitconfig", {
         "name": name, "runner_group_id": 1, "labels": [target], "work_folder": "_work",
@@ -342,12 +346,17 @@ def run_vm(repo, target):
             config = response["encoded_jit_config"].encode("ascii")
             disk.write(config.ljust(((len(config)+511)//512)*512, b"\0"))
             disk.flush()
+            env = {"PATH": "/usr/bin:/bin", "TMPDIR": str(HOME)}
+            if monitored:
+                cores, mib = thermal.capacity()
+                env.update(STITCH_CPUS=str(cores), STITCH_MIB=str(mib))
+                print("Stitch CI VM", repo, target, cores, "vCPU", mib, "MiB", flush=True)
             # No host mounts, host sockets, SSH agent, gh token or forwarded ports.
             subprocess.run([str(HOME / "vm.sh"), "-drive",
                             "file=base.qcow2,if=virtio,format=qcow2,snapshot=on",
                             "-drive", "file=" + disk.name + ",format=raw,if=virtio,readonly=on",
                             "-serial", "null"], check=True, cwd=HOME,
-                           env={"PATH": "/usr/bin:/bin", "TMPDIR": str(HOME)}, timeout=3900)
+                           env=env, timeout=3900)
     finally:
         # JIT runners normally disappear on completion. Clean up an unused registration.
         runners = api(repo, "/actions/runners?per_page=100")["runners"]

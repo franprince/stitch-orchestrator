@@ -34,7 +34,7 @@ export async function loopCI(
   head: string,
   base: string,
   branch: string,
-  fallback?: ReturnType<typeof loopFallback>,
+  fallback?: ReturnType<typeof loopFallback> & { onPCWait?: () => void },
   requireReplacement = false,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "blocked";
@@ -85,6 +85,16 @@ export async function loopCI(
     }
     const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
+    if (
+      gate.state === "waiting" &&
+      gate.pc &&
+      last?.path === managedWorkflow &&
+      matchesRunPR(last, num, base, head) &&
+      last.head_branch === branch &&
+      ((last.status === "completed" && last.id === gate.pc.run && last.conclusion === "failure") ||
+        (last.status === "queued" && last.id >= gate.pc.run))
+    )
+      fallback.onPCWait?.();
     if (gate.state === "failed") return "failed";
     if (gate.state !== "passed") return "blocked";
     if (!requireReplacement && (await api.confirmGreen?.(base, branch))) return "passed";
