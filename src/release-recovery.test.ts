@@ -1265,3 +1265,44 @@ test("refresh checks develop after main before merging", async () => {
     reason: { code: "branches_moved" },
   });
 });
+
+test("resuming creation pending sync checks main after develop before merging", async () => {
+  const s = fixture();
+  s.control.ref = before;
+  let mainSha = main;
+  const resumeBranchOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path === "branches/develop") {
+      resumeBranchOrder.push("develop:start");
+      await Bun.sleep(10);
+      mainSha = "e".repeat(40);
+      resumeBranchOrder.push("develop:end");
+    }
+    if (!method && path === "branches/main") {
+      resumeBranchOrder.push("main:start");
+      return { commit: { sha: mainSha } };
+    }
+    if (!method && path === "branches/release/original") {
+      resumeBranchOrder.push("release:start");
+    }
+    return s.api(path, method, body);
+  });
+  runner.save(
+    {
+      ...s.latest(),
+      state: "creating",
+      dev: before,
+      main,
+      sha: before,
+      resumeCreation: "sync",
+    },
+    "creating",
+  );
+  await runner.tick([repo], new Date(start + minute));
+  expect(resumeBranchOrder).toEqual(["develop:start", "develop:end", "main:start"]);
+  expect(s.writes).toEqual([]);
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "branches_moved_during_pause" },
+  });
+});

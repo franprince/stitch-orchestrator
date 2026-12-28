@@ -86,22 +86,9 @@ function findSuccessfulRun(runs: any[], file: string | undefined) {
 async function branchesMoved(
   api: API,
   expected: ReadonlyArray<readonly [string, string | undefined]>,
-  concurrency = defaultConcurrency,
 ) {
-  let moved = false;
-  const results = await mapWithConcurrency(
-    expected,
-    concurrency,
-    ([name, sha]) =>
-      settle(async () => {
-        const changed = (await api("branches/" + name)).commit.sha !== sha;
-        if (changed) moved = true;
-        return changed;
-      }),
-    () => moved,
-  );
-  for (const res of results) {
-    if (res && unwrap(res)) return true;
+  for (const [name, sha] of expected) {
+    if ((await api("branches/" + name)).commit.sha !== sha) return true;
   }
   return false;
 }
@@ -659,15 +646,11 @@ export class Releases {
       x.resumeCreation = diff.behind_by ? "sync" : "pull";
     } else if (x.state === "creating" && x.resumeCreation) {
       if (
-        (await branchesMoved(
-          api,
-          [
-            ["develop", x.dev],
-            ["main", x.main],
-          ],
-          this.concurrency,
-        )) ||
-        (await api("branches/" + branch)).commit.sha !== x.sha
+        await branchesMoved(api, [
+          ["develop", x.dev],
+          ["main", x.main],
+          [branch, x.sha],
+        ])
       )
         return this.save(x, "blocked", "Branches moved during pause", {
           code: "branches_moved_during_pause",

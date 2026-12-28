@@ -1396,23 +1396,21 @@ function trackConcurrency(handler: API, delayMs = 8) {
 }
 
 test("parallel verification waves run independent reads concurrently within configured bounds", async () => {
-  // 1. branchesMoved() during resume checks all 3 branches concurrently
-  const branchTracker = trackConcurrency(async (path) => {
+  // 1. queued creation caps its 3-way pre-write guard wave to the configured concurrency bound (2)
+  const boundedTracker = trackConcurrency(async (path) => {
     if (path.startsWith("branches/"))
       return { commit: { sha: path === "branches/main" ? base : dev } };
     if (path.startsWith("compare/")) return range;
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") return { object: { sha: dev } };
     if (path === "pulls") return { number: 15 };
     return [];
   });
-  const resumeBound = new Releases(new Queue().db, () => branchTracker.api, 2);
-  resumeBound.enqueue(repo, x.version, date);
-  resumeBound.save(
-    { ...x, state: "creating", dev, main: base, sha: dev, resumeCreation: "pull" },
-    "creating",
-  );
-  await resumeBound.tick([repo], date);
-  expect(branchTracker.maxConcurrency()).toBe(2);
-  expect(resumeBound.list()[0].state).toBe("checking");
+  const queuedBound = new Releases(new Queue().db, () => boundedTracker.api, 2);
+  queuedBound.enqueue(repo, x.version, date);
+  await queuedBound.tick([repo], date);
+  expect(boundedTracker.maxConcurrency()).toBe(2);
+  expect(queuedBound.list()[0].state).toBe("checking");
 
   // 2. queued creation runs branch reads and pre-write guards concurrently (fails if serial)
   const queuedTracker = trackConcurrency(async (path) => {
