@@ -11739,8 +11739,13 @@ test("dashboard expires old planning reasons even without another worker cycle",
 
 test("a paused release target never confirms the next available project", () => {
   const panel = uiText("panel.js");
+  let selected = "other";
+  let options: Array<{ value: string }> | undefined;
   const nodes = {
     target: {
+      get options() {
+        return options;
+      },
       get value() {
         return selected;
       },
@@ -11752,7 +11757,6 @@ test("a paused release target never confirms the next available project", () => 
     warning: { textContent: "" },
     submit: { disabled: false },
   };
-  let selected = "other";
   const restore = new Function(
     "$",
     "data",
@@ -11761,11 +11765,28 @@ test("a paused release target never confirms the next available project", () => 
       panel.indexOf("const stopped = (repo)"),
     ) + "\nreturn restoreReleaseTarget;",
   )((key: keyof typeof nodes) => nodes[key], { releases: [] });
+  // Omitted options stays compatible with isolated mocks.
   restore("original");
   expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("No hay proyectos habilitados para crear una release.");
   expect(nodes.submit.disabled).toBeTrue();
+  // Publishable options remaining shows explicit selection guidance.
+  options = [{ value: "other" }];
+  restore("original");
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("Elegí un proyecto habilitado para crear una release.");
+  expect(nodes.submit.disabled).toBeTrue();
+  // Empty option list shows no-enabled-projects guidance.
+  options = [];
+  restore("original");
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("No hay proyectos habilitados para crear una release.");
+  expect(nodes.submit.disabled).toBeTrue();
+  // Selecting an available project restores normal confirmation.
+  options = [{ value: "other" }];
   restore("other");
   expect(nodes.confirmRepo.value).toBe("other");
+  expect(nodes.warning.textContent).toBe("Publicar en producción · other");
   expect(nodes.submit.disabled).toBeFalse();
 });
 
@@ -23659,7 +23680,12 @@ test("Loops groups multi-project stale sync notices below urgent alerts, preserv
 
 test("confirmRepo busy guard and paused releaseDetail preserve En pausa and consolidated retry copy", () => {
   const panel = uiText("panel.js");
-  const nodes = {
+  const nodes: {
+    target: { value: string; options?: Array<{ value: string }> };
+    confirmRepo: { value: string };
+    warning: { textContent: string };
+    submit: { disabled: boolean };
+  } = {
     target: { value: repo },
     confirmRepo: { value: "" },
     warning: { textContent: "" },
@@ -23687,6 +23713,17 @@ test("confirmRepo busy guard and paused releaseDetail preserve En pausa and cons
     expect(nodes.warning.textContent).toBe("Publicar en producción · " + repo);
     expect(nodes.submit.disabled).toBeFalse();
   }
+  nodes.target.value = "";
+  nodes.target.options = [{ value: repo }];
+  confirm();
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("Elegí un proyecto habilitado para crear una release.");
+  expect(nodes.submit.disabled).toBeTrue();
+  nodes.target.options = [];
+  confirm();
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("No hay proyectos habilitados para crear una release.");
+  expect(nodes.submit.disabled).toBeTrue();
 
   const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
   const mergedFailed = {
@@ -25055,4 +25092,487 @@ test("configuration modal syncs #detail-title across tabs, shows affected count 
   expect(panelCss).toMatch(
     /\.project-section\s+\.settings-note\s*\+\s*\.project-field\s*\{[^}]*margin-top:\s*16px;/s,
   );
+});
+
+function createReleaseModal409Harness(
+  initialData: ReturnType<typeof sampleSnapshot>,
+  fetchImpl: (url: string, opts?: any) => Promise<Response>,
+) {
+  const walk = (root: any, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    out.push(root);
+    for (const c of root.children ?? []) walk(c, out);
+    return out;
+  };
+  const textOf = (root: any): string =>
+    typeof root === "string"
+      ? root
+      : root && typeof root === "object"
+        ? (root.textContent || "") + (root.children ?? []).map(textOf).join("")
+        : "";
+  const makeElement = (id = "", tag = "div") => {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, { fn: () => void; once?: boolean }[]>();
+    const classes = new Set<string>();
+    const node: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      title: "",
+      type: "",
+      name: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      open: false,
+      isConnected: true,
+      dataset: {} as Record<string, string>,
+      children: [] as any[],
+      parentElement: { hidden: false },
+      parentNode: null as any,
+      classList: {
+        add: (...names: string[]) => {
+          for (const n of names) classes.add(n);
+          node.className = [...classes].join(" ");
+        },
+        remove: (...names: string[]) => {
+          for (const n of names) classes.delete(n);
+          node.className = [...classes].join(" ");
+        },
+        toggle: (n: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(n) : Boolean(force);
+          if (on) classes.add(n);
+          else classes.delete(n);
+          node.className = [...classes].join(" ");
+          return on;
+        },
+        contains: (n: string) => classes.has(n),
+      },
+      get firstElementChild() {
+        if (this.children[0]) return this.children[0];
+        if (!this._first) this._first = makeElement("", "span");
+        return this._first;
+      },
+      append(...nodes: any[]) {
+        for (const n of nodes) {
+          if (typeof n === "string") {
+            this.textContent += n;
+          } else if (n && typeof n === "object") {
+            n.parentNode = this;
+            n._parent = this;
+            this.children.push(n);
+          }
+        }
+      },
+      insertBefore(n: any, ref: any) {
+        if (n && typeof n === "object") {
+          n.parentNode = this;
+          n._parent = this;
+        }
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, n);
+        else this.children.push(n);
+        return n;
+      },
+      replaceChildren(...nodes: any[]) {
+        for (const c of this.children) {
+          if (c && typeof c === "object") {
+            c.parentNode = null;
+            c._parent = null;
+          }
+        }
+        this.children = [];
+        this.textContent = "";
+        this.append(...nodes);
+      },
+      replaceWith(replacement: any) {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const idx = parent.children.indexOf(this);
+        if (idx >= 0) {
+          this.parentNode = null;
+          this._parent = null;
+          if (replacement && typeof replacement === "object") {
+            replacement.parentNode = parent;
+            replacement._parent = parent;
+          }
+          parent.children.splice(idx, 1, replacement);
+        }
+      },
+      remove() {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const idx = parent.children.indexOf(this);
+        if (idx >= 0) parent.children.splice(idx, 1);
+        this.parentNode = null;
+        this._parent = null;
+      },
+      contains(target: any) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur._parent ?? null;
+        }
+        return false;
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        attrs.delete(k);
+      },
+      addEventListener(event: string, fn: () => void, opts?: { once?: boolean }) {
+        const list = listeners.get(event) ?? [];
+        list.push({ fn, once: opts?.once });
+        listeners.set(event, list);
+      },
+      dispatchEvent(event: string) {
+        const list = listeners.get(event) ?? [];
+        listeners.set(
+          event,
+          list.filter((entry) => !entry.once),
+        );
+        for (const entry of list) entry.fn();
+      },
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        if (!this.open) return;
+        this.open = false;
+        this.dispatchEvent("close");
+      },
+      focus() {},
+      closest() {
+        return null;
+      },
+      querySelector(sel: string) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel: string) {
+        const all = walk(this);
+        if (
+          sel === 'button[type="submit"]' ||
+          sel === 'button[type="submit"], button:not([type])'
+        ) {
+          return all.filter((n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"));
+        }
+        if (sel === 'input[name="csrf"]') {
+          return all.filter((n) => n.tagName === "INPUT" && n.name === "csrf");
+        }
+        if (sel === "dialog[open]") {
+          return all.filter((n) => n.tagName === "DIALOG" && n.open);
+        }
+        if (sel === "form") {
+          return all.filter((n) => n.tagName === "FORM");
+        }
+        if (sel.startsWith("#")) {
+          const targetId = sel.slice(1);
+          return all.filter((n) => n.id === targetId);
+        }
+        if (sel.startsWith(".")) {
+          const cls = sel.slice(1);
+          return all.filter((n) => String(n.className).split(/\s+/).includes(cls));
+        }
+        return [];
+      },
+    };
+    return node;
+  };
+
+  const elements = new Map<string, any>();
+  const getEl = (id: string) => {
+    if (!elements.has(id)) {
+      const tag = id === "detail" || id === "modal" || id === "help" ? "dialog" : "div";
+      elements.set(id, makeElement(id, tag));
+    }
+    return elements.get(id);
+  };
+
+  const modalDialog = getEl("modal");
+  const modalForm = makeElement("", "form");
+  modalForm.setAttribute("action", "/dashboard/release");
+
+  // Browser-faithful HTMLSelectElement mock for #target.
+  const modalTarget = getEl("target");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  let selectedTarget = "";
+  Object.defineProperty(modalTarget, "options", {
+    get() {
+      return this.children;
+    },
+  });
+  Object.defineProperty(modalTarget, "value", {
+    get() {
+      return selectedTarget;
+    },
+    set(next: string) {
+      const match = this.children.find((opt: any) => opt?.value === next);
+      selectedTarget = match ? next : "";
+    },
+  });
+  const baseReplaceChildren = modalTarget.replaceChildren.bind(modalTarget);
+  modalTarget.replaceChildren = (...nodes: any[]) => {
+    baseReplaceChildren(...nodes);
+    selectedTarget = modalTarget.children[0]?.value ?? "";
+  };
+
+  const modalConfirm = getEl("confirmRepo");
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  const modalCsrf = makeElement("", "input");
+  modalCsrf.name = "csrf";
+  modalCsrf.value = initialData.csrf;
+  const modalWarning = getEl("warning");
+  const modalCancel = getEl("cancel");
+  modalCancel.tagName = "BUTTON";
+  modalCancel.type = "button";
+  modalCancel.textContent = "Cancelar";
+  const modalSubmit = getEl("submit");
+  modalSubmit.tagName = "BUTTON";
+  modalSubmit.type = "submit";
+  modalSubmit.textContent = "Encolar release";
+  const modalActions = makeElement("", "div");
+  modalActions.className = "dialog-actions flex";
+  modalActions.append(modalCancel, modalSubmit);
+  modalForm.append(modalTarget, modalConfirm, modalCsrf, modalWarning, modalActions);
+  modalDialog.append(modalForm);
+
+  const noticeEl = getEl("notice");
+  noticeEl.hidden = true;
+  const dismissBtn = makeElement("", "button");
+  dismissBtn.className = "dismiss";
+  noticeEl.append(dismissBtn);
+
+  const doc: any = {
+    hidden: false,
+    activeElement: null,
+    getElementById: (id: string) => getEl(id),
+    createElement: (tag: string) => makeElement("", tag),
+    createElementNS: (_ns: string, tag: string) => makeElement("", tag),
+    addEventListener() {},
+    querySelector: (sel: string) => {
+      if (sel === "dialog[open]") {
+        return modalDialog.open ? modalDialog : null;
+      }
+      return null;
+    },
+    querySelectorAll: (sel: string) => {
+      if (sel === "dialog") return [modalDialog];
+      if (sel === 'input[name="csrf"]') return [modalCsrf];
+      return [];
+    },
+  };
+
+  class FakeOption {
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  class FakeFormData {
+    private entries: [string, string][];
+    constructor(form: any) {
+      const out: [string, string][] = [];
+      for (const n of walk(form)) {
+        if ((n.tagName === "INPUT" || n.tagName === "SELECT") && n.name && !n.disabled) {
+          out.push([n.name, String(n.value ?? "")]);
+        }
+      }
+      this.entries = out;
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  const locationObj = {
+    hash: "#releases",
+    search: "",
+    replace() {},
+    reload() {},
+  };
+
+  const panelSource = uiText("panel.js");
+  const loopPanelStub = {
+    invalidate() {},
+    display() {},
+    sync: async () => {},
+  };
+  const run = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "FormData",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "createLoopPanel",
+    "createSelector",
+    "createProcessingDialog",
+    "createResolutionDialog",
+    "createConflictsDialog",
+    "createUnblockDialog",
+    "buildBatchMap",
+    panelSource + "\nreturn { submitMutation, openReleaseModal };",
+  );
+
+  const env = run(
+    structuredClone(initialData),
+    doc,
+    { onhashchange: null, scrollTo() {}, addEventListener() {} },
+    locationObj,
+    { replaceState() {} },
+    fetchImpl,
+    FakeFormData,
+    FakeOption,
+    { escape: (v: string) => v },
+    () => 1,
+    () => {},
+    () => 1,
+    () => {},
+    () => loopPanelStub,
+    () => ({}),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({}),
+  );
+
+  return {
+    env,
+    getEl,
+    walk,
+    textOf,
+    modalDialog,
+    modalForm,
+    modalTarget,
+    modalConfirm,
+    modalWarning,
+    modalCancel,
+    modalSubmit,
+  };
+}
+
+test("manual release 409 with fresh snapshot keeps #target enabled, guards empty #warning, and recovers on project change", async () => {
+  const initial = sampleSnapshot({
+    repos: [repo, "asaichi-coffee", "spoty-stats"],
+    publish: [repo, "asaichi-coffee", "spoty-stats"],
+    stopped: [],
+  });
+  const freshAfterPause = sampleSnapshot({
+    repos: [repo, "asaichi-coffee", "spoty-stats"],
+    publish: [repo, "asaichi-coffee", "spoty-stats"],
+    stopped: [repo],
+    csrf: initial.csrf,
+  });
+
+  const h = createReleaseModal409Harness(initial, async () =>
+    Response.json(
+      {
+        result: "blocked",
+        error: "El proyecto está en pausa. Reanudalo para crear una release.",
+        snapshot: freshAfterPause,
+      },
+      { status: 409 },
+    ),
+  );
+
+  h.getEl("new").onclick();
+  expect(h.modalDialog.open).toBeTrue();
+  expect(h.modalTarget.value).toBe(repo);
+  expect(h.modalWarning.textContent).toBe("Publicar en producción · " + repo);
+  expect(h.modalSubmit.disabled).toBeFalse();
+
+  await h.env.submitMutation(h.modalForm, h.modalSubmit, "release");
+
+  const modalAlert = h.walk(h.modalForm).find((n) => n.getAttribute?.("role") === "alert");
+  expect(h.textOf(modalAlert)).toContain("El proyecto está en pausa");
+  expect(h.modalTarget.disabled).toBeFalse();
+  expect(h.modalTarget.value).toBe("");
+  expect(h.modalConfirm.value).toBe("");
+  expect(h.modalWarning.textContent).toBe("Elegí un proyecto habilitado para crear una release.");
+  expect(h.modalWarning.textContent).not.toContain("Publicar en producción · ");
+  expect(h.modalSubmit.hidden).toBeTrue();
+  expect(h.modalSubmit.disabled).toBeTrue();
+
+  // Picking another publishable project restores idle state and re-enables submit.
+  h.modalTarget.value = "asaichi-coffee";
+  h.modalTarget.onchange();
+  expect(h.modalTarget.disabled).toBeFalse();
+  expect(h.modalConfirm.value).toBe("asaichi-coffee");
+  expect(h.modalWarning.textContent).toBe("Publicar en producción · asaichi-coffee");
+  expect(h.modalSubmit.hidden).toBeFalse();
+  expect(h.modalSubmit.disabled).toBeFalse();
+  expect(h.textOf(modalAlert)).toBe("");
+  expect(h.modalCancel.textContent).toBe("Cancelar");
+});
+
+test("manual release 409 without snapshot or with zero publishable projects keeps #target disabled", async () => {
+  const initial = sampleSnapshot({
+    repos: [repo, "asaichi-coffee"],
+    publish: [repo, "asaichi-coffee"],
+    stopped: [],
+  });
+
+  // 1. HTTP 409 without a fresh snapshot keeps #target disabled.
+  const noSnap = createReleaseModal409Harness(initial, async () =>
+    Response.json(
+      {
+        result: "blocked",
+        error: "El proyecto está en pausa. Reanudalo para crear una release.",
+      },
+      { status: 409 },
+    ),
+  );
+  noSnap.getEl("new").onclick();
+  await noSnap.env.submitMutation(noSnap.modalForm, noSnap.modalSubmit, "release");
+  expect(noSnap.modalTarget.disabled).toBeTrue();
+  expect(noSnap.modalSubmit.hidden).toBeTrue();
+  expect(noSnap.modalSubmit.disabled).toBeTrue();
+
+  // 2. HTTP 409 with a fresh snapshot where all projects are paused keeps #target disabled.
+  const allPaused = sampleSnapshot({
+    repos: [repo, "asaichi-coffee"],
+    publish: [repo, "asaichi-coffee"],
+    stopped: [repo, "asaichi-coffee"],
+    csrf: initial.csrf,
+  });
+  const zeroPublishable = createReleaseModal409Harness(initial, async () =>
+    Response.json(
+      {
+        result: "blocked",
+        error: "El proyecto está en pausa. Reanudalo para crear una release.",
+        snapshot: allPaused,
+      },
+      { status: 409 },
+    ),
+  );
+  zeroPublishable.getEl("new").onclick();
+  await zeroPublishable.env.submitMutation(
+    zeroPublishable.modalForm,
+    zeroPublishable.modalSubmit,
+    "release",
+  );
+  expect(zeroPublishable.modalTarget.disabled).toBeTrue();
+  expect(zeroPublishable.modalTarget.value).toBe("");
+  expect(zeroPublishable.modalConfirm.value).toBe("");
+  expect(zeroPublishable.modalWarning.textContent).toBe(
+    "No hay proyectos habilitados para crear una release.",
+  );
+  expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
+  expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
 });
