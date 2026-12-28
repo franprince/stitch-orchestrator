@@ -159,7 +159,7 @@ function actionResponse(
   return Response.json({ ...body, csrf: session.csrf }, { headers });
 }
 
-export interface DashboardOptions {
+interface DashboardOptions {
   bindWorker?: boolean;
 }
 
