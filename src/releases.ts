@@ -616,13 +616,13 @@ export class Releases {
       const open = await openReleases(api, x.repo);
       if (open.length) return this.resumeOpen(x, api, open, main);
       if (x.onlyPR) return this.stop(x, "candidate_changed");
-      const [workflowResult, refsResult] = await runWithConcurrency(this.concurrency, [
-        () => settle(() => api("actions/workflows/" + workflows[x.repo])),
-        () => settle(() => api("git/matching-refs/heads/" + branch)),
-      ]);
-      if (unwrap(workflowResult)?.state !== "active")
+      if ((await api("actions/workflows/" + workflows[x.repo]))?.state !== "active")
         return this.save(x, "blocked", "CI disabled", { code: "ci_disabled" });
-      if (unwrap(refsResult).some((r: any) => r.ref === "refs/heads/" + branch))
+      if (
+        (await api("git/matching-refs/heads/" + branch)).some(
+          (r: any) => r.ref === "refs/heads/" + branch,
+        )
+      )
         return this.save(x, "blocked", "Existing branch", {
           code: "existing_branch",
         });

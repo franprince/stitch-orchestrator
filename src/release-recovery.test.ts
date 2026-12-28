@@ -1615,3 +1615,30 @@ test("queued creation checks workflow state after validating open releases befor
     reason: { code: "ci_disabled" },
   });
 });
+
+test("queued creation checks matching refs after validating CI workflow before creating the branch", async () => {
+  const s = fixture();
+  let branchCreated = false;
+  const queuedRefsOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path.startsWith("actions/workflows/")) {
+      queuedRefsOrder.push("workflow:start");
+      await Bun.sleep(10);
+      branchCreated = true;
+      queuedRefsOrder.push("workflow:end");
+      return { state: "active" };
+    }
+    if (!method && path.startsWith("git/matching-refs/heads/")) {
+      queuedRefsOrder.push("refs:start");
+      return branchCreated ? [{ ref: "refs/heads/release/original" }] : [];
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start));
+  expect(queuedRefsOrder).toEqual(["workflow:start", "workflow:end", "refs:start"]);
+  expect(s.writes).toEqual([]);
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "existing_branch" },
+  });
+});
