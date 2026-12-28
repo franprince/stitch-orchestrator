@@ -73,11 +73,14 @@ export async function current(api: API, x: Dependency) {
     )
   )
     return;
-  const [blocked, branch] = await Promise.all([
+  const [blockedResult, branchResult] = await Promise.allSettled([
     changesRequested(api, x.pr),
     api("branches/develop"),
   ]);
-  if (!blocked && branch?.commit?.sha === x.base) return p;
+  if (blockedResult.status === "rejected") throw blockedResult.reason;
+  if (blockedResult.value) return;
+  if (branchResult.status === "rejected") throw branchResult.reason;
+  if (branchResult.value?.commit?.sha === x.base) return p;
 }
 
 const manifest =
@@ -126,10 +129,12 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
   const p = await current(api, x);
   if (!p || !(p.commits > 0 && p.commits <= 100 && p.changed_files > 0 && p.changed_files <= 100))
     return;
-  const [commits, diff] = await Promise.all([
+  const [commitsResult, diffResult] = await Promise.allSettled([
     api("pulls/" + x.pr + "/commits?per_page=100"),
     api("compare/" + x.base + "..." + x.head + "?per_page=1"),
   ]);
+  if (commitsResult.status === "rejected") throw commitsResult.reason;
+  const commits = commitsResult.value;
   if (!Array.isArray(commits) || commits.length !== p.commits || commits.at(-1)?.sha !== x.head)
     return;
   let previous: string | undefined;
@@ -162,6 +167,8 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     }
     previous = c.sha;
   }
+  if (diffResult.status === "rejected") throw diffResult.reason;
+  const diff = diffResult.value;
   if (
     diff.base_commit?.sha !== x.base ||
     !oid.test(diff.merge_base_commit?.sha) ||

@@ -1795,3 +1795,43 @@ test("current() discards non-candidate or mismatched PRs without querying review
     expect(calls).toEqual(["pulls/12"]);
   }
 });
+
+test("current() discards PRs with requested changes even when branches/develop fails", async () => {
+  const f = fixture();
+  const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+  f.reviews.push({ state: "CHANGES_REQUESTED", author_association: "OWNER", user: { id: 1 } });
+  const api: API = async (path) => {
+    if (path === "branches/develop") throw Error("branch lookup failed");
+    return f.api(path);
+  };
+  expect(await current(api, x)).toBeUndefined();
+
+  f.reviews.length = 0;
+  await expect(current(api, x)).rejects.toThrow("branch lookup failed");
+});
+
+test("inspect() discards PRs with invalid commits even when compare fails", async () => {
+  for (const mode of ["unverified", "head-mismatch", "empty", "unrecorded-human"] as const) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    if (mode === "unverified") f.commit.commit.verification.verified = false;
+    if (mode === "head-mismatch") f.commit.sha = other;
+    if (mode === "empty") f.commits.length = 0;
+    if (mode === "unrecorded-human") f.commit.author.login = "human";
+    const api: API = async (path) => {
+      if (path.startsWith("compare/")) throw Error(`compare failed (${mode})`);
+      return f.api(path);
+    };
+    expect(await inspect(api, new LoopEffects(f.db), x)).toBeUndefined();
+  }
+
+  const valid = fixture();
+  const x = { repo: store, pr: 12, base, head, branch: valid.pr.head.ref };
+  const failingCompareApi: API = async (path) => {
+    if (path.startsWith("compare/")) throw Error("compare failed");
+    return valid.api(path);
+  };
+  await expect(inspect(failingCompareApi, new LoopEffects(valid.db), x)).rejects.toThrow(
+    "compare failed",
+  );
+});
