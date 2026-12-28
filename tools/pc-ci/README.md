@@ -101,6 +101,23 @@ Si el resumen de GitHub no confirma un respaldo de **Stitch verify**, la PC lee 
 
 Si el propio PR conserva la base de un respaldo anterior, el worker puede pedir a GitHub actualizar la rama de Stitch después de verificar la aprobación contra la base vigente. Una respuesta incierta queda reservada en `loop_effects` como `loop-update-branch`. Si el PR ya está actualizado pero solo hay ejecuciones de otra base, la PC pide una ejecución normal con `stitch-ci` una vez por pedido. Ante una respuesta incierta revisá la reserva `dispatched/refresh-ID` y Actions antes de intervenir. El respaldo sigue requiriendo un rechazo de facturación para la nueva base. Si una corrección llegó con la base anterior y todavía no se registró su respaldo, el worker comprueba que GitHub no inició el job de ese PR y ese par de commits. Solo usa esa evidencia para actualizar la rama.
 
+## Pausa por temperatura
+
+En Linux con sensores Intel `coretemp`, podés activar el monitor para todos los proyectos del agente. Instalalo desde la raíz del repo entre jobs. Conservá los límites locales de CPU y memoria. Este archivo reemplaza el control anterior de arranque con el mismo nombre.
+
+```bash
+install -m 600 tools/pc-ci/thermal.py ~/.local/share/stitch-ci/
+mkdir -p ~/.config/systemd/user/stitch-ci.service.d
+install -m 644 tools/pc-ci/60-startup-headroom.conf ~/.config/systemd/user/stitch-ci.service.d/
+systemctl --user daemon-reload
+systemctl --user restart stitch-ci.service
+journalctl --user -u stitch-ci.service -f
+```
+
+El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. A partir de 80 °C o si falla la lectura, suspende el grupo del agente, incluida la VM activa. El monitor sigue ejecutándose. Para arrancar o continuar exige un minuto seguido por debajo de 70 °C, con carga media de un minuto menor que 6 y al menos 16 GiB disponibles. Si falta el sensor, queda en espera. Los registros indican `waiting to start`, `started`, `paused` y `resumed`.
+
+La suspensión conserva los procesos. Los plazos de GitHub, las conexiones y los temporizadores de los jobs siguen corriendo. Si vence un plazo, revisá el resultado real en Actions y la reserva antes de reintentar. El monitor no cambia los estados de GitHub. Para volver al servicio sin monitor, entre jobs mové el archivo `60-startup-headroom.conf` fuera del directorio de configuración, recargá systemd y reiniciá el servicio.
+
 ## Operación
 
 - Verificá el servicio con `systemctl --user status stitch-ci.service` y `journalctl --user -u stitch-ci.service -n 30`. Revisá en Actions el run y cada job. El worker vuelve a comprobar los resultados antes del merge.

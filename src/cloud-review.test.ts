@@ -1552,3 +1552,32 @@ test("a Claude review result survives an Actions outage and is consumed once", a
   expect(s.calls.map((call) => call.mode)).toEqual(["haiku-review", "batch"]);
   expect(s.current().primaryReviews![0].verdict).toBe("ok");
 });
+
+test("a confirmed timeout after GitHub reviews rechecks original feedback before a new session", async () => {
+  for (const changed of [false, true]) {
+    const s = sandbox();
+    s.submit();
+    await s.start();
+    const b = s.current();
+    expect(b.cloud?.phase).toBe("integration");
+    expect(s.calls).toHaveLength(1);
+    const clock = spyOn(Date, "now").mockReturnValue(b.started + 3600001);
+    try {
+      await s.poll();
+      expect(s.current().state).toBe("waiting");
+      clock.mockReturnValue(b.started + 4200000);
+      if (changed) s.submit("COMMENTED");
+      await s.poll();
+      expect(s.calls).toHaveLength(changed ? 1 : 2);
+      if (changed) expect(s.current().state).toBe("waiting");
+      else
+        expect(s.current()).toMatchObject({
+          attempt: 2,
+          recoveredFrom: b.id,
+          cloud: { phase: "integration" },
+        });
+    } finally {
+      clock.mockRestore();
+    }
+  }
+});

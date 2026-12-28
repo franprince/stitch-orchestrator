@@ -1,0 +1,5 @@
+# Implementation plan
+
+1. For criteria 1–3, add `src/sync.ts` exporting `DEFAULT_SYNC_CONCURRENCY = 4`, `parseSyncConcurrency`, and `createSyncer(q, options)` using a shared coordinator-level `createLimiter` from `src/concurrency.ts` for bounded repository concurrency, serialized snapshot writes (`createLimiter(1)`), per-repo in-memory monotonic sequence ordering to prevent stale overwrites, per-repo error isolation, and sequential per-repo pagination via `collect()`, leaving `src/queue.ts` and `src/queue.test.ts` unchanged.
+2. For criteria 1–2, wire `src/main.ts` (`sync` and `serve` / `refresh`) to `createSyncer` with `parseSyncConcurrency(process.env.SYNC_CONCURRENCY)` without changing `src/service.ts`, `src/worker.ts`, `/health`, `/queue`, `list`, or manual `review --fire|--done` dispatch.
+3. For criteria 1–4, add deterministic simulated-latency, concurrency, failure-isolation, in-memory ordering, queue-integrity, and doc/spec-parity tests in `src/sync.test.ts`, update `README.md` (`## Operación`), and synchronize `specs/2026-12-24-bounded-concurrent-sync/` and `specs/INDEX.md`.
