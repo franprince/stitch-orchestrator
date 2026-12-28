@@ -25865,6 +25865,189 @@ test("HTTP 400 remains a stale conflict for non-Configuración mutations (recove
   expect(manualRefresh).toBeDefined();
 });
 
+test("submitMutation limits pre-submit numeric normalization to Configuración (worker) forms and preserves original values for other operations", async () => {
+  const { panel } = setup("42");
+  const settings = panel.snapshot("csrf-norm-scope");
+  const targetRepo = settings.projectSettings[0]?.repo ?? repo;
+  const snap = sampleSnapshot({
+    csrf: "csrf-norm-scope",
+    repos: [targetRepo],
+    publish: [targetRepo],
+    quota: settings.quota,
+    projectSettings: settings.projectSettings,
+    selectors: settings.selectors,
+    running: null,
+    waiting: [],
+    held: [
+      {
+        id: "held-norm",
+        repo: targetRepo,
+        prs: [1],
+        items: [{ pr: 1, title: "Held PR", head: "sha-norm", state: "open" }],
+        state: "hold",
+        reason: "manual",
+        started: Date.now() - 60_000,
+        updated: Date.now() - 30_000,
+      },
+    ],
+    stopped: [],
+    releases: [
+      {
+        repo: targetRepo,
+        version: "nightly-2026-12-27",
+        state: "failed",
+        start: Date.now() - 120_000,
+        updated: Date.now() - 60_000,
+        retryAt: null,
+      },
+    ],
+    releaseSettings: {
+      [targetRepo]: {
+        revision: 1,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  const sentBodies: { url: string; params: URLSearchParams }[] = [];
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      sentBodies.push({ url, params: new URLSearchParams(String(init?.body ?? "")) });
+      return Response.json({ ok: true, data: snap }, { status: 200 });
+    },
+  });
+
+  const detail = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detail.contains = (node: any) => {
+    let cur = node;
+    while (cur) {
+      if (cur === detail || cur === detailContent) return true;
+      cur = cur._parent;
+    }
+    return false;
+  };
+
+  const wireForm = (form: any, action: string) => {
+    form.setAttribute("action", action);
+    form.isConnected = true;
+    form.querySelectorAll = (sel: string) => {
+      if (sel.includes('type="number"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.type === "number");
+      if (sel.includes('name="csrf"'))
+        return collectNodes(form, (n) => n.tagName === "INPUT" && n.name === "csrf");
+      if (sel.includes('type="submit"'))
+        return collectNodes(
+          form,
+          (n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"),
+        );
+      return [];
+    };
+  };
+
+  // 1. Release settings (kind === "release-settings"): original values are preserved.
+  h.api.editReleasePolicy(targetRepo);
+  const rsForm = collectNodes(detailContent, (n) => n.tagName === "FORM")[0];
+  wireForm(rsForm, "/dashboard/release-settings");
+  const timeoutInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "timeoutMinutes",
+  )[0];
+  const retriesInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "retries",
+  )[0];
+  const retryMinutesInput = collectNodes(
+    rsForm,
+    (n) => n.tagName === "INPUT" && n.name === "retryMinutes",
+  )[0];
+  timeoutInput.value = "060";
+  retriesInput.value = "02";
+  retryMinutesInput.value = "05";
+  const rsSubmit = collectNodes(rsForm, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+  await h.api.submitMutation(rsForm, rsSubmit, "release-settings");
+  expect(timeoutInput.value).toBe("060");
+  expect(retriesInput.value).toBe("02");
+  expect(retryMinutesInput.value).toBe("05");
+  expect(sentBodies[0]?.params.get("timeoutMinutes")).toBe("060");
+  expect(sentBodies[0]?.params.get("retries")).toBe("02");
+  expect(sentBodies[0]?.params.get("retryMinutes")).toBe("05");
+
+  // 2. Batch recovery (kind === "recover"): original values are preserved.
+  const recoverForm = h.api.modalRetryForm({
+    kind: "recover",
+    fields: [["id", "held-norm"]],
+    label: "Reintentar lote",
+    hint: "Verifica el lote antes de encolar.",
+  });
+  const recoverNumber = Object.assign(h.document.createElement("input"), {
+    type: "number",
+    name: "attempt",
+    value: "03",
+  });
+  recoverForm.append(recoverNumber);
+  h.api.showDetail("Lote held-norm", recoverForm);
+  wireForm(recoverForm, "/dashboard/batch-recover");
+  const recoverSubmit = collectNodes(
+    recoverForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(recoverForm, recoverSubmit, "recover");
+  expect(recoverNumber.value).toBe("03");
+  expect(sentBodies[1]?.params.get("attempt")).toBe("03");
+
+  // 3. Release retry (kind === "release"): original values are preserved.
+  const releaseForm = h.api.modalRetryForm({
+    kind: "release",
+    fields: [
+      ["repo", targetRepo],
+      ["confirm", targetRepo],
+      ["retry", "nightly-2026-12-27"],
+    ],
+    label: "Reintentar release",
+    hint: "Reintenta la release fallida.",
+  });
+  const releaseNumber = Object.assign(h.document.createElement("input"), {
+    type: "number",
+    name: "window",
+    value: "04",
+  });
+  releaseForm.append(releaseNumber);
+  h.api.showDetail("Release · " + targetRepo, releaseForm);
+  wireForm(releaseForm, "/dashboard/release");
+  const releaseSubmit = collectNodes(
+    releaseForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(releaseForm, releaseSubmit, "release");
+  expect(releaseNumber.value).toBe("04");
+  expect(sentBodies[2]?.params.get("window")).toBe("04");
+
+  // 4. Configuración (kind === "worker"): leading-zero numeric inputs are normalized before submit.
+  h.api.healthDetail({ tab: "projects", repo: targetRepo });
+  const projectPanel = collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const workerForm = collectNodes(projectPanel, (n) => n.tagName === "FORM")[0];
+  wireForm(workerForm, "/dashboard/worker");
+  const workerLimit = collectNodes(
+    workerForm,
+    (n) => n.tagName === "INPUT" && n.type === "number" && n.name === "batchLimit",
+  )[0];
+  workerLimit.value = "05";
+  const workerSubmit = collectNodes(
+    workerForm,
+    (n) => n.tagName === "BUTTON" && n.type === "submit",
+  )[0];
+  await h.api.submitMutation(workerForm, workerSubmit, "worker");
+  expect(workerLimit.value).toBe("5");
+  expect(sentBodies[3]?.params.get("batchLimit")).toBe("5");
+});
+
 test("Loops taskDetail renders Stitch outcome callout for FAILED and PR-less COMPLETED tasks, omits empty outcomes, and keeps plain-text safety", async () => {
   const now = Date.now();
   const failedOutcome =

@@ -6085,7 +6085,8 @@ async function submitMutation(form, submitter, kind) {
   if (form.dataset.busy === "1") return;
   const inModal = Boolean($("modal")?.contains?.(form));
   if (kind === "release" && inModal && !validateReleaseRetryBeforeSubmit()) return;
-  if (typeof normalizeNumericInputs === "function") normalizeNumericInputs(form);
+  if (kind === "worker" && typeof normalizeNumericInputs === "function")
+    normalizeNumericInputs(form);
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
