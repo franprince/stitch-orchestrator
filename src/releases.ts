@@ -123,11 +123,7 @@ export async function gate(x: Release, api: API): Promise<GateResult> {
     api,
   );
 }
-export async function monitor(
-  x: Release,
-  api: API,
-  concurrency = defaultConcurrency,
-): Promise<MonitorResult> {
+export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   const merged = x.merge!;
   const list = await api("actions/runs?event=push&head_sha=" + merged + "&per_page=100");
   const runs = list.workflow_runs.filter(
@@ -194,22 +190,17 @@ export async function monitor(
     };
     return monitorReasonResult("blocked", reason);
   }
-  const releaseRun = runs.find(
-    (r: any) => r.path === ".github/workflows/release.yml" && r.conclusion === "success",
-  );
-  const workflowsGreen = ["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file));
-  const [statuses, deploymentsResult] = workflowsGreen
-    ? await runWithConcurrency(concurrency, [
-        () => api("commits/" + tip.sha + "/status"),
-        () => settle(() => api("deployments?environment=Production&sha=" + tip.sha)),
-      ])
-    : [await api("commits/" + tip.sha + "/status"), undefined];
+  const statuses = await api("commits/" + tip.sha + "/status");
   const vercel = statuses.statuses.find((s: any) => s.context === "Vercel");
   const vercelFailure = vercelFailureResult("status", vercel);
   if (vercelFailure) return vercelFailure;
-  if (!workflowsGreen) return { state: "monitoring" };
+  const releaseRun = runs.find(
+    (r: any) => r.path === ".github/workflows/release.yml" && r.conclusion === "success",
+  );
+  if (!["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file)))
+    return { state: "monitoring" };
   const runUrl = actionsRunUrl(x.repo, releaseRun);
-  const deployments = unwrap(deploymentsResult!);
+  const deployments = await api("deployments?environment=Production&sha=" + tip.sha);
   const prod = deployments.find((d: any) => d.sha === tip.sha && d.environment === "Production");
   if (!prod) return { state: "monitoring", runUrl };
   const [latest] = await api("deployments/" + prod.id + "/statuses");
@@ -729,7 +720,7 @@ export class Releases {
         code: "creation_interrupted",
       });
     if (x.state === "monitoring") {
-      const res = await monitor(x, api, concurrency);
+      const res = await monitor(x, api);
       if (res.runUrl) x.ciUrl = res.runUrl;
       if (res.state !== "monitoring") {
         const reason: ReleaseReason = res.reason ?? {

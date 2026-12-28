@@ -1410,7 +1410,7 @@ test("parallel verification waves run independent reads concurrently within conf
   expect(queuedTracker.maxConcurrency()).toBe(1);
   expect(queued.list()[0].state).toBe("checking");
 
-  // 3. monitor() for nihongo-renshuu fetches status + deployments concurrently after commits/main
+  // 3. monitor() for nihongo-renshuu fetches deployments after commits/<sha>/status
   const monitorTracker = trackConcurrency(async (path) => {
     if (path.startsWith("actions/runs?"))
       return {
@@ -1436,8 +1436,8 @@ test("parallel verification waves run independent reads concurrently within conf
       return [{ state: "success", creator: { login: "vercel[bot]" } }];
     throw Error("unexpected " + path);
   });
-  expect((await monitor(x, monitorTracker.api, 4)).state).toBe("done");
-  expect(monitorTracker.maxConcurrency()).toBe(2);
+  expect((await monitor(x, monitorTracker.api)).state).toBe("done");
+  expect(monitorTracker.maxConcurrency()).toBe(1);
 });
 
 test("queued and monitor preserve exact guard priority when multiple parallel checks fail", async () => {
@@ -1561,47 +1561,101 @@ test("monitor queries commits/main after actions/runs so an advancing release co
     commit: { message: "Merge PR" },
   };
   const calls: string[] = [];
-  const res = await monitor(
-    x,
-    async (path) => {
-      calls.push(path);
-      if (path.startsWith("actions/runs?")) {
-        await Bun.sleep(15);
-        mainTip = {
-          sha: "tagged",
-          parents: [{ sha: "merged" }],
-          commit: { message: "chore(release): 1.0" },
-        };
-        calls.push("runs:resolved");
-        return {
-          workflow_runs: ["ci.yml", "release.yml"].map((file, idx) => ({
-            id: 50 + idx,
-            event: "push",
-            head_branch: "main",
-            head_sha: "merged",
-            path: ".github/workflows/" + file,
-            conclusion: "success",
-          })),
-        };
-      }
-      if (path === "commits/main") return mainTip;
-      if (path === "commits/merged/status" || path === "commits/tagged/status")
-        return { statuses: [] };
-      if (path === "deployments?environment=Production&sha=merged")
-        return [{ sha: "merged", environment: "Production", id: 5 }];
-      if (path === "deployments/5/statuses")
-        return [{ state: "success", creator: { login: "vercel[bot]" } }];
-      if (path === "deployments?environment=Production&sha=tagged") return [];
-      throw Error("unexpected " + path);
-    },
-    4,
-  );
+  const res = await monitor(x, async (path) => {
+    calls.push(path);
+    if (path.startsWith("actions/runs?")) {
+      await Bun.sleep(15);
+      mainTip = {
+        sha: "tagged",
+        parents: [{ sha: "merged" }],
+        commit: { message: "chore(release): 1.0" },
+      };
+      calls.push("runs:resolved");
+      return {
+        workflow_runs: ["ci.yml", "release.yml"].map((file, idx) => ({
+          id: 50 + idx,
+          event: "push",
+          head_branch: "main",
+          head_sha: "merged",
+          path: ".github/workflows/" + file,
+          conclusion: "success",
+        })),
+      };
+    }
+    if (path === "commits/main") return mainTip;
+    if (path === "commits/merged/status" || path === "commits/tagged/status")
+      return { statuses: [] };
+    if (path === "deployments?environment=Production&sha=merged")
+      return [{ sha: "merged", environment: "Production", id: 5 }];
+    if (path === "deployments/5/statuses")
+      return [{ state: "success", creator: { login: "vercel[bot]" } }];
+    if (path === "deployments?environment=Production&sha=tagged") return [];
+    throw Error("unexpected " + path);
+  });
   expect(res.state).toBe("monitoring");
   expect(calls.indexOf("runs:resolved")).toBeGreaterThan(-1);
   expect(calls.indexOf("commits/main")).toBeGreaterThan(calls.indexOf("runs:resolved"));
   expect(calls).toContain("deployments?environment=Production&sha=tagged");
   expect(calls).not.toContain("deployments?environment=Production&sha=merged");
   expect(calls).not.toContain("deployments/5/statuses");
+});
+
+test("monitor queries deployments after commits/<sha>/status so a new pending deployment on the same commit is not skipped", async () => {
+  let deployments = [{ sha: "tagged", environment: "Production", id: 5 }];
+  const monitorStatusDeploymentOrder: string[] = [];
+  const queriedDeploymentIds: number[] = [];
+  const res = await monitor(x, async (path) => {
+    if (path.startsWith("actions/runs?"))
+      return {
+        workflow_runs: ["ci.yml", "release.yml"].map((file, idx) => ({
+          id: 50 + idx,
+          event: "push",
+          head_branch: "main",
+          head_sha: "merged",
+          path: ".github/workflows/" + file,
+          conclusion: "success",
+        })),
+      };
+    if (path === "commits/main")
+      return {
+        sha: "tagged",
+        parents: [{ sha: "merged" }],
+        commit: { message: "chore(release): 1.0" },
+      };
+    if (path === "commits/tagged/status") {
+      monitorStatusDeploymentOrder.push("status:start");
+      await Bun.sleep(15);
+      deployments = [
+        { sha: "tagged", environment: "Production", id: 6 },
+        { sha: "tagged", environment: "Production", id: 5 },
+      ];
+      monitorStatusDeploymentOrder.push("status:end");
+      return { statuses: [{ context: "Vercel", state: "success" }] };
+    }
+    if (path === "deployments?environment=Production&sha=tagged") {
+      monitorStatusDeploymentOrder.push("deployments:start");
+      return deployments;
+    }
+    if (path === "deployments/5/statuses") {
+      monitorStatusDeploymentOrder.push("deployment:5:statuses");
+      queriedDeploymentIds.push(5);
+      return [{ state: "success", creator: { login: "vercel[bot]" } }];
+    }
+    if (path === "deployments/6/statuses") {
+      monitorStatusDeploymentOrder.push("deployment:6:statuses");
+      queriedDeploymentIds.push(6);
+      return [{ state: "pending", creator: { login: "vercel[bot]" } }];
+    }
+    throw Error("unexpected " + path);
+  });
+  expect(res.state).toBe("monitoring");
+  expect(monitorStatusDeploymentOrder).toEqual([
+    "status:start",
+    "status:end",
+    "deployments:start",
+    "deployment:6:statuses",
+  ]);
+  expect(queriedDeploymentIds).toEqual([6]);
 });
 
 test("tick shares the concurrency limit across repositories and internal read waves", async () => {
