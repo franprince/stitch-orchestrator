@@ -22,7 +22,7 @@ function policy(repo: string) {
   ].join("\n");
 }
 
-export interface SyncPoliciesOptions {
+interface SyncPoliciesOptions {
   db: Database;
   repos: readonly string[];
   configuredWorkspace: (repo: string) => string;
