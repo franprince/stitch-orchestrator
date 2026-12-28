@@ -117,7 +117,7 @@ export async function mapWithConcurrency<T, R>(
   return results;
 }
 
-export type OrderedOutcome = "continue" | "stop" | undefined;
+type OrderedOutcome = "continue" | "stop" | undefined;
 
 export async function runOrderedWithConcurrency<T, R>(
   items: readonly T[],
