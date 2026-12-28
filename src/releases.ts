@@ -478,19 +478,21 @@ export class Releases {
     this.save(x, "checking");
   }
   private async refresh(x: Release, api: API, dev: string, now: number) {
-    if (!validSha(dev) || !validSha(x.dev) || !validSha(x.sha) || !validSha(x.main) || !x.pr)
+    if (
+      !validSha(dev) ||
+      !validSha(x.dev) ||
+      !validSha(x.sha) ||
+      !validSha(x.main) ||
+      !x.pr ||
+      !(await forward(api, x.dev, dev))
+    )
       return this.stop(x, "develop_changed");
     const branch = releaseBranch(x);
-    const [forwardResult, openResult, workflowResult, oldResult] = await runWithConcurrency(
-      this.concurrency,
-      [
-        () => settle(() => forward(api, x.dev!, dev)),
-        () => settle(() => openReleases(api, x.repo)),
-        () => settle(() => api("actions/workflows/" + workflows[x.repo])),
-        () => settle(() => this.renderReleaseNotes(x, api)),
-      ],
-    );
-    if (!unwrap(forwardResult)) return this.stop(x, "develop_changed");
+    const [openResult, workflowResult, oldResult] = await runWithConcurrency(this.concurrency, [
+      () => settle(() => openReleases(api, x.repo)),
+      () => settle(() => api("actions/workflows/" + workflows[x.repo])),
+      () => settle(() => this.renderReleaseNotes(x, api)),
+    ]);
     const open = unwrap(openResult);
     if (open.length !== 1 || open[0].number !== x.pr) return this.stop(x, "open_release");
     if (unwrap(workflowResult)?.state !== "active") return this.stop(x, "ci_disabled");

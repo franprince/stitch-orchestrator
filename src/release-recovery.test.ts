@@ -626,7 +626,7 @@ test("refresh, checking->merging, reconcile, and multi-repo maintainRepos run in
     const m = measure(s.api);
     const runner = new Releases(s.db, () => m.api, 3);
     await runner.tick([repo], new Date(start + 2 * minute));
-    expect(m.peak()).toBe(3);
+    expect(m.peak()).toBe(2);
     expect(s.latest()).toMatchObject({ state: "checking", sha: synced, refreshed: 1 });
   }
 
@@ -1380,5 +1380,31 @@ test("refresh checks reviews after validating develop advance before merging", a
   expect(s.latest()).toMatchObject({
     state: "blocked",
     reason: { code: "review_requested" },
+  });
+});
+
+test("refresh checks open releases after validating develop advance before merging", async () => {
+  const s = fixture();
+  await s.stale();
+  const priorWrites = s.writes.length;
+  const refreshOpenOrder: string[] = [];
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (!method && path.startsWith("compare/") && path.endsWith("?per_page=1")) {
+      refreshOpenOrder.push("forward:start");
+      await Bun.sleep(10);
+      s.control.extra = true;
+      refreshOpenOrder.push("forward:end");
+    }
+    if (!method && path.startsWith("pulls?")) {
+      refreshOpenOrder.push("open:start");
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([repo], new Date(start + 2 * minute));
+  expect(refreshOpenOrder).toEqual(["forward:start", "forward:end", "open:start"]);
+  expect(s.writes.slice(priorWrites)).toEqual([]);
+  expect(s.latest()).toMatchObject({
+    state: "blocked",
+    reason: { code: "open_release" },
   });
 });
