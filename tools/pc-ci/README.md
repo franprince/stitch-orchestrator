@@ -111,7 +111,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now stitch-ci.service
 ```
 
-El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. La VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
+El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
 ## Confirmación de Loops
 
@@ -127,6 +127,7 @@ En Linux con sensores Intel `coretemp`, podés activar el monitor para todos los
 
 ```bash
 install -m 600 tools/pc-ci/thermal.py ~/.local/share/stitch-ci/
+install -m 700 tools/pc-ci/agent.py tools/pc-ci/vm.sh ~/.local/share/stitch-ci/
 mkdir -p ~/.config/systemd/user/stitch-ci.service.d
 install -m 644 tools/pc-ci/60-startup-headroom.conf ~/.config/systemd/user/stitch-ci.service.d/
 systemctl --user daemon-reload
@@ -134,7 +135,9 @@ systemctl --user restart stitch-ci.service
 journalctl --user -u stitch-ci.service -f
 ```
 
-El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. A partir de 80 °C o si falla la lectura, suspende el grupo del agente, incluida la VM activa. El monitor sigue ejecutándose. Para arrancar o continuar exige un minuto seguido por debajo de 70 °C, con carga media de un minuto menor que 6 y al menos 16 GiB disponibles. Si falta el sensor, queda en espera. Los registros indican `waiting to start`, `started`, `paused` y `resumed`.
+El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. A partir de 80 °C o si falla la lectura, suspende el grupo del agente, incluida la VM activa. El monitor sigue ejecutándose. Para arrancar o continuar requiere 1 GiB disponible. Cuando la cuota de CPU del servicio en cgroup v2 equivale a un núcleo o menos, exige tres lecturas seguidas por debajo de 76 °C en cuatro segundos. Con una cuota mayor o sin cuota, exige un minuto seguido por debajo de 70 °C. Si falta el sensor, queda en espera. Los registros indican `waiting to start`, `started`, `paused` y `resumed`.
+
+Antes de registrar cada runner y otra vez al lanzar QEMU, el agente mide los recursos. Asigna entre 2 y 6 GiB en pasos de 512 MiB, hasta la mitad de la memoria disponible. Deja 512 MiB adicionales dentro de los límites de memoria del servicio para el agente y QEMU. Con 6 GiB disponibles y margen suficiente en el servicio, asigna 3 GiB. Ajusta de 1 a 4 vCPU según la afinidad, la carga de un minuto, la memoria y la cuota del servicio. Desde 70 °C usa una sola vCPU. Si hay menos de 4 GiB disponibles, falta margen en el servicio o la carga alcanza el número de CPU permitidas, aplaza la VM y vuelve a evaluar la solicitud en otro ciclo. Buscá `waiting for capacity` y `Stitch CI VM` en el registro. La VM conserva su tamaño durante el job.
 
 La suspensión conserva los procesos. Los plazos de GitHub, las conexiones y los temporizadores de los jobs siguen corriendo. Si vence un plazo, revisá el resultado real en Actions y la reserva antes de reintentar. El monitor no cambia los estados de GitHub. Para volver al servicio sin monitor, entre jobs mové el archivo `60-startup-headroom.conf` fuera del directorio de configuración, recargá systemd y reiniciá el servicio.
 

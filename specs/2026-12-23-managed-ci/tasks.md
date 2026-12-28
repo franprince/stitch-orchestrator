@@ -21,3 +21,5 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Simulate combined CI dispatch, restart, failed and stale checks, parent mismatches, source isolation, review holds and a successful merge. Verify live routing separately.
 - [x] Verify an independent group can finish during an individual billing wait and that the original task resumes separately.
+
+- [x] Verify that PC queue time does not consume the combined job budget.

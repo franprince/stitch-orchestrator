@@ -25,3 +25,5 @@ Fran requested implementation, merge, deployment and automatic verification. For
 Select compatible, approved and completed Loop changes before updating branches. Combine only distinct reviewed paths from GitHub merge trees with verified parents on the same develop. Keep original heads intact. Limit each group to the configured size and current review capacity. Require a successful combined check, current approvals and unchanged inputs before a merge preserving ancestry. Keep billing recovery for individual tasks. Reconcile the selected group after restart and separate failures.
 
 An individual billing confirmation may stay pending while two or more independent completed changes form a group. Keep the waiting PR out of the group and revalidate it when the group finishes.
+
+An integration with a live PC request may wait for capacity for up to 24 hours from creation. Give it one hour from the last observed queue or unstarted request to finish. A running check, stale database row or unrelated run cannot refresh the clock. Withdraw invalidated inputs immediately. Keep the GitHub job timeout and require fresh positive evidence before merging.
