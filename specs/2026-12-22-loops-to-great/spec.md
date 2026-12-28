@@ -158,3 +158,15 @@ Count sent and unconfirmed subscription routine reservations over rolling five-h
 ## Loop providers by role
 
 Extend the project preference to separate selection, PR and task review including scope, and a fresh second opinion. In Codex mode queue screened evidence for the signed-in PC even during Claude cooldowns. Never fall back to Claude, reuse a Codex approval as a second opinion or replay an accepted/uncertain request. Bind choices to the exact alternatives and opinions to the patch, feedback and commits. Preserve unrelated batch and dependency settings.
+
+## Recovery from stalled reviews
+
+After one hour, allow a confirmed Claude PR review with no result branch to transfer once to Codex if selected. Preserve the original receipt and refuse ambiguous sends, mismatched or malformed results, and stale evidence. Show confirmed CI completion requests as progress and let the operator prioritize a fresh check of a linked PR.
+
+## Interactive preemption of background Loops inference
+
+When an operator triggers **Actualizar loops** (`requestSync()`) or submits an accepted manual Loops change (starting tasks, saving limits, retrying dismissals, or cancelling queued manual orders), cooperatively preempt in-flight background automation (`LoopCycle.advance()` and `Loops.automate()`) so the interactive sync or manual dispatch is not blocked behind slow direct LLM calls while single-writer serialization in `Loops.run()` and in-flight Stitch sync coalescing remain intact.
+
+- Direct API inference calls (`loopOpinion()` via OpenAI Responses or Anthropic Messages) abort immediately on preemption and roll back uncommitted `loop_decisions` (`result IS NULL`) and `loop_effects` (`unknown`) claims so no permanent error row is left behind and the interrupted step can be attempted again on a later cycle.
+- Already-metered direct API calls remain counted against `loop_model_calls` (the rolling 24-hour API budget) and may still incur provider token usage if the HTTP request already reached the provider. Real request timeouts remain unconfirmed rather than being rolled back as cooperative aborts.
+- Claude routine triggers (`fireRoutine()`) check for cancellation only before sending the `POST` request; once a trigger request is in flight, it is deliberately allowed to finish within its 30-second timeout so its session ID, durable `loop_effects` receipt, and hourly trigger quota accounting are preserved without creating duplicate sessions.

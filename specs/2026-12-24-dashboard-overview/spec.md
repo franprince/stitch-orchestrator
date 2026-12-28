@@ -56,3 +56,12 @@ Preserve atomic batch and job changes, conditional recovery and note expiry. Che
 ## Loop providers by role
 
 Offer per-project and bulk controls for each Loop role and shortcuts for all three. Leave unselected roles and unrelated settings unchanged. Show saved values and support a manual switch back after quota reset.
+
+## Recovery from stalled reviews
+
+Support an explicit, confirmed retry in the detail for a timed-out integration session without a PR. Never retry an uncertain dispatch. Recheck for late results, moved or superseded sources and pauses before enqueue and dispatch. Preserve history, approvals, CI and quotas. Show an actionable status for stalled Loop PRs.
+
+## Loops URL filter persistence
+
+16. Extend the dashboard URL query-parameter router (`buildViewUrl`, `syncUrl`, `hydrateFromUrl`) to `#loops` using `repo`, `loop` (`<repo>/<goalId>`), `tab` (`pending`, `active`, `review`, `history`), `advice` (`suggest`, `review`, `stale`, `reject`, `waiting`, separate from PR `verdict`), `history` (`tasks`, `archived`, `dismissed`), `q` (trimmed `#loop-search`), and `page` (0-based integer). Update the URL in place via `history.replaceState` without triggering extra network fetches.
+17. Omit default/automatic parameters so unfiltered `#loops` stays clean (`/dashboard#loops`), while preserving explicit tab selections — including explicit `tab=pending` when **Pendientes** is empty and `tab=active` after starting a task — and always pairing non-default `history` sub-views with `tab=history`. Enforce cross-tab rules (`advice` only on **Pendientes**, `history` only on **Historial**), safely ignore and strip invalid or cross-tab parameters, clamp out-of-range `page` values to the last available page, clear removed `loop` parameters (and `page`) after showing the existing stale-loop notice, and clear Loops-specific parameters on `#repo` or section switches. Keep `#resumen`, `#prs`, and `#releases` URL behavior unchanged.

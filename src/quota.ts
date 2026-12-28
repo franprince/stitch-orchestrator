@@ -22,7 +22,28 @@ const ranges: Record<Setting, [number, number]> = {
 };
 const roles = ["reviewer", "selection", "opinion"] as const;
 export type LoopRole = (typeof roles)[number];
+const limitPattern = /^(0|[1-9]\d{0,3})$/;
 type Providers = Partial<Record<LoopRole, "claude" | "codex">>;
+function validFormKeys(
+  form: URLSearchParams,
+  required: readonly string[],
+  optional: readonly string[] = [],
+) {
+  const allowed = new Set(["csrf", ...required, ...optional]);
+  return (
+    required.every((k) => form.getAll(k).length === 1) &&
+    [...form.keys()].every((k) => allowed.has(k))
+  );
+}
+function setCap(caps: Record<Repo, number>, repo: Repo, raw: string) {
+  if (raw === "") {
+    delete caps[repo];
+    return true;
+  }
+  if (!limitPattern.test(raw)) return false;
+  caps[repo] = Number(raw);
+  return true;
+}
 function providers(form: URLSearchParams, bulk: boolean) {
   const patch: Providers = {};
   for (const role of roles) {
@@ -112,30 +133,39 @@ export class ReviewControls {
     }
     return total + Math.max(0, now - cursor);
   }
-  changeReviewers(form: URLSearchParams, targets: string[]) {
+  private update<T extends string>(
+    form: URLSearchParams,
+    apply: (current: Controls) => T | "stale" | "invalid",
+  ): T | "stale" | "invalid" {
     return this.db
       .transaction(() => {
         const current = this.read();
         if (form.get("revision") !== String(current.revision)) return "stale";
-        const allowed = ["action", "revision", "repo", "targets"];
-        const patch = providers(form, true);
-        if (
-          allowed.some((k) => form.getAll(k).length !== 1) ||
-          [...form.keys()].some((k) => !["csrf", ...allowed, ...roles].includes(k)) ||
-          form.get("repo") !== "*" ||
-          !patch ||
-          !Object.keys(patch).length
-        )
-          return "invalid";
-        if (!targets.length || form.get("targets") !== targets.toSorted().join(",")) return "stale";
-        current.projects ??= {};
-        for (const repo of targets)
-          current.projects[repo] = { ...(current.projects[repo] ?? { ci: "auto" }), ...patch };
+        const result = apply(current);
+        if (result === "stale" || result === "invalid") return result;
         current.revision++;
         this.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(current)]);
-        return "reviewers";
+        return result;
       })
       .immediate();
+  }
+  changeReviewers(form: URLSearchParams, targets: string[]) {
+    return this.update(form, (current) => {
+      const required = ["action", "revision", "repo", "targets"];
+      const patch = providers(form, true);
+      if (
+        !validFormKeys(form, required, roles) ||
+        form.get("repo") !== "*" ||
+        !patch ||
+        !Object.keys(patch).length
+      )
+        return "invalid";
+      if (!targets.length || form.get("targets") !== targets.toSorted().join(",")) return "stale";
+      current.projects ??= {};
+      for (const repo of targets)
+        current.projects[repo] = { ...(current.projects[repo] ?? { ci: "auto" }), ...patch };
+      return "reviewers";
+    });
   }
   changeProject(
     form: URLSearchParams,
@@ -143,87 +173,65 @@ export class ReviewControls {
     batches: string[],
     ready: (repo: string) => boolean,
   ) {
-    return this.db
-      .transaction(() => {
-        const current = this.read();
-        if (form.get("revision") !== String(current.revision)) return "stale";
-        const repo = form.get("repo");
-        const ci = form.get("ci");
-        if (!repo || !scopes.includes(repo) || (ci !== "auto" && ci !== "github")) return "invalid";
-        const allowed = ["csrf", "action", "revision", "repo", "ci"];
-        if (batches.includes(repo)) allowed.push("batchLimit");
-        if (ready(repo)) {
-          allowed.push("reviewer", "claudeLimit");
-          for (const role of ["selection", "opinion"]) if (form.has(role)) allowed.push(role);
-        }
-        if (
-          allowed.some((k) => k !== "csrf" && form.getAll(k).length !== 1) ||
-          [...form.keys()].some((k) => !allowed.includes(k))
-        )
-          return "invalid";
-        const patch = providers(form, false);
-        if (!patch) return "invalid";
-        const policy: ProjectPolicy = { ...current.projects?.[repo], ci, ...patch };
-        for (const field of ["batchLimit", "claudeLimit"]) {
-          const raw = form.get(field);
-          if (raw === null) continue;
-          if (raw !== "" && !/^(0|[1-9]\d{0,3})$/.test(raw)) return "invalid";
-          if (field === "batchLimit") {
-            if (raw === "") delete current.caps[repo];
-            else current.caps[repo] = Number(raw);
-          } else policy.claudeLimit = raw === "" ? undefined : Number(raw);
-        }
-        current.projects = { ...current.projects, [repo]: policy };
-        current.revision++;
-        this.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(current)]);
-        return "project";
-      })
-      .immediate();
+    return this.update(form, (current) => {
+      const repo = form.get("repo");
+      const ci = form.get("ci");
+      if (!repo || !scopes.includes(repo) || (ci !== "auto" && ci !== "github")) return "invalid";
+      const required = ["action", "revision", "repo", "ci"];
+      if (batches.includes(repo)) required.push("batchLimit");
+      if (ready(repo)) {
+        required.push("reviewer", "claudeLimit");
+        for (const role of ["selection", "opinion"]) if (form.has(role)) required.push(role);
+      }
+      if (!validFormKeys(form, required)) return "invalid";
+      const patch = providers(form, false);
+      if (!patch) return "invalid";
+      const policy: ProjectPolicy = { ...current.projects?.[repo], ci, ...patch };
+      const batchLimit = form.get("batchLimit");
+      if (batchLimit !== null && !setCap(current.caps, repo, batchLimit)) return "invalid";
+      const claudeLimit = form.get("claudeLimit");
+      if (claudeLimit !== null) {
+        if (claudeLimit !== "" && !limitPattern.test(claudeLimit)) return "invalid";
+        policy.claudeLimit = claudeLimit === "" ? undefined : Number(claudeLimit);
+      }
+      current.projects = { ...current.projects, [repo]: policy };
+      return "project";
+    });
   }
   change(form: URLSearchParams, repos: Repo[], scopes = repos, now = Date.now()) {
-    return this.db
-      .transaction(() => {
-        const current = this.read();
-        if (form.get("revision") !== String(current.revision)) return "stale";
-        const action = form.get("action");
-        if (!action || !["pause", "save", "resume", "stop", "start"].includes(action))
-          return "invalid";
-        if (action === "stop" || action === "start") {
-          const scope = form.get("scope");
-          if (!scope || (scope !== "*" && !scopes.includes(scope))) return "invalid";
-          if (action === "stop")
-            this.db.run("INSERT OR IGNORE INTO pauses(scope,started) VALUES (?,?)", [scope, now]);
-          else
-            this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, scope]);
-        } else if (action !== "pause") {
-          const limit = form.get("limit") ?? "";
-          if (!/^(0|[1-9]\d{0,3})$/.test(limit)) return "invalid";
-          current.limit = Number(limit);
-          for (const key of Object.keys(ranges) as Setting[]) {
-            const raw = form.get(key);
-            if (raw === null) continue;
-            const [min, max] = ranges[key];
-            if (!/^(0|[1-9]\d*)$/.test(raw) || Number(raw) < min || Number(raw) > max)
-              return "invalid";
-            current[key] = Number(raw);
-          }
-          if (current.busySeconds > current.idleSeconds) return "invalid";
-          for (const k of form.keys())
-            if (k.startsWith("cap.") && !repos.includes(k.slice(4))) return "invalid";
-          for (const r of repos) {
-            const raw = form.get("cap." + r);
-            if (raw === null) continue;
-            if (raw === "") delete current.caps[r];
-            else if (/^(0|[1-9]\d{0,3})$/.test(raw)) current.caps[r] = Number(raw);
-            else return "invalid";
-          }
+    return this.update(form, (current) => {
+      const action = form.get("action");
+      if (!action || !["pause", "save", "resume", "stop", "start"].includes(action))
+        return "invalid";
+      if (action === "stop" || action === "start") {
+        const scope = form.get("scope");
+        if (!scope || (scope !== "*" && !scopes.includes(scope))) return "invalid";
+        if (action === "stop")
+          this.db.run("INSERT OR IGNORE INTO pauses(scope,started) VALUES (?,?)", [scope, now]);
+        else this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, scope]);
+      } else if (action !== "pause") {
+        const limit = form.get("limit") ?? "";
+        if (!limitPattern.test(limit)) return "invalid";
+        current.limit = Number(limit);
+        for (const key of Object.keys(ranges) as Setting[]) {
+          const raw = form.get(key);
+          if (raw === null) continue;
+          const [min, max] = ranges[key];
+          if (!/^(0|[1-9]\d*)$/.test(raw) || Number(raw) < min || Number(raw) > max)
+            return "invalid";
+          current[key] = Number(raw);
         }
-        if (action === "pause" || action === "resume") current.paused = action === "pause";
-        current.revision++;
-        this.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(current)]);
-        return action;
-      })
-      .immediate();
+        if (current.busySeconds > current.idleSeconds) return "invalid";
+        for (const k of form.keys())
+          if (k.startsWith("cap.") && !repos.includes(k.slice(4))) return "invalid";
+        for (const r of repos) {
+          const raw = form.get("cap." + r);
+          if (raw !== null && !setCap(current.caps, r, raw)) return "invalid";
+        }
+      }
+      if (action === "pause" || action === "resume") current.paused = action === "pause";
+      return action;
+    });
   }
 }
 

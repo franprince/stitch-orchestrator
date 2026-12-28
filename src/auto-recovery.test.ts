@@ -1216,6 +1216,63 @@ test("a failed integration can be replaced only if the same untouched PR is stil
   }
 });
 
+test("only one confirmed timeout retry survives restart and consumes the remaining attempt", async () => {
+  const s = sandbox();
+  s.source(3, "a").additions = 500;
+  s.original([3], "expired", "No result after 1h");
+  await s.worker.tick([repo]);
+  const b = s.worker.all()[0];
+  expect(s.worker.recoveryEligibility(b)).toEqual({ eligible: true, timeout: true });
+  expect((await s.worker.retryTimeout(b.id, () => false)).ok).toBeFalse();
+  const result = await Promise.all([1, 2].map(() => s.worker.retryTimeout(b.id, () => true)));
+  expect(result.filter((x) => x.ok).map((x) => x.code)).toEqual(["timeout-queued"]);
+  expect(s.calls).toHaveLength(0);
+  await s.boot().tick([repo]);
+  expect(s.worker.findById(b.id)?.state).toBe("superseded");
+  expect(s.worker.all().find((r) => r.recoveredFrom === b.id)).toMatchObject({
+    attempt: 2,
+    session: "cse_new",
+    base_sha: s.base.sha,
+  });
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+});
+test("a timeout never overrides a changed source, a pause, a late result or an uncertain dispatch", async () => {
+  for (const mode of ["moved", "late", "after", "changes", "newer"]) {
+    const s = sandbox();
+    const p = s.source(3, "a");
+    const b = s.original([3], "old", "No result after 1h");
+    const expired = s.worker.findById(b.id)!;
+    for (const patch of [
+      { session: undefined },
+      { pr: 12 },
+      { attempt: 2 },
+      { reviewVerdict: "blocked" as const },
+    ])
+      expect(s.worker.recoveryEligibility({ ...expired, ...patch }).eligible).toBeFalse();
+    expect(s.worker.recoveryEligibility(expired, { paused: true }).eligible).toBeFalse();
+    const retry = () => s.worker.retryTimeout(b.id, () => true);
+    if (mode === "after") expect((await retry()).ok).toBeTrue();
+    if (mode === "late" || mode === "after") {
+      const api = s.worker.client(repo);
+      s.worker.client =
+        () =>
+        async (path, ...args) =>
+          path.startsWith("git/matching-refs/")
+            ? [{ ref: "refs/heads/claude/stitch-old" }]
+            : api(path, ...args);
+      if (mode === "late") expect((await retry()).code).toBe("late-result");
+      else await s.worker.tick([repo]);
+      expect(s.worker.findById(b.id)?.state).toBe("waiting");
+    } else {
+      if (mode === "moved") p.head.sha = hash("f");
+      if (mode === "changes") s.changes.add(3);
+      if (mode === "newer") s.original([3], "new");
+      expect((await retry()).ok).toBeFalse();
+    }
+    expect(s.calls).toHaveLength(0);
+  }
+});
 test("a late routine result is checked using the original session without a second dispatch", async () => {
   const { worker, source, original, calls } = sandbox();
   source(3, "a");
@@ -1952,4 +2009,115 @@ test("a shared review timeout releases only the approved source even after its s
   expect(w.resumeLoop(updated, 2, b.head.sha)).toBeTrue();
   expect(w.findById(next.id)?.state).toBe("awaiting");
   expect(w.findById(prior.id)?.recovery?.map((r) => r.loopHead)).toEqual([a.head.sha, b.head.sha]);
+});
+
+function timedOut() {
+  const s = sandbox();
+  s.source(3, "a").additions = 500;
+  const b = s.original([3], "expired");
+  b.started = Date.now() - 4 * 3600000;
+  b.recovery = [{ pr: 3, status: "waiting", reason: "Sin resultado" }];
+  s.worker.save(b, "waiting", "No result after 1h", { code: "result_timeout" });
+  return { ...s, b };
+}
+
+test("a confirmed timeout automatically consumes just one fresh attempt across restarts", async () => {
+  const s = timedOut();
+  const worker = s.boot();
+  worker.loopAdmission = (_r, n, sha, base) => n === 3 && sha === hash("a") && base === s.base.sha;
+  await Promise.all([worker.tick([repo]), worker.tick([repo])]);
+  expect(s.calls).toHaveLength(1);
+  expect(worker.findById(s.b.id)?.state).toBe("superseded");
+  const next = worker.findActive()[0];
+  expect(next).toMatchObject({
+    attempt: 2,
+    recoveredFrom: s.b.id,
+    base_sha: s.base.sha,
+    session: "cse_new",
+  });
+  next.started -= 4 * 3600000;
+  worker.save(next, "waiting", "No result after 1h", { code: "result_timeout" });
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.writes).toEqual([]);
+});
+
+test("a confirmed timeout cannot block a sibling or bypass live review gates", async () => {
+  for (const mode of ["manual", "loop", "changes", "late", "pause", "quota", "unknown", "young"]) {
+    const s = timedOut();
+    if (mode === "manual") s.b.manual = true;
+    if (mode === "unknown") delete s.b.session;
+    if (mode === "young") s.b.started = Date.now();
+    s.worker.save(s.b, "waiting", s.b.message, s.b.reason);
+    if (mode === "changes") s.changes.add(3);
+    if (mode === "pause")
+      s.worker.controls.change(new URLSearchParams("action=pause&revision=0"), [repo]);
+    if (mode === "quota")
+      s.worker.controls.change(new URLSearchParams("action=save&limit=1&revision=0"), [repo]);
+    if (mode === "late") {
+      let reads = 0;
+      const api = s.worker.client(repo);
+      s.worker.client = () => async (path, method) =>
+        path.startsWith("git/matching-refs/") && ++reads > 1
+          ? [{ ref: "refs/heads/claude/stitch-expired" }]
+          : api(path, method);
+    }
+    if (mode === "loop") {
+      s.worker.loopAdmission = (_r, n) => n === 4;
+      Object.assign(s.source(4, "b"), { created_at: "2026-01-01T00:00:00Z", additions: 500 });
+    }
+    await s.worker.tick([repo]);
+    expect(s.calls.length).toBe(mode === "loop" ? 1 : 0);
+    if (mode === "loop") expect(s.worker.findActive()[0].items.map((i) => i.pr)).toEqual([4]);
+    expect(s.worker.findById(s.b.id)?.state).toBe("waiting");
+  }
+});
+
+test("a confirmed timeout waits for the entire group and atomically claims the current snapshot", async () => {
+  const s = sandbox();
+  s.source(3, "a");
+  s.source(4, "b", ["src/other.ts"]);
+  const b = s.original([3, 4], "expired");
+  b.started = Date.now() - 4 * 3600000;
+  const resetPoll = () =>
+    s.worker.save({ ...b, recoveryChecked: 0 }, "waiting", "No result after 1h", {
+      code: "result_timeout",
+    });
+  resetPoll();
+  s.worker.loopAdmission = (_repo, n) => n === 3;
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(0);
+  expect(s.worker.findPending(repo)).toBeUndefined();
+  resetPoll();
+  s.worker.loopAdmission = () => true;
+  s.q.db.run(`CREATE TEMP TRIGGER fail_retry BEFORE INSERT ON batches WHEN NEW.id != 'expired'
+    BEGIN SELECT RAISE(ABORT,'retry write failed'); END`);
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(0);
+  expect(s.worker.findById(b.id)?.state).toBe("waiting");
+  s.q.db.run("DROP TRIGGER fail_retry");
+  resetPoll();
+  const worker = s.boot();
+  worker.loopAdmission = () => true;
+  await worker.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(worker.findActive()[0].items.map((i) => i.pr)).toEqual([3, 4]);
+  expect(worker.findById(b.id)?.state).toBe("superseded");
+});
+
+test("a confirmed timeout never replaces a session changed during the final ref check", async () => {
+  const s = timedOut();
+  const api = s.worker.client(repo);
+  let reads = 0;
+  s.worker.client =
+    () =>
+    async (path, ...args) => {
+      if (path.startsWith("git/matching-refs/") && ++reads === 2)
+        s.worker.save({ ...s.b, session: "cse_other" }, "waiting", s.b.message, s.b.reason);
+      return api(path, ...args);
+    };
+  await s.worker.tick([repo]);
+  expect(reads).toBe(2);
+  expect(s.calls).toHaveLength(0);
+  expect(s.worker.findById(s.b.id)).toMatchObject({ session: "cse_other", state: "waiting" });
 });

@@ -52,30 +52,38 @@ export async function claimCodex(
   if (!rows.length) return null;
   const controls = new ReviewControls(db);
   const enabled = enabledRepos(env.ENABLED_REPOS);
-  const ready = (repo: string) => {
-    const settings = controls.read();
-    return (
-      projects(db, enabled).has(repo) &&
-      selectionReady(repo, env) &&
-      !settings.paused &&
-      settings.caps[repo] !== 0 &&
-      !controls.stopped(repo)
-    );
-  };
+  const allowed = projects(db, enabled);
+  const snapshotSettings = controls.read();
+  if (snapshotSettings.paused) return null;
+  const snapshotStops = new Set(controls.stops());
+  if (snapshotStops.has("*")) return null;
+  const readySnapshot = (repo: string) =>
+    allowed.has(repo) &&
+    selectionReady(repo, env) &&
+    snapshotSettings.caps[repo] !== 0 &&
+    !snapshotStops.has(repo);
+  const ready = (repo: string, settings = controls.read()) =>
+    projects(db, enabled).has(repo) &&
+    selectionReady(repo, env) &&
+    !settings.paused &&
+    settings.caps[repo] !== 0 &&
+    !controls.stopped(repo);
+  const developShas = new Map<string, string>();
   for (const row of rows) {
     const { repo, id } = row;
-    if (!ready(repo)) continue;
+    if (!readySnapshot(repo)) continue;
     const claim = randomBytes(16).toString("hex");
     const take = (result: string) =>
       db
         .transaction(() => {
           const role = loopRole(row.kind);
+          const settings = controls.read();
           if (
-            !ready(repo) ||
+            !ready(repo, settings) ||
             !role ||
             (row.kind !== "routine-review" &&
               row.kind !== "routine-scope" &&
-              controls.read().projects?.[repo]?.[role] !== "codex")
+              settings.projects?.[repo]?.[role] !== "codex")
           )
             return false;
           return (
@@ -123,26 +131,51 @@ export async function claimCodex(
       sensitivePatch(row.result.replaceAll('\\"', '"'))
     )
       continue;
+    let developSha = developShas.get(repo);
+    if (developSha !== undefined && developSha !== base) continue;
     try {
       const api = controls.guard(repo, client(repo, pr, sha));
-      const { item } = await inspectSource(api, repo, pr, sha);
-      if (!item || item.exampleBlobs || (inspectionOnly(item) && !context?.repairOnly)) continue;
-      const { sha256, evidence } = prepareReview(await fromGitHub(api, repo, base, item));
+      if (developSha === undefined) {
+        const currentSha = (await api("branches/develop"))?.commit?.sha;
+        if (typeof currentSha !== "string" || !oid.test(currentSha)) continue;
+        developSha = currentSha;
+        developShas.set(repo, developSha);
+        if (developSha !== base) continue;
+      }
+      const { item, pull } = await inspectSource(api, repo, pr, sha);
+      if (
+        !item ||
+        item.exampleBlobs ||
+        (inspectionOnly(item) && !context?.repairOnly) ||
+        !writablePR(pull, repo, pr, sha) ||
+        pull.head.ref !== item.branch
+      )
+        continue;
+      const [source, feedback] = await Promise.all([
+        fromGitHub(api, repo, base, item),
+        purpose === "opinion" ? githubFeedback(api, item) : Promise.resolve(undefined),
+      ]);
+      const { sha256, evidence } = prepareReview(source);
       if (sha256 !== patch) continue;
-      if (purpose === "opinion") {
-        const feedback = await githubFeedback(api, item);
-        if (
+      if (
+        purpose === "opinion" &&
+        (!feedback ||
           feedback.digest !== task.feedback ||
           feedback.requested ||
-          (feedback.verdict !== undefined && feedback.verdict !== "uncertain")
-        )
-          continue;
-      }
-      const pull = await api("pulls/" + pr);
+          (feedback.verdict !== undefined && feedback.verdict !== "uncertain"))
+      )
+        continue;
+      const [freshPull, freshDevelop] = await Promise.all([
+        api("pulls/" + pr),
+        api("branches/develop"),
+      ]);
+      const currentDevelopSha = freshDevelop?.commit?.sha;
+      if (typeof currentDevelopSha === "string" && oid.test(currentDevelopSha))
+        developShas.set(repo, currentDevelopSha);
       if (
-        !writablePR(pull, repo, pr, sha) ||
-        pull.head.ref !== item.branch ||
-        (await api("branches/develop")).commit.sha !== base
+        !writablePR(freshPull, repo, pr, sha) ||
+        freshPull.head.ref !== item.branch ||
+        currentDevelopSha !== base
       )
         continue;
       // Do not hold a SQLite write lock across GitHub reads. A Claude retry,

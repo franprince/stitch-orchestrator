@@ -64,3 +64,18 @@ Validated 1,141 Bun tests, 56 PC tests, frozen install, type checking, Biome and
 - [x] Verify documentation and local gates. Track rollout separately in the PR delivery.
 
 Local checks covered 1,146 Bun tests and 56 PC CI tests. A Chromium preview verified switching all six projects, keeping one role unchanged, reloading and individual settings at widths from 320 to 1350 px. Production activation requires updating the PC service between jobs before selecting the new roles.
+
+## Recovery from stalled reviews
+
+- [x] Verified timeout consent, late results, restart safety, Codex handoff, CI expiry, linked PR actions and dashboard states. Local checks passed with 1,150 Bun tests, 56 PC CI tests, Biome and TypeScript.
+
+Production rollout is separate. Deploy worker and dashboard after CI and verify the existing batch without requesting a retry.
+
+## Loops URL filter persistence
+
+- [x] Add `serializeUrl` and `hydrateUrl` in `src/ui/loops.js` and wire `#loops` into `buildViewUrl` / `hydrateFromUrl` in `src/ui/panel.js` with `syncUrl` declared in `biome.json`.
+- [x] Preserve explicit `tab=pending` and post-start `tab=active` selections while omitting automatic default tab selection, enforce cross-tab rules, clamp out-of-range `page`, and clean stale `loop` params after showing the notice.
+- [x] Add automated regression tests in `src/dashboard.test.ts` and update `README.md`, `src/page.ts` dashboard help, and Chōwa specs.
+- [x] Run local CI parity gates (`bun run check`, `bun run typecheck`, `bun test`, `bun run test:pc-ci`) and record final results (production rollout remains separate).
+
+Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`), TypeScript (`bun run typecheck`), 1,216 Bun tests across 68 files (including explicit `tab=pending` and post-start `tab=active` reload persistence, cross-tab/invalid param cleanup, stale `loop` fallback notice, page clamping, and repo/section clearing), and 63 offline PC CI Python tests (`bun run test:pc-ci`). Production rollout remains a separate step after CI and merge to `develop`.
