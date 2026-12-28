@@ -62,21 +62,22 @@ export function candidate(p: any, repo: string) {
   );
 }
 export async function current(api: API, x: Dependency) {
-  const [p, blocked, branch] = await Promise.all([
-    api("pulls/" + x.pr),
+  const p = await api("pulls/" + x.pr);
+  if (
+    !(
+      candidate(p, x.repo) &&
+      p.number === x.pr &&
+      p.merged === false &&
+      p.head.ref === x.branch &&
+      p.head.sha === x.head
+    )
+  )
+    return;
+  const [blocked, branch] = await Promise.all([
     changesRequested(api, x.pr),
     api("branches/develop"),
   ]);
-  if (
-    candidate(p, x.repo) &&
-    p.number === x.pr &&
-    p.merged === false &&
-    p.head.ref === x.branch &&
-    p.head.sha === x.head &&
-    !blocked &&
-    branch?.commit?.sha === x.base
-  )
-    return p;
+  if (!blocked && branch?.commit?.sha === x.base) return p;
 }
 
 const manifest =

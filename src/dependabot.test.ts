@@ -1695,9 +1695,9 @@ function createBarrier(expected: number, label: string) {
 test("current() and inspect() dispatch independent GitHub GET calls concurrently", async () => {
   const f = fixture();
   const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
-  const currentBarrier = createBarrier(3, "current()");
+  const currentBarrier = createBarrier(2, "current() reviews+branch");
   const currentApi: API = async (path) => {
-    if (path === "pulls/12" || path.startsWith("pulls/12/reviews") || path === "branches/develop") {
+    if (path.startsWith("pulls/12/reviews") || path === "branches/develop") {
       await currentBarrier();
     }
     return f.api(path);
@@ -1773,4 +1773,25 @@ test("diagnosis() dispatches failed job logs concurrently and preserves determin
   const result = await diagnosis(api, x, [], jobs, false, false);
   expect(result.context.findings.map((finding) => finding.job)).toEqual([901, 902, 903]);
   expect(result.context.findings.every((finding) => finding.testFailure)).toBe(true);
+});
+
+test("current() discards non-candidate or mismatched PRs without querying reviews or develop branch", async () => {
+  for (const mode of ["closed", "merged", "hold", "head", "branch", "number"] as const) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    if (mode === "closed") f.pr.state = "closed";
+    if (mode === "merged") f.pr.merged = true;
+    if (mode === "hold") f.pr.labels.push({ name: "hold" });
+    if (mode === "head") f.pr.head.sha = other;
+    if (mode === "branch") f.pr.head.ref = "dependabot/npm_and_yarn/other";
+    if (mode === "number") f.pr.number = 99;
+    const calls: string[] = [];
+    const api: API = async (path) => {
+      calls.push(path);
+      if (path === "pulls/12") return f.api(path);
+      throw Error(`Unexpected speculative read for invalid PR (${mode}): ${path}`);
+    };
+    expect(await current(api, x)).toBeUndefined();
+    expect(calls).toEqual(["pulls/12"]);
+  }
 });
