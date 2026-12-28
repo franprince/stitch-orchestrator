@@ -2700,6 +2700,15 @@ function createPanelHarness(
         }
         return false;
       },
+      closest(sel: string) {
+        if (sel !== "[hidden]") return null;
+        let cur: any = this;
+        while (cur) {
+          if (cur.hidden) return cur;
+          cur = cur._parent ?? null;
+        }
+        return null;
+      },
       addEventListener(type: string, fn: (e?: any) => void, eventOpts?: { once?: boolean }) {
         const list = listeners.get(type) ?? [];
         list.push({ fn, once: eventOpts?.once });
@@ -2957,6 +2966,7 @@ function createPanelHarness(
       getSearchTimer: () => searchTimer,
       getDetailAbort: () => detailAbort,
       getDetailSeq: () => detailSeq,
+      getDetailBeforeClose: () => detailBeforeClose,
     };`,
   );
 
@@ -24633,6 +24643,200 @@ test("#loop-settings passes active loop repo on #loops and falls back on all-loo
     (n) => n.id === "service-tab-limits",
   )[0];
   expect(limitsTab.getAttribute("aria-selected")).toBe("true");
+});
+
+test("projectControls derives dirtiness from form values, clears stale confirm on revert, and uses mode-aware copy", () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_two",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, "bookmark-save", ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  panel.loops.wake = () => {};
+  expect(
+    panel.changeWorker(
+      new URLSearchParams({
+        action: "project",
+        revision: "0",
+        repo,
+        ci: "github",
+        reviewer: "claude",
+        batchLimit: "2",
+        claudeLimit: "5",
+      }),
+    ),
+  ).toBe("project");
+
+  const snapshot = panel.snapshot("test");
+  const openModal = (overrides: Record<string, any> = {}) => {
+    const h = createPanelHarness(
+      sampleSnapshot({
+        quota: snapshot.quota,
+        projectSettings: snapshot.projectSettings,
+        loopRepos: snapshot.loopRepos,
+        ...overrides,
+      }),
+    );
+    h.elements.get("loop-settings").click();
+    const content = h.elements.get("detail-content");
+    const form = collectNodes(content, (n) => n.id === "service-panel-projects")[0];
+    const editor = collectNodes(
+      form,
+      (n) => typeof n.className === "string" && n.className.includes("project-editor"),
+    )[0];
+    const confirm = collectNodes(form, (n) => n.getAttribute?.("role") === "alert")[0];
+    const statusTab = collectNodes(content, (n) => n.id === "service-tab-status")[0];
+    const projectsTab = collectNodes(content, (n) => n.id === "service-tab-projects")[0];
+    const save = collectNodes(form, (n) => n.tagName === "BUTTON" && n.type === "submit")[0];
+    const field = (name: string) => collectNodes(form, (n) => n.name === name)[0];
+    const btn = (label: string) =>
+      collectNodes(form, (n) => n.tagName === "BUTTON" && collectText(n) === label)[0];
+    return { h, form, editor, confirm, statusTab, projectsTab, save, field, btn };
+  };
+
+  // 1. Bulk no-op shortcut ("Todo con Claude" when all eligible projects already use Claude)
+  // disables submit as "Sin cambios" and allows tab switch, repo switch, and modal close.
+  {
+    const { h, confirm, statusTab, projectsTab, save, field, btn } = openModal();
+    expect(field("repo").value).toBe("*");
+    btn("Todo con Claude").click();
+    expect(save.disabled).toBeTrue();
+    expect(save.textContent).toBe("Sin cambios");
+    expect(confirm.hidden).toBeTrue();
+
+    // Tab switch succeeds immediately without showing confirm
+    statusTab.click();
+    expect(confirm.hidden).toBeTrue();
+    expect(statusTab.getAttribute("aria-selected")).toBe("true");
+    projectsTab.click();
+    expect(projectsTab.getAttribute("aria-selected")).toBe("true");
+
+    // Modal close guard allows immediate close
+    btn("Todo con Claude").click();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    expect(confirm.hidden).toBeTrue();
+
+    // Repo switch succeeds immediately without showing confirm
+    field("repo").value = repo;
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeTrue();
+  }
+
+  // 2. Bulk real change shows plural warning copy and clears it when reverted.
+  {
+    const { h, confirm, statusTab, save, field, btn } = openModal();
+    btn("Todo con Codex").click();
+    expect(save.disabled).toBeFalse();
+    expect(save.textContent).toBe("Aplicar a 2 proyectos");
+
+    // Tab switch blocked with plural copy
+    statusTab.click();
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en los proyectos de Loops.");
+    expect(statusTab.getAttribute("aria-selected")).toBe("false");
+
+    // Reverting via "Todo con Claude" (no-op) clears stale confirm banner
+    btn("Todo con Claude").click();
+    expect(save.disabled).toBeTrue();
+    expect(save.textContent).toBe("Sin cambios");
+    expect(confirm.hidden).toBeTrue();
+
+    // Changing a single role select blocks modal close with plural copy; reverting to "keep" clears it
+    field("reviewer").value = "codex";
+    field("reviewer").onchange();
+    expect(save.disabled).toBeFalse();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en los proyectos de Loops.");
+
+    field("reviewer").value = "keep";
+    field("reviewer").onchange();
+    expect(save.disabled).toBeTrue();
+    expect(confirm.hidden).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+  }
+
+  // 3. Bulk mode with zero eligible projects never reports dirty.
+  {
+    const noEligible = snapshot.projectSettings.map((p: any) => ({ ...p, routine: null }));
+    const { h, confirm, statusTab, save, field } = openModal({ projectSettings: noEligible });
+    expect(field("repo").value).toBe("*");
+    expect(save.disabled).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    statusTab.click();
+    expect(confirm.hidden).toBeTrue();
+    expect(statusTab.getAttribute("aria-selected")).toBe("true");
+  }
+
+  // 4. Single-project mode shows singular copy on edits, normalizes numeric limits, and clears on revert.
+  {
+    const { h, editor, confirm, statusTab, save, field, btn } = openModal();
+    field("repo").value = repo;
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeTrue();
+
+    // No-op shortcut in single-project mode does not dirty the form
+    btn("Todo con Claude").click();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+    expect(confirm.hidden).toBeTrue();
+
+    // Provider shortcut edit triggers singular warning and clears when reverted
+    btn("Todo con Codex").click();
+    statusTab.click();
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    btn("Todo con Claude").click();
+    expect(confirm.hidden).toBeTrue();
+
+    // CI policy edit triggers singular warning on repo switch and clears when reverted
+    field("ci").value = "auto";
+    field("ci").onchange();
+    field("repo").value = "*";
+    field("repo").onchange();
+    expect(field("repo").value).toBe(repo);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    field("ci").value = "github";
+    field("ci").onchange();
+    expect(confirm.hidden).toBeTrue();
+
+    // Numeric limits (claudeLimit and batchLimit) compare trimmed strings and clear on revert
+    field("claudeLimit").value = "12";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    expect(collectText(confirm)).toContain("Hay cambios sin guardar en este proyecto.");
+    field("claudeLimit").value = " 5 ";
+    editor.oninput();
+    expect(confirm.hidden).toBeTrue();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(true);
+
+    field("batchLimit").value = "";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(confirm.hidden).toBeFalse();
+    field("batchLimit").value = "2";
+    editor.onchange();
+    expect(confirm.hidden).toBeTrue();
+
+    // Confirming "Descartar cambios" on modal close closes #detail
+    field("batchLimit").value = "9";
+    editor.oninput();
+    expect(h.api.getDetailBeforeClose()?.({ reason: "dismiss", origin: save })).toBe(false);
+    expect(h.elements.get("detail").open).toBeTrue();
+    btn("Descartar cambios").click();
+    expect(h.elements.get("detail").open).toBeFalse();
+  }
 });
 
 test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, scopes notices to loops, and preserves refresh icon", async () => {
