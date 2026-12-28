@@ -153,10 +153,9 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
   }
   const branch = releaseBranch(x);
   if (w.op === "refresh") {
-    const [branchResult, mainResult, pullResult] = await runWithConcurrency(concurrency, [
+    const [branchResult, mainResult] = await runWithConcurrency(concurrency, [
       () => settle(() => api("branches/" + branch)),
       () => settle(() => api("branches/main")),
-      () => settle(() => (x.pr ? api("pulls/" + x.pr) : Promise.resolve(undefined))),
     ]);
     const tip = unwrap(branchResult).commit.sha;
     if (!validSha(tip) || unwrap(mainResult).commit.sha !== x.main) return;
@@ -165,7 +164,8 @@ export async function reconcile(x: Release, api: API, concurrency = defaultConcu
       const commit = await api("commits/" + tip);
       if (commit.sha !== tip || !mergeOf(commit, x.sha, w.target)) return;
     } else if (!(await forward(api, x.sha, tip))) return;
-    if (!openCandidate({ ...x, sha: tip }, unwrap(pullResult))) return;
+    const pull = x.pr ? await api("pulls/" + x.pr) : undefined;
+    if (!openCandidate({ ...x, sha: tip }, pull)) return;
     applyRefresh(x, tip);
     return "checking";
   }

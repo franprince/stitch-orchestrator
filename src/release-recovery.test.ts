@@ -1470,3 +1470,68 @@ test("reconcile checks open releases after validating branches for pull and note
     });
   }
 });
+
+test("reconcile checks the PR after validating commit and forward advance for refresh writes", async () => {
+  // 1. Merge-commit refresh: delaying commits/<synced> while the PR closes blocks with write_unconfirmed and no new writes
+  {
+    const s = fixture();
+    await s.stale();
+    s.control.lost = "merges";
+    await s.tick(2);
+    expect(s.latest().write?.op).toBe("refresh");
+    const priorWrites = s.writes.length;
+    const refreshCommitOrder: string[] = [];
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (!method && path === "commits/" + synced) {
+        refreshCommitOrder.push("commit:start");
+        await Bun.sleep(10);
+        s.pr.state = "closed";
+        refreshCommitOrder.push("commit:end");
+      }
+      if (!method && path === "pulls/353") {
+        refreshCommitOrder.push("pull:start");
+        return structuredClone(await s.api(path, method, body));
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 3 * minute));
+    expect(s.latest()).toMatchObject({
+      state: "blocked",
+      reason: { code: "write_unconfirmed" },
+    });
+    expect(s.writes.slice(priorWrites)).toEqual([]);
+    expect(refreshCommitOrder).toEqual(["commit:start", "commit:end", "pull:start"]);
+  }
+
+  // 2. Fast-forward refresh: delaying compare/...?per_page=1 while the PR closes blocks with write_unconfirmed and no new writes
+  {
+    const s = fixture();
+    s.control.fastForward = true;
+    await s.stale();
+    s.control.lost = "merges";
+    await s.tick(2);
+    expect(s.latest().write?.op).toBe("refresh");
+    const priorWrites = s.writes.length;
+    const refreshForwardOrder: string[] = [];
+    const runner = new Releases(s.db, () => async (path, method, body) => {
+      if (!method && path.startsWith("compare/") && path.endsWith("?per_page=1")) {
+        refreshForwardOrder.push("forward:start");
+        await Bun.sleep(10);
+        s.pr.state = "closed";
+        refreshForwardOrder.push("forward:end");
+      }
+      if (!method && path === "pulls/353") {
+        refreshForwardOrder.push("pull:start");
+        return structuredClone(await s.api(path, method, body));
+      }
+      return s.api(path, method, body);
+    });
+    await runner.tick([repo], new Date(start + 3 * minute));
+    expect(s.latest()).toMatchObject({
+      state: "blocked",
+      reason: { code: "write_unconfirmed" },
+    });
+    expect(s.writes.slice(priorWrites)).toEqual([]);
+    expect(refreshForwardOrder).toEqual(["forward:start", "forward:end", "pull:start"]);
+  }
+});
