@@ -24224,3 +24224,150 @@ test("loops UI renders two-row grid sidebar headers with single-line truncated r
 
   expect(css).toMatch(/\.loop-group\[open\]\s+\.loop-group-blocked\s*\{[^}]*display:\s*none;/s);
 });
+
+test("configuration modal syncs #detail-title across tabs, shows affected count on bulk submit, and spaces Claude limit field", async () => {
+  const { panel } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_two",
+    BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, "bookmark-save", ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  panel.loops.wake = () => {};
+  // Set repo reviewer to codex while bookmark-save keeps default claude so partial vs full bulk counts differ.
+  expect(
+    panel.changeWorker(
+      new URLSearchParams({
+        action: "project",
+        revision: "0",
+        repo,
+        ci: "auto",
+        reviewer: "codex",
+        batchLimit: "",
+        claudeLimit: "",
+      }),
+    ),
+  ).toBe("project");
+
+  const snapshot = panel.snapshot("test");
+  const h = createPanelHarness(
+    sampleSnapshot({
+      quota: snapshot.quota,
+      projectSettings: snapshot.projectSettings,
+      loopRepos: snapshot.loopRepos,
+    }),
+  );
+
+  // Mount real .dialog-header with #detail-title outside #detail-content.
+  const detailDialog = h.document.getElementById("detail");
+  const detailHeader = h.document.createElement("div");
+  detailHeader.className = "dialog-header";
+  const detailTitle = h.document.getElementById("detail-title");
+  detailTitle.tagName = "H2";
+  detailTitle.tabIndex = -1;
+  const detailContent = h.document.getElementById("detail-content");
+  detailHeader.append(detailTitle);
+  detailTitle.parentNode = detailHeader;
+  detailDialog.append(detailHeader, detailContent);
+  detailHeader.parentNode = detailDialog;
+  detailContent.parentNode = detailDialog;
+
+  // Open configuration modal on Proyectos tab.
+  h.elements.get("loop-settings").click();
+  expect(detailTitle.textContent).toBe("Configuración");
+
+  const tabButton = (id: string) =>
+    collectNodes(detailContent, (n) => n.id === `service-tab-${id}`)[0];
+  const projectPanel = () =>
+    collectNodes(detailContent, (n) => n.id === "service-panel-projects")[0];
+  const saveButton = () =>
+    collectNodes(
+      projectPanel(),
+      (n) => n.tagName === "BUTTON" && n.type === "submit" && n.name === "action",
+    )[0];
+  const picker = (name: string) => collectNodes(projectPanel(), (n) => n.name === name)[0];
+  const shortcut = (label: string) =>
+    collectNodes(projectPanel(), (n) => n.tagName === "BUTTON" && collectText(n) === label)[0];
+
+  // 1. #detail-title updates across Proyectos, Estado, Límites globales, and Pausa tabs.
+  tabButton("status").click();
+  expect(detailTitle.textContent).toBe("Estado del servicio");
+  tabButton("limits").click();
+  expect(detailTitle.textContent).toBe("Estado del servicio");
+  tabButton("pause").click();
+  expect(detailTitle.textContent).toBe("Estado del servicio");
+  tabButton("projects").click();
+  expect(detailTitle.textContent).toBe("Configuración");
+
+  // 2. Bulk submit button reflects affected project count while preserving targets.
+  const expectedTargets = `bookmark-save,${repo}`;
+  expect(picker("repo").value).toBe("*");
+  expect(picker("targets").value).toBe(expectedTargets);
+  expect(saveButton().disabled).toBeTrue();
+  expect(saveButton().textContent).toBe("Sin cambios");
+
+  // Partial change: setting reviewer=codex only changes bookmark-save (1 project).
+  picker("reviewer").value = "codex";
+  picker("reviewer").onchange();
+  expect(saveButton().disabled).toBeFalse();
+  expect(saveButton().textContent).toBe("Aplicar a 1 proyecto");
+  expect(picker("targets").value).toBe(expectedTargets);
+
+  // Full change: setting selection=codex changes both eligible projects (2 proyectos).
+  picker("selection").value = "codex";
+  picker("selection").onchange();
+  expect(saveButton().disabled).toBeFalse();
+  expect(saveButton().textContent).toBe("Aplicar a 2 proyectos");
+
+  // Chosen values matching current state revert to disabled "Sin cambios".
+  picker("reviewer").value = "keep";
+  picker("reviewer").onchange();
+  picker("selection").value = "claude";
+  picker("selection").onchange();
+  expect(saveButton().disabled).toBeTrue();
+  expect(saveButton().textContent).toBe("Sin cambios");
+
+  // Shortcuts update affected count accurately and mark the form dirty.
+  shortcut("Todo con Codex").click();
+  expect(saveButton().disabled).toBeFalse();
+  expect(saveButton().textContent).toBe("Aplicar a 2 proyectos");
+
+  shortcut("Todo con Claude").click();
+  expect(saveButton().disabled).toBeFalse();
+  expect(saveButton().textContent).toBe("Aplicar a 1 proyecto");
+  expect(picker("targets").value).toBe(expectedTargets);
+
+  // 3. Leaving Proyectos with unsaved edits keeps #detail-title as "Configuración" until discard is confirmed.
+  tabButton("status").click();
+  expect(detailTitle.textContent).toBe("Configuración");
+  const keepEditing = collectNodes(
+    projectPanel(),
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Seguir editando",
+  )[0];
+  expect(keepEditing).toBeDefined();
+  keepEditing.click();
+  expect(detailTitle.textContent).toBe("Configuración");
+
+  tabButton("status").click();
+  expect(detailTitle.textContent).toBe("Configuración");
+  const discard = collectNodes(
+    projectPanel(),
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Descartar cambios",
+  )[0];
+  expect(discard).toBeDefined();
+  discard.click();
+  expect(detailTitle.textContent).toBe("Estado del servicio");
+
+  // 4. panel.css spaces .project-field after .settings-note inside .project-section.
+  const panelCss = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  expect(panelCss).toMatch(
+    /\.project-section\s+\.settings-note\s*\+\s*\.project-field\s*\{[^}]*margin-top:\s*16px;/s,
+  );
+});
