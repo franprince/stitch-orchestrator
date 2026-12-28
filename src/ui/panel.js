@@ -1354,7 +1354,8 @@ function buildViewUrl(activeFilters) {
   };
   set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
   const hash = location.hash || "";
-  const inWorkspace = hash !== "#releases" && hash !== "#loops";
+  const inLoops = hash === "#loops";
+  const inWorkspace = hash !== "#releases" && !inLoops;
   if (inWorkspace) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
@@ -1372,6 +1373,8 @@ function buildViewUrl(activeFilters) {
         set(id, $(id).value);
       }
     }
+  } else if (inLoops) {
+    loopPanel.serializeUrl(next);
   }
   const qs = next.toString();
   return "/dashboard" + (qs ? "?" + qs : "") + hash;
@@ -1392,7 +1395,11 @@ function hydrateFromUrl(urlParams) {
   const repoParam = urlParams.get("repo");
   if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
   const hash = location.hash || "";
-  if (hash === "#releases" || hash === "#loops") return;
+  if (hash === "#releases") return;
+  if (hash === "#loops") {
+    loopPanel.hydrateUrl(urlParams);
+    return;
+  }
   const integrated = hash === integratedHash;
   loose = overview() && urlParams.get("loose") === "1";
   const groups = overview() && !loose;
