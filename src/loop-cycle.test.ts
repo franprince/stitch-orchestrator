@@ -5011,3 +5011,27 @@ test("LoopCycle.finish runs multi-insight resolves concurrently, stops on failur
   expect(net.attempted).not.toContain("i5");
   expect(net.task.progress).toBe("Envío sin confirmar. Esperando a Stitch.");
 });
+
+test("a confirmed timeout renews only Loop admission against current develop", async () => {
+  for (const verdict of ["approve", "repair", "obsolete"] as const) {
+    const s = reviewFixture(verdict);
+    s.cycle.batches = [repo];
+    const b = reviewBatch("waiting");
+    b.base_sha = "f".repeat(40);
+    b.session = "cse_previous";
+    b.reason = { code: "result_timeout" };
+    b.recovery = [{ pr: 8, status: "waiting", reason: "Sin resultado" }];
+    s.history.push(b);
+    s.cycle.canRetryTimeout = (batch) => batch.id === b.id;
+    await s.loops.tick();
+    s.sign("verified");
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
+    expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
+    expect(s.messages).toEqual([]);
+    expect(s.pr.state).toBe("open");
+    expect(s.events).toHaveLength(1);
+    expect(b.state).toBe("waiting");
+  }
+});

@@ -31,6 +31,7 @@ export type CycleConfig = ReviewConfig & {
     base: string,
     current: () => boolean,
   ) => Promise<boolean>;
+  canRetryTimeout?: (batch: Batch) => boolean;
   currentHold?: (batch: Batch, queuedPR?: number) => boolean;
   google: Pick<
     StitchLoops,
@@ -344,9 +345,21 @@ export class LoopCycle {
         this.config.currentHold?.(reservation, row.num)
           ? reservation
           : undefined;
+      const expired =
+        reservation &&
+        row?.state === "OPEN" &&
+        t.state === "COMPLETED" &&
+        this.config.batches.includes(repo) &&
+        reservation.state === "waiting" &&
+        (!batch || batch.id === reservation.id) &&
+        reservation.items.some((i) => i.pr === row.num && i.head_sha === row.sha) &&
+        this.config.canRetryTimeout?.(reservation)
+          ? reservation
+          : undefined;
       const held = idle ?? queuedRecovery;
       const eligible = () =>
         current() &&
+        (!expired || this.config.canRetryTimeout?.(expired) === true) &&
         (!held ||
           this.config.currentHold?.(
             held,
@@ -364,6 +377,7 @@ export class LoopCycle {
           ? batch
           : undefined;
       const inProgress =
+        !expired &&
         !idle &&
         !closing &&
         !retry &&
@@ -427,6 +441,7 @@ export class LoopCycle {
         closing,
         idle,
         queuedRecovery,
+        expired,
         eligible,
         retry,
         inProgress,
@@ -565,6 +580,7 @@ export class LoopCycle {
           closing,
           idle,
           queuedRecovery,
+          expired,
           eligible,
           retry,
           inProgress,
@@ -696,7 +712,7 @@ export class LoopCycle {
             claimRefresh,
             admissionOnly: retry
               ? { base: retry.timeoutRetry ? undefined : retry.base_sha }
-              : queuedRecovery || stranded
+              : queuedRecovery || stranded || expired
                 ? {}
                 : undefined,
             signal,
