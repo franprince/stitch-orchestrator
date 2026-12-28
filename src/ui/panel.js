@@ -1354,7 +1354,8 @@ function buildViewUrl(activeFilters) {
   };
   set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
   const hash = location.hash || "";
-  const inWorkspace = hash !== "#releases" && hash !== "#loops";
+  const inLoops = hash === "#loops";
+  const inWorkspace = hash !== "#releases" && !inLoops;
   if (inWorkspace) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
@@ -1372,6 +1373,8 @@ function buildViewUrl(activeFilters) {
         set(id, $(id).value);
       }
     }
+  } else if (inLoops) {
+    loopPanel.serializeUrl(next);
   }
   const qs = next.toString();
   return "/dashboard" + (qs ? "?" + qs : "") + hash;
@@ -1392,7 +1395,11 @@ function hydrateFromUrl(urlParams) {
   const repoParam = urlParams.get("repo");
   if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
   const hash = location.hash || "";
-  if (hash === "#releases" || hash === "#loops") return;
+  if (hash === "#releases") return;
+  if (hash === "#loops") {
+    loopPanel.hydrateUrl(urlParams);
+    return;
+  }
   const integrated = hash === integratedHash;
   loose = overview() && urlParams.get("loose") === "1";
   const groups = overview() && !loose;
@@ -4531,14 +4538,26 @@ function isReleaseBusy(release) {
 function releaseBusyMessage(repo, withPeriod = true) {
   return "Ya hay una release en curso para " + repo + (withPeriod ? "." : "");
 }
+function hasReleaseTargetOptions(target = $("target")) {
+  if (!target) return false;
+  if (target.options) return target.options.length > 0;
+  return Boolean(target.children?.length);
+}
 function confirmRepo() {
-  const repo = $("target").value;
-  const latest = latestReleaseFor(repo);
+  const target = $("target");
+  const repo = target.value;
+  const latest = repo ? latestReleaseFor(repo) : null;
   const busy = isReleaseBusy(latest);
   $("confirmRepo").value = repo;
-  $("warning").textContent = busy
-    ? releaseBusyMessage(repo, false)
-    : "Publicar en producción · " + repo;
+  if (!repo) {
+    $("warning").textContent = hasReleaseTargetOptions(target)
+      ? "Elegí un proyecto habilitado para crear una release."
+      : "No hay proyectos habilitados para crear una release.";
+  } else {
+    $("warning").textContent = busy
+      ? releaseBusyMessage(repo, false)
+      : "Publicar en producción · " + repo;
+  }
   $("submit").disabled = busy || !repo;
   if (typeof syncReleaseModal === "function") syncReleaseModal(repo, busy, latest);
 }
@@ -6122,6 +6141,13 @@ async function submitMutation(form, submitter, kind) {
       guard.release();
       restoreReleaseTarget(body.get("repo"));
       refreshedModal = true;
+    } else if (
+      currentRelease() &&
+      payload?.snapshot &&
+      modalMutation?.isLocked?.() &&
+      hasReleaseTargetOptions()
+    ) {
+      $("target").disabled = false;
     }
     if (currentRelease() && !modalMutation) $("warning").textContent = message;
   } catch {
