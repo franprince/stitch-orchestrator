@@ -7146,6 +7146,576 @@ test("URL sync persists dashboard filters and hydrates state while stripping tra
   expect(afterClear.searchParams.get("q")).toBe("kanji");
 });
 
+test("Loops URL sync serializes active filters with replaceState, omits defaults, and clears on repo or section change", async () => {
+  const repoB = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ prRepos: [repo, repoB], loopRepos: [repo, repoB] });
+  const now = Date.now();
+  const makeTask = (
+    id: string,
+    title: string,
+    goalId: string,
+    extra: Record<string, any> = {},
+  ) => ({
+    id,
+    key: id,
+    problem: title,
+    title,
+    goals: [goalId],
+    state: "ACTIVE",
+    updated: now - 1000,
+    ...extra,
+  });
+  const board = {
+    active: 10,
+    limit: 10,
+    revision: 1,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [
+          { id: "g1", title: "Loop A" },
+          { id: "g2", title: "Loop B" },
+        ],
+        solutions: [
+          {
+            key: "s1",
+            rank: 1,
+            title: "Fix auth token",
+            problem: "Auth bug",
+            goals: ["g1"],
+            insights: ["i1"],
+            advice: { verdict: "suggest", reason: "Clean" },
+          },
+          {
+            key: "s2",
+            rank: 2,
+            title: "Check auth cache",
+            problem: "Auth review",
+            goals: ["g1"],
+            insights: ["i2"],
+            advice: { verdict: "review", reason: "Overlap" },
+          },
+        ],
+        tasks: [
+          ...Array.from({ length: 10 }, (_, idx) =>
+            makeTask(`t-act-${idx}`, `Active item ${idx}`, "g1"),
+          ),
+          makeTask("t-rev-1", "Review PR", "g1", { readyForReview: true, pr: 55 }),
+          makeTask("t-done-1", "Finished task", "g1", { state: "COMPLETED" }),
+          makeTask("t-arch-1", "Archived task", "g1", {
+            state: "COMPLETED",
+            archived: true,
+            archiveKey: "arch-1",
+          }),
+        ],
+        dismissals: [
+          {
+            key: "d-1",
+            problem: "Dismissed idea",
+            title: "Dismissed idea",
+            insight: "Not needed",
+            reason: "Duplicate",
+            state: "SENT",
+            goals: ["g1"],
+            updated: now - 500,
+          },
+        ],
+      },
+      {
+        repo: repoB,
+        at: now,
+        ready: true,
+        goals: [{ id: "g9", title: "Loop C" }],
+        solutions: [],
+        tasks: [],
+        dismissals: [],
+      },
+    ],
+  };
+
+  let loopFetches = 0;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    fetchImpl: async (url: string) => {
+      if (url === "/dashboard/loops") {
+        loopFetches++;
+        return new Response(JSON.stringify(board), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [el, ...(el?.children ?? []).flatMap(nodes)];
+  const text = (el: any): string =>
+    typeof el === "string" ? el : (el?.textContent || "") + (el?.children ?? []).map(text).join("");
+  const currentUrl = () => new URL("/dashboard" + h.location.search + h.location.hash, origin);
+
+  // Unfiltered #loops keeps the URL clean without default query params.
+  expect(loopFetches).toBe(1);
+  expect(currentUrl().pathname + currentUrl().search + currentUrl().hash).toBe("/dashboard#loops");
+
+  // Loop selection, advice filter, and search update URL in place without extra network fetches.
+  get("loop-select").value = `${repo}/g1`;
+  get("loop-select").onchange({ target: get("loop-select") });
+  expect(currentUrl().searchParams.get("loop")).toBe(`${repo}/g1`);
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+
+  const reviewBtn = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Revisar"),
+  );
+  reviewBtn.click();
+  expect(currentUrl().searchParams.get("advice")).toBe("review");
+  expect(currentUrl().searchParams.has("verdict")).toBeFalse();
+
+  get("loop-search").value = "auth";
+  get("loop-search").oninput();
+  expect(currentUrl().searchParams.get("q")).toBe("auth");
+  get("loop-search-clear").click();
+  expect(currentUrl().searchParams.has("q")).toBeFalse();
+
+  // Switching to En curso clears advice, serializes tab=active, and pagination syncs page.
+  get("loop-tabs").children[1].click();
+  expect(currentUrl().searchParams.get("tab")).toBe("active");
+  expect(currentUrl().searchParams.has("advice")).toBeFalse();
+  expect(currentUrl().searchParams.has("page")).toBeFalse();
+
+  get("loop-next").click();
+  expect(currentUrl().searchParams.get("page")).toBe("1");
+  get("loop-prev").click();
+  expect(currentUrl().searchParams.has("page")).toBeFalse();
+
+  // Switching to Por revisar and Historial sub-views updates tab and history params.
+  get("loop-tabs").children[2].click();
+  expect(currentUrl().searchParams.get("tab")).toBe("review");
+
+  get("loop-tabs").children[3].click();
+  expect(currentUrl().searchParams.get("tab")).toBe("history");
+  expect(currentUrl().searchParams.has("history")).toBeFalse();
+
+  const archivedBtn = nodes(get("loop-history")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Archivadas"),
+  );
+  archivedBtn.click();
+  expect(currentUrl().searchParams.get("tab")).toBe("history");
+  expect(currentUrl().searchParams.get("history")).toBe("archived");
+
+  const dismissedBtn = nodes(get("loop-history")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Descartadas"),
+  );
+  dismissedBtn.click();
+  expect(currentUrl().searchParams.get("tab")).toBe("history");
+  expect(currentUrl().searchParams.get("history")).toBe("dismissed");
+
+  // Explicitly selecting Pendientes preserves tab=pending and clears history.
+  get("loop-tabs").children[0].click();
+  expect(currentUrl().searchParams.get("tab")).toBe("pending");
+  expect(currentUrl().searchParams.has("history")).toBeFalse();
+  expect(loopFetches).toBe(1);
+
+  // Changing #repo clears Loops-specific params while preserving the selected repo.
+  get("loop-tabs").children[1].click();
+  get("loop-search").value = "Active";
+  get("loop-search").oninput();
+  get("repo").value = repoB;
+  get("repo").onchange();
+  expect(currentUrl().searchParams.get("repo")).toBe(repoB);
+  expect(currentUrl().searchParams.has("loop")).toBeFalse();
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+  expect(currentUrl().searchParams.has("advice")).toBeFalse();
+  expect(currentUrl().searchParams.has("history")).toBeFalse();
+  expect(currentUrl().searchParams.has("q")).toBeFalse();
+  expect(currentUrl().searchParams.has("page")).toBeFalse();
+
+  // Switching away from #loops to #prs and #resumen removes Loops query parameters.
+  get("repo").value = "";
+  get("repo").onchange();
+  get("loop-select").value = `${repo}/g1`;
+  get("loop-select").onchange({ target: get("loop-select") });
+  get("loop-tabs").children[3].click();
+  nodes(get("loop-history"))
+    .find((n) => n.tagName === "BUTTON" && text(n).includes("Archivadas"))
+    .click();
+  get("loop-search").value = "Archived";
+  get("loop-search").oninput();
+  expect(currentUrl().searchParams.get("loop")).toBe(`${repo}/g1`);
+
+  h.location.hash = "#prs";
+  h.window.onhashchange({ oldURL: origin + "/dashboard" + h.location.search + "#loops" });
+  await Promise.resolve();
+  expect(currentUrl().hash).toBe("#prs");
+  expect(currentUrl().searchParams.has("loop")).toBeFalse();
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+  expect(currentUrl().searchParams.has("advice")).toBeFalse();
+  expect(currentUrl().searchParams.has("history")).toBeFalse();
+  expect(currentUrl().searchParams.has("q")).toBeFalse();
+  expect(currentUrl().searchParams.has("page")).toBeFalse();
+});
+
+test("Loops URL hydration restores filters, ignores invalid params, cleans stale loop, and clamps page", async () => {
+  const repoB = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ prRepos: [repo, repoB], loopRepos: [repo, repoB] });
+  const now = Date.now();
+  const board = {
+    active: 10,
+    limit: 10,
+    revision: 2,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [
+          { id: "g1", title: "Loop A" },
+          { id: "g2", title: "Loop B" },
+        ],
+        solutions: Array.from({ length: 10 }, (_, idx) => ({
+          key: `s-rev-${idx}`,
+          rank: idx + 1,
+          title: `Auth review ${idx}`,
+          problem: `Auth issue ${idx}`,
+          goals: ["g1"],
+          insights: [`i-rev-${idx}`],
+          advice: { verdict: "review", reason: "Check PR" },
+        })),
+        tasks: [
+          ...Array.from({ length: 10 }, (_, idx) => ({
+            id: `t-act-${idx}`,
+            key: `t-act-${idx}`,
+            problem: `Active ${idx}`,
+            title: `Active ${idx}`,
+            goals: ["g1"],
+            state: "ACTIVE",
+            updated: now - idx * 1000,
+          })),
+          {
+            id: "t-arch-1",
+            key: "t-arch-1",
+            problem: "Archived migration",
+            title: "Archived migration",
+            goals: ["g2"],
+            state: "COMPLETED",
+            archived: true,
+            archiveKey: "arch-1",
+            updated: now - 500,
+          },
+        ],
+        dismissals: [],
+      },
+      {
+        repo: repoB,
+        at: now,
+        ready: true,
+        goals: [{ id: "g9", title: "Loop C" }],
+        solutions: [],
+        tasks: [],
+        dismissals: [],
+      },
+    ],
+  };
+
+  const makeHarness = async (search: string) => {
+    const h = createPanelHarness(snapshot, {
+      hash: "#loops",
+      search,
+      fetchImpl: async (url: string) => {
+        if (url === "/dashboard/loops") {
+          return new Response(JSON.stringify(board), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const url = new URL("/dashboard" + h.location.search + h.location.hash, origin);
+    return { h, url, get: (id: string) => h.elements.get(id) };
+  };
+
+  // 1. Full filtered hydration on Pendientes (repo, loop, advice, q, page)
+  {
+    const { url, get } = await makeHarness(
+      `?repo=${repo}&loop=${encodeURIComponent(`${repo}/g1`)}&advice=review&q=Auth&page=1`,
+    );
+    expect(get("repo").value).toBe(repo);
+    expect(get("loop-select").value).toBe(`${repo}/g1`);
+    expect(get("loop-search").value).toBe("Auth");
+    expect(get("loop-search-clear").hidden).toBeFalse();
+    expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-page").textContent).toBe("2 de 2");
+    expect(url.searchParams.get("repo")).toBe(repo);
+    expect(url.searchParams.get("loop")).toBe(`${repo}/g1`);
+    expect(url.searchParams.get("advice")).toBe("review");
+    expect(url.searchParams.get("q")).toBe("Auth");
+    expect(url.searchParams.get("page")).toBe("1");
+  }
+
+  // 2. Hydrating Historial + archived sub-view
+  {
+    const { url, get } = await makeHarness(
+      `?loop=${encodeURIComponent(`${repo}/g2`)}&tab=history&history=archived&q=migration`,
+    );
+    expect(get("loop-tabs").children[3].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-metric").textContent).toBe("Tareas archivadas");
+    expect(get("loop-count").textContent).toBe("1 tarea");
+    expect(url.searchParams.get("tab")).toBe("history");
+    expect(url.searchParams.get("history")).toBe("archived");
+    expect(url.searchParams.get("q")).toBe("migration");
+  }
+
+  // 3. Invalid parameters fall back to defaults without errors and are stripped from the URL
+  {
+    const { url, get } = await makeHarness("?tab=bogus&advice=invalid&history=nope&page=-2");
+    expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-page").textContent).toBe("1 de 2");
+    expect(url.search).toBe("");
+    expect(url.hash).toBe("#loops");
+  }
+
+  // 4. Cross-tab mismatched params and non-integer page are ignored safely
+  {
+    const { url, get } = await makeHarness("?tab=active&advice=suggest&history=archived&page=2abc");
+    expect(get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-page").textContent).toBe("1 de 2");
+    expect(url.searchParams.get("tab")).toBe("active");
+    expect(url.searchParams.has("advice")).toBeFalse();
+    expect(url.searchParams.has("history")).toBeFalse();
+    expect(url.searchParams.has("page")).toBeFalse();
+  }
+
+  // 5. Stale loop triggers existing info notice and removes stale loop + page from URL
+  {
+    const { url, get } = await makeHarness(`?loop=${encodeURIComponent(`${repo}/removed`)}&page=3`);
+    expect(get("loop-select").value).toBe("");
+    expect(get("loop-page").textContent).toBe("1 de 2");
+    expect(get("notice").hidden).toBeFalse();
+    expect(get("notice").firstElementChild.textContent).toContain(
+      "El filtro de loop anterior ya no existe",
+    );
+    expect(url.searchParams.has("loop")).toBeFalse();
+    expect(url.searchParams.has("page")).toBeFalse();
+  }
+
+  // 6. Out-of-bounds page clamps to last available page and updates URL
+  {
+    const { url, get } = await makeHarness("?tab=active&page=99");
+    expect(get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+    expect(get("loop-page").textContent).toBe("2 de 2");
+    expect(url.searchParams.get("tab")).toBe("active");
+    expect(url.searchParams.get("page")).toBe("1");
+  }
+});
+
+test("Loops starting a task from default Pendientes persists tab=active in the URL across reload with pending suggestions", async () => {
+  const snapshot = sampleSnapshot({ prRepos: [repo], loopRepos: [repo] });
+  const now = Date.now();
+  const remainingSolution = {
+    key: "s2",
+    rank: 2,
+    title: "Keep second suggestion",
+    problem: "Second pending issue",
+    goals: ["g1"],
+    insights: ["i2"],
+    advice: { verdict: "suggest", reason: "Clean" },
+  };
+  const initialBoard = {
+    active: 0,
+    limit: 5,
+    revision: 1,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [
+          {
+            key: "s1",
+            rank: 1,
+            title: "Start first suggestion",
+            problem: "First pending issue",
+            goals: ["g1"],
+            insights: ["i1"],
+            advice: { verdict: "suggest", reason: "Clean" },
+          },
+          remainingSolution,
+        ],
+        tasks: [],
+        dismissals: [],
+      },
+    ],
+  };
+  const boardAfterStart = {
+    active: 1,
+    limit: 5,
+    revision: 2,
+    projects: [
+      {
+        repo,
+        at: now + 1000,
+        ready: true,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [remainingSolution],
+        tasks: [
+          {
+            id: "t-started-1",
+            key: "t-started-1",
+            problem: "First pending issue",
+            title: "Start first suggestion",
+            goals: ["g1"],
+            state: "PENDING",
+            updated: now + 1000,
+          },
+        ],
+        dismissals: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    fetchImpl: async (url: string, init?: any) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        return Response.json({
+          result: "queued",
+          csrf: "csrf-next",
+          board: boardAfterStart,
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json(initialBoard);
+      }
+      return Response.json({});
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any): string =>
+    typeof el === "string" ? el : (el?.textContent || "") + (el?.children ?? []).map(text).join("");
+  const currentUrl = () => new URL("/dashboard" + h.location.search + h.location.hash, origin);
+
+  // Initial load on default Pendientes omits tab from the URL.
+  expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(currentUrl().searchParams.has("tab")).toBeFalse();
+
+  // Start the first task without having explicitly clicked any tab.
+  const firstCheckbox = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  firstCheckbox.checked = true;
+  firstCheckbox.onchange();
+  const startSelectionBtn = nodes(get("loop-selection")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Iniciar selección (1)"),
+  );
+  startSelectionBtn.click();
+
+  const form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+  await form.onsubmit({ preventDefault() {} });
+
+  // Panel switches to En curso and serializes tab=active into the URL.
+  expect(get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+  expect(currentUrl().searchParams.get("tab")).toBe("active");
+
+  // Reloading the resulting URL while pending suggestions remain preserves En curso.
+  const reloaded = createPanelHarness(snapshot, {
+    hash: h.location.hash,
+    search: h.location.search,
+    fetchImpl: async (url: string) => {
+      if (url === "/dashboard/loops") {
+        return Response.json(boardAfterStart);
+      }
+      return Response.json({});
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const reloadedUrl = new URL(
+    "/dashboard" + reloaded.location.search + reloaded.location.hash,
+    origin,
+  );
+  expect(reloaded.elements.get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+  expect(reloadedUrl.searchParams.get("tab")).toBe("active");
+});
+
+test("Loops preserves explicit tab=pending across reloads when Pendientes is empty while omitting tab on automatic selection", async () => {
+  const snapshot = sampleSnapshot({ prRepos: [repo], loopRepos: [repo] });
+  const now = Date.now();
+  const board = {
+    active: 1,
+    limit: 5,
+    revision: 1,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [],
+        tasks: [
+          {
+            id: "t-act-1",
+            key: "t-act-1",
+            problem: "Active work",
+            title: "Active work",
+            goals: ["g1"],
+            state: "ACTIVE",
+            updated: now - 1000,
+          },
+        ],
+        dismissals: [],
+      },
+    ],
+  };
+  const fetchImpl = async (url: string) =>
+    url === "/dashboard/loops" ? Response.json(board) : Response.json({});
+
+  // 1. Automatic selection picks first non-empty tab (En curso) without polluting the URL.
+  const auto = createPanelHarness(snapshot, { hash: "#loops", fetchImpl });
+  await new Promise((r) => setTimeout(r, 0));
+  const autoUrl = () => new URL("/dashboard" + auto.location.search + auto.location.hash, origin);
+  expect(auto.elements.get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+  expect(autoUrl().searchParams.has("tab")).toBeFalse();
+
+  // 2. Explicitly clicking Pendientes serializes tab=pending and stays on Pendientes after reload.
+  auto.elements.get("loop-tabs").children[0].click();
+  expect(auto.elements.get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(autoUrl().searchParams.get("tab")).toBe("pending");
+
+  const reloaded = createPanelHarness(snapshot, {
+    hash: auto.location.hash,
+    search: auto.location.search,
+    fetchImpl,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const reloadedUrl = new URL(
+    "/dashboard" + reloaded.location.search + reloaded.location.hash,
+    origin,
+  );
+  expect(reloaded.elements.get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(reloadedUrl.searchParams.get("tab")).toBe("pending");
+
+  // 3. Direct ?tab=pending#loops navigation keeps tab=pending in the URL and stays on Pendientes.
+  const direct = createPanelHarness(snapshot, {
+    hash: "#loops",
+    search: "?tab=pending",
+    fetchImpl,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const directUrl = new URL("/dashboard" + direct.location.search + direct.location.hash, origin);
+  expect(direct.elements.get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(directUrl.searchParams.get("tab")).toBe("pending");
+});
+
 test("#search input debounces displayList() by 150ms and cancels pending timers on reset, mode switch, and navigation", async () => {
   const h = createPanelHarness(sampleSnapshot(), {
     hash: "#resumen",
@@ -11169,8 +11739,13 @@ test("dashboard expires old planning reasons even without another worker cycle",
 
 test("a paused release target never confirms the next available project", () => {
   const panel = uiText("panel.js");
+  let selected = "other";
+  let options: Array<{ value: string }> | undefined;
   const nodes = {
     target: {
+      get options() {
+        return options;
+      },
       get value() {
         return selected;
       },
@@ -11182,7 +11757,6 @@ test("a paused release target never confirms the next available project", () => 
     warning: { textContent: "" },
     submit: { disabled: false },
   };
-  let selected = "other";
   const restore = new Function(
     "$",
     "data",
@@ -11191,11 +11765,28 @@ test("a paused release target never confirms the next available project", () => 
       panel.indexOf("const stopped = (repo)"),
     ) + "\nreturn restoreReleaseTarget;",
   )((key: keyof typeof nodes) => nodes[key], { releases: [] });
+  // Omitted options stays compatible with isolated mocks.
   restore("original");
   expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("No hay proyectos habilitados para crear una release.");
   expect(nodes.submit.disabled).toBeTrue();
+  // Publishable options remaining shows explicit selection guidance.
+  options = [{ value: "other" }];
+  restore("original");
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("Elegí un proyecto habilitado para crear una release.");
+  expect(nodes.submit.disabled).toBeTrue();
+  // Empty option list shows no-enabled-projects guidance.
+  options = [];
+  restore("original");
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("No hay proyectos habilitados para crear una release.");
+  expect(nodes.submit.disabled).toBeTrue();
+  // Selecting an available project restores normal confirmation.
+  options = [{ value: "other" }];
   restore("other");
   expect(nodes.confirmRepo.value).toBe("other");
+  expect(nodes.warning.textContent).toBe("Publicar en producción · other");
   expect(nodes.submit.disabled).toBeFalse();
 });
 
@@ -23089,7 +23680,12 @@ test("Loops groups multi-project stale sync notices below urgent alerts, preserv
 
 test("confirmRepo busy guard and paused releaseDetail preserve En pausa and consolidated retry copy", () => {
   const panel = uiText("panel.js");
-  const nodes = {
+  const nodes: {
+    target: { value: string; options?: Array<{ value: string }> };
+    confirmRepo: { value: string };
+    warning: { textContent: string };
+    submit: { disabled: boolean };
+  } = {
     target: { value: repo },
     confirmRepo: { value: "" },
     warning: { textContent: "" },
@@ -23117,6 +23713,17 @@ test("confirmRepo busy guard and paused releaseDetail preserve En pausa and cons
     expect(nodes.warning.textContent).toBe("Publicar en producción · " + repo);
     expect(nodes.submit.disabled).toBeFalse();
   }
+  nodes.target.value = "";
+  nodes.target.options = [{ value: repo }];
+  confirm();
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("Elegí un proyecto habilitado para crear una release.");
+  expect(nodes.submit.disabled).toBeTrue();
+  nodes.target.options = [];
+  confirm();
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.warning.textContent).toBe("No hay proyectos habilitados para crear una release.");
+  expect(nodes.submit.disabled).toBeTrue();
 
   const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
   const mergedFailed = {
@@ -24370,4 +24977,487 @@ test("configuration modal syncs #detail-title across tabs, shows affected count 
   expect(panelCss).toMatch(
     /\.project-section\s+\.settings-note\s*\+\s*\.project-field\s*\{[^}]*margin-top:\s*16px;/s,
   );
+});
+
+function createReleaseModal409Harness(
+  initialData: ReturnType<typeof sampleSnapshot>,
+  fetchImpl: (url: string, opts?: any) => Promise<Response>,
+) {
+  const walk = (root: any, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    out.push(root);
+    for (const c of root.children ?? []) walk(c, out);
+    return out;
+  };
+  const textOf = (root: any): string =>
+    typeof root === "string"
+      ? root
+      : root && typeof root === "object"
+        ? (root.textContent || "") + (root.children ?? []).map(textOf).join("")
+        : "";
+  const makeElement = (id = "", tag = "div") => {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, { fn: () => void; once?: boolean }[]>();
+    const classes = new Set<string>();
+    const node: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      title: "",
+      type: "",
+      name: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      open: false,
+      isConnected: true,
+      dataset: {} as Record<string, string>,
+      children: [] as any[],
+      parentElement: { hidden: false },
+      parentNode: null as any,
+      classList: {
+        add: (...names: string[]) => {
+          for (const n of names) classes.add(n);
+          node.className = [...classes].join(" ");
+        },
+        remove: (...names: string[]) => {
+          for (const n of names) classes.delete(n);
+          node.className = [...classes].join(" ");
+        },
+        toggle: (n: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(n) : Boolean(force);
+          if (on) classes.add(n);
+          else classes.delete(n);
+          node.className = [...classes].join(" ");
+          return on;
+        },
+        contains: (n: string) => classes.has(n),
+      },
+      get firstElementChild() {
+        if (this.children[0]) return this.children[0];
+        if (!this._first) this._first = makeElement("", "span");
+        return this._first;
+      },
+      append(...nodes: any[]) {
+        for (const n of nodes) {
+          if (typeof n === "string") {
+            this.textContent += n;
+          } else if (n && typeof n === "object") {
+            n.parentNode = this;
+            n._parent = this;
+            this.children.push(n);
+          }
+        }
+      },
+      insertBefore(n: any, ref: any) {
+        if (n && typeof n === "object") {
+          n.parentNode = this;
+          n._parent = this;
+        }
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, n);
+        else this.children.push(n);
+        return n;
+      },
+      replaceChildren(...nodes: any[]) {
+        for (const c of this.children) {
+          if (c && typeof c === "object") {
+            c.parentNode = null;
+            c._parent = null;
+          }
+        }
+        this.children = [];
+        this.textContent = "";
+        this.append(...nodes);
+      },
+      replaceWith(replacement: any) {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const idx = parent.children.indexOf(this);
+        if (idx >= 0) {
+          this.parentNode = null;
+          this._parent = null;
+          if (replacement && typeof replacement === "object") {
+            replacement.parentNode = parent;
+            replacement._parent = parent;
+          }
+          parent.children.splice(idx, 1, replacement);
+        }
+      },
+      remove() {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const idx = parent.children.indexOf(this);
+        if (idx >= 0) parent.children.splice(idx, 1);
+        this.parentNode = null;
+        this._parent = null;
+      },
+      contains(target: any) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur._parent ?? null;
+        }
+        return false;
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        attrs.delete(k);
+      },
+      addEventListener(event: string, fn: () => void, opts?: { once?: boolean }) {
+        const list = listeners.get(event) ?? [];
+        list.push({ fn, once: opts?.once });
+        listeners.set(event, list);
+      },
+      dispatchEvent(event: string) {
+        const list = listeners.get(event) ?? [];
+        listeners.set(
+          event,
+          list.filter((entry) => !entry.once),
+        );
+        for (const entry of list) entry.fn();
+      },
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        if (!this.open) return;
+        this.open = false;
+        this.dispatchEvent("close");
+      },
+      focus() {},
+      closest() {
+        return null;
+      },
+      querySelector(sel: string) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel: string) {
+        const all = walk(this);
+        if (
+          sel === 'button[type="submit"]' ||
+          sel === 'button[type="submit"], button:not([type])'
+        ) {
+          return all.filter((n) => n.tagName === "BUTTON" && (!n.type || n.type === "submit"));
+        }
+        if (sel === 'input[name="csrf"]') {
+          return all.filter((n) => n.tagName === "INPUT" && n.name === "csrf");
+        }
+        if (sel === "dialog[open]") {
+          return all.filter((n) => n.tagName === "DIALOG" && n.open);
+        }
+        if (sel === "form") {
+          return all.filter((n) => n.tagName === "FORM");
+        }
+        if (sel.startsWith("#")) {
+          const targetId = sel.slice(1);
+          return all.filter((n) => n.id === targetId);
+        }
+        if (sel.startsWith(".")) {
+          const cls = sel.slice(1);
+          return all.filter((n) => String(n.className).split(/\s+/).includes(cls));
+        }
+        return [];
+      },
+    };
+    return node;
+  };
+
+  const elements = new Map<string, any>();
+  const getEl = (id: string) => {
+    if (!elements.has(id)) {
+      const tag = id === "detail" || id === "modal" || id === "help" ? "dialog" : "div";
+      elements.set(id, makeElement(id, tag));
+    }
+    return elements.get(id);
+  };
+
+  const modalDialog = getEl("modal");
+  const modalForm = makeElement("", "form");
+  modalForm.setAttribute("action", "/dashboard/release");
+
+  // Browser-faithful HTMLSelectElement mock for #target.
+  const modalTarget = getEl("target");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  let selectedTarget = "";
+  Object.defineProperty(modalTarget, "options", {
+    get() {
+      return this.children;
+    },
+  });
+  Object.defineProperty(modalTarget, "value", {
+    get() {
+      return selectedTarget;
+    },
+    set(next: string) {
+      const match = this.children.find((opt: any) => opt?.value === next);
+      selectedTarget = match ? next : "";
+    },
+  });
+  const baseReplaceChildren = modalTarget.replaceChildren.bind(modalTarget);
+  modalTarget.replaceChildren = (...nodes: any[]) => {
+    baseReplaceChildren(...nodes);
+    selectedTarget = modalTarget.children[0]?.value ?? "";
+  };
+
+  const modalConfirm = getEl("confirmRepo");
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  const modalCsrf = makeElement("", "input");
+  modalCsrf.name = "csrf";
+  modalCsrf.value = initialData.csrf;
+  const modalWarning = getEl("warning");
+  const modalCancel = getEl("cancel");
+  modalCancel.tagName = "BUTTON";
+  modalCancel.type = "button";
+  modalCancel.textContent = "Cancelar";
+  const modalSubmit = getEl("submit");
+  modalSubmit.tagName = "BUTTON";
+  modalSubmit.type = "submit";
+  modalSubmit.textContent = "Encolar release";
+  const modalActions = makeElement("", "div");
+  modalActions.className = "dialog-actions flex";
+  modalActions.append(modalCancel, modalSubmit);
+  modalForm.append(modalTarget, modalConfirm, modalCsrf, modalWarning, modalActions);
+  modalDialog.append(modalForm);
+
+  const noticeEl = getEl("notice");
+  noticeEl.hidden = true;
+  const dismissBtn = makeElement("", "button");
+  dismissBtn.className = "dismiss";
+  noticeEl.append(dismissBtn);
+
+  const doc: any = {
+    hidden: false,
+    activeElement: null,
+    getElementById: (id: string) => getEl(id),
+    createElement: (tag: string) => makeElement("", tag),
+    createElementNS: (_ns: string, tag: string) => makeElement("", tag),
+    addEventListener() {},
+    querySelector: (sel: string) => {
+      if (sel === "dialog[open]") {
+        return modalDialog.open ? modalDialog : null;
+      }
+      return null;
+    },
+    querySelectorAll: (sel: string) => {
+      if (sel === "dialog") return [modalDialog];
+      if (sel === 'input[name="csrf"]') return [modalCsrf];
+      return [];
+    },
+  };
+
+  class FakeOption {
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  class FakeFormData {
+    private entries: [string, string][];
+    constructor(form: any) {
+      const out: [string, string][] = [];
+      for (const n of walk(form)) {
+        if ((n.tagName === "INPUT" || n.tagName === "SELECT") && n.name && !n.disabled) {
+          out.push([n.name, String(n.value ?? "")]);
+        }
+      }
+      this.entries = out;
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  const locationObj = {
+    hash: "#releases",
+    search: "",
+    replace() {},
+    reload() {},
+  };
+
+  const panelSource = uiText("panel.js");
+  const loopPanelStub = {
+    invalidate() {},
+    display() {},
+    sync: async () => {},
+  };
+  const run = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "FormData",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "createLoopPanel",
+    "createSelector",
+    "createProcessingDialog",
+    "createResolutionDialog",
+    "createConflictsDialog",
+    "createUnblockDialog",
+    "buildBatchMap",
+    panelSource + "\nreturn { submitMutation, openReleaseModal };",
+  );
+
+  const env = run(
+    structuredClone(initialData),
+    doc,
+    { onhashchange: null, scrollTo() {}, addEventListener() {} },
+    locationObj,
+    { replaceState() {} },
+    fetchImpl,
+    FakeFormData,
+    FakeOption,
+    { escape: (v: string) => v },
+    () => 1,
+    () => {},
+    () => 1,
+    () => {},
+    () => loopPanelStub,
+    () => ({}),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({}),
+  );
+
+  return {
+    env,
+    getEl,
+    walk,
+    textOf,
+    modalDialog,
+    modalForm,
+    modalTarget,
+    modalConfirm,
+    modalWarning,
+    modalCancel,
+    modalSubmit,
+  };
+}
+
+test("manual release 409 with fresh snapshot keeps #target enabled, guards empty #warning, and recovers on project change", async () => {
+  const initial = sampleSnapshot({
+    repos: [repo, "asaichi-coffee", "spoty-stats"],
+    publish: [repo, "asaichi-coffee", "spoty-stats"],
+    stopped: [],
+  });
+  const freshAfterPause = sampleSnapshot({
+    repos: [repo, "asaichi-coffee", "spoty-stats"],
+    publish: [repo, "asaichi-coffee", "spoty-stats"],
+    stopped: [repo],
+    csrf: initial.csrf,
+  });
+
+  const h = createReleaseModal409Harness(initial, async () =>
+    Response.json(
+      {
+        result: "blocked",
+        error: "El proyecto está en pausa. Reanudalo para crear una release.",
+        snapshot: freshAfterPause,
+      },
+      { status: 409 },
+    ),
+  );
+
+  h.getEl("new").onclick();
+  expect(h.modalDialog.open).toBeTrue();
+  expect(h.modalTarget.value).toBe(repo);
+  expect(h.modalWarning.textContent).toBe("Publicar en producción · " + repo);
+  expect(h.modalSubmit.disabled).toBeFalse();
+
+  await h.env.submitMutation(h.modalForm, h.modalSubmit, "release");
+
+  const modalAlert = h.walk(h.modalForm).find((n) => n.getAttribute?.("role") === "alert");
+  expect(h.textOf(modalAlert)).toContain("El proyecto está en pausa");
+  expect(h.modalTarget.disabled).toBeFalse();
+  expect(h.modalTarget.value).toBe("");
+  expect(h.modalConfirm.value).toBe("");
+  expect(h.modalWarning.textContent).toBe("Elegí un proyecto habilitado para crear una release.");
+  expect(h.modalWarning.textContent).not.toContain("Publicar en producción · ");
+  expect(h.modalSubmit.hidden).toBeTrue();
+  expect(h.modalSubmit.disabled).toBeTrue();
+
+  // Picking another publishable project restores idle state and re-enables submit.
+  h.modalTarget.value = "asaichi-coffee";
+  h.modalTarget.onchange();
+  expect(h.modalTarget.disabled).toBeFalse();
+  expect(h.modalConfirm.value).toBe("asaichi-coffee");
+  expect(h.modalWarning.textContent).toBe("Publicar en producción · asaichi-coffee");
+  expect(h.modalSubmit.hidden).toBeFalse();
+  expect(h.modalSubmit.disabled).toBeFalse();
+  expect(h.textOf(modalAlert)).toBe("");
+  expect(h.modalCancel.textContent).toBe("Cancelar");
+});
+
+test("manual release 409 without snapshot or with zero publishable projects keeps #target disabled", async () => {
+  const initial = sampleSnapshot({
+    repos: [repo, "asaichi-coffee"],
+    publish: [repo, "asaichi-coffee"],
+    stopped: [],
+  });
+
+  // 1. HTTP 409 without a fresh snapshot keeps #target disabled.
+  const noSnap = createReleaseModal409Harness(initial, async () =>
+    Response.json(
+      {
+        result: "blocked",
+        error: "El proyecto está en pausa. Reanudalo para crear una release.",
+      },
+      { status: 409 },
+    ),
+  );
+  noSnap.getEl("new").onclick();
+  await noSnap.env.submitMutation(noSnap.modalForm, noSnap.modalSubmit, "release");
+  expect(noSnap.modalTarget.disabled).toBeTrue();
+  expect(noSnap.modalSubmit.hidden).toBeTrue();
+  expect(noSnap.modalSubmit.disabled).toBeTrue();
+
+  // 2. HTTP 409 with a fresh snapshot where all projects are paused keeps #target disabled.
+  const allPaused = sampleSnapshot({
+    repos: [repo, "asaichi-coffee"],
+    publish: [repo, "asaichi-coffee"],
+    stopped: [repo, "asaichi-coffee"],
+    csrf: initial.csrf,
+  });
+  const zeroPublishable = createReleaseModal409Harness(initial, async () =>
+    Response.json(
+      {
+        result: "blocked",
+        error: "El proyecto está en pausa. Reanudalo para crear una release.",
+        snapshot: allPaused,
+      },
+      { status: 409 },
+    ),
+  );
+  zeroPublishable.getEl("new").onclick();
+  await zeroPublishable.env.submitMutation(
+    zeroPublishable.modalForm,
+    zeroPublishable.modalSubmit,
+    "release",
+  );
+  expect(zeroPublishable.modalTarget.disabled).toBeTrue();
+  expect(zeroPublishable.modalTarget.value).toBe("");
+  expect(zeroPublishable.modalConfirm.value).toBe("");
+  expect(zeroPublishable.modalWarning.textContent).toBe(
+    "No hay proyectos habilitados para crear una release.",
+  );
+  expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
+  expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
 });
