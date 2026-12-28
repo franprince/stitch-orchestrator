@@ -15,7 +15,7 @@ import {
   StitchLoops,
   WrongProject,
 } from "./loop-api";
-import type { LoopAutomation } from "./loop-automation";
+import { type LoopAutomation, LoopDecisions } from "./loop-automation";
 import { LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
@@ -5342,5 +5342,158 @@ test("Loops.verifyEach and Loops.verifyParallel select the 429 error with the lo
     }
     expect(caughtParallel).toBe(expected);
     expect(stitchBackoffUntil(parallelExample.db, now)).toBeGreaterThanOrEqual(now + 120_000);
+  }
+});
+
+test("EXPLAIN QUERY PLAN uses time-window indexes for retryCooldownStmt and claudeLimit cap", () => {
+  const { db } = new Queue();
+  new LoopDecisions(db, { repos: [repo] });
+
+  const retryPlan = db
+    .query<{ detail: string }, [number]>(`
+      EXPLAIN QUERY PLAN
+      SELECT COUNT(*) AS count, MIN(created) AS earliest
+      FROM loop_decisions
+      WHERE (key LIKE 'strong:%' OR result LIKE '%http_429%') AND result IS NOT NULL AND created > ?`)
+    .all(Date.now() - 5 * 60_000)
+    .map((r) => r.detail)
+    .join(" | ");
+  expect(retryPlan).toContain("SEARCH loop_decisions USING INDEX idx_loop_decisions_created");
+  expect(retryPlan).not.toContain("SCAN loop_decisions");
+
+  const claudeLimitPlan = db
+    .query<{ detail: string }, [string, number]>(`
+      EXPLAIN QUERY PLAN
+      SELECT count(*) n
+      FROM loop_effects
+      WHERE repo=? AND created>?
+        AND kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','routine-dependency')
+        AND state IN ('sent','unknown') AND json_extract(result,'$.provider') IS NOT 'codex'`)
+    .all(repo, Date.now() - 5 * 3600_000)
+    .map((r) => r.detail)
+    .join(" | ");
+  expect(claudeLimitPlan).toContain(
+    "SEARCH loop_effects USING INDEX idx_loop_effects_repo_kind_created",
+  );
+  expect(claudeLimitPlan).not.toContain("SCAN loop_effects");
+});
+
+test("retryCooldownKey and routineDelay preserve results on populated and re-initialized databases", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-loop-indexes-"));
+  const dbPath = join(dir, "loop.sqlite");
+  const now = 1_750_000_000_000;
+  const hour = 3600_000;
+  const policy = {
+    claudeLimit: 2,
+    ci: "auto" as const,
+    selection: "claude" as const,
+    opinion: "claude" as const,
+    reviewer: "claude" as const,
+  };
+  const automation: LoopAutomation = { repos: [repo] };
+
+  try {
+    // Simulate an existing pre-index database before the new indexes exist.
+    const legacyDb = new Database(dbPath);
+    legacyDb.run(`
+      CREATE TABLE loop_decisions (
+        key TEXT PRIMARY KEY, repo TEXT NOT NULL, created INTEGER NOT NULL, evidence TEXT NOT NULL, result TEXT
+      );
+      CREATE TABLE loop_effects (
+        id TEXT PRIMARY KEY, repo TEXT NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL,
+        created INTEGER NOT NULL, attempts INTEGER NOT NULL, state TEXT NOT NULL, result TEXT
+      );
+      CREATE INDEX loop_effects_subject ON loop_effects(repo,kind,subject,created);
+      CREATE INDEX loop_effects_kind_created ON loop_effects(kind,created);
+    `);
+
+    const decisionRows: [string, string, number, string, string | null][] = [
+      ["strong:old", repo, now - 6 * 60_000, "e", '{"action":"WAIT"}'],
+      ["strong:null-result", repo, now - 60_000, "e", null],
+      ["normal:ok", repo, now - 60_000, "e", '{"action":"WAIT"}'],
+      ["strong:recent-1", repo, now - 4 * 60_000, "e", '{"action":"WAIT"}'],
+      ["normal:recent-429", repo, now - 2 * 60_000, "e", '{"error":"http_429"}'],
+    ];
+    for (const row of decisionRows) {
+      legacyDb.run("INSERT INTO loop_decisions VALUES(?,?,?,?,?)", row);
+    }
+
+    const effectRows: [string, string, string, string, number, number, string, string | null][] = [
+      // Outside the 5-hour window: must not count toward claudeLimit.
+      ["old-1", repo, "routine-review", `${repo}/1`, now - 5 * hour - 1, 1, "sent", '{"id":"o1"}'],
+      // Different repo inside the 5-hour window: must not count toward repo's claudeLimit.
+      ["other-repo", "other-app", "routine-review", "other-app/1", now - 1000, 1, "sent", "{}"],
+      // Codex provider inside the 5-hour window: must not count toward claudeLimit.
+      [
+        "codex-1",
+        repo,
+        "routine-review",
+        `${repo}/2`,
+        now - 1000,
+        1,
+        "sent",
+        '{"provider":"codex"}',
+      ],
+      // Retry/refused states: must not count toward claudeLimit.
+      ["retry-1", repo, "routine-selection", "s1", now - 1000, 1, "retry", "{}"],
+      ["refused-1", repo, "routine-opinion", "o1", now - 1000, 1, "refused", "{}"],
+      // Two valid Claude claims within the 5-hour window (one sent, one unknown).
+      ["claim-1", repo, "routine-review", `${repo}/3`, now - 4 * hour, 1, "sent", '{"id":"c1"}'],
+      ["claim-2", repo, "routine-selection", "s2", now - 1000, 1, "unknown", null],
+    ];
+    for (const row of effectRows) {
+      legacyDb.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", row);
+    }
+    legacyDb.close();
+
+    // First initialization on the existing database builds both indexes and returns exact outputs.
+    const db1 = new Database(dbPath);
+    const decisions1 = new LoopDecisions(db1, automation);
+    const effects1 = new LoopEffects(db1);
+    const indexes = new Set(
+      db1
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='index'")
+        .all()
+        .map((r) => r.name),
+    );
+    expect(indexes.has("idx_loop_decisions_created")).toBeTrue();
+    expect(indexes.has("idx_loop_effects_repo_kind_created")).toBeTrue();
+    expect(indexes.has("loop_effects_subject")).toBeTrue();
+    expect(indexes.has("loop_effects_kind_created")).toBeTrue();
+
+    const expectedCooldown = `2:${now - 4 * 60_000}`;
+    expect(decisions1.retryCooldownKey(now)).toBe(expectedCooldown);
+    expect(decisions1.retryCooldownKey(now + 10 * 60_000)).toBe("0");
+
+    const capped1 = effects1.routineDelay(repo, "next-subject", now, true, undefined, policy);
+    expect(capped1).toEqual({
+      limited: false,
+      note: "Se alcanzó el límite local de rutinas de Claude de este proyecto en 5 h.",
+    });
+    const uncapped1 = effects1.routineDelay(repo, "next-subject", now, true, undefined, {
+      ...policy,
+      claudeLimit: 3,
+    });
+    expect(uncapped1).toBeUndefined();
+    db1.close();
+
+    // Re-initializing an already-indexed database stays idempotent and returns identical outputs.
+    const db2 = new Database(dbPath);
+    const decisions2 = new LoopDecisions(db2, automation);
+    const effects2 = new LoopEffects(db2);
+    expect(decisions2.retryCooldownKey(now)).toBe(expectedCooldown);
+    expect(decisions2.retryCooldownKey(now + 10 * 60_000)).toBe("0");
+    expect(effects2.routineDelay(repo, "next-subject", now, true, undefined, policy)).toEqual(
+      capped1,
+    );
+    expect(
+      effects2.routineDelay(repo, "next-subject", now, true, undefined, {
+        ...policy,
+        claudeLimit: 3,
+      }),
+    ).toBeUndefined();
+    db2.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
