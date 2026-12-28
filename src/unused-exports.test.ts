@@ -5,9 +5,6 @@ import ts from "typescript";
 
 const repoRoot = resolve(import.meta.dir, "..");
 
-// Exported return type of exported `dashboardRelease(x: Release): DashboardRelease`.
-const allowedUnusedExports = new Set(["src/dashboard.ts:DashboardRelease"]);
-
 function toPosix(filePath: string) {
   return filePath.split(sep).join(posix.sep);
 }
@@ -103,10 +100,7 @@ function leftmostIdentifier(name: ts.EntityName): string {
   return current.text;
 }
 
-function findUnusedExports(
-  files: ReadonlyMap<string, string>,
-  allowlist: ReadonlySet<string> = new Set(),
-): string[] {
+function findUnusedExports(files: ReadonlyMap<string, string>): string[] {
   const knownFiles = new Set(files.keys());
   const exportsByFile = new Map<string, Set<string>>();
   const usedByFile = new Map<string, Set<string>>();
@@ -199,7 +193,7 @@ function findUnusedExports(
     if (used?.has("*")) continue;
     for (const name of names) {
       const entry = `${file}:${name}`;
-      if (!used?.has(name) && !allowlist.has(entry)) unused.push(entry);
+      if (!used?.has(name)) unused.push(entry);
     }
   }
   return unused.sort();
@@ -221,6 +215,7 @@ const removedInternalExports: readonly string[] = [
   "src/concurrency.ts:OrderedOutcome",
   "src/config.ts:LEGACY_REPO_ALIASES",
   "src/dashboard.ts:DashboardOptions",
+  "src/dashboard.ts:DashboardRelease",
   "src/equivalence.ts:blobLimit",
   "src/lifecycle.ts:PeriodicTaskHandle",
   "src/lifecycle.ts:PeriodicTaskOptions",
@@ -311,18 +306,15 @@ function restoreExportsInMemory(
 }
 
 test("production modules under src/ have no unused exports", () => {
-  const unused = findUnusedExports(loadRepositoryTsFiles(), allowedUnusedExports);
-  expect(unused).toEqual([]);
+  expect(findUnusedExports(loadRepositoryTsFiles())).toEqual([]);
 });
 
-test("restoring the 23 removed internal exports in memory is caught by findUnusedExports", () => {
+test("restoring the 24 removed internal exports in memory is caught by findUnusedExports", () => {
   const cleanFiles = loadRepositoryTsFiles();
-  expect(findUnusedExports(cleanFiles, allowedUnusedExports)).toEqual([]);
+  expect(findUnusedExports(cleanFiles)).toEqual([]);
 
   const restoredFiles = restoreExportsInMemory(cleanFiles, removedInternalExports);
-  expect(findUnusedExports(restoredFiles, allowedUnusedExports)).toEqual(
-    [...removedInternalExports].sort(),
-  );
+  expect(findUnusedExports(restoredFiles)).toEqual([...removedInternalExports].sort());
 });
 
 test("findUnusedExports detects unused type, interface, and constant exports", () => {
