@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { Metrics } from "./metrics";
+import { Metrics, summarize } from "./metrics";
 import type { Repo } from "./queue";
 
 const repo: Repo = "nihongo-renshuu";
@@ -365,7 +365,7 @@ test("incremental sync refreshes older open PRs when conflict status changes wit
   db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
 
   const tracker = trackDbWrites(db);
-  const calls: { openOnly: boolean; first: number; after: string | null }[] = [];
+  const calls: { openOnly: boolean; first: number; after: string | null; query: string }[] = [];
 
   await metrics.sync(repo, (async (_url: any, init: any) => {
     const body = JSON.parse(init.body);
@@ -374,6 +374,7 @@ test("incremental sync refreshes older open PRs when conflict status changes wit
       openOnly,
       first: body.variables.first,
       after: body.variables.after,
+      query: body.query,
     });
     if (!openOnly) {
       // Page 1 hits a stale node before reaching the older open PRs
@@ -403,10 +404,15 @@ test("incremental sync refreshes older open PRs when conflict status changes wit
     );
   }) as unknown as typeof fetch);
 
-  expect(calls).toEqual([
+  expect(calls.map(({ openOnly, first, after }) => ({ openOnly, first, after }))).toEqual([
     { openOnly: false, first: 10, after: null },
-    { openOnly: true, first: 50, after: null },
+    { openOnly: true, first: 100, after: null },
   ]);
+  expect(calls[1].query).toContain("query OpenPRConflicts");
+  expect(calls[1].query).not.toContain("files(");
+  expect(calls[1].query).not.toContain("reviews(");
+  expect(calls[1].query).not.toContain("comments(");
+  expect(calls[1].query).not.toContain("labels(");
   // Only #41 changed conflict status; #42 was skipped
   expect(tracker.metricsWrites).toBe(1);
   expect(tracker.fetchedWrites).toBe(1);
@@ -1103,4 +1109,486 @@ test("loopPRStates and loopPRRows batch queries in chunks of 500 per repo with z
     JSON.parse = origParse;
     spy.restore();
   }
+});
+
+test("steady-state poll with 40 idle open PRs issues 2 GraphQL requests, 0 moreFiles, and 0 SQLite writes", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+  const makeFiles = (prefix: string, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      path: `src/${prefix}-${i}.ts`,
+      changeType: "MODIFIED",
+    }));
+
+  const fullPRs = Array.from({ length: 40 }, (_, i) => {
+    const num = i + 1;
+    const large = num <= 4;
+    const totalCount = large ? 150 : 2;
+    return makePR(num, {
+      updatedAt: olderUpdated,
+      headRefOid: `head-${num}`,
+      baseRefName: num % 5 === 0 ? "main" : "develop",
+      baseRefOid: num % 5 === 0 ? "base-main" : "base-develop",
+      files: large
+        ? {
+            totalCount,
+            pageInfo: { hasNextPage: true, endCursor: `c1-${num}` },
+            nodes: makeFiles(`pr${num}-p1`, 100),
+          }
+        : {
+            totalCount,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: makeFiles(`pr${num}`, 2),
+          },
+    });
+  });
+
+  // Initial backfill populates all 40 open PRs including moreFiles for PRs 1..4.
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query Files")) {
+      const num: number = body.variables.num;
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              headRefOid: `head-${num}`,
+              baseRefOid: num % 5 === 0 ? "base-main" : "base-develop",
+              files: {
+                totalCount: 150,
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: makeFiles(`pr${num}-p2`, 50),
+              },
+            },
+          },
+        },
+      });
+    }
+    return pageResponse(fullPRs, false, null);
+  }) as unknown as typeof fetch);
+
+  expect(metrics.rows()).toHaveLength(40);
+  expect(metrics.pullRows(repo, 1)[0].baseSha).toBe("base-develop");
+  expect(metrics.pullRows(repo, 1)[0].preliminary?.files).toBe(150);
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+
+  const tracker = trackDbWrites(db);
+  const queries: string[] = [];
+  let moreFilesCalls = 0;
+
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    queries.push(body.query);
+    if (body.query.includes("query Files")) moreFilesCalls++;
+    if (body.query.includes("query OpenPRConflicts")) {
+      expect(body.variables.first).toBe(100);
+      return pageResponse(
+        fullPRs.map((p) => ({
+          number: p.number,
+          state: p.state,
+          updatedAt: p.updatedAt,
+          headRefName: p.headRefName,
+          headRefOid: p.headRefOid,
+          baseRefName: p.baseRefName,
+          baseRefOid: p.baseRefOid,
+          isCrossRepository: p.isCrossRepository,
+          mergeable: p.mergeable,
+        })),
+        false,
+        null,
+      );
+    }
+    return pageResponse(
+      [
+        makePR(999, {
+          state: "MERGED",
+          updatedAt: new Date(baseTime - 600_000).toISOString(),
+        }),
+      ],
+      true,
+      "cursor-stale",
+    );
+  }) as unknown as typeof fetch);
+
+  expect(queries).toHaveLength(2);
+  expect(queries[0]).toContain("query PRs");
+  expect(queries[1]).toContain("query OpenPRConflicts");
+  expect(queries[1]).not.toContain("files(");
+  expect(queries[1]).not.toContain("reviews(");
+  expect(queries[1]).not.toContain("comments(");
+  expect(queries[1]).not.toContain("labels(");
+  expect(moreFilesCalls).toBe(0);
+  expect(tracker.metricsWrites).toBe(0);
+  expect(tracker.fetchedWrites).toBe(1);
+});
+
+test("lightweight conflict patches produce byte-identical Row JSON to summarize across standard, complex, and backend PRs on any base branch", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+
+  const standardPR = makePR(11, {
+    updatedAt: olderUpdated,
+    headRefOid: "head-11",
+    baseRefName: "release/v2",
+    baseRefOid: "base-rel",
+    mergeable: "MERGEABLE",
+    additions: 10,
+    deletions: 2,
+    files: { totalCount: 1, nodes: [{ path: "src/app.ts", changeType: "MODIFIED" }] },
+  });
+  const largeComplexPR = makePR(12, {
+    updatedAt: olderUpdated,
+    headRefOid: "head-12",
+    baseRefName: "develop",
+    baseRefOid: "base-dev",
+    mergeable: "MERGEABLE",
+    additions: 500,
+    deletions: 10,
+    files: { totalCount: 1, nodes: [{ path: "src/view.ts", changeType: "MODIFIED" }] },
+  });
+  const backendLargePR = makePR(13, {
+    updatedAt: olderUpdated,
+    headRefOid: "head-13",
+    baseRefName: "main",
+    baseRefOid: "base-main",
+    mergeable: "MERGEABLE",
+    additions: 500,
+    deletions: 10,
+    files: { totalCount: 1, nodes: [{ path: "src/server/api.ts", changeType: "MODIFIED" }] },
+  });
+
+  await metrics.sync(repo, (async () =>
+    pageResponse(
+      [standardPR, largeComplexPR, backendLargePR],
+      false,
+      null,
+    )) as unknown as typeof fetch);
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+
+  // Flip all three to CONFLICTING via lightweight scan only.
+  const runLightweight = async (mergeable: string) => {
+    const ops: string[] = [];
+    await metrics.sync(repo, (async (_url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      ops.push(body.query.split("{")[0].trim());
+      if (body.query.includes("query OpenPRConflicts")) {
+        return pageResponse(
+          [standardPR, largeComplexPR, backendLargePR].map((p) => ({
+            number: p.number,
+            state: p.state,
+            updatedAt: p.updatedAt,
+            headRefName: p.headRefName,
+            headRefOid: p.headRefOid,
+            baseRefName: p.baseRefName,
+            baseRefOid: p.baseRefOid,
+            isCrossRepository: false,
+            mergeable,
+          })),
+          false,
+          null,
+        );
+      }
+      return pageResponse(
+        [makePR(900, { state: "CLOSED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+        true,
+        "c-stale",
+      );
+    }) as unknown as typeof fetch);
+    return ops;
+  };
+
+  const opsConflicting = await runLightweight("CONFLICTING");
+  expect(opsConflicting).toHaveLength(2);
+  expect(opsConflicting[1]).toContain("OpenPRConflicts");
+
+  for (const pr of [standardPR, largeComplexPR, backendLargePR]) {
+    const stored = db
+      .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
+      .get(repo, pr.number)?.data;
+    const expected = JSON.stringify(summarize({ ...pr, mergeable: "CONFLICTING" }, repo));
+    expect(stored).toBe(expected);
+  }
+  expect(metrics.pullRows(repo, 11)[0].preliminary?.level).toBe("complex");
+  expect(metrics.pullRows(repo, 13)[0].preliminary?.reasons).toEqual([
+    "backend",
+    "conflict",
+    "large-diff",
+  ]);
+  expect(metrics.pullRows(repo, 13)[0].preliminary?.level).toBe("backend");
+
+  // Flip all three back to MERGEABLE via lightweight scan only.
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  const opsResolved = await runLightweight("MERGEABLE");
+  expect(opsResolved).toHaveLength(2);
+
+  for (const pr of [standardPR, largeComplexPR, backendLargePR]) {
+    const stored = db
+      .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
+      .get(repo, pr.number)?.data;
+    const expected = JSON.stringify(summarize({ ...pr, mergeable: "MERGEABLE" }, repo));
+    expect(stored).toBe(expected);
+  }
+  expect(metrics.pullRows(repo, 11)[0].preliminary?.level).toBe("standard");
+  expect(metrics.pullRows(repo, 13)[0].preliminary?.reasons).toEqual(["backend", "large-diff"]);
+});
+
+test("lightweight scan fetches full metadata only for drifted PRs and falls back to bulk query(true) when many PRs drift", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+
+  const initialPRs = [1, 2, 3, 4, 5, 6].map((num) =>
+    makePR(num, {
+      updatedAt: olderUpdated,
+      headRefOid: `head-${num}`,
+      baseRefName: "develop",
+      baseRefOid: "base-v1",
+      mergeable: "MERGEABLE",
+    }),
+  );
+  await metrics.sync(repo, (async () =>
+    pageResponse(initialPRs, false, null)) as unknown as typeof fetch);
+
+  // Case 1: 2 PRs drifted (#2 changed headRefOid, #3 changed updatedAt) -> singlePRQuery only for #2 and #3.
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  const singleFetched: number[] = [];
+  let bulkCalls = 0;
+
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query OpenPRConflicts")) {
+      return pageResponse(
+        initialPRs.map((p) => ({
+          number: p.number,
+          state: p.state,
+          updatedAt: p.number === 3 ? new Date(baseTime - 1_800_000).toISOString() : p.updatedAt,
+          headRefName: p.headRefName,
+          headRefOid: p.number === 2 ? "head-2-new" : p.headRefOid,
+          baseRefName: p.baseRefName,
+          baseRefOid: p.baseRefOid,
+          isCrossRepository: false,
+          mergeable: p.number === 1 ? "CONFLICTING" : "MERGEABLE",
+        })),
+        false,
+        null,
+      );
+    }
+    if (body.query.includes("query PR(")) {
+      const num: number = body.variables.num;
+      singleFetched.push(num);
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: makePR(num, {
+              updatedAt: num === 3 ? new Date(baseTime - 1_800_000).toISOString() : olderUpdated,
+              headRefOid: num === 2 ? "head-2-new" : `head-${num}`,
+              baseRefName: "develop",
+              baseRefOid: "base-v1",
+              reviewDecision: num === 3 ? "APPROVED" : null,
+            }),
+          },
+        },
+      });
+    }
+    if (body.query.includes("states:[OPEN]")) bulkCalls++;
+    return pageResponse(
+      [makePR(900, { state: "MERGED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+      true,
+      "c-stale",
+    );
+  }) as unknown as typeof fetch);
+
+  expect(singleFetched.sort((a, b) => a - b)).toEqual([2, 3]);
+  expect(bulkCalls).toBe(0);
+  expect(metrics.pullRows(repo, 1)[0].conflict).toBeTrue();
+  expect(metrics.pullRows(repo, 2)[0].sha).toBe("head-2-new");
+  expect(metrics.pullRows(repo, 2)[0].modified).toBeTrue();
+  expect(metrics.pullRows(repo, 3)[0].reviewDecision).toBe("APPROVED");
+
+  // Case 2: All 6 PRs drifted (baseRefOid moved from base-v1 to base-v2) -> falls back to bulk query(true).
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  singleFetched.length = 0;
+  bulkCalls = 0;
+
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query OpenPRConflicts")) {
+      return pageResponse(
+        initialPRs.map((p) => ({
+          number: p.number,
+          state: p.state,
+          updatedAt: p.updatedAt,
+          headRefName: p.headRefName,
+          headRefOid: p.number === 2 ? "head-2-new" : p.headRefOid,
+          baseRefName: p.baseRefName,
+          baseRefOid: "base-v2",
+          isCrossRepository: false,
+          mergeable: "MERGEABLE",
+        })),
+        false,
+        null,
+      );
+    }
+    if (body.query.includes("query PR(")) {
+      singleFetched.push(body.variables.num);
+      return Response.json({ data: { repository: { pullRequest: null } } });
+    }
+    if (body.query.includes("states:[OPEN]")) {
+      bulkCalls++;
+      return pageResponse(
+        initialPRs.map((p) =>
+          makePR(p.number, {
+            updatedAt: p.updatedAt,
+            headRefOid: p.number === 2 ? "head-2-new" : p.headRefOid,
+            baseRefName: p.baseRefName,
+            baseRefOid: "base-v2",
+            mergeable: "MERGEABLE",
+          }),
+        ),
+        false,
+        null,
+      );
+    }
+    return pageResponse(
+      [makePR(900, { state: "MERGED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+      true,
+      "c-stale",
+    );
+  }) as unknown as typeof fetch);
+
+  expect(singleFetched).toEqual([]);
+  expect(bulkCalls).toBe(1);
+  expect(metrics.pullRows(repo, 1)[0].baseSha).toBe("base-v2");
+  expect(metrics.pullRows(repo, 6)[0].baseSha).toBe("base-v2");
+});
+
+test("moreFiles skips pagination and reuses cached scope/eligibility/preliminary when (headRefOid, baseRefOid) match, and re-paginates when revision or baseSha changes", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const page1Files = Array.from({ length: 100 }, (_, i) => ({
+    path: `src/file-${i}.ts`,
+    changeType: "MODIFIED",
+  }));
+  const page2Files = Array.from({ length: 25 }, (_, i) => ({
+    path: `src/file-${100 + i}.ts`,
+    changeType: "MODIFIED",
+  }));
+
+  const makeLargePR = (overrides: Parameters<typeof makePR>[1] = {}) =>
+    makePR(55, {
+      updatedAt: new Date(baseTime - 60_000).toISOString(),
+      headRefOid: "head-55-v1",
+      baseRefName: "develop",
+      baseRefOid: "base-55-v1",
+      additions: 200,
+      deletions: 50,
+      mergeable: "MERGEABLE",
+      files: {
+        totalCount: 125,
+        pageInfo: { hasNextPage: true, endCursor: "c1-55" },
+        nodes: [...page1Files],
+      },
+      ...overrides,
+    });
+
+  let moreFilesCalls = 0;
+  const runSync = async (pr: ReturnType<typeof makeLargePR>) => {
+    await metrics.sync(repo, (async (_url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      if (body.query.includes("query Files")) {
+        moreFilesCalls++;
+        return Response.json({
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: pr.headRefOid,
+                baseRefOid: pr.baseRefOid,
+                files: {
+                  totalCount: 125,
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [...page2Files],
+                },
+              },
+            },
+          },
+        });
+      }
+      return pageResponse([pr], false, null);
+    }) as unknown as typeof fetch);
+  };
+
+  // Initial sync fetches page 2 via moreFiles.
+  await runSync(makeLargePR());
+  expect(moreFilesCalls).toBe(1);
+  const initialRow = metrics.pullRows(repo, 55)[0];
+  expect(initialRow.baseSha).toBe("base-55-v1");
+  expect(initialRow.preliminary?.files).toBe(125);
+  expect(initialRow.scope?.status).toBe("ok");
+  expect(initialRow.eligibility?.status).toBe("eligible");
+
+  // Re-fetch in incremental window with same (headRefOid, baseRefOid) but new reviewDecision and conflict:
+  // must skip moreFiles and produce byte-identical Row JSON to full-files summarize().
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  moreFilesCalls = 0;
+  await runSync(
+    makeLargePR({
+      updatedAt: new Date(baseTime - 30_000).toISOString(),
+      reviewDecision: "APPROVED",
+      mergeable: "CONFLICTING",
+    }),
+  );
+  expect(moreFilesCalls).toBe(0);
+  const afterReuseRaw = db
+    .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
+    .get(repo, 55)?.data;
+  const expectedFull = JSON.stringify(
+    summarize(
+      makeLargePR({
+        updatedAt: new Date(baseTime - 30_000).toISOString(),
+        reviewDecision: "APPROVED",
+        mergeable: "CONFLICTING",
+        files: {
+          totalCount: 125,
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [...page1Files, ...page2Files],
+        },
+      }),
+      repo,
+      initialRow,
+    ),
+  );
+  expect(afterReuseRaw).toBe(expectedFull);
+
+  // Re-fetch with changed baseRefOid must run moreFiles again.
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  moreFilesCalls = 0;
+  await runSync(
+    makeLargePR({
+      updatedAt: new Date(baseTime - 20_000).toISOString(),
+      baseRefOid: "base-55-v2",
+      mergeable: "MERGEABLE",
+    }),
+  );
+  expect(moreFilesCalls).toBe(1);
+  expect(metrics.pullRows(repo, 55)[0].baseSha).toBe("base-55-v2");
+
+  // Legacy row missing baseSha must run moreFiles once to backfill baseSha.
+  const legacyRow = { ...metrics.pullRows(repo, 55)[0] };
+  delete legacyRow.baseSha;
+  db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [repo, 55, JSON.stringify(legacyRow)]);
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  moreFilesCalls = 0;
+  await runSync(
+    makeLargePR({
+      updatedAt: new Date(baseTime - 20_000).toISOString(),
+      baseRefOid: "base-55-v2",
+      mergeable: "MERGEABLE",
+    }),
+  );
+  expect(moreFilesCalls).toBe(1);
+  expect(metrics.pullRows(repo, 55)[0].baseSha).toBe("base-55-v2");
 });

@@ -13,18 +13,28 @@ import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
 import type { Batch } from "./worker";
 
 const filePage = "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
+const prFields = `number title state updatedAt headRefName headRefOid baseRefName baseRefOid reviewDecision isDraft isCrossRepository
+ additions deletions mergeable files(first:${filePageSize}){${filePage}}
+ commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
+ comments(last:10){nodes{author{__typename login} body}}
+ labels(first:30){nodes{name}}`;
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
+const openConflictsQuery = `query OpenPRConflicts($repo:String!,$first:Int!,$after:String){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
+ pullRequests(first:$first,after:$after,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){
+ pageInfo{hasNextPage endCursor}
+ nodes{number state updatedAt headRefName headRefOid baseRefName baseRefOid isCrossRepository mergeable}
+ }}}`;
+const singlePRQuery = `query PR($repo:String!,$num:Int!){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
+ pullRequest(number:$num){${prFields}}}}`;
 const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{number title state updatedAt headRefName headRefOid baseRefName baseRefOid reviewDecision isDraft isCrossRepository
- additions deletions mergeable files(first:${filePageSize}){${filePage}}
- commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
- comments(last:10){nodes{author{__typename login} body}}
- labels(first:30){nodes{name}}}
+ nodes{${prFields}}
  }}}`;
 export type Row = {
   repo: Repo;
@@ -32,6 +42,7 @@ export type Row = {
   title: string;
   sha: string;
   base: string;
+  baseSha?: string;
   updated: string;
   state: string;
   draft: boolean;
@@ -81,6 +92,29 @@ function preliminaryEligibility(p: any): EligibilityStatus | undefined {
   });
 }
 
+function reconcilePreliminaryConflict(
+  prev: Row["preliminary"],
+  conflict: boolean,
+): Row["preliminary"] {
+  if (!prev) return prev;
+  const withoutConflict = prev.reasons.filter((r) => r !== "conflict");
+  const reasons = conflict
+    ? [
+        ...withoutConflict.slice(0, withoutConflict[0] === "backend" ? 1 : 0),
+        "conflict",
+        ...withoutConflict.slice(withoutConflict[0] === "backend" ? 1 : 0),
+      ]
+    : withoutConflict;
+  const level = reasons.includes("backend") ? "backend" : reasons.length ? "complex" : "standard";
+  return {
+    level,
+    reasons,
+    lines: prev.lines,
+    files: prev.files,
+    thresholds: prev.thresholds,
+  };
+}
+
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
   const formal = p.reviews.nodes?.findLast(
     (review: any) =>
@@ -100,6 +134,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     title: p.title,
     sha: p.headRefOid,
     base: p.baseRefName,
+    baseSha: p.baseRefOid,
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
@@ -309,6 +344,8 @@ function primarySummary(batch: Batch, pr: number) {
 }
 const repoSyncConcurrency = 4;
 const moreFilesConcurrency = 4;
+const openConflictsPageSize = 100;
+const driftedSingleFetchLimit = 4;
 const loopPRChunkSize = 500;
 
 export class Metrics {
@@ -553,7 +590,8 @@ export class Metrics {
     const start = new Date().toISOString();
     let after: string | null = null;
     const pending = new Map<number, any>();
-    let openOnly = false;
+    const conflictPatches = new Map<number, { conflict: boolean; sha: string; baseSha?: string }>();
+    const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
       // Pausing is an overlay. Keep the last real attempt and its outcome.
@@ -591,6 +629,7 @@ export class Metrics {
       return json.data.repository;
     };
     try {
+      let checkOpenConflicts = false;
       for (;;) {
         if (pauseIfStopped()) return;
         const {
@@ -600,14 +639,14 @@ export class Metrics {
           nodes: any[];
           pageInfo: { hasNextPage: boolean; endCursor: string | null };
         } = (
-          await graphql(query(openOnly), {
-            first: openOnly ? 50 : first,
+          await graphql(query(false), {
+            first,
             after,
           })
         ).pullRequests;
         let stale = false;
         for (const p of nodes) {
-          if (!openOnly && cutoff !== null) {
+          if (cutoff !== null) {
             const updated = Date.parse(p.updatedAt);
             if (Number.isFinite(updated) && updated < cutoff) {
               stale = true;
@@ -617,33 +656,159 @@ export class Metrics {
           if (!p.isCrossRepository && p.headRefName.startsWith("stitch/")) pending.set(p.number, p);
         }
         after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-        if (!openOnly && stale) {
+        if (stale) {
           // A change to the base can introduce or resolve a conflict without
-          // touching the source PR's updatedAt. Refresh older open PRs too.
+          // touching the source PR's updatedAt. Check older open PRs via a
+          // lightweight scalar-only query instead of re-fetching full metadata.
           const open = this.db
             .query<{ num: number }, [Repo]>(
               "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
             )
             .all(repo);
-          if (open.every((r) => pending.has(r.num))) break;
-          openOnly = true;
-          after = null;
-          continue;
+          if (!open.every((r) => pending.has(r.num))) checkOpenConflicts = true;
+          break;
         }
         if (!after) break;
       }
-      // Fetch the tail only for open, in-scope PRs. Never combine metadata
-      // from different revisions, or treat a truncated list as reviewable.
+      if (checkOpenConflicts) {
+        const driftedNums = new Set<number>();
+        let openAfter: string | null = null;
+        for (;;) {
+          if (pauseIfStopped()) return;
+          const {
+            nodes,
+            pageInfo,
+          }: {
+            nodes: any[];
+            pageInfo: { hasNextPage: boolean; endCursor: string | null };
+          } = (
+            await graphql(openConflictsQuery, {
+              first: openConflictsPageSize,
+              after: openAfter,
+            })
+          ).pullRequests;
+          for (const p of nodes) {
+            if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) continue;
+            if (pending.has(p.number)) continue;
+            const existing = old.get(repo, p.number) as { data: string } | null;
+            const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
+            if (previous?.state === "MERGED") continue;
+            if (
+              previous &&
+              previous.state === "OPEN" &&
+              previous.sha === p.headRefOid &&
+              previous.baseSha === p.baseRefOid &&
+              previous.base === p.baseRefName &&
+              previous.updated === p.updatedAt
+            ) {
+              conflictPatches.set(p.number, {
+                conflict: p.mergeable === "CONFLICTING",
+                sha: p.headRefOid,
+                baseSha: p.baseRefOid,
+              });
+            } else {
+              driftedNums.add(p.number);
+            }
+          }
+          openAfter = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+          if (!openAfter) break;
+        }
+        let useBulkOpenFallback = driftedNums.size > driftedSingleFetchLimit;
+        if (driftedNums.size > 0 && !useBulkOpenFallback) {
+          let driftedError: unknown;
+          let hasDriftedError = false;
+          await mapWithConcurrency(
+            [...driftedNums],
+            moreFilesConcurrency,
+            async (num) => {
+              try {
+                if (hasDriftedError || useBulkOpenFallback || stopped(repo)) return;
+                const result = await graphql(singlePRQuery, { num });
+                if (hasDriftedError || useBulkOpenFallback || stopped(repo)) return;
+                if (!("pullRequest" in result)) {
+                  useBulkOpenFallback = true;
+                  return;
+                }
+                const full = result.pullRequest;
+                if (full && !full.isCrossRepository && full.headRefName.startsWith("stitch/")) {
+                  pending.set(full.number, full);
+                  conflictPatches.delete(full.number);
+                }
+              } catch (error) {
+                if (!hasDriftedError) {
+                  hasDriftedError = true;
+                  driftedError = error;
+                }
+              }
+            },
+            () => hasDriftedError || useBulkOpenFallback || stopped(repo),
+          );
+          if (hasDriftedError) throw driftedError;
+        }
+        if (useBulkOpenFallback) {
+          let bulkAfter: string | null = null;
+          for (;;) {
+            if (pauseIfStopped()) return;
+            const {
+              nodes,
+              pageInfo,
+            }: {
+              nodes: any[];
+              pageInfo: { hasNextPage: boolean; endCursor: string | null };
+            } = (
+              await graphql(query(true), {
+                first: 50,
+                after: bulkAfter,
+              })
+            ).pullRequests;
+            for (const p of nodes) {
+              if (
+                !p.isCrossRepository &&
+                p.headRefName.startsWith("stitch/") &&
+                !pending.has(p.number)
+              ) {
+                pending.set(p.number, p);
+                conflictPatches.delete(p.number);
+              }
+            }
+            bulkAfter = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+            if (!bulkAfter) break;
+          }
+        }
+      }
+      // Fetch the tail only for open, in-scope PRs whose revision changed or
+      // lacks a complete cached assessment. Never combine metadata from
+      // different revisions, or treat a truncated list as reviewable.
+      const reusedFiles = new Set<number>();
       const moreFilesPRs = [...pending.values()].filter((p) => {
         const files = p.files;
-        return (
-          p.state === "OPEN" &&
-          !!files &&
-          files.totalCount <= maxSourceFiles &&
-          !!files.pageInfo?.hasNextPage &&
-          !!files.pageInfo.endCursor &&
-          files.nodes.length < files.totalCount
-        );
+        if (
+          p.state !== "OPEN" ||
+          !files ||
+          files.totalCount > maxSourceFiles ||
+          !files.pageInfo?.hasNextPage ||
+          !files.pageInfo.endCursor ||
+          files.nodes.length >= files.totalCount
+        )
+          return false;
+        const existing = old.get(repo, p.number) as { data: string } | null;
+        const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
+        if (
+          previous &&
+          previous.sha === p.headRefOid &&
+          typeof p.baseRefOid === "string" &&
+          p.baseRefOid.length > 0 &&
+          previous.baseSha === p.baseRefOid &&
+          previous.preliminary !== undefined &&
+          previous.scope !== undefined &&
+          previous.eligibility !== undefined &&
+          previous.preliminary.files === files.totalCount &&
+          previous.preliminary.lines === p.additions + p.deletions
+        ) {
+          reusedFiles.add(p.number);
+          return false;
+        }
+        return true;
       });
       let moreFilesError: unknown;
       let hasMoreFilesError = false;
@@ -683,7 +848,6 @@ export class Metrics {
       );
       if (hasMoreFilesError) throw moreFilesError;
       if (pauseIfStopped()) return;
-      const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
       let written = 0;
       this.db.transaction(() => {
         for (const p of pending.values()) {
@@ -700,10 +864,49 @@ export class Metrics {
             Date.parse(p.updatedAt) <= Date.parse(previous.updated)
           )
             continue;
-          const row = summarize(p, repo, previous);
+          const baseRow = summarize(p, repo, previous);
+          const row =
+            reusedFiles.has(p.number) &&
+            previous &&
+            previous.sha === p.headRefOid &&
+            previous.baseSha === p.baseRefOid &&
+            previous.preliminary !== undefined &&
+            previous.scope !== undefined &&
+            previous.eligibility !== undefined
+              ? {
+                  ...baseRow,
+                  scope: previous.scope,
+                  preliminary: reconcilePreliminaryConflict(
+                    previous.preliminary,
+                    baseRow.conflict === true,
+                  ),
+                  eligibility: previous.eligibility,
+                }
+              : baseRow;
           const next = JSON.stringify(row);
           if (existing?.data === next) continue;
           this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [repo, p.number, next]);
+          written++;
+        }
+        for (const [num, patch] of conflictPatches) {
+          if (pending.has(num)) continue;
+          const existing = old.get(repo, num) as { data: string } | null;
+          if (!existing) continue;
+          const previous: Row = JSON.parse(existing.data);
+          if (
+            previous.state !== "OPEN" ||
+            previous.sha !== patch.sha ||
+            previous.baseSha !== patch.baseSha
+          )
+            continue;
+          const row: Row = {
+            ...previous,
+            conflict: patch.conflict,
+            preliminary: reconcilePreliminaryConflict(previous.preliminary, patch.conflict),
+          };
+          const next = JSON.stringify(row);
+          if (existing.data === next) continue;
+          this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [repo, num, next]);
           written++;
         }
         this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
