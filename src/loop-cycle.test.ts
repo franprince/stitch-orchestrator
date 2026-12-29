@@ -5675,6 +5675,7 @@ function bookmarkCodexRotation() {
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
     batches: [],
+    batchSize: () => 4,
     env: {
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
@@ -5705,8 +5706,66 @@ function bookmarkCodexRotation() {
     expect(claims).toBe(expected);
     return [...visited];
   };
-  return { s, effects, project, insert, tick };
+  return { s, effects, project, insert, tick, rows, review };
 }
+
+test("a compatible group reaches selection before an unrelated repair can take the turn", async () => {
+  for (const mode of ["ready", "changed", "overlap", "missing", "reserved"]) {
+    const { s, effects, insert, tick, rows, review } = bookmarkCodexRotation();
+    const sha = (n: number) => n.toString(16).padStart(40, "0");
+    for (const row of rows) row.sha = sha(row.num);
+    insert(8, "approve", sha(8));
+    insert(9, "approve", sha(9));
+    insert(10, mode === "changed" ? "approve" : "repair", sha(10));
+    if (mode === "changed") s.board.tasks = s.board.tasks.filter((t) => t.pr! <= 10);
+    if (mode === "ready") {
+      insert(11, "approve", sha(11));
+      insert(12, "approve", sha(12));
+    }
+    if (mode === "reserved") {
+      const group = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+      group.individual(9, sha(9));
+      await group.advance(new Map([[9, sha(9)]]));
+    }
+    const offered: number[] = [];
+    let selected: number[] = [];
+    review.inspect = async (_repo, _board, t, row, _block, _current, _verified, { group }) => {
+      if (!group || !row) throw Error("Missing group");
+      const n = row.num;
+      if (n === 10)
+        return { action: "repair", note: "regression", verified: true, revision: "repair" };
+      if (mode !== "missing" || n !== 9) {
+        group.offer({
+          item: {
+            pr: n,
+            head_sha: row.sha,
+            paths: ["src/" + (mode === "overlap" ? 8 : n) + ".ts"],
+            lines: 5,
+            branch: "stitch/task-" + n,
+          },
+          base,
+          check: async () => undefined,
+        });
+        offered.push(n);
+      }
+      // Stop at the actual handoff to the group planner. No remote publisher.
+      group.advance = async (heads) => {
+        selected = offered.filter((pr) => heads.get(pr) === sha(pr));
+      };
+      return { action: "hold", note: t.title };
+    };
+    await tick(mode === "ready" ? 4 : 3);
+    expect(selected, mode).toEqual(
+      mode === "ready" ? [8, 9, 11, 12] : mode === "changed" ? [8, 9] : [],
+    );
+    expect(s.messages, mode).toHaveLength(selected.length ? 0 : 1);
+    if (mode === "ready") {
+      await tick(1);
+      expect(s.messages).toHaveLength(1);
+    }
+    expect(s.pr.merged).toBeFalse();
+  }
+});
 
 test("Bookmark Save collects delivered Codex decisions before losing their base and rotates the remaining slots", async () => {
   const { s, effects, project, insert, tick } = bookmarkCodexRotation();
