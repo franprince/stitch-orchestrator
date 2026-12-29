@@ -1265,3 +1265,675 @@ test("preview server preserves 8-minute and 4-minute PC queue wait ages and trig
     await proc.exited;
   }
 });
+
+interface HealthFakeNode {
+  id: string;
+  tagName: string;
+  className: string;
+  textContent: string;
+  value: string;
+  name: string;
+  type: string;
+  title: string;
+  hidden: boolean;
+  disabled: boolean;
+  open: boolean;
+  scrollTop: number;
+  tabIndex: number;
+  dataset: Record<string, string>;
+  style: Record<string, string>;
+  children: (HealthFakeNode | string)[];
+  selectedOptions: { text: string }[];
+  parentNode: HealthFakeNode | null;
+  readonly parentElement: HealthFakeNode | null;
+  readonly elements: Record<string, HealthFakeNode>;
+  readonly validity: { valid: boolean };
+  readonly valueAsNumber: number;
+  classList: {
+    add: (...names: string[]) => void;
+    remove: (...names: string[]) => void;
+    toggle: (name: string, force?: boolean) => boolean;
+    contains: (name: string) => boolean;
+  };
+  append: (...nodes: (HealthFakeNode | string | number | boolean | null | undefined)[]) => void;
+  add: (option: { text: string; value: string }) => void;
+  replaceChildren: (
+    ...nodes: (HealthFakeNode | string | number | boolean | null | undefined)[]
+  ) => void;
+  remove: () => void;
+  setAttribute: (key: string, value: string) => void;
+  getAttribute: (key: string) => string | null;
+  removeAttribute: (key: string) => void;
+  addEventListener: (event: string, fn: () => void, opts?: { once?: boolean }) => void;
+  dispatchEvent: (event: string) => void;
+  showModal: () => void;
+  close: () => void;
+  focus: () => void;
+  setCustomValidity: (msg: string) => void;
+  closest: (selector: string) => HealthFakeNode | null;
+  querySelector: (selector: string) => HealthFakeNode | null;
+  querySelectorAll: (selector: string) => HealthFakeNode[];
+  onclose?: (() => void) | null;
+}
+
+async function createHealthDetailHarness(
+  pcStatus: ReturnType<Dashboard["snapshot"]>["pcStatus"],
+  initialNow?: number,
+) {
+  const walk = (root: HealthFakeNode): HealthFakeNode[] => {
+    const out: HealthFakeNode[] = [root];
+    for (const child of root.children) {
+      if (typeof child !== "string") out.push(...walk(child));
+    }
+    return out;
+  };
+  const textOf = (node: HealthFakeNode | string | undefined): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    const own = typeof node.textContent === "string" ? node.textContent : "";
+    const kids = node.children.map(textOf).join(" ");
+    return `${own} ${kids}`.trim();
+  };
+  const fieldValue = (root: HealthFakeNode | undefined, label: string): string => {
+    if (!root) return "";
+    for (const dl of walk(root).filter((n) => n.tagName === "DL")) {
+      const kids = dl.children;
+      for (let i = 0; i < kids.length - 1; i++) {
+        const dt = kids[i];
+        const dd = kids[i + 1];
+        if (typeof dt !== "string" && dt.tagName === "DT" && textOf(dt) === label) {
+          return textOf(dd);
+        }
+      }
+    }
+    return "";
+  };
+
+  const makeElement = (id = "", tag = "div"): HealthFakeNode => {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, { fn: () => void; once?: boolean }[]>();
+    const classes = new Set<string>();
+    const node: HealthFakeNode = {
+      id,
+      tagName: tag.toUpperCase(),
+      get className() {
+        return [...classes].join(" ");
+      },
+      set className(value: string) {
+        classes.clear();
+        for (const token of String(value).split(/\s+/).filter(Boolean)) classes.add(token);
+      },
+      textContent: "",
+      value: "",
+      name: "",
+      type: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      open: false,
+      scrollTop: 0,
+      tabIndex: 0,
+      dataset: {},
+      style: {},
+      children: [],
+      selectedOptions: [{ text: "" }],
+      parentNode: null,
+      get parentElement() {
+        return this.parentNode;
+      },
+      get elements() {
+        const named: Record<string, HealthFakeNode> = {};
+        for (const n of walk(this)) {
+          if (n.name) named[n.name] = n;
+        }
+        return named;
+      },
+      get validity() {
+        return { valid: true };
+      },
+      get valueAsNumber() {
+        return Number(this.value);
+      },
+      classList: {
+        add(...names: string[]) {
+          for (const n of names) if (n) classes.add(n);
+        },
+        remove(...names: string[]) {
+          for (const n of names) classes.delete(n);
+        },
+        toggle(name: string, force?: boolean) {
+          const next = force ?? !classes.has(name);
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name: string) {
+          return classes.has(name);
+        },
+      },
+      append(...nodes) {
+        for (const child of nodes) {
+          if (child === null || child === undefined) continue;
+          if (typeof child !== "object") {
+            this.children.push(String(child));
+          } else {
+            child.parentNode = this;
+            this.children.push(child);
+          }
+        }
+      },
+      add(option) {
+        const opt = makeElement("", "option");
+        opt.textContent = option.text;
+        opt.value = option.value;
+        this.append(opt);
+      },
+      replaceChildren(...nodes) {
+        for (const child of this.children) {
+          if (typeof child !== "string") child.parentNode = null;
+        }
+        this.children = [];
+        this.textContent = "";
+        this.append(...nodes);
+      },
+      remove() {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const idx = parent.children.indexOf(this);
+        if (idx >= 0) parent.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      setAttribute(key: string, value: string) {
+        attrs.set(key, String(value));
+      },
+      getAttribute(key: string) {
+        return attrs.get(key) ?? null;
+      },
+      removeAttribute(key: string) {
+        attrs.delete(key);
+      },
+      addEventListener(event: string, fn: () => void, opts?: { once?: boolean }) {
+        const list = listeners.get(event) ?? [];
+        list.push({ fn, once: opts?.once });
+        listeners.set(event, list);
+      },
+      dispatchEvent(event: string) {
+        const list = listeners.get(event) ?? [];
+        listeners.set(
+          event,
+          list.filter((entry) => !entry.once),
+        );
+        for (const entry of list) entry.fn();
+      },
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        if (!this.open) return;
+        this.open = false;
+        this.onclose?.();
+        this.dispatchEvent("close");
+      },
+      focus() {},
+      setCustomValidity() {},
+      closest() {
+        return null;
+      },
+      querySelector(sel: string) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel: string) {
+        const all = walk(this);
+        if (sel.startsWith(".")) {
+          const cls = sel.slice(1);
+          return all.filter((n) => n.classList.contains(cls));
+        }
+        if (sel.startsWith("#")) {
+          const targetId = sel.slice(1);
+          return all.filter((n) => n.id === targetId);
+        }
+        return [];
+      },
+    };
+    return node;
+  };
+
+  let fakeNow = initialNow ?? Date.now();
+  let nextTimerId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  const fakeSetTimeout = (fn: () => void, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { due: fakeNow + Math.max(0, ms), fn });
+    return id;
+  };
+  const fakeClearTimeout = (id: number) => {
+    timers.delete(id);
+  };
+
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(value?: string | number | Date) {
+      if (value === undefined) super(fakeNow);
+      else super(value);
+    }
+    static override now() {
+      return fakeNow;
+    }
+  }
+
+  const root = makeElement("root", "div");
+  const elements = new Map<string, HealthFakeNode>();
+  const getEl = (id: string) => {
+    if (!elements.has(id)) {
+      const tag = id === "detail" || id === "modal" || id === "help" ? "dialog" : "div";
+      const el = makeElement(id, tag);
+      root.append(el);
+      elements.set(id, el);
+    }
+    return elements.get(id) as HealthFakeNode;
+  };
+  const noticeEl = getEl("notice");
+  noticeEl.hidden = true;
+  const dismissBtn = makeElement("", "button");
+  dismissBtn.className = "dismiss";
+  noticeEl.append(dismissBtn);
+  const closedOpt = makeElement("", "option");
+  closedOpt.value = "closed";
+  getEl("state").append(closedOpt);
+
+  const csrfInput = makeElement("", "input");
+  csrfInput.name = "csrf";
+  csrfInput.value = "test-csrf";
+
+  const queue = new Queue();
+  const dashboard = new Dashboard(
+    new Worker(queue),
+    new Releases(queue.db),
+    ["bookmark-save"],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+  );
+  const snapshot = dashboard.snapshot("test-csrf");
+  snapshot.pcStatus = pcStatus;
+
+  const classificationSource = await Bun.file(
+    new URL("./ui/classification.js", import.meta.url),
+  ).text();
+  const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
+  const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
+  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const run = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "FormData",
+    "Option",
+    "CSS",
+    "Date",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "createLoopPanel",
+    "createSelector",
+    "createProcessingDialog",
+    "createResolutionDialog",
+    "createConflictsDialog",
+    "createUnblockDialog",
+    "buildBatchMap",
+    "selectorDetail",
+    [
+      classificationSource,
+      processingSource,
+      reasonsSource,
+      panelSource,
+      "return { healthDetail };",
+    ].join("\n"),
+  );
+
+  const api = run(
+    structuredClone(snapshot),
+    {
+      hidden: false,
+      activeElement: null,
+      getElementById: (id: string) => getEl(id),
+      createElement: (tag: string) => makeElement("", tag),
+      createElementNS: (_ns: string, tag: string) => makeElement("", tag),
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === 'input[name="csrf"]' ? [csrfInput] : []),
+    },
+    { onhashchange: null, scrollTo() {}, addEventListener() {} },
+    { hash: "#releases", search: "", replace() {}, reload() {} },
+    { replaceState() {} },
+    async () => new Response("{}", { status: 200 }),
+    class {},
+    class {
+      constructor(
+        public text: string,
+        public value: string,
+      ) {}
+    },
+    { escape: (v: string) => v },
+    FakeDate,
+    fakeSetTimeout,
+    fakeClearTimeout,
+    () => 1,
+    () => {},
+    () => ({ invalidate() {}, display() {}, sync: async () => {} }),
+    () => ({}),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({}),
+    () => {},
+  ) as { healthDetail: () => void };
+
+  return {
+    api,
+    elements,
+    timers,
+    textOf,
+    fieldValue,
+    advanceNow(ms: number) {
+      fakeNow += ms;
+    },
+  };
+}
+
+test("healthDetail pcStatusSection attributes solo fallback window only to the first separate PR and marks queued PRs", async () => {
+  const now = Date.now();
+
+  // 1. Two separate PRs with no active batch: only the first gets the remaining window,
+  //    and the second is distinguished as queued.
+  const twoSeparate = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: {
+        separate: {
+          members: [142, 145],
+          since: now - 17 * 60_000,
+          until: now + 28 * 60_000,
+        },
+      },
+    },
+    now,
+  );
+  twoSeparate.api.healthDetail();
+  const separateText = twoSeparate.fieldValue(
+    twoSeparate.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(separateText).toBe("#142 · quedan 28 min de ventana · en cola: #145");
+  expect(separateText).not.toContain("#142, #145 · quedan");
+
+  // 2. Two separate PRs while an active batch holds the slot: all separate PRs are queued.
+  const queuedBehindActive = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: {
+        active: {
+          members: [130, 131],
+          pr: 140,
+          created: now - 5 * 60_000,
+        },
+        separate: {
+          members: [142, 145],
+          since: now - 17 * 60_000,
+          until: now + 28 * 60_000,
+        },
+      },
+    },
+    now,
+  );
+  queuedBehindActive.api.healthDetail();
+  const queuedText = queuedBehindActive.fieldValue(
+    queuedBehindActive.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(queuedText).toBe("#142, #145 en cola");
+  expect(queuedText).not.toContain("quedan");
+
+  // 3. Single separate PR with no active batch: shows remaining window without queued suffix.
+  const singleSeparate = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: {
+        separate: {
+          members: [142],
+          since: now - 30 * 60_000,
+          until: now + 15 * 60_000,
+        },
+      },
+    },
+    now,
+  );
+  singleSeparate.api.healthDetail();
+  const singleText = singleSeparate.fieldValue(
+    singleSeparate.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(singleText).toBe("#142 · quedan 15 min de ventana");
+  expect(singleText).not.toContain("en cola");
+
+  // 4. First separate PR awaiting review after branch update: distinguishes pending review
+  //    with the 15-minute review deadline instead of the 45-minute solo fallback window.
+  const pendingReview = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: {
+        separate: {
+          members: [142, 145],
+          since: now - 3 * 60_000,
+          reviewUntil: now + 12 * 60_000,
+          until: now + 12 * 60_000,
+        },
+      },
+    },
+    now,
+  );
+  pendingReview.api.healthDetail();
+  const pendingReviewText = pendingReview.fieldValue(
+    pendingReview.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(pendingReviewText).toBe("#142 · revisión pendiente · quedan 12 min · en cola: #145");
+  expect(pendingReviewText).not.toContain("de ventana");
+});
+
+test("healthDetail pcStatusSection attributes PC queue wait age to the oldest request when multiple PRs are queued", async () => {
+  const now = Date.now();
+
+  // 1. Two queued requests with different wait ages (8 min vs 2 min):
+  //    wait age must be attributed specifically to the oldest request, not all PRs.
+  const olderSince = now - (8 * 60_000 + 5_000);
+  const newerSince = now - (2 * 60_000 + 5_000);
+  const twoQueued = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: {
+        count: 2,
+        oldestSince: olderSince,
+        items: [
+          {
+            repo: "bookmark-save",
+            pr: 315,
+            since: olderSince,
+            updated: now - 10_000,
+            direct: true,
+          },
+          {
+            repo: "bookmark-save",
+            pr: 316,
+            since: newerSince,
+            updated: now - 10_000,
+            direct: true,
+          },
+        ],
+      },
+      bookmarkGroup: null,
+    },
+    now,
+  );
+  twoQueued.api.healthDetail();
+  const twoQueuedText = twoQueued.fieldValue(
+    twoQueued.elements.get("detail-content"),
+    "Cola en PC",
+  );
+  expect(twoQueuedText).toBe(
+    "2 PRs esperando (el más antiguo hace 8 min) · sin telemetría directa de la PC",
+  );
+  expect(twoQueuedText).not.toContain("2 PRs esperando hace 8 min");
+
+  // 2. Two queued requests with different sub-minute ages (40s vs 10s):
+  //    still attributes the wait time to the oldest request.
+  const twoRecent = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: {
+        count: 2,
+        oldestSince: now - 40_000,
+        items: [
+          { repo: "bookmark-save", pr: 315, since: now - 40_000, updated: now - 5_000 },
+          { repo: "bookmark-save", pr: 316, since: now - 10_000, updated: now - 5_000 },
+        ],
+      },
+      bookmarkGroup: null,
+    },
+    now,
+  );
+  twoRecent.api.healthDetail();
+  const twoRecentText = twoRecent.fieldValue(
+    twoRecent.elements.get("detail-content"),
+    "Cola en PC",
+  );
+  expect(twoRecentText).toBe(
+    "2 PRs esperando (el más antiguo < 1 min) · sin telemetría directa de la PC",
+  );
+  expect(twoRecentText).not.toContain("2 PRs esperando (< 1 min)");
+
+  // 3. Single queued request: keeps singular copy without "el más antiguo".
+  const singleQueued = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: {
+        count: 1,
+        oldestSince: now - (6 * 60_000 + 5_000),
+        items: [
+          {
+            repo: "bookmark-save",
+            pr: 315,
+            since: now - (6 * 60_000 + 5_000),
+            updated: now - 10_000,
+          },
+        ],
+      },
+      bookmarkGroup: null,
+    },
+    now,
+  );
+  singleQueued.api.healthDetail();
+  const singleQueuedText = singleQueued.fieldValue(
+    singleQueued.elements.get("detail-content"),
+    "Cola en PC",
+  );
+  expect(singleQueuedText).toBe(
+    "Esperando runner de PC hace 6 min · sin telemetría directa de la PC",
+  );
+  expect(singleQueuedText).not.toContain("el más antiguo");
+});
+
+test("healthDetail refreshes PC status queue wait, 5-minute warning, billing expiry, and batch countdown while open and cleans up on close", async () => {
+  const now = Date.UTC(2026, 11, 29, 15, 0, 0);
+  const h = await createHealthDetailHarness(
+    {
+      billing: {
+        repo: "bookmark-save",
+        runId: 9001,
+        until: now + 90_000,
+      },
+      queue: {
+        count: 1,
+        oldestSince: now - 4 * 60_000,
+        items: [
+          {
+            repo: "bookmark-save",
+            pr: 318,
+            since: now - 4 * 60_000,
+            updated: now - 10_000,
+            direct: true,
+          },
+        ],
+      },
+      bookmarkGroup: {
+        waiting: {
+          pr: 318,
+          since: now - 2 * 60_000,
+          until: now + 3 * 60_000,
+        },
+      },
+    },
+    now,
+  );
+
+  h.api.healthDetail();
+  const detailContent = h.elements.get("detail-content");
+  const detailDialog = h.elements.get("detail");
+  expect(detailDialog?.open).toBe(true);
+  expect(h.fieldValue(detailContent, "Cola en PC")).toBe(
+    "Esperando runner de PC hace 4 min · sin telemetría directa de la PC",
+  );
+  expect(h.textOf(detailContent)).not.toContain("La espera del runner de PC supera los");
+  expect(h.fieldValue(detailContent, "Ruta por facturación")).toContain(
+    "bookmark-save · Directo en PC hasta",
+  );
+  expect(h.fieldValue(detailContent, "Lote de bookmark-save")).toBe(
+    "Reuniendo PR #318 · faltan 3 min para integrar",
+  );
+  expect(h.timers.size).toBeGreaterThan(0);
+
+  // Advance 61 seconds while dialog stays open: queue crosses 5 min and warning appears
+  h.advanceNow(61_000);
+  const firstEntries = [...h.timers.entries()];
+  for (const [id, entry] of firstEntries) {
+    h.timers.delete(id);
+    entry.fn();
+  }
+
+  expect(h.fieldValue(detailContent, "Cola en PC")).toBe(
+    "Esperando runner de PC hace 5 min · sin telemetría directa de la PC",
+  );
+  expect(h.textOf(detailContent)).toContain(
+    "La espera del runner de PC supera los 5 min. Si persiste, revisá temperatura o memoria en la PC.",
+  );
+  expect(h.fieldValue(detailContent, "Lote de bookmark-save")).toBe(
+    "Reuniendo PR #318 · faltan 2 min para integrar",
+  );
+  expect(h.fieldValue(detailContent, "Ruta por facturación")).toContain(
+    "bookmark-save · Directo en PC hasta",
+  );
+
+  // Advance 35 more seconds past billing.until: billing clears automatically in-dialog
+  h.advanceNow(35_000);
+  const secondEntries = [...h.timers.entries()];
+  for (const [id, entry] of secondEntries) {
+    h.timers.delete(id);
+    entry.fn();
+  }
+
+  expect(h.fieldValue(detailContent, "Ruta por facturación")).toBe("Sin ventana activa");
+
+  // Closing the dialog clears the pending PC status timer
+  const pendingBeforeClose = h.timers.size;
+  expect(pendingBeforeClose).toBeGreaterThan(0);
+  detailDialog?.close();
+  expect(h.timers.size).toBe(0);
+});
