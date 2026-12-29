@@ -5723,6 +5723,90 @@ function bookmarkCodexRotation() {
   return { s, effects, project, insert, tick, rows, review };
 }
 
+test("sending task feedback holds the project until the next successful board read", async () => {
+  const s = fixture();
+  s.control.verdict = "repair";
+  await s.loops.tick();
+  expect(s.messages).toHaveLength(1);
+  expect(s.loops.occupied(repo)).toBeTrue();
+  expect(s.loops.occupied("another-app")).toBeFalse();
+  const restarted = s.boot();
+  expect(restarted.occupied(repo)).toBeTrue();
+  await restarted.tick();
+  expect(restarted.occupied(repo)).toBeFalse();
+  expect(s.messages).toHaveLength(1);
+});
+
+test("a reserved individual defers new work only in its own workspace until expiry", async () => {
+  for (const mode of ["individual", "review", "expired", "other"]) {
+    const s = fixture();
+    s.add();
+    const now = Date.now();
+    const workspace = mode === "other" ? "other" : s.board.workspace;
+    new BookmarkGroup(s.db, new LoopEffects(s.db), workspace, 4, () => true);
+    s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+      workspace,
+      JSON.stringify({
+        since: now,
+        separate: [
+          {
+            pr: 8,
+            sha: head,
+            reviewUntil:
+              mode === "review" ? now + 60000 : mode === "expired" ? now - 1000 : undefined,
+          },
+        ],
+      }),
+    ]);
+    await s.loops.tick();
+    if (mode === "review" || mode === "individual") {
+      expect(s.events).toEqual([]);
+      s.db.run(
+        "UPDATE bookmark_groups SET data=json_remove(json_set(data,'$.since',0),'$.separate[0].reviewUntil')",
+      );
+      await s.boot().tick();
+    }
+    expect(s.events, mode).toEqual(["loop_decision", "start"]);
+  }
+});
+
+test("a freshly reviewed individual keeps its handoff ahead of a different repair", async () => {
+  for (const mode of ["ready", "billing", "missing", "unrelated", "expired"]) {
+    const { s, effects, insert, tick, review } = bookmarkCodexRotation();
+    const now = Date.now();
+    new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    const selected = { pr: 8, sha: head, reviewUntil: now + (mode === "expired" ? -1000 : 60000) };
+    s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+      "w",
+      JSON.stringify({ since: now, separate: [selected] }),
+    ]);
+    insert(8, "approve");
+    insert(9, "repair");
+    review.inspect = async (_repo, _board, t, _row, _block, _current, _verified, { group }) => {
+      if (t.pr === 9) return { action: "repair", note: "fix", verified: true };
+      if (mode === "billing") group!.individual(8, head);
+      else if (mode !== "missing")
+        group!.offer({
+          item: {
+            pr: 8,
+            head_sha: mode === "unrelated" ? base : head,
+            paths: ["src/item.ts"],
+            branch: "stitch/item",
+            lines: 5,
+          },
+          base,
+          check: async () => undefined,
+        });
+      return { action: "hold", note: "pending" };
+    };
+    const approved = mode === "ready" || mode === "billing";
+    await tick(approved ? 1 : 2);
+    expect(s.messages, mode).toHaveLength(approved ? 0 : 1);
+    expect(new BookmarkGroup(s.db, effects, "w", 4, () => true).solo(8, head), mode).toBe(approved);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
 test("a compatible group reaches selection before an unrelated repair can take the turn", async () => {
   for (const mode of ["ready", "changed", "overlap", "missing", "reserved"]) {
     const { s, effects, insert, tick, rows, review } = bookmarkCodexRotation();
