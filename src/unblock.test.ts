@@ -1003,9 +1003,9 @@ test("execute renders live spinner, X de N counter, and footer stop button while
   expect(status13.textContent).toBe("Detenido antes de enviar");
   expect(progress.textContent).toContain("Envío detenido (1 de 3)");
 
-  // Footer swapped to Cerrar
+  // Footer swapped to Cerrar + Reintentar pendientes (only queued PR #13 is retryable; pending PR #11 is excluded)
   const footerButtons = h.findAll(footer, (n) => n.tag === "button");
-  expect(footerButtons.map((b) => b.textContent)).toEqual(["Cerrar"]);
+  expect(footerButtons.map((b) => b.textContent)).toEqual(["Cerrar", "Reintentar pendientes (1)"]);
 });
 
 test("stopping mid-batch preserves already-ready conflict proposals for review alongside Cerrar", async () => {
@@ -1080,6 +1080,7 @@ test("stopping mid-batch preserves already-ready conflict proposals for review a
   expect(h.findAll(root, (n) => n.className === "unblock-proposal")).toHaveLength(1);
   expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
     "Cerrar",
+    "Reintentar pendientes (1)",
     "Aplicar propuestas",
   ]);
 });
@@ -1259,7 +1260,7 @@ test("execute excludes aborted PRs on mid-batch network error, renders alert ban
   expect(progress.className).toBe("orange");
   expect(progress.getAttribute("role")).toBe("alert");
   expect(progress.textContent).toBe(
-    "Envío interrumpido por un error de red (1 de 3). Revisá el panel y GitHub antes de repetir los pendientes.",
+    "Envío interrumpido por un error de red (1 de 3). Revisá el PR sin confirmación en GitHub; 1 PR quedó sin enviar y podés reintentarlo ahora.",
   );
   expect(status11.textContent).toBe("Propuesta lista");
   expect(status12.textContent).toContain("Sin confirmación");
@@ -1267,6 +1268,7 @@ test("execute excludes aborted PRs on mid-batch network error, renders alert ban
   expect(h.findAll(root, (n) => n.className === "unblock-proposal")).toHaveLength(1);
   expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
     "Cerrar",
+    "Reintentar pendientes (1)",
     "Aplicar propuestas",
   ]);
 });
@@ -1308,10 +1310,11 @@ test("execute reports 0 de N when the first PR throws a network error, while nor
   expect(abortProgress.className).toBe("orange");
   expect(abortProgress.getAttribute("role")).toBe("alert");
   expect(abortProgress.textContent).toBe(
-    "Envío interrumpido por un error de red (0 de 2). Revisá el panel y GitHub antes de repetir los pendientes.",
+    "Envío interrumpido por un error de red (0 de 2). Revisá el PR sin confirmación en GitHub; 1 PR quedó sin enviar y podés reintentarlo ahora.",
   );
   expect(hAbort.findAll(abortFooter, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
     "Cerrar",
+    "Reintentar pendientes (1)",
   ]);
 
   // Case 2: Normal per-PR stale 409 error -> excluded from completed count and reported as error
@@ -1831,4 +1834,467 @@ test("applying conflict proposals updates only targeted rows in place and preser
   const remainingProposals = h.findAll(root, (n) => n.className === "unblock-proposal");
   expect(remainingProposals).toHaveLength(1);
   expect(remainingProposals[0]!.textContent).toContain("spoty-stats #15");
+});
+
+test("in-place retry after network abort retries only unsent PRs, skips completed and unconfirmed PRs, and keeps close guard active", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const calls: string[] = [];
+  const retryReady = Promise.withResolvers<void>();
+  const retryRelease = Promise.withResolvers<void>();
+  let failNetwork = true;
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "astra/13" && failNetwork) {
+      failNetwork = false;
+      throw Error("network down");
+    }
+    if (key === "astra/14") {
+      retryReady.resolve();
+      await retryRelease.promise;
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data);
+  const rows = [12, 13, 14].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+  const rowsDom = h.findAll(root, (n) => n.className === "unblock-summary");
+  const status12 = rowsDom[0]!.children[1] as { className: string; textContent: string };
+  const status13 = rowsDom[1]!.children[1] as { className: string; textContent: string };
+  const status14 = rowsDom[2]!.children[1] as { className: string; textContent: string };
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+
+  expect(calls).toEqual(["astra/12", "astra/13"]);
+  expect(status12.textContent).toBe("Astra en cola");
+  expect(status13.textContent).toContain("Sin confirmación");
+  expect(status13.textContent).toContain("Excluido del reintento automático");
+  expect(status14.textContent).toBe("Sin enviar · listo para reintentar");
+  expect(progress.textContent).toBe(
+    "Envío interrumpido por un error de red (1 de 3). Revisá el PR sin confirmación en GitHub; 1 PR quedó sin enviar y podés reintentarlo ahora.",
+  );
+
+  const footerButtons = h.findAll(footer, (n) => n.tag === "button");
+  expect(footerButtons.map((b) => b.textContent)).toEqual(["Cerrar", "Reintentar pendientes (1)"]);
+  const retryBtn = footerButtons[1]!;
+  expect(retryBtn.className).toContain("primary");
+
+  // Trigger in-place retry
+  const retryPromise = retryBtn.onclick?.() as unknown as Promise<void>;
+  await retryReady.promise;
+  expect(h.hasCloseGuard()).toBeTrue();
+  expect(h.attemptClose("cancel")).toBeFalse();
+  // Completed and unconfirmed rows are preserved untouched while retrying PR #14
+  expect(status12.textContent).toBe("Astra en cola");
+  expect(status13.textContent).toContain("Sin confirmación");
+
+  retryRelease.resolve();
+  await retryPromise;
+
+  expect(h.hasCloseGuard()).toBeFalse();
+  expect(calls).toEqual(["astra/12", "astra/13", "astra/14"]);
+  expect(status12.textContent).toBe("Astra en cola");
+  expect(status13.textContent).toContain("Sin confirmación");
+  expect(status14.textContent).toBe("Astra en cola");
+  expect(progress.textContent).toContain("2 de 3");
+  expect(progress.textContent).toContain("Revisá el PR sin confirmación en GitHub");
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
+});
+
+test("in-place retry after manual stop retries queued PRs while skipping completed and pending-stopped PRs", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  panel.conflicts.client = () => async () => {
+    throw Error("unexpected");
+  };
+  panel.conflicts.prepare = async () => ({
+    model: "test",
+    branch: "stitch/test",
+    base: sha(1),
+    baseTree: sha(2),
+    changes: [],
+    blocks: [],
+  });
+  const calls: string[] = [];
+  const secondReady = Promise.withResolvers<void>();
+  const secondRelease = Promise.withResolvers<void>();
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "astra/12") {
+      secondReady.resolve();
+      await secondRelease.promise;
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data);
+  const rows = [11, 12, 13].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  const execPromise = h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>;
+
+  await secondReady.promise;
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+  h.findAll(footer, (n) => n.tag === "button")[0]!.onclick?.();
+  secondRelease.resolve();
+  await execPromise;
+
+  expect(calls).toEqual(["propose/11", "astra/12"]);
+  const [, retryBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryBtn.textContent).toBe("Reintentar pendientes (1)");
+
+  await (retryBtn.onclick?.() as unknown as Promise<void>);
+
+  expect(calls).toEqual(["propose/11", "astra/12", "astra/13"]);
+  const rowsDom = h.findAll(root, (n) => n.className === "unblock-summary");
+  expect((rowsDom[0]!.children[1] as { textContent: string }).textContent).toContain("Detenido");
+  expect((rowsDom[1]!.children[1] as { textContent: string }).textContent).toBe("Astra en cola");
+  expect((rowsDom[2]!.children[1] as { textContent: string }).textContent).toBe("Astra en cola");
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
+});
+
+test("in-place retry after per-PR server error retries failed PR without closing the dialog", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const calls: string[] = [];
+  let fail12 = true;
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "astra/12" && fail12) {
+      fail12 = false;
+      return new Response("stale", { status: 409 });
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data);
+  const rows = [12, 13].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+  const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+  expect(calls).toEqual(["astra/12", "astra/13"]);
+  expect(progress.textContent).toContain("1 de 2 · 1 con error");
+  expect(progress.textContent).toContain("Podés reintentar 1 PR pendiente desde acá.");
+  const footerButtons = h.findAll(footer, (n) => n.tag === "button");
+  expect(footerButtons.map((b) => b.textContent)).toEqual(["Cerrar", "Reintentar pendientes (1)"]);
+
+  await (footerButtons[1]!.onclick?.() as unknown as Promise<void>);
+
+  expect(calls).toEqual(["astra/12", "astra/13", "astra/12"]);
+  expect(progress.textContent).toContain("2 de 2");
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
+  expect(h.getRefreshed()).toBe(0);
+});
+
+test("rate-limited discard PRs show githubRestCallout, block retry while cooldown is active, and allow immediate retry for non-discard failures", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const retryAt = Date.now() + 10 * 60_000;
+  const calls: string[] = [];
+  let fail14 = true;
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "discard/12" && data.githubRetryAt !== 1) {
+      return Response.json({ csrf: data.csrf, result: "rate_limited", retryAt });
+    }
+    if (key === "astra/14" && fail14) {
+      fail14 = false;
+      return new Response("stale", { status: 409 });
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data);
+  const rows = [12, 13, 14].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  const reviewSelect = h.findAll(root, (n) => n.tag === "select")[0]!;
+  reviewSelect.value = "discard";
+  reviewSelect.onchange?.();
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+
+  // Keep #12 and #13 as discard, switch #14 to astra
+  const perPrSelects = h.findAll(root, (n) => n.tag === "select");
+  perPrSelects[2]!.value = "astra";
+  perPrSelects[2]!.onchange?.();
+
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  // #12 and #13 are rate-limited discards, #14 failed with 409 (non-discard -> immediately retryable)
+  expect(calls).toEqual(["discard/12", "astra/14"]);
+  const callouts = h.findAll(root, (n) => n.className === "github-limit-callout");
+  expect(callouts).toHaveLength(1);
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+  const [, retryNonDiscardBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryNonDiscardBtn.textContent).toBe("Reintentar pendientes (1)");
+  expect(retryNonDiscardBtn.disabled).toBeFalse();
+
+  // Clicking retry runs ONLY astra/14 and does NOT resubmit rate-limited discards
+  await (retryNonDiscardBtn.onclick?.() as unknown as Promise<void>);
+  expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
+
+  // Now only the 2 rate-limited discards remain; callout stays visible and retry is disabled
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(1);
+  const [, retryDiscardsBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryDiscardsBtn.textContent).toBe("Reintentar pendientes (2)");
+  expect(retryDiscardsBtn.disabled).toBeTrue();
+
+  // Defensive guard: invoking onclick while cooldown is still active does not send requests
+  retryDiscardsBtn.onclick?.();
+  expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
+
+  // Simulate cooldown expiration and retry again
+  data.githubRetryAt = 1;
+  await (retryDiscardsBtn.onclick?.() as unknown as Promise<void>);
+  expect(calls).toEqual(["discard/12", "astra/14", "astra/14", "discard/12", "discard/13"]);
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
+});
+
+test("mixed pass with conflict proposals and failed PRs preserves remainingProposals before and after retry", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const calls: string[] = [];
+  let fail12 = true;
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "status/11") {
+      return Response.json({
+        csrf: data.csrf,
+        result: "proposed",
+        id: "prop-11",
+        changes: [],
+        blocks: [],
+      });
+    }
+    if (key === "apply/11") {
+      return Response.json({ csrf: data.csrf, result: "applied" });
+    }
+    if (key === "astra/12" && fail12) {
+      fail12 = false;
+      return new Response("stale", { status: 409 });
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data);
+  const pr11 = {
+    ...data.rows.find((r) => r.num === 11)!,
+    conflictFix: { ...data.rows.find((r) => r.num === 11)!.conflictFix!, result: "proposed" },
+  };
+  const pr12 = data.rows.find((r) => r.num === 12)!;
+  h.client.unblockDialog([pr11, pr12]);
+  const root = h.getPanel();
+
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+  expect(h.findAll(root, (n) => n.className === "unblock-proposal")).toHaveLength(1);
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+    "Reintentar pendientes (1)",
+    "Aplicar propuestas",
+  ]);
+
+  // Retry failed PR #12 first
+  const [, retryBtn] = h.findAll(footer, (n) => n.tag === "button");
+  await (retryBtn.onclick?.() as unknown as Promise<void>);
+
+  expect(calls).toEqual(["status/11", "astra/12", "astra/12"]);
+  // Proposal for PR #11 is still present and selectable after retry
+  const proposalsAfterRetry = h.findAll(root, (n) => n.className === "unblock-proposal");
+  expect(proposalsAfterRetry).toHaveLength(1);
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+    "Aplicar propuestas",
+  ]);
+
+  const proposalCheckbox = h.findAll(proposalsAfterRetry[0]!, (n) => n.tag === "input")[0]!;
+  expect(proposalCheckbox.disabled).toBeFalse();
+  proposalCheckbox.checked = true;
+  proposalCheckbox.onchange?.();
+  const applyBtn = h.findAll(
+    footer,
+    (n) => n.tag === "button" && n.className.includes("primary"),
+  )[0]!;
+  expect(applyBtn.textContent).toBe("Aplicar a 1 PR");
+  await (applyBtn.onclick?.() as unknown as Promise<void>);
+
+  expect(calls).toEqual(["status/11", "astra/12", "astra/12", "apply/11"]);
+  expect(h.findAll(root, (n) => n.className === "unblock-proposal")).toHaveLength(0);
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
+});
+
+test("unknown and unconfirmed outcomes are excluded from one-click retry and noted in the recovery summary", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+
+  const send = async (_path: string, { body }: { body: URLSearchParams }) => {
+    if (body.get("pr") === "12") return Response.json({ csrf: data.csrf, result: "unconfirmed" });
+    return Response.json({ csrf: data.csrf, result: "unknown" });
+  };
+
+  const h = dialogHarness(send, data);
+  const rows = [12, 13].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+  expect(progress.textContent).toContain("Revisá los 2 PRs sin confirmación en GitHub");
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
 });
