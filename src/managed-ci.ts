@@ -102,8 +102,13 @@ export function loopFallback(
   base: string,
 ) {
   db.run(
-    "CREATE TABLE IF NOT EXISTS loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
+    "CREATE TABLE IF NOT EXISTS loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,created INTEGER,PRIMARY KEY(repo,pr))",
   );
+  const cols = db
+    .query<{ name: string }, []>("PRAGMA table_info(loop_pc)")
+    .all()
+    .map((c) => c.name);
+  if (!cols.includes("created")) db.run("ALTER TABLE loop_pc ADD COLUMN created INTEGER");
   const row = db
     .query<{ pc: string }, [string, number, string, string, string]>(
       "SELECT pc FROM loop_pc WHERE repo=? AND pr=? AND branch=? AND head=? AND base=?",
@@ -116,16 +121,48 @@ export function loopFallback(
       // Release the runner immediately but retain the original job set for
       // a later rollup check of the same PR, branch and commit pair.
       if (!pc) db.run("UPDATE loop_pc SET updated=0 WHERE repo=? AND pr=?", [repo, pr]);
-      else
-        db.run("INSERT OR REPLACE INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
-          repo,
-          pr,
-          branch,
-          head,
-          base,
-          JSON.stringify(pc),
-          Date.now(),
-        ]);
+      else {
+        const now = Date.now();
+        let created = now;
+        const nextPc = pc as PCRequest & { inactive?: boolean };
+        if (!nextPc.inactive) {
+          const existing = db
+            .query<
+              {
+                head: string;
+                base: string;
+                pc: string;
+                updated: number;
+                created: number | null;
+              },
+              [string, number]
+            >("SELECT head,base,pc,updated,created FROM loop_pc WHERE repo=? AND pr=?")
+            .get(repo, pr);
+          if (
+            existing &&
+            existing.updated > 0 &&
+            existing.head === head &&
+            existing.base === base
+          ) {
+            try {
+              const prev = JSON.parse(existing.pc) as PCRequest & { inactive?: boolean };
+              if (prev && !prev.inactive && prev.run === pc.run && prev.attempt === pc.attempt) {
+                const initial =
+                  typeof existing.created === "number" && existing.created > 0
+                    ? existing.created
+                    : existing.updated;
+                created = Math.min(initial, now);
+              }
+            } catch {
+              // Ignore malformed previous payload and start a fresh wait timestamp.
+            }
+          }
+        }
+        db.run(
+          "INSERT OR REPLACE INTO loop_pc(repo,pr,branch,head,base,pc,updated,created) VALUES(?,?,?,?,?,?,?,?)",
+          [repo, pr, branch, head, base, JSON.stringify(pc), now, created],
+        );
+      }
     },
   };
 }

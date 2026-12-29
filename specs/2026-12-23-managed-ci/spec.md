@@ -35,3 +35,7 @@ Recognize a pending direct Bookmark Save run only when its unique matching job i
 ## Keep an individual turn after a branch update
 
 A confirmed worker update of the first individual Bookmark Save PR keeps its place for up to 15 minutes from the request while the new head is reviewed. Only a fresh offer for that head can restore individual CI selection. Expiry, an ambiguous update, a different source or another push must release the reservation. Preserve the order of existing individual work when splitting unrelated groups. All existing review, task, base and CI checks still apply.
+
+## Dashboard visibility for Bookmark Save batching and billing routing
+
+Surface `bookmark_groups` batching/solo/pending-review states, active `loop_pc` queue wait age, and the active `STITCH_PC_BILLING` direct PC window in the private dashboard without changing `tools/pc-ci/` scripts or systemd units. Poll `STITCH_PC_BILLING` read-only with ETag revalidation only during scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` mode, and outside REST rate limits, clearing on HTTP 404 or expiry. Warn operators in orange when a PC queue wait reaches 5 minutes while explicitly stating that host temperature and memory are not reported directly, and refresh time-derived values live while **Estado del servicio** stays open.

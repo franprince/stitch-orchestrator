@@ -2629,6 +2629,7 @@ function showDetail(title, ...content) {
   detailDialog++;
   setDetailBeforeClose(null);
   abortReleaseNotes();
+  if (typeof clearPcStatusTimer === "function") clearPcStatusTimer();
   const detail = $("detail");
   const detailContent = $("detail-content");
   if (!detail.open) {
@@ -5816,9 +5817,16 @@ function projectControls(initialRepo) {
   };
 }
 
-function activeBillingRoute(repo) {
+let pcStatusTimer = 0;
+function clearPcStatusTimer() {
+  if (pcStatusTimer) {
+    clearTimeout(pcStatusTimer);
+    pcStatusTimer = 0;
+  }
+}
+function activeBillingRoute(repo, now = Date.now()) {
   const billing = data.pcStatus?.billing;
-  if (!billing || billing.until <= Date.now()) return null;
+  if (!billing || billing.until <= now) return null;
   if (repo && billing.repo !== repo) return null;
   return billing;
 }
@@ -5850,8 +5858,55 @@ function billingRouteCallout(billing) {
     },
   };
 }
-function pcStatusSection() {
-  const billing = activeBillingRoute();
+function nextPcStatusTickMs(now = Date.now()) {
+  let next = Number.POSITIVE_INFINITY;
+  const consider = (delay) => {
+    if (typeof delay === "number" && Number.isFinite(delay) && delay > 0 && delay < next) {
+      next = delay;
+    }
+  };
+  const billing = activeBillingRoute(undefined, now);
+  if (billing) consider(billing.until - now);
+  const queue = data.pcStatus?.queue;
+  if (queue && queue.count > 0 && queue.oldestSince) {
+    const elapsed = Math.max(0, now - queue.oldestSince);
+    const waitMin = Math.floor(elapsed / 60000);
+    consider((waitMin + 1) * 60000 - elapsed);
+  }
+  const group = data.pcStatus?.bookmarkGroup;
+  if (!group?.active && group?.waiting && group.waiting.until > now) {
+    const remainingMs = group.waiting.until - now;
+    const remainingMin = Math.ceil(remainingMs / 60000);
+    consider(remainingMs - (remainingMin - 1) * 60000);
+  }
+  if (group?.separate?.members?.length && !group.active) {
+    const deadline =
+      typeof group.separate.reviewUntil === "number"
+        ? group.separate.reviewUntil
+        : group.separate.until;
+    if (typeof deadline === "number" && deadline > now) {
+      const remainingMs = deadline - now;
+      const remainingMin = Math.ceil(remainingMs / 60000);
+      consider(remainingMs - (remainingMin - 1) * 60000);
+    }
+  }
+  return Number.isFinite(next) ? next : 0;
+}
+function schedulePcStatusRefresh(container) {
+  const tick = () => {
+    clearPcStatusTimer();
+    if (!$("detail")?.open || container.isConnected === false) return;
+    const now = Date.now();
+    container.replaceChildren(...pcStatusSection(now));
+    const delay = nextPcStatusTickMs(now);
+    if (delay > 0) pcStatusTimer = setTimeout(tick, Math.max(1, delay) + 250);
+  };
+  clearPcStatusTimer();
+  const delay = nextPcStatusTickMs(Date.now());
+  if (delay > 0) pcStatusTimer = setTimeout(tick, Math.max(1, delay) + 250);
+}
+function pcStatusSection(now = Date.now()) {
+  const billing = activeBillingRoute(undefined, now);
   let billingValue;
   if (billing) {
     billingValue = span(
@@ -5866,7 +5921,7 @@ function pcStatusSection() {
   let queueValue;
   let longWaitMinutes = 0;
   if (queue && queue.count > 0 && queue.oldestSince) {
-    const waitMin = Math.max(0, Math.floor((Date.now() - queue.oldestSince) / 60000));
+    const waitMin = Math.max(0, Math.floor((now - queue.oldestSince) / 60000));
     const longWait = waitMin >= 5;
     if (longWait) longWaitMinutes = waitMin;
     const waitText =
@@ -5891,7 +5946,7 @@ function pcStatusSection() {
       ? "Integrando " + members + " en PR #" + group.active.pr
       : "Preparando integración de " + members;
   } else if (group?.waiting) {
-    const remaining = Math.max(0, Math.ceil((group.waiting.until - Date.now()) / 60000));
+    const remaining = Math.max(0, Math.ceil((group.waiting.until - now) / 60000));
     batchValue =
       remaining > 0
         ? "Reuniendo PR #" + group.waiting.pr + " · faltan " + remaining + " min para integrar"
@@ -5906,7 +5961,7 @@ function pcStatusSection() {
     if (!group.active) {
       const reviewUntil = group.separate.reviewUntil;
       if (typeof reviewUntil === "number") {
-        const remaining = Math.max(0, Math.ceil((reviewUntil - Date.now()) / 60000));
+        const remaining = Math.max(0, Math.ceil((reviewUntil - now) / 60000));
         const reviewText =
           remaining > 0
             ? "#" + first + " · revisión pendiente · quedan " + remaining + " min"
@@ -5914,7 +5969,7 @@ function pcStatusSection() {
         separateValue = queuedList ? reviewText + " · en cola: " + queuedList : reviewText;
       } else {
         const remaining = group.separate.until
-          ? Math.max(0, Math.ceil((group.separate.until - Date.now()) / 60000))
+          ? Math.max(0, Math.ceil((group.separate.until - now) / 60000))
           : 0;
         const activeText =
           remaining > 0
@@ -5976,6 +6031,7 @@ function healthDetail(options = {}) {
   const workerLabel = $("worker-label").textContent;
   const workerValue =
     retryAt > 0 && workerLabel === "Límite de GitHub" ? span("orange", workerLabel) : workerLabel;
+  const pcStatusBox = div("pc-status-section", ...pcStatusSection());
   const statusPanel = [
     fields(["Worker", workerValue], ["Último ciclo", date(data.worker.updated)]),
     ...(data.selectors?.length
@@ -6005,7 +6061,7 @@ function healthDetail(options = {}) {
           ),
         ]
       : []),
-    ...pcStatusSection(),
+    pcStatusBox,
     dependabotSection(expandDependabot),
     el("h3", "", "Sincronización con GitHub"),
     ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
@@ -6187,6 +6243,7 @@ function healthDetail(options = {}) {
   };
   selectTab(initial);
   showDetail(titleForTab(initial), div("service-status", ...status, tablist, ...panels.values()));
+  schedulePcStatusRefresh(pcStatusBox);
   projectPanel?.guard();
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
@@ -7044,6 +7101,7 @@ for (const dialog of document.querySelectorAll("dialog")) {
   dialog.addEventListener("close", () => {
     if (dialog.id === "detail") {
       abortReleaseNotes();
+      clearPcStatusTimer();
       restoreDetailFocus();
     }
     if (pendingRefresh && !document.hidden && !document.querySelector("dialog[open]")) {
@@ -7062,6 +7120,7 @@ $("detail").addEventListener?.("cancel", (event) => {
 });
 $("detail").onclose = () => {
   setDetailBeforeClose(null);
+  clearPcStatusTimer();
   detailSeq++;
   if (detailAbort) {
     detailAbort.abort();

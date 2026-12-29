@@ -32,3 +32,8 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Verify review priority across branch synchronization, restart, rejected updates, expiry and a second push.
 - [x] Check the order of existing individual work after a split and run the repository gates.
+
+## Dashboard visibility for Bookmark Save batching and billing routing
+
+- [x] Verify read-only `STITCH_PC_BILLING` polling (`auto` only, ETag, 404/expiry clearing, rate-limit respect), `loop_pc` `firstSeen` wait tracking, `bookmark_groups` / `reviewUntil` status descriptions, live in-dialog timer refresh, and zero changes to `tools/pc-ci/`.
+- [x] Update operator guides (`README.md`, `tools/pc-ci/README.md`) and dashboard `#help` (`src/page.ts`) with exact labels, 5-minute warning behavior, refresh cadence, and lack of host telemetry. Production rollout remains separate from local verification.

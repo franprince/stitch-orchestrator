@@ -22,3 +22,7 @@ Verify the direct job independently of the workflow status in the worker and PC 
 ## Keep an individual turn after a branch update
 
 Use the exact previous head and the workspace's sent update receipt to bind a short review window to the new head in bookmark_groups. Reuse Loop review and fresh offers before selecting the new revision for individual verification. Give unvisited synchronized heads a chance ahead of ordinary unvisited tasks. Check restart, expiry and competing selections in the scheduler tests and verify the deployed queue against GitHub.
+
+## Dashboard visibility for Bookmark Save batching and billing routing
+
+Read `STITCH_PC_BILLING` through a least-privilege read-only GitHub client (`billingVariableAPI`) cached by `BillingRouteCache` on scheduled `Metrics.poll` ticks, query `loop_pc` (tracking `firstSeen` wait duration) and `bookmark_groups` (including `reviewUntil`) in `src/pc-status.ts`, distinguish `BookmarkGroup.description(pr)` states in `src/bookmark-group.ts`, expose `pcStatus` in `Dashboard.snapshot()` and ETag, and render live-updating **Respaldo en PC y lotes** and inline **CI de pull requests** billing status in `src/ui/panel.js` with updated operator docs and help.

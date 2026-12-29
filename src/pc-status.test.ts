@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Dashboard } from "./dashboard";
 import { billingVariableAPI, GitHubError } from "./github";
 import { Loops } from "./loops";
+import { loopFallback } from "./managed-ci";
 import { GitHubLogin } from "./oauth";
 import {
   BillingRouteCache,
@@ -243,6 +244,79 @@ test("pcQueueStatus resets wait age when run or attempt changes for the same PR 
   expect(afterNewRun.oldestSince).toBe(newRunPoll - 10_000);
   expect(afterNewRun.items[0]?.since).toBe(newRunPoll - 10_000);
   expect(seen.size).toBe(1);
+});
+
+test("loopFallback persists initial created wait timestamp across heartbeats, restarts, and legacy 7-column loop_pc tables", () => {
+  const realNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  try {
+    const { db } = new Queue();
+    const head = "a".repeat(40);
+    const base = "b".repeat(40);
+    const req = { run: 400, attempt: 1, checkIds: [10], direct: true as const };
+
+    // Initial worker save at T = 0 (no dashboard visits yet)
+    loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save(req);
+
+    // Worker heartbeats at T = +2m, +4m, +8m without any dashboard traffic
+    for (const min of [2, 4, 8]) {
+      now = 1_700_000_000_000 + min * 60_000;
+      loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save(req);
+    }
+
+    // First dashboard visit (empty firstSeen map, simulating cold visit or restart)
+    // must report the original T = 0 start time rather than the T = +8m heartbeat.
+    const coldSeen = new Map<string, number>();
+    const snap = pcQueueStatus(db, coldSeen, ["bookmark-save"], now + 10_000);
+    expect(snap.count).toBe(1);
+    expect(snap.oldestSince).toBe(1_700_000_000_000);
+    expect(snap.items[0]?.since).toBe(1_700_000_000_000);
+    expect(snap.items[0]?.updated).toBe(1_700_000_000_000 + 8 * 60_000);
+
+    // New attempt resets created timestamp
+    now += 60_000;
+    const retryAt = now;
+    loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save({
+      ...req,
+      attempt: 2,
+    });
+    const afterRetry = pcQueueStatus(db, new Map(), ["bookmark-save"], now + 5_000);
+    expect(afterRetry.oldestSince).toBe(retryAt);
+
+    // Clearing (updated = 0) and re-saving same run/attempt resets created timestamp
+    loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save(undefined);
+    now += 60_000;
+    const requeuedAt = now;
+    loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save({
+      ...req,
+      attempt: 2,
+    });
+    const afterRequeue = pcQueueStatus(db, new Map(), ["bookmark-save"], now + 5_000);
+    expect(afterRequeue.oldestSince).toBe(requeuedAt);
+
+    // Legacy 7-column loop_pc table migrates cleanly via ALTER TABLE and preserves existing updated as initial created
+    const legacy = new Queue();
+    legacy.db.run(
+      "CREATE TABLE loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
+    );
+    const legacyStart = now - 6 * 60_000;
+    legacy.db.run("INSERT INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
+      "bookmark-save",
+      99,
+      "stitch/old",
+      head,
+      base,
+      JSON.stringify(req),
+      legacyStart,
+    ]);
+    loopFallback(legacy.db, "bookmark-save", 99, "stitch/old", head, base).save(req);
+    const migrated = pcQueueStatus(legacy.db, new Map(), ["bookmark-save"], now + 5_000);
+    expect(migrated.count).toBe(1);
+    expect(migrated.oldestSince).toBe(legacyStart);
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test("bookmarkGroupStatus reads active, waiting, and separate states only for the requested workspace", () => {
