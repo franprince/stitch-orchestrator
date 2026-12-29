@@ -4,7 +4,7 @@ import { GITHUB_OWNER } from "./config";
 import { type API, bookmarkPublisher, loopPullAPI } from "./github";
 import { githubFeedback } from "./github-review";
 import { loopCI } from "./loop-ci";
-import { fingerprint, type LoopEffects, reviewSlots } from "./loop-effects";
+import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopFallback, trustedCI } from "./managed-ci";
 import { createVerifiedCommit, testMerge } from "./original-pr";
 import { fullName } from "./queue";
@@ -39,10 +39,10 @@ type State = {
 const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
 const member = ({ item }: Approved) => ({ pr: item.pr, sha: item.head_sha });
 
-// At most four reviews reach this point per project and cycle. Try each
+// Check up to four already reviewed sources independently of session capacity. Try each
 // subset so one large or overlapping change cannot strand a compatible set.
 export function compatible(offers: Approved[], size: number) {
-  const candidates = offers.slice(0, reviewSlots.project);
+  const candidates = offers.slice(0, 4);
   let best: Approved[] = [];
   for (let mask = 1; mask < 1 << candidates.length; mask++) {
     const subset = candidates.filter((_, i) => mask & (1 << i));
@@ -180,6 +180,9 @@ export class BookmarkGroup {
       this.workspace,
       JSON.stringify(this.state),
     ]);
+  }
+  get integrating() {
+    return !!this.state.active;
   }
   priority(pr: number, sha: string) {
     const { active, waiting, separate } = this.state;
