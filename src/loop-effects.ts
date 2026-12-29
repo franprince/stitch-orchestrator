@@ -11,7 +11,7 @@ import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "./stitch";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
-export const reviewSlots = { project: 4, worker: 12 };
+export const reviewSlots = { project: 1, worker: 12 };
 const hour = 3600_000;
 const routineClaims = `kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','routine-dependency')
   AND state IN ('sent','unknown') AND json_extract(result,'$.provider') IS NOT 'codex'`;

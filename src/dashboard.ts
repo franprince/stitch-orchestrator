@@ -676,24 +676,45 @@ export class Dashboard {
       form.get("batch")
     )
       return { result: "invalid" };
-    const { num, sha } = target;
-    const row = this.reviewRows([], this.metrics.pullRows(ownRepo, num)).find(
-      (r) => r.num === num && r.sha === sha,
-    );
-    if (action === "merge") {
-      if (!row?.canMerge) return { result: "stale" };
-      const response = await this.codex.merge(row.num, sha, authorized);
-      if (response.result === "merged") this.metrics.markMerged(row);
-      return response;
+    const owner = this.reviewOwner();
+    if (owner !== undefined && owner !== target.num) return { result: "stale" };
+    const done = this.worker.turns.claim(ownRepo, "review");
+    if (!done) return { result: "stale" };
+    try {
+      const { num, sha } = target;
+      const row = this.reviewRows([], this.metrics.pullRows(ownRepo, num)).find(
+        (r) => r.num === num && r.sha === sha,
+      );
+      if (action === "merge") {
+        if (!row?.canMerge) return { result: "stale" };
+        const response = await this.codex.merge(row.num, sha, authorized);
+        if (response.result === "merged") this.metrics.markMerged(row);
+        return response;
+      }
+      if (row?.reviewAction?.status !== "ready") return { result: "stale" };
+      return await this.codex.send(row.num, sha, authorized);
+    } finally {
+      done();
     }
-    if (row?.reviewAction?.status !== "ready") return { result: "stale" };
-    return this.codex.send(row.num, sha, authorized);
   }
   private loopBlocks = new Map<
     string,
     { reason: string; manual: boolean; retryAt?: number; failed?: boolean; hideRetry?: boolean }
   >();
   private loopRevision = 0;
+  reviewOwner() {
+    const receipts = this.codex.allReceipts();
+    return this.metrics.rowsForRepos([ownRepo]).find((row) => {
+      if (row.state !== "OPEN") return false;
+      const receipt = receipts.exact.get(row.num + ":" + row.sha);
+      return (
+        row.codexReview === "RUNNING" ||
+        (!row.codexReview &&
+          receipt &&
+          this.worker.controls.elapsed(ownRepo, receipt.requested) < 3600000)
+      );
+    })?.num;
+  }
   private advancing = false;
   private loopChecked = new Map<string, number>();
   private nextLoopCheck = 0;
@@ -709,6 +730,8 @@ export class Dashboard {
       return;
     const linked = this.loops.automaticPRs(ownRepo);
     if (!linked.size) return;
+    const done = this.worker.turns.claim(ownRepo, "review");
+    if (!done) return;
     this.advancing = true;
     try {
       const rows = this.metrics
@@ -720,16 +743,17 @@ export class Dashboard {
       const live = new Set(rows.map(keyFor));
       for (const key of this.loopChecked.keys()) if (!live.has(key)) this.loopChecked.delete(key);
       const blocks = new Map([...this.loopBlocks].filter(([key]) => live.has(key)));
+      const owner = this.reviewOwner();
       const candidates = rows
         .filter((row) => {
+          if (owner !== undefined && owner !== row.num) return false;
           const block = blocks.get(keyFor(row));
           return block?.retryAt !== undefined ? now >= block.retryAt : !block?.manual;
         })
         .sort(
           (a, b) => (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0),
         );
-      let sent = false;
-      for (const row of candidates.slice(0, 2)) {
+      for (const row of candidates.slice(0, 1)) {
         if (githubRetryAt()) break;
         const key = keyFor(row);
         const current = (base?: string) => {
@@ -743,7 +767,7 @@ export class Dashboard {
             latest.codexReview === row.codexReview
           );
         };
-        if (sent && !["CLEAN", "APPROVED"].includes(row.codexReview ?? "")) continue;
+
         this.nextLoopCheck = now + 30_000;
         this.loopChecked.set(key, now);
         blocks.delete(key);
@@ -757,7 +781,7 @@ export class Dashboard {
             this.metrics.markMerged(row);
             break;
           }
-          if (result === "sent" || result === "evaluated" || result === "updated") sent = true;
+
           if (result === "sensitive")
             blocks.set(key, {
               reason: "La evaluación del diff no autorizó el procesamiento automático.",
@@ -833,6 +857,7 @@ export class Dashboard {
       this.loopBlocks = blocks;
       this.loopRevision++;
     } finally {
+      done();
       this.advancing = false;
     }
   }
@@ -1732,6 +1757,8 @@ export class Dashboard {
       let ok = false;
       let reason: string | undefined =
         "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.";
+      const done = this.worker.turns.claim(batch.repo, "batch");
+      if (!done) return respond("Proyecto ocupado", 409);
       try {
         const res =
           form.get("retry") === "timeout" && !proof
@@ -1758,6 +1785,8 @@ export class Dashboard {
         code = "error";
         ok = false;
         reason = "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.";
+      } finally {
+        done();
       }
       if (!authorized())
         return mutationResponse({
