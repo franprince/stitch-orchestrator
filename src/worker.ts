@@ -1402,12 +1402,13 @@ export class Worker {
     return { kind: "ready", item, latest, base_sha, previousPC, failure };
   }
 
-  private async nextPlan(r: Repo, reserved?: Set<number>): Promise<Plan | undefined> {
-    const requests = this.requests.pending(r);
-    if (reserved && !requests.length) return this.plan(r, false, reserved);
-    // The queue records priority, never permission. A busy project can have
-    // accumulated corrections over several CI polls or a worker restart.
-    if (!requests.length) {
+  private async nextPlan(r: Repo, held = this.findHeld([r])): Promise<Plan | undefined> {
+    // Unfinished work owns the project, but only active work uses a global slot.
+    const reserved = reservations(held, r);
+    const owner = reserved.values().next().value;
+    const allowed = (pr: number) => !owner || reserved.get(pr) === owner;
+    const requests = this.requests.pending(r).filter((x) => allowed(x.num));
+    if (!owner && !requests.length) {
       const queued = this.store.queuedRepair(r);
       if (queued) {
         const api = this.client(r);
@@ -1429,7 +1430,8 @@ export class Worker {
     }
     // These candidates are derived from fresh Loop evidence. Do not persist
     // them as owner requests that would survive disabling automation.
-    const automatic = this.loopTargets?.(r).filter((target) => target.astraBatch) ?? [];
+    const automatic =
+      this.loopTargets?.(r).filter((target) => target.astraBatch && allowed(target.num)) ?? [];
     const automaticSet = new Set(automatic);
     const candidates: {
       request: ReviewRequest;
@@ -1441,7 +1443,6 @@ export class Worker {
     if (requests.length || automatic.length) {
       const history = this.listForRepos([r]);
       for (const request of [...requests, ...automatic]) {
-        if (reserved?.has(request.num)) continue;
         const target = reviewTarget(history, request);
         if (!target) {
           if (!automaticSet.has(request))
@@ -1462,8 +1463,9 @@ export class Worker {
       }
     }
     // An integration blocking a manual request may itself need recovery.
-    // Prefer the unaffected sibling of a mixed batch, then the oldest recovery.
-    const queue = this.findRecovering(r)
+    // Prefer unchanged siblings within the current batch.
+    const queue = held
+      .filter((b) => b.state === "recovering" && b === owner)
       .flatMap((b) =>
         (b.recovery ?? [])
           .filter((row) => row.status === "queued")
@@ -1473,9 +1475,9 @@ export class Worker {
             changed: !row.sha || !includesRevision(b, row.pr, row.sha),
           })),
       )
-      .sort((a, b) => Number(a.changed) - Number(b.changed) || a.b.started - b.b.started);
+      .sort((a, b) => Number(a.changed) - Number(b.changed));
     for (const { b, row } of queue) {
-      if (!row.sha || reserved?.has(row.pr) || requests.some((x) => x.num === row.pr)) continue;
+      if (!row.sha || requests.some((x) => x.num === row.pr)) continue;
       candidates.push({
         request: { repo: r, num: row.pr, sha: row.sha },
         parent: b,
@@ -1485,9 +1487,10 @@ export class Worker {
       });
     }
     if (!requests.length && !candidates.length) {
-      const plan = await this.plan(r, false);
+      const plan = owner ? undefined : await this.plan(r, false);
       if (plan || this.planningNote(r)?.status === "blocked") return plan;
       for (const prior of this.findWaiting([r])) {
+        if (owner && prior.id !== owner.id) continue;
         if (!this.declinedRepair(prior) || !this.repairEnabled(r, prior.items[0])) continue;
         const repair = await this.repairPlan(r, prior.items[0], prior.base_sha, prior.id);
         if (repair) return repair;
@@ -1643,9 +1646,7 @@ export class Worker {
       },
     );
     if (winner) return winner;
-    // A pending review may itself be waiting on the reserved CI retry. Do
-    // not let the ordinary queue take either source at a different revision.
-    const excluded = new Set(reserved);
+    const excluded = new Set<number>();
     for (const request of requests) excluded.add(request.num);
     if (first) {
       // Keep the original single-PR plan if no compatible sibling fits.
@@ -1655,7 +1656,7 @@ export class Worker {
         items,
         manual: first.manual,
       };
-      if (items.length < batchSize && inspected < maxBatchSize) {
+      if (!owner && items.length < batchSize && inspected < maxBatchSize) {
         await this.fillPlan(
           r,
           api,
@@ -1671,7 +1672,7 @@ export class Worker {
       return group;
     }
     // Preserve any per-PR waits discovered during individual recovery.
-    if ((!requests.length || reserved) && !open.integrating())
+    if (!owner && !requests.length && !open.integrating())
       return this.fillPlan(r, api, open.rows, undefined, excluded, maxBatchSize, pullCache);
     if (!this.planNotes.hasProjectNote(r))
       this.note(r, {
@@ -3566,13 +3567,11 @@ export class Worker {
           return this.save(b, "hold", "Candidate or inputs stale", {
             code: "candidate_or_inputs_stale",
           });
-        if (!this.admitted(api, b.repo, source.item, b.base_sha))
-          return "waitingForAdmission" as const;
+        if (!this.admitted(api, b.repo, source.item, b.base_sha)) return;
         items = [source.item];
         const failure = await sourceCI(api, b.repo, source.item, b.direct.branch);
-        if (!failure || failure === "waiting") return "waitingForAdmission" as const;
-        if (!b.manual && this.loopAdmission?.(b.repo, b.pr!, b.head!, b.base_sha) === false)
-          return "waitingForAdmission" as const;
+        if (!failure || failure === "waiting") return;
+        if (!b.manual && this.loopAdmission?.(b.repo, b.pr!, b.head!, b.base_sha) === false) return;
         inputs.failures.push(failure);
       }
       await this.launch(
@@ -4331,32 +4330,17 @@ export class Worker {
 
   private async dispatch(r: Repo, participants: Repo[], expired?: Batch) {
     this.planNotes.clear(r);
-    if (this.projectCIWait(r)) return this.continueScope(r, participants);
+    const history = this.findHeld([r]);
+    if (this.projectCIWait(r, history)) return this.continueScope(r, participants);
     const pending = this.findPending(r);
-    let reserved: Set<number> | undefined;
-    if (pending) {
-      if (pending.state !== "retryQueued" || !pending.pr)
-        return this.dispatchRecovery(pending, participants);
-      if ((await this.step(pending, true, participants)) !== "waitingForAdmission") return;
-      // A corrected original head can be a new queue entry. Reserve the
-      // entire PR until its retry is replaced, even across worker restarts.
-      reserved = new Set(this.store.listPending(r).flatMap((b) => b.items.map((i) => i.pr)));
+    if (pending?.state === "retryQueued" && pending.pr) {
+      await this.step(pending, true, participants);
+      return;
     }
-    if (
-      expired &&
-      !this.requests.pending(r).length &&
-      !expired.items.some((i) => reserved?.has(i.pr))
-    ) {
-      // A missing approval or a late result must not take the project's
-      // turn away from independent PRs. Only launch persists a replacement.
-      await this.dispatchRecovery(expired, participants);
-      if (
-        !this.canLaunch(r, participants) ||
-        this.store.snapshot(expired.id) !== JSON.stringify(expired)
-      )
-        return;
-    }
-    const plan = await this.nextPlan(r, reserved);
+    if (pending) return this.dispatchRecovery(pending, participants);
+    if (expired && !this.requests.pending(r).some((x) => expired.items.some((i) => i.pr === x.num)))
+      return this.dispatchRecovery(expired, participants);
+    const plan = await this.nextPlan(r, history);
     if (!plan) return;
     const verifiedScopeRepair = this.consumeVerifiedScopeRepair(plan);
     // A request may arrive while the ordinary planner is reading GitHub.

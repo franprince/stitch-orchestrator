@@ -48,3 +48,8 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Verified a saturated review queue, invalid empty replies, eventual authenticated results and fair rotation. A malformed commit never grants approval.
 - [x] Reproduced the active task transition after successful CI, expiry and revision changes. Operator guides and help updated. Biome, TypeScript, 1,385 Bun tests and 101 PC tests passed locally. The deployment is verified separately.
+
+## Per-project runner override
+
+- [x] Tested per-project choices, rejected unsupported modes, pauses, stale writes, manual routing and automatic expiry.
+- [x] Verified Biome, typecheck, 1,389 Bun tests and 105 dispatcher tests. Documented timer installation and rollback. Production verification follows the merged release.

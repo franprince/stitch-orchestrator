@@ -3,6 +3,7 @@ import { apiQuotas } from "./api-quotas";
 import { resultTimedOut } from "./auto-recovery";
 import { BlockResolutions } from "./block-resolution";
 import { checks, inferredCI, workflows } from "./ci-config";
+import { ciDashboard } from "./ci-log";
 import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
 import { ConflictFixes } from "./conflict-fixes";
 import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
@@ -39,7 +40,7 @@ import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
-import { parseNonNegativeInt } from "./quota";
+import { parseNonNegativeInt, supportsDirectPC } from "./quota";
 import type { OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
@@ -970,6 +971,7 @@ export class Dashboard {
     const projectSettings = prRepos.map((repo) => ({
       repo,
       ci: policies?.[repo]?.ci ?? "auto",
+      ...(supportsDirectPC(repo) && { directPC: true }),
       workflows:
         repo === ownRepo
           ? orchestratorJobs.map(([file, job]) => ({ file, jobs: [job] }))
@@ -1109,6 +1111,16 @@ export class Dashboard {
     for (const [k, v] of this.sessions) if (v.expires <= now) this.sessions.delete(k);
     const sid = dashboardSession(req);
     const session = this.sessions.get(sid);
+    if (req.method === "GET" && path === "/dashboard/ci") {
+      if (!session) return respond("", 401);
+      headers.set(
+        "Content-Security-Policy",
+        headers
+          .get("Content-Security-Policy")!
+          .replace("style-src 'self'", `style-src 'nonce-${nonce}'`),
+      );
+      return respond(await ciDashboard(nonce));
+    }
     if (req.method === "GET" && path === "/dashboard/loops/apps") {
       if (!session) return respond("", 401);
       if (!this.loopApps || !this.loops) return respond("", 503);

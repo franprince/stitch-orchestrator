@@ -7,3 +7,5 @@
 5. Criterion 6. Add unit and planner concurrency tests in `src/concurrency.test.ts` and `src/worker-concurrency.test.ts` covering sliding-window throughput, early-exit cancellation, pull reuse, `mergeable === null` conflict re-reads, deterministic out-of-order consumption, drain deadlock prevention, and `shouldSkip` error suppression. Run all CI parity checks locally and keep spec records synchronized.
 
 Keep admission and repair selection in the ordered consumer of `fillPlan`. Exercise the case where a later file list finishes first and the first PR fills the batch.
+
+Use persisted batch and recovery states to restrict planning and dashboard availability. Keep pending CI retries exclusive. Verify restarts, manual queues, timeout and terminal release.
