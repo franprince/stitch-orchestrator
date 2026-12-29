@@ -546,6 +546,7 @@ function unblockDialog(rows) {
     };
     let remainingProposals = [];
     let lastOutcome = null;
+    let offeredRetry = [];
 
     function retryState() {
       const allRetry = retryTasks();
@@ -707,9 +708,13 @@ function unblockDialog(rows) {
     function syncRetryControls(retryBtn) {
       clearRetryTimer();
       resultsCooldown.replaceChildren();
-      if (!retryBtn) return;
+      if (!retryBtn) {
+        offeredRetry = [];
+        return;
+      }
       const { allRetry, retryAt, cooldownBlocksDiscard, cooldownBlocksAll, runnableRetry } =
         retryState();
+      offeredRetry = runnableRetry;
       const retryCount = cooldownBlocksAll ? allRetry.length : runnableRetry.length;
       retryBtn.textContent = "Reintentar pendientes (" + retryCount + ")";
       retryBtn.disabled = cooldownBlocksAll;
@@ -724,17 +729,19 @@ function unblockDialog(rows) {
       clearRetryTimer();
       resultsCooldown.replaceChildren();
       proposalsSection.replaceChildren();
+      offeredRetry = [];
       const allRetry = retryTasks();
       const controls = [close];
       let disableProposals = null;
       if (allRetry.length) {
         const retryBtn = el("button", remainingProposals.length ? "btn" : "btn primary");
         retryBtn.onclick = () => {
+          if (running || retryBtn.disabled) return;
           const activeCooldown = activeGithubRetryAt() > 0;
-          const currentAll = retryTasks();
-          const target = activeCooldown
-            ? currentAll.filter((t) => t.action !== "discard")
-            : currentAll;
+          const offeredKeys = new Set(offeredRetry.map((t) => prKey(t.r)));
+          const target = retryTasks().filter(
+            (t) => offeredKeys.has(prKey(t.r)) && (!activeCooldown || t.action !== "discard"),
+          );
           if (!target.length) return;
           disableProposals?.();
           return runPass(target, { retryPass: true });
@@ -790,6 +797,7 @@ function unblockDialog(rows) {
     async function runPass(passTasks, { secondPass = false, retryPass = false } = {}) {
       clearRetryTimer();
       resultsCooldown.replaceChildren();
+      offeredRetry = [];
       stopRequested = false;
       stop.disabled = false;
       stop.textContent = "Detener";

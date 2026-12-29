@@ -2845,3 +2845,100 @@ test("network abort after a prior per-PR error counts only unsent PRs as unsent 
     ]);
   }
 });
+
+test("clicking retry after GitHub quota expires but before visual refresh submits only the PRs offered by the button", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const clock = createFakeClock(1_700_000_000_000);
+  const retryAt = clock.now() + 5 * 60_000;
+  const calls: string[] = [];
+  let fail14 = true;
+  let rateLimit12 = true;
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "discard/12" && rateLimit12) {
+      rateLimit12 = false;
+      return Response.json({ csrf: data.csrf, result: "rate_limited", retryAt });
+    }
+    if (key === "astra/14" && fail14) {
+      fail14 = false;
+      return new Response("stale", { status: 409 });
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data, clock);
+  const rows = [12, 13, 14].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  const reviewSelect = h.findAll(root, (n) => n.tag === "select")[0]!;
+  reviewSelect.value = "discard";
+  reviewSelect.onchange?.();
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+
+  // Keep #12 and #13 as discard, switch #14 to astra
+  const perPrSelects = h.findAll(root, (n) => n.tag === "select");
+  perPrSelects[2]!.value = "astra";
+  perPrSelects[2]!.onchange?.();
+
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+  const [, retryBtn] = h.findAll(footer, (n) => n.tag === "button");
+
+  expect(calls).toEqual(["discard/12", "astra/14"]);
+  expect(retryBtn.textContent).toBe("Reintentar pendientes (1)");
+  expect(retryBtn.disabled).toBeFalse();
+  expect(clock.pendingCount()).toBe(1);
+
+  // Quota expires (Date.now() >= retryAt), but the +50ms UI refresh timer has not fired yet
+  clock.advanceBy(5 * 60_000 + 25);
+  expect(clock.pendingCount()).toBe(1);
+  expect(retryBtn.textContent).toBe("Reintentar pendientes (1)");
+  expect(retryBtn.disabled).toBeFalse();
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(1);
+
+  // Clicking the button while it still announces 1 PR must only submit astra/14, never the 2 discards
+  await (retryBtn.onclick?.() as unknown as Promise<void>);
+  expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
+
+  // After astra/14 finishes, the refreshed footer explicitly offers the 2 remaining closes
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
+  const [, retryDiscardsBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryDiscardsBtn.textContent).toBe("Reintentar pendientes (2)");
+  expect(retryDiscardsBtn.disabled).toBeFalse();
+  expect(progress.textContent).toBe(
+    "1 de 3 · 2 postergados · Podés reintentar 2 PRs pendientes desde acá.",
+  );
+
+  // Explicit click on the refreshed button now closes #12 and #13
+  await (retryDiscardsBtn.onclick?.() as unknown as Promise<void>);
+  expect(calls).toEqual(["discard/12", "astra/14", "astra/14", "discard/12", "discard/13"]);
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
+});
