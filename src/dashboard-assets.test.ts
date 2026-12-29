@@ -852,6 +852,22 @@ test("live views separate all running work from waits, project capacity and the 
     get,
     { querySelectorAll: () => [] },
     {
+      prRepos: ["one", "two", "bookmark-save", "stitch-orchestrator", "new-import", "paused"],
+      stopped: ["paused"],
+      processingCounts: {
+        "bookmark-save": { eligible: 2, active: 2 },
+        "stitch-orchestrator": { eligible: 0, manual: 1 },
+        "new-import": { eligible: 1 },
+      },
+      loopIntegrations: [
+        {
+          repo: "bookmark-save",
+          prs: [136, 147],
+          pr: 178,
+          pc: true,
+          detail: "Verificando CI combinado",
+        },
+      ],
       turns: [{ repo: "one", eligible: 7, status: "waiting" }],
       batchProgress: [
         {
@@ -883,7 +899,7 @@ test("live views separate all running work from waits, project capacity and the 
       { title: "paused", state: "ACTIVE", paused: true, repo: "one" },
       { title: "queued", state: "CODEX_QUEUED", repo: "one" },
     ],
-    running: [{ at: now, description: "Sincronizar tareas de Loop" }],
+    running: [{ at: now, description: "stitch-orchestrator · Sincronizar tareas de Loop" }],
     batches: [],
     pc: [],
     releases: [],
@@ -893,12 +909,24 @@ test("live views separate all running work from waits, project capacity and the 
     held: [{ repo: "two", pr: 33, reason: "Falta un cambio" }],
     events: [{ at: now, description: "Fin · Actualizar PRs" }],
   });
-  expect(get("live-slots").textContent).toBe("0/4");
+  expect(get("live-slots").textContent).toBe("0/4 turnos");
   expect(get("live-count").textContent).toBe(7);
   expect(get("live-jobs").children.join(" ")).toContain("task 5");
+  expect(get("live-jobs").children.join(" ")).toContain("Worker stitch-orchestrator Sincronizar");
   expect(get("live-jobs").children.join(" ")).not.toContain("paused");
-  expect(get("live-wait-count").textContent).toBe(4);
+  expect(get("live-wait-count").textContent).toBe(5);
   expect(get("live-waits").children.join(" ")).toContain("#33 · Falta un cambio");
-  expect(get("live-projects").children.join(" ")).toContain("#12 · Revisión pendiente");
+  const projects = get("live-projects").children;
+  expect(projects).toHaveLength(7);
+  expect(projects[0]).toContain("#12 · Revisión pendiente");
+  expect(projects[1]).toContain("two");
+  expect(projects[2]).toContain(
+    "CI en PC bookmark-save #136, #147 → #178 · Verificando CI combinado 2 elegibles",
+  );
+  expect(projects[3]).toContain("Manual stitch-orchestrator");
+  expect(projects[4]).toContain("En cola new-import");
+  expect(projects[4]).toContain("1 elegible");
+  expect(projects[5]).toContain("En pausa paused");
+  expect(projects[6]).toContain("6 proyectos");
   expect(get("live-log").children.join(" ")).toContain("Actualizar PRs");
 });

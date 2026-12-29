@@ -97,3 +97,5 @@ Keep live worker activity pinned across views and filters, independent of batch 
 Give running work, waits, native batch slots and worker events separate views in the sticky panel. Count all current tasks, excluding queued, paused and stale work from the running count. Explain each project's capacity and blocking PR from the complete inventory. Differentiate waits that reserve only a PR. Keep the last reading visible on failed polls.
 
 Explain a mixed queue with the specific PRs waiting for Loop and the remaining candidate count, including when a deferred recovery is newer than the project inventory.
+
+The live Lotes view must list every dashboard project once, in the same order as the overview, including projects with no shared worker turn or current PR. Use the complete inventory for project attribution and counts, independent of filters and pagination. Show current integrations and checks alongside review, pause and idle states. Identify the worker's shared capacity separately from the number of projects. Never grant a project dispatch permissions or consume a slot for displaying it.

@@ -1147,6 +1147,7 @@ export class Dashboard {
         ? [
             {
               repo: b.repo,
+              pr: b.pr,
               prs: b.items.map((i) => i.pr),
               detail: b.loop.detail,
               pc: b.waitingOnPC,
