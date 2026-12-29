@@ -19,3 +19,11 @@ Reuse ordered candidate evaluation for a bounded second pass over current direct
 ## Maximum simultaneous project progress
 
 Track active checks and new dispatch attempts per repository. Recompute free slots and quota order on each settlement. Reserve capacity for unfinished plans only until a durable batch takes over. Release each repository independently so Loop can advance. Use the existing coalesced worker wake after completion or new Loop approval. Verify slow peers, overlapping polls, restarts, pauses and reduced limits. Deploy worker and dashboard together after verification.
+
+## Shared project turns
+
+Admit work from the complete registry through a single SQLite transaction shared by worker and PC. Rotate on dispatch and refill from waiting projects. Count execution separately from reservations.
+
+## Independent task selection
+
+Reproduce the production case with queued and waiting PR repairs. Keep each PR reservation in place and distinguish it from a live project claim before task selection.

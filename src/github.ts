@@ -605,11 +605,10 @@ export function postMergeAPI(repo: string, request = fetch): API {
   };
 }
 
-// The managed Loop integrator can publish a new candidate only in Bookmark
-// Save's dedicated namespace. Source branches and develop have no ref writer.
-export function bookmarkPublisher(id: string, request = fetch): API {
+// Only the integration namespace is writable. Never modify a source branch or develop.
+export function bookmarkPublisher(id: string, request = fetch, repo = "bookmark-save"): API {
   if (!/^[a-f0-9]{32}$/.test(id)) throw Error("Invalid group");
-  const api = repository("bookmark-save", request);
+  const api = repository(repo, request);
   const branch = "stitch/integration-" + id;
   const ref = "refs/heads/" + branch;
   return (path, method = "GET", body) => {

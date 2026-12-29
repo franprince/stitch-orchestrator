@@ -47,6 +47,7 @@ import {
 import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor } from "./processing";
+import { projectUsage } from "./project-planner";
 import type { Repo } from "./queue";
 import { parseNonNegativeInt, supportsDirectPC } from "./quota";
 import { formatKnownBatchReason, type OnboardingStatus } from "./reasons";
@@ -361,6 +362,7 @@ export class Dashboard {
   loops?: Loops;
   loopApps?: LoopApps;
   get scopes() {
+    if (this.loopApps?.unified) return [...this.loopApps.repos];
     return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
   }
   metrics: Metrics;
@@ -1035,7 +1037,9 @@ export class Dashboard {
       .map((repo) => this.worker.selectors.view(repo));
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
     const controlState = this.worker.controls.read();
+    const usage = this.worker.turns.planner ? projectUsage(this.worker.q.db) : undefined;
     const quota = this.worker.budget(this.batchRepos, controlState);
+    if (usage) quota.activeRepos = usage.active.map((p) => p.repo);
     const stopSet = new Set(stopped);
     const isStopped = (repo: Repo) => stopSet.has("*") || stopSet.has(repo);
     const hasNewerBatch = newerBatchLookup(history);
@@ -1112,6 +1116,53 @@ export class Dashboard {
       };
     });
     const turnList = turns(rows);
+    if (usage) {
+      const candidates = Map.groupBy(
+        rows.filter((r) => r.processing?.status === "eligible"),
+        (r) => r.repo,
+      );
+      const running = new Map(usage.active.map((p) => [p.repo, p]));
+      for (const repo of prRepos) {
+        const eligible = candidates.get(repo) ?? [];
+        let turn = turnList.find((t) => t.repo === repo);
+        if (!turn) {
+          const first =
+            eligible.find((r) => r.processing?.reason) ??
+            rows.find((r) => r.repo === repo && r.state === "OPEN" && r.processing?.reason);
+          turn = {
+            repo,
+            status: isStopped(repo) ? "blocked" : first ? "waiting" : "idle",
+            eligible: eligible.length,
+            loopWaiting: eligible.filter((r) => r.processing?.waitingForLoop).length,
+            reason: first
+              ? "#" + first.num + " · " + first.processing?.reason
+              : eligible.length
+                ? "Falta confirmar el próximo paso de Loop."
+                : undefined,
+          };
+          turnList.push(turn);
+        }
+        const work = running.get(repo);
+        if (work) {
+          turn.status = "active";
+          turn.reason =
+            work.stage +
+            (work.pr ? " · #" + work.pr : "") +
+            (work.stale ? " · Última lectura sin actualizar" : "");
+          if (
+            !history.some(
+              (b) =>
+                b.id === turn.batchId &&
+                ["awaiting", "checking", "merging", "closing"].includes(b.state),
+            )
+          )
+            delete turn.batchId;
+        } else if (usage.reserved.includes(repo)) {
+          turn.status = "planning";
+          turn.reason = "Turno reservado. Falta confirmar la ejecución.";
+        }
+      }
+    }
     const progress = batchProgress(turnList, history, rows, this.worker);
     const integrations = integrationRows(this.worker, this.batchRepos);
     if (integrations.length) {
@@ -1127,11 +1178,19 @@ export class Dashboard {
     const byPR = indexRows(rows);
     const latest = latestBatches(batches);
     const byBatch = indexBatches(batches);
+    const mapped = projectBatches(latest, turnList, reviewing, stopped);
+    const projectMap = usage
+      ? mapped.filter((b) =>
+          usage.active.some((p) => p.repo === b.repo && (!b.loop || p.pr === b.pr)),
+        )
+      : mapped;
+    const work = usage?.active.filter((p) => !projectMap.some((b) => b.repo === p.repo));
     return {
+      work,
       prRepos,
       enabled,
       policies: controlState.projects,
-      quota,
+      quota: { ...quota, ...(usage && { reservedRepos: usage.reserved }) },
       stopped,
       selectors,
       rows,
@@ -1142,7 +1201,7 @@ export class Dashboard {
       batches,
       byPR,
       latest,
-      projectMap: projectBatches(latest, turnList, reviewing, stopped),
+      projectMap,
       byBatch,
     };
   }
@@ -1169,6 +1228,7 @@ export class Dashboard {
       byPR,
       latest,
       projectMap,
+      work,
       byBatch,
     } = this.loadState(version);
     // A busy project should not hide another project's most recent release.
@@ -1252,6 +1312,7 @@ export class Dashboard {
       projectMap: queryBatches(batches, rows, new URLSearchParams("map=current"), stopped, {
         byPR,
         projectMap,
+        work,
       }),
       unblockTargets: currentBatches.unblockTargets,
       unblockCount: currentBatches.unblockCount,
@@ -1351,8 +1412,8 @@ export class Dashboard {
     };
   }
   listBatches(params: URLSearchParams) {
-    const { rows, batches, stopped, byPR, latest, projectMap } = this.loadState();
-    return queryBatches(batches, rows, params, stopped, { byPR, latest, projectMap });
+    const { rows, batches, stopped, byPR, latest, projectMap, work } = this.loadState();
+    return queryBatches(batches, rows, params, stopped, { byPR, latest, projectMap, work });
   }
   listPRs(params: URLSearchParams) {
     const { enabled, rows, batches, byPR, byBatch } = this.loadState();
@@ -1385,6 +1446,7 @@ export class Dashboard {
     });
     return {
       ...this.worker.activity.snapshot(),
+      ...(this.worker.turns.planner && { usage: projectUsage(this.worker.q.db) }),
       now: Date.now(),
       worker: publicStatus(this.lastTick, {
         configured: this.configured,

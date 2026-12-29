@@ -55,6 +55,10 @@ Reuse the same compatibility and individual reservation filters for the scheduli
 
 Use the existing group state and workspace to defer new task starts. Stop collecting reviews once a refreshed individual is ready for selection, without claiming approval from a stored receipt. Record a busy project before sending feedback inside the one-shot effect. Reuse board sync and restart behavior to clear or retain the reservation.
 
+## Shared project turns
+
+Use the registry to select CI candidates and preserve verified workflow and runner restrictions. Resolve active groups by workspace.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Read `STITCH_PC_BILLING` through a least-privilege read-only GitHub client (`billingVariableAPI`) cached by `BillingRouteCache` on scheduled `Metrics.poll` ticks, query `loop_pc` (tracking `firstSeen` wait duration) and `bookmark_groups` (including `reviewUntil`) in `src/pc-status.ts`, distinguish `BookmarkGroup.description(pr)` states in `src/bookmark-group.ts`, expose `pcStatus` in `Dashboard.snapshot()` and ETag, and render live-updating **Respaldo en PC y lotes** and inline **CI de pull requests** billing status in `src/ui/panel.js` with updated operator docs and help.

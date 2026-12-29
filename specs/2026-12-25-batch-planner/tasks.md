@@ -27,3 +27,11 @@
 
 - [x] Reproduce delayed refill on completion and behind a slow plan. Verify independent release and maximum occupancy within limits, including the next cycle when all projects were busy.
 - [x] Verify locally with Bun 1.4.5, frozen install, Biome, typecheck, lint, formatting, 1,428 Bun tests and 105 PC tests. Verify both runtime images and the first worker cycle separately during manual deployment.
+
+## Shared project turns
+
+- [x] Admit work from the complete registry through a single SQLite transaction shared by worker and PC. Rotate on dispatch and refill from waiting projects. Count execution separately from reservations.
+
+## Independent task selection
+
+- [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.

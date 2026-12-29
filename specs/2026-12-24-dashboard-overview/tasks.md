@@ -144,6 +144,10 @@ Local verification used 12 newer Bookmark Save PRs alongside four active project
 
 Chromium confirmed zero current rows with six Loop waits and two other candidates at 320, 360, 390, 1024, 1101 and 1396 px. The waiting summary still reports four free worker slots.
 
+## Shared project turns
+
+- [x] Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
 - [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `BookmarkGroup.description(pr)` (`src/bookmark-group.ts`).

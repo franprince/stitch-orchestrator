@@ -12,7 +12,6 @@ import { batchExclusion, inspectionOnly, largeChange } from "./review-model";
 import { oid } from "./review-patch";
 import { hasTable } from "./schema";
 
-const repo = "bookmark-save";
 export const collectMs = 5 * 60000;
 export const separateMs = 45 * 60000;
 export type Approved = {
@@ -181,6 +180,7 @@ export class BookmarkGroup {
     private publisher = bookmarkPublisher,
     private pull = loopPullAPI,
     now = Date.now(),
+    private repo = "bookmark-save",
   ) {
     this.now = now;
     db.run(
@@ -301,7 +301,7 @@ export class BookmarkGroup {
     if (group.pr && group.head)
       loopFallback(
         this.db,
-        repo,
+        this.repo,
         group.pr,
         "stitch/integration-" + group.id,
         group.head,
@@ -315,7 +315,7 @@ export class BookmarkGroup {
   // review turn. The new revision must pass LoopReview before solo CI.
   private resumeUpdate(first: Individual, sha: string): Individual | undefined {
     const update = this.effects.latest(
-      repo,
+      this.repo,
       "loop-update-branch",
       this.workspace + "/pr/" + first.pr,
     );
@@ -405,7 +405,7 @@ export class BookmarkGroup {
       this.save();
     }
     const g = state.active;
-    const api = this.publisher(g.id);
+    const api = this.publisher(g.id, fetch, this.repo);
     const branch = "stitch/integration-" + g.id;
     const current = async () =>
       this.current() && (await api("branches/develop")).commit.sha === g.base && this.current();
@@ -428,7 +428,7 @@ export class BookmarkGroup {
       return;
     }
     const once = async (kind: string, run: () => Promise<string>) => {
-      const result = await this.effects.once(repo, "group-" + kind, this.workspace, g.id, run);
+      const result = await this.effects.once(this.repo, "group-" + kind, this.workspace, g.id, run);
       if (result.state !== "sent" || !result.result) throw Error("Unconfirmed group " + kind);
       return result.result;
     };
@@ -511,18 +511,18 @@ export class BookmarkGroup {
       return;
     }
     const pr = g.pr;
-    const client = this.pull(repo, pr, head);
+    const client = this.pull(this.repo, pr, head);
     const path = "pulls/" + pr;
     const owned = (p: any) =>
       p.number === pr &&
       p.head?.ref === branch &&
       p.head.sha === head &&
-      p.head.repo?.full_name === fullName(repo) &&
+      p.head.repo?.full_name === fullName(this.repo) &&
       p.base?.ref === "develop" &&
-      p.base.repo?.full_name === fullName(repo) &&
+      p.base.repo?.full_name === fullName(this.repo) &&
       p.user?.login === GITHUB_OWNER;
     const readyBookmarkPR = (p: any, requireClean = false) =>
-      writablePR(p, repo, pr, head) &&
+      writablePR(p, this.repo, pr, head) &&
       p.head?.repo?.private === true &&
       p.base?.repo?.private === true &&
       !p.requested_reviewers?.length &&
@@ -536,14 +536,16 @@ export class BookmarkGroup {
     }
     if (!readyBookmarkPR(p) || !this.current()) return;
     const fallback = {
-      ...loopFallback(this.db, repo, pr, branch, head, g.base),
+      ...loopFallback(this.db, this.repo, pr, branch, head, g.base),
       onPCWait: () => {
         if (!this.current()) return;
         g.lastPCWait = this.now;
         this.save();
       },
     };
-    const ci = stale ? "stale" : await loopCI(client, repo, pr, head, g.base, branch, fallback);
+    const ci = stale
+      ? "stale"
+      : await loopCI(client, this.repo, pr, head, g.base, branch, fallback);
     if (!this.current()) return;
     if (ci === "stale" || ci === "failed" || ci === "installation") {
       await once("close", async () => {
