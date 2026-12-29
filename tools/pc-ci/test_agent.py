@@ -460,7 +460,7 @@ assert not agent.production_step({})
             def fake_production(rel):
                 events.append("production")
                 requests.append(arrived_req)
-                return "vm"
+                return "done"
 
             with patch.object(a, "queue", prod_queue), patch.object(
                 a, "production_step", side_effect=fake_production
@@ -1026,7 +1026,7 @@ assert not agent.production_step({})
                         return [new_req]
 
                     with patch.object(a, "queue", refresh_fail_queue), patch.object(
-                        a, "production_step", side_effect=lambda rel: (events.append("production"), "vm")[1]
+                        a, "production_step", side_effect=lambda rel: (events.append("production"), "done")[1]
                     ), patch.object(
                         a, "process_loop", side_effect=lambda chk: (events.append("loop"), True)[1]
                     ), patch.object(
@@ -1082,7 +1082,7 @@ assert not agent.production_step({})
                 raise subprocess.CalledProcessError(1, ["ssh"])
 
             with patch.object(a, "queue", both_fail_queue), patch.object(
-                a, "production_step", side_effect=lambda rel: (events.append("production"), "vm")[1]
+                a, "production_step", side_effect=lambda rel: (events.append("production"), "done")[1]
             ), patch.object(
                 a, "process", side_effect=lambda req: (events.append(("process", req["pr"])), proc_calls.append(req), True)[2]
             ), patch.object(

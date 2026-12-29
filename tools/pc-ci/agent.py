@@ -357,7 +357,7 @@ def decide(q, get):
             # This job was queued by the pinned selector. Never relabel it or
             # start a different run on the authority of a stale queue entry.
             if (content != TEMPLATE or latest != original or not direct_run(q, latest)
-                    or latest["status"] != "queued" or q["attempt"] != 1):
+                    or latest["status"] not in ("queued", "pending") or q["attempt"] != 1):
                 return
             target = "stitch-direct-%d" % latest["id"]
             payload = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
@@ -819,6 +819,9 @@ def process_loop(request):
 
 
 def main():
+    previous_production = None
+    production_due = 0
+    follow_up = False
     next_check = {}
     merged = {}
     while True:
@@ -861,17 +864,28 @@ def main():
                     next_check["releaseRecovery"] = time.monotonic() + 60
                     print("Release recovery deferred", type(exc).__name__, flush=True)
             release = directory.get("production")
-            if release and next_check.get("production", 0) <= time.monotonic():
-                # Bound repeated checks for a real failure. Keep other queues moving.
-                next_check["production"] = time.monotonic() + 900
+            if release != previous_production:
+                # Paused requests disappear from the live directory.
+                previous_production = release
+                production_due = 0
+                follow_up = False
+            if release and production_due <= time.monotonic():
                 stale = True
                 try:
                     result = production_step(release)
                     print("Asaichi production", release["pr"], result, flush=True)
-                    next_check["production"] = time.monotonic() + 5
+                    production_due = time.monotonic() + 5
                     delay = 8
+                    # Re-read controls once after progress, then give other queues a turn.
+                    if result in ("submitted", "vm") and not follow_up:
+                        follow_up = True
+                        time.sleep(delay)
+                        continue
                 except Exception as exc:
+                    transient = isinstance(exc, (RuntimeError, OSError, subprocess.SubprocessError))
+                    production_due = time.monotonic() + (60 if transient else 900)
                     print("Production verification deferred", type(exc).__name__, flush=True)
+                follow_up = False
             for check in directory.get("loopChecks", []):
                 stale = True
                 try:

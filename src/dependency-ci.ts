@@ -31,6 +31,7 @@ type Gate =
   | {
       state: "passed" | "waiting" | "blocked";
       pc?: PCRequest;
+      pendingJobVerified?: boolean;
       replacement?: { run: number; job: number };
     }
   | { state: "failed"; failures: FailedJob[]; thermal?: PCRequest["thermal"] };
@@ -162,7 +163,8 @@ export async function dependencyCI(
       r.pull_requests?.length === 1 &&
       (r.actor?.login === GITHUB_OWNER ||
         (r.actor?.login === "google-labs-stitch[bot]" && r.actor.id === 315546542));
-    if (direct && !retry && r.status === "queued") {
+    // GitHub can report a pending workflow with a queued, unassigned job.
+    if (direct && !retry && (r.status === "queued" || r.status === "pending")) {
       const pending = await api(runJobsPath(r.id));
       const job = pending?.jobs?.[0];
       if (
@@ -182,6 +184,7 @@ export async function dependencyCI(
       ) {
         return {
           state: "waiting",
+          ...(r.status === "pending" && { pendingJobVerified: true }),
           pc: { run: r.id, attempt: 1, checkIds: [job.id], direct: true },
         };
       }
