@@ -6,7 +6,7 @@ import { githubFeedback } from "./github-review";
 import { loopCI } from "./loop-ci";
 import { fingerprint, type LoopEffects, reviewSlots } from "./loop-effects";
 import { loopFallback, trustedCI } from "./managed-ci";
-import { mergeTree } from "./original-pr";
+import { createVerifiedCommit, mergeTree } from "./original-pr";
 import { fullName } from "./queue";
 import { batchExclusion, inspectionOnly, largeChange } from "./review-model";
 import { oid } from "./review-patch";
@@ -312,15 +312,9 @@ export class BookmarkGroup {
       if (!(await current())) return;
       const message = "Integrate Stitch " + g.members.map((m) => "#" + m.pr).join(", ");
       const parents = [g.base, ...g.members.map((m) => m.sha)];
-      const commit = await api("git/commits", "POST", { message, tree, parents });
-      if (
-        !oid.test(commit.sha) ||
-        commit.tree?.sha !== tree ||
-        commit.parents?.length !== parents.length ||
-        parents.some((sha, i) => sha !== commit.parents[i].sha)
-      )
-        throw Error("Unexpected parents");
-      g.head = commit.sha;
+      const sha = await createVerifiedCommit(api, message, tree, parents);
+      if (!sha) throw Error("Unexpected parents");
+      g.head = sha;
       this.save();
     }
     const head = g.head!;
@@ -372,21 +366,20 @@ export class BookmarkGroup {
       p.base?.ref === "develop" &&
       p.base.repo?.full_name === fullName(repo) &&
       p.user?.login === GITHUB_OWNER;
+    const readyBookmarkPR = (p: any, requireClean = false) =>
+      writablePR(p, repo, pr, head) &&
+      p.head?.repo?.private === true &&
+      p.base?.repo?.private === true &&
+      !p.requested_reviewers?.length &&
+      !p.requested_teams?.length &&
+      (!requireClean || (p.mergeable_state === "clean" && p.mergeable === true));
     const p = await client(path);
     if (!owned(p)) return;
     if (p.state === "closed") {
       this.done(!p.merged);
       return;
     }
-    if (
-      !writablePR(p, repo, pr, head) ||
-      p.head.repo.private !== true ||
-      p.base.repo.private !== true ||
-      p.requested_reviewers?.length ||
-      p.requested_teams?.length ||
-      !this.current()
-    )
-      return;
+    if (!readyBookmarkPR(p) || !this.current()) return;
     const fallback = {
       ...loopFallback(this.db, repo, pr, branch, head, g.base),
       onPCWait: () => {
@@ -406,8 +399,7 @@ export class BookmarkGroup {
       this.done(ci === "failed" || expired);
       return;
     }
-    if (ci !== "passed" || !complete || p.mergeable_state !== "clean" || p.mergeable !== true)
-      return;
+    if (ci !== "passed" || !complete || !readyBookmarkPR(p, true)) return;
     const feedback = await githubFeedback(client, { pr, head_sha: head });
     if (
       feedback.requested ||
@@ -418,11 +410,7 @@ export class BookmarkGroup {
     const latest = await client(path);
     if (
       !owned(latest) ||
-      !writablePR(latest, repo, pr, head) ||
-      latest.requested_reviewers?.length ||
-      latest.requested_teams?.length ||
-      latest.mergeable_state !== "clean" ||
-      latest.mergeable !== true ||
+      !readyBookmarkPR(latest, true) ||
       latest.base.sha !== g.base ||
       !(await current())
     )

@@ -7,6 +7,7 @@ import type { Board } from "./loop-api";
 import { Loops } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import { inspectWorkflow } from "./onboard";
+import { createVerifiedCommit } from "./original-pr";
 import { pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
@@ -1842,4 +1843,31 @@ test("continueScope re-checks PR state after reading files and does not publish 
   const pullAfterFilesIndex = s.reads.lastIndexOf("pulls/23");
   expect(filesIndex).toBeGreaterThanOrEqual(0);
   expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
+});
+
+test("createVerifiedCommit validates sha, tree, parent count, and ordered parent SHAs", async () => {
+  const parents = [source, base];
+  const valid = {
+    sha: corrected,
+    tree: { sha: tree },
+    parents: parents.map((p) => ({ sha: p })),
+  };
+  let response: any = valid;
+  const api: API = async (path, method, data) => {
+    expect(path).toBe("git/commits");
+    expect(method).toBe("POST");
+    expect(data).toEqual({ message: "test commit", tree, parents });
+    return response;
+  };
+  expect(await createVerifiedCommit(api, "test commit", tree, parents)).toBe(corrected);
+  for (const invalid of [
+    { ...valid, sha: "not-a-sha" },
+    { ...valid, tree: { sha: sha("9") } },
+    { ...valid, parents: [{ sha: source }] },
+    { ...valid, parents: [{ sha: base }, { sha: source }] },
+    { ...valid, parents: [undefined, { sha: base }] },
+  ]) {
+    response = invalid;
+    expect(await createVerifiedCommit(api, "test commit", tree, parents)).toBeUndefined();
+  }
 });
