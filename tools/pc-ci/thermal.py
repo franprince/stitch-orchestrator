@@ -70,18 +70,17 @@ def capacity():
     group = service_group()
     reading = sample()
     result = size(reading, len(os.sched_getaffinity(0)), quota(group), service_memory(group))
-    # A single cool reading is insufficient during recovery. The supervisor
-    # permits allocations only after continuous headroom, including at JIT time.
-    gate = os.environ.get("STITCH_CAPACITY_FD")
-    if result is None or not gate or os.pread(int(gate), 1, 0) != b"1":
+    # A limited dispatcher can resume in four seconds. Starting a fresh
+    # guest needs the full stable interval, just like a thermal retry.
+    if result is None or not retry_ready():
         print("Stitch CI waiting for capacity: %.1f C, load %.2f, available %.1f GiB" % reading,
               flush=True)
         raise RuntimeError("insufficient guest capacity")
     return result
 
 
-# Bytes 0 and 1 of the private supervisor descriptor are the normal and
-# retry admission flags. The rest holds complete stop intervals, in UTC.
+# Bytes 0 and 1 indicate normal operation and sustained headroom respectively.
+# The rest holds complete stop intervals, in UTC.
 INTERVAL_RECORD = struct.Struct("!dd")
 
 
