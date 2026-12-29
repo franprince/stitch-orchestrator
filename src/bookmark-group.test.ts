@@ -687,3 +687,65 @@ test("combinedTree rejects deletions, mode/type switches, overlapping paths, ext
     expect(next.solo(8, sha(8))).toBeTrue();
   }
 });
+
+test("a worker update keeps the first individual turn for review, not approval, across restarts", async () => {
+  const s = fixture();
+  const now = Date.now();
+  s.config.changed = true;
+  await s.tick(2, now);
+  expect(s.boot(now).solo(8, sha(8))).toBeTrue();
+  await new LoopEffects(s.db).once(repo, "loop-update-branch", "w/pr/8", "update", async () =>
+    sha(8),
+  );
+  s.heads.set(8, sha(38));
+  await s.tick(0, now + 60000);
+  const review = s.boot(now + 120000);
+  expect(review.priority(8, sha(38))).toBeTrue();
+  expect(review.solo(8, sha(38))).toBeFalse();
+  expect(review.solo(9, sha(9))).toBeFalse();
+  review.offer(s.offers[0]);
+  await review.advance(s.heads);
+  const ready = s.boot(now + 180000);
+  expect(ready.solo(8, sha(38))).toBeFalse();
+  ready.offer({ ...s.offers[0], item: { ...s.offers[0].item, head_sha: sha(38) } });
+  await ready.advance(s.heads);
+  expect(s.boot(now + 240000).solo(8, sha(38))).toBeTrue();
+  expect(s.calls).toEqual([]);
+});
+
+test("a missing, uncertain, unrelated or expired update cannot reserve the next turn", async () => {
+  for (const mode of ["missing", "unknown", "other", "expired", "pushed", "closed"]) {
+    const s = fixture();
+    const now = Date.now();
+    s.config.changed = true;
+    await s.tick(2, now);
+    if (mode !== "missing") {
+      await new LoopEffects(s.db).once(repo, "loop-update-branch", "w/pr/8", "update", async () => {
+        if (mode === "unknown") throw Error("lost");
+        return sha(mode === "other" ? 42 : 8);
+      });
+    }
+    s.heads.set(8, sha(38));
+    await s.tick(0, now + 60000);
+    if (mode === "pushed") s.heads.set(8, sha(39));
+    if (mode === "closed") s.heads.delete(8);
+    const end = now + (mode === "expired" ? 16 : 2) * 60000;
+    await s.tick(0, end);
+    expect(s.boot(end).solo(9, sha(9)), mode).toBeTrue();
+    expect(s.calls).toEqual([]);
+  }
+});
+
+test("an unrelated failed combination cannot push an existing individual PR behind the split", async () => {
+  const s = fixture();
+  s.heads.set(10, sha(10));
+  const waiting = s.boot();
+  waiting.individual(10, sha(10));
+  await waiting.advance(s.heads);
+  s.config.changed = true;
+  await s.tick();
+  expect(s.boot().solo(10, sha(10))).toBeTrue();
+  s.heads.delete(10);
+  await s.tick(0);
+  expect(s.boot().solo(8, sha(8))).toBeTrue();
+});
