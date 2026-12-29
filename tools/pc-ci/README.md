@@ -123,7 +123,7 @@ curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-am
 curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
 "$scripts/prepare.sh"
 "$scripts/smoke.sh"
-install -m 600 "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
+install -m 600 "$scripts/timings.py" "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
 install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
 install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
 printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env
@@ -177,3 +177,33 @@ Antes de solicitar el reintento, exige un minuto seguido por debajo de 76 °C y 
 - Si hay una interrupción al poner la etiqueta, consultá el historial del PR y el archivo `dispatched/ID-INTENTO`. Se reserva antes del POST. No vuelvas a pedir el intento si GitHub ya registró la solicitud. Un job en cola en GitHub puede expirar si la PC se desconecta tras solicitarlo.
 - Para desactivar el servicio, esperá a que termine el job y ejecutá `systemctl --user disable --now stitch-ci.service`. GitHub sigue siendo el primer destino. Para actualizar el runner, reconstruí la imagen en otro directorio y reemplazá el disco base con el servicio detenido.
 - Ejecutá `bun --no-env-file test src/pc-ci.test.ts src/original-pr.test.ts` y, con un entorno virtual temporal donde instalaste `tools/pc-ci/requirements.txt` (`python3 -m venv "$VENV" && "$VENV/bin/python" -m pip install -r tools/pc-ci/requirements.txt`), corré `PATH="$VENV/bin:$PATH" bun run test:pc-ci` (o `"$VENV/bin/python" -B -m unittest discover -s tools/pc-ci`) para probar sin conexión ni cambios externos.
+
+## Tiempos por job
+
+Instalá juntos `agent.py` y `timings.py` entre jobs y reiniciá el servicio. Desde ese momento, el agente registra eventos en el journal local sin guardar la configuración JIT. Para ver las últimas 24 horas o consultar los pasos de GitHub desde una fecha, ejecutá en la PC
+
+```sh
+python3 ~/.local/share/stitch-ci/timings.py
+python3 ~/.local/share/stitch-ci/timings.py --since today --actions | jq .
+```
+
+Cada línea JSON identifica un runner. `total_s` va desde el registro JIT hasta la limpieza. Incluye `jit_s`, `prepare_s`, `vm_s`, `post_vm_s` y `cleanup_s`. El estado del host no garantiza que el job haya pasado. Si faltan eventos puede aparecer `incomplete`. Ampliá el período para incluir el inicio.
+
+Con `--actions`, gh consulta cada ejecución una vez por informe y verifica el nombre y el ID del runner. `queue_s` mide desde la creación del job hasta su inicio, incluida la espera de recursos y el arranque. `vm_to_job_s` estima desde el lanzamiento de QEMU hasta el inicio según GitHub. Ambos se superponen. `job_s` y `steps` muestran ejecución y pasos. Si GitHub no devuelve una coincidencia única, se conserva el registro local.
+
+Con el monitor activo, `vm_overlap_s` y `overlap_s` estiman segundos en modo limitado (`throttled`, con ráfagas de CPU) y suspendido (`paused`, también por memoria o telemetría). Incluyen recuperación. Ya forman parte del tiempo transcurrido y no miden ahorro potencial. Se usan transiciones del journal y marcas de GitHub con resolución de segundos. Eventos perdidos o relojes desfasados reducen la precisión.
+
+## Logs de CI
+
+El temporizador independiente actualiza un panel privado en `~/.local/share/stitch-ci/ci.html` cada 30 segundos. Abrilo en un navegador local. El panel muestra los últimos 30 runners y 150 eventos de las últimas 24 horas, con hasta 80 pasos por job. GitHub conserva la salida de consola completa. El panel enlaza al job y solo copia metadatos de pasos y eventos reconocidos. El caché de jobs finalizados evita repetir consultas. La captura de tiempos comienza al actualizar el agente.
+
+Desde la raíz del repositorio, después de instalar el agente y con Bun en `~/.bun/bin/bun`, ejecutá
+
+```sh
+install -m 600 tools/pc-ci/ci_logs.py tools/pc-ci/timings.py src/ci-log.ts ~/.local/share/stitch-ci/
+install -m 600 tools/pc-ci/stitch-ci-logs.service tools/pc-ci/stitch-ci-logs.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-ci-logs.timer
+```
+
+Para verlo en **Resumen → Logs de CI**, desplegá primero el worker con `/dashboard/ci` y después la UI. Verificá que sin sesión devuelva 401. Recién entonces agregá `STITCH_SEND_CI_LOGS=1` a `host.env`. Cada actualización envía por el SSH configurado un informe JSON de hasta 500 KB al worker que lo reemplaza en el volumen privado. No se envían credenciales, consola ni líneas arbitrarias del journal. La vista marca datos desactualizados tras dos minutos. Quitá la variable para detener los envíos o ejecutá `systemctl --user disable --now stitch-ci-logs.timer` para detener la captura del panel. El último informe permanece hasta su reemplazo o eliminación.
