@@ -733,9 +733,9 @@ export class LoopCycle {
       if (reviewed && (group || mode) && this.owner(repo) !== undefined && !group?.integrating)
         break;
       // Starting a repair gives the turn to Stitch and discards this
-      // cycle's offers. Finish picking a compatible set first. Only
-      // recheck more approved heads that could join it.
-      if (group?.canFormBatch) {
+      // cycle's offers. Finish selecting ready work first. Still allow
+      // more approved heads to form a larger compatible set.
+      if (group?.readyToSelect) {
         const job = t.pr ? prior.get(t.pr) : undefined;
         if (
           !t.pr ||
@@ -865,6 +865,7 @@ export class LoopCycle {
           const api = (this.config.client ?? loopPullAPI)(repo, row.num, row.sha);
           const note = await recoveryMessage(this.db, api, row, recovery.plan, verified, eligible);
           if (note && eligible() && !signal?.aborted) {
+            group?.rememberCollection();
             const receipt = await this.effects.once(
               repo,
               recoveryKind,
@@ -1013,7 +1014,7 @@ export class LoopCycle {
         }
         // A previously approved source can lose approval on revalidation.
         if (
-          group?.canFormBatch &&
+          group?.readyToSelect &&
           (result.action === "clarify" || result.action === "repair" || result.action === "resume")
         )
           break;
@@ -1022,6 +1023,7 @@ export class LoopCycle {
             waiting(t, syncing);
             continue;
           }
+          group?.rememberCollection();
           const receipt = await this.effects.once(repo, "repair-followup", subject, "once", () =>
             this.message(ctx, t, result.note),
           );
@@ -1044,6 +1046,7 @@ export class LoopCycle {
             continue;
           }
           const subject = board.workspace + "/" + t.id;
+          group?.rememberCollection();
           const receipt = await this.effects.once(
             repo,
             result.action === "resume" ? "ci-completion" : "fix",
@@ -1137,7 +1140,7 @@ export class LoopCycle {
               completing = { pr: row.num, sha: row.sha };
           }
         }
-        await group.advance(heads, completing);
+        await group.advance(heads, completing, !!working);
         for (const t of relevant)
           if (t.pr && group.description(t.pr)) waiting(t, group.description(t.pr)!);
       } catch (error) {

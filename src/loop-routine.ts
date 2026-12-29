@@ -230,8 +230,18 @@ export async function routineReview(
       // This path can only return a hold. Approvals and proposed repairs
       // always go through the exact head and base receipt below.
       if (prior.autonomous && prior.vote?.verdict === "wait" && prior.proof?.hold === proof.hold) {
-        const vote = decision(JSON.stringify(prior.vote), ["wait"] as const, item.paths);
-        return { note: vote.reason };
+        const vote = routineVote(JSON.stringify(prior.vote), item.paths, false);
+        // Report a completed assessment, never a reusable verdict or proof.
+        const verifiedWait =
+          prior.autonomous === true &&
+          prior.pr === item.pr &&
+          prior.sha === item.head_sha &&
+          !prior.failed &&
+          !prior.empty &&
+          (prior.provider === "codex"
+            ? prior.purpose === "review" && !!prior.claim
+            : !prior.provider && !!prior.session && !!prior.id);
+        return { note: vote.reason, verifiedWait };
       }
       // Only the base changed. The old approval may defer a new session,
       // but it can never satisfy the exact revision check below.

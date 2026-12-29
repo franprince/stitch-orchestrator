@@ -163,3 +163,13 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 ## Shared project turns
 
 - [x] Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
+
+## Independent task selection
+
+- [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.
+
+## Pending regression evidence on a completed task
+
+- [x] Reproduce and cover the missed reminder on a reviewed revision, with single delivery and no CI, merge or task changes on insufficient evidence.
+
+- [x] Exercise a saved wait after a delayed publication window on both the original and a new base. Check one delivery, no session replay and no reminder with missing proof.

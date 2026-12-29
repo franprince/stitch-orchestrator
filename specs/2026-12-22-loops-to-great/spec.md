@@ -201,3 +201,13 @@ A new input to an interaction can expose a defect even when the expected result 
 Revisit a confirmed same-head reminder only when all existing ownership, response and prior approval checks pass and the formerly unrecognized case is in the diagnosed test or the test of its sibling component. Never reinterpret a new finding as a reminder.
 
 When a pytest exception assertion checks a new literal message for a call, consider the message and call as evidence for human or automated review. Omission of the message, quoting changes, duplicate cases, nonliteral patterns and missing historical comparisons must not create coverage.
+
+## Independent task selection
+
+A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
+
+## Pending regression evidence on a completed task
+
+A wait verdict alone cannot prompt edits. If the worker has an independent regression requirement on an earlier revision and the current comparison still lacks new coverage, allow its first reminder after a 15-minute publication window on the same unambiguous completed task. Keep the existing approval, ownership, feedback, CI and delivery protections. A new commit requires fresh review.
+
+Keep stored waits passive after restart or an unrelated target change. Independently enforce a missing regression control on the live comparison if the original repair was sent before the completed response, the verified wait still describes the same task and head and all other reminder checks pass. Do not reuse any prior instruction, start another session or inherit an approval.
