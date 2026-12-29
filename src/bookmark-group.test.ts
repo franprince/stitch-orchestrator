@@ -32,7 +32,10 @@ function fixture() {
     job: "queued",
     review: false,
     ready: true,
+    badCommit: false,
+    onPull: undefined as ((n: number, pull: any) => void) | undefined,
   };
+  let pullReads = 0;
   const heads = new Map([
     [8, sha(8)],
     [9, sha(9)],
@@ -83,7 +86,9 @@ function fixture() {
       return {
         sha: head,
         tree: { sha: sha(3) },
-        parents: data.parents.map((sha: string) => ({ sha })),
+        parents: (config.badCommit ? [...data.parents].reverse() : data.parents).map(
+          (sha: string) => ({ sha }),
+        ),
       };
     }
     if (path.startsWith("contents/"))
@@ -97,10 +102,10 @@ function fixture() {
     if (path === "git/ref/heads/" + branch) return { object: { sha: head } };
     if (path === "pulls" || path === "pulls/20") {
       if (method === "PATCH") return { state: "closed" };
-      return {
+      const pull = {
         number: 20,
-        head: { ref: branch, sha: head, repo: origin },
-        base: { ref: "develop", sha: base, repo: origin },
+        head: { ref: branch, sha: head, repo: { ...origin } },
+        base: { ref: "develop", sha: base, repo: { ...origin } },
         user: { login: GITHUB_OWNER },
         merged: false,
         mergeable: true,
@@ -109,6 +114,11 @@ function fixture() {
         state: "open",
         labels: [],
       };
+      if (path === "pulls/20") {
+        pullReads += 1;
+        config.onPull?.(pullReads, pull);
+      }
+      return pull;
     }
     if (path.startsWith("actions/workflows?"))
       return { total_count: 1, workflows: [{ path: managedWorkflow, state: "active" }] };
@@ -358,6 +368,30 @@ test("a direct PC timeout keeps the group intact until a real, separately verifi
   expect(confirmChecks(s.db, receipt.id)).toBeTrue();
   await s.tick();
   expect(s.calls.slice(4)).toEqual(["PUT pulls/20/merge"]);
+});
+
+test("integration commit validation failure throws Unexpected parents", async () => {
+  const s = fixture();
+  s.config.badCommit = true;
+  await expect(s.tick()).rejects.toThrow("Unexpected parents");
+  expect(s.calls).toEqual(["POST git/trees", "POST git/commits"]);
+});
+
+test("pre-merge re-check enforces head and base repository privacy", async () => {
+  for (const field of ["head", "base"] as const) {
+    const s = fixture();
+    await s.tick();
+    await s.tick();
+    s.config.job = "success";
+    let readsOnMergeTick = 0;
+    s.config.onPull = (_n, pull) => {
+      readsOnMergeTick += 1;
+      if (readsOnMergeTick === 2) pull[field].repo.private = false;
+    };
+    await s.tick();
+    expect(readsOnMergeTick).toBe(2);
+    expect(s.calls).toHaveLength(4);
+  }
 });
 
 test("combinedTree runs base and all 4 offer pipelines concurrently in 4 waves and preserves offer order", async () => {
