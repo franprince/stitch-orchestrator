@@ -369,3 +369,321 @@ test("pre-merge re-check enforces head and base repository privacy", async () =>
     expect(s.calls).toHaveLength(4);
   }
 });
+
+test("combinedTree runs base and all 4 offer pipelines concurrently in 4 waves and preserves offer order", async () => {
+  const { db } = new Queue();
+  const effects = new LoopEffects(db);
+  const nums = [11, 12, 13, 14];
+  const heads = new Map(nums.map((n) => [n, sha(n)]));
+  const postedTrees: any[] = [];
+  const waveStarts: string[][] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const gate = () => {
+    let release!: () => void;
+    const promise = new Promise<void>((r) => {
+      release = r;
+    });
+    return { promise, release };
+  };
+  let currentWave: string[] = [];
+  let pending: Array<() => void> = [];
+  const flushWave = () => {
+    if (!currentWave.length) return;
+    waveStarts.push(currentWave);
+    const resolvers = pending;
+    currentWave = [];
+    pending = [];
+    for (const resolve of resolvers) resolve();
+  };
+  const step = async (label: string) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    currentWave.push(label);
+    const g = gate();
+    pending.push(g.release);
+    await g.promise;
+    inFlight--;
+  };
+
+  let checksDone = false;
+  const offers: Approved[] = nums.map((n) => ({
+    item: {
+      pr: n,
+      head_sha: sha(n),
+      paths: ["src/" + n + ".ts"],
+      lines: 10,
+      branch: "stitch/source-" + n,
+    },
+    base,
+    check: async () => {
+      if (!checksDone) await step("check:" + n);
+      return { mergeable: true, merge_commit_sha: sha(n + 100), head: { sha: sha(n) } };
+    },
+  }));
+
+  const api: API = async (path, method = "GET", data: any) => {
+    if (path === "branches/develop") return { commit: { sha: base } };
+    if (path === "git/commits/" + base) {
+      await step("base-commit");
+      return { sha: base, tree: { sha: sha(2) } };
+    }
+    if (path === "git/trees/" + sha(2) + "?recursive=1") {
+      await step("base-tree");
+      return {
+        sha: sha(2),
+        truncated: false,
+        tree: [{ type: "blob", mode: "100644", path: "src/existing.ts", sha: sha(900) }],
+      };
+    }
+    for (const n of nums) {
+      if (path === "git/commits/" + sha(n + 100)) {
+        await step("merge-commit:" + n);
+        return {
+          sha: sha(n + 100),
+          parents: [{ sha: base }, { sha: sha(n) }],
+          tree: { sha: sha(n + 200) },
+        };
+      }
+      if (path === "git/trees/" + sha(n + 200) + "?recursive=1") {
+        await step("offer-tree:" + n);
+        return {
+          sha: sha(n + 200),
+          truncated: false,
+          tree: [
+            { type: "blob", mode: "100644", path: "src/existing.ts", sha: sha(900) },
+            { type: "blob", mode: "100644", path: "src/" + n + ".ts", sha: sha(n + 300) },
+          ],
+        };
+      }
+    }
+    if (path === "git/trees" && method === "POST") {
+      checksDone = true;
+      await step("post-tree");
+      postedTrees.push(data);
+      return { sha: sha(3) };
+    }
+    if (path === "git/commits" && method === "POST") {
+      return {
+        sha: head,
+        tree: { sha: sha(3) },
+        parents: data.parents.map((s: string) => ({ sha: s })),
+      };
+    }
+    if (path.startsWith("contents/"))
+      return { type: "file", sha: sha(4), encoding: "base64", content: workflow };
+    if (path === "git/refs" && method === "POST") return { ref: data.ref, object: { sha: head } };
+    if (path.startsWith("git/ref/heads/")) return { object: { sha: head } };
+    if (path === "pulls" && method === "POST")
+      return {
+        number: 20,
+        head: { ref: data.head, sha: head, repo: origin },
+        base: { ref: "develop", sha: base, repo: origin },
+      };
+    throw Error("unexpected " + method + " " + path);
+  };
+
+  const group = new BookmarkGroup(
+    db,
+    effects,
+    "w-parallel",
+    4,
+    () => true,
+    () => api,
+    () => Object.assign(api, { confirmGreen: async () => true }),
+    1,
+  );
+  for (const o of offers) group.offer(o);
+
+  const run = group.advance(heads);
+  const waitForPending = async (expected: number) => {
+    for (let i = 0; i < 50 && pending.length < expected; i++) await Bun.sleep(1);
+    expect(pending.length).toBe(expected);
+  };
+
+  // Wave 1: base commit + all 4 offer checks start concurrently.
+  await waitForPending(5);
+  flushWave();
+  // Wave 2: base recursive tree + all 4 merge commits start concurrently.
+  await waitForPending(5);
+  flushWave();
+  // Wave 3: all 4 offer recursive trees start concurrently.
+  await waitForPending(4);
+  flushWave();
+  // Wave 4: POST git/trees after all concurrent reads and ordered diff application.
+  await waitForPending(1);
+  flushWave();
+
+  await run;
+
+  expect(maxInFlight).toBe(5);
+  expect(waveStarts).toHaveLength(4);
+  expect(waveStarts[0]).toEqual(["base-commit", "check:11", "check:12", "check:13", "check:14"]);
+  expect(waveStarts[1].slice().sort()).toEqual([
+    "base-tree",
+    "merge-commit:11",
+    "merge-commit:12",
+    "merge-commit:13",
+    "merge-commit:14",
+  ]);
+  expect(waveStarts[2].slice().sort()).toEqual([
+    "offer-tree:11",
+    "offer-tree:12",
+    "offer-tree:13",
+    "offer-tree:14",
+  ]);
+  expect(waveStarts[3]).toEqual(["post-tree"]);
+  expect(postedTrees).toHaveLength(1);
+  expect(postedTrees[0]).toEqual({
+    base_tree: sha(2),
+    tree: nums.map((n) => ({
+      path: "src/" + n + ".ts",
+      sha: sha(n + 300),
+      mode: "100644",
+      type: "blob",
+    })),
+  });
+});
+
+test("combinedTree rejects deletions, mode/type switches, overlapping paths, extra files, unchanged paths, and stale bases", async () => {
+  type Case =
+    | "delete-undeclared"
+    | "delete-declared"
+    | "mode-next"
+    | "type-next"
+    | "mode-old"
+    | "overlap"
+    | "extra-reviewable"
+    | "unchanged-declared"
+    | "stale-base";
+  const cases: Case[] = [
+    "delete-undeclared",
+    "delete-declared",
+    "mode-next",
+    "type-next",
+    "mode-old",
+    "overlap",
+    "extra-reviewable",
+    "unchanged-declared",
+    "stale-base",
+  ];
+  for (const mode of cases) {
+    const { db } = new Queue();
+    const effects = new LoopEffects(db);
+    const calls: string[] = [];
+    const heads = new Map([
+      [8, sha(8)],
+      [9, sha(9)],
+    ]);
+    const baseFiles = [
+      { type: "blob", mode: "100644", path: "src/base.ts", sha: sha(500) },
+      {
+        type: "blob",
+        mode: mode === "mode-old" ? "100755" : "100644",
+        path: "src/8.ts",
+        sha: sha(508),
+      },
+      { type: "blob", mode: "100644", path: "src/9.ts", sha: sha(509) },
+    ];
+    const offers: Approved[] = [8, 9].map((n) => ({
+      item: {
+        pr: n,
+        head_sha: sha(n),
+        paths: ["src/" + n + ".ts"],
+        lines: 10,
+        branch: "stitch/source-" + n,
+      },
+      base,
+      check: async () => ({
+        mergeable: true,
+        merge_commit_sha: sha(n + 10),
+        head: { sha: sha(n) },
+      }),
+    }));
+    const api: API = async (path, method = "GET") => {
+      if (method !== "GET") calls.push(method + " " + path);
+      if (path === "branches/develop") return { commit: { sha: base } };
+      if (path === "git/commits/" + base) return { sha: base, tree: { sha: sha(2) } };
+      if (path === "git/trees/" + sha(2) + "?recursive=1")
+        return { sha: sha(2), truncated: false, tree: baseFiles };
+      for (const n of [8, 9]) {
+        if (path === "git/commits/" + sha(n + 10))
+          return {
+            sha: sha(n + 10),
+            parents: [{ sha: mode === "stale-base" && n === 9 ? sha(999) : base }, { sha: sha(n) }],
+            tree: { sha: sha(n + 20) },
+          };
+        if (path === "git/trees/" + sha(n + 20) + "?recursive=1") {
+          const files = baseFiles.map((f) => ({ ...f }));
+          const target = files.find((f) => f.path === "src/" + n + ".ts")!;
+          if (n === 8) {
+            if (mode === "delete-undeclared") {
+              target.sha = sha(801);
+              return {
+                sha: sha(n + 20),
+                truncated: false,
+                tree: files.filter((f) => f.path !== "src/base.ts"),
+              };
+            }
+            if (mode === "delete-declared") {
+              return {
+                sha: sha(n + 20),
+                truncated: false,
+                tree: files.filter((f) => f.path !== "src/8.ts"),
+              };
+            }
+            if (mode === "mode-next") {
+              target.sha = sha(801);
+              target.mode = "100755";
+            } else if (mode === "type-next") {
+              target.sha = sha(801);
+              target.type = "commit";
+            } else if (mode === "mode-old") {
+              target.sha = sha(801);
+              target.mode = "100644";
+            } else if (mode === "extra-reviewable") {
+              target.sha = sha(801);
+              files.push({ type: "blob", mode: "100644", path: "src/extra.ts", sha: sha(802) });
+            } else if (mode === "unchanged-declared") {
+              // Leave src/8.ts identical to baseFiles
+            } else {
+              target.sha = sha(801);
+            }
+          } else {
+            target.sha = sha(901);
+            if (mode === "overlap") {
+              files.find((f) => f.path === "src/8.ts")!.sha = sha(902);
+            }
+          }
+          return { sha: sha(n + 20), truncated: false, tree: files };
+        }
+      }
+      throw Error("unexpected " + method + " " + path);
+    };
+    const group = new BookmarkGroup(
+      db,
+      effects,
+      "w-" + mode,
+      4,
+      () => true,
+      () => api,
+      () => Object.assign(api, { confirmGreen: async () => true }),
+      1,
+    );
+    for (const o of offers) group.offer(o);
+    await group.advance(heads);
+    expect(calls).toEqual([]);
+    // Rejection triggers done(true), splitting the batch so member 8 becomes solo.
+    const next = new BookmarkGroup(
+      db,
+      effects,
+      "w-" + mode,
+      4,
+      () => true,
+      () => api,
+      () => Object.assign(api, { confirmGreen: async () => true }),
+      1,
+    );
+    expect(next.solo(8, sha(8))).toBeTrue();
+  }
+});
