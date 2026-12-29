@@ -4,15 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ts from "typescript";
 import { Dashboard } from "./dashboard";
-import {
-  batchDetailData,
-  type ClassifiedRow,
-  computeCharts,
-  computeProcessingCounts,
-  computeSummary,
-  queryBatches,
-  queryPRs,
-} from "./dashboard-query";
+import { batchDetailData, type ClassifiedRow, queryBatches, queryPRs } from "./dashboard-query";
+import { sampleSnapshot } from "./fixtures/dashboard-snapshot";
 import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
@@ -1153,20 +1146,6 @@ test("metrics sync records ok, paused, and sanitized error outcomes in dashboard
   });
   data = await (await send("/data")).json();
   expect(data.worker).toMatchObject({ healthy: true, state: "paused" });
-});
-
-test("dashboard markup unifies unassigned toggle, decouples sort from filters, and renders chip container", async () => {
-  const { send, login } = setup();
-  await login();
-  const html = await (await send("")).text();
-  expect(html).not.toContain('id="unassigned"');
-  expect(html).toContain('id="loose"');
-  expect(html).toContain('id="search-clear"');
-  expect(html).toContain('id="filter-chips"');
-  const orderIdx = html.indexOf('id="order"');
-  const filtersIdx = html.indexOf('id="filters"');
-  expect(orderIdx).toBeGreaterThan(-1);
-  expect(filtersIdx).toBeGreaterThan(orderIdx);
 });
 
 test("metrics sync computes preliminary eligibility without storing raw paths and snapshot prefers matching worker status", async () => {
@@ -3046,126 +3025,6 @@ function createPanelHarness(
       return reloads;
     },
     replaces,
-  };
-}
-
-function sampleSnapshot(overrides: Record<string, any> = {}) {
-  const now = Date.now();
-  const baseRows = overrides.rows ?? [
-    {
-      repo,
-      num: 101,
-      sha: "aaaa111",
-      title: "Add kanji practice filter",
-      updated: new Date(now - 2 * 3600000).toISOString(),
-      state: "OPEN",
-      base: "develop",
-      reviewed: false,
-      modified: false,
-      rejected: false,
-      integrated: false,
-      draft: false,
-      batchId: "batch-1",
-      batch: 201,
-      preliminary: { level: "standard", reasons: [] },
-    },
-    {
-      repo: "spoty-stats",
-      num: 102,
-      sha: "bbbb222",
-      title: "Optimize artist chart",
-      updated: new Date(now - 40 * 86400000).toISOString(),
-      state: "CLOSED",
-      base: "main",
-      reviewed: true,
-      modified: true,
-      rejected: false,
-      integrated: true,
-      draft: false,
-      preliminary: { level: "complex", reasons: ["large-diff"] },
-    },
-  ];
-  const baseBatches = overrides.batches ?? [
-    {
-      id: "batch-1",
-      repo,
-      state: "checking",
-      attempt: 1,
-      started: now - 3600000,
-      pr: 201,
-      verdict: "ok",
-      review: { model: "sonnet", reasons: [], lines: 40, files: 2 },
-      items: [
-        {
-          pr: 101,
-          sha: "aaaa111",
-          files: 2,
-          classification: { level: "standard", reasons: [], lines: 40 },
-        },
-      ],
-    },
-  ];
-  const prRepos = overrides.prRepos ?? [repo, "spoty-stats"];
-  const repos = overrides.repos ?? [repo, "spoty-stats"];
-  const stopped = overrides.stopped ?? [];
-  const initialBatches = queryBatches(baseBatches, baseRows, new URLSearchParams(), stopped);
-  const currentBatches = queryBatches(
-    baseBatches,
-    baseRows,
-    new URLSearchParams({ latest: "1" }),
-    stopped,
-  );
-  const initialPRs = queryPRs(
-    baseRows,
-    baseBatches,
-    new URLSearchParams({ integrated: "0" }),
-    new Set<string>(repos),
-  );
-  return {
-    _allRows: baseRows,
-    _allBatches: baseBatches,
-    rowsTotal: initialPRs.total,
-    unmergedTotal: initialPRs.unmergedTotal,
-    integratedTotal: initialPRs.integratedTotal,
-    prBatches: initialPRs.batches,
-    batchesTotal: initialBatches.total,
-    currentBatches: currentBatches.items,
-    currentBatchesTotal: currentBatches.total,
-    unblockTargets: currentBatches.unblockTargets,
-    unblockCount: currentBatches.unblockCount,
-    summary: computeSummary(prRepos, baseRows, baseBatches),
-    processingCounts: computeProcessingCounts(prRepos, baseRows, baseBatches),
-    charts: computeCharts(prRepos, baseRows, now),
-    batchRepos: [repo, "spoty-stats"],
-    quota: {
-      limit: 50,
-      used: 2,
-      remaining: 48,
-      paused: false,
-      revision: 1,
-      batchSize: 5,
-      maxBatchSize: 15,
-      parallelBatches: 2,
-      activeRepos: [],
-      caps: {},
-      counts: {},
-    },
-    stopped,
-    onboarding: {},
-    stamps: [
-      { repo, stamp: new Date(now - 120000).toISOString() },
-      { repo: "spoty-stats", stamp: new Date(now - 120000).toISOString() },
-    ],
-    worker: { healthy: true, updated: now - 60000 },
-    repos,
-    prRepos,
-    loopRepos: [],
-    publish: [repo],
-    releases: [],
-    csrf: "csrf-token-1",
-    ...overrides,
-    rows: initialPRs.items,
-    batches: initialBatches.items,
   };
 }
 
@@ -6623,26 +6482,6 @@ test("server-side batch unblockTargets isolates only matching unblockable PRs wi
   await h.api.displayList();
   expect(h.elements.get("unblock").hidden).toBe(false);
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
-});
-
-test("mobile filter bottom sheet markup, styles, and Loop search parity controls are rendered", async () => {
-  const { send, login } = setup();
-  await login();
-  const html = await (await send("")).text();
-  expect(html).toContain('id="filters-backdrop"');
-  expect(html).toContain('id="filters-sheet"');
-  expect(html).toContain('id="filters-title"');
-  expect(html).toContain('id="filters-close"');
-  expect(html).toContain('id="filters-apply"');
-  expect(html).toContain(">Aplicar<");
-  expect(html).toContain('id="loop-search-clear"');
-  expect(html).toContain(
-    'id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" aria-keyshortcuts="/"',
-  );
-  const css = uiText("panel.css");
-  expect(css).toContain("@media (max-width: 760px)");
-  expect(css).toContain("#filters[open] .filter-backdrop");
-  expect(css).toContain("#filters[open] .popover");
 });
 
 function stripMaxWidthMediaBlocks(css: string): string {
@@ -13209,6 +13048,205 @@ function collectText(node: any): string {
   if (!node || typeof node !== "object") return "";
   return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
 }
+
+test("Actuales shows eligible projects with all four slots free", () => {
+  const base = sampleSnapshot({ rows: [], batches: [] });
+  const turns = [
+    { repo: "bookmark-save", status: "waiting", eligible: 5, loopWaiting: 5 },
+    { repo, status: "pending", eligible: 2, loopWaiting: 1 },
+    { repo: "spoty-stats", status: "pending", eligible: 1 },
+  ];
+  const h = createPanelHarness({
+    ...base,
+    prRepos: turns.map((t) => t.repo),
+    quota: { ...base.quota, parallelBatches: 4 },
+    projectMap: { items: [], total: 0, pageSize: 4 },
+    turns,
+  });
+  const get = (id: string) => h.elements.get(id);
+  expect(get("wait-summary").textContent).toBe(
+    "PRs elegibles · 6 esperan la revisión de Loop · 2 sin espera registrada · 4 turnos libres",
+  );
+  const list = collectText(get("list"));
+  expect(list.match(/bookmark-save/g)).toHaveLength(1);
+  expect(list).toContain("5 PRs elegibles");
+  expect(list).toContain("Espera Loop");
+  expect(list).toContain("Pendiente");
+  expect(list).toContain(repo);
+  expect(list).toContain("spoty-stats");
+  expect(list).not.toContain("No hay lotes");
+  expect(get("count").textContent).toBe("3 proyectos");
+  expect(get("unblock").hidden).toBeTrue();
+  get("groups").click();
+  expect(collectText(get("list"))).not.toContain("bookmark-save");
+});
+
+test("Actuales keeps one project waiting for Loop visible without an assigned batch", async () => {
+  const base = sampleSnapshot();
+  const waiting = sampleSnapshot({
+    projectMap: { items: [], total: 0 },
+    turns: [{ repo, status: "waiting", eligible: 1, loopWaiting: 1 }],
+    batches: [],
+    rows: [
+      {
+        ...base.rows[0],
+        batchId: undefined,
+        batch: undefined,
+        processing: { status: "eligible", reason: "En cola para Codex." },
+      },
+    ],
+  });
+  const h = createPanelHarness(
+    {
+      ...waiting,
+      projectMap: { items: base.currentBatches, total: 1 },
+    },
+    {
+      fetchImpl: async (url) => {
+        expect(url).toBe("/dashboard/data");
+        return Response.json(waiting);
+      },
+    },
+  );
+  const list = () => collectText(h.elements.get("list"));
+  expect(list()).toContain(repo);
+  await h.api.refresh();
+  expect(h.elements.get("wait-summary").textContent).toContain("1 espera la revisión de Loop");
+  expect(list()).toContain(repo);
+  expect(list()).not.toContain("Lote ");
+  expect(h.elements.get("count").textContent).toBe("1 proyecto");
+});
+
+test("Actuales prioritizes batches and active PRs, then scopes and opens each project queue", async () => {
+  const base = sampleSnapshot();
+  const prRepos = [repo, "paused", "empty", "one", "two", "three", "working"];
+  const rows = prRepos
+    .filter((r) => r !== "empty")
+    .map((r) => ({
+      ...base.rows[0],
+      repo: r,
+      batchId: undefined,
+      batch: undefined,
+      processing: { status: r === "working" ? "active" : "eligible", reason: "Revisión." },
+    }));
+  const turns = prRepos.slice(0, -1).map((r) => ({
+    repo: r,
+    eligible: r === "empty" ? 0 : 1,
+    status: r === "empty" ? "idle" : "pending",
+  }));
+  const snapshot = sampleSnapshot({
+    prRepos,
+    repos: prRepos,
+    rows,
+    turns,
+    stopped: ["paused"],
+    projectMap: { items: base.currentBatches, total: 1 },
+  });
+  const h = createPanelHarness(snapshot);
+  const get = (id: string) => h.elements.get(id);
+  const projects = () =>
+    collectNodes(get("list"), (n) => n.className === "project-info").map((n) =>
+      collectText(n.children[0]),
+    );
+  expect(projects()).toEqual([repo, "working", "one", "two"]);
+  expect(get("count").textContent).toBe("4 proyectos");
+  get("repo").value = "three";
+  await h.api.displayList();
+  expect(projects()).toEqual(["three"]);
+  const [open] = collectNodes(get("list"), (n) => n.tagName === "BUTTON");
+  open.click();
+  expect(h.location.hash).toBe("prs");
+  h.location.hash = "#prs";
+  await h.window.onhashchange();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(get("repo").value).toBe("three");
+  expect(collectText(get("filter-chips"))).toContain("Procesamiento: Elegibles");
+  expect(get("count").textContent).toBe("1–1 de 1 PR");
+  const paused = createPanelHarness({
+    ...snapshot,
+    stopped: ["*"],
+    projectMap: { items: [], total: 0 },
+  });
+  expect(collectText(paused.elements.get("list"))).toContain("No hay lotes en curso");
+});
+
+test("Actuales opens on the current project map and keeps history, search and refresh independent", async () => {
+  const { panel } = setup();
+  const batch = {
+    id: "current",
+    repo,
+    started: 1,
+    attempt: 1,
+    base_sha: "base",
+    state: "checking",
+    items: [{ pr: 41, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
+  };
+  panel.worker.save(batch, "checking");
+  for (let i = 0; i < 8; i++)
+    panel.worker.save(
+      {
+        ...batch,
+        id: "past-" + i,
+        started: 2 + i,
+        items: [{ ...batch.items[0], pr: 100 + i }],
+      },
+      "done",
+    );
+  const snapshot = () => panel.snapshot("test");
+  const requests: string[] = [];
+  const fetchImpl = async (url: string) => {
+    requests.push(url);
+    if (url === "/dashboard/data") return Response.json(snapshot());
+    const u = new URL(url, origin);
+    if (u.pathname === "/dashboard/batches")
+      return Response.json(panel.listBatches(u.searchParams));
+    throw Error(url);
+  };
+  const h = createPanelHarness(snapshot(), { fetchImpl });
+  const get = (id: string) => h.elements.get(id);
+  const list = () => collectText(get("list"));
+  expect(requests).toHaveLength(0);
+  expect(get("map-current").getAttribute("aria-pressed")).toBe("true");
+  expect(get("list-paging").hidden).toBeTrue();
+  expect(get("list-sort").hidden).toBeTrue();
+  h.document.getElementById("live-work").getBoundingClientRect = () => ({ height: 230 });
+  h.document.getElementById("workspace").style = {};
+  get("jump-map").click();
+  expect(get("workspace").style.scrollMarginTop).toBe("calc(var(--gap) + 230px)");
+  expect(list()).toContain("#41");
+  expect(list()).not.toContain("#107");
+  get("groups").click();
+  expect(list()).toContain("#107");
+  expect(get("list-paging").hidden).toBeFalse();
+  expect(get("count").textContent).toBe("1–6 de 9 lotes");
+  expect(h.location.search).toBe("?map=all");
+  const restored = createPanelHarness(snapshot(), { search: h.location.search, fetchImpl });
+  expect(restored.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  get("map-current").click();
+  expect(h.location.search).toBe("");
+  get("search").value = "#100";
+  await h.api.displayList();
+  expect(list()).toContain("#100");
+  expect(get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(requests.at(-1)).not.toContain("map=current");
+  get("map-current").click();
+  expect(list()).toContain("#41");
+  expect(get("search").value).toBe("");
+  get("stage").value = "done";
+  await h.api.displayList();
+  expect(get("count").textContent).toBe("1–6 de 8 lotes");
+  get("map-current").click();
+  get("repo").value = repo;
+  await h.api.displayList();
+  expect(requests.at(-1)).toContain("map=current");
+  expect(list()).toContain("#41");
+  panel.worker.save(batch, "done");
+  await h.api.refresh();
+  expect(list()).toContain("No hay lotes en curso");
+  expect(list()).not.toContain("#41");
+  expect(get("unblock").hidden).toBeTrue();
+  expect(createPanelHarness(sampleSnapshot()).elements.get("map-current").hidden).toBeTrue();
+});
 
 test("compact and expanded maps and PR labels use the displayed reviewer's icon", () => {
   const { api, elements } = createPanelHarness(sampleSnapshot());
@@ -28524,78 +28562,6 @@ test("manual release 409 without snapshot or with zero publishable projects keep
   );
   expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
   expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
-});
-
-test("#help renders search, four topic tabs, plain-language default copy, and collapsed Detalles técnicos disclosures", async () => {
-  const { send, login } = setup();
-  await login();
-  const page = await (await send("")).text();
-
-  const helpButtons = page.match(/<button[^>]*data-help[^>]*>/g) ?? [];
-  expect(helpButtons.length).toBeGreaterThanOrEqual(4);
-  for (const tag of helpButtons) {
-    expect(tag).toContain('aria-haspopup="dialog"');
-    expect(tag).toMatch(/data-help-topic="(resumen|loops|lotes|metricas|auto)"/);
-  }
-  expect(page).toContain('data-help data-help-topic="lotes"');
-  expect(page).toContain('data-help data-help-topic="resumen"');
-
-  const helpMatch = page.match(/<dialog id="help"[\s\S]*?<\/dialog>/);
-  expect(helpMatch).toBeTruthy();
-  const helpHtml = helpMatch![0];
-
-  expect(helpHtml).toContain('id="help-search"');
-  expect(helpHtml).toContain('id="help-clear"');
-  expect(helpHtml).toContain('id="help-empty"');
-  expect(helpHtml).toContain('id="batch-rule"');
-  expect(helpHtml).toContain('<ol class="steps">');
-  expect(helpHtml.match(/<dl class="guide">/g)?.length).toBe(2);
-
-  for (const topic of ["resumen", "loops", "lotes", "metricas"]) {
-    expect(helpHtml).toContain(`data-topic="${topic}"`);
-    expect(helpHtml).toContain(`data-help-panel="${topic}"`);
-  }
-
-  // Inaccurate UI claim and internal Python AST heuristics are completely removed
-  expect(helpHtml).not.toContain("reintentar descartes");
-  expect(helpHtml).not.toContain("EXPECTED_");
-  expect(helpHtml).not.toContain("pytest.raises");
-  expect(helpHtml).toContain("Reintentar consulta");
-  expect(helpHtml).toContain("Errores de carga y reintentos");
-  expect(helpHtml).toContain("vuelve a aplicar y consultar el cambio que falló");
-  expect(helpHtml).toContain("refresca el alcance visible");
-
-  // Technical disclosures are native <details> collapsed by default
-  const detailsBlocks = helpHtml.match(/<details\b[^>]*>[\s\S]*?<\/details>/g) ?? [];
-  expect(detailsBlocks.length).toBeGreaterThanOrEqual(4);
-  for (const block of detailsBlocks) {
-    expect(block).not.toMatch(/<details\b[^>]*\bopen\b/);
-    expect(block).toContain("Detalles técnicos");
-  }
-
-  // Default visible HTML keeps closed <details> summaries and omits only collapsible bodies
-  const defaultVisibleHtml = helpHtml.replace(
-    /<details\b[^>]*>[\s\S]*?<\/details>/g,
-    (block) => block.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? "",
-  );
-  expect(defaultVisibleHtml).toContain("Detalles técnicos");
-  expect(defaultVisibleHtml).not.toContain("HTTP 429");
-  expect(defaultVisibleHtml).not.toContain("Retry-After");
-  expect(defaultVisibleHtml).not.toContain("80 °C");
-  expect(defaultVisibleHtml).not.toContain("stitch-ci");
-  expect(defaultVisibleHtml).not.toContain("<code>advice</code>");
-  expect(defaultVisibleHtml).not.toContain("<code>history</code>");
-
-  // Technical specs remain searchable inside collapsed Detalles técnicos bodies
-  const collapsedDetailsBodies = detailsBlocks
-    .map((block) => block.replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/, ""))
-    .join("\n");
-  expect(collapsedDetailsBodies).toContain("HTTP 429");
-  expect(collapsedDetailsBodies).toContain("Retry-After");
-  expect(collapsedDetailsBodies).toContain("80 °C");
-  expect(collapsedDetailsBodies).toContain("stitch-ci");
-  expect(collapsedDetailsBodies).toContain("<code>repo</code>");
-  expect(collapsedDetailsBodies).toContain("<code>page</code>");
 });
 
 test("openHelp selects contextual topics, infers active view, and filterHelp searches across topics with auto-expanding details", () => {

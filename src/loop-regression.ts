@@ -8,8 +8,9 @@ export type Regression = {
   reason: string;
   path?: string;
   baseline: string[];
-  pythonEvidence?: true;
+  pythonEvidence?: true | 2;
   inlineEvidence?: true;
+  interactionEvidence?: true;
   reminded?: boolean;
 };
 
@@ -88,17 +89,105 @@ function pythonEvidence(text: string) {
       decorated = line.startsWith("@");
     }
     if (!testBody) continue;
-    const match = /^([ \t]+)with\s+pytest\.raises\(\s*([\w.]+)\s*\)\s*:\s*$/.exec(line);
+    // Never interpret a pattern from a PR. Only plain text and escaped
+    // periods can supply a literal message for the same exception and call.
+    const match =
+      /^([ \t]+)with\s+pytest\.raises\(\s*([\w.]+)\s*(?:,\s*match\s*=\s*r?(["'])([\w -]+(?:\\\.[\w -]+)*)\3\s*)?\)\s*:\s*$/.exec(
+        line,
+      );
     const next = lines[i + 1];
     if (!match || !next?.startsWith(match[1]) || next.search(/\S/) <= match[1].length) continue;
     const call = next.trim();
-    if (/^[a-zA-Z_]\w*(?:\.\w+)*\([\w., \t]*\)$/.test(call))
-      found.add("pytest-raises:" + match[2] + ":" + call);
+    if (!/^[a-zA-Z_]\w*(?:\.\w+)*\([\w., \t]*\)$/.test(call)) continue;
+    const key = "pytest-raises:" + match[2] + ":" + call;
+    found.add(key);
+    if (match[4]?.trim()) found.add(key + ":match:" + fingerprint(match[4]));
   }
   return found;
 }
 
-async function checks(path: string, text: string) {
+// An enabled table test may exercise a new input without changing the
+// expectation. Match only an explicit action on the object later asserted
+// in the same straight-line callback. Never evaluate the test or its data.
+function interactionInputs(
+  syntax: typeof ts,
+  check: ts.Node,
+  actual: ts.Expression,
+  assertion: string,
+  record: (key: string) => void,
+) {
+  if (!syntax.isIdentifier(actual) || !syntax.isExpressionStatement(check.parent)) return;
+  const block = check.parent.parent;
+  if (!syntax.isBlock(block) || block.statements.length > 100) return;
+  const callback = block.parent;
+  if (!syntax.isArrowFunction(callback) && !syntax.isFunctionExpression(callback)) return;
+  const test = callback.parent;
+  if (
+    !syntax.isCallExpression(test) ||
+    test.arguments.length !== 2 ||
+    test.arguments[1] !== callback ||
+    !syntax.isStringLiteralLike(test.arguments[0]) ||
+    !syntax.isExpressionStatement(test.parent) ||
+    !test.getText().trimEnd().endsWith(")") ||
+    !block.getText().trimEnd().endsWith("}") ||
+    callback.parameters.length !== 1
+  )
+    return;
+  const parameter = callback.parameters[0];
+  const table = test.expression;
+  if (
+    !syntax.isIdentifier(parameter.name) ||
+    parameter.initializer ||
+    parameter.dotDotDotToken ||
+    !syntax.isCallExpression(table) ||
+    !/^(it|test)\.each$/.test(table.expression.getText()) ||
+    table.arguments.length !== 1
+  )
+    return;
+  const input = table.arguments[0];
+  const rows = syntax.isAsExpression(input) ? input.expression : input;
+  if (
+    !syntax.isArrayLiteralExpression(rows) ||
+    rows.elements.length > 32 ||
+    !rows.elements.every(syntax.isStringLiteral)
+  )
+    return;
+  const param = parameter.name.text;
+  if (param === actual.text) return;
+  const actions: string[] = [];
+  for (const statement of block.statements) {
+    if (statement === check.parent) break;
+    if (syntax.isVariableStatement(statement)) continue;
+    if (!syntax.isExpressionStatement(statement)) return;
+    const call = statement.expression;
+    if (
+      !syntax.isCallExpression(call) ||
+      !syntax.isIdentifier(call.expression) ||
+      call.arguments.length < 2 ||
+      call.arguments[0].getText() !== actual.text
+    )
+      continue;
+    const args = call.arguments.slice(1);
+    if (
+      !args.some((a) => syntax.isIdentifier(a) && a.text === param) ||
+      !args.every(
+        (a) => syntax.isLiteralExpression(a) || (syntax.isIdentifier(a) && a.text === param),
+      )
+    )
+      continue;
+    actions.push(
+      fingerprint(
+        call.expression.text,
+        args.map((a) => (syntax.isIdentifier(a) ? null : a.getText())),
+      ),
+    );
+  }
+  for (const action of actions)
+    for (const row of rows.elements)
+      record(fingerprint("interaction", action, row.text, assertion.replace(/\s+/g, "")));
+}
+
+async function checks(path: string, text: string, interaction: (hash: string) => void) {
   if (lint.test(path))
     return [...text.matchAll(/^\s*"([\w@/.-]+)"\s*:\s*(?:"error"|2)\s*,?\s*$/gm)].map(
       (match) => match[1],
@@ -126,7 +215,10 @@ async function checks(path: string, text: string) {
       actual.kind === syntax.SyntaxKind.NullKeyword
     )
       return;
-    found.push(printer.printNode(syntax.EmitHint.Unspecified, check, file));
+    const assertion = printer.printNode(syntax.EmitHint.Unspecified, check, file);
+    found.push(assertion);
+    if (tests.test(path) && syntax.isCallExpression(check) && assertion.startsWith("expect("))
+      interactionInputs(syntax, check, actual, assertion, interaction);
   }
   function visit(node: ts.Node) {
     let failure = syntax.isThrowStatement(node);
@@ -184,6 +276,7 @@ export async function regressionChecks(files: Patch[]) {
   const after = new Map<string, string>();
   const expanded = new Set<string>();
   const inline = new Set<string>();
+  const interactions = new Set<string>();
   const key = (value: string) => fingerprint(value.replace(/\s+/g, ""));
   for (const { filename, patch } of files) {
     if (tests.test(filename) && /\.[cm]?[jt]sx?$/.test(filename)) {
@@ -209,8 +302,13 @@ export async function regressionChecks(files: Patch[]) {
           .join("\n");
       const removed = side("-");
       const added = side("+");
-      for (const check of await checks(filename, removed)) before.add(key(check));
-      for (const check of await checks(filename, added)) after.set(key(check), filename);
+      for (const check of await checks(filename, removed, (hash) => before.add(hash)))
+        before.add(key(check));
+      const additions = await checks(filename, added, (hash) => {
+        after.set(hash, filename);
+        interactions.add(hash);
+      });
+      for (const check of additions) after.set(key(check), filename);
       if (tests.test(filename) && filename.endsWith(".py")) {
         for (const check of pythonEvidence(removed)) before.add(key(check));
         for (const check of pythonEvidence(added)) {
@@ -228,6 +326,7 @@ export async function regressionChecks(files: Patch[]) {
       path,
       expanded: expanded.has(hash),
       inline: inline.has(hash),
+      interaction: interactions.has(hash),
     }));
 }
 
@@ -241,24 +340,48 @@ export async function regressionReview(
 ) {
   const candidates = prior ? await regressionChecks(files) : undefined;
   const baseline = new Set(prior?.baseline);
-  // Older records only fingerprinted the assertion line. Reconstruct
+  // The first Python detector missed raises(..., match=...). Reconstruct
   // the missing fingerprints from the original diagnosis, never a reminder.
-  let upgraded = !prior || !!prior.pythonEvidence;
+  let upgraded = !prior || prior.pythonEvidence === 2;
   if (prior && !upgraded && rejectedFiles && candidates?.some((c) => c.expanded)) {
     const old = await regressionChecks(await rejectedFiles(prior.head, "python"));
     for (const c of old) if (c.expanded) baseline.add(c.hash);
     upgraded = true;
   }
   let inlineReady = !prior || !!prior.inlineEvidence;
-  if (prior && !inlineReady && rejectedFiles && candidates?.some((c) => c.inline)) {
+  let interactionsReady = !prior || !!prior.interactionEvidence;
+  if (
+    prior &&
+    rejectedFiles &&
+    candidates?.some((c) => (c.inline && !inlineReady) || (c.interaction && !interactionsReady))
+  ) {
     const old = await regressionChecks(await rejectedFiles(prior.head, "inline"));
-    for (const c of old) if (c.inline) baseline.add(c.hash);
+    for (const c of old) if (c.inline || c.interaction) baseline.add(c.hash);
     inlineReady = true;
+    interactionsReady = true;
   }
   const added = candidates?.filter(
-    (c) => (!c.expanded || upgraded) && (!c.inline || inlineReady) && !baseline.has(c.hash),
+    (c) =>
+      (!c.expanded || upgraded) &&
+      (!c.inline || inlineReady) &&
+      (!c.interaction || interactionsReady) &&
+      !baseline.has(c.hash),
   );
-  const newRestriction = added?.some((c) => c.inline && c.path === prior?.path);
+  // A same-commit recheck is narrower than a review of a new commit.
+  // The evidence must be a kind the old detector missed, in the diagnosed
+  // test itself or in the sibling test for the diagnosed component.
+  const component = (path: string) => path.replace(/(?:\.(?:test|spec))?\.[cm]?[jt]sx?$/, "");
+  const missedEvidence = added?.some((c) =>
+    c.inline
+      ? !prior?.inlineEvidence && c.path === prior?.path
+      : c.interaction &&
+        !prior?.interactionEvidence &&
+        prior?.path &&
+        (c.path === prior.path ||
+          (/\.[cm]?[jt]sx?$/.test(prior.path) &&
+            /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(c.path) &&
+            component(c.path) === component(prior.path))),
+  );
   const paths = added?.map((c) => c.path);
   const context: RegressionContext | undefined = prior && {
     head: prior.head,
@@ -303,9 +426,10 @@ export async function regressionReview(
       reason,
       path,
       baseline: [...baseline],
-      ...(upgraded && { pythonEvidence: true }),
+      ...(upgraded && { pythonEvidence: 2 as const }),
       ...(inlineReady && { inlineEvidence: true }),
+      ...(interactionsReady && { interactionEvidence: true }),
     };
   };
-  return { context, defect, newRestriction };
+  return { context, defect, missedEvidence };
 }

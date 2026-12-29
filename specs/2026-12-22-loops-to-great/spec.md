@@ -181,6 +181,14 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 
 When the original finding concerned a modified test file and a later proposal withdraws that edit, the reviewer needs to distinguish the withdrawal from a fix to application behavior. Require the exact, screened rejected comparison and a complete current proposal with real new regression candidates. Withdrawal alone supplies no coverage or approval. Preserve all existing gates and require a functional check of the original objective. Do not require a test that enforces an unrelated timeout change.
 
+## Parameterized interaction tests
+
+A new input to an interaction can expose a defect even when the expected result is already asserted. Recognize a concrete input to an action on the asserted object in a complete, enabled JavaScript or TypeScript test. Ignore title-only edits, reordering or duplicating cases, unused parameters and incomplete evidence. Existing diagnoses require the screened original rejected comparison. Only review can establish relevance.
+
+Revisit a confirmed same-head reminder only when all existing ownership, response and prior approval checks pass and the formerly unrecognized case is in the diagnosed test or the test of its sibling component. Never reinterpret a new finding as a reminder.
+
+When a pytest exception assertion checks a new literal message for a call, consider the message and call as evidence for human or automated review. Omission of the message, quoting changes, duplicate cases, nonliteral patterns and missing historical comparisons must not create coverage.
+
 ## Read-only inspection and base-branch advice
 
 50. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links. Keep the API advice verdict backward-compatible by emitting only pre-existing verdicts (`suggest`, `review`, `reject`, `stale`), returning `suggest` with the read-only base-branch reason when no conflict or high risk applies, and derive the neutral `Solo lectura` display, ordering, search label, and filter in `src/ui/loops.js` from `project.readOnly`.

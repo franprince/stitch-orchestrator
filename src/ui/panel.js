@@ -1,6 +1,10 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
 const depActiveBtn = $("dependabot-active");
+const currentMapButton = $("map-current");
+const listSort = $("list-sort");
+const listPaging = $("list-paging");
+const mapFilters = ["search", "order", "stage", "level", "model", "verdict"].map($);
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
   node.className = className;
@@ -654,6 +658,7 @@ let page = 0;
 let listPages = 1;
 let category = "";
 let loose = false;
+let mapHistory = false;
 let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
@@ -1256,6 +1261,19 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       div("empty-actions flex", ...actions),
     );
   } else if (groups) {
+    if (currentMap()) {
+      box.append(
+        el("h3", "", "No hay lotes en curso ni PRs activos o elegibles."),
+        button(
+          "text-link",
+          "Ver historial",
+          () => $("groups").click(),
+          "Ver historial",
+          icon("arrow"),
+        ),
+      );
+      return box;
+    }
     const viewUnassigned = unassigned
       ? button(
           "text-link",
@@ -1421,6 +1439,7 @@ function buildViewUrl(activeFilters) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
     if (overview() && loose) next.set("loose", "1");
+    if (groups && mapHistory) next.set("map", "all");
     if (!overview()) set("category", category);
     if (!integrated && (!overview() || loose)) set("processing", processingFilter);
     set("q", activeFilters ? activeFilters.q : $("search").value.trim());
@@ -1469,6 +1488,7 @@ function hydrateFromUrl(urlParams) {
   setSelectValue("order", urlParams.get("order"));
   const pageParam = Number.parseInt(urlParams.get("page") || "", 10);
   if (Number.isFinite(pageParam) && pageParam > 0) page = pageParam;
+  mapHistory = groups && (urlParams.get("map") === "all" || page > 0);
   if (!overview()) {
     const cat = urlParams.get("category");
     if (cat && categories.some(([k]) => k === cat) && !(integrated && cat === "open"))
@@ -1999,6 +2019,82 @@ function renderSummary() {
     $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
   }
 }
+// Searching or filtering always reaches the full history. Older workers
+// provide just the paginated list, which cannot identify current projects.
+function currentMap() {
+  return Boolean(
+    data.projectMap && !mapHistory && !page && !mapFilters.some((el) => el.value.trim()),
+  );
+}
+// Counts and turns cover the full inventory, even when no PR has a batch yet.
+// Keep these links outside the batch query and its actions.
+function mapQueues(batches) {
+  const room = 4 - batches.length;
+  if (room <= 0) return [];
+  const represented = new Set(batches.map((b) => b.repo));
+  const turns = new Map(data.turns?.map((t) => [t.repo, t]));
+  const progress = new Map(data.batchProgress?.map((p) => [p.repo, p]));
+  const queues = [];
+  for (const repo of visibleRepos()) {
+    if (represented.has(repo) || stopped(repo)) continue;
+    const counts = data.processingCounts?.[repo];
+    const turn = turns.get(repo);
+    const active = counts?.active;
+    const eligible = turn?.eligible ?? counts?.eligible;
+    if (!active && !eligible) continue;
+    const waiting = turn?.loopWaiting || 0;
+    const rank = active ? 0 : turn?.status === "planning" ? 1 : waiting === eligible ? 3 : 2;
+    queues.push({ repo, active, eligible, waiting, turn, progress: progress.get(repo), rank });
+  }
+  return queues
+    .sort((a, b) => a.rank - b.rank)
+    .slice(0, room)
+    .map(mapQueueRow);
+}
+function mapQueueRow({ repo, active, eligible, waiting, turn, progress }) {
+  const status = active ? "active" : "eligible";
+  const count = active || eligible;
+  const label =
+    count +
+    plural(count, " PR", " PRs") +
+    (active ? " en curso" : plural(count, " elegible", " elegibles"));
+  const state = active
+    ? ["En curso", "blue"]
+    : turn?.status === "planning"
+      ? ["Evaluando", "blue"]
+      : turn?.status === "blocked" || progress?.blocked
+        ? ["Bloqueado", "orange"]
+        : waiting === eligible
+          ? ["Espera Loop", "orange"]
+          : turn?.status === "waiting" || turn?.status === "full"
+            ? ["En espera", "orange"]
+            : ["Pendiente", "muted"];
+  const detail = active
+    ? "Ver actividad de los PRs"
+    : progress?.reason
+      ? (progress.blockerPR ? "#" + progress.blockerPR + " · " : "") + progress.reason
+      : turn?.reason ||
+        (waiting
+          ? waiting + plural(waiting, " espera", " esperan") + " la revisión de Loop."
+          : "Pendiente de evaluación.");
+  const open = button(
+    "quiet more",
+    "Ver " + label + " de " + repo,
+    () => openQueue(repo, status),
+    icon("next"),
+  );
+  open.dataset.focusKey = "map-queue:" + repo;
+  return bindRowClick(
+    div(
+      "batch-row map-queue",
+      project(repo, span("", label)),
+      span("map-queue-reason", detail),
+      div("outcome", badge(state)),
+      open,
+    ),
+    open,
+  );
+}
 function canUseSnapshotList(groups) {
   return (
     !$("repo").value &&
@@ -2018,6 +2114,7 @@ function canUseSnapshotList(groups) {
   );
 }
 function snapshotListPage(groups) {
+  if (groups && currentMap()) return data.projectMap;
   const pageSize = groups ? 6 : 10;
   const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
   const total = groups
@@ -2050,10 +2147,11 @@ function buildListUrl(groups) {
   params.set("page", String(page));
   if (groups) {
     params.set("latest", "1");
+    if (currentMap()) params.set("map", "current");
+    else params.set("pageSize", "6");
     set("stage", $("stage").value);
     set("model", $("model").value);
     set("verdict", $("verdict").value);
-    params.set("pageSize", "6");
     return "/dashboard/batches?" + params;
   }
   set("category", category);
@@ -2169,28 +2267,33 @@ function renderListPage(groups, result, filtered, unassigned) {
     );
   else labelsRow[2].className = "processing-heading";
   const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
+  const current = groups && currentMap();
   const rows = result.items.map(groups ? batchRow : prRow);
+  if (current) rows.push(...mapQueues(result.items));
   const otherCount =
     overview() || processingFilter
       ? 0
       : integrated
         ? (result.unmergedTotal ?? 0)
         : (result.integratedTotal ?? 0);
-  $("list").replaceChildren(
-    ...(total
-      ? [head, ...rows]
-      : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo)]),
-  );
-  $("count").textContent = total
-    ? start +
-      1 +
-      "–" +
-      Math.min(start + size, total) +
-      " de " +
-      total +
-      " " +
-      (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
-    : "0 resultados";
+  if (rows.length) $("list").replaceChildren(...(total ? [head, ...rows] : rows));
+  else
+    $("list").replaceChildren(
+      emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo),
+    );
+  listPaging.hidden = current;
+  $("count").textContent = current
+    ? rows.length + plural(rows.length, " proyecto", " proyectos")
+    : total
+      ? start +
+        1 +
+        "–" +
+        Math.min(start + size, total) +
+        " de " +
+        total +
+        " " +
+        (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
+      : "0 resultados";
   $("page").textContent = page + 1 + " / " + pages;
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
@@ -2238,7 +2341,11 @@ function syncListToolbar(groups, integrated, unassigned) {
   if (overview()) renderSummary();
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
-  $("groups").setAttribute("aria-pressed", String(groups));
+  const current = groups && currentMap();
+  listSort.hidden = current;
+  currentMapButton.hidden = !data.projectMap;
+  currentMapButton.setAttribute("aria-pressed", String(current));
+  $("groups").setAttribute("aria-pressed", String(groups && !current));
   $("loose").setAttribute("aria-pressed", String(loose));
   $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
   $("batch-filter").hidden = !groups;
@@ -2318,6 +2425,7 @@ function syncListToolbar(groups, integrated, unassigned) {
       page,
       pages: listPages,
       loose,
+      mapHistory,
       category,
       processingFilter,
       repo,
@@ -2338,6 +2446,7 @@ async function fetchDashboard(url, init) {
 function applyListState(state) {
   page = state.page;
   loose = state.loose;
+  mapHistory = state.mapHistory;
   category = state.category;
   processingFilter = state.processingFilter;
   $("repo").value = state.repo;
@@ -7096,10 +7205,11 @@ if (helpTabList) {
   };
 }
 $("notice").querySelector(".dismiss").onclick = clearNotice;
-function mode(unassigned) {
+function mode(unassigned, showHistory = false) {
   clearSearchTimer();
-  if (loose === unassigned) return;
+  if (loose === unassigned && mapHistory === showHistory) return;
   loose = unassigned;
+  mapHistory = showHistory;
   page = 0;
   category = "";
   processingFilter = "";
@@ -7121,9 +7231,16 @@ $("unmerged").onclick = () => {
 $("integrated").onclick = $("integrated-pr").onclick = () => {
   location.hash = integratedHash;
 };
+function scrollToWorkspace(force = false) {
+  const workspace = $("workspace");
+  const height = $("live-work").getBoundingClientRect().height;
+  if (!force && workspace.getBoundingClientRect().top >= height) return;
+  if (height) workspace.style.scrollMarginTop = "calc(var(--gap) + " + height + "px)";
+  workspace.scrollIntoView({ block: "start" });
+}
 function jumpToMap() {
   $("heading").focus({ preventScroll: true });
-  $("workspace").scrollIntoView({ block: "start" });
+  scrollToWorkspace(true);
 }
 $("jump-map").onclick = jumpToMap;
 function toggleStage(stage) {
@@ -7137,7 +7254,15 @@ function toggleStage(stage) {
 }
 $("on-hold").onclick = () => toggleStage("hold");
 $("integrated-batches").onclick = () => toggleStage("done");
-$("groups").onclick = () => mode(false);
+currentMapButton.onclick = () => {
+  resetFilters();
+  $("search").value = "";
+  $("order").value = "";
+  loose = false;
+  mapHistory = false;
+  displayList();
+};
+$("groups").onclick = () => mode(false, true);
 $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
   resetFilters();
@@ -7188,8 +7313,7 @@ function paginate(step) {
   if (target === page) return;
   page = target;
   void displayList();
-  if ($("workspace").getBoundingClientRect().top < 0)
-    $("workspace").scrollIntoView({ block: "start" });
+  scrollToWorkspace();
 }
 $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
@@ -7216,6 +7340,8 @@ window.onhashchange = ({ oldURL } = {}) => {
   processingFilter = requestedProcessing;
   requestedProcessing = "";
   loose = false;
+  mapHistory = false;
+  if (overview() && data.projectMap) $("order").value = "";
   display();
   if (overview() && oldURL && new URL(oldURL).hash === "#loops") void refresh();
   window.scrollTo(0, 0);

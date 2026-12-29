@@ -210,6 +210,7 @@ type QueryIndexes = {
   byPR?: Map<string, ClassifiedRow>;
   byBatch?: Map<string, BaseBatchSummary>;
   latest?: Array<BaseBatchSummary & { totalItems?: number }>;
+  projectMap?: ReturnType<typeof latestBatches>;
 };
 
 function enrichBatch(
@@ -364,7 +365,7 @@ export function queryBatches(
   rows: ClassifiedRow[],
   params: URLSearchParams,
   stopped: readonly string[] = [],
-  indexes?: Pick<QueryIndexes, "byPR" | "latest">,
+  indexes?: Pick<QueryIndexes, "byPR" | "latest" | "projectMap">,
 ) {
   const byPR = indexes?.byPR ?? indexRows(rows);
   const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
@@ -375,7 +376,8 @@ export function queryBatches(
   const verdict = params.get("verdict") ?? "";
   const query = (params.get("q") ?? "").trim().toLowerCase();
   const order = params.get("order") ?? "";
-  const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
+  const projectMap = params.get("map") === "current";
+  const pageSize = projectMap ? 4 : parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
   const requestedPage = parsePage(params.get("page"));
   const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
@@ -386,7 +388,11 @@ export function queryBatches(
     stage === "superseded" ||
     stage === "discarded" ||
     (query.length >= 7 && batches.some((b) => b.id.startsWith(query)));
-  const source = historyMode ? batches : (indexes?.latest ?? latestBatches(batches));
+  const source = projectMap
+    ? (indexes?.projectMap ?? [])
+    : historyMode
+      ? batches
+      : (indexes?.latest ?? latestBatches(batches));
 
   const matchesBatch = (b: BaseBatchSummary & { totalItems?: number }) => {
     if (repo && b.repo !== repo) return false;
@@ -396,7 +402,7 @@ export function queryBatches(
         return false;
     } else if (
       stage === "active"
-        ? !ACTIVE_STATES.has(b.state) || isStopped(b.repo)
+        ? b.loop || !ACTIVE_STATES.has(b.state) || isStopped(b.repo)
         : stage && b.state !== stage
     )
       return false;
@@ -434,10 +440,11 @@ export function queryBatches(
   };
 
   const filtered = source.filter(matchesBatch);
+  if (projectMap) filtered.splice(pageSize);
 
   if (order === "old") filtered.reverse();
 
-  const filterBatches = Boolean(query || stage || level || model || verdict);
+  const filterBatches = projectMap || Boolean(query || stage || level || model || verdict);
   const unblockTargets: ClassifiedRow[] = [];
   if (filterBatches) {
     for (const b of filtered) {

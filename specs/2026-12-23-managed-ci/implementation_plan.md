@@ -50,3 +50,5 @@ Include only the latest confirmed autonomous PC review decisions in the grouped 
 Read persisted group membership before selecting work. Verify only group members advance across polls and that other candidates become eligible afterwards.
 
 Persist repository occupancy with the board sync and recheck it in the SQLite claim transaction.
+
+Reuse the same compatibility and individual reservation filters for the scheduling decision and actual group selection. Replay a cycle with two compatible approvals and a repair, then exercise incompatible, stale and occupied cases. Confirm deferred tasks remain eligible after the batch.
