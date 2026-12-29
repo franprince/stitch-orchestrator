@@ -870,3 +870,68 @@ test("a routine cooldown explains why the project cannot use its turn", async ()
     reason: expect.stringContaining("Claude"),
   });
 });
+
+test("a deferred Astra head does not strand an older admitted direct recovery", async () => {
+  for (const mode of [
+    "admitted",
+    "no approval",
+    "branch changed",
+    "pending CI",
+    "owner ready",
+    "owner unconfirmed",
+  ]) {
+    const { worker, repo, pulls, calls } = batchQueue(3);
+    for (const pull of pulls) Object.assign(pull, { merged: false, additions: 450 });
+    for (const pr of [3, 2, 1]) {
+      const pull = pulls[pr - 1];
+      const owner = pr === 1;
+      const batch: Batch = {
+        repo,
+        id: "recovery-" + pr,
+        state: "recovering",
+        started: now - pr * 60000,
+        base_sha: "old",
+        attempt: 1,
+        items: [{ pr, paths: pull.paths, lines: 450, head_sha: "a".repeat(40) }],
+        recoveryChecked: Date.now(),
+        recovery: [{ pr, sha: pull.head.sha, status: "queued", reason: "New head" }],
+        ...(owner
+          ? {
+              manual: true,
+              astra: mode === "owner unconfirmed" ? undefined : { interrupted: true },
+            }
+          : {
+              pr,
+              session: "cse_done",
+              head: "b".repeat(40),
+              reviewVerdict: "ok" as const,
+              direct: {
+                branch: mode === "branch changed" ? "stitch/other" : pull.head.ref,
+                tree: "tree",
+                result: "result",
+                ci: { after: 1, start: now, pending: mode === "pending CI" },
+              },
+            }),
+      };
+      if (owner) worker.save(batch, "recovering", "Resolución de Astra interrumpida.");
+      else worker.save(batch, "recovering", "CI failed twice", { code: "ci_failed_twice" });
+    }
+    // #2 is newer than #3 but has no approval. The first recovery
+    // still has priority whenever Loop has admitted it.
+    worker.loopAdmission = (_, pr, sha, base) =>
+      base === "base" &&
+      sha === pulls[pr - 1].head.sha &&
+      (pr === 1 ? mode === "owner ready" : pr === 3 && mode !== "no approval");
+    await worker.tick([repo]);
+    if (mode === "admitted")
+      expect(
+        worker.planningNote({ repo, num: 2, sha: pulls[1].head.sha })?.waitingForLoop,
+      ).toBeTrue();
+    const expected = mode === "admitted" ? 3 : mode === "owner ready" ? 1 : 0;
+    expect(calls.map((c) => c.items.map((i) => i.pr))).toEqual(expected ? [[expected]] : []);
+    for (const pr of [1, 2, 3])
+      expect(worker.findById("recovery-" + pr)?.recovery?.[0].status).toBe(
+        pr === expected ? "sent" : "queued",
+      );
+  }
+});

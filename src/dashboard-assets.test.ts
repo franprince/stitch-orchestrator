@@ -621,6 +621,11 @@ test("batch progress follows the reserved PR's current head outside the first pa
   const evaluating = await read();
   expect(evaluating.turns[0]).toMatchObject({ status: "pending", eligible: 12, loopWaiting: 1 });
   expect(evaluating.batchProgress?.[0]?.blockerPR).toBeUndefined();
+  expect(evaluating.batchProgress?.[0]).toMatchObject({
+    eligible: 12,
+    waitingForLoop: 1,
+    reason: expect.stringMatching(/1 PR espera.*Loop.*#1.*por separado.*11 PRs/),
+  });
   expect(panel.activitySnapshot().reservations).toEqual([]);
   expect(panel.activitySnapshot().held).toMatchObject([{ repo, pr: 1, reason }]);
   expect(panel.prDetail(repo, 1)?.pr.processing).toMatchObject({ waitingForLoop: true, reason });
@@ -647,6 +652,53 @@ test("batch progress follows the reserved PR's current head outside the first pa
     eligible: 0,
     blocked: true,
     reason: expect.stringContaining("pausa"),
+  });
+});
+
+test("batch progress names a pending recovery before metrics sync and distinguishes independent candidates", () => {
+  const { panel, csrf } = createTestPanel();
+  const repo = panel.batchRepos[0];
+  const head = "1".repeat(40);
+  const reason = "Falta la aprobación de Loop para el commit y la base actuales.";
+  panel.worker.save(
+    {
+      repo,
+      id: "recovery",
+      attempt: 1,
+      started: Date.now(),
+      base_sha: "a".repeat(40),
+      state: "recovering",
+      items: [{ pr: 451, head_sha: "0".repeat(40), paths: ["src/example.ts"] }],
+      recovery: [{ pr: 451, sha: head, status: "queued", reason: "En cola." }],
+    },
+    "recovering",
+  );
+  panel.worker.planningNote = (source) =>
+    typeof source !== "string" && [451, 452].includes(source.num) && source.sha === head
+      ? { status: "eligible", waitingForLoop: true, reason }
+      : undefined;
+  const progress = () => panel.snapshot(csrf).batchProgress?.[0];
+  expect(progress()).toEqual({ repo, eligible: 0, waitingForLoop: 1, blockerPR: 451, reason });
+  insertOpenPR(panel, 451, head);
+  expect(progress()).toMatchObject({ eligible: 1, waitingForLoop: 1, blockerPR: 451 });
+  insertOpenPR(panel, 431, head);
+  expect(progress()).toEqual({
+    repo,
+    eligible: 2,
+    waitingForLoop: 1,
+    reason: expect.stringMatching(/1 PR espera.*Loop.*#451.*por separado.*#431/),
+  });
+  insertOpenPR(panel, 452, head);
+  expect(progress()).toMatchObject({
+    eligible: 3,
+    waitingForLoop: 2,
+    reason: expect.stringMatching(/2 PRs esperan.*Loop.*#452.*#451.*por separado.*#431/),
+  });
+  panel.worker.q.db.run("DELETE FROM metrics WHERE num=431");
+  expect(progress()).toMatchObject({
+    eligible: 2,
+    waitingForLoop: 2,
+    reason: "2 PRs esperan la aprobación de Loop (#452, #451).",
   });
 });
 
