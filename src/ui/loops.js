@@ -236,7 +236,8 @@ function createLoopPanel() {
     historyView = "tasks",
     staleExpanded = false,
     staleRefreshBtn = null,
-    staleRefreshLabel = null;
+    staleRefreshLabel = null,
+    reviewSyncBtn = null;
   const picks = new Map();
   let visibleKeys = new Set();
   const goals = (p, s) => p.goals.filter((g) => (s.goals || []).includes(g.id));
@@ -317,18 +318,31 @@ function createLoopPanel() {
   function cooldownSeconds() {
     return cooldownRemainingMs > 0 ? Math.ceil(cooldownRemainingMs / 1000) : 0;
   }
-  function syncStaleRefreshControl() {
-    if (!staleRefreshBtn?.isConnected) return;
+  function syncRefreshControls() {
     const seconds = cooldownSeconds();
-    staleRefreshBtn.disabled = syncing || seconds > 0;
-    if (syncing) staleRefreshBtn.setAttribute("aria-busy", "true");
-    else staleRefreshBtn.removeAttribute("aria-busy");
-    if (staleRefreshLabel) {
-      staleRefreshLabel.replaceChildren(syncing ? "Actualizando…" : "Actualizar");
+    if (staleRefreshBtn?.isConnected) {
+      staleRefreshBtn.disabled = syncing || seconds > 0;
+      if (syncing) staleRefreshBtn.setAttribute("aria-busy", "true");
+      else staleRefreshBtn.removeAttribute("aria-busy");
+      if (staleRefreshLabel) {
+        staleRefreshLabel.replaceChildren(syncing ? "Actualizando…" : "Actualizar");
+      }
+      staleRefreshBtn.setAttribute(
+        "aria-label",
+        syncing ? "Actualizando loops" : "Actualizar loops",
+      );
+      staleRefreshBtn.title =
+        seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "Actualizar loops";
     }
-    staleRefreshBtn.setAttribute("aria-label", syncing ? "Actualizando loops" : "Actualizar loops");
-    staleRefreshBtn.title =
-      seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "Actualizar loops";
+    if (reviewSyncBtn?.isConnected) {
+      const label = syncing ? "Sincronizando…" : "Sincronizar ahora";
+      reviewSyncBtn.disabled = syncing || seconds > 0;
+      if (syncing) reviewSyncBtn.setAttribute("aria-busy", "true");
+      else reviewSyncBtn.removeAttribute("aria-busy");
+      reviewSyncBtn.replaceChildren(label);
+      reviewSyncBtn.setAttribute("aria-label", label);
+      reviewSyncBtn.title = seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "";
+    }
   }
   function applyRefreshCooldown() {
     const seconds = cooldownSeconds();
@@ -340,7 +354,7 @@ function createLoopPanel() {
       btn.disabled = false;
       if (location.hash === "#loops") btn.title = "Actualizar loops";
     }
-    syncStaleRefreshControl();
+    syncRefreshControls();
   }
   function clearCooldown({ dismissNotice = false } = {}) {
     clearTimeout(cooldownTimer);
@@ -355,7 +369,7 @@ function createLoopPanel() {
     } else {
       cooldownNotice = false;
     }
-    syncStaleRefreshControl();
+    syncRefreshControls();
   }
   function startCooldown(ms) {
     clearTimeout(cooldownTimer);
@@ -415,11 +429,13 @@ function createLoopPanel() {
       staleExpanded = false;
       staleRefreshBtn = null;
       staleRefreshLabel = null;
+      reviewSyncBtn = null;
     } else if (location.hash !== "#loops") {
       syncPoll = null;
       staleExpanded = false;
       staleRefreshBtn = null;
       staleRefreshLabel = null;
+      reviewSyncBtn = null;
       clearPoll();
       clearCooldown();
       clearLoopNotice();
@@ -614,6 +630,7 @@ function createLoopPanel() {
 
   async function sync() {
     if (syncing) return loading;
+    if (cooldownSeconds() > 0) return;
     return runBoardRequest(
       async (isCurrent) => {
         const r = await postForm("/dashboard/loops", { action: "sync" }, { timeoutMs: 15000 });
@@ -647,12 +664,12 @@ function createLoopPanel() {
           boardEtag = null;
           syncing = true;
           $("refresh").setAttribute("aria-busy", "true");
-          syncStaleRefreshControl();
+          syncRefreshControls();
         },
         onFinally() {
           syncing = false;
           $("refresh").removeAttribute("aria-busy");
-          syncStaleRefreshControl();
+          syncRefreshControls();
         },
       },
     );
@@ -2106,7 +2123,7 @@ function createLoopPanel() {
         ...(staleSummary ? [staleSummary] : []),
         ...goalStatuses,
       );
-      syncStaleRefreshControl();
+      syncRefreshControls();
       const groups = new Map();
       const lists = tabs.map(() => []);
       const archived = [];
@@ -2258,6 +2275,7 @@ function createLoopPanel() {
             .toLowerCase()
             .includes(query),
       );
+      reviewSyncBtn = null;
       const reviewBanner = $("loop-review-banner");
       if (reviewBanner) {
         const staleRepos = activeProjects.filter((p) => p.githubStale || p.githubError);
@@ -2275,10 +2293,13 @@ function createLoopPanel() {
           const syncBtn = button(
             "text-link loop-review-sync",
             syncing ? "Sincronizando…" : "Sincronizar ahora",
-            () => void sync().then(display),
+            () => {
+              if (syncing || cooldownSeconds() > 0) return;
+              void refresh({ manual: true });
+            },
             syncing ? "Sincronizando…" : "Sincronizar ahora",
           );
-          syncBtn.disabled = syncing;
+          syncBtn.type = "button";
           syncBtn.dataset.focusKey = "loop-review-sync";
           syncBtn.dataset.focusFallback = "loop-tab:2,loop-search";
           reviewBanner.replaceChildren(
@@ -2289,6 +2310,8 @@ function createLoopPanel() {
             ),
             syncBtn,
           );
+          reviewSyncBtn = syncBtn;
+          syncRefreshControls();
         } else {
           reviewBanner.replaceChildren();
         }
