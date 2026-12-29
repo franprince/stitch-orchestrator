@@ -40,6 +40,14 @@ A confirmed worker update of the first individual Bookmark Save PR keeps its pla
 
 A verified open, private Bookmark Save PR may require new evidence before it can be reviewed. Detect a confirmed excess over the line limit, an unaddressed request for regression coverage and a confirmed wait on a failed task. Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
 
+## Inline lint evidence after a reminder
+
+A previously unrecognized file-level ESLint import restriction in a test may provide regression evidence. Compare each newly forbidden import with the exact rejected proposal. A same-commit reminder in Bookmark Save can return to review only for a confirmed response on an approved revision, the identical outstanding requirement and newly recognized evidence. Preserve the requirement, active task, review and CI gates. Mere explanation, old rules and weaker settings cannot supply evidence.
+
+## Keep independent reviews moving during CI
+
+Allow ordinary work to rotate when repeat visits to unselected approvals and incomplete reviews fill all four project slots. Preserve requested reviews, current PC confirmations, selected members and branch reservations. Empty commits without an authenticated message supply no verdict and cannot trigger a duplicate session or a provider transfer. A confirmed request for task completion may retain its individual turn for 15 minutes during the active response. It cannot authorize CI, batching or a merge.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Surface `bookmark_groups` batching/solo/pending-review states, active `loop_pc` queue wait age, and the active `STITCH_PC_BILLING` direct PC window in the private dashboard without changing `tools/pc-ci/` scripts or systemd units. Poll `STITCH_PC_BILLING` read-only with ETag revalidation only during scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` mode, and outside REST rate limits, clearing on HTTP 404 or expiry. Warn operators in orange when a PC queue wait reaches 5 minutes while explicitly stating that host temperature and memory are not reported directly, and refresh time-derived values live while **Estado del servicio** stays open.

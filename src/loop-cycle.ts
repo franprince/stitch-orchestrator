@@ -1,7 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { autonomousHold, reservations } from "./auto-recovery";
 import { BookmarkGroup } from "./bookmark-group";
-import { bookmarkRecovery, recoveryKind, recoveryMessage } from "./bookmark-recovery";
+import {
+  bookmarkRecovery,
+  recoveryKind,
+  recoveryMessage,
+  soleBookmarkTask,
+} from "./bookmark-recovery";
+import { EmptyReviewMessage } from "./cloud-review";
 import { mapWithConcurrency } from "./concurrency";
 import { GitHubError, githubRetryAt, loopPullAPI } from "./github";
 import {
@@ -52,6 +58,7 @@ export type CycleConfig = ReviewConfig & {
   >;
 };
 type Context = {
+  claimRecovery?: () => boolean;
   claimReview: (subscription: boolean) => boolean;
   repo: string;
   board: Board;
@@ -331,6 +338,7 @@ export class LoopCycle {
         if (plan) return { t, plan };
       }
     })();
+    const revisitAfter = Date.now() - 3 * 60000;
     const priority = (t: LoopTask) => {
       const sha = t.pr && rows.get(t.pr)?.sha;
       if (t.pr && sha) {
@@ -342,6 +350,13 @@ export class LoopCycle {
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
       }
       if (recovery?.t === t) return 1.75;
+      // An incompatible approval or a result ref without a verdict can
+      // otherwise take the last slot on every cycle. Keep ordinary rotation
+      // after a real visit, never demote a new request or a selected member.
+      if (group && t.pr && (readyMembers.has(t.id) || pending.has(t.id))) {
+        const visited = this.recent.get(board.workspace + "/" + t.id);
+        if (visited && visited > revisitAfter && visited > prior.get(t.pr)!.created) return 0;
+      }
       if (readyMembers.has(t.id)) return 1.5;
       if (pending.has(t.id)) return 1;
       if (t.pr && synchronized.has(t.pr)) return 0.9;
@@ -859,7 +874,7 @@ export class LoopCycle {
               : expired
                 ? { checkSiblingRepair: expired.items.length > 1 }
                 : queuedRecovery || stranded
-                  ? {}
+                  ? { queuedRecovery: !!queuedRecovery }
                   : undefined,
             signal,
           },
@@ -938,6 +953,10 @@ export class LoopCycle {
             waiting(t, syncing);
             continue;
           }
+          if (queuedRecovery && result.action === "repair" && !ctx.claimRecovery?.()) {
+            waiting(t, "Esperando un turno de Stitch para corregir la rama original.");
+            continue;
+          }
           const subject = board.workspace + "/" + t.id;
           const receipt = await this.effects.once(
             repo,
@@ -984,11 +1003,19 @@ export class LoopCycle {
         } else if (result.action === "obsolete") {
           waiting(t, await this.retire(ctx, t, verified));
         } else waiting(t, result.note);
-      } catch {
+      } catch (error) {
         if (signal?.aborted) {
           if (lastVisit === undefined) this.recent.delete(visit);
           else this.recent.set(visit, lastVisit);
           return;
+        }
+        if (error instanceof EmptyReviewMessage && row) {
+          holdReview(
+            t,
+            row,
+            "La revisión publicó un commit sin mensaje. Falta confirmar la sesión y el veredicto. Se volverá a consultar sin repetir el pedido.",
+          );
+          continue;
         }
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
       }
@@ -996,21 +1023,36 @@ export class LoopCycle {
     if (group && current() && !board.readOnly) {
       try {
         const heads = new Map<number, string>();
+        let completing: { pr: number; sha: string } | undefined;
         for (const t of relevant) {
           const row = t.pr ? rows.get(t.pr) : undefined;
           if (
-            row?.state === "OPEN" &&
-            !row.draft &&
-            !row.conflict &&
-            !row.rejected &&
-            !t.ambiguousPR &&
-            row.base === "develop" &&
-            (t.state === "COMPLETED" || t.state === "FAILED") &&
-            board.tasks.filter((other) => other.pr === row.num).length === 1
+            row?.state !== "OPEN" ||
+            row.draft ||
+            row.conflict ||
+            row.rejected ||
+            t.ambiguousPR ||
+            row.base !== "develop" ||
+            board.tasks.filter((other) => other.pr === row.num).length !== 1
           )
-            heads.set(row.num, row.sha);
+            continue;
+          if (t.state === "COMPLETED" || t.state === "FAILED") heads.set(row.num, row.sha);
+          if (t.state === "ACTIVE" && group.solo(row.num, row.sha) && soleBookmarkTask(board, t)) {
+            const sent = this.effects.receipt(
+              repo,
+              "ci-completion",
+              board.workspace + "/" + t.id,
+              fingerprint(row.num, row.sha),
+            );
+            if (
+              sent?.state === "sent" &&
+              sent.created <= Date.now() &&
+              Date.now() - sent.created < 15 * 60000
+            )
+              completing = { pr: row.num, sha: row.sha };
+          }
         }
-        await group.advance(heads);
+        await group.advance(heads, completing);
         for (const t of relevant)
           if (t.pr && group.description(t.pr)) waiting(t, group.description(t.pr)!);
       } catch (error) {

@@ -1375,6 +1375,59 @@ for (const gate of ["Loop", "scope"])
     expect(launches).toEqual([[24], [23]]);
   });
 
+for (const requestState of ["ready", "reserved", "waiting for CI"])
+  test(`a direct retry awaiting Loop admission lets independent work proceed when a review request is ${requestState}`, async () => {
+    const s = sandbox(true);
+    await s.step();
+    await s.step();
+    s.runs.push(s.run(11, "failure"));
+    const retry = await s.step(false);
+    expect(retry.state).toBe("retryQueued");
+    const sibling = (number: number, id: string) => ({
+      ...s.pr,
+      number,
+      created_at: "2026-01-01T00:00:00Z",
+      head: { ...s.pr.head, ref: "stitch/other-" + number, sha: sha(id) },
+    });
+    const independent = sibling(24, "7");
+    const priority = sibling(25, "8");
+    const others = requestState === "reserved" ? [independent] : [independent, priority];
+    const worker = s.boot();
+    worker.client = () => async (path, method, data) => {
+      if (path.startsWith("pulls?state=open")) return [s.pr, ...others];
+      for (const p of others) {
+        if (path === "pulls/" + p.number) return p;
+        if (path.startsWith("pulls/" + p.number + "/files?"))
+          return [{ filename: "src/style-" + p.number + ".css", patch: "+style" }];
+        if (path.startsWith("pulls/" + p.number + "/reviews?")) return [];
+        if (path.startsWith("actions/runs?") && path.includes(p.head.sha)) {
+          if (p !== priority || requestState !== "waiting for CI") return { workflow_runs: [] };
+          const pending = {
+            ...s.run(20),
+            status: "in_progress",
+            conclusion: null,
+            head_sha: p.head.sha,
+            head_branch: p.head.ref,
+            pull_requests: [{ number: p.number, head: p.head, base: p.base }],
+          };
+          return { total_count: 1, workflow_runs: [pending] };
+        }
+      }
+      return s.api(path, method, data);
+    };
+    worker.loopAdmission = (_repo, num) => num !== 23;
+    const form = new URLSearchParams({ action: "save", revision: "0", limit: "6", batchSize: "1" });
+    expect(worker.controls.change(form, [repo])).toBe("save");
+    const target = requestState === "reserved" ? s.pr : priority;
+    const request = { repo, num: target.number, sha: target.head.sha };
+    worker.requests.enqueue(request);
+    await worker.tick([repo]);
+    const ready = requestState === "ready";
+    expect(s.calls).toMatchObject([{ items: [{ pr: ready ? 25 : 24 }] }]);
+    expect(worker.requests.pending(repo)).toEqual(ready ? [] : [request]);
+    expect(worker.findById(retry.id)).toEqual(retry);
+  });
+
 test("a failed direct run sends the current corrected SHA to Opus and repeats CI on the same PR", async () => {
   const s = sandbox(true);
   await s.step();

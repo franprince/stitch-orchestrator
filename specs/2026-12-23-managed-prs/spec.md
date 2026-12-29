@@ -36,6 +36,7 @@ Fran requested resilience to GitHub CI failures. Keep the existing routine sessi
 Fran requested automatic recovery without manual PR or queue changes.
 
 - A direct CI retry that lacks scope or Loop admission reserves its source, including a changed revision, while unrelated admitted sources can run.
+- An explicit review request must not deadlock with a direct retry waiting for admission. Keep the retry reserved by PR number across all planning paths. Evaluate independent requests first and preserve them if temporarily unavailable. Allow ordinary eligible work when none can run, without consuming a retry or bypassing review, pause, timing or CI controls.
 - After an hour of active time, recheck a confirmed automatic integration session for late results. On the first timeout allow one fresh review under the same attempt limit as the dashboard. Preserve operator requests, uncertain writes, pauses, quotas, scope, CI, current source revisions and review requirements.
 - Let Loop renew admission on the current base for these waiting sources without granting permission to change them. Leave an unready timeout in rotation without reserving the project. Claim the original and replacement together. Never auto-repeat a manual session or a second attempt.
 
