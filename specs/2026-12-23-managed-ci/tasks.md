@@ -43,3 +43,8 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Verify the eligibility of inline import restrictions against historical patches and reject false positives. Compared the original and current test in a read-only check on Bookmark Save.
 - [x] Exercise fresh review, no replay and fail-closed recovery after a reminder. Updated operator docs and help. Biome, TypeScript, 1,376 Bun tests and 101 PC tests passed locally. Production verification remains separate.
+
+## Keep independent reviews moving during CI
+
+- [x] Verified a saturated review queue, invalid empty replies, eventual authenticated results and fair rotation. A malformed commit never grants approval.
+- [x] Reproduced the active task transition after successful CI, expiry and revision changes. Operator guides and help updated. Biome, TypeScript, 1,385 Bun tests and 101 PC tests passed locally. The deployment is verified separately.

@@ -8,6 +8,8 @@ En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir 
 
 ## Ruta directa de Bookmark Save
 
+Si Stitch vuelve a poner en curso la tarea al recibir una confirmación de CI, el worker conserva su turno individual hasta 15 minutos desde el envío confirmado. La reserva caduca si cambia el commit y no extiende la vigencia del resultado de la PC. La tarea debe completarse y superar las verificaciones actuales antes de integrar.
+
 Cuando el worker identifica una regla de ESLint que un recordatorio anterior omitió, vuelve a pedir una revisión con esa evidencia. La regla solo permite revisar el cambio. El agente sigue verificando el PR, el commit, la base y la ejecución completa del job.
 
 En Bookmark Save, Actions puede mostrar la ejecución como `pending` aunque el job `Stitch verify` esté en `queued`. Para la primera ejecución directa, el worker y la PC comprueban que sea el único job, que no tenga runner asignado y que coincidan la etiqueta, el PR, la base y el commit. Esto permite gestionar la espera. La integración sigue requiriendo pruebas exitosas.

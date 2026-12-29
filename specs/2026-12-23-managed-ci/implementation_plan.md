@@ -30,3 +30,7 @@ Select at most one stalled task per cycle alongside ordinary reviews. Recheck th
 ## Inline lint evidence after a reminder
 
 Fingerprint new error-level import restrictions at the beginning of a test file. Rebuild missing historical fingerprints before admitting candidates. Limit same-revision reevaluation to verified reminders with the new rule in the diagnosed file and require a fresh review including that evidence. Exercise restarts, missing history, stale tasks and unrelated edits.
+
+## Keep independent reviews moving during CI
+
+Lower repeat scheduling priority for unselected review receipts checked within the previous three minutes. Continue to verify the exact session and revision on every result. Preserve a selected individual only while the task responds to a confirmed recent completion message for that head. Confirm with saturated rotation, stale input and restart tests.
