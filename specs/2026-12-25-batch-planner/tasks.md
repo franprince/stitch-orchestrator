@@ -31,3 +31,7 @@
 ## Shared project turns
 
 - [x] Admit work from the complete registry through a single SQLite transaction shared by worker and PC. Rotate on dispatch and refill from waiting projects. Count execution separately from reservations.
+
+## Independent task selection
+
+- [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.

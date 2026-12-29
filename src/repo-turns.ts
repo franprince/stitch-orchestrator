@@ -9,7 +9,11 @@ export class RepoTurns {
   private owners = new Set<string>();
   blocked = (_repo: string, _flow: Workflow) => false;
 
-  planner?: { db: Database; limit: () => number };
+  planner?: {
+    db: Database;
+    limit: () => number;
+    elapsed?: (repo: string, since: number) => number;
+  };
   private waiting = new Set<() => void>();
   async acquire(repo: string, flow: Workflow, current: () => boolean) {
     while (current()) {

@@ -133,3 +133,7 @@ Version the Python check baseline and rebuild older keys from the screened rejec
 ## Shared project turns
 
 Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
+
+## Independent task selection
+
+Reproduce the production case with queued and waiting PR repairs. Keep each PR reservation in place and distinguish it from a live project claim before task selection.

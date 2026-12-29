@@ -52,3 +52,7 @@ Include task selection and execution, scope checks, PR review, second opinions, 
 - **Recovery and handoff.** Race two timers and a PC claim for the last turn. Confirm one start. Restart during a handoff, invalidate a head or base, pause a project and lower the global limit. Verify no duplicate work, inherited approval, extra charge or misleading active row.
 
 Verify actual dispatch, persisted ownership and [dashboard counts](../2026-12-24-dashboard-overview/spec.md#current-projects-on-the-batch-map) against the same scenarios. Fail the test if the dashboard shows a working project without matching execution evidence or if the planner leaves a turn free while a distinct project can start.
+
+## Independent task selection
+
+A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.

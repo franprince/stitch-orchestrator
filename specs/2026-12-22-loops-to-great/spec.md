@@ -201,3 +201,7 @@ A new input to an interaction can expose a defect even when the expected result 
 Revisit a confirmed same-head reminder only when all existing ownership, response and prior approval checks pass and the formerly unrecognized case is in the diagnosed test or the test of its sibling component. Never reinterpret a new finding as a reminder.
 
 When a pytest exception assertion checks a new literal message for a call, consider the message and call as evidence for human or automated review. Omission of the message, quoting changes, duplicate cases, nonliteral patterns and missing historical comparisons must not create coverage.
+
+## Independent task selection
+
+A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
