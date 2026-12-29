@@ -116,6 +116,10 @@ Persist the first current project before concurrent Loop visits. In LoopCycle us
 
 Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix receipt and regression checks, and reserve capacity before sending. Limit automatic selection and starts by remaining batch space.
 
+## Shared repository turn
+
+Share repository claims across service timers and dashboard actions. Consult persisted sessions and PC checks before admission. Keep compatible PR grouping in the batch planner. Verify concurrent claims, restart, recovery and cross-project progress.
+
 ## Read-only inspection and base-branch advice
 
 - 50. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.

@@ -194,6 +194,7 @@ const stages = {
   ],
 };
 const reviewModels = {
+  claude: "Claude",
   sonnet: "Sonnet",
   opus: "Opus",
   haiku: "Haiku",
@@ -217,6 +218,14 @@ function declinedFirstScopeRepair(batch) {
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.loop) {
+    if (batch.waitingOnPC) return ["CI en la PC", "blue", batch.loop.detail];
+    if (batch.state === "awaiting") return ["En proceso", "purple", batch.loop.detail];
+    if (batch.state === "waiting" && batch.verdict === "blocked")
+      return ["Cambios pedidos", "orange", batch.loop.detail];
+    const [label, color] = stages[batch.state] || ["En espera", "muted"];
+    return [label, color, batch.loop.detail];
+  }
   if (batch.scopeRepair) {
     if (batch.state === "awaiting") {
       if (batch.scopeRepair.publishing)
@@ -371,6 +380,7 @@ function classification(item) {
   return chip;
 }
 function modelName(batch, item) {
+  if (batch?.loop) return reviewModels[batch.loop.reviewer] || "Loop";
   if (batch?.scopeRepair) return reviewModels[batch.review?.model] || reviewModels.opus;
   if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
@@ -383,6 +393,7 @@ function modelName(batch, item) {
     : reviewModels[[...models][0]] || (batch.cloud ? "Cloud" : "CLI");
 }
 function modelIcon(name) {
+  if (name === reviewModels.claude) return "claude";
   if (name === reviewModels.codex) return "codex";
   if ([reviewModels.astra, reviewModels.luna, reviewModels.terra].includes(name)) return "openai";
   if (
@@ -416,6 +427,10 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", icon(modelIcon(name)), name);
+  if (batch?.loop) {
+    label.title = mapReason(batch);
+    return label;
+  }
   label.title = batch?.scopeRepair
     ? batch.review
       ? "Corrección de alcance con " + name + " · " + selection(batch.review)
@@ -433,6 +448,31 @@ function modelLabel(batch, item) {
 }
 function verdictKey(batch, item) {
   return classifyVerdict(batch, item, data.repos, verdicts);
+}
+function verdictReason(batch, key) {
+  if (batch?.loop) return batch.loop.detail;
+  if (key === "failed")
+    return formatBatchReason(batch) || "Falló el CI. Abrí el lote para ver los checks.";
+  if (key !== "blocked") return "";
+  const sources = batch.items.filter((i) => i.primary?.verdict === "blocked");
+  if (sources.length)
+    return (
+      "La revisión pidió corregir " +
+      sources.map((i) => "#" + i.pr).join(", ") +
+      ". " +
+      (sources.every((i) => i.primary.validation === "confirm")
+        ? "Opus confirmó el hallazgo."
+        : "Revisá el detalle del lote.")
+    );
+  const conflicts = batch.items.filter((i) => i.conflict);
+  if (conflicts.length)
+    return "Hay conflictos con develop en " + conflicts.map((i) => "#" + i.pr).join(", ") + ".";
+  if (batch.reason?.code === "review_blocked" || !formatBatchReason(batch))
+    return (
+      "La revisión bloqueó la integración. Solo se registró el veredicto." +
+      (batch.inspected ? " Podés consultar el commit revisado." : "")
+    );
+  return formatBatchReason(batch);
 }
 function verdictLabel(batch, item) {
   if (!batch && item && outsideWorker(item.repo)) {
@@ -519,9 +559,11 @@ function verdictLabel(batch, item) {
   const key = verdictKey(batch, item);
   const [label, color, symbol] = Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown;
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = item?.primary
-    ? cliDescription(item.primary)
-    : "Revisión de código. El CI se valida por separado.";
+  result.title =
+    verdictReason(batch, key) ||
+    (item?.primary
+      ? cliDescription(item.primary)
+      : "Revisión de código. El CI se valida por separado.");
   return result;
 }
 const codexStates = {
@@ -774,6 +816,7 @@ function nodeStatus(status) {
 }
 function progress(batch) {
   const { state, pr } = batch;
+  if (batch.loop && state === "awaiting") return { ci: "waiting", merge: "waiting" };
   const validated = ["merging", "closing", "done"].includes(state);
   const merged = ["closing", "done"].includes(state);
   const ci = !pr
@@ -844,7 +887,9 @@ function pipeline(batch) {
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
   if (pr)
     integration.title =
-      (batch.originalBranch ? "Abrir PR original #" : "Abrir PR de integración #") + pr;
+      (batch.originalBranch || batch.loop?.kind === "individual"
+        ? "Abrir PR original #"
+        : "Abrir PR de integración #") + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
   const destination = div("node branch " + merge, icon("branch"), "develop");
   return div(
@@ -861,7 +906,7 @@ function pipeline(batch) {
 }
 function batchRow(b) {
   const state = batchStage(b);
-  const number = "Lote " + b.id.slice(0, 7);
+  const number = "Lote " + b.id.slice(0, 7) + (b.loop ? " · Loop" : "");
   const totalItems = b.totalItems ?? b.items.length;
   const suffix =
     totalItems !== b.items.length
@@ -885,10 +930,25 @@ function batchRow(b) {
   more.setAttribute("aria-haspopup", "dialog");
   more.dataset.focusKey = "batch:" + b.id;
   const outcome = div("outcome", badge(state));
+  const key = verdictKey(b);
+  const diagnosis =
+    !b.scopeRepair &&
+    (key === "blocked" || key === "failed") &&
+    !["done", "discarded", "superseded"].includes(b.state)
+      ? verdictReason(b, key)
+      : "";
   const holdSummary =
-    b.state === "hold" || (b.scopeRepair && b.state === "waiting") ? formatBatchReason(b) : "";
+    diagnosis ||
+    (b.loop && ["waiting", "hold"].includes(b.state)
+      ? b.loop.detail
+      : b.state === "hold" || (b.scopeRepair && b.state === "waiting")
+        ? formatBatchReason(b)
+        : "");
   if (holdSummary) {
-    const holdReason = span("hold-reason truncate", holdSummary);
+    const holdReason = span(
+      "hold-reason truncate",
+      (key === "failed" && b.reason?.params?.detail) || holdSummary,
+    );
     holdReason.title = holdSummary;
     outcome.append(holdReason);
   }
@@ -1122,7 +1182,7 @@ function prRow(r) {
         "",
         r.integration
           ? "Integración del worker"
-          : b.originalBranch
+          : b.originalBranch || b.loop?.kind === "individual"
             ? "Individual · PR original"
             : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : ""),
       ),
@@ -1216,7 +1276,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
         el(
           "p",
           "",
-          "Los PRs vinculados a una tarea de Stitch se revisan e integran por separado en develop.",
+          "Cuando Loop tome un PR vinculado a Stitch, lo vas a ver en el mapa, solo o junto a otros PRs.",
         ),
         viewUnassigned || viewPRs(),
       );
@@ -2711,6 +2771,35 @@ function renderBatchDetail(detail, options = {}) {
     el("p", "", batchStage(b)[2] || ""),
   ];
   const originals = div("originals", el("h3", "", "PRs de origen"));
+  if (b.loop) {
+    const links = div("detail-links flex");
+    if (b.loop.merge)
+      links.append(
+        externalLink(
+          githubBase(b.repo) + "/commit/" + b.loop.merge,
+          "Commit en develop · " + b.loop.merge.slice(0, 7),
+          icon("external"),
+        ),
+      );
+    const ci =
+      safeGitHubUrl(b.repo, b.ciUrl) ||
+      (b.pr ? githubBase(b.repo) + "/pull/" + b.pr + "/checks" : "");
+    if (ci) links.append(externalLink(ci, "Ver checks", icon("external")));
+    for (const item of b.items) originals.append(source(b, item));
+    showDetail(
+      "Lote " + b.id.slice(0, 7) + " · Loop",
+      ...content,
+      links,
+      fields(
+        ["Proyecto", b.repo],
+        ["Estado", badge(batchStage(b))],
+        [b.loop.merge ? "Integrado" : "Actividad", date(b.started)],
+        ["Destino", "develop"],
+      ),
+      originals,
+    );
+    return;
+  }
   const repairBranch = b.scopeRepair ? b.scopeRepair.branch || b.originalBranch || "" : "";
   const branchName = b.scopeRepair ? repairBranch : b.originalBranch || "claude/stitch-" + b.id;
   const targets = batchSources([b]).filter(canUnblock);
@@ -2725,7 +2814,7 @@ function renderBatchDetail(detail, options = {}) {
         targets.length,
       ),
     );
-  const cause = formatBatchReason(b);
+  const cause = (!b.scopeRepair && verdictReason(b, verdictKey(b))) || formatBatchReason(b);
   if (cause && !(b.scopeRepair && b.state === "superseded" && b.scopeRepair.published)) {
     content.push(
       (b.state === "hold" && !b.recovery) || (b.scopeRepair && b.state === "waiting")
@@ -5209,7 +5298,7 @@ function reviewControls(...intro) {
           : "";
     capacityNote.textContent =
       (note ? note + " " : "") +
-      "El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa.";
+      "Cada proyecto comparte un turno entre Loops, revisiones, correcciones y CI. Un lote puede incluir varios PRs. Si bajás los límites, el trabajo en curso continúa.";
     idleSeconds.setCustomValidity(
       idleSeconds.valueAsNumber < busySeconds.valueAsNumber
         ? "La espera en reposo debe ser igual o mayor que la espera con trabajo."

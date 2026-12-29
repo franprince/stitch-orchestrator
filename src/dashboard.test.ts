@@ -20143,6 +20143,12 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     ).length,
   ).toBeGreaterThanOrEqual(1);
 
+  const loop = { kind: "individual", merge: publishedSha, detail: "Loop integró el PR." };
+  const batch = { ...standardBatch, loop, state: "done", pr: baseItem.pr };
+  expect(textOf(api.batchRow(batch))).toContain("· Loop");
+  api.renderBatchDetail({ batch });
+  expect(textOf(elements.get("detail-content")!)).toContain("Commit en develop · a4c91e2");
+
   // 7. Paused project (repo stopped or global "*" pause) keeps stage, map, and row coherent
   for (const stoppedList of [[repo], ["*"]]) {
     snapshot.stopped = stoppedList;

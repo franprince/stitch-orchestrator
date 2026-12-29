@@ -42,3 +42,9 @@ Extend the existing project policy and editor. Reconcile the saved preference th
 ## Rebuild selections with stale test merges
 
 Distinguish an outdated merge base from a missing or incorrect merge. Discard outdated trees before constructing a candidate. Use the individual eligibility checks, task and branch verification and durable update receipt to request eligible updates in order. Rebuild the selection from fresh approvals. Keep unrelated active turns, conflicts, ambiguous updates and real CI failures separate.
+
+## Completed PC review results in the Bookmark Save queue
+
+Include only the latest confirmed autonomous PC review decisions in the grouped scheduling query. Preserve the default query for other consumers. Rank matching approvals within the existing two member limit. Prioritize at most one additional returned decision before ordinary rotation. The review engine rechecks the task, evidence, head, base and CI even for priority entries.
+
+Read persisted group membership before selecting work. Verify only group members advance across polls and that other candidates become eligible afterwards.

@@ -20,6 +20,7 @@ export const dashboardJsFiles = [
   "unblock.js",
   "reasons.js",
   "panel.js",
+  "activity.js",
 ] as const;
 
 type UiFile = (typeof dashboardCssFiles)[number] | (typeof dashboardJsFiles)[number];

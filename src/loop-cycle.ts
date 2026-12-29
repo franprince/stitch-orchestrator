@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { autonomousHold, reservations } from "./auto-recovery";
+import { autonomousHold, reservations, splitTimeoutRepair } from "./auto-recovery";
 import { BookmarkGroup } from "./bookmark-group";
 import {
   bookmarkRecovery,
@@ -7,6 +7,7 @@ import {
   recoveryMessage,
   soleBookmarkTask,
 } from "./bookmark-recovery";
+import { includesRevision } from "./candidate";
 import { EmptyReviewMessage } from "./cloud-review";
 import { mapWithConcurrency } from "./concurrency";
 import { GitHubError, githubRetryAt, loopPullAPI } from "./github";
@@ -20,13 +21,14 @@ import {
   terminal,
 } from "./loop-api";
 import { loopBudget } from "./loop-budget";
-import { freshChecks } from "./loop-checks";
+import { freshChecks, pendingChecks } from "./loop-checks";
 import { delay, fingerprint, LoopEffects, nextRetryAt, reviewSlots } from "./loop-effects";
 import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { selectionReady, usesReviewRoutine } from "./loop-routine";
 import { classify, type Row } from "./metrics";
-import { batchExclusion, inspectionOnly, largeChange, type ReviewInput } from "./review-model";
+import { runningRoutine } from "./repo-turns";
+import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
 export type CycleConfig = ReviewConfig & {
@@ -136,6 +138,19 @@ export class LoopCycle {
   codexState(repo: string, pr: number, sha: string) {
     return this.effects.codexState(repo, pr, sha);
   }
+  owner(repo: string) {
+    const routine = runningRoutine(this.db, repo);
+    if (routine) return routine.pr ?? routine.subject;
+    if (hasTable(this.db, "loop_pc")) {
+      const pc = this.db
+        .query<{ pr: number }, [string, number]>(
+          "SELECT pr FROM loop_pc WHERE repo=? AND updated>? AND NOT coalesce(json_extract(pc,'$.inactive'),0) ORDER BY updated DESC LIMIT 1",
+        )
+        .get(repo, Date.now() - 180000);
+      if (pc) return pc.pr;
+    }
+    return pendingChecks(this.db, [repo])[0]?.pr as number | undefined;
+  }
   reviewing(repo: string, id: string, sha: string) {
     return this.pending.get(repo)?.get(id) === sha;
   }
@@ -221,7 +236,7 @@ export class LoopCycle {
     const isLive = (t: LoopTask) => t.insights.some((i) => active.has(i));
     const stopped = (t: LoopTask) =>
       !!this.effects.latest(repo, "stop", board.workspace + "/" + t.id);
-    const relevant = tasks.filter(
+    let relevant = tasks.filter(
       (t) =>
         !terminal.has(t.state) ||
         isLive(t) ||
@@ -238,22 +253,42 @@ export class LoopCycle {
               )))) ||
         (t.pr && (rows.get(t.pr)?.state === "OPEN" || !rows.has(t.pr))),
     );
-    // Claude sessions run concurrently. Keep all GitHub writes ordered
-    // within each repo and recheck the live target for each decision.
+    const live = new Set(relevant.map((t) => repo + "/" + t.id));
+    for (const id of this.holds.keys())
+      if (id.startsWith(repo + "/") && !live.has(id)) this.holds.delete(id);
+    if (
+      history.some(
+        (b) => b.repo === repo && ["awaiting", "checking", "merging", "closing"].includes(b.state),
+      )
+    )
+      return;
+    const allTasks = relevant;
+    const owner = this.owner(repo);
+    const working = relevant.find(
+      (t) =>
+        t.state === "ACTIVE" ||
+        t.state === "UNKNOWN" ||
+        (t.state === "PENDING" && board.tasks.some((v) => v.id === t.id)),
+    );
+    const selected = working ?? relevant.find((t) => owner !== undefined && t.pr === owner);
     const subscription = usesReviewRoutine(repo, this.config.env ?? {});
-    const prior = new Map(this.effects.recentReviews(repo).map((job) => [job.pr, job]));
+    const grouped = repo === "bookmark-save" && subscription && !this.config.batches.includes(repo);
+    const prior = new Map(this.effects.recentReviews(repo, grouped).map((job) => [job.pr, job]));
     const pending = new Map<string, string>();
     if (subscription)
       for (const t of relevant) {
         const job = t.pr ? prior.get(t.pr) : undefined;
         const row = t.pr ? rows.get(t.pr) : undefined;
-        if (job?.pending && row?.state === "OPEN" && row.sha === job.sha && !t.ambiguousPR)
+        if (
+          job?.pending &&
+          job.id &&
+          row?.state === "OPEN" &&
+          row.sha === job.sha &&
+          !t.ambiguousPR
+        )
           pending.set(t.id, job.sha);
       }
     this.pending.set(repo, pending);
-    const live = new Set(relevant.map((t) => repo + "/" + t.id));
-    for (const id of this.holds.keys())
-      if (id.startsWith(repo + "/") && !live.has(id)) this.holds.delete(id);
     // Preserve rotation after a restart, including a session that finished
     // without a verdict. New commits have not yet had their turn.
     const seen = (t: LoopTask) => {
@@ -266,16 +301,20 @@ export class LoopCycle {
     // Give a verified PC response a chance before it expires. inspect()
     // still checks the live base, approval and jobs before any merge.
     const ready = freshChecks(this.db, repo);
-    const group =
-      repo === "bookmark-save" && subscription && !this.config.batches.includes(repo)
-        ? new BookmarkGroup(
-            this.db,
-            this.effects,
-            board.workspace,
-            this.config.batchSize?.() ?? 1,
-            () => current() && !board.readOnly && !signal?.aborted,
-          )
-        : undefined;
+    const group = grouped
+      ? new BookmarkGroup(
+          this.db,
+          this.effects,
+          board.workspace,
+          this.config.batchSize?.() ?? 1,
+          () => current() && !board.readOnly && !signal?.aborted,
+        )
+      : undefined;
+    // A group owns its integration PR and every original. Its PC request
+    // names the integration PR, which has no standalone Stitch task.
+    if (group?.integrating) relevant = relevant.filter((t) => t.pr && group.description(t.pr));
+    else if (selected) relevant = [selected];
+    else if (owner !== undefined) return;
     // Resume work synchronized since its last visit or restart. This affects
     // scheduling only. The new commit still needs an independent review.
     const synchronized = new Set<number>();
@@ -300,9 +339,10 @@ export class LoopCycle {
     // A receipt ranks a task, never authorizes it. inspect rechecks the
     // current patch, task, feedback and base before offering it to a group.
     const readyMembers = new Set<string>();
+    let returned: string | undefined;
     if (group) {
       for (const t of relevant
-        .filter((t) => t.state === "COMPLETED" && t.pr)
+        .filter((t) => (t.state === "COMPLETED" || t.state === "FAILED") && t.pr)
         .sort((a, b) => seen(a) - seen(b))) {
         const n = t.pr!;
         const row = rows.get(n);
@@ -316,14 +356,27 @@ export class LoopCycle {
           t.remoteArchived
         )
           continue;
-        if (job?.sha === row.sha && job.approved) readyMembers.add(t.id);
-        if (readyMembers.size === 2) break;
+        if (!job || job.sha !== row.sha) continue;
+        if (t.state === "COMPLETED" && job.approved) {
+          // Active members already have priority. Only consider new approvals after the group finishes.
+          if (!group.integrating && readyMembers.size < 2) readyMembers.add(t.id);
+        } else if (
+          !returned &&
+          job.pcResult &&
+          !group.priority(n, row.sha) &&
+          (this.recent.get(board.workspace + "/" + t.id) ?? 0) <= job.created
+        ) {
+          // Reserve at most one visit for a returned repair or a failed
+          // task awaiting individual checks. A new base still needs a vote.
+          returned = t.id;
+        }
+        if (readyMembers.size === 2 && returned) break;
       }
     }
     // Give at most one stuck task an evidence request per cycle. Never
     // displace a live PC confirmation or a selected group member.
     const recovery = (() => {
-      if (!group || board.readOnly) return;
+      if (!group || group.integrating || board.readOnly) return;
       for (const t of relevant.slice().sort((a, b) => seen(a) - seen(b))) {
         const row = t.pr ? rows.get(t.pr) : undefined;
         if (
@@ -358,6 +411,7 @@ export class LoopCycle {
         if (visited && visited > revisitAfter && visited > prior.get(t.pr)!.created) return 0;
       }
       if (readyMembers.has(t.id)) return 1.5;
+      if (t.id === returned) return 1.25;
       if (pending.has(t.id)) return 1;
       if (t.pr && synchronized.has(t.pr)) return 0.9;
       if (
@@ -371,11 +425,9 @@ export class LoopCycle {
     };
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;
-    let direct = false;
     let reviewed = 0;
-    // Renew stale approvals at the pace of integration. New evidence and
-    // collection of existing sessions still have all the parallel slots.
-    let refreshAvailable = !history.some((b) => {
+    // Renew at most one approval per repository turn.
+    const refreshAvailable = !history.some((b) => {
       if (b.repo !== repo || b.timeoutRetry) return false;
       if (b.state !== "retryQueued")
         return ["awaiting", "checking", "merging", "closing", "requeued"].includes(b.state);
@@ -385,28 +437,8 @@ export class LoopCycle {
         return this.admitted(board, repo, b.pr, b.head, b.base_sha);
       return true;
     });
-    const refreshGroup: ReviewInput[] = [];
-    let refreshBase: string | undefined;
-    const claimRefresh = (base: string, item: ReviewInput, isolated: boolean) => {
-      if (!refreshAvailable) return false;
-      if (refreshBase === undefined) {
-        if (this.effects.pendingRefresh(repo, base)) return false;
-        refreshBase = base;
-      }
-      const size =
-        group || this.config.batches.includes(repo) ? (this.config.batchSize?.() ?? 1) : 1;
-      const single =
-        isolated || item.conflict || item.incomplete || inspectionOnly(item) || largeChange(item);
-      if (
-        base !== refreshBase ||
-        refreshGroup.length >= size ||
-        (refreshGroup.length && (single || batchExclusion(refreshGroup, item)))
-      )
-        return false;
-      refreshGroup.push(item);
-      if (single || refreshGroup.length >= size) refreshAvailable = false;
-      return true;
-    };
+    const claimRefresh = (base: string) =>
+      refreshAvailable && !this.effects.pendingRefresh(repo, base);
     const isStalled = (t: LoopTask) => {
       const subject = board.workspace + "/" + t.id;
       return Boolean(
@@ -450,20 +482,26 @@ export class LoopCycle {
           reservation.id
           ? reservation
           : undefined;
+      const splitRepair = !!(row && reservation && splitTimeoutRepair(reservation, row.num));
       const queuedRecovery =
         row?.state === "OPEN" &&
         t.state === "COMPLETED" &&
         this.config.batches.includes(repo) &&
-        reservation?.state === "recovering" &&
-        !reservation.manual &&
+        reservation &&
         (!batch || batch.id === reservation.id) &&
-        reservation.recovery?.some(
-          (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
-        ) &&
+        (splitRepair
+          ? reservation.items.some((i) => i.pr === row.num && i.head_sha === row.sha)
+          : reservation.state === "recovering" &&
+            // A manual parent needs fresh admission only for another revision.
+            (!reservation.manual || !includesRevision(reservation, row.num, row.sha)) &&
+            reservation.recovery?.some(
+              (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
+            )) &&
         this.config.currentHold?.(reservation, row.num)
           ? reservation
           : undefined;
       const expired =
+        !splitRepair &&
         reservation &&
         row?.state === "OPEN" &&
         t.state === "COMPLETED" &&
@@ -500,7 +538,9 @@ export class LoopCycle {
         !closing &&
         !retry &&
         !queuedRecovery &&
-        (((reservation?.state === "observing" || reservation?.state === "recovering") &&
+        (((splitRepair ||
+          reservation?.state === "observing" ||
+          reservation?.state === "recovering") &&
           row?.state === "OPEN") ||
           Boolean(
             batch &&
@@ -559,6 +599,7 @@ export class LoopCycle {
         closing,
         idle,
         queuedRecovery,
+        splitRepair,
         expired,
         eligible,
         retry,
@@ -605,7 +646,7 @@ export class LoopCycle {
         if (row?.state !== "OPEN" || row.integrated || !pending.has(t.id)) continue;
         if (!terminal.has(t.state) && !isLive(t) && t.insights.length) continue;
         const job = prior.get(row.num);
-        if (!job) continue;
+        if (!job?.id) continue;
         const state = reviewContext(t, row);
         if (state.inProgress || state.blockedStranded || state.blockedIdleRetry) continue;
         if (!state.eligible()) continue;
@@ -642,6 +683,7 @@ export class LoopCycle {
     };
     for (const t of relevant) {
       if (!current()) return;
+      if (reviewed && group && this.owner(repo) !== undefined && !group.integrating) break;
       if (!board.tasks.some((v) => v.id === t.id)) {
         waiting(t, t.state === "UNKNOWN" ? unknown : "Esperando la tarea en Stitch.");
         continue;
@@ -681,7 +723,15 @@ export class LoopCycle {
         waiting(t, "Stitch está trabajando.");
         continue;
       }
-      if (checked++ >= 3 + (subscription ? reviewSlots.project : 0)) {
+      if (
+        checked++ >=
+        3 +
+          (group
+            ? Math.max(4, this.config.batchSize?.() ?? 1)
+            : subscription
+              ? reviewSlots.project
+              : 0)
+      ) {
         waiting(t, "En cola de verificación.");
         continue;
       }
@@ -698,6 +748,7 @@ export class LoopCycle {
           closing,
           idle,
           queuedRecovery,
+          splitRepair,
           expired,
           eligible,
           retry,
@@ -808,11 +859,14 @@ export class LoopCycle {
                 "Se pidió a Stitch que resuelva la espera en la misma rama.",
               ),
             );
-            continue;
+            return;
           }
         }
         const remote = subscription && row?.state === "OPEN";
-        if ((remote ? reviewed >= reviewSlots.project : direct) || !ctx.claimReview(remote)) {
+        if (
+          reviewed >= (group ? Math.max(4, this.config.batchSize?.() ?? 1) : 1) ||
+          !ctx.claimReview(remote)
+        ) {
           // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
           if (lastVisit === undefined) this.recent.delete(visit);
           else this.recent.set(visit, lastVisit);
@@ -821,8 +875,7 @@ export class LoopCycle {
         }
         if (row && this.requested.get(repo + "/" + row.num) === row.sha)
           this.requested.delete(repo + "/" + row.num);
-        if (remote) reviewed++;
-        else direct = true;
+        reviewed++;
         // While Claude is running, a single ref read suffices. Once a
         // result appears, inspect() still authenticates it and all inputs.
         if (remote && pending.has(t.id)) {
@@ -874,7 +927,8 @@ export class LoopCycle {
               : expired
                 ? { checkSiblingRepair: expired.items.length > 1 }
                 : queuedRecovery || stranded
-                  ? { queuedRecovery: !!queuedRecovery }
+                  ? // A manual parent permits admission only, never a repair message.
+                    { queuedRecovery: !!queuedRecovery && !queuedRecovery.manual, splitRepair }
                   : undefined,
             signal,
           },
@@ -886,8 +940,7 @@ export class LoopCycle {
           }
           return;
         }
-        if (result.action === "merged" || (result.action === "handoff" && pending.has(t.id)))
-          refreshAvailable = false;
+
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
         pending.delete(t.id);
@@ -1000,6 +1053,7 @@ export class LoopCycle {
               progress: result.action === "resume" && receipt.state === "sent",
             });
           waiting(t, note);
+          if (group) return;
         } else if (result.action === "obsolete") {
           waiting(t, await this.retire(ctx, t, verified));
         } else waiting(t, result.note);
@@ -1020,11 +1074,11 @@ export class LoopCycle {
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
       }
     }
-    if (group && current() && !board.readOnly) {
+    if (group && current() && !board.readOnly && (group.integrating || !this.owner(repo))) {
       try {
         const heads = new Map<number, string>();
         let completing: { pr: number; sha: string } | undefined;
-        for (const t of relevant) {
+        for (const t of allTasks) {
           const row = t.pr ? rows.get(t.pr) : undefined;
           if (
             row?.state !== "OPEN" ||

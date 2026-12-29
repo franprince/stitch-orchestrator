@@ -157,7 +157,12 @@ export class LoopReview {
       priorRegression?: Regression;
       group?: BookmarkGroup;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
-      admissionOnly?: { base?: string; checkSiblingRepair?: boolean; queuedRecovery?: boolean };
+      admissionOnly?: {
+        base?: string;
+        checkSiblingRepair?: boolean;
+        queuedRecovery?: boolean;
+        splitRepair?: boolean;
+      };
       signal?: AbortSignal;
     },
   ): Promise<ReviewResult> {
@@ -246,6 +251,12 @@ export class LoopReview {
               : "Pedido de finalización sin confirmar.",
         ),
       };
+    const splitWait = "Se espera otro commit en la rama original tras el reintento del lote.";
+    if (
+      admissionOnly?.splitRepair &&
+      (!routine || inactive || t.remoteArchived || requested?.state === "retry")
+    )
+      return hold(splitWait);
     const requirement =
       requested &&
       this.db
@@ -540,13 +551,29 @@ export class LoopReview {
       // never receives that prose. Retain the task identity, requirements,
       // findings and both revisions, including the full concurrent diff.
       const stable = { ...assessment, task: { ...task, summary: undefined } };
+      const reviewEvidence = fingerprint(board.workspace, JSON.stringify(stable), t.assessment);
+      if (admissionOnly?.splitRepair) {
+        // A sibling consumed the only integration retry. Reuse the exact
+        // review or seek one fresh verdict, never chase a moving base.
+        if (blocked || repairOnly) return hold(splitWait);
+        const target = fingerprint(base, reviewEvidence);
+        const pinned = await this.effects.once(
+          repo,
+          "split-repair",
+          repo + "/" + num,
+          sha,
+          async () => target,
+        );
+        if (pinned.state !== "sent" || pinned.result !== target || !current())
+          return hold(splitWait);
+      }
       const result = await routineReview(this.effects, api, env, this.config.request ?? fetch, {
         repo,
         item,
         base,
         purpose: "review",
         claimRefresh: () => claimRefresh(base, item, !!admissionOnly || !!recovery || !!blocked),
-        evidence: fingerprint(board.workspace, JSON.stringify(stable), t.assessment),
+        evidence: reviewEvidence,
         legacyEvidence:
           task.summary === undefined
             ? undefined
@@ -654,6 +681,8 @@ export class LoopReview {
       !sensitivePatch(vote.path)
     )
       return repair(vote.reason, await defect(vote.reason, vote.path), { path: vote.path });
+    // The old head can receive a fix request, never a new approval or scope proof.
+    if (admissionOnly?.splitRepair) return hold(splitWait);
     if (admissionOnly && disapproved)
       return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {

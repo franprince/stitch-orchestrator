@@ -79,3 +79,23 @@ Support an explicit, confirmed retry in the detail for a timed-out integration s
 
 21. When `fetchListPage` fails in `displayList` while preserving previously loaded rows in the same view (`keepRows === true`), roll back `page`, `loose`, `category`, `processingFilter`, `repo`, `search`, `order`, and every filter select to `committedListState`, re-render repository-dependent UI (`#repo-label`, `#new`, status, overview project board/schedule, and `#metrics`) without issuing another list request when `repo` changed, and re-run `updatePressed()` and `syncListToolbar(...)` so mode buttons, metric cards, filter chips, pagination, and `location.search` match the displayed rows. In the error notice («No se pudo actualizar la lista. Se muestran los últimos datos disponibles.» or «No se pudo cargar la lista.»), keep **Reintentar** bound to `attemptedState` so clicking it reapplies the rejected query (and repository-dependent UI when `repo` changed) and retries `displayList()`, distinct from **Actualizar panel**, which refreshes the currently displayed scope.
 22. When `/dashboard/batch` or `/dashboard/pr` fails in `batchDetail` or `prDetail`, render a `.callout.orange` warning banner (`role="alert"`) with an inline **Reintentar** button: prepend it above cached summaries (explaining that live batch details and recovery links, or live PR details, scope decisions, and batch history, failed to load and the saved summary is shown) and show it in non-cached error states (preserving the GitHub link for PRs), while respecting `AbortError` and sequence guards (`listSeq` / `detailSeq`).
+
+## Loop batches in the map
+
+23. Include linked work from projects integrated by Loop in **Mapa de lotes**. Show a single row for a group or an individual PR, with the current wait and a link to the merge commit only after a confirmed worker receipt and synchronized merge. Preserve exact PR searches, filtering, details and totals. Keep unassigned PRs in **Sin lote**. Never create a second processing job, expose private review output or offer native batch actions for a Loop entry.
+
+## Live worker activity
+
+Keep live worker activity pinned across views and filters, independent of batch capacity. Show all tracked operations, project work and waits with current stage, timing and a bounded event log. Distinguish an idle snapshot from failed polling. Report the current project reservation separately from occupied slots and omit older holds that no longer control dispatch.
+
+## CI and review diagnostics
+
+24. Show available failed check names on the first CI retry, affected PRs on review blocks and a clear fallback for verdict-only records. Reserve active Loop CI status for current requests. Do not treat an approval as running checks or a generic CI wait as a pause while the PC is validating that revision.
+
+## Activity and available batch slots
+
+Give running work, waits, native batch slots and worker events separate views in the sticky panel. Count all current tasks, excluding queued, paused and stale work from the running count. Explain each project's capacity and blocking PR from the complete inventory. Differentiate waits that reserve only a PR. Keep the last reading visible on failed polls.
+
+Explain a mixed queue with the specific PRs waiting for Loop and the remaining candidate count, including when a deferred recovery is newer than the project inventory.
+
+The live Lotes view must list every dashboard project once, in the same order as the overview, including projects with no shared worker turn or current PR. Use the complete inventory for project attribution and counts, independent of filters and pagination. Show current integrations and checks alongside review, pause and idle states. Identify the worker's shared capacity separately from the number of projects. Never grant a project dispatch permissions or consume a slot for displaying it.
