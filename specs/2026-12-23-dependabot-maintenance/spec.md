@@ -1,5 +1,7 @@
 # Dependabot maintenance
 
+Status — In Progress
+
 Fran authorized automatic review, correction, closure and CI-gated integration in registered projects, including future imports. Only verified same-repository Dependabot updates to develop are in scope. Keep publication, deployment, ordinary human PRs and unregistered projects separate.
 
 ## Acceptance
@@ -26,4 +28,4 @@ Retry verified transient CI failures automatically with bounded backoff. When Co
 
 ## Operator status and batch holds
 
-Surface active Dependabot updates across enabled repositories, `stitch-orchestrator`, and Loops imports alongside the last ten recent outcomes in **Estado del servicio** under **Mantenimiento de Dependabot**. When a batch-enabled repository has an active update deferring new batches (**Difiere lotes**), show the clickable **Dependabot activo** indicator in **Mapa de lotes** so operators can open **Estado del servicio** with **Mantenimiento de Dependabot** expanded. Expire the batch-hold flag and **Dependabot activo** indicator automatically after three minutes without updates on the active record. Removing an imported app from Loops hides it from the dashboard view while preserving its `dependency_prs` history.
+Read project membership from the [shared import registry](../2026-12-22-loops-to-great/spec.md#one-import-registry). Reserve the same [project turn](../2026-12-25-batch-planner/spec.md#one-planner-for-all-projects) as other work. Surface active Dependabot updates across all imports alongside the last ten recent outcomes in **Estado del servicio** under **Mantenimiento de Dependabot**. When a project has an active update deferring new batches (**Difiere lotes**), show the clickable **Dependabot activo** indicator in **Mapa de lotes** so operators can open **Estado del servicio** with **Mantenimiento de Dependabot** expanded. Expire the batch-hold flag and **Dependabot activo** indicator automatically after three minutes without updates on the active record. Removing an imported app from Loops hides it from the dashboard view while preserving its `dependency_prs` history.
