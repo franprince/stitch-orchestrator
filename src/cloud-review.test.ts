@@ -1352,6 +1352,67 @@ test("cloud-review HTTP 429 backs off and holds once the 5-retry cap is exceeded
   }
 });
 
+test("a two-review cloud batch processes an available sibling without resending a 429-deferred review early", async () => {
+  const s = sandbox([css, code]);
+  let now = Date.parse("2026-12-25T12:00:00Z");
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  s.signals.rejected = 429;
+  try {
+    await s.start();
+    const initial = s.current();
+    const deferred = initial.cloud!.jobs.find((j) => j.pr === css.pr)!;
+    const sibling = initial.cloud!.jobs.find((j) => j.pr === code.pr)!;
+    expect(initial.state).toBe("awaiting");
+    expect(initial.cloud?.phase).toBe("review");
+    expect(deferred.failures).toBe(1);
+    expect(deferred.retryAt).toBeGreaterThan(now);
+    expect(deferred.task).toBeUndefined();
+    expect(sibling.commentId).toBeDefined();
+    expect(sibling.retryAt).toBeUndefined();
+    expect(initial.primaryReviews).toEqual([]);
+    expect(s.calls).toHaveLength(0);
+    expect(s.worker.delayMs([repo])).toBe(30000);
+
+    // The sibling receives its review result while the 429-deferred job is still waiting.
+    s.signals.rejected = 0;
+    s.submit("APPROVED", code);
+    await s.poll();
+    const afterSibling = s.current();
+    const deferredAfterSibling = afterSibling.cloud!.jobs.find((j) => j.pr === css.pr)!;
+    expect(afterSibling.state).toBe("awaiting");
+    expect(afterSibling.primaryReviews?.map((r) => ({ pr: r.pr, verdict: r.verdict }))).toEqual([
+      { pr: code.pr, verdict: "ok" },
+    ]);
+    expect(s.calls).toHaveLength(0);
+    expect(deferredAfterSibling.failures).toBe(1);
+    expect(deferredAfterSibling.retryAt).toBe(deferred.retryAt);
+    expect(deferredAfterSibling.task).toBeUndefined();
+    expect(s.worker.delayMs([repo])).toBe(120000);
+
+    // Still before retryAt expires: neither job should trigger a routine dispatch.
+    now = deferred.retryAt! - 1;
+    await s.poll();
+    expect(s.calls).toHaveLength(0);
+    expect(s.current().cloud!.jobs.find((j) => j.pr === css.pr)?.failures).toBe(1);
+
+    // Once retryAt expires, the deferred review dispatches and the batch completes.
+    now = deferred.retryAt!;
+    await s.poll();
+    expect(s.calls.map((c) => ({ mode: c.mode, pr: c.pr }))).toEqual([
+      { mode: "haiku-review", pr: css.pr },
+    ]);
+    expect(s.current().cloud!.jobs.find((j) => j.pr === css.pr)?.retryAt).toBeUndefined();
+    expect(s.current().cloud!.jobs.find((j) => j.pr === css.pr)?.failures).toBeUndefined();
+
+    s.answer("ok");
+    await s.poll();
+    expect(s.current().primaryReviews?.map((r) => r.pr)).toEqual([code.pr, css.pr]);
+    expect(s.calls.map((c) => c.mode)).toEqual(["haiku-review", "batch"]);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test("a rejected cloud repair stops when the original CI failure clears", async () => {
   const s = sandbox();
   await s.start();
