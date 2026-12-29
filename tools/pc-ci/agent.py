@@ -407,6 +407,16 @@ def process(q, eligible=None):
 
 
 DISCONNECT = "The self-hosted runner lost communication with the server."
+RELEASE_TIMEOUTS = {"Verify": 10, "Security audit": 5, "Integration tests": 15, "Container image": 15}
+
+
+def release_steps(job):
+    # GitHub can leave steps pending after a job timeout until the runner rejoins.
+    timeout = job["conclusion"] == "cancelled"
+    return (all(step["conclusion"] in ("success", "skipped", "cancelled")
+                or (timeout and step["conclusion"] is None and step["status"] in ("in_progress", "pending"))
+                for step in job["steps"])
+            and (not timeout or any(step["conclusion"] == "success" for step in job["steps"])))
 
 
 def release_jobs(run, get, attempt):
@@ -415,7 +425,7 @@ def release_jobs(run, get, attempt):
     if len({job["id"] for job in jobs}) != len(jobs):
         return
     target = "stitch-pc-%d" % run["id"]
-    failed = queued = False
+    disconnected = timed_out = queued = False
     for job in jobs:
         if job["labels"] != [target] or type(job["id"]) is not int or job["id"] <= 0:
             return
@@ -425,18 +435,26 @@ def release_jobs(run, get, attempt):
             continue
         if (job["status"] != "completed" or not job["steps"] or job["runner_id"] <= 0
                 or not re.fullmatch(r"stitch-[0-9a-f]{16}", job["runner_name"])
-                or any(s["conclusion"] not in ("success", "skipped", "cancelled") for s in job["steps"])):
+                or not release_steps(job)):
             return
         if job["conclusion"] == "success":
             continue
-        if attempt != 1 or job["conclusion"] != "failure":
+        if attempt != 1 or job["conclusion"] not in ("failure", "cancelled"):
             return
         notes = get("/check-runs/%d/annotations" % job["id"])
-        if (len(notes) != 1 or notes[0]["annotation_level"] != "failure"
-                or not notes[0]["message"].startswith(DISCONNECT)):
+        if len(notes) != 1 or notes[0]["annotation_level"] != "failure":
             return
-        failed = True
-    if attempt == 1 and not failed:
+        message = notes[0]["message"]
+        if job["conclusion"] == "failure" and message.startswith(DISCONNECT):
+            disconnected = True
+        elif (job["conclusion"] == "cancelled" and
+              message == "The job has exceeded the maximum execution time of %dm0s" % RELEASE_TIMEOUTS[job["name"]]):
+            timed_out = True
+        else:
+            return
+    if attempt == 1 and not disconnected:
+        return
+    if run["run_attempt"] == 1 and run["conclusion"] == "cancelled" and not timed_out:
         return
     return "queued" if queued else "complete"
 
@@ -486,7 +504,8 @@ def release_action(q, get, pc, recovery):
         return
     if first == "queued" and pending and not recovery:
         return "recover" if moved else "vm"
-    if first == "complete" and latest["status"] == "completed" and latest["conclusion"] == "failure":
+    if (first == "complete" and latest["status"] == "completed"
+            and latest["conclusion"] in ("failure", "cancelled")):
         if not recovery:
             return "recover"
         if not moved:
@@ -528,7 +547,8 @@ def process_release(q, recovery=False):
     latest, _ = pair
     if action == "rerun":
         if (latest["run_attempt"] != 1 or latest["status"] != "completed"
-                or latest["conclusion"] != "failure"):
+                or latest["conclusion"] not in ("failure", "cancelled")
+                or release_jobs(latest, get, 1) != "complete"):
             return False
         try:
             receipt.touch(exist_ok=False)
