@@ -1067,3 +1067,17 @@ test("Help modal copy mentions retrying and hiding failed dismissal alerts", () 
     "Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos; desde los avisos o el historial de descartes podés reintentar el descarte u ocultar el aviso.",
   );
 });
+
+test("Help modal Loops details keep both dismissal recovery instructions and updated test review copy", () => {
+  const html = dashboardPage(sampleSnapshot() as any, "nonce-1");
+  const loopsPanel = html.slice(
+    html.indexOf('id="help-panel-loops"'),
+    html.indexOf('id="help-panel-lotes"'),
+  );
+  expect(loopsPanel).toContain(
+    "Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos; desde los avisos o el historial de descartes podés reintentar el descarte u ocultar el aviso.",
+  );
+  expect(loopsPanel).toContain(
+    "Al revisar una prueba, Loop distingue los mensajes de error que debe comprobar y las entradas nuevas aunque se repita el resultado esperado. El revisor comprueba que la prueba detecte el defecto y el CI sigue siendo obligatorio.",
+  );
+});

@@ -87,7 +87,8 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="groups">Lotes</button>
+      <button id="map-current" title="Hasta cuatro proyectos con trabajo en curso o reservado">Actuales</button>
+      <button id="groups">Historial</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
     <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
@@ -103,7 +104,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
         <kbd>/</kbd>
         <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
       </div>
-      <label class="sort-picker btn" title="Ordenar">
+      <label id="list-sort" class="sort-picker btn" title="Ordenar">
         <span class="sort-prefix">Orden:</span>
         <span id="order-label">Más recientes</span>
         ${icon("down")}
@@ -221,7 +222,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
-    <div class="flex">
+    <div class="flex" id="list-paging">
       <button id="prev" aria-label="Anterior" class="btn">${icon("prev")}</button>
       <span id="page"></span>
       <button id="next" aria-label="Siguiente" class="btn">${icon("next")}</button>
@@ -310,7 +311,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <p>En la PC, <code>python3 ~/.local/share/stitch-ci/timings.py --actions</code> muestra los tiempos por job y las pausas del monitor.</p>
             <div class="help-details-body">
               <p>Con el monitor activo, la PC ajusta la VM entre 2 y 6 GiB según la memoria libre, espera para iniciarla si hay menos de 4 GiB disponibles y pausa el trabajo a los 80 °C. En PRs y lotes de Loop con CI administrado, si solo fallan pruebas de Vitest por timeout durante una pausa térmica comprobada, Stitch puede repetir el CI una vez. Espera un minuto por debajo de 76 °C y exige que el nuevo intento pase.</p>
-              <p>En Bookmark Save, Loop también prioriza las revisiones que Codex ya terminó en la PC. Mientras se valida el lote, solo se comprueban sus integrantes. Los demás PRs y correcciones esperan. Antes de integrar vuelve a comprobar la tarea, el commit, la base y el CI. El worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
+              <p>En Bookmark Save, Loop también prioriza las revisiones que Codex ya terminó en la PC. Cuando hay dos PRs compatibles ya verificados, termina de formar el lote antes de iniciar otra corrección. Mientras se valida el lote, solo se comprueban sus integrantes. Los demás PRs y correcciones esperan. Antes de integrar vuelve a comprobar la tarea, el commit, la base y el CI. El worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
               <p>Si un PR de Bookmark Save supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
               <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
@@ -347,7 +348,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <div class="help-details-body">
               <p><strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, <strong>Reintentar consulta</strong> o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes. La consulta interrumpida puede volver a intentarse en un ciclo posterior, pero sigue contando en el cupo de <strong>Consultas por API en 24 h</strong>; un disparo de rutina de Claude ya enviado se deja terminar para conservar su sesión y evitar duplicados.</p>
               <p>Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora) y pausa sondeos, inicios, políticas y feedback; si se limita el descarte de una sugerencia, solo espera esa sugerencia y el plazo sobrevive a reinicios. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos; desde los avisos o el historial de descartes podés reintentar el descarte u ocultar el aviso.</p>
-              <p>En una prueba parametrizada, Loop distingue entradas nuevas aunque se repita el resultado esperado. El revisor comprueba que la prueba detecte el defecto y el CI sigue siendo obligatorio.</p>
+              <p>Al revisar una prueba, Loop distingue los mensajes de error que debe comprobar y las entradas nuevas aunque se repita el resultado esperado. El revisor comprueba que la prueba detecte el defecto y el CI sigue siendo obligatorio.</p>
               <p>Cuando se retira una edición ajena en pruebas, Loop comprueba la reversión y exige cobertura nueva de la tarea original. Si persiste un problema de regresión o de archivos protegidos sin un nuevo commit, el worker puede pedir una sola aclaración tras 15 minutos; tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización.</p>
             </div>
           </details>
@@ -374,6 +375,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
+            <p><strong>Actuales</strong> muestra hasta cuatro proyectos, con un lote por proyecto. Primero aparecen los lotes activos y el CI, después las integraciones y revisiones de Loop en curso y por último las reservas en cola. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
             <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
             <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
