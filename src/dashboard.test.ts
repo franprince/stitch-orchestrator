@@ -27123,3 +27123,17 @@ test("manual release 409 without snapshot or with zero publishable projects keep
   expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
   expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
 });
+
+test("panel.css stacks full-width .picker above #loop-settings at max-width: 600px without requiring #new", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  const mobileBlock = css.match(/@media\s*\(max-width:\s*600px\)\s*\{[\s\S]*?\n\}/);
+  expect(mobileBlock).not.toBeNull();
+  const block = mobileBlock?.[0] ?? "";
+  expect(block).toMatch(
+    /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s*\{[^}]*flex-wrap:\s*wrap;[^}]*width:\s*100%;/s,
+  );
+  expect(block).toMatch(
+    /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s+\.picker\s*\{[^}]*flex-basis:\s*100%;[^}]*max-width:\s*none;[^}]*min-width:\s*0;/s,
+  );
+  expect(block).not.toContain(":has(#new:not([hidden]))");
+});

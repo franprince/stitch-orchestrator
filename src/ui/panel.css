@@ -4546,10 +4546,12 @@ dialog .selector-consent:has(input:disabled) {
 @media (max-width: 600px) {
   .hero .actions:has(#loop-settings:not([hidden])) {
     flex-wrap: wrap;
+    width: 100%;
   }
-  .hero .actions:has(#new:not([hidden])):has(#loop-settings:not([hidden])) .picker {
+  .hero .actions:has(#loop-settings:not([hidden])) .picker {
     flex-basis: 100%;
     max-width: none;
+    min-width: 0;
   }
   .hero .actions:has(#loop-settings:not([hidden])) button {
     flex: auto;
