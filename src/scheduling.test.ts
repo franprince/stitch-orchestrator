@@ -593,6 +593,50 @@ test("four different projects progress together without duplicate ticks or dispa
   expect(dispatched).toHaveLength(4);
 });
 
+test("a finishing check refills its slot in the same cycle and wakes for newly idle projects", async () => {
+  const { worker, configure } = projects();
+  configure("limit=0&parallelBatches=1");
+  await worker.tick(repos);
+  let wakes = 0;
+  worker.onWake = () => {
+    wakes++;
+  };
+  worker.step = async (b) => {
+    await Bun.sleep(0);
+    worker.save(b, "done");
+  };
+  await worker.tick(repos);
+  expect(worker.budget(repos).activeRepos).toEqual([repos[1]]);
+  expect(wakes).toBe(1);
+  await worker.tick([repos[1]]);
+  expect(wakes).toBe(2);
+});
+
+test("a project yielding to Loop releases its turn and the next plan starts while a peer is slow", async () => {
+  const { worker, configure } = projects();
+  configure("limit=0&parallelBatches=2");
+  const plan = worker.plan.bind(worker);
+  const slow = Promise.withResolvers<void>();
+  worker.plan = async (r) => {
+    if (r === repos[0]) await slow.promise;
+    if (r === repos[1]) return;
+    return plan(r);
+  };
+  const tick = worker.tick(repos);
+  await Bun.sleep(0);
+  const active = worker.budget(repos).activeRepos;
+  const released = worker.turns.claim(repos[1], "loop");
+  const busy = worker.turns.claim(repos[0], "loop");
+  slow.resolve();
+  await tick;
+  expect(active).toEqual([repos[2]]);
+  expect(released).toBeDefined();
+  expect(busy).toBeUndefined();
+  expect(worker.turns.claim(repos[1], "loop")).toBeUndefined();
+  released?.();
+  expect(new Set(worker.budget(repos).activeRepos)).toEqual(new Set([repos[0], repos[2]]));
+});
+
 test("a slow routine does not block a second dispatch, even if its reply is lost", async () => {
   const { worker } = projects();
   const calls: string[] = [];

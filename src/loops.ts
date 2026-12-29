@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { hasIndividualTurn } from "./bookmark-group";
 import { mapWithConcurrency } from "./concurrency";
 import { githubRetryAt } from "./github";
 import { advisorFor, recentSync, titleKey } from "./loop-advisor";
@@ -28,6 +29,7 @@ import { reviewSlots } from "./loop-effects";
 import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
+import { dispatched, recordTasks, rotateProjects } from "./project-planner";
 import { activeBookmarkGroup, RepoTurns } from "./repo-turns";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
@@ -124,8 +126,7 @@ export class Loops {
     const tasks = this.boards.get(repo)?.board.tasks ?? [];
     return (
       tasks.some(occupiesTurn) ||
-      (!this.boards.get(repo)?.at &&
-        !!this.db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo)) ||
+      !!this.db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo) ||
       this.activeOrdersStmt
         .all()
         .some(
@@ -141,6 +142,7 @@ export class Loops {
   private canStart(repo: string) {
     return (
       !this.occupied(repo) &&
+      !hasIndividualTurn(this.db, this.boards.get(repo)?.board.workspace) &&
       !this.batches?.([repo]).some(
         (b) =>
           b.repo === repo &&
@@ -180,6 +182,9 @@ export class Loops {
   private totalChangesStmt;
   private cachedView?: { key: string; value: ReturnType<Loops["withAdvice"]> };
   refreshGitHub?: () => Promise<void>;
+  afterProject?: (repo: string) => Promise<void>;
+  parallelProjects?: () => number;
+  onBatchReady?: () => void;
   private githubSyncing?: Promise<void>;
   syncRevision = 0;
   wake = () => {};
@@ -1152,6 +1157,7 @@ export class Loops {
       this.db.transaction(() => {
         // The PC claims offers from another process. Keep the last successful
         // observation through restarts and failed polls.
+        recordTasks(this.db, repo, board.tasks);
         if (board.tasks.some(occupiesTurn))
           this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
         else this.db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
@@ -1330,7 +1336,8 @@ export class Loops {
         const repos = projects.map((p) => p.repo);
         const rows = Map.groupBy(this.metrics.rowsForRepos(repos), (r) => r.repo);
         const history = Map.groupBy(this.batches?.(repos) ?? [], (b) => b.repo);
-        await mapWithConcurrency(projects, 2, async (p) => {
+        const parallel = this.parallelProjects?.() ?? cap;
+        await mapWithConcurrency(rotateProjects(this.db, projects), parallel, async (p) => {
           const repo = p.repo;
           const snapshot = this.boards.get(repo);
           if (!snapshot) return;
@@ -1360,12 +1367,15 @@ export class Loops {
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
             started = true;
           }
-          const done = this.turns.claim(repo, "loop");
+          const done = this.turns.planner
+            ? await this.turns.acquire(repo, "loop", current)
+            : this.turns.claim(repo, "loop");
           if (!done) return;
+          let batchReady = false;
           try {
             const claimReview = (subscription: boolean) => {
               if (subscription) {
-                if (subscriptions >= reviewSlots.worker) return false;
+                if (!this.turns.planner && subscriptions >= reviewSlots.worker) return false;
                 subscriptions++;
               } else {
                 if (reviews >= 3) return false;
@@ -1375,6 +1385,13 @@ export class Loops {
             };
             let recovering = false;
             await this.cycle!.advance({
+              onFeedback: () => {
+                // The task can turn active before we see it in the board.
+                this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+              },
+              onAdmission: () => {
+                batchReady = true;
+              },
               claimRecovery: () => {
                 if (recovering || inventory.active + recoveries >= inventory.limit) return false;
                 recovering = true;
@@ -1395,7 +1412,9 @@ export class Loops {
               snapshot.error = "Error de verificación. Se volverá a intentar.";
           } finally {
             done();
+            if (batchReady) this.onBatchReady?.();
           }
+          if (current()) await this.afterProject?.(repo);
         });
       }
       if (
@@ -1416,6 +1435,8 @@ export class Loops {
     try {
       const task = await this.api.start(repo, board, item);
       board.tasks.unshift(task);
+      recordTasks(this.db, repo, board.tasks);
+      dispatched(this.db, repo);
       if (occupiesTurn(task)) this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
       const active = busy(task);
       this.move(order, active ? "ACCEPTED" : "SEEN");
@@ -1479,14 +1500,16 @@ export class Loops {
         lastAsked(a.plan) - lastAsked(b.plan),
     );
     let active = snap.active;
-    let asked = false;
+    const asked = new Set<string>();
     // Count a linked open branch once, including a completed task that
     // still needs integration. Explicit orders and review collection continue.
     const room = new Map<string, number>();
     const cycle = this.automation?.cycle;
     if (cycle?.batchSize && this.metrics) {
       for (const { repo, tasks } of snap.projects) {
-        if (!cycle.batches.includes(repo)) continue;
+        // The integration size is not a project or task budget. In the shared
+        // planner a held source PR cannot prevent an independent task.
+        if (this.turns.planner || !cycle.batches.includes(repo)) continue;
         const open = new Set(
           this.metrics
             .openPullRows(repo)
@@ -1508,7 +1531,8 @@ export class Loops {
       if (initial.action === "start" && active >= snap.limit) continue;
       const poll = initial.action === "ask" && initial.question.routine?.poll;
       if (initial.action === "ask" && !poll) {
-        if (asked) break;
+        if (asked.has(repo)) continue;
+        if (asked.size && !this.turns.planner) break;
         // Routine decisions can wait for a Stitch slot. Keep metered
         // model calls behind the existing capacity gate.
         if (active >= snap.limit && !initial.question.routine) continue;
@@ -1592,7 +1616,7 @@ export class Loops {
               continue;
             }
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
-            asked = true;
+            asked.add(repo);
           }
           await this.decisions!.ask(repo, plan.question, current, signal);
           evaluated = true;

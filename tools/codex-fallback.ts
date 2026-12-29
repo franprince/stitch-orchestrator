@@ -108,7 +108,7 @@ async function queue(command: "claim" | "complete", input?: string) {
   return JSON.parse(output);
 }
 
-export async function poll(transport = queue, review = assess) {
+export async function poll(transport = queue, review = assess, claimed?: () => void) {
   const job = await transport("claim");
   if (job === null) return "idle";
   const { id, claim, purpose, context, change } = job;
@@ -121,6 +121,7 @@ export async function poll(transport = queue, review = assess) {
     !change
   )
     throw Error("Invalid claim");
+  claimed?.();
   let answer: string | undefined;
   try {
     answer = (await review({ purpose, context, change })).review;
@@ -142,17 +143,62 @@ export async function poll(transport = queue, review = assess) {
   return "unconfirmed";
 }
 
+// Keep one pickup in flight. As soon as the server grants a claim the next
+// project can start, even if the first model takes several minutes to finish.
+export async function dispatch(
+  transport = queue,
+  review = assess,
+  report = (status: string) => console.log("Codex", status),
+) {
+  const running = new Set<Promise<void>>();
+  while (true) {
+    if (running.size >= 4) await Promise.race(running);
+    const next = Promise.withResolvers<boolean>();
+    const job = poll(transport, review, () => next.resolve(true))
+      .then(
+        (status) => {
+          if (status !== "idle") report(status);
+          next.resolve(false);
+        },
+        () => {
+          report("queue unavailable");
+          next.resolve(false);
+        },
+      )
+      .finally(() => running.delete(job));
+    running.add(job);
+    if (!(await next.promise)) {
+      await job;
+      if (!running.size) return;
+      // Check for newly available work even while a slow review is running.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        ...running,
+        new Promise<void>((wake) => {
+          timer = setTimeout(wake, 15000);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
+  }
+}
+
 if (import.meta.main) {
   let last = "";
-  for (;;) {
-    let status: string;
-    try {
-      status = signedIn() ? await poll() : "ChatGPT sign-in required";
-    } catch {
-      status = "queue unavailable";
-    }
+  const report = (status: string) => {
     if (last !== status || status === "confirmed") console.log("Codex", status);
     last = status;
-    await Bun.sleep(status === "confirmed" ? 1000 : status === "idle" ? 30000 : 300000);
+  };
+  for (;;) {
+    if (!signedIn()) report("ChatGPT sign-in required");
+    else {
+      let failed = false;
+      await dispatch(queue, assess, (status) => {
+        report(status);
+        if (status !== "confirmed") failed = true;
+      });
+      if (!failed) report("idle");
+    }
+    await Bun.sleep(last === "idle" ? 15000 : 300000);
   }
 }

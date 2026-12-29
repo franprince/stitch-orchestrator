@@ -909,6 +909,18 @@ function pipeline(batch) {
     destination,
   );
 }
+function projectWorkRow(work) {
+  const detail = work.pr
+    ? link(work.repo, work.pr, "PR #" + work.pr, icon("external"))
+    : el("a", "", "Ver tareas de Loop");
+  if (!work.pr) detail.href = "?repo=" + encodeURIComponent(work.repo) + "#loops";
+  return div(
+    "batch-row project-work",
+    project(work.repo, span("batch-id", work.stage)),
+    div("work-link", detail),
+    badge(work.stale ? ["Última lectura", "orange"] : ["En curso", "blue"]),
+  );
+}
 function batchRow(b) {
   const state = batchStage(b);
   const number = "Lote " + b.id.slice(0, 7) + (b.loop ? " · Loop" : "");
@@ -1263,7 +1275,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
   } else if (groups) {
     if (currentMap()) {
       box.append(
-        el("h3", "", "No hay lotes en curso ni reservas en cola."),
+        el("h3", "", "No hay lotes en curso."),
         button(
           "text-link",
           "Ver historial",
@@ -1751,6 +1763,10 @@ function boardWork(repo, turn, batch, warning) {
     active: ["Lote activo", "blue"],
     pc: ["CI en la PC", "blue"],
   };
+  if (status === "active" && turn.reason)
+    return boardStep(repo, "work", ["En curso", "blue"], "pulse", turn.reason, () =>
+      openQueue(repo, "active"),
+    );
   if (turn && status !== "idle") {
     const detail = turn.reason || (status === "pending" ? "Ver PRs elegibles" : "Ver cola");
     return boardStep(repo, "work", waits[status] || ["Sin datos", "muted"], "clock", detail, () =>
@@ -2197,8 +2213,17 @@ function renderListPage(groups, result, filtered, unassigned) {
       span("", "Veredicto"),
     );
   else labelsRow[2].className = "processing-heading";
-  const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
+  const head =
+    groups && result.work?.length && !result.items.length
+      ? div(
+          "batch-row project-work columns",
+          span("", "Proyecto y actividad"),
+          span("", "Tarea o PR"),
+          span("", "Estado"),
+        )
+      : div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const rows = result.items.map(groups ? batchRow : prRow);
+  if (groups && result.work) rows.push(...result.work.map(projectWorkRow));
   const otherCount =
     overview() || processingFilter
       ? 0
@@ -2213,7 +2238,11 @@ function renderListPage(groups, result, filtered, unassigned) {
   const current = groups && currentMap();
   listPaging.hidden = current;
   $("count").textContent = current
-    ? total + " " + plural(total, "proyecto con lote vigente", "proyectos con lote vigente")
+    ? total +
+      " " +
+      (result.work
+        ? plural(total, "proyecto en curso", "proyectos en curso")
+        : plural(total, "proyecto con lote vigente", "proyectos con lote vigente"))
     : total
       ? start +
         1 +
