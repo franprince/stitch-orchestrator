@@ -331,6 +331,63 @@ test("a verified private release survives restarts and needs a newer PC run with
   expect(s.writes).not.toContain("pulls/353/merge");
 });
 
+test("a confirmed PC job failure releases the project while other release jobs are queued", async () => {
+  for (const status of ["queued", "in_progress"]) {
+    const s = await storeRelease();
+    await s.tick(4);
+    const request = requests(s.db, [], [store]);
+    expect(request).toHaveLength(1);
+    const writes = [...s.writes];
+    s.run.id++;
+    const jobs = checks[store].map((name, i) => {
+      const failed = name === "Container image";
+      return {
+        id: 30 + i,
+        name,
+        run_id: s.run.id,
+        run_attempt: 1,
+        head_sha: synced,
+        labels: ["stitch-pc-" + s.run.id],
+        status: failed ? "completed" : "queued",
+        conclusion: failed ? "failure" : null,
+        runner_id: failed ? 501 : 0,
+        steps: failed ? [{ name: "Build", conclusion: "cancelled" }] : [],
+      };
+    });
+    const payload = { total_count: jobs.length, jobs };
+    const api: API = async (path, ...args) => {
+      if (path.startsWith("actions/runs?"))
+        return { total_count: 1, workflow_runs: [{ ...s.run, status, conclusion: null }] };
+      if (path === "actions/runs/33/attempts/1/jobs?per_page=100") return payload;
+      return s.api(path, ...args);
+    };
+    for (const invalid of [
+      jobs.slice(1),
+      jobs.map((j, i) => (i ? j : { ...j, labels: ["ubuntu-latest"] })),
+      jobs.map((j) => ({ ...j, runner_id: 0 })),
+      jobs.map((j) => ({ ...j, steps: [] })),
+      jobs.map((j) => ({ ...j, conclusion: null })),
+    ]) {
+      payload.jobs = invalid;
+      expect((await gate(s.latest(), api)).state).toBe("waiting");
+    }
+    payload.jobs = jobs;
+    s.run.pull_requests[0].base.sha = before;
+    expect((await gate(s.latest(), api)).state).toBe("waiting");
+    s.run.pull_requests[0].base.sha = main;
+    expect(requests(s.db, [], [store])).toEqual(request);
+    await new Releases(s.db, () => api).tick([store], new Date(start + 5 * minute));
+    expect(s.latest()).toMatchObject({
+      state: "failed",
+      reason: { code: "release_ci" },
+      pc: { run: 32 },
+    });
+    expect(s.r.listActive([store])).toEqual([]);
+    expect(requests(s.db, [], [store])).toEqual([]);
+    expect(s.writes).toEqual(writes);
+  }
+});
+
 test("release fallback respects pauses, actual job failures and candidate identity", async () => {
   for (const scenario of [
     "public",

@@ -1,5 +1,12 @@
 import type { Item } from "./candidate";
-import { checks, matchesRunPR, workflows } from "./ci-config";
+import {
+  attemptJobsPath,
+  checks,
+  matchesRunPR,
+  prRunsPath,
+  runJobsPath,
+  workflows,
+} from "./ci-config";
 
 export { matchesRunPR } from "./ci-config";
 
@@ -49,16 +56,13 @@ export function batchCIReads(api: API): API {
   };
 }
 
-const attemptJobs = (id: number, attempt: number) =>
-  "actions/runs/" + id + "/attempts/" + attempt + "/jobs?per_page=100";
-
 export async function missingJobs(
   api: API,
   runId: number,
   sha: string | undefined,
   expected: readonly string[],
 ) {
-  const response = await api("actions/runs/" + runId + "/jobs?per_page=100");
+  const response = await api(runJobsPath(runId));
   const jobs = Array.isArray(response?.jobs) ? response.jobs : [];
   const missing: string[] = [];
   for (const name of expected) {
@@ -76,7 +80,7 @@ export async function failingJobs(
 ): Promise<string[]> {
   if (!runId) return [];
   try {
-    const jobs = await api("actions/runs/" + runId + "/jobs?per_page=100");
+    const jobs = await api(runJobsPath(runId));
     return (Array.isArray(jobs?.jobs) ? jobs.jobs : [])
       .filter((j: any) => conclusions.includes(j.conclusion))
       .map((j: any) => j.name)
@@ -115,7 +119,7 @@ export async function interruptedAttempt(api: API, run: any) {
     run.run_attempt < 1
   )
     return false;
-  const result = await api(attemptJobs(run.id, run.run_attempt));
+  const result = await api(attemptJobsPath(run.id, run.run_attempt));
   return (
     Array.isArray(result?.jobs) &&
     result.jobs.length === result.total_count &&
@@ -191,7 +195,7 @@ export async function latestRun(
   x: RunTarget & { start?: number; pr?: number; base?: string },
   api: API,
 ) {
-  const list = await api("actions/runs?event=pull_request&head_sha=" + x.sha + "&per_page=100");
+  const list = await api(prRunsPath(String(x.sha)));
   if (list.total_count > 100 || list.total_count > list.workflow_runs.length) return "blocked";
   const matching = list.workflow_runs.filter(
     (r: any) =>
@@ -310,7 +314,7 @@ async function obsoletePC(api: API, repo: Repo, pr: number, run: any, previous?:
     run.actor?.login !== fullName(repo).split("/")[0]
   )
     return false;
-  const { jobs, total_count } = await api("actions/runs/" + run.id + "/jobs?per_page=100");
+  const { jobs, total_count } = await api(runJobsPath(run.id));
   return (
     Array.isArray(jobs) &&
     jobs.length === total_count &&
@@ -423,7 +427,15 @@ export async function actionsGate(
     };
   const workflow = workflows[x.repo];
   const runUrl = actionsRunUrl(x.repo, run);
-  if (run?.status !== "completed") return { state: "waiting", runUrl };
+  // GitHub still reports "queued" after a required job fails when the only
+  // PC runner disconnects. Only a matching release fallback can fail early.
+  const pendingPC =
+    x.repo === "asaichi-coffee" &&
+    x.base === "main" &&
+    x.branch.startsWith("release/") &&
+    !!x.fresh?.pc &&
+    (run?.status === "queued" || run?.status === "in_progress");
+  if (run?.status !== "completed" && !pendingPC) return { state: "waiting", runUrl };
   if (x.original) {
     const { pr, base, after } = x.original;
     if (!Number.isSafeInteger(run.id) || run.id <= after) return { state: "waiting", runUrl };
@@ -455,38 +467,60 @@ export async function actionsGate(
     if (pc && run.id === pc.run && run.run_attempt === pc.attempt && run.conclusion === "failure")
       return { state: "waiting", runUrl, pc };
   }
-  if ((x.fresh || x.original?.retry) && run.conclusion === "success") {
+  if (pendingPC || ((x.fresh || x.original?.retry) && run.conclusion === "success")) {
     const pc = x.fresh?.pc;
     if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1)
       return { state: "blocked", runUrl, detail: "No se pudo verificar el intento de CI." };
-    const { jobs, total_count } = await api(attemptJobs(run.id, run.run_attempt));
-    if (
-      !Array.isArray(jobs) ||
-      total_count !== jobs.length ||
-      !checks[x.repo]?.length ||
-      (pc &&
-        (run.id <= pc.run ||
-          run.run_attempt !== 1 ||
-          run.actor?.login !== fullName(x.repo).split("/")[0] ||
-          run.head_repository?.private !== true ||
-          jobs.length !== checks[x.repo].length)) ||
-      !checks[x.repo].every((name) => {
+    const { jobs, total_count } = await api(attemptJobsPath(run.id, run.run_attempt));
+    const matches =
+      Array.isArray(jobs) &&
+      total_count === jobs.length &&
+      checks[x.repo]?.length > 0 &&
+      (!pc ||
+        (run.id > pc.run &&
+          run.run_attempt === 1 &&
+          run.actor?.login === fullName(x.repo).split("/")[0] &&
+          run.head_repository?.private === true &&
+          jobs.length === checks[x.repo].length)) &&
+      checks[x.repo].every((name) => {
         const found = jobs.filter((j: any) => j?.name === name);
+        const job = found[0];
+        if (
+          found.length !== 1 ||
+          job.run_id !== run.id ||
+          job.run_attempt !== run.run_attempt ||
+          job.head_sha !== x.sha ||
+          (pc && (job.labels?.length !== 1 || job.labels[0] !== "stitch-pc-" + run.id))
+        )
+          return false;
+        if (pendingPC) return true;
         return (
-          found.length === 1 &&
-          found[0].run_id === run.id &&
-          found[0].run_attempt === run.run_attempt &&
-          found[0].head_sha === x.sha &&
-          (!x.original?.retry || executedJob(found[0])) &&
-          (!pc ||
-            (found[0].labels?.length === 1 &&
-              found[0].labels[0] === "stitch-pc-" + run.id &&
-              found[0].runner_id > 0 &&
-              found[0].steps?.length > 0)) &&
-          found[0].conclusion === "success"
+          job.conclusion === "success" &&
+          (!x.original?.retry || executedJob(job)) &&
+          (!pc || (job.runner_id > 0 && job.steps?.length > 0))
         );
-      })
-    )
+      });
+    if (pendingPC) {
+      const failed =
+        matches &&
+        jobs.find(
+          (job: { status: string; conclusion: string; runner_id: number; steps: unknown[] }) =>
+            job.status === "completed" &&
+            job.conclusion === "failure" &&
+            Number.isSafeInteger(job.runner_id) &&
+            job.runner_id > 0 &&
+            Array.isArray(job.steps) &&
+            job.steps.length > 0,
+        );
+      return failed
+        ? {
+            state: "failed",
+            runUrl,
+            detail: `Falló el workflow ${workflow} en el job ${failed.name}.`,
+          }
+        : { state: "waiting", runUrl };
+    }
+    if (!matches)
       return {
         state: "blocked",
         runUrl,

@@ -6,6 +6,26 @@ El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesi
 
 En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir los PRs de ese proyecto de la cola de respaldo. **GitHub con respaldo en la PC** vuelve a habilitar la consulta. El ajuste no cancela trabajos en curso ni altera los checks necesarios, la instalación de workflows, la revisión con Codex, las releases o el post-merge.
 
+## Ruta directa de Bookmark Save
+
+El timer de usuario `stitch-billing.timer` consulta al worker y a GitHub cada minuto. Ante un rechazo de facturación verificado en el último PR de Stitch del proyecto privado, registra el run y su vencimiento en la variable de Actions `STITCH_PC_BILLING`. La hora se calcula desde el inicio del intento alojado. El timer borra la variable al vencer el plazo de una hora, al pausar el proyecto o al elegir **Solo GitHub**. Requiere la PC conectada, acceso SSH al worker y permisos locales de escritura de variables del repositorio. Un reinicio conserva la hora original.
+
+El worker selecciona primero los PRs aprobados de Bookmark Save y pide un único job para la rama temporal `stitch/integration-…` de cada conjunto. Conserva la selección en `bookmark_groups` y los comprobantes de publicación en `loop_effects`. La PC exige la solicitud del worker para el PR de integración. Una etiqueta en cola en un PR original no autoriza otra VM. Una espera individual por facturación puede quedar pendiente mientras se verifica un lote independiente. El agente sigue ejecutando una VM por vez.
+
+La plantilla de `develop` elige `stitch-direct-ID` para los nuevos checks de ramas internas `stitch/` del propietario o Stitch. El agente espera la aprobación y la solicitud del worker para iniciar la VM. Comprueba ambos commits, la plantilla, el actor, el único job y su etiqueta. La ruta directa conserva el mismo run y exige el paso **Run project checks**. El rechazo inicial que activó el modo sigue su respaldo habitual con `stitch-ci-pc`. Al vencer el plazo se prueba GitHub con el próximo trabajo real. Las releases, el post-merge y Dependabot conservan su ruta.
+
+Instalá el worker y el agente actualizado entre trabajos. Actualizá el workflow de Bookmark Save con la plantilla exacta de este directorio mediante un PR verificado. Desde la raíz del orquestador ejecutá lo siguiente.
+
+```sh
+install -m 600 tools/pc-ci/billing.py ~/.local/share/stitch-ci/
+install -m 644 tools/pc-ci/stitch-billing.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-billing.timer
+journalctl --user -u stitch-billing.service -n 10
+```
+
+Para desactivar el cambio elegí **Solo GitHub** y comprobá que desaparezca la variable antes de detener el timer. Si la PC está desconectada, los trabajos directos pueden quedar en cola hasta que se reconecte. Conservá el agente actualizado para los pedidos en curso.
+
 ## Cuenta del agente
 
 El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor predeterminado `franprince`. Debe coincidir con la cuenta personal configurada en el worker y en la sesión de GitHub de la PC. Una cuenta inválida impide el arranque. Los proyectos de otro propietario se descartan. No compartas el directorio de reservas entre cuentas. Para actualizar, instalá juntos `agent.py`, `enroll.py`, `native.py` y `postmerge.py` entre jobs y reiniciá `stitch-ci.service`. La verificación especial de producción de Asaichi sigue limitada a la cuenta original.
@@ -54,7 +74,9 @@ Para actualizar, instalá `postmerge.py` junto a `agent.py` con el servicio entr
 
 Para `asaichi-coffee` habilitado en `RELEASE_REPOS`, el worker puede ofrecer a la PC el último candidato verificado de `release/*` a `main`. La PC comprueba la rama, el PR abierto, los tres commits y el workflow de la punta contra el de `develop`. Antes de agregar la etiqueta comprueba la anotación de facturación de cada job fallido. Una respuesta perdida conserva la reserva por ejecución e intento.
 
-La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit, un fallo de pruebas o un intento ambiguo impiden usar ese resultado. Si la PC está desconectada, rige el plazo configurado para la release. El backup y el despliegue quedan fuera del respaldo.
+La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit o un intento ambiguo impiden usar ese resultado. El backup y el despliegue quedan fuera del respaldo.
+
+Si un job obligatorio de ese intento se ejecutó y terminó con error, el worker marca la release como **Falló** al verificarlo, aunque queden jobs en cola. Los lotes de `develop` pueden continuar. Revisá en Actions el job fallido del intento de la PC. Stitch no cancela los demás jobs, no pide otro intento ni hace merge. Sin un fallo confirmado, los jobs pendientes siguen sujetos al plazo de la release, incluso si la PC está desconectada.
 
 Primero integrá el workflow de Asaichi en `develop`. Actualizá `agent.py` con el servicio local inactivo entre jobs, reiniciá el servicio y desplegá el worker. Para verificar sin publicar, usá `bun --no-env-file src/service.ts refresh-release asaichi-coffee 353` dentro del worker. Compará la ejecución inicial, sus anotaciones y los cuatro resultados de la nueva ejecución con los commits del PR. La verificación solo puede actualizar el PR de release existente.
 
@@ -91,7 +113,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now stitch-ci.service
 ```
 
-El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. La VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
+El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
 ## Confirmación de Loops
 
@@ -107,6 +129,7 @@ En Linux con sensores Intel `coretemp`, podés activar el monitor para todos los
 
 ```bash
 install -m 600 tools/pc-ci/thermal.py ~/.local/share/stitch-ci/
+install -m 700 tools/pc-ci/agent.py tools/pc-ci/vm.sh ~/.local/share/stitch-ci/
 mkdir -p ~/.config/systemd/user/stitch-ci.service.d
 install -m 644 tools/pc-ci/60-startup-headroom.conf ~/.config/systemd/user/stitch-ci.service.d/
 systemctl --user daemon-reload
@@ -114,7 +137,9 @@ systemctl --user restart stitch-ci.service
 journalctl --user -u stitch-ci.service -f
 ```
 
-El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. A partir de 80 °C o si falla la lectura, suspende el grupo del agente, incluida la VM activa. El monitor sigue ejecutándose. Para arrancar o continuar exige un minuto seguido por debajo de 70 °C, con carga media de un minuto menor que 6 y al menos 16 GiB disponibles. Si falta el sensor, queda en espera. Los registros indican `waiting to start`, `started`, `paused` y `resumed`.
+El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. A partir de 80 °C o si falla la lectura, suspende el grupo del agente, incluida la VM activa. El monitor sigue ejecutándose. Para arrancar o continuar requiere 1 GiB disponible. Cuando la cuota de CPU del servicio en cgroup v2 equivale a un núcleo o menos, exige tres lecturas seguidas por debajo de 76 °C en cuatro segundos. Con una cuota mayor o sin cuota, exige un minuto seguido por debajo de 70 °C. Si falta el sensor, queda en espera. Los registros indican `waiting to start`, `started`, `paused` y `resumed`.
+
+Antes de registrar cada runner y otra vez al lanzar QEMU, el agente mide los recursos. Asigna entre 2 y 6 GiB en pasos de 512 MiB, hasta la mitad de la memoria disponible. Deja 512 MiB adicionales dentro de los límites de memoria del servicio para el agente y QEMU. Con 6 GiB disponibles y margen suficiente en el servicio, asigna 3 GiB. Ajusta de 1 a 4 vCPU según la afinidad, la carga de un minuto, la memoria y la cuota del servicio. Desde 70 °C usa una sola vCPU. Si hay menos de 4 GiB disponibles, falta margen en el servicio o la carga alcanza el número de CPU permitidas, aplaza la VM y vuelve a evaluar la solicitud en otro ciclo. Buscá `waiting for capacity` y `Stitch CI VM` en el registro. La VM conserva su tamaño durante el job.
 
 La suspensión conserva los procesos. Los plazos de GitHub, las conexiones y los temporizadores de los jobs siguen corriendo. Si vence un plazo, revisá el resultado real en Actions y la reserva antes de reintentar. El monitor no cambia los estados de GitHub. Para volver al servicio sin monitor, entre jobs mové el archivo `60-startup-headroom.conf` fuera del directorio de configuración, recargá systemd y reiniciá el servicio.
 

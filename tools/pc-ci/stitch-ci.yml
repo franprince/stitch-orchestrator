@@ -17,7 +17,14 @@ jobs:
     name: Stitch verify
     timeout-minutes: 40
     runs-on: >-
-      ${{ github.event.action == 'labeled' && github.event.label.name == 'stitch-ci-pc'
+      ${{ (github.event.repository.private == true && github.base_ref == 'develop'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && startsWith(github.head_ref, 'stitch/')
+          && (github.actor == github.repository_owner || github.actor_id == '315546542')
+          && startsWith(vars.STITCH_PC_BILLING, 'pc:')
+          && !(github.event.action == 'labeled' && github.event.label.name == 'stitch-ci-pc')
+          && format('stitch-direct-{0}', github.run_id))
+          || github.event.action == 'labeled' && github.event.label.name == 'stitch-ci-pc'
           && github.event.repository.private == true && github.actor == github.repository_owner
           && github.event.pull_request.head.repo.full_name == github.repository
           && github.base_ref == 'develop'

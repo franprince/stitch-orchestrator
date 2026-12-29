@@ -343,9 +343,13 @@ export class Dashboard {
       const active = isActiveDevelopRow(row);
       const project = linked.get(row.repo);
       const automatic = !!project?.linked.has(row.num);
+      // An explicit request and automatic recovery both show "queued". Only
+      // the automatic path still needs Loop approval for this revision.
       const pendingReview =
-        active && automatic && !project?.wait
-          ? this.loops?.pendingReview(row.repo, row.num, row.sha)
+        active && automatic && requestMap?.get(reviewRequestKey(row))?.error !== null
+          ? project?.wait
+            ? { reason: project.wait }
+            : this.loops?.pendingReview(row.repo, row.num, row.sha)
           : undefined;
       const loopPR =
         automatic &&

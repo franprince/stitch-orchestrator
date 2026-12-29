@@ -1,4 +1,5 @@
 import {
+  attemptJobsPath,
   checks,
   inferredCI,
   matchesRunPR,
@@ -145,19 +146,53 @@ export async function dependencyCI(
       (shared || repo === "asaichi-coffee") &&
       required.has(r.path) &&
       r.head_repository.private === true;
+    const direct =
+      shared &&
+      store &&
+      repo === "bookmark-save" &&
+      branch.startsWith("stitch/") &&
+      r.run_attempt === 1 &&
+      r.pull_requests?.length === 1 &&
+      (r.actor?.login === GITHUB_OWNER ||
+        (r.actor?.login === "google-labs-stitch[bot]" && r.actor.id === 315546542));
+    if (direct && r.status === "queued") {
+      const pending = await api(runJobsPath(r.id));
+      const job = pending?.jobs?.[0];
+      if (
+        pending?.total_count === 1 &&
+        pending.jobs.length === 1 &&
+        job?.name === managedJobs[0] &&
+        job.run_id === r.id &&
+        job.run_attempt === 1 &&
+        job.head_sha === head &&
+        job.status === "queued" &&
+        (job.runner_id === 0 || job.runner_id === null) &&
+        !job.runner_name &&
+        Number.isSafeInteger(job.id) &&
+        job.id > 0 &&
+        job.labels?.length === 1 &&
+        job.labels[0] === "stitch-direct-" + r.id
+      ) {
+        return {
+          state: "waiting",
+          pc: { run: r.id, attempt: 1, checkIds: [job.id], direct: true },
+        };
+      }
+    }
     if (["queued", "in_progress", "waiting", "pending", "requested"].includes(r.status)) {
       return {
         state: "waiting",
-        pc: store && previous && r.id > previous.run ? previous : undefined,
+        pc:
+          store && previous && (r.id > previous.run || (previous.direct && previous.run === r.id))
+            ? previous
+            : undefined,
       };
     }
     if (r.status !== "completed") return blocked;
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
     let result: any;
     if (store && r.conclusion === "failure") {
-      result = await api(
-        "actions/runs/" + r.id + "/attempts/" + r.run_attempt + "/jobs?per_page=100",
-      );
+      result = await api(attemptJobsPath(r.id, r.run_attempt));
       const pc = result
         ? await unstarted(api, repo, head, r, required.get(r.path), result)
         : undefined;
@@ -219,6 +254,15 @@ export async function dependencyCI(
           j.labels.length !== 1
         )
           return blocked;
+        const directJob =
+          direct &&
+          j.labels[0] === "stitch-direct-" + r.id &&
+          previous?.direct &&
+          previous.attempt === 1 &&
+          previous.run === r.id &&
+          previous.checkIds.length === 1 &&
+          previous.checkIds[0] === j.id;
+        if (directJob) replacement = { run: r.id, job: j.id };
         const pc =
           j.labels[0] === "stitch-pc-" + r.id &&
           r.actor?.login === GITHUB_OWNER &&
@@ -233,7 +277,7 @@ export async function dependencyCI(
           j.id > 0
         )
           replacement = { run: r.id, job: j.id };
-        if (!pc && j.labels[0] !== "ubuntu-24.04") return blocked;
+        if (!directJob && !pc && j.labels[0] !== "ubuntu-24.04") return blocked;
         if (
           j.conclusion === "success" &&
           !j.steps.some(
