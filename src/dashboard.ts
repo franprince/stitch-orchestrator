@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
-import { resultTimedOut } from "./auto-recovery";
+import { reservations, resultTimedOut } from "./auto-recovery";
 import { BlockResolutions } from "./block-resolution";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { ciDashboard } from "./ci-log";
@@ -1086,6 +1086,11 @@ export class Dashboard {
     const stopped = this.worker.controls.stops();
     const paused = (repo: Repo) => stopped.includes("*") || stopped.includes(repo);
     const held = this.worker.findHeld(this.batchRepos);
+    const active = this.worker.findActive();
+    const pc = this.batchRepos.flatMap((repo) => {
+      const wait = this.worker.projectCIWait(repo, held);
+      return wait ? [{ repo, pr: wait.pr, until: wait.until, paused: paused(repo) }] : [];
+    });
     return {
       ...this.worker.activity.snapshot(),
       now: Date.now(),
@@ -1094,17 +1099,14 @@ export class Dashboard {
         paused: stopped.includes("*"),
       }),
       limit: this.worker.controls.read().parallelBatches,
-      batches: this.worker.findActive().map((b) => ({
+      batches: active.map((b) => ({
         repo: b.repo,
         prs: b.items.map((i) => i.pr),
         state: b.state,
         started: b.started,
         paused: paused(b.repo),
       })),
-      pc: this.batchRepos.flatMap((repo) => {
-        const wait = this.worker.projectCIWait(repo, held);
-        return wait ? [{ repo, pr: wait.pr, until: wait.until, paused: paused(repo) }] : [];
-      }),
+      pc,
       releases: this.releases.listActive(this.publish).map((r) => ({
         repo: r.repo,
         version: r.version,
@@ -1112,14 +1114,18 @@ export class Dashboard {
         started: r.start,
         paused: paused(r.repo),
       })),
-      recovery: held
-        .filter((b) => b.state === "recovering" || b.state === "observing")
-        .map((b) => ({
-          repo: b.repo,
-          prs: b.items.map((i) => i.pr),
-          state: b.state,
-          paused: paused(b.repo),
-        })),
+      // Mirror dispatch and nextPlan. Historical holds do not all own a turn.
+      reservations: this.batchRepos.flatMap((repo) => {
+        if (active.some((b) => b.repo === repo) || pc.some((p) => p.repo === repo)) return [];
+        const reserved = reservations(held, repo);
+        const pending = this.worker.findPending(repo);
+        const owner = pending ?? reserved.values().next().value;
+        if (!owner) return [];
+        const prs = owner.items
+          .filter((i) => pending || reserved.get(i.pr) === owner)
+          .map((i) => i.pr);
+        return [{ repo, prs, state: owner.state, paused: paused(repo) }];
+      }),
       dependencies: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos).active.map(
         ({ repo, pr, status, updated }) => ({ repo, pr, status, updated, paused: paused(repo) }),
       ),

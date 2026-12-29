@@ -482,3 +482,24 @@ test("live activity requires login and retains short tasks without exposing erro
   for (let i = 0; i < 110; i++) activity.record(String(i));
   expect(activity.snapshot().events).toHaveLength(100);
 });
+
+test("live activity shows only the current project reservation and separates active slots", () => {
+  const { panel } = createTestPanel();
+  const repo = "nihongo-renshuu";
+  const insert = (state: string, pr: number) =>
+    panel.worker.q.db.run("INSERT INTO batches VALUES(?,?)", [
+      String(pr),
+      JSON.stringify({ id: String(pr), repo, state, items: [{ pr }], started: Date.now() }),
+    ]);
+  insert("recovering", 1);
+  insert("observing", 2);
+  expect(panel.activitySnapshot().reservations).toEqual([
+    { repo, prs: [2], state: "observing", paused: false },
+  ]);
+  insert("retryQueued", 3);
+  expect(panel.activitySnapshot().reservations.map((b) => b.prs)).toEqual([[3]]);
+  insert("checking", 4);
+  const current = panel.activitySnapshot();
+  expect(current.reservations).toEqual([]);
+  expect(current.batches.map((b) => b.prs)).toEqual([[4]]);
+});

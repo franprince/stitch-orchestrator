@@ -82,4 +82,4 @@ Support an explicit, confirmed retry in the detail for a timed-out integration s
 
 ## Live worker activity
 
-Keep live worker activity pinned across views and filters, independent of batch capacity. Show all tracked operations, project work and waits with current stage, timing and a bounded event log. Distinguish an idle snapshot from failed polling.
+Keep live worker activity pinned across views and filters, independent of batch capacity. Show all tracked operations, project work and waits with current stage, timing and a bounded event log. Distinguish an idle snapshot from failed polling. Report the current project reservation separately from occupied slots and omit older holds that no longer control dispatch.

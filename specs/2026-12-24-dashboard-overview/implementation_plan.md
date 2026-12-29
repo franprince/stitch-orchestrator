@@ -45,4 +45,4 @@ Reuse the protected recovery route and the worker queue, serializing with poller
 
 ## Live worker activity
 
-Track concurrent operations on the worker and combine them with current job state at authenticated GET `/dashboard/activity`. Poll every five seconds in visible tabs. Render text only and retain 100 in-memory events without exception payloads.
+Track concurrent operations on the worker and combine them with current job state at authenticated GET `/dashboard/activity`. Use the worker’s reservation order and exclude projects already shown in active batches or PC waits. Poll every five seconds in visible tabs. Render text only and retain 100 in-memory events without exception payloads.

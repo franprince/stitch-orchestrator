@@ -6,7 +6,7 @@
     second: "2-digit",
     hourCycle: "h23",
   });
-  const stages = {
+  const activityStages = {
     awaiting: "Revisión del lote",
     checking: "Validación de CI y condiciones de merge",
     merging: "Integración en develop",
@@ -37,7 +37,7 @@
     loops,
     pc,
     releases,
-    recovery,
+    reservations,
     checks,
     dependencies,
   }) {
@@ -76,7 +76,7 @@
         ),
       );
     }
-    const status = (x) => (x.paused ? "En pausa · " : "") + (stages[x.state] || x.state);
+    const status = (x) => (x.paused ? "En pausa · " : "") + (activityStages[x.state] || x.state);
     for (const t of running) add("Worker", t.description, age(t.at));
     for (const b of batches)
       add(
@@ -120,11 +120,11 @@
         (d.paused ? "En pausa · " : "") + (dependabotStates[d.status]?.[0] ?? d.status),
         "Actualizado hace " + age(d.updated),
       );
-    for (const b of recovery)
+    for (const b of reservations)
       add(
         b.repo + " · " + b.prs.map((n) => "#" + n).join(", "),
-        b.state === "recovering" ? "Recuperación del lote" : "Observación del lote",
-        b.paused ? "En pausa" : "Sin ocupar turno",
+        stages[b.state]?.[0] ?? b.state,
+        b.paused ? "Proyecto en pausa" : "Proyecto reservado · Sin ocupar turno",
       );
     for (const c of pc)
       add(
