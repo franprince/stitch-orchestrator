@@ -262,8 +262,29 @@ export class BookmarkGroup {
     }
   }
   offer(value: Approved) {
-    if (value.item.incomplete) this.individual(value.item.pr, value.item.head_sha);
-    else this.offers.push(value);
+    if (value.item.incomplete) return this.individual(value.item.pr, value.item.head_sha);
+    this.offers.push(value);
+  }
+  rememberCollection() {
+    // Another task can end the pass before advance(). Save only the
+    // collection time, never the approval or a reservation.
+    if (this.integrating || this.state.separate?.length || !this.current()) return;
+    const [value] = this.candidates(() => true);
+    if (value && !this.sameWait(value)) {
+      this.state.waiting = { member: member(value), since: this.now, base: value.base };
+      this.save();
+    }
+  }
+  private sameWait(value: Approved) {
+    const { waiting } = this.state;
+    return !!waiting && matches(waiting.member, value.item) && waiting.base === value.base;
+  }
+  private collected(value: Approved) {
+    const { waiting } = this.state;
+    return (
+      this.size === 1 ||
+      (!!waiting && this.sameWait(value) && this.now - waiting.since >= collectMs)
+    );
   }
   private candidates(valid: (m: Member) => boolean) {
     return compatible(
@@ -275,8 +296,13 @@ export class BookmarkGroup {
   }
   // Only offers verified in this cycle can reserve the selection step.
   // advance still validates the live heads and the combined tree.
-  get canFormBatch() {
-    return !this.integrating && this.offers.length >= 2 && this.candidates(() => true).length >= 2;
+  get readyToSelect() {
+    if (this.integrating) return false;
+    const chosen = this.candidates(() => true);
+    if (chosen.length > 1) return true;
+    if (this.state.separate?.length) return false;
+    if (chosen.length) return this.collected(chosen[0]);
+    return !this.state.waiting && this.individualChecks.length > 0;
   }
   private reviewed(selected: Individual) {
     return (
@@ -329,7 +355,7 @@ export class BookmarkGroup {
     const reviewUntil = update.created + 15 * 60000;
     if (this.now < reviewUntil) return { pr: first.pr, sha, reviewUntil };
   }
-  async advance(heads: Map<number, string>, completing?: Member) {
+  async advance(heads: Map<number, string>, completing?: Member, interrupted = false) {
     const valid = (m: Member) => heads.get(m.pr) === m.sha;
     const state = this.state;
     if (!state.active && state.separate?.length) {
@@ -359,15 +385,20 @@ export class BookmarkGroup {
       if (first !== state.separate[0]) state.since = this.now;
       this.save();
     }
-    if (
-      state.waiting &&
-      (!valid(state.waiting.member) || this.now - state.waiting.since > 15 * 60000)
-    )
-      delete state.waiting;
     if (!state.active) {
       // A billing-only task is waiting on its own proof. It cannot join
       // a batch or reserve the entire project while the PC is unavailable.
       const chosen = this.candidates(valid);
+      // A running Stitch task excluded the other sources from inspection.
+      // An available pass still expires an unmatched wait after 15 minutes.
+      if (
+        state.waiting &&
+        (!valid(state.waiting.member) ||
+          (!interrupted &&
+            this.now - state.waiting.since > 15 * 60000 &&
+            !chosen.some((o) => this.sameWait(o))))
+      )
+        delete state.waiting;
       if (state.separate?.length && chosen.length < 2) {
         if (chosen.length && !state.waiting)
           state.waiting = { member: member(chosen[0]), since: this.now, base: chosen[0].base };
@@ -375,8 +406,9 @@ export class BookmarkGroup {
         return;
       }
       if (!chosen.length) {
-        if (!state.waiting && this.individualChecks.length) {
-          state.separate = this.individualChecks.slice(0, 1);
+        const individual = this.individualChecks.find(valid);
+        if (!state.waiting && individual) {
+          state.separate = [individual];
           state.since = this.now;
         }
         this.save();
@@ -384,13 +416,9 @@ export class BookmarkGroup {
       }
       const first = chosen[0];
       if (chosen.length === 1) {
-        if (
-          !state.waiting ||
-          !matches(state.waiting.member, first.item) ||
-          state.waiting.base !== first.base
-        )
+        if (!this.sameWait(first))
           state.waiting = { member: member(first), since: this.now, base: first.base };
-        if (this.size === 1 || this.now - state.waiting.since >= collectMs) {
+        if (this.collected(first)) {
           state.separate = [member(first)];
           state.since = this.now;
           delete state.waiting;

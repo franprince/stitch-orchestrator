@@ -74,6 +74,8 @@ A set of compatible PRs revalidated together in this cycle must reach batch sele
 
 An individual CI reservation with fresh approval after a worker sync must reach selection before any other task can take the turn. Do not start another task on the same repository while an individual reservation is live or after dispatching feedback until a successful board read. Other repositories remain eligible. A reservation alone never authorizes CI or a merge.
 
+A current approval for the same PR, head and base may use the five minutes already spent collecting a group across a restart, a long active task or an unrelated repair. The clock alone cannot reserve a project or authorize a check. Expire an old unmatched wait after an available pass. A fresh compatible set still has priority. Select a ready individual before handing the project to another repair, including a verified individual billing request.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Surface `bookmark_groups` batching/solo/pending-review states, active `loop_pc` queue wait age, and the active `STITCH_PC_BILLING` direct PC window in the private dashboard without changing `tools/pc-ci/` scripts or systemd units. Poll `STITCH_PC_BILLING` read-only with ETag revalidation only during scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` mode, and outside REST rate limits, clearing on HTTP 404 or expiry. Warn operators in orange when a PC queue wait reaches 5 minutes while explicitly stating that host temperature and memory are not reported directly, and refresh time-derived values live while **Estado del servicio** stays open.

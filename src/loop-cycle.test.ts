@@ -5807,6 +5807,40 @@ test("a freshly reviewed individual keeps its handoff ahead of a different repai
   }
 });
 
+test("an unrelated repair cannot discard a ready single source or verified individual check", async () => {
+  for (const mode of ["ready", "billing", "early", "new-base", "missing", "lost"]) {
+    const { s, effects, insert, tick, review } = bookmarkCodexRotation();
+    new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    if (mode !== "billing" && mode !== "lost") {
+      const since = Date.now() - (mode === "early" ? 1 : 20) * 60000;
+      s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+        "w",
+        JSON.stringify({ waiting: { member: { pr: 8, sha: head }, since, base } }),
+      ]);
+    }
+    insert(8, "approve");
+    insert(9, "repair");
+    review.inspect = async (_repo, _board, t, _row, _block, _current, _verified, { group }) => {
+      if (t.pr === 9) return { action: "repair", note: "fix", verified: true };
+      if (mode === "billing") group!.individual(8, head);
+      else if (mode !== "missing")
+        group!.offer({
+          item: { pr: 8, head_sha: head, paths: ["src/item.ts"], branch: "stitch/item", lines: 5 },
+          base: mode === "new-base" ? head : base,
+          check: async () => undefined,
+        });
+      return { action: "hold", note: "pending" };
+    };
+    const ready = mode === "ready" || mode === "billing";
+    await tick(ready ? 1 : 2);
+    expect(s.messages, mode).toHaveLength(ready ? 0 : 1);
+    const after = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    expect(after.solo(8, head), mode).toBe(ready);
+    if (mode === "lost") expect(after.priority(8, head)).toBeTrue();
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
 test("a compatible group reaches selection before an unrelated repair can take the turn", async () => {
   for (const mode of ["ready", "changed", "overlap", "missing", "reserved"]) {
     const { s, effects, insert, tick, rows, review } = bookmarkCodexRotation();

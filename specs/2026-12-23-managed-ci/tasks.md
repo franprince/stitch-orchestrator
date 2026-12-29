@@ -76,6 +76,10 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Use the registry to select CI candidates and preserve verified workflow and runner restrictions. Resolve active groups by workspace.
 
+## Group selection after an interruption
+
+- [x] Reproduce a lost collection window and an unrelated repair taking a ready turn. Check recovery across a restart, changed inputs, stale waits, eligible individual checks and compatible alternatives.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 - [x] Verify read-only `STITCH_PC_BILLING` polling (`auto` only, ETag, 404/expiry clearing, rate-limit respect), `loop_pc` `firstSeen` wait tracking, `bookmark_groups` / `reviewUntil` status descriptions, live in-dialog timer refresh, and zero changes to `tools/pc-ci/`.
