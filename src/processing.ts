@@ -196,6 +196,8 @@ export function processingFor({
             : "";
       const batches = byRepo.get(repo) ?? [];
       const active = batches.find((b) => activeReasons[b.state]);
+      const held = reservations(batches, repo);
+
       const retry = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
       const pc = !stop && !active ? worker.projectCIWait(repo, batches, hasNewerBatch) : undefined;
       const pcReason =
@@ -208,11 +210,11 @@ export function processingFor({
         {
           stop,
           active,
-          retry,
+          retry: retry ?? held.values().next().value,
           pc,
           pcReason,
           limit: reviewLimit(repo, quota),
-          held: reservations(batches, repo),
+          held,
         },
       ];
     }),
@@ -431,6 +433,9 @@ export function processingFor({
     if (note?.status === "blocked") return note;
     if (active)
       return eligible("Espera a que termine el lote " + active.id.slice(0, 7) + " del proyecto.");
+    const owner = project.retry;
+    if (owner && !owner.items.some((i) => i.pr === row.num))
+      return eligible("Espera a que termine el lote " + owner.id.slice(0, 7) + " del proyecto.");
     if (!queued && note?.until)
       return {
         status: "eligible",
@@ -520,7 +525,7 @@ export function processingFor({
           ...base,
           status: "waiting",
           batchId: retry.id,
-          reason: "El worker comprueba este reintento antes de armar otro lote.",
+          reason: "El proyecto queda reservado hasta que termine este lote.",
         };
       if (!candidates.length) return { ...base, status: "idle" };
       if (loop.length === candidates.length)

@@ -909,7 +909,7 @@ test("PC fallback reserves only its project, even across a worker restart", asyn
   s.waiting.direct!.ci!.start -= 7200001;
   s.worker.save(s.waiting, "waiting", pcWait);
   await worker.tick([repo]);
-  expect(planned).toEqual(["asaichi-coffee", repo]);
+  expect(planned).toEqual(["asaichi-coffee"]);
 });
 
 test("legacy approved PC holds get one automatic review on a different base", async () => {
@@ -1328,7 +1328,7 @@ test("stale heads, external failures, skipped jobs and new feedback prevent merg
 });
 
 for (const gate of ["Loop", "scope"])
-  test(`an original CI retry waiting for ${gate} admission leaves the next approved PR runnable`, async () => {
+  test(`an original CI retry reserves the project while waiting for ${gate} admission`, async () => {
     const s = sandbox(true);
     await s.step();
     await s.step();
@@ -1367,16 +1367,16 @@ for (const gate of ["Loop", "scope"])
     };
     worker.loopAdmission = (_r, num) => gate === "scope" || num === 24;
     await worker.tick([repo]);
-    expect(launches).toEqual([[24]]);
+    expect(launches).toEqual([]);
     expect(worker.findById(failed.id)).toEqual(failed);
     blocked = false;
     worker.loopAdmission = () => true;
     await worker.tick([repo]);
-    expect(launches).toEqual([[24], [23]]);
+    expect(launches).toEqual([[23]]);
   });
 
 for (const requestState of ["ready", "reserved", "waiting for CI"])
-  test(`a direct retry awaiting Loop admission lets independent work proceed when a review request is ${requestState}`, async () => {
+  test(`a direct retry awaiting Loop admission keeps the project reserved when a review request is ${requestState}`, async () => {
     const s = sandbox(true);
     await s.step();
     await s.step();
@@ -1422,9 +1422,8 @@ for (const requestState of ["ready", "reserved", "waiting for CI"])
     const request = { repo, num: target.number, sha: target.head.sha };
     worker.requests.enqueue(request);
     await worker.tick([repo]);
-    const ready = requestState === "ready";
-    expect(s.calls).toMatchObject([{ items: [{ pr: ready ? 25 : 24 }] }]);
-    expect(worker.requests.pending(repo)).toEqual(ready ? [] : [request]);
+    expect(s.calls).toEqual([]);
+    expect(worker.requests.pending(repo)).toEqual([request]);
     expect(worker.findById(retry.id)).toEqual(retry);
   });
 
