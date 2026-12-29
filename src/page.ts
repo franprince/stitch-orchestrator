@@ -368,6 +368,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
         </header>
         <div class="help-cards">
           <article class="help-card" data-help-item>
+            <h4>Actividad en vivo</h4>
+            <p>Se actualiza cada 5 segundos en todas las vistas. Las operaciones del worker pueden avanzar dentro de un lote. Loop, releases y CI de respaldo se muestran por separado. El registro conserva hasta 100 eventos desde el último reinicio. Si se corta la conexión, quedan visibles los últimos datos recibidos.</p>
+          </article>
+          <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
             <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
@@ -502,6 +506,11 @@ export function dashboardPage(
     <div id="notice-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
   </div>
   <div id="notice" class="flex" hidden><span></span>${close}</div>
+  <section class="card" id="live-work" aria-labelledby="live-heading">
+    <div class="flex live-head"><h2 id="live-heading">Actividad en vivo</h2><span id="live-status" role="status">Conectando…</span></div>
+    <div id="live-jobs"></div>
+    <details open><summary>Registro del worker · últimos 100 eventos</summary><div id="live-log" tabindex="0"></div></details>
+  </section>
   <section class="hero" id="hero">
     <div class="intro">
       <h1 id="title">Resumen</h1>

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { Activity } from "./activity";
 import { reviewAstra } from "./astra-review";
 import { AstraScope, type ScopeFinding, type ScopeResult } from "./astra-scope";
 import {
@@ -377,6 +378,7 @@ function scopeRepairPullEligible(pull: Awaited<ReturnType<API>>, repo: Repo, ite
   );
 }
 export class Worker {
+  readonly activity = new Activity();
   readonly controls: ReviewControls;
   readonly selectors: ReviewSelectors;
   readonly conflictModels: ConflictModels;
@@ -651,6 +653,9 @@ export class Worker {
     if (reason) b.reason = reason;
     else delete b.reason;
     this.store.save(b);
+    this.activity.record(
+      b.repo + " · " + b.items.map((i) => "#" + i.pr).join(", ") + " · " + state,
+    );
     console.log(b.repo, b.id, state, b.pr || "", msg);
   }
   // Only update the historical record. Saving old job states here would
@@ -1897,49 +1902,52 @@ export class Worker {
       b.primaryReviews?.find((r) => r.pr === item.pr),
     );
     let job: Promise<void> | undefined;
-    job = (async () => {
-      await Promise.resolve();
-      try {
-        await mapWithConcurrency(pending, localReviewConcurrency, async (index) => {
-          if (stopped()) throw Error("paused");
-          if (this.batchElapsed(b) > 3600000) throw timedOut;
-          const item = b.items[index];
-          const source = fix
-            ? correctedSource(b.repo, b.base_sha, item, fix)
-            : await fromGitHub(api, b.repo, b.base_sha, item);
-          if (stopped()) throw Error("paused");
-          const review = await reviewPR(
-            source,
-            (model, input) => {
-              if (stopped()) throw Error("paused");
-              return this.cli(model, input);
-            },
-            fix ? 2 : b.attempt,
-            b.selector,
-          );
-          if (stopped()) throw Error("paused");
-          ordered[index] = review;
-          b.primaryReviews = ordered.filter((r): r is PrimaryReview => Boolean(r));
-          checkpoint("awaiting");
-        });
-        if (stopped()) throw Error("paused");
-      } catch (error) {
-        if (error === superseded) return;
+    job = this.activity.run(
+      b.repo + " · Revisión local de " + b.items.map((i) => "#" + i.pr).join(", "),
+      async () => {
+        await Promise.resolve();
         try {
-          if (error === timedOut) {
-            checkpoint("hold", remoteReviewTimeout);
-            return;
+          await mapWithConcurrency(pending, localReviewConcurrency, async (index) => {
+            if (stopped()) throw Error("paused");
+            if (this.batchElapsed(b) > 3600000) throw timedOut;
+            const item = b.items[index];
+            const source = fix
+              ? correctedSource(b.repo, b.base_sha, item, fix)
+              : await fromGitHub(api, b.repo, b.base_sha, item);
+            if (stopped()) throw Error("paused");
+            const review = await reviewPR(
+              source,
+              (model, input) => {
+                if (stopped()) throw Error("paused");
+                return this.cli(model, input);
+              },
+              fix ? 2 : b.attempt,
+              b.selector,
+            );
+            if (stopped()) throw Error("paused");
+            ordered[index] = review;
+            b.primaryReviews = ordered.filter((r): r is PrimaryReview => Boolean(r));
+            checkpoint("awaiting");
+          });
+          if (stopped()) throw Error("paused");
+        } catch (error) {
+          if (error === superseded) return;
+          try {
+            if (error === timedOut) {
+              checkpoint("hold", remoteReviewTimeout);
+              return;
+            }
+            // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
+            checkpoint("hold", reviewHoldMessage(stopped()));
+          } catch (checkpointError) {
+            if (checkpointError !== superseded) throw checkpointError;
           }
-          // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
-          checkpoint("hold", reviewHoldMessage(stopped()));
-        } catch (checkpointError) {
-          if (checkpointError !== superseded) throw checkpointError;
+        } finally {
+          if (this.localReviews.get(b.id) === job) this.localReviews.delete(b.id);
+          this.onWake?.();
         }
-      } finally {
-        if (this.localReviews.get(b.id) === job) this.localReviews.delete(b.id);
-        this.onWake?.();
-      }
-    })();
+      },
+    );
     this.localReviews.set(b.id, job);
     this.onBackground?.(job);
   }
@@ -4012,7 +4020,9 @@ export class Worker {
     // reduction all existing batches must still reach a terminal state.
     const work = running.map(async (b) => {
       try {
-        await this.step(b, false, participants);
+        await this.activity.run(b.repo + " · Verificar lote " + b.id.slice(0, 7), () =>
+          this.step(b, false, participants),
+        );
       } catch (error) {
         if (!(error instanceof CIReadUnavailable)) throw error;
         console.warn("CI check deferred", b.repo, b.id);
@@ -4020,7 +4030,12 @@ export class Worker {
       await this.reconcileHolds([b.repo]);
       await this.continueScope(b.repo, participants);
     });
-    if (free.length) work.push(this.schedule(free, participants));
+    if (free.length)
+      work.push(
+        this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
+          this.schedule(free, participants),
+        ),
+      );
     const outcomes = await Promise.allSettled(work);
     for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
   }
@@ -4226,7 +4241,9 @@ export class Worker {
         group.map(async (repo) => {
           this.planNotes.startPlanning(repo);
           try {
-            await this.dispatch(repo, participants, expired.get(repo));
+            await this.activity.run(repo + " · Evaluar PRs y preparar el próximo lote", () =>
+              this.dispatch(repo, participants, expired.get(repo)),
+            );
           } finally {
             this.planNotes.finishPlanning(repo);
           }

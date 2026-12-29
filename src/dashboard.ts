@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
-import { resultTimedOut } from "./auto-recovery";
+import { reservations, resultTimedOut } from "./auto-recovery";
 import { BlockResolutions } from "./block-resolution";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { ciDashboard } from "./ci-log";
@@ -612,10 +612,9 @@ export class Dashboard {
         this.loopChecked.set(key, now);
         blocks.delete(key);
         try {
-          const result = await this.codex.advance(
-            row,
-            current,
-            this.worker.loopScope.bind(this.worker),
+          const result = await this.worker.activity.run(
+            ownRepo + " #" + row.num + " · Revisar PR de Loop",
+            () => this.codex.advance(row, current, this.worker.loopScope.bind(this.worker)),
           );
           console.log("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), result);
           if (result === "merged") {
@@ -1003,6 +1002,19 @@ export class Dashboard {
         if (b) turnBatches[turn.batchId] = b;
       }
     }
+    // Reuse the global Loop map on its normal refresh, before list filters or pagination.
+    const loopIntegrations = batches.flatMap((b) =>
+      b.loop && (b.state === "checking" || (b.loop.kind === "group" && b.state === "awaiting"))
+        ? [
+            {
+              repo: b.repo,
+              prs: b.items.map((i) => i.pr),
+              detail: b.loop.detail,
+              pc: b.waitingOnPC,
+            },
+          ]
+        : [],
+    );
     return {
       prRepos,
       projectSettings,
@@ -1013,6 +1025,7 @@ export class Dashboard {
       prBatches: initialPRs.batches,
       turns,
       turnBatches,
+      loopIntegrations: loopIntegrations.length ? loopIntegrations : undefined,
       currentBatches: currentBatches.items,
       currentBatchesTotal: currentBatches.total,
       unblockTargets: currentBatches.unblockTargets,
@@ -1090,6 +1103,69 @@ export class Dashboard {
     const decision = this.worker.scopeDecision(repo, num, detail.pr.sha);
     return { ...detail, ...(decision ? { scopeDecision: decision } : {}) };
   }
+  activitySnapshot() {
+    const stopped = this.worker.controls.stops();
+    const paused = (repo: Repo) => stopped.includes("*") || stopped.includes(repo);
+    const held = this.worker.findHeld(this.batchRepos);
+    const active = this.worker.findActive();
+    const pc = this.batchRepos.flatMap((repo) => {
+      const wait = this.worker.projectCIWait(repo, held);
+      return wait ? [{ repo, pr: wait.pr, until: wait.until, paused: paused(repo) }] : [];
+    });
+    return {
+      ...this.worker.activity.snapshot(),
+      now: Date.now(),
+      worker: publicStatus(this.lastTick, {
+        configured: this.configured,
+        paused: stopped.includes("*"),
+      }),
+      limit: this.worker.controls.read().parallelBatches,
+      batches: active.map((b) => ({
+        repo: b.repo,
+        prs: b.items.map((i) => i.pr),
+        state: b.state,
+        started: b.started,
+        paused: paused(b.repo),
+      })),
+      pc,
+      releases: this.releases.listActive(this.publish).map((r) => ({
+        repo: r.repo,
+        version: r.version,
+        state: r.state,
+        started: r.start,
+        paused: paused(r.repo),
+      })),
+      // Mirror dispatch and nextPlan. Historical holds do not all own a turn.
+      reservations: this.batchRepos.flatMap((repo) => {
+        if (active.some((b) => b.repo === repo) || pc.some((p) => p.repo === repo)) return [];
+        const reserved = reservations(held, repo);
+        const pending = this.worker.findPending(repo);
+        const owner = pending ?? reserved.values().next().value;
+        if (!owner) return [];
+        const prs = owner.items
+          .filter((i) => pending || reserved.get(i.pr) === owner)
+          .map((i) => i.pr);
+        return [{ repo, prs, state: owner.state, paused: paused(repo) }];
+      }),
+      dependencies: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos).active.map(
+        ({ repo, pr, status, updated }) => ({ repo, pr, status, updated, paused: paused(repo) }),
+      ),
+      checks: Object.entries(this.postMerge.snapshot(this.scopes)).flatMap(([repo, entry]) =>
+        entry.runs
+          .filter((run) => run.state === "running" || run.state === "pending")
+          .map((run) => ({
+            repo,
+            branch: entry.branch,
+            at: entry.at,
+            stale: entry.stale,
+            name: run.name,
+            state: run.state,
+            jobs: run.jobs.filter((job) => job.state === "running" || job.state === "pending"),
+          })),
+      ),
+      loops: this.loops?.activeTasks() ?? [],
+    };
+  }
   async handle(req: Request) {
     const u = new URL(req.url),
       path = u.pathname;
@@ -1118,6 +1194,10 @@ export class Dashboard {
     for (const [k, v] of this.sessions) if (v.expires <= now) this.sessions.delete(k);
     const sid = dashboardSession(req);
     const session = this.sessions.get(sid);
+    if (req.method === "GET" && path === "/dashboard/activity") {
+      if (!session) return respond("", 401);
+      return json(this.activitySnapshot());
+    }
     if (req.method === "GET" && path === "/dashboard/ci") {
       if (!session) return respond("", 401);
       headers.set(
@@ -1279,7 +1359,10 @@ export class Dashboard {
       const picks = form.getAll("pick");
       if (form.get("confirm") !== "import:" + picks.length) return respond("", 400);
       try {
-        const result = await this.loopApps.importSelected(picks, authorized);
+        const apps = this.loopApps;
+        const result = await this.worker.activity.run("Importar proyectos de Loop", () =>
+          apps.importSelected(picks, authorized),
+        );
         return actionResponse(session, headers, result, {
           rotate: true,
           onSuccess: () => this.loops!.syncProjects(true),
@@ -1321,11 +1404,13 @@ export class Dashboard {
       const batch = form.get("batch") ?? "";
       const head = form.get("head") ?? "";
       if (!batch || !oid.test(head)) return respond("", 400);
-      const result = await this.worker.retryCI(
-        batch,
-        head,
-        this.batchRepos.filter((r) => this.repos.includes(r)),
-        authorized,
+      const result = await this.worker.activity.run("Reintentar CI", () =>
+        this.worker.retryCI(
+          batch,
+          head,
+          this.batchRepos.filter((r) => this.repos.includes(r)),
+          authorized,
+        ),
       );
       return actionResponse(session, headers, result, {
         rotate: true,
@@ -1344,10 +1429,16 @@ export class Dashboard {
       });
     }
     if (path === "/dashboard/codex-review" || path === "/dashboard/orchestrator-merge") {
-      const response = await this.orchestratorAction(
-        path === "/dashboard/orchestrator-merge" ? "merge" : "review",
-        form,
-        authorized,
+      const response = await this.worker.activity.run(
+        path === "/dashboard/orchestrator-merge"
+          ? "Integrar PR del orquestador"
+          : "Solicitar revisión de Codex",
+        () =>
+          this.orchestratorAction(
+            path === "/dashboard/orchestrator-merge" ? "merge" : "review",
+            form,
+            authorized,
+          ),
       );
       return actionResponse(session, headers, response.result, {
         rotate: ["sent", "merged", "unknown"].includes(response.result),
@@ -1358,7 +1449,9 @@ export class Dashboard {
       const outcome =
         path === "/dashboard/review"
           ? this.requestReview(form)
-          : await this.resolveBlock(form, authorized);
+          : await this.worker.activity.run("Resolver bloqueo de PR", () =>
+              this.resolveBlock(form, authorized),
+            );
       const response = typeof outcome === "string" ? { result: outcome } : outcome;
       return actionResponse(session, headers, response.result, {
         rotate: response.result !== "rate_limited",
@@ -1470,14 +1563,21 @@ export class Dashboard {
       try {
         const res =
           form.get("retry") === "timeout" && !proof
-            ? await this.worker.retryTimeout(
-                id,
+            ? await this.worker.activity.run(
+                batch.repo + " · Reintentar lote " + batch.id.slice(0, 7),
                 () =>
-                  authorized() &&
-                  this.batchRepos.includes(batch.repo) &&
-                  this.repos.includes(batch.repo),
+                  this.worker.retryTimeout(
+                    id,
+                    () =>
+                      authorized() &&
+                      this.batchRepos.includes(batch.repo) &&
+                      this.repos.includes(batch.repo),
+                  ),
               )
-            : await this.worker.recover(batch, proof, authorized);
+            : await this.worker.activity.run(
+                batch.repo + " · Recuperar lote " + batch.id.slice(0, 7),
+                () => this.worker.recover(batch, proof, authorized),
+              );
         code = res.code;
         ok = res.ok;
         reason = res.reason;

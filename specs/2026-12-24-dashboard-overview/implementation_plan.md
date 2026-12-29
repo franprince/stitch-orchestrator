@@ -46,3 +46,7 @@ Reuse the protected recovery route and the worker queue, serializing with poller
 ## Loop batches in the map
 
 After worker scheduling and status calculations, project linked PRs and confirmed Loop receipts into read-only summaries. Verify group membership against the ordered revisions, base and authenticated integration records. Match reviews and PC checks by current commit. Join the existing list, search and detail indexes before pagination. Reuse the map with a Loop label, links to the sources, checks and verified merge commit. Test missing data, stale revisions, grouped and individual flows, UI rendering, correct totals and query counts. Verify production separately after the signed worker and UI releases.
+
+## Live worker activity
+
+Track concurrent operations on the worker and combine them with current job state at authenticated GET `/dashboard/activity`. Use the worker’s reservation order and exclude projects already shown in active batches or PC waits. Poll every five seconds in visible tabs. Render text only and retain 100 in-memory events without exception payloads.

@@ -115,3 +115,7 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files
 - [x] Connect individual and grouped Loop work to dashboard rows without changing the worker queue or its checks.
 - [x] Verify the compact row and read-only detail, current revisions, filters, membership, totals, absence of duplicate work and bounded queries locally.
 - [x] Update the operator guide and panel help. Verify the deployed API and panel independently of the local fixtures.
+
+## Live worker activity
+
+- [x] Verify session protection, six concurrent operations, project reservation priority, log bounds and safe errors. Check sticky layout at 1280 and 390 px and retained jobs after a failed poll in the local preview. Production rollout remains manual.

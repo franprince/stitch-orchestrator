@@ -2281,6 +2281,20 @@ test("Loops.capacity() uses idx_loop_orders_state_repo_workspace and matches sna
       },
     },
   });
+  const jobs = loops.activeTasks();
+  expect(jobs).toHaveLength(cap.active);
+  expect(jobs.map((j) => j.state).sort()).toEqual(["ACCEPTED", "ACTIVE", "BLOCKED", "UNKNOWN"]);
+  expect(jobs.find((j) => j.repo === "spoty-stats")?.stale).toBeTrue();
+  expect(jobs.find((j) => j.state === "ACCEPTED")?.title).toBe("Proposal unmatched-accepted");
+  insertOrder("asaichi-coffee", "w2", "unseen", "ACCEPTED");
+  insertOrder(repo, "other-workspace", "foreign", "UNKNOWN");
+  const after = loops.activeTasks();
+  expect(after).toHaveLength(cap.active + 1);
+  expect(after.find((j) => j.repo === "asaichi-coffee")).toMatchObject({
+    title: "Proposal unseen",
+    paused: true,
+    stale: true,
+  });
   expect(cap.active).toBe(4); // active-board + unmatched-accepted + unknown-order + err-active
   expect(cap.pending).toBe(4); // pending-board + pending-order-1 + pending-order-2 + err-pending
 });
