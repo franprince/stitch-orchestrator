@@ -408,7 +408,7 @@ export async function runCursor(x: RunTarget & { pr: number }, api: API, previou
 export async function actionsGate(
   x: RunTarget & {
     start: number;
-    fresh?: { base: string; since: number; after: number; pc?: PCRequest };
+    fresh?: { base: string; since: number; after: number; pc?: PCRequest; recoveryRun?: number };
   } & (
       | { pr: number; base: string; original?: undefined }
       | {
@@ -427,6 +427,20 @@ export async function actionsGate(
     };
   const workflow = workflows[x.repo];
   const runUrl = actionsRunUrl(x.repo, run);
+  const recovery = x.fresh?.recoveryRun;
+  if (recovery !== undefined) {
+    if (run?.id === recovery && run.run_attempt === 1) return { state: "waiting", runUrl };
+    if (
+      !run ||
+      run.id !== recovery ||
+      run.run_attempt !== 2 ||
+      !x.fresh?.pc ||
+      x.repo !== "asaichi-coffee" ||
+      x.base !== "main" ||
+      run.triggering_actor?.login !== fullName(x.repo).split("/")[0]
+    )
+      return { state: "blocked", runUrl, detail: "No se pudo verificar el reintento de la PC." };
+  }
   // GitHub still reports "queued" after a required job fails when the only
   // PC runner disconnects. Only a matching release fallback can fail early.
   const pendingPC =
@@ -478,7 +492,7 @@ export async function actionsGate(
       checks[x.repo]?.length > 0 &&
       (!pc ||
         (run.id > pc.run &&
-          run.run_attempt === 1 &&
+          run.run_attempt === (recovery === undefined ? 1 : 2) &&
           run.actor?.login === fullName(x.repo).split("/")[0] &&
           run.head_repository?.private === true &&
           jobs.length === checks[x.repo].length)) &&
@@ -496,7 +510,7 @@ export async function actionsGate(
         if (pendingPC) return true;
         return (
           job.conclusion === "success" &&
-          (!x.original?.retry || executedJob(job)) &&
+          (!(x.original?.retry || recovery !== undefined) || executedJob(job)) &&
           (!pc || (job.runner_id > 0 && job.steps?.length > 0))
         );
       });
