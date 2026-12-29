@@ -15,3 +15,11 @@ Use persisted batch and recovery states to restrict planning and dashboard avail
 Use the newest actionable project reservation while retaining all per-source exclusions. Record Loop waits only during ordered consumption. Attempt a verified recovery before considering fresh work. For a split timeout, bind the repair to the original task, exact revision and review evidence. Recheck current ownership and use the durable delivery receipt. Preserve all other timeout and approval guards.
 
 Reuse ordered candidate evaluation for a bounded second pass over current direct recoveries. Require fresh admission and the existing claim checks before dispatch. Keep the preferred recovery first on each tick.
+
+## Maximum simultaneous project progress
+
+Track active checks and new dispatch attempts per repository. Recompute free slots and quota order on each settlement. Reserve capacity for unfinished plans only until a durable batch takes over. Release each repository independently so Loop can advance. Use the existing coalesced worker wake after completion or new Loop approval. Verify slow peers, overlapping polls, restarts, pauses and reduced limits. Deploy worker and dashboard together after verification.
+
+## Shared project turns
+
+Admit work from the complete registry through a single SQLite transaction shared by worker and PC. Rotate on dispatch and refill from waiting projects. Count execution separately from reservations.

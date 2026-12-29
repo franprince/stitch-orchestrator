@@ -104,6 +104,8 @@ export function wireLoopCoordination(options: LoopCoordinationOptions): void {
   if (loops) dashboard.loops = loops;
   worker.loopTargets = createLoopTargets(dashboard.loopTargetsDeps());
   if (loops) {
+    loops.parallelProjects = () => worker.controls.read().parallelBatches;
+    loops.onBatchReady = () => worker.onWake?.();
     worker.loopAdmission = (r, num, sha, base) => loops.allowsReview(r, num, sha, base);
     worker.loopTimeoutRepair = (batch, num, sha, base) =>
       loops.timeoutRepair(batch, num, sha, base);
