@@ -463,13 +463,13 @@ export class BookmarkGroup {
     };
     const ci = stale ? "stale" : await loopCI(client, repo, pr, head, g.base, branch, fallback);
     if (!this.current()) return;
-    if (ci === "stale" || ci === "failed") {
+    if (ci === "stale" || ci === "failed" || ci === "installation") {
       await once("close", async () => {
         const closed = await client(path, "PATCH", { state: "closed" });
         if (closed.state !== "closed") throw Error("Unconfirmed close");
         return "closed";
       });
-      this.done(ci === "failed" || expired);
+      this.done(ci === "failed" || ci === "installation" || expired);
       return;
     }
     if (ci !== "passed" || !complete || !readyBookmarkPR(p, true)) return;

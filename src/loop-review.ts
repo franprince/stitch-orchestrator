@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { maxAutoMergeLines } from "./batch-limits";
 import type { BookmarkGroup } from "./bookmark-group";
+import { projectFailure, soleBookmarkTask } from "./bookmark-recovery";
 import { inspectSource, writablePR } from "./candidate";
 import { dependencyCI } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
@@ -622,6 +623,26 @@ export class LoopReview {
     // An approval alone cannot clear a defect. Apply this before saving
     // reusable routine proofs, handing off to batches or merging directly.
     if (priorRegression && !regression?.checks.length && !repairOnly && !row.conflict) {
+      // A base sync can change the head without adding a single test. A
+      // verified new revision can receive one request under its own fix key.
+      if (
+        priorRegression.reminded &&
+        group &&
+        !admissionOnly &&
+        !revisit &&
+        !requested &&
+        !row.rejected &&
+        !feedback.requested &&
+        soleBookmarkTask(board, t)
+      )
+        return repair(
+          vote.verdict === "repair"
+            ? vote.reason
+            : "El commit nuevo sigue sin una aserción de regresión nueva o reforzada frente al defecto original. Sincronizá develop sin modificar sus controles y cubrí un caso concreto del comportamiento original. " +
+                priorRegression.reason,
+          priorRegression,
+          { path: vote.verdict === "repair" ? vote.path : priorRegression.path },
+        );
       if (priorRegression.reminded)
         return hold("Falta un control de regresión nuevo o reforzado para el defecto original.");
       return repair(
@@ -789,9 +810,12 @@ export class LoopReview {
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
     if (revisit && (ci !== "passed" || !fallback.previous || fallback.previous.custom))
       return hold("Esperando confirmación del respaldo de CI.");
+    if (ci === "installation")
+      return repair(
+        "Falló la instalación de dependencias multimedia antes de ejecutar las pruebas. Verificá la tarea con develop actualizado. No cambies el workflow, la infraestructura ni las protecciones.",
+      );
     if (ci === "failed") {
-      const note =
-        "Corregí el fallo de las pruebas de CI de este commit. Conservá las pruebas y los controles existentes.";
+      const note = projectFailure;
       const requirement = await defect(note);
       return repair(note, requirement);
     }
