@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { join } from "node:path";
 import { Dashboard } from "./dashboard";
 import { billingVariableAPI, GitHubError } from "./github";
 import { Loops } from "./loops";
@@ -873,4 +874,305 @@ test("panel.js billing callout updates remaining minutes while open, removes aft
   expect(timers.size).toBe(1);
   getEl("detail").dispatchEvent("close");
   expect(timers.size).toBe(0);
+});
+
+test("preview server preserves 8-minute and 4-minute PC queue wait ages and triggers long-wait alert", async () => {
+  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+  const port = probe.port;
+  probe.stop(true);
+
+  const proc = Bun.spawn([process.execPath, "--no-env-file", "preview.ts"], {
+    cwd: join(import.meta.dir, ".."),
+    env: { ...process.env, PREVIEW_PORT: String(port) },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 10_000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      try {
+        const health = await fetch(`${baseUrl}/health`);
+        if (health.status === 200) {
+          ready = true;
+          break;
+        }
+      } catch {
+        // Wait for preview server to bind.
+      }
+      await Bun.sleep(50);
+    }
+    expect(ready).toBeTrue();
+
+    const res = await fetch(`${baseUrl}/dashboard/data`);
+    expect(res.status).toBe(200);
+    const snapshot = (await res.json()) as {
+      pcStatus: {
+        queue: {
+          count: number;
+          oldestSince: number | null;
+          items: { repo: string; pr: number; since: number; updated: number; direct?: true }[];
+        };
+      };
+    };
+    const fetchedAt = Date.now();
+    const { queue } = snapshot.pcStatus;
+    expect(queue.count).toBe(2);
+
+    const pr315 = queue.items.find((item) => item.repo === "bookmark-save" && item.pr === 315);
+    const pr316 = queue.items.find((item) => item.repo === "bookmark-save" && item.pr === 316);
+    expect(pr315).toBeDefined();
+    expect(pr316).toBeDefined();
+
+    const wait315Min = Math.floor((fetchedAt - (pr315?.since ?? fetchedAt)) / 60_000);
+    const wait316Min = Math.floor((fetchedAt - (pr316?.since ?? fetchedAt)) / 60_000);
+    expect(wait315Min).toBe(8);
+    expect(wait316Min).toBe(4);
+    expect(queue.oldestSince).toBe(pr315?.since ?? null);
+
+    // Render pcStatusSection() in panel.js with the preview snapshot and verify the alert.
+    interface MiniNode {
+      id: string;
+      tagName: string;
+      className: string;
+      textContent: string;
+      title: string;
+      hidden: boolean;
+      value: string;
+      name: string;
+      children: (MiniNode | string)[];
+      classList: {
+        add: (...names: string[]) => void;
+        remove: (...names: string[]) => void;
+        toggle: (name: string, force?: boolean) => boolean;
+        contains: (name: string) => boolean;
+      };
+      append: (...nodes: (MiniNode | string | number | boolean | null | undefined)[]) => void;
+      replaceChildren: (
+        ...nodes: (MiniNode | string | number | boolean | null | undefined)[]
+      ) => void;
+      setAttribute: (key: string, value: string) => void;
+      getAttribute: (key: string) => string | null;
+      addEventListener: () => void;
+      querySelector: (selector: string) => MiniNode | null;
+      querySelectorAll: (selector: string) => MiniNode[];
+    }
+    const walk = (root: MiniNode): MiniNode[] => {
+      const out: MiniNode[] = [root];
+      for (const child of root.children) {
+        if (typeof child !== "string") out.push(...walk(child));
+      }
+      return out;
+    };
+    const makeNode = (id = "", tag = "div"): MiniNode => {
+      const attrs = new Map<string, string>();
+      const classes = new Set<string>();
+      const node: MiniNode = {
+        id,
+        tagName: tag.toUpperCase(),
+        get className() {
+          return [...classes].join(" ");
+        },
+        set className(value: string) {
+          classes.clear();
+          for (const token of String(value).split(/\s+/).filter(Boolean)) classes.add(token);
+        },
+        textContent: "",
+        title: "",
+        hidden: false,
+        value: "",
+        name: "",
+        children: [],
+        classList: {
+          add(...names: string[]) {
+            for (const n of names) if (n) classes.add(n);
+          },
+          remove(...names: string[]) {
+            for (const n of names) classes.delete(n);
+          },
+          toggle(name: string, force?: boolean) {
+            const next = force ?? !classes.has(name);
+            if (next) classes.add(name);
+            else classes.delete(name);
+            return next;
+          },
+          contains(name: string) {
+            return classes.has(name);
+          },
+        },
+        append(...nodes) {
+          for (const child of nodes) {
+            if (child === null || child === undefined) continue;
+            this.children.push(typeof child === "object" ? child : String(child));
+          }
+        },
+        replaceChildren(...nodes) {
+          this.children = [];
+          this.textContent = "";
+          this.append(...nodes);
+        },
+        setAttribute(key: string, value: string) {
+          attrs.set(key, String(value));
+        },
+        getAttribute(key: string) {
+          return attrs.get(key) ?? null;
+        },
+        addEventListener() {},
+        querySelector(sel: string) {
+          return this.querySelectorAll(sel)[0] ?? null;
+        },
+        querySelectorAll(sel: string) {
+          const all = walk(this);
+          if (sel.startsWith(".")) {
+            const cls = sel.slice(1);
+            return all.filter((n) => n.classList.contains(cls));
+          }
+          if (sel.startsWith("#")) {
+            const targetId = sel.slice(1);
+            return all.filter((n) => n.id === targetId);
+          }
+          return [];
+        },
+      };
+      return node;
+    };
+    const textOf = (node: MiniNode): string => {
+      const parts: string[] = [];
+      if (node.textContent) parts.push(node.textContent);
+      for (const child of node.children) {
+        parts.push(typeof child === "string" ? child : textOf(child));
+      }
+      return parts.join("");
+    };
+
+    const elements = new Map<string, MiniNode>();
+    const getEl = (id: string) => {
+      if (!elements.has(id)) {
+        elements.set(id, makeNode(id, id === "detail" || id === "modal" ? "dialog" : "div"));
+      }
+      return elements.get(id) as MiniNode;
+    };
+    const noticeEl = getEl("notice");
+    noticeEl.hidden = true;
+    const dismissBtn = makeNode("", "button");
+    dismissBtn.className = "dismiss";
+    noticeEl.append(dismissBtn);
+    const closedOpt = makeNode("", "option");
+    closedOpt.value = "closed";
+    getEl("state").append(closedOpt);
+
+    const RealDate = Date;
+    class FixedDate extends RealDate {
+      constructor(value?: string | number | Date) {
+        if (value === undefined) super(fetchedAt);
+        else super(value);
+      }
+      static override now() {
+        return fetchedAt;
+      }
+    }
+
+    const classificationSource = await Bun.file(
+      new URL("./ui/classification.js", import.meta.url),
+    ).text();
+    const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
+    const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
+    const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+
+    const run = new Function(
+      "data",
+      "document",
+      "window",
+      "location",
+      "history",
+      "fetch",
+      "FormData",
+      "Option",
+      "CSS",
+      "Date",
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      "createLoopPanel",
+      "createSelector",
+      "createProcessingDialog",
+      "createResolutionDialog",
+      "createConflictsDialog",
+      "createUnblockDialog",
+      "buildBatchMap",
+      [
+        classificationSource,
+        processingSource,
+        reasonsSource,
+        panelSource,
+        "return { pcStatusSection };",
+      ].join("\n"),
+    );
+
+    const env = run(
+      structuredClone(snapshot),
+      {
+        hidden: false,
+        activeElement: null,
+        getElementById: (id: string) => getEl(id),
+        createElement: (tag: string) => makeNode("", tag),
+        createElementNS: (_ns: string, tag: string) => makeNode("", tag),
+        addEventListener() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      { onhashchange: null, scrollTo() {}, addEventListener() {} },
+      { hash: "#releases", search: "", replace() {}, reload() {} },
+      { replaceState() {} },
+      async () => new Response("{}", { status: 200 }),
+      class {},
+      class {
+        constructor(
+          public text: string,
+          public value: string,
+        ) {}
+      },
+      { escape: (v: string) => v },
+      FixedDate,
+      () => 1,
+      () => {},
+      () => 1,
+      () => {},
+      () => ({ invalidate() {}, display() {}, sync: async () => {} }),
+      () => ({}),
+      () => ({ open() {} }),
+      () => ({ open() {} }),
+      () => ({ open() {} }),
+      () => ({ open() {} }),
+      () => ({}),
+    ) as { pcStatusSection: () => MiniNode[] };
+
+    const container = makeNode("pc-section", "section");
+    container.append(...env.pcStatusSection());
+    const allNodes = walk(container);
+
+    const queueSpan = allNodes.find(
+      (n) =>
+        n.tagName === "SPAN" &&
+        n.classList.contains("orange") &&
+        textOf(n).includes("2 PRs esperando (el más antiguo hace 8 min)"),
+    );
+    expect(queueSpan).toBeDefined();
+
+    const alertParagraph = allNodes.find(
+      (n) =>
+        n.tagName === "P" &&
+        n.classList.contains("orange") &&
+        textOf(n).includes(
+          "La espera del runner de PC supera los 8 min. Si persiste, revisá temperatura o memoria en la PC.",
+        ),
+    );
+    expect(alertParagraph).toBeDefined();
+  } finally {
+    proc.kill();
+    await proc.exited;
+  }
 });

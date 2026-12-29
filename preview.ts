@@ -8,6 +8,7 @@ import { Loops } from "./src/loops";
 import { GitHubLogin } from "./src/oauth";
 import { dashboardPage, errorPage, loginPage } from "./src/page";
 import { pcWait } from "./src/pc-ci";
+import { pcQueueKey } from "./src/pc-status";
 import { fullName, Queue, type Repo, targets } from "./src/queue";
 import { Releases } from "./src/releases";
 import { classifyReview } from "./src/review-model";
@@ -103,8 +104,14 @@ queue.db.run("INSERT OR REPLACE INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
   JSON.stringify({ run: 502, attempt: 1, checkIds: [902], direct: true }),
   now - minute,
 ]);
-panel.pcQueueSeen.set(`bookmark-save:315:${"c".repeat(40)}:${"b".repeat(40)}`, now - 8 * minute);
-panel.pcQueueSeen.set(`bookmark-save:316:${"d".repeat(40)}:${"b".repeat(40)}`, now - 4 * minute);
+panel.pcQueueSeen.set(
+  pcQueueKey("bookmark-save", 315, "c".repeat(40), "b".repeat(40), 501, 1),
+  now - 8 * minute,
+);
+panel.pcQueueSeen.set(
+  pcQueueKey("bookmark-save", 316, "d".repeat(40), "b".repeat(40), 502, 1),
+  now - 4 * minute,
+);
 panel.billingRoute.set({ repo: "bookmark-save", runId: 501, until: now + 45 * minute });
 panel.deploymentSource = () =>
   JSON.stringify({

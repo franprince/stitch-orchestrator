@@ -106,6 +106,19 @@ export class BillingRouteCache {
   }
 }
 
+export function pcQueueKey(
+  repo: string,
+  pr: number,
+  head: string,
+  base: string,
+  run: unknown,
+  attempt: unknown,
+): string {
+  const runPart = typeof run === "number" && Number.isSafeInteger(run) ? run : "";
+  const attemptPart = typeof attempt === "number" && Number.isSafeInteger(attempt) ? attempt : "";
+  return `${repo}:${pr}:${head}:${base}:${runPart}:${attemptPart}`;
+}
+
 export function pcQueueStatus(
   db: Database,
   firstSeen: Map<string, number>,
@@ -144,13 +157,7 @@ export function pcQueueStatus(
       continue;
     }
     if (!parsed || parsed.inactive) continue;
-    const run =
-      typeof parsed.run === "number" && Number.isSafeInteger(parsed.run) ? parsed.run : "";
-    const attempt =
-      typeof parsed.attempt === "number" && Number.isSafeInteger(parsed.attempt)
-        ? parsed.attempt
-        : "";
-    const key = `${row.repo}:${row.pr}:${row.head}:${row.base}:${run}:${attempt}`;
+    const key = pcQueueKey(row.repo, row.pr, row.head, row.base, parsed.run, parsed.attempt);
     liveKeys.add(key);
     const prev = firstSeen.get(key);
     const observed = Math.min(row.updated, now);
