@@ -205,3 +205,7 @@ When a pytest exception assertion checks a new literal message for a call, consi
 ## Independent task selection
 
 A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
+
+## Pending regression evidence on a completed task
+
+A wait verdict alone cannot prompt edits. If the worker has an independent regression requirement on an earlier revision and the current comparison still lacks new coverage, allow its first reminder after a 15-minute publication window on the same unambiguous completed task. Keep the existing approval, ownership, feedback, CI and delivery protections. A new commit requires fresh review.

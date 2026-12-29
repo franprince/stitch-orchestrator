@@ -649,6 +649,37 @@ export class LoopReview {
       (priorRegression && !regression?.checks.length)
     );
     if (revisit && disapproved) return hold("Corrección solicitada. Esperando otro commit.");
+    // A wait is not a finding. An independently recorded defect can still
+    // need its existing one-shot reminder on the new, verified revision.
+    if (
+      vote.verdict === "wait" &&
+      priorRegression &&
+      !priorRegression.reminded &&
+      priorRegression.head !== sha &&
+      oid.test(priorRegression.head) &&
+      regression?.checks.length === 0 &&
+      routine &&
+      group &&
+      !protectedPR &&
+      !admissionOnly &&
+      !recovery &&
+      !inactive &&
+      !requested &&
+      !blocked &&
+      !repairOnly &&
+      row.scope?.status === "ok" &&
+      (!feedback.verdict || feedback.verdict === "ok") &&
+      t.state === "COMPLETED" &&
+      t.updated > 0 &&
+      Date.now() - t.updated >= 15 * 60000 &&
+      soleBookmarkTask(board, t)
+    )
+      return repair(
+        "Sigue pendiente una prueba funcional nueva del objetivo original respecto del commit rechazado. Conservá los controles existentes y cubrí un caso concreto de la funcionalidad solicitada. " +
+          priorRegression.reason,
+        { ...priorRegression, reminded: true },
+        { path: priorRegression.path },
+      );
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
     if (
       admissionOnly?.checkSiblingRepair &&
