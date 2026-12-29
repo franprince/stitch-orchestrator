@@ -321,6 +321,16 @@ export class Loops {
     return { linked };
   }
 
+  timeoutRepair(batch: Batch, num: number, sha: string, base: string) {
+    const project = this.loopPRs(batch.repo);
+    const snapshot = this.boards.get(batch.repo);
+    return !!(
+      snapshot &&
+      project?.linked.has(num) &&
+      !project.wait &&
+      this.cycle?.timeoutRepair(snapshot.board, batch, num, sha, base)
+    );
+  }
   allowsReview(repo: string, num: number, sha: string, base: string) {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
@@ -1249,14 +1259,16 @@ export class Loops {
       }
       if (this.cycle && this.metrics && !this.retryAt() && !abort.signal.aborted) {
         const github = this.githubFreshness(Date.now());
-        const projects = inventory.projects.filter(
-          (p) => p.ready && this.canAutomate(p.repo) && github.fresh.has(p.repo),
-        );
         const last = this.db
           .query<{ repo: string }, []>("SELECT repo FROM loop_cursor WHERE id=2")
           .get();
-        if (last)
-          projects.push(...projects.splice(0, projects.findIndex((p) => p.repo === last.repo) + 1));
+        // Rotate before filtering so a pause doesn't reset the previous starting position.
+        const start = last ? inventory.projects.findIndex((p) => p.repo === last.repo) + 1 : 0;
+        const projects = inventory.projects
+          .slice(start)
+          .concat(inventory.projects.slice(0, start))
+          .filter((p) => p.ready && this.canAutomate(p.repo) && github.fresh.has(p.repo));
+        let started = false;
         let reviews = 0;
         let subscriptions = 0;
         const repos = projects.map((p) => p.repo);
@@ -1286,6 +1298,12 @@ export class Loops {
             );
           };
           if (!current()) return;
+          // Persist the first eligible project before any async work. A late direct
+          // claim must not reset rotation after the subscription budget fills.
+          if (!started) {
+            this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
+            started = true;
+          }
           try {
             const claimReview = (subscription: boolean) => {
               if (subscription) {
@@ -1295,7 +1313,6 @@ export class Loops {
                 if (reviews >= 3) return false;
                 reviews++;
               }
-              this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
               return true;
             };
             await this.cycle!.advance({

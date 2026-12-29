@@ -69,6 +69,7 @@ const syncing = "Esperando la sincronización con Stitch.";
 const credits = "Cupo de modelos agotado.";
 const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
 const GOAL_CONCURRENCY = 4;
+const admissionLifetime = 15 * 60_000;
 const noWork = (b: Board, id: string) =>
   !(b.activeInsights ?? []).some((i) => !i.goals.length || i.goals.includes(id)) &&
   !b.solutions.some((s) => s.goals.includes(id)) &&
@@ -94,7 +95,29 @@ export class LoopCycle {
   recheck(repo: string, num: number, sha: string) {
     this.requested.set(repo + "/" + num, sha);
   }
-  private holds = new Map<string, { sha: string; reason: string; progress?: boolean }>();
+  private holds = new Map<
+    string,
+    {
+      sha: string;
+      reason: string;
+      progress?: boolean;
+      repair?: { batch: string; session: string; base: string; task: string; at: number };
+    }
+  >();
+  timeoutRepair(board: Board, batch: Batch, num: number, sha: string, base: string) {
+    const tasks = board.tasks.filter((t) => t.pr === num);
+    if (tasks.length !== 1 || tasks[0].ambiguousPR || tasks[0].state !== "COMPLETED") return false;
+    const hold = this.holds.get(batch.repo + "/" + tasks[0].id);
+    return (
+      !!hold?.repair &&
+      hold.sha === sha &&
+      hold.repair.batch === batch.id &&
+      hold.repair.session === batch.session &&
+      hold.repair.base === base &&
+      Date.now() - hold.repair.at < admissionLifetime &&
+      hold.repair.task === this.association(board, tasks[0])
+    );
+  }
   private approvals;
   held(repo: string, id: string, sha: string) {
     const entry = this.holds.get(repo + "/" + id);
@@ -165,7 +188,8 @@ export class LoopCycle {
   admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
     const key = repo + "/" + num + "/" + sha;
     const value = this.getApproved(key);
-    if (!value || Date.now() - value.at >= 900000 || (base && base !== value.base)) return false;
+    if (!value || Date.now() - value.at >= admissionLifetime || (base && base !== value.base))
+      return false;
     const matches = board.tasks.filter((t) => t.pr === num);
     return (
       matches.length === 1 &&
@@ -752,13 +776,19 @@ export class LoopCycle {
           }
         }
         if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
+        // A new inspection invalidates the preceding split decision even if it fails.
+        const previous = this.holds.get(repo + "/" + t.id);
+        if (previous) delete previous.repair;
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
         const result = await this.review.inspect(
           repo,
           board,
           t,
           row,
-          batch?.reviewVerdict === "blocked",
+          // A queued source needs admission before its independent retry.
+          // Carrying the original batch veto into that review makes approval
+          // impossible. Live findings and the admission-only guard still apply.
+          !queuedRecovery && batch?.reviewVerdict === "blocked",
           eligible,
           verified,
           {
@@ -771,9 +801,11 @@ export class LoopCycle {
             group,
             admissionOnly: retry
               ? { base: retry.timeoutRetry ? undefined : retry.base_sha }
-              : queuedRecovery || stranded || expired
-                ? {}
-                : undefined,
+              : expired
+                ? { checkSiblingRepair: expired.items.length > 1 }
+                : queuedRecovery || stranded
+                  ? {}
+                  : undefined,
             signal,
           },
         );
@@ -795,6 +827,16 @@ export class LoopCycle {
             sha: row.sha,
             reason: result.note,
             progress: result.progress,
+            ...(expired?.session &&
+              result.repairBase && {
+                repair: {
+                  batch: expired.id,
+                  session: expired.session,
+                  base: result.repairBase,
+                  task: this.association(board, t),
+                  at: Date.now(),
+                },
+              }),
           });
         if (result.action === "handoff" && row && result.base) {
           if (
