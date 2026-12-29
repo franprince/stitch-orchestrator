@@ -109,19 +109,26 @@ export class BillingRouteCache {
 export function pcQueueStatus(
   db: Database,
   firstSeen: Map<string, number>,
+  repos: readonly string[],
   now = Date.now(),
 ): PCQueueSnapshot {
+  const allowed = [...new Set(repos)];
+  if (!allowed.length) {
+    firstSeen.clear();
+    return { count: 0, oldestSince: null, items: [] };
+  }
   const cutoff = now - activeLoopPCWindowMs;
+  const placeholders = allowed.map(() => "?").join(",");
   let rows: { repo: string; pr: number; head: string; base: string; pc: string; updated: number }[];
   try {
     rows = db
       .query<
         { repo: string; pr: number; head: string; base: string; pc: string; updated: number },
-        [number]
+        (string | number)[]
       >(
-        "SELECT repo,pr,head,base,pc,updated FROM loop_pc WHERE pc IS NOT NULL AND updated>? ORDER BY updated ASC",
+        `SELECT repo,pr,head,base,pc,updated FROM loop_pc WHERE pc IS NOT NULL AND updated>? AND repo IN (${placeholders}) ORDER BY updated ASC`,
       )
-      .all(cutoff);
+      .all(cutoff, ...allowed);
   } catch {
     firstSeen.clear();
     return { count: 0, oldestSince: null, items: [] };
@@ -177,51 +184,52 @@ type StoredGroupState = {
   since?: number;
 };
 
-export function bookmarkGroupStatus(db: Database): BookmarkGroupSnapshot | null {
-  let rows: { data: string }[];
+export function bookmarkGroupStatus(db: Database, workspace: string): BookmarkGroupSnapshot | null {
+  if (!workspace) return null;
+  let row: { data: string } | null;
   try {
-    rows = db.query<{ data: string }, []>("SELECT data FROM bookmark_groups").all();
+    row = db
+      .query<{ data: string }, [string]>("SELECT data FROM bookmark_groups WHERE workspace=?")
+      .get(workspace);
   } catch {
     return null;
   }
-  for (const row of rows) {
-    let state: StoredGroupState;
-    try {
-      state = JSON.parse(row.data);
-    } catch {
-      continue;
-    }
-    const result: BookmarkGroupSnapshot = {};
-    if (state.active?.members?.length && typeof state.active.created === "number") {
-      result.active = {
-        members: state.active.members.map((m) => m.pr),
-        created: state.active.created,
-        ...(typeof state.active.pr === "number" ? { pr: state.active.pr } : {}),
-        ...(typeof state.active.lastPCWait === "number"
-          ? { lastPCWait: state.active.lastPCWait }
-          : {}),
-      };
-    }
-    if (
-      state.waiting?.member &&
-      typeof state.waiting.member.pr === "number" &&
-      typeof state.waiting.since === "number"
-    ) {
-      result.waiting = {
-        pr: state.waiting.member.pr,
-        since: state.waiting.since,
-        until: state.waiting.since + collectMs,
-      };
-    }
-    if (state.separate?.length) {
-      result.separate = {
-        members: state.separate.map((m) => m.pr),
-        ...(typeof state.since === "number"
-          ? { since: state.since, until: state.since + separateMs }
-          : {}),
-      };
-    }
-    if (result.active || result.waiting || result.separate) return result;
+  if (!row) return null;
+  let state: StoredGroupState;
+  try {
+    state = JSON.parse(row.data);
+  } catch {
+    return null;
   }
-  return null;
+  const result: BookmarkGroupSnapshot = {};
+  if (state.active?.members?.length && typeof state.active.created === "number") {
+    result.active = {
+      members: state.active.members.map((m) => m.pr),
+      created: state.active.created,
+      ...(typeof state.active.pr === "number" ? { pr: state.active.pr } : {}),
+      ...(typeof state.active.lastPCWait === "number"
+        ? { lastPCWait: state.active.lastPCWait }
+        : {}),
+    };
+  }
+  if (
+    state.waiting?.member &&
+    typeof state.waiting.member.pr === "number" &&
+    typeof state.waiting.since === "number"
+  ) {
+    result.waiting = {
+      pr: state.waiting.member.pr,
+      since: state.waiting.since,
+      until: state.waiting.since + collectMs,
+    };
+  }
+  if (state.separate?.length) {
+    result.separate = {
+      members: state.separate.map((m) => m.pr),
+      ...(typeof state.since === "number"
+        ? { since: state.since, until: state.since + separateMs }
+        : {}),
+    };
+  }
+  return result.active || result.waiting || result.separate ? result : null;
 }

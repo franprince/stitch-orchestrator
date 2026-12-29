@@ -1046,17 +1046,23 @@ export class Dashboard {
       now,
     });
   }
+  private bookmarkGroupWorkspace(): string {
+    if (!this.scopes.includes(billingRepo)) return "";
+    return this.loopApps?.workspaceFor(billingRepo) || this.loops?.workspaceFor(billingRepo) || "";
+  }
   private pcStatusSnapshot(now = Date.now()): PCStatusSnapshot {
-    const billing = this.billingRoute.hasActive(now)
-      ? this.billingRoute.snapshot(
-          this.worker.controls.read().projects?.[billingRepo]?.ci ?? "auto",
-          now,
-        )
-      : null;
+    const scopes = this.scopes;
+    const billing =
+      scopes.includes(billingRepo) && this.billingRoute.hasActive(now)
+        ? this.billingRoute.snapshot(
+            this.worker.controls.read().projects?.[billingRepo]?.ci ?? "auto",
+            now,
+          )
+        : null;
     return {
       billing,
-      queue: pcQueueStatus(this.worker.q.db, this.pcQueueSeen, now),
-      bookmarkGroup: bookmarkGroupStatus(this.worker.q.db),
+      queue: pcQueueStatus(this.worker.q.db, this.pcQueueSeen, scopes, now),
+      bookmarkGroup: bookmarkGroupStatus(this.worker.q.db, this.bookmarkGroupWorkspace()),
     };
   }
   private snapshotState() {

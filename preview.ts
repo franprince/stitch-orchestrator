@@ -73,7 +73,7 @@ queue.db.run(
   "CREATE TABLE IF NOT EXISTS bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)",
 );
 queue.db.run("INSERT OR REPLACE INTO bookmark_groups VALUES(?,?)", [
-  "ws-bookmark-save",
+  "bookmark-save",
   JSON.stringify({
     waiting: {
       member: { pr: 318, sha: "a".repeat(40) },
