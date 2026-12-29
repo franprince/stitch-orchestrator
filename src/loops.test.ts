@@ -23,6 +23,7 @@ import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
+import { pcReviewBlocked } from "./repo-turns";
 import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
 
@@ -5561,4 +5562,20 @@ test("retryCooldownKey and routineDelay preserve results on populated and re-ini
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("PC offers wait across restarts for every inherited Stitch task in their repo", async () => {
+  const { loops, db, source, restart } = example();
+  source.tasks = [task("a"), task("b")];
+  await loops[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeTrue();
+  expect(pcReviewBlocked(db, "other", 172)).toBeFalse();
+  const next = restart();
+  expect(next.occupied(repo)).toBeTrue();
+  source.tasks[0].state = "COMPLETED";
+  await next[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeTrue();
+  source.tasks[1].state = "COMPLETED";
+  await next[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeFalse();
 });

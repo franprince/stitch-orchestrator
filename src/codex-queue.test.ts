@@ -130,6 +130,10 @@ test("Codex rechecks imported apps before handing off a queued review", async ()
   ]);
   expect(await claimCodex(db, env, () => api)).toBeNull();
   db.run("UPDATE batches SET data=json_set(data,'$.state','done') WHERE id='active'");
+  db.run("CREATE TABLE loop_busy(repo TEXT PRIMARY KEY)");
+  db.run("INSERT INTO loop_busy VALUES(?)", [repo]);
+  expect(await claimCodex(db, env, () => api)).toBeNull();
+  db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
   const job = await claimCodex(db, env, () => api);
   expect(job).not.toBeNull();
   expect(job?.id).toBe("a".repeat(64));
@@ -278,8 +282,8 @@ test("claimCodex caches branches/develop per repo for initial filtering, skips i
     `pulls/${validPr}`,
     "branches/develop",
   ]);
-  // 4 snapshot queries + 6 controls.guard() pause checks + 4 fresh take() readiness queries + 4 ownership table probes = 18.
-  expect(readinessQueries).toBe(18);
+  // 4 snapshot queries + 6 controls.guard() pause checks + 4 fresh take() readiness queries + 6 ownership table probes = 20.
+  expect(readinessQueries).toBe(20);
 });
 
 test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {

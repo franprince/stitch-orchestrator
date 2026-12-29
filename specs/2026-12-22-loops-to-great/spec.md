@@ -177,6 +177,10 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 - For an automatic queued recovery, evaluate the exact source on current develop. A historical blocked verdict on the originating batch must not itself veto this admission. Recheck task, SHA, reservation, feedback and all current gates. Only relay a checked repair on the original branch. No direct merge or closure during admission. The worker owns replacement, independent review and CI.
 - Distinguish known Loop waits from eligible PRs without a recorded wait in the dashboard, including mixed queues.
 
+## Review of withdrawn test edits
+
+When the original finding concerned a modified test file and a later proposal withdraws that edit, the reviewer needs to distinguish the withdrawal from a fix to application behavior. Require the exact, screened rejected comparison and a complete current proposal with real new regression candidates. Withdrawal alone supplies no coverage or approval. Preserve all existing gates and require a functional check of the original objective. Do not require a test that enforces an unrelated timeout change.
+
 ## Read-only inspection and base-branch advice
 
 50. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links. Keep the API advice verdict backward-compatible by emitting only pre-existing verdicts (`suggest`, `review`, `reject`, `stale`), returning `suggest` with the read-only base-branch reason when no conflict or high risk applies, and derive the neutral `Solo lectura` display, ordering, search label, and filter in `src/ui/loops.js` from `project.readOnly`.

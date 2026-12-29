@@ -100,6 +100,8 @@ const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) =>
   /^\d+$/.test(raw) && /^([1-9]|1[0-9]|20)$/.test(raw.replace(/^0+(?=\d)/, ""));
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
+const occupiesTurn = (t: LoopTask) =>
+  !terminal.has(t.state) && !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state);
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -121,9 +123,9 @@ export class Loops {
   occupied(repo: string) {
     const tasks = this.boards.get(repo)?.board.tasks ?? [];
     return (
-      tasks.some(
-        (t) => !terminal.has(t.state) && !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state),
-      ) ||
+      tasks.some(occupiesTurn) ||
+      (!this.boards.get(repo)?.at &&
+        !!this.db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo)) ||
       this.activeOrdersStmt
         .all()
         .some(
@@ -200,6 +202,7 @@ export class Loops {
       CREATE TABLE IF NOT EXISTS loop_backoff(id INTEGER PRIMARY KEY,until INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_cursor(id INTEGER PRIMARY KEY,repo TEXT NOT NULL);
       UPDATE loop_settings SET data=json_remove(data,'$.manualRepos') WHERE json_type(data,'$.manualRepos') IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS loop_busy(repo TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS loop_archive (key TEXT PRIMARY KEY, archived INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_orders (
         repo TEXT NOT NULL, workspace TEXT NOT NULL, assessment TEXT NOT NULL,
@@ -1116,6 +1119,7 @@ export class Loops {
   forgetRepo(repo: string) {
     this.repoGeneration.set(repo, (this.repoGeneration.get(repo) ?? 0) + 1);
     this.boards.delete(repo);
+    this.db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
     this.dismissalErrors.delete(repo);
     this.decisions?.clearDismissalRetries(repo);
     this.db.run("UPDATE loop_orders SET state='CANCELLED' WHERE repo=? AND state='PENDING'", [
@@ -1147,6 +1151,11 @@ export class Loops {
         solutionKeys.add(s.key);
       }
       this.db.transaction(() => {
+        // The PC claims offers from another process. Keep the last successful
+        // observation through restarts and failed polls.
+        if (board.tasks.some(occupiesTurn))
+          this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+        else this.db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
         for (const order of this.unseenOrders(repo, board.workspace)) {
           const found = tasksByAssessment.get(order.item.id);
           if (found) {
@@ -1408,6 +1417,7 @@ export class Loops {
     try {
       const task = await this.api.start(repo, board, item);
       board.tasks.unshift(task);
+      if (occupiesTurn(task)) this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
       const active = busy(task);
       this.move(order, active ? "ACCEPTED" : "SEEN");
       return active;
