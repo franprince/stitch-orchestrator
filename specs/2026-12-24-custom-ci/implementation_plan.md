@@ -24,3 +24,9 @@ the relevant guest's evidence and use the worker's expiring Loop queue for a
 bounded inspection window. Validate the exact run, attempt and job in the agent.
 Reserve once before POST, survive ambiguous replies, and verify the second attempt
 and the first attempt's evidence before acknowledging a successful replacement.
+
+## Per-job timings
+
+Emit monotonic phase markers in the service journal. Join supervisor transitions by service invocation offline. Fetch step timestamps only from the operator CLI. Test incomplete records, duplicate transitions, runner identity and failure paths.
+
+Render one report locally and behind the dashboard session. A separate user timer reads the journal and caches Actions metadata. Transfer bounded JSON over existing SSH only after worker rollout. Verify escaping, idle and stale states, and live capture.

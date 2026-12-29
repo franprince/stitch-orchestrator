@@ -11,3 +11,4 @@
 8. Check the interrupted job inventory against the runner-loss and named timeout annotations. Preserve the single retry and require fresh job results.
 9. Scope scheduling to the production request. Exercise pause, recovery, thermal deferral, competing work and lost completion acknowledgements. Preserve the production receipt, workflow identity checks and normal worker completion transaction.
 10. Read an operator permit for one merge and run from the persistent worker volume. Pass it through the existing eligible production request. Require a matching exclusive PC receipt and original failure evidence before dispatching or accepting the rerun. Check the exact attempt again at completion. Test pause, replay, skipped checks, mixed results and invalid permits.
+11. Separate scheduling of unfinished parallel store jobs from acceptance of results. Exercise a queued sibling, a concurrent runner, a paused request, unsafe smoke, stale attempts and a terminal failed run.

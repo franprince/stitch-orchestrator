@@ -250,6 +250,49 @@ class Production(unittest.TestCase):
         self.finish.assert_called_once_with(self.q, run["head_sha"], 3)
         self.post.assert_called_once()
 
+    def test_verify_failure_allows_only_unfinished_store_jobs_on_the_reserved_recheck(self):
+        run, first, poll = self.failed_verification()
+        self.assertEqual(poll(), "submitted")
+        run.update(run_attempt=2, status="queued", conclusion=None)
+        rows = {name: dict(job, run_attempt=2) for name, job in first.items()}
+        smoke = rows.pop(p.SMOKE_JOB)
+        integration = rows["Integration tests"]
+        queued = dict(status="queued", conclusion=None, runner_id=0, runner_name="", steps=[])
+        data = dict(total_count=4, jobs=list(rows.values()))
+        self.data["/actions/runs/3/attempts/2/jobs?per_page=100"] = data
+
+        with patch.dict(integration, queued):
+            with self.assertRaises(ValueError):
+                poll(lambda: None)
+            for job, change in (
+                (rows["Verify"], dict(run_attempt=1)),
+                (integration, dict(labels=["wrong"])),
+                (rows["Verify"], dict(runner_id=0)),
+                (self.q, dict(recheckRun=None)),
+            ):
+                with self.subTest(change=change), patch.dict(job, change), self.assertRaises(ValueError):
+                    poll()
+            with patch.dict(integration, status="in_progress"):
+                self.assertEqual(poll(), "waiting")
+            data["jobs"].append(smoke)
+            data["total_count"] = 5
+            with patch.dict(smoke, queued), self.assertRaises(ValueError):
+                poll()
+            data["jobs"].pop()
+            data["total_count"] = 4
+            self.vm.assert_not_called()
+            self.assertEqual(poll(), "vm")
+        self.assertEqual(poll(), "waiting")
+        data["jobs"].append(smoke)
+        data["total_count"] = 5
+        self.assertEqual(poll(), "waiting")
+        run.update(status="completed", conclusion="failure")
+        with self.assertRaises(ValueError):
+            poll()
+        self.vm.assert_called_once_with(p.REPO, "stitch-pc-3")
+        self.post.assert_called_once_with("/actions/runs/3/rerun", None)
+        self.finish.assert_not_called()
+
     def test_recheck_requires_specific_failure_authority_and_last_minute_identity(self):
         run, first, poll = self.failed_verification()
         verify = first["Verify"]

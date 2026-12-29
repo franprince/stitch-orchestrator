@@ -9,7 +9,7 @@ import { GitHubError } from "./github";
 import { GitHubLogin } from "./oauth";
 import { inspectWorkflow } from "./onboard";
 import { approvedBatch, batchBranch, pcTarget, pcWait, unstarted } from "./pc-ci";
-import { requests, snapshot } from "./pc-queue";
+import { requests, runnerRouting, snapshot } from "./pc-queue";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { type Batch, Worker } from "./worker";
@@ -18,6 +18,40 @@ const repo = "asaichi-coffee";
 const dest = { full_name: "franprince/asaichi-coffee", private: true };
 const base = "a".repeat(40),
   head = "b".repeat(40);
+test("runner routing requires an active registered project and explicit PC selection", () => {
+  const q = new Queue();
+  const { db } = q;
+  const { controls } = new Worker(q);
+  const name = "bookmark-save";
+  const active = { billingRouting: ["franprince/" + name], pcOnly: [] };
+  const inactive = { billingRouting: [], pcOnly: [] };
+  const scopes = [repo, name];
+  const save = (ci: string) =>
+    controls.changeProject(
+      new URLSearchParams({
+        action: "project",
+        revision: String(controls.read().revision),
+        repo: name,
+        ci,
+      }),
+      scopes,
+      [],
+      () => false,
+    );
+  expect(runnerRouting(db, scopes)).toEqual(active);
+  expect(save("pc")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual({ ...active, pcOnly: active.billingRouting });
+  expect(runnerRouting(db, [repo])).toEqual(inactive);
+  controls.change(new URLSearchParams("action=stop&scope=bookmark-save&revision=1"), scopes);
+  expect(runnerRouting(db, scopes)).toEqual(inactive);
+  controls.change(new URLSearchParams("action=start&scope=bookmark-save&revision=2"), scopes);
+  expect(runnerRouting(db, scopes)).toEqual({ ...active, pcOnly: active.billingRouting });
+  expect(save("github")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual(inactive);
+  expect(save("auto")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual(active);
+});
+
 function make(manual = false) {
   const q = new Queue();
   const b: Batch = {

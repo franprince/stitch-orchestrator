@@ -397,16 +397,37 @@ def decide(q, get):
         return target
 
 
+def timing(name, phase, **fields):
+    try:
+        print("Stitch timing", json.dumps(dict(runner=name, phase=phase, at=time.monotonic(),
+                                               wall=time.time(), **fields)), flush=True)
+    except OSError:
+        pass  # Reporting must never change runner cleanup or retry behavior.
+
+
 def run_vm(repo, target):
     monitored = os.environ.get("STITCH_MONITORED") == "1"
     if monitored:
         import thermal
         thermal.capacity()  # Defer before registering a JIT runner.
     name = "stitch-" + secrets.token_hex(8)
+    timing(name, "jit", repo=repo, target=target, monitored=monitored)
+    try:
+        dispatch_vm(repo, target, monitored, name)
+    except Exception as exc:
+        timing(name, "end", host=type(exc).__name__)
+        raise
+    timing(name, "end", host="returned")
+
+
+def dispatch_vm(repo, target, monitored, name):
+    if monitored:
+        import thermal
     response = api(repo, "/actions/runners/generate-jitconfig", {
         "name": name, "runner_group_id": 1, "labels": [target], "work_folder": "_work",
     }, "POST")
     runner_id = response["runner"]["id"]
+    timing(name, "prepare", runner_id=runner_id)
     try:
         with tempfile.NamedTemporaryFile(dir=os.environ.get("XDG_RUNTIME_DIR")) as disk:
             config = response["encoded_jit_config"].encode("ascii")
@@ -421,14 +442,17 @@ def run_vm(repo, target):
             if monitored and repo in MANAGED and re.fullmatch(r"stitch-(?:direct|pc)-[0-9]+", target):
                 trace = thermal.trace_offset()
             # No host mounts, host sockets, SSH agent, gh token or forwarded ports.
+            timing(name, "vm", cores=cores if monitored else 4, mib=mib if monitored else 6144)
             subprocess.run([str(HOME / "vm.sh"), "-drive",
                             "file=base.qcow2,if=virtio,format=qcow2,snapshot=on",
                             "-drive", "file=" + disk.name + ",format=raw,if=virtio,readonly=on",
                             "-serial", "null"], check=True, cwd=HOME,
                            env=env, timeout=3900)
+            timing(name, "exit")
             if trace is not None:
                 thermal_retry.record(HOME, repo, target, runner_id, name, thermal.stops_since(trace))
     finally:
+        timing(name, "cleanup")
         # JIT runners normally disappear on completion. Clean up an unused registration.
         runners = api(repo, "/actions/runners?per_page=100")["runners"]
         if any(r["id"] == runner_id and r["name"] == name and not r["busy"] for r in runners):

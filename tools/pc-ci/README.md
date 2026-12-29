@@ -8,9 +8,19 @@ En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir 
 
 ## Ruta directa de Bookmark Save
 
+Si Stitch vuelve a poner en curso la tarea al recibir una confirmación de CI, el worker conserva su turno individual hasta 15 minutos desde el envío confirmado. La reserva caduca si cambia el commit y no extiende la vigencia del resultado de la PC. La tarea debe completarse y superar las verificaciones actuales antes de integrar.
+
+Cuando el worker identifica una regla de ESLint que un recordatorio anterior omitió, vuelve a pedir una revisión con esa evidencia. La regla solo permite revisar el cambio. El agente sigue verificando el PR, el commit, la base y la ejecución completa del job.
+
 En Bookmark Save, Actions puede mostrar la ejecución como `pending` aunque el job `Stitch verify` esté en `queued`. Para la primera ejecución directa, el worker y la PC comprueban que sea el único job, que no tenga runner asignado y que coincidan la etiqueta, el PR, la base y el commit. Esto permite gestionar la espera. La integración sigue requiriendo pruebas exitosas.
 
-El timer de usuario `stitch-billing.timer` consulta al worker y a GitHub cada minuto. Ante un rechazo de facturación verificado en el último PR de Stitch del proyecto privado, registra el run y su vencimiento en la variable de Actions `STITCH_PC_BILLING`. La hora se calcula desde el inicio del intento alojado. El timer borra la variable al vencer el plazo de una hora, al pausar el proyecto o al elegir **Solo GitHub**. Requiere la PC conectada, acceso SSH al worker y permisos locales de escritura de variables del repositorio. Un reinicio conserva la hora original.
+Si en Bookmark Save falla únicamente el paso `Install media test dependencies`, el worker distingue la instalación fallida de un fallo en las pruebas del proyecto. Ambos bloquean la integración. El worker separa los lotes afectados y puede pedir a la tarea original que vuelva a verificar el cambio. La PC sigue exigiendo un resultado exitoso de `Run project checks`.
+
+En **Configuración → Proyectos → Bookmark Save → CI de pull requests**, elegí **Siempre PC** para que los nuevos checks de ramas internas `stitch/` usen la PC sin esperar un rechazo de facturación. El timer escribe `pc:manual` en `STITCH_PC_BILLING` después de verificar el repositorio privado y la plantilla de `develop`. La preferencia se guarda por proyecto. El marcador no vence y tampoco concede una aprobación. Si la PC no está disponible, los jobs esperan. Los cambios requieren sincronización con GitHub y no redirigen jobs existentes.
+
+**Solo GitHub** quita la ruta directa y el respaldo de PRs. Una pausa retira la ruta hasta que se reanude el proyecto. Al volver a **Automático**, el timer quita el marcador manual y retoma la detección habitual. Antes de volver a una versión anterior, seleccioná Automático y verificá que `pc:manual` haya desaparecido. Actualizá `billing.py` entre ejecuciones del timer junto con el worker y el panel. La plantilla y el agente actuales ya reconocen el prefijo `pc:`.
+
+En Automático, el timer de usuario `stitch-billing.timer` consulta al worker y a GitHub cada minuto. Ante un rechazo de facturación verificado en el último PR de Stitch del proyecto privado, registra el run y su vencimiento en la variable de Actions `STITCH_PC_BILLING`. La hora se calcula desde el inicio del intento alojado. El timer borra la variable al vencer el plazo de una hora, al pausar el proyecto o al elegir **Solo GitHub**. Requiere la PC conectada, acceso SSH al worker y permisos locales de escritura de variables del repositorio. Un reinicio conserva la hora original.
 
 Si Stitch actualiza con `develop` el PR de Bookmark Save que tiene el turno individual, reserva ese turno hasta 15 minutos desde el pedido confirmado para revisar el nuevo commit. Si vence el plazo o cambia otra vez el commit, sigue con la cola. La aprobación y el CI del commit anterior no se trasladan. Los lotes independientes que deban separarse se agregan al final de la cola individual.
 
@@ -98,7 +108,7 @@ Durante una pausa, la solicitud deja de aparecer en la cola de la PC. Al volver 
 
 **Repetición completa autorizada.** Si en el primer intento de la PC solo falló `Run bun run verify`, los otros tres jobs de la tienda pasaron y el smoke quedó sin ejecutar, el operador puede autorizar una sola repetición. Tras confirmar el merge de producción, la ejecución de la PC y el motivo del fallo, guardá el ID decimal de esa ejecución en `$DATA_DIR/production-recheck-<SHA completo del merge>.txt` en el volumen del worker. Usá un archivo regular del usuario del worker con permisos `0600`. La aprobación corresponde solo a ese merge y a esa ejecución. Quitar el archivo revoca la aprobación. Una pausa sigue impidiendo nuevos despachos y la confirmación.
 
-La PC reclama `production/recheck-<ID>` antes del envío automático. Si se pierde la respuesta, conserva esa reserva y espera evidencia en GitHub. No borres la reserva ni repitas el envío. El worker comprueba el primer fallo y exige que los cinco jobs y todos sus pasos obligatorios pasen en el segundo intento. Un segundo fallo deja la release bloqueada, sin otro reintento. Esta acción no modifica ningún PR ni vuelve a desplegar la tienda.
+La PC reclama `production/recheck-<ID>` antes del envío automático. Si se pierde la respuesta, conserva esa reserva y espera evidencia en GitHub. No borres la reserva ni repitas el envío. El worker comprueba el primer fallo y exige que los cinco jobs y todos sus pasos obligatorios pasen en el segundo intento. Si Verify vuelve a fallar, la PC permite que terminen los jobs independientes de la tienda ya en cola. El smoke depende de los cuatro resultados exitosos. Un segundo fallo deja la release bloqueada, sin otro reintento. Esta acción no modifica ningún PR ni vuelve a desplegar la tienda.
 
 Para actualizar, desplegá el worker y, entre jobs, instalá `production.py` junto a `agent.py` y reiniciá `stitch-ci.service`. Para desactivar esta ruta restaurá el agente anterior entre jobs. Si cambian los workflows, revisá los pasos y permisos antes de actualizar `SOURCES` en `production.py` y la huella de `approvedWorkflow` en `src/production-pc.ts`. Compará el archivo generado con ambos originales y comprobá los cinco checkouts, la base y las condiciones del runner.
 
@@ -117,7 +127,7 @@ curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-am
 curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
 "$scripts/prepare.sh"
 "$scripts/smoke.sh"
-install -m 600 "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
+install -m 600 "$scripts/timings.py" "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
 install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
 install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
 printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env
@@ -171,3 +181,33 @@ Antes de solicitar el reintento, exige un minuto seguido por debajo de 76 °C y 
 - Si hay una interrupción al poner la etiqueta, consultá el historial del PR y el archivo `dispatched/ID-INTENTO`. Se reserva antes del POST. No vuelvas a pedir el intento si GitHub ya registró la solicitud. Un job en cola en GitHub puede expirar si la PC se desconecta tras solicitarlo.
 - Para desactivar el servicio, esperá a que termine el job y ejecutá `systemctl --user disable --now stitch-ci.service`. GitHub sigue siendo el primer destino. Para actualizar el runner, reconstruí la imagen en otro directorio y reemplazá el disco base con el servicio detenido.
 - Ejecutá `bun --no-env-file test src/pc-ci.test.ts src/original-pr.test.ts` y, con un entorno virtual temporal donde instalaste `tools/pc-ci/requirements.txt` (`python3 -m venv "$VENV" && "$VENV/bin/python" -m pip install -r tools/pc-ci/requirements.txt`), corré `PATH="$VENV/bin:$PATH" bun run test:pc-ci` (o `"$VENV/bin/python" -B -m unittest discover -s tools/pc-ci`) para probar sin conexión ni cambios externos.
+
+## Tiempos por job
+
+Instalá juntos `agent.py` y `timings.py` entre jobs y reiniciá el servicio. Desde ese momento, el agente registra eventos en el journal local sin guardar la configuración JIT. Para ver las últimas 24 horas o consultar los pasos de GitHub desde una fecha, ejecutá en la PC
+
+```sh
+python3 ~/.local/share/stitch-ci/timings.py
+python3 ~/.local/share/stitch-ci/timings.py --since today --actions | jq .
+```
+
+Cada línea JSON identifica un runner. `total_s` va desde el registro JIT hasta la limpieza. Incluye `jit_s`, `prepare_s`, `vm_s`, `post_vm_s` y `cleanup_s`. El estado del host no garantiza que el job haya pasado. Si faltan eventos puede aparecer `incomplete`. Ampliá el período para incluir el inicio.
+
+Con `--actions`, gh consulta cada ejecución una vez por informe y verifica el nombre y el ID del runner. `queue_s` mide desde la creación del job hasta su inicio, incluida la espera de recursos y el arranque. `vm_to_job_s` estima desde el lanzamiento de QEMU hasta el inicio según GitHub. Ambos se superponen. `job_s` y `steps` muestran ejecución y pasos. Si GitHub no devuelve una coincidencia única, se conserva el registro local.
+
+Con el monitor activo, `vm_overlap_s` y `overlap_s` estiman segundos en modo limitado (`throttled`, con ráfagas de CPU) y suspendido (`paused`, también por memoria o telemetría). Incluyen recuperación. Ya forman parte del tiempo transcurrido y no miden ahorro potencial. Se usan transiciones del journal y marcas de GitHub con resolución de segundos. Eventos perdidos o relojes desfasados reducen la precisión.
+
+## Logs de CI
+
+El temporizador independiente actualiza un panel privado en `~/.local/share/stitch-ci/ci.html` cada 30 segundos. Abrilo en un navegador local. El panel muestra los últimos 30 runners y 150 eventos de las últimas 24 horas, con hasta 80 pasos por job. GitHub conserva la salida de consola completa. El panel enlaza al job y solo copia metadatos de pasos y eventos reconocidos. El caché de jobs finalizados evita repetir consultas. La captura de tiempos comienza al actualizar el agente.
+
+Desde la raíz del repositorio, después de instalar el agente y con Bun en `~/.bun/bin/bun`, ejecutá
+
+```sh
+install -m 600 tools/pc-ci/ci_logs.py tools/pc-ci/timings.py src/ci-log.ts ~/.local/share/stitch-ci/
+install -m 600 tools/pc-ci/stitch-ci-logs.service tools/pc-ci/stitch-ci-logs.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-ci-logs.timer
+```
+
+Para verlo en **Resumen → Logs de CI**, desplegá primero el worker con `/dashboard/ci` y después la UI. Verificá que sin sesión devuelva 401. Recién entonces agregá `STITCH_SEND_CI_LOGS=1` a `host.env`. Cada actualización envía por el SSH configurado un informe JSON de hasta 500 KB al worker que lo reemplaza en el volumen privado. No se envían credenciales, consola ni líneas arbitrarias del journal. La vista marca datos desactualizados tras dos minutos. Quitá la variable para detener los envíos o ejecutá `systemctl --user disable --now stitch-ci-logs.timer` para detener la captura del panel. El último informe permanece hasta su reemplazo o eliminación.

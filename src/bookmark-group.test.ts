@@ -30,6 +30,7 @@ function fixture() {
     merge: true,
     base,
     job: "queued",
+    step: "Run project checks",
     review: false,
     ready: true,
     badCommit: false,
@@ -158,7 +159,7 @@ function fixture() {
               run.conclusion && !config.refused
                 ? [
                     {
-                      name: "Run project checks",
+                      name: config.step,
                       conclusion: run.conclusion,
                       started_at: "2026-12-01T00:00:00Z",
                       completed_at: "2026-12-01T00:05:00Z",
@@ -239,6 +240,16 @@ test("stale members and failed jobs close only the owned integration, and a real
     expect(!!s.boot().solo(8, sha(8))).toBe(mode === "failure");
     expect(!!s.boot().solo(9, sha(9))).toBeFalse();
   }
+});
+test("a failed dependency installation releases the group without crediting tests", async () => {
+  const s = fixture();
+  await s.tick();
+  await s.tick();
+  s.config.step = "Install media test dependencies";
+  s.config.job = "failure";
+  await s.tick();
+  expect(s.calls.slice(4)).toEqual(["PATCH pulls/20"]);
+  expect(s.boot().solo(8, sha(8))).toBeTrue();
 });
 test("a mismatch in the merge parents, extra files, pauses and missing approval prevent publication", async () => {
   for (const mode of ["changed", "more", "ready", "live"] as const) {

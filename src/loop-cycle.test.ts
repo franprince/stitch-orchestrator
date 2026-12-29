@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { AstraScope } from "./astra-scope";
+import { BookmarkGroup } from "./bookmark-group";
 import { inspectSource } from "./candidate";
 import { claimCodex, completeCodex } from "./codex-queue";
 import { sensitivePatch } from "./eligibility";
@@ -1497,7 +1498,7 @@ test("a queued CI retry can regain exact admission on restart without repeating 
   expect(s.events).toHaveLength(1);
 });
 
-test("queued recovery renews only exact Loop admission on current develop without taking over writes", async () => {
+test("queued recovery requests one verified repair on the original task without taking over integration", async () => {
   for (const verdict of ["approve", "repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
     s.cycle.batches = [repo];
@@ -1513,14 +1514,19 @@ test("queued recovery renews only exact Loop admission on current develop withou
     await restarted.tick();
     expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
     expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
-    expect(s.messages).toEqual([]);
+    await s.boot().tick();
+    expect(s.messages).toHaveLength(verdict === "repair" ? 1 : 0);
+    if (verdict === "repair") {
+      expect(s.messages[0]).toContain("misma rama");
+      expect(s.messages[0]).toContain("Dictamen confirmado");
+    }
     expect(s.pr.state).toBe("open");
-    expect(s.events).toHaveLength(1);
+    expect(s.events).toHaveLength(verdict === "repair" ? 2 : 1);
     expect(b.recovery[0].status).toBe("queued");
     s.pr.head.sha = "c".repeat(40);
     s.sync();
     await s.boot().tick();
-    expect(s.events).toHaveLength(1);
+    expect(s.events).toHaveLength(verdict === "repair" ? 2 : 1);
   }
 });
 
@@ -4928,4 +4934,446 @@ test("Bookmark Save visits a synchronized head before unseen completed tasks aft
   });
   expect(s.inspected[0]).toBe(14);
   expect(s.pr.merged).toBeFalse();
+});
+
+function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder") {
+  const s = reviewFixture(scenario === "reminder" ? "approve" : "wait");
+  const project = "bookmark-save";
+  const old = Date.now() - 3600000;
+  const source = { private: true, full_name: "franprince/" + project };
+  const pull = {
+    ...s.pr,
+    base: { ...s.pr.base, repo: source },
+    head: { ...s.pr.head, repo: source },
+    requested_reviewers: [],
+    requested_teams: [],
+  };
+  const rows = new Metrics(s.db).rowsForRepos([repo]).map((row) => ({ ...row, repo: project }));
+  const effects = new LoopEffects(s.db);
+  const record = (kind: string, subject: string, key: string, data: unknown) => {
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      fingerprint(project, kind, subject, key),
+      project,
+      kind,
+      subject,
+      old,
+      JSON.stringify(data),
+    ]);
+  };
+  s.task.updated = old + 1000;
+  s.task.outcome = "private summary canary";
+  if (scenario === "size") {
+    rows[0].scope = { status: "waiting", reason: "size" };
+    rows[0].eligibility = {
+      status: "excluded",
+      source: "preliminary",
+      reasons: ["too-many-lines"],
+      lines: 2511,
+      files: 1,
+    };
+    pull.additions = s.files[0].additions = 2510;
+  } else if (scenario === "response") {
+    record("fix", "w/t", fingerprint(8, head), "fix");
+    record("repair-followup", "w/t", "once", "clarification");
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(project, "w", "t", "a", 8),
+      head,
+      JSON.stringify({ head, reason: "Falta validar el cálculo.", baseline: [] }),
+    ]);
+  } else if (scenario === "reminder") {
+    const oldHead = "7".repeat(40);
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(project, "w", "t", "a", 8),
+      oldHead,
+      JSON.stringify({
+        head: oldHead,
+        reason: "Falta validar el cálculo.",
+        reminded: true,
+        baseline: [],
+      }),
+    ]);
+  } else {
+    s.task.state = "FAILED";
+    record("routine-review", project + "/8", "proof", {
+      pr: 8,
+      sha: head,
+      autonomous: true,
+      vote: { verdict: "wait", path: "", reason: "Falta evidencia del control." },
+    });
+  }
+  const next = async () => {
+    const original = s.cycle.client!(project, 8, head);
+    const cycle = new LoopCycle(s.db, {
+      ...s.cycle,
+      batches: [],
+      env: {
+        BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+        BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+      },
+      client: () => async (path, method, body) =>
+        path === "pulls/8" && !method ? pull : original(path, method, body),
+    });
+    await cycle.advance({
+      repo: project,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      current: () => !s.control.paused,
+      claimReview: () => true,
+    });
+  };
+  return { ...s, next, rows, pull, effects, record };
+}
+
+test("a new Bookmark head with an approval but no added regression receives a pinned repair request", async () => {
+  const s = stalledBookmark("reminder");
+  await s.next();
+  s.sign("verified");
+  await s.next();
+  await s.next();
+  expect(s.messages).toHaveLength(1);
+  expect(s.messages[0]).toContain("cálculo");
+  expect(s.pr.merged).toBeFalse();
+  expect(s.effects.receipt("bookmark-save", "fix", "w/t", fingerprint(8, head))?.state).toBe(
+    "sent",
+  );
+});
+
+test("stalled Bookmark Save tasks receive one scoped request with no CI or approval across restart", async () => {
+  for (const kind of ["size", "response", "wait"] as const) {
+    const s = stalledBookmark(kind);
+    await s.next();
+    await s.next();
+    expect(s.messages).toHaveLength(1);
+    expect(s.messages[0]).toContain(head);
+    expect(s.messages[0]).toContain(
+      kind === "size" ? "2500" : kind === "response" ? "cálculo" : "evidencia",
+    );
+    expect(s.messages[0]).not.toContain("canary");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.effects.latest("bookmark-save", "merge", "w/pr/8")).toBeNull();
+    expect(pendingChecks(s.db, ["bookmark-save"])).toEqual([]);
+  }
+});
+
+test("Bookmark Save cannot contact a stale, shared, protected or ambiguous task", async () => {
+  for (const mode of [
+    "head",
+    "changed",
+    "shared",
+    "recent",
+    "paused",
+    "rejected",
+    "fork",
+    "file",
+    "size",
+    "lost",
+    "unknown",
+    "archive",
+    "feedback",
+    "other",
+  ]) {
+    const s = stalledBookmark(mode === "unknown" ? "response" : "size");
+    if (mode === "head")
+      s.google.readTask = async () => {
+        s.pull.head.sha = "d".repeat(40);
+        return s.task;
+      };
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, state: "ACTIVE" });
+    if (mode === "shared")
+      s.board.tasks.push({ ...s.task, id: "other", pr: undefined, state: "ACTIVE" });
+    if (mode === "recent") s.task.updated = Date.now();
+    if (mode === "paused") s.control.paused = true;
+    if (mode === "rejected") s.rows[0].rejected = true;
+    if (mode === "fork") s.pull.head.repo = { private: true, full_name: "other/bookmark-save" };
+    if (mode === "file") s.files[0].filename = ".github/workflows/release.yml";
+    if (mode === "size") s.pull.additions = 4;
+    if (mode === "unknown") s.db.run("UPDATE loop_effects SET state='unknown' WHERE kind='fix'");
+    if (mode === "archive") s.task.remoteArchived = true;
+    if (mode === "feedback") s.rows[0].reviewDecision = "CHANGES_REQUESTED";
+    if (mode === "other") s.rows[0].sha = "d".repeat(40);
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.messages.push("lost");
+        throw Error("lost");
+      };
+    await s.next();
+    await s.next();
+    expect(s.messages).toEqual(mode === "lost" ? ["lost"] : []);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a confirmed same-head reminder can only reach fresh review with a new restriction on the diagnosed test", async () => {
+  for (const mode of [
+    "new",
+    "existing",
+    "unavailable",
+    "truncated",
+    "other",
+    "lost",
+    "changed",
+    "stale",
+    "repair",
+  ]) {
+    const s = stalledBookmark("reminder");
+    const project = "bookmark-save";
+    const first = "7".repeat(40);
+    const key = fingerprint(project, "w", "t", "a", 8);
+    s.addCheck();
+    const file = s.files[1];
+    file.patch =
+      '@@ -0,0 +1 @@\n+/* eslint no-restricted-imports: ["error", { "paths": ["fs", "node:fs"] }] */';
+    s.pull.additions = s.pr.additions;
+    s.pull.changed_files = s.pr.changed_files;
+    const prior = {
+      head: first,
+      path: mode === "other" ? "src/other.test.ts" : file.filename,
+      baseline: [],
+      reason: "prohibir importaciones",
+      pythonEvidence: true,
+    };
+    s.db.run("UPDATE loop_regressions SET data=? WHERE subject=?", [JSON.stringify(prior), key]);
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      key,
+      head,
+      JSON.stringify({
+        ...prior,
+        reminded: true,
+        ...(mode === "changed" && { reason: "a different defect" }),
+      }),
+    ]);
+    s.record("routine-review", project + "/8", "old", {
+      sha: head,
+      pr: 8,
+      autonomous: true,
+      vote: { verdict: mode === "repair" ? "repair" : "approve", reason: "anterior", path: "" },
+    });
+    s.record("fix", "w/t", fingerprint(8, head), "request");
+    s.record("bookmark-evidence", "w/t", fingerprint(8, head), "evidence");
+    s.record("repair-followup", "w/t", "once", "clarification");
+    if (mode === "stale") s.task.updated -= 2000;
+    if (mode === "lost") s.db.run("UPDATE loop_effects SET state='unknown' WHERE kind='fix'");
+    const original = s.cycle.client!(project, 8, head);
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "compare/" + base + "..." + first + "?per_page=1") {
+        if (mode === "unavailable") throw Error("missing");
+        return {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          files: [
+            s.files[0],
+            ...(mode === "existing"
+              ? [file]
+              : mode === "truncated"
+                ? [{ ...file, patch: "@@ -0,0 +1,2 @@\n+text" }]
+                : []),
+          ],
+        };
+      }
+      return original(path, method, data);
+    };
+    await s.next();
+    if (mode === "new") {
+      expect(s.body()).toMatchObject({
+        context: { regression: { head: first, checks: [file.filename] } },
+      });
+      const id = s.body()?.id;
+      await s.next();
+      expect(s.body()?.id).toBe(id);
+    } else expect(s.body()).toBeUndefined();
+    expect(s.messages).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+    expect(s.effects.latest(project, "merge", "w/pr/8")).toBeNull();
+  }
+});
+
+test("a full Stitch queue defers a recovery repair until capacity returns", async () => {
+  const s = reviewFixture("repair");
+  s.cycle.batches = [repo];
+  s.cycle.currentHold = () => true;
+  const b = reviewBatch("recovering");
+  b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
+  s.history.push(b);
+  await s.loops.tick();
+  s.sign("verified");
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "busy",
+    state: "ACTIVE",
+    pr: undefined,
+    insights: [],
+  });
+  s.loops.saveLimit(1, 1, 0);
+  await s.boot().tick();
+  expect(s.messages).toEqual([]);
+  s.board.tasks.pop();
+  await s.boot().tick();
+  expect(s.messages).toHaveLength(1);
+});
+
+test("automatic selection waits for room in the project's next batch", async () => {
+  const s = fixture();
+  s.add();
+  s.cycle.batches = [repo];
+  s.cycle.batchSize = () => 1;
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "busy",
+    state: "ACTIVE",
+    pr: undefined,
+    insights: [],
+    goals: [],
+  });
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  s.board.tasks.pop();
+  await s.boot().tick();
+  expect(s.events).toContain("start");
+});
+
+test("a completed task still occupies batch space while its PR is open", async () => {
+  const s = fixture();
+  s.add();
+  s.cycle.batches = [repo];
+  s.cycle.batchSize = () => 1;
+  s.board.tasks.push({ ...s.task, id: "other", assessment: "busy", insights: [], goals: [] });
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  s.board.tasks.pop();
+  await s.boot().tick();
+  expect(s.events).toContain("start");
+});
+
+test("Bookmark Save rotates pending and approved visits behind selected members when the queue is saturated", async () => {
+  const s = parallelFixture(7);
+  const project = "bookmark-save",
+    effects = new LoopEffects(s.db);
+  const now = Date.now();
+  const group = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  s.db.run("UPDATE bookmark_groups SET data=?", [
+    JSON.stringify({
+      since: now,
+      separate: [{ pr: 8, sha: head }],
+      waiting: { member: { pr: 9, sha: head }, since: now, base },
+    }),
+  ]);
+  for (const pr of [9, 10, 11]) {
+    const body = {
+      pr,
+      sha: head,
+      id: "session-" + pr,
+      ...(pr !== 11 && { vote: { verdict: "approve" } }),
+    };
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      "a" + pr,
+      project,
+      "routine-review",
+      project + "/" + pr,
+      now - 30000,
+      JSON.stringify(body),
+    ]);
+  }
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    batches: [],
+    env: {
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+    },
+    client: () => async (path) => {
+      if (path === "git/matching-refs/heads/claude/review-session-11")
+        return [{ ref: "refs/heads/claude/review-session-11" }];
+      throw Error("unexpected read " + path);
+    },
+  });
+  const seen: number[] = [];
+  const review = (cycle as unknown as { review: LoopReview }).review;
+  review.inspect = async (_repo, _board, task) => {
+    seen.push(task.pr!);
+    if (task.pr === 11) throw Error("unconfirmed");
+    return { action: "hold", note: "waiting" };
+  };
+  const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
+  const next = async () => {
+    seen.length = 0;
+    let claims = 0;
+    await cycle.advance({
+      repo: project,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      claimReview: () => ++claims <= 4,
+      current: () => true,
+    });
+    expect(claims).toBe(4);
+    return [...seen];
+  };
+  expect(await next()).toEqual([8, 9, 10, 11]);
+  expect(await next()).toEqual([8, 9, 12, 13]);
+  expect(s.fired).toEqual([]);
+  expect(s.messages).toEqual([]);
+});
+
+test("a review ref with no commit message cannot authenticate a session or consume another trigger", async () => {
+  const s = reviewFixture();
+  await s.loops.tick();
+  const original = s.cycle.client!(repo, 8, head);
+  let valid = false;
+  s.cycle.client = () => async (path, method, data) => {
+    const response = await original(path, method, data);
+    if (!valid && path.startsWith("commits/") && response?.commit) response.commit.message = "";
+    return response;
+  };
+  s.sign("verified");
+  const loop = s.boot();
+  await loop.tick();
+  expect(loop.pendingReview(repo, 8, head)).toMatchObject({
+    reason: expect.stringContaining("sin mensaje"),
+  });
+  expect(s.pr.merged).toBeFalse();
+  expect(s.events).toHaveLength(1);
+  expect(s.messages).toEqual([]);
+  valid = true;
+  await loop.tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.events.filter((v) => v.includes("routines/"))).toHaveLength(1);
+});
+
+test("only a recent confirmed completion may keep an individual Bookmark turn while Stitch responds", async () => {
+  for (const mode of ["live", "expired", "unknown", "changed", "other", "shared", "missing"]) {
+    const s = stalledBookmark("response");
+    const group = new BookmarkGroup(s.db, s.effects, "w", 4, () => true);
+    group.individual(8, head);
+    await group.advance(new Map([[8, head]]));
+    s.task.state = "ACTIVE";
+    s.task.updated = Date.now();
+    if (mode === "shared") s.board.tasks.push({ ...s.task, id: "other", pr: 12 });
+    if (mode === "changed") s.rows[0].sha = "1".repeat(40);
+    if (mode !== "missing") {
+      s.record(
+        "ci-completion",
+        mode === "other" ? "w/different" : "w/t",
+        fingerprint(8, head),
+        "received",
+      );
+      s.db.run("UPDATE loop_effects SET state=?,created=? WHERE kind='ci-completion'", [
+        mode === "unknown" ? "unknown" : "sent",
+        Date.now() - (mode === "expired" ? 16 : 1) * 60000,
+      ]);
+    }
+    await s.next();
+    await s.next();
+    const restarted = new BookmarkGroup(s.db, s.effects, "w", 4, () => true);
+    expect(restarted.solo(8, head)).toBe(mode === "live");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.messages).toEqual([]);
+    expect(s.body()).toBeUndefined();
+  }
 });
