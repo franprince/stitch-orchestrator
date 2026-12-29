@@ -170,3 +170,9 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 - Direct API inference calls (`loopOpinion()` via OpenAI Responses or Anthropic Messages) abort immediately on preemption and roll back uncommitted `loop_decisions` (`result IS NULL`) and `loop_effects` (`unknown`) claims so no permanent error row is left behind and the interrupted step can be attempted again on a later cycle.
 - Already-metered direct API calls remain counted against `loop_model_calls` (the rolling 24-hour API budget) and may still incur provider token usage if the HTTP request already reached the provider. Real request timeouts remain unconfirmed rather than being rolled back as cooperative aborts.
 - Claude routine triggers (`fireRoutine()`) check for cancellation only before sending the `POST` request; once a trigger request is in flight, it is deliberately allowed to finish within its 30-second timeout so its session ID, durable `loop_effects` receipt, and hourly trigger quota accounting are preserved without creating duplicate sessions.
+
+## Automatic progress across projects
+
+- Rotate the first eligible project on each verification pass, including across restarts and pauses, independently of which provider takes the last slot. Preserve the separate global and project limits.
+- For an automatic queued recovery, evaluate the exact source on current develop. A historical blocked verdict on the originating batch must not itself veto this admission. Recheck task, SHA, reservation, feedback and all current gates. No direct merge, closure or repair by Loop during admission. The worker owns replacement, independent review and CI.
+- Distinguish known Loop waits from eligible PRs without a recorded wait in the dashboard, including mixed queues.

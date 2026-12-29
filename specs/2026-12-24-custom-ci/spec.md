@@ -22,11 +22,36 @@ Only a successful initialization of all core worker tables may mark schema versi
 
 ## PC temperature during CI
 
-Fran requested continuous monitoring, merge and rollout on the runner PC. Status is Done.
+Fran requested continuous monitoring, merge and rollout on the runner PC.
 The startup check alone cannot protect a running VM. On this Intel host, the optional
 systemd override must sample the hottest coretemp package every two seconds, including
 during blocking operations. At 80 °C or on unreadable telemetry, pause the dispatcher
-and its VM together. Leave unrelated services running. Start or resume after a continuous
-minute below 70 °C with one-minute load below 6 and at least 16 GiB available. Require
+and its VM together. Leave unrelated services running. Apply the adaptive recovery policy below. Require
 fresh samples after a monitoring gap. Log transitions, preserve the same job and leave
 GitHub timeouts, billing evidence, approvals and external results unchanged.
+
+## Adaptive capacity
+
+Fran requested sizing according to available resources and autonomous verification of
+Bookmark Save #167. On monitored hosts keep the dispatcher responsive without requiring
+space for a new guest to resume an existing one. Keep the 80 °C stop, sensor failure
+handling and process isolation. With a sustained service quota of at most one CPU allow
+recovery after three readings below 76 °C across four seconds. Otherwise require one
+minute below 70 °C. Require 1 GiB available to resume. Re-evaluate host load, available
+RAM and service limits for each new VM. Bound guests to 1–4 vCPUs and 2–6 GiB in
+512 MiB steps, reserving at least half of available host memory. Defer without
+registering a runner on insufficient capacity. Never bypass a required check.
+
+## December 29 · Runner continuity
+
+Throttle before the 80 °C cutoff to preserve CI connections during sustained load. Allow short recovery intervals for existing work with safe readings and memory while retaining the full cooldown for new guests. Keep the hard stop at 80 °C and on unavailable telemetry. Exercise a live process group and verify the runner between jobs.
+
+## Thermal test timeouts
+
+Fran requested automatic retry, merge and deployment after Bookmark Save #167. On
+private managed Loop PRs, including combined groups, allow one full rerun of the
+same Actions run when the local JIT runner had a measured thermal stop overlapping
+the failed test step for at least the reported timeout. Require timeout-only Vitest
+errors, current commits, a trusted workflow, active policy and a cool PC. Do not
+retry mixed failures, throttling alone, missing evidence or an unrelated run.
+Keep the 80 °C cutoff. Attempt two must pass all gates independently.

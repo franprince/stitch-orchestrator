@@ -1,4 +1,5 @@
 import { apiQuotas } from "./api-quotas";
+import { prRunsPath } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import { jobLog } from "./dependency-log";
 import { reviewable } from "./eligibility";
@@ -435,7 +436,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
   const sharedRead = pullRead(pr);
   const reads = new Set([
     "actions/workflows?per_page=100",
-    "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
+    prRunsPath(sha),
     "commits/" + sha + "/check-runs?per_page=100",
     "commits/" + sha + "/statuses?per_page=100",
   ]);
@@ -601,5 +602,32 @@ export function postMergeAPI(repo: string, request = fetch): API {
     )
       throw Error("Invalid post-merge read");
     return api(path);
+  };
+}
+
+// The managed Loop integrator can publish a new candidate only in Bookmark
+// Save's dedicated namespace. Source branches and develop have no ref writer.
+export function bookmarkPublisher(id: string, request = fetch): API {
+  if (!/^[a-f0-9]{32}$/.test(id)) throw Error("Invalid group");
+  const api = repository("bookmark-save", request);
+  const branch = "stitch/integration-" + id;
+  const ref = "refs/heads/" + branch;
+  return (path, method = "GET", body) => {
+    const data = body as Record<string, unknown> | undefined;
+    if (
+      (method === "GET" &&
+        (path === "branches/develop" ||
+          path === "git/ref/heads/" + branch ||
+          /^git\/commits\/[a-f0-9]{40}$/.test(path) ||
+          /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path) ||
+          /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path))) ||
+      (method === "POST" &&
+        (path === "git/trees" ||
+          path === "git/commits" ||
+          (path === "git/refs" && data?.ref === ref && /^[a-f0-9]{40}$/.test(String(data.sha))) ||
+          (path === "pulls" && data?.head === branch && data.base === "develop")))
+    )
+      return api(path, method, body);
+    throw Error("Invalid integration operation");
   };
 }

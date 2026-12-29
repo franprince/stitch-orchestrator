@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { maxAutoMergeLines } from "./batch-limits";
+import type { BookmarkGroup } from "./bookmark-group";
 import { inspectSource, writablePR } from "./candidate";
 import { dependencyCI } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
@@ -12,7 +13,7 @@ import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
 import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
-import { canAdoptCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
+import { canAdoptCI, canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
 import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
@@ -43,6 +44,7 @@ type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "resume" | "clarify" | "repair" | "obsolete" | "merged";
   note: string;
   path?: string;
+  repairBase?: string;
   pending?: boolean;
   queued?: boolean;
   progress?: boolean;
@@ -146,13 +148,15 @@ export class LoopReview {
       recovery,
       priorRegression,
       claimRefresh,
+      group,
       admissionOnly,
       signal,
     }: {
       recovery?: string;
       priorRegression?: Regression;
+      group?: BookmarkGroup;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
-      admissionOnly?: { base?: string };
+      admissionOnly?: { base?: string; checkSiblingRepair?: boolean };
       signal?: AbortSignal;
     },
   ): Promise<ReviewResult> {
@@ -382,6 +386,7 @@ export class LoopReview {
     // ancestry before reviewing the live target. Never substitute the old
     // snapshot for the base used by the diff, routine, CI or final check.
     let addedWorkflow: string | undefined;
+    let changedWorkflow: string | undefined;
     const verifyBase = async () => {
       const ancestry = await api("compare/" + target + "..." + base + "?per_page=1");
       const additions = Array.isArray(ancestry?.files)
@@ -389,6 +394,12 @@ export class LoopReview {
         : [];
       if (additions.length === 1 && additions[0].status === "added" && oid.test(additions[0].sha))
         addedWorkflow = additions[0].sha;
+      if (
+        additions.length === 1 &&
+        additions[0].status === "modified" &&
+        oid.test(additions[0].sha)
+      )
+        changedWorkflow = additions[0].sha;
       return (
         ancestry?.base_commit?.sha === target &&
         ancestry.merge_base_commit?.sha === target &&
@@ -575,6 +586,20 @@ export class LoopReview {
     );
     if (revisit && disapproved) return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
+    if (
+      admissionOnly?.checkSiblingRepair &&
+      vote.verdict === "repair" &&
+      !blocked &&
+      !inactive &&
+      !repairOnly &&
+      vote.path &&
+      item.paths.includes(vote.path) &&
+      (await check())
+    )
+      return {
+        ...hold("Se necesita una corrección antes del reintento. " + vote.reason),
+        repairBase: base,
+      };
     if (admissionOnly && disapproved)
       return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
@@ -656,6 +681,38 @@ export class LoopReview {
         pull.base.repo.full_name !== fullName(repo))
     )
       return hold("Falta verificar el proyecto privado.");
+    if (group && !group.solo(num, sha)) {
+      if (billing || revisit) {
+        group.individual(num, sha);
+        return hold("Esperando turno de verificación individual.");
+      }
+      if (
+        t.state !== "COMPLETED" ||
+        t.remoteArchived ||
+        row.scope?.status !== "ok" ||
+        !item.branch?.startsWith("stitch/") ||
+        item.branch.startsWith("stitch/integration-") ||
+        pull.head.repo?.private !== true ||
+        pull.base.repo?.private !== true ||
+        pull.base.repo.full_name !== fullName(repo)
+      )
+        return hold("Falta validar la fuente del lote.");
+      const sourceCheck = async () => {
+        const p = await check();
+        if (
+          p?.mergeable === true &&
+          p.requested_reviewers?.length === 0 &&
+          p.requested_teams?.length === 0 &&
+          p.head.repo?.private === true &&
+          p.base.repo?.private === true &&
+          p.base.repo.full_name === fullName(repo)
+        )
+          return p;
+      };
+      if (!(await sourceCheck())) return stale();
+      group.offer({ item, base, check: sourceCheck });
+      return hold("Aprobado para integrar en lote. Esperando selección y CI.");
+    }
     const fallback = loopFallback(this.db, repo, num, item.branch!, sha, base);
     // A labeled retry on a stale PR can still target the old merge ref.
     // Only synchronize approved managed PRs with an unstarted check or
@@ -670,7 +727,10 @@ export class LoopReview {
       const privatePR = pull.head.repo?.private === true && pull.base.repo?.private === true;
       let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
       let adopt = false;
-      if (privatePR && !previous) {
+      if (privatePR && changedWorkflow && repo === "bookmark-save") {
+        adopt = await canUpgradeCI(api, old, base, changedWorkflow);
+        if (!adopt) return hold("Falta verificar el cambio del workflow de CI.");
+      } else if (privatePR && !previous) {
         if (addedWorkflow) {
           adopt = await canAdoptCI(api, old, base, addedWorkflow);
           if (!adopt) return hold("Falta verificar la incorporación del workflow de CI.");

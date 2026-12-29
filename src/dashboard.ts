@@ -42,7 +42,7 @@ import type { Repo } from "./queue";
 import { parseNonNegativeInt } from "./quota";
 import type { OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
-import { publishing, type Releases } from "./releases";
+import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
 import { oid } from "./review-patch";
 import { preliminaryWith } from "./review-report";
 import {
@@ -76,7 +76,9 @@ type DashboardRelease = Pick<
   | "failures"
   | "retryAt"
   | "lastError"
->;
+> & {
+  recoverable?: true;
+};
 
 export function dashboardRelease(x: Release): DashboardRelease {
   return {
@@ -98,6 +100,7 @@ export function dashboardRelease(x: Release): DashboardRelease {
     ...(x.failures !== undefined ? { failures: x.failures } : {}),
     ...(x.retryAt !== undefined ? { retryAt: x.retryAt } : {}),
     ...(x.lastError !== undefined ? { lastError: x.lastError } : {}),
+    ...(!x.merge && !x.pr && (x.write || x.resumeCreation) ? { recoverable: true } : {}),
   };
 }
 
@@ -343,9 +346,13 @@ export class Dashboard {
       const active = isActiveDevelopRow(row);
       const project = linked.get(row.repo);
       const automatic = !!project?.linked.has(row.num);
+      // An explicit request and automatic recovery both show "queued". Only
+      // the automatic path still needs Loop approval for this revision.
       const pendingReview =
-        active && automatic && !project?.wait
-          ? this.loops?.pendingReview(row.repo, row.num, row.sha)
+        active && automatic && requestMap?.get(reviewRequestKey(row))?.error !== null
+          ? project?.wait
+            ? { reason: project.wait }
+            : this.loops?.pendingReview(row.repo, row.num, row.sha)
           : undefined;
       const loopPR =
         automatic &&
@@ -1531,15 +1538,32 @@ export class Dashboard {
     const ok =
       retry === null ? this.releases.enqueue(repo, version) : this.releases.retry(repo, retry);
     if (ok) this.wake();
-    if (!ok && retry !== null)
+    if (!ok && retry !== null) {
+      const latest = this.releases.listRecentPerRepo([repo], 1)[0];
+      const unretryable =
+        !this.releases.listActive([repo]).length &&
+        latest?.version === retry &&
+        ["blocked", "failed"].includes(latest.state) &&
+        !latest.merge &&
+        !latest.pr &&
+        !latest.write &&
+        !latest.resumeCreation &&
+        isCreationInterruptedRelease(latest);
       return mutationResponse({
         status: 409,
-        payload: {
-          result: "stale",
-          error: "La release cambió o ya hay otra en curso. Actualizá el panel.",
-        },
+        payload: unretryable
+          ? {
+              result: "unretryable",
+              error:
+                "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.",
+            }
+          : {
+              result: "stale",
+              error: "La release cambió o ya hay otra en curso. Actualizá el panel.",
+            },
         fallback: { redirect: "/dashboard#releases" },
       });
+    }
     const result = ok ? "queued" : "busy";
     return mutationResponse({
       payload: { result },

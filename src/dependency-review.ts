@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { runOrderedWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { dependencyCI, type FailedJob } from "./dependency-ci";
 import { type DependencyFile, diagnosis, failureKey } from "./dependency-diagnosis";
@@ -63,15 +64,23 @@ export function candidate(p: any, repo: string) {
 export async function current(api: API, x: Dependency) {
   const p = await api("pulls/" + x.pr);
   if (
-    candidate(p, x.repo) &&
-    p.number === x.pr &&
-    p.merged === false &&
-    p.head.ref === x.branch &&
-    p.head.sha === x.head &&
-    !(await changesRequested(api, x.pr)) &&
-    (await api("branches/develop")).commit.sha === x.base
+    !(
+      candidate(p, x.repo) &&
+      p.number === x.pr &&
+      p.merged === false &&
+      p.head.ref === x.branch &&
+      p.head.sha === x.head
+    )
   )
-    return p;
+    return;
+  const [blockedResult, branchResult] = await Promise.allSettled([
+    changesRequested(api, x.pr),
+    api("branches/develop"),
+  ]);
+  if (blockedResult.status === "rejected") throw blockedResult.reason;
+  if (blockedResult.value) return;
+  if (branchResult.status === "rejected") throw branchResult.reason;
+  if (branchResult.value.commit.sha === x.base) return p;
 }
 
 const manifest =
@@ -120,7 +129,12 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
   const p = await current(api, x);
   if (!p || !(p.commits > 0 && p.commits <= 100 && p.changed_files > 0 && p.changed_files <= 100))
     return;
-  const commits = await api("pulls/" + x.pr + "/commits?per_page=100");
+  const [commitsResult, diffResult] = await Promise.allSettled([
+    api("pulls/" + x.pr + "/commits?per_page=100"),
+    api("compare/" + x.base + "..." + x.head + "?per_page=1"),
+  ]);
+  if (commitsResult.status === "rejected") throw commitsResult.reason;
+  const commits = commitsResult.value;
   if (!Array.isArray(commits) || commits.length !== p.commits || commits.at(-1)?.sha !== x.head)
     return;
   let previous: string | undefined;
@@ -153,7 +167,8 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     }
     previous = c.sha;
   }
-  const diff = await api("compare/" + x.base + "..." + x.head + "?per_page=1");
+  if (diffResult.status === "rejected") throw diffResult.reason;
+  const diff = diffResult.value;
   if (
     diff.base_commit?.sha !== x.base ||
     !oid.test(diff.merge_base_commit?.sha) ||
@@ -162,24 +177,40 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     !diff.files.every(permitted)
   )
     return;
-  const files = [];
-  for (const { filename, sha, patch } of diff.files as Patch[]) {
-    let postgresDataMount = false;
-    if (/compose.*\.ya?ml$/i.test(filename) && /postgres:\d+/.test(patch)) {
-      const file = await api("contents/" + filename + "?ref=" + x.head);
-      if (
-        file.sha !== sha ||
-        file.encoding !== "base64" ||
-        !file.content ||
-        file.content.length > 256000
-      )
-        return;
-      postgresDataMount = /:\/var\/lib\/postgresql\/data\b/.test(
-        Buffer.from(file.content, "base64").toString(),
-      );
-    }
-    files.push({ filename, sha, patch, ...(postgresDataMount ? { postgresDataMount } : {}) });
+  const composeFiles = (diff.files as Patch[]).filter(
+    ({ filename, patch }) => /compose.*\.ya?ml$/i.test(filename) && /postgres:\d+/.test(patch),
+  );
+  const mounts = new Map<string, boolean>();
+  let invalidCompose = false;
+  if (composeFiles.length) {
+    await runOrderedWithConcurrency(
+      composeFiles,
+      4,
+      ({ filename }) => api("contents/" + filename + "?ref=" + x.head),
+      (file, { filename, sha }) => {
+        if (
+          file.sha !== sha ||
+          file.encoding !== "base64" ||
+          !file.content ||
+          file.content.length > 256000
+        ) {
+          invalidCompose = true;
+          return "stop";
+        }
+        mounts.set(
+          filename,
+          /:\/var\/lib\/postgresql\/data\b/.test(Buffer.from(file.content, "base64").toString()),
+        );
+      },
+    );
+    if (invalidCompose) return;
   }
+  const files = (diff.files as Patch[]).map(({ filename, sha, patch }) => ({
+    filename,
+    sha,
+    patch,
+    ...(mounts.get(filename) ? { postgresDataMount: true } : {}),
+  }));
   const change = { repo: x.repo, files };
   if (JSON.stringify(change).length > 180000) return;
   return { p, stale: diff.merge_base_commit.sha !== x.base, change, patch: fingerprint(change) };

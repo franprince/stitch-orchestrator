@@ -2674,6 +2674,8 @@ function createPanelHarness(
           const idx = this._parent.children.indexOf(this);
           if (idx >= 0) this._parent.children.splice(idx, 1);
         }
+        this._parent = null;
+        setConnected(this, false);
       },
       replaceChildren(...nodes: any[]) {
         for (const prev of this.children) {
@@ -2815,8 +2817,10 @@ function createPanelHarness(
     querySelector(selector: string) {
       if (selector === "dialog[open]") {
         if (opts.hasDialog?.()) return makeElement("", "dialog");
-        const detailEl = elements.get("detail");
-        if (detailEl?.open) return detailEl;
+        for (const id of ["detail", "help", "modal"]) {
+          const dialogEl = elements.get(id);
+          if (dialogEl?.open) return dialogEl;
+        }
         return null;
       }
       if (/^\[(data-focus-key|aria-label|href)="[^"]*"\]$/.test(selector)) {
@@ -2942,6 +2946,8 @@ function createPanelHarness(
       showStatus,
       healthDetail,
       openHelp,
+      selectHelpTopic,
+      filterHelp,
       showDetail,
       confirmMerge,
       confirmReview,
@@ -2953,6 +2959,8 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      releaseRetryBlockReason,
+      releaseForm,
       editReleasePolicy,
       showReleases,
       submitMutation,
@@ -8459,8 +8467,9 @@ test("dashboard markup configures ARIA groups, Loops live region, persistent not
 
   // Requirement 6: #guide is programmatically focusable
   expect(page).toContain('<h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>');
+  expect(page).not.toContain("reintentar descartes");
   expect(page).toContain(
-    "<strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, reintentar descartes o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes.",
+    "<strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, <strong>Reintentar consulta</strong> o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes.",
   );
   expect(page).toContain(
     "sigue contando en el cupo de <strong>Consultas por API en 24 h</strong>; un disparo de rutina de Claude ya enviado se deja terminar para conservar su sesión y evitar duplicados.",
@@ -18175,13 +18184,28 @@ test("Por revisar renders distinct PR status badges, Ver PR actions, stale-sync 
       },
     ],
   };
+  let resolveSync: ((res: Response) => void) | null = null;
+  let nextCooldownMs = 2_000;
+  let csrfSeq = 1;
   const h = createPanelHarness(snapshot, {
     hash: "#loops",
     manualTimers: true,
     fetchImpl: async (url, init) => {
       if (url === "/dashboard/loops" && init?.method === "POST") {
         syncPosts++;
-        return Response.json({ result: "syncing", csrf: "csrf-token-2", board });
+        csrfSeq++;
+        if (resolveSync === null && syncPosts === 1) {
+          return await new Promise<Response>((resolve) => {
+            resolveSync = resolve;
+          });
+        }
+        return Response.json({
+          result: "cooldown",
+          status: "cooldown",
+          cooldownMs: nextCooldownMs,
+          csrf: "csrf-token-" + csrfSeq,
+          board,
+        });
       }
       if (url === "/dashboard/loops") return Response.json(board);
       if (url.startsWith("/dashboard/pr?")) {
@@ -18226,15 +18250,88 @@ test("Por revisar renders distinct PR status badges, Ver PR actions, stale-sync 
   // Auto-selected tab is Por revisar (index 2) since Pendientes and En curso are empty.
   expect(get("loop-count").textContent).toBe("6 PRs");
 
-  // Stale-sync banner is visible with Sincronizar ahora button.
+  // Stale-sync banner is visible with Sincronizar ahora button sharing busy and cooldown state.
   const banner = get("loop-review-banner");
   expect(banner.hidden).toBeFalse();
   expect(text(banner)).toContain("GitHub desactualizado");
   expect(text(banner)).toContain("Mostrando el último estado conocido de los PRs.");
-  const syncBtn = nodes(banner).find((n) => n.className?.includes("loop-review-sync"));
+  const getSyncBtn = () => nodes(banner).find((n) => n.className?.includes("loop-review-sync"));
+  const getStaleBtn = () =>
+    nodes(get("loop-alerts")).find((n) => n.className?.includes("loop-alert-stale-refresh"));
+  const syncBtn = getSyncBtn();
+  const staleBtn = getStaleBtn();
   expect(syncBtn).toBeDefined();
-  await syncBtn.onclick();
+  expect(staleBtn).toBeDefined();
+  expect(syncBtn.disabled).toBeFalse();
+  expect(syncBtn.getAttribute("aria-busy")).toBeNull();
+  expect(text(syncBtn)).toBe("Sincronizar ahora");
+  expect(syncBtn.getAttribute("aria-label")).toBe("Sincronizar ahora");
+  expect(syncBtn.title).toBe("");
+
+  // Trigger sync: verify in-flight busy state across reviewSyncBtn, staleRefreshBtn, and #refresh.
+  syncBtn.onclick();
   expect(syncPosts).toBe(1);
+  expect(syncBtn.disabled).toBeTrue();
+  expect(syncBtn.getAttribute("aria-busy")).toBe("true");
+  expect(text(syncBtn)).toBe("Sincronizando…");
+  expect(syncBtn.getAttribute("aria-label")).toBe("Sincronizando…");
+  expect(staleBtn.disabled).toBeTrue();
+  expect(staleBtn.getAttribute("aria-busy")).toBe("true");
+  expect(get("refresh").getAttribute("aria-busy")).toBe("true");
+  // Duplicate click while in flight is ignored.
+  syncBtn.onclick();
+  expect(syncPosts).toBe(1);
+
+  // Resolve with 2s cooldown: display() re-renders banner with cooldown disabled and countdown tooltip.
+  resolveSync!(
+    Response.json({
+      result: "cooldown",
+      status: "cooldown",
+      cooldownMs: 2_000,
+      csrf: "csrf-token-2",
+      board,
+    }),
+  );
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const cooldownSyncBtn = getSyncBtn();
+  const cooldownStaleBtn = getStaleBtn();
+  expect(cooldownSyncBtn.disabled).toBeTrue();
+  expect(cooldownSyncBtn.getAttribute("aria-busy")).toBeNull();
+  expect(text(cooldownSyncBtn)).toBe("Sincronizar ahora");
+  expect(cooldownSyncBtn.getAttribute("aria-label")).toBe("Sincronizar ahora");
+  expect(cooldownSyncBtn.title).toBe("Esperá 2 s para volver a actualizar");
+  expect(cooldownStaleBtn.disabled).toBeTrue();
+  expect(cooldownStaleBtn.title).toBe("Esperá 2 s para volver a actualizar");
+  expect(get("refresh").disabled).toBeTrue();
+  expect(get("refresh").title).toBe("Esperá 2 s para volver a actualizar");
+
+  // Clicks and manual refresh calls are blocked during active cooldown, and re-rendering preserves cooldown state immediately.
+  cooldownSyncBtn.onclick();
+  await h.api.refresh({ manual: true });
+  expect(syncPosts).toBe(1);
+  const rerenderedSyncBtn = getSyncBtn();
+  const rerenderedStaleBtn = getStaleBtn();
+  expect(rerenderedSyncBtn.disabled).toBeTrue();
+  expect(rerenderedSyncBtn.title).toBe("Esperá 2 s para volver a actualizar");
+
+  // Tick down 2 -> 1 -> 0 (expired) and verify cleanup.
+  const tickCooldown = () => {
+    const entry = [...h.timers.entries()].find(([, t]) => t.ms === 1000);
+    expect(entry).toBeDefined();
+    h.timers.delete(entry![0]);
+    entry![1].fn();
+  };
+  tickCooldown();
+  expect(rerenderedSyncBtn.disabled).toBeTrue();
+  expect(rerenderedSyncBtn.title).toBe("Esperá 1 s para volver a actualizar");
+  tickCooldown();
+  expect(rerenderedSyncBtn.disabled).toBeFalse();
+  expect(rerenderedSyncBtn.title).toBe("");
+  expect(rerenderedStaleBtn.disabled).toBeFalse();
+  expect(get("refresh").disabled).toBeFalse();
+  expect([...h.timers.values()].some((entry) => entry.ms === 1000)).toBeFalse();
 
   // Verify all 6 distinct badges and their colors.
   const rows = get("loop-list").children;
@@ -18281,10 +18378,31 @@ test("Por revisar renders distinct PR status badges, Ver PR actions, stale-sync 
   get("loop-search").oninput();
   expect(get("loop-count").textContent).toBe("1 PR");
 
+  // Close the detail modal opened above, start a new cooldown, switch to Historial (hiding banner), and leave #loops without mutating detached nodes.
+  get("detail").close();
+  nextCooldownMs = 5_000;
+  h.timers.clear();
+  getSyncBtn().onclick();
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(syncPosts).toBe(2);
+  const detachedSyncBtn = getSyncBtn();
+  expect(detachedSyncBtn.disabled).toBeTrue();
+  expect(detachedSyncBtn.title).toBe("Esperá 5 s para volver a actualizar");
+
   // Switching to Historial hides the Por revisar stale-sync banner and uses "tareas".
   get("loop-tabs").children[3].click();
   expect(banner.hidden).toBeTrue();
+  expect(detachedSyncBtn.isConnected).toBeFalse();
   expect(get("loop-count").textContent).toBe("0 tareas");
+
+  // Leaving #loops during an active cooldown clears timer, re-enables #refresh, and leaves detached button untouched.
+  h.location.hash = "#resumen";
+  h.window.onhashchange({ oldURL: origin + "/dashboard#loops" });
+  expect(get("refresh").disabled).toBeFalse();
+  expect([...h.timers.values()].some((entry) => entry.ms === 1000)).toBeFalse();
+  expect(detachedSyncBtn.disabled).toBeTrue();
+  expect(detachedSyncBtn.title).toBe("Esperá 5 s para volver a actualizar");
 });
 
 test("/dashboard/data includes live githubRetryAt and invalidates ETag without stateVersion changes", async () => {
@@ -18761,6 +18879,152 @@ test("src/ui/loops.js sends If-None-Match, skips DOM rebuild on 304, clears ETag
   h.api.loopPanel.invalidate();
   await h.api.loopPanel.load();
   expect(loopGets[loopGets.length - 1]).toBeNull();
+});
+
+test("src/ui/loops.js reschedules 4s syncPoll and 20s steady polls while a dialog is open and stops when hidden or off #loops", async () => {
+  const t0 = Date.now() - 120_000;
+  const snap = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-dialog-poll-1" });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    syncCycle: 1,
+    githubSyncing: false,
+    projects: [
+      {
+        repo,
+        at: t0,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g1", title: "Foco" }],
+        solutions: [],
+      },
+    ],
+  };
+  let loopGets = 0;
+  let csrfSeq = 1;
+  const h = createPanelHarness(snap, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/dashboard/loops" && method === "POST") {
+        csrfSeq++;
+        return Response.json({
+          result: "syncing",
+          status: "syncing",
+          board: structuredClone(board),
+          csrf: "csrf-dialog-poll-" + csrfSeq,
+        });
+      }
+      if (url === "/dashboard/loops") {
+        loopGets++;
+        return Response.json(structuredClone(board));
+      }
+      return Response.json({ ...snap, csrf: "csrf-dialog-poll-" + csrfSeq });
+    },
+  });
+  const get = (id: string) => h.document.getElementById(id);
+  await h.api.refresh();
+  expect(loopGets).toBe(1);
+  expect(h.api.loopPanel.polling()).toBeTrue();
+  expect([...h.timers.values()].some((t) => t.ms === 20_000)).toBeTrue();
+
+  // 1. Opening #detail, #help, or #modal during a 4s syncPoll window skips network calls,
+  // keeps polling() true, reschedules at 4000ms, and recovers after the dialog closes.
+  h.timers.clear();
+  await get("refresh").onclick();
+  expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+  expect(h.api.loopPanel.polling()).toBeTrue();
+
+  for (const dialogId of ["detail", "help", "modal"] as const) {
+    get(dialogId).open = true;
+    const poll4 = [...h.timers.values()].find((t) => t.ms === 4000);
+    expect(poll4).toBeDefined();
+    const getsBefore = loopGets;
+    h.timers.clear();
+    poll4!.fn();
+    await Bun.sleep(0);
+    expect(loopGets).toBe(getsBefore);
+    expect(h.api.loopPanel.polling()).toBeTrue();
+    expect([...h.timers.values()].some((t) => t.ms === 4000)).toBeTrue();
+    expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+    get(dialogId).open = false;
+  }
+
+  // While the rescheduled 4s timer is still pending after dialog close, 60s auto-refresh
+  // does not issue a duplicate /dashboard/loops fetch.
+  const getsBeforeAuto = loopGets;
+  await h.api.refresh({ auto: true });
+  expect(loopGets).toBe(getsBeforeAuto);
+
+  // Next 4s tick after closing the dialog fetches fresh state and clears the syncing stamp.
+  board.projects[0].at = Date.now();
+  board.syncCycle = 2;
+  const resumeSyncPoll = [...h.timers.values()].find((t) => t.ms === 4000);
+  expect(resumeSyncPoll).toBeDefined();
+  h.timers.clear();
+  resumeSyncPoll!.fn();
+  await Bun.sleep(0);
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeAuto + 1);
+  expect(get("stamp").textContent).toContain("Stitch actualizado");
+  expect([...h.timers.values()].some((t) => t.ms === 20_000)).toBeTrue();
+  expect([...h.timers.values()].some((t) => t.ms === 4000)).toBeFalse();
+
+  // 2. Opening a dialog during 20s steady-state polling skips /dashboard/loops, keeps
+  // polling() true at 20000ms, and resumes load() on the next tick after closing.
+  get("detail").open = true;
+  const steadyWhileOpen = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(steadyWhileOpen).toBeDefined();
+  const getsBeforeSteadyOpen = loopGets;
+  h.timers.clear();
+  steadyWhileOpen!.fn();
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeSteadyOpen);
+  expect(h.api.loopPanel.polling()).toBeTrue();
+  const steadyAfterOpen = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(steadyAfterOpen).toBeDefined();
+
+  get("detail").open = false;
+  h.timers.clear();
+  steadyAfterOpen!.fn();
+  await Bun.sleep(0);
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeSteadyOpen + 1);
+  expect(h.api.loopPanel.polling()).toBeTrue();
+
+  // 3. Hiding the tab stops rescheduling even when a dialog is open.
+  get("modal").open = true;
+  h.document.hidden = true;
+  const hiddenTick = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(hiddenTick).toBeDefined();
+  const getsBeforeHidden = loopGets;
+  h.timers.clear();
+  hiddenTick!.fn();
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeHidden);
+  expect(h.api.loopPanel.polling()).toBeFalse();
+  expect(h.timers.size).toBe(0);
+
+  // Restore visibility and restart polling via refresh, then verify leaving #loops stops rescheduling.
+  get("modal").open = false;
+  h.document.hidden = false;
+  await h.api.refresh();
+  expect(h.api.loopPanel.polling()).toBeTrue();
+
+  get("help").open = true;
+  h.location.hash = "#prs";
+  const awayTick = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(awayTick).toBeDefined();
+  const getsBeforeAway = loopGets;
+  h.timers.clear();
+  awayTick!.fn();
+  await Bun.sleep(0);
+  expect(loopGets).toBe(getsBeforeAway);
+  expect(h.api.loopPanel.polling()).toBeFalse();
+  expect(h.timers.size).toBe(0);
 });
 
 test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fresh planning entries, and transitions cleanly on retryAstraScope", () => {
@@ -22245,6 +22509,27 @@ test("loops UI prioritizes blocked message over legacy Great progress when healt
   expect(text(alerts[1])).not.toContain("Great");
 });
 
+test("Resumen counts Loop reviews separately from ready PRs and supports older snapshots", () => {
+  const base = sampleSnapshot();
+  const summary = (turns: unknown[]) =>
+    createPanelHarness(
+      { ...base, quota: { ...base.quota, parallelBatches: 4, activeRepos: [] }, turns },
+      { hash: "#resumen", manualTimers: true },
+    ).elements.get("wait-summary").textContent;
+  expect(summary([{ repo, status: "waiting", eligible: 1, loopWaiting: 1 }])).toBe(
+    "PRs elegibles · 1 espera la revisión de Loop · 4 turnos libres",
+  );
+  expect(
+    summary([
+      { repo, status: "pending", eligible: 5, loopWaiting: 3 },
+      { repo: "spoty-stats", status: "waiting", eligible: 2, loopWaiting: 2 },
+      { repo: "asaichi-coffee", status: "pending", eligible: 1 },
+    ]),
+  ).toBe(
+    "PRs elegibles · 5 esperan la revisión de Loop · 3 sin espera registrada · 4 turnos libres",
+  );
+});
+
 test("Resumen #wait-summary and #batch-capacity surface PC backup CI count and explanation with zero or more eligible PRs", () => {
   const base = sampleSnapshot();
   const other = "spoty-stats";
@@ -25587,6 +25872,488 @@ test("prDetail renders warning callout with role=alert and working Reintentar bu
   expect(collectText(abortHarness.elements.get("detail-content"))).toContain(row.title);
 });
 
+test("creation_interrupted releases render Nueva release… CTA, block open retry modals, and handle legacy message fallback", async () => {
+  const now = Date.UTC(2026, 11, 25, 18, 0, 0);
+  const legacyMessage = "Creation interrupted. Inspect branch before retrying.";
+  const interruptedByCode = {
+    repo,
+    version: "manual-20261225180000",
+    state: "blocked",
+    start: now,
+    sha: "a".repeat(40),
+    message: legacyMessage,
+    reason: { code: "creation_interrupted" },
+  };
+  const interruptedLegacyOnly = {
+    repo,
+    version: "manual-20261225180500",
+    state: "blocked",
+    start: now + 5 * 60_000,
+    sha: "b".repeat(40),
+    message: legacyMessage,
+  };
+  const retryableFailed = {
+    repo,
+    version: "manual-20261225175000",
+    state: "failed",
+    start: now - 10 * 60_000,
+    pr: 88,
+    message: "Release CI",
+  };
+
+  const requests: Array<{ url: string; body: URLSearchParams }> = [];
+  let nextFetch: (url: string, init?: any) => Promise<Response> = async (url, init) => {
+    const body = new URLSearchParams(String(init?.body ?? ""));
+    requests.push({ url, body });
+    return Response.json({
+      result: "queued",
+      snapshot: sampleSnapshot({
+        publish: [repo],
+        releases: [
+          {
+            repo,
+            version: "manual-20261225181000",
+            state: "queued",
+            start: now + 10 * 60_000,
+          },
+          interruptedByCode,
+        ],
+      }),
+    });
+  };
+
+  const h = createPanelHarness(
+    sampleSnapshot({
+      publish: [repo],
+      stopped: [],
+      releases: [interruptedByCode],
+    }),
+    {
+      manualTimers: true,
+      fetchImpl: (url: string, init?: any) => nextFetch(url, init),
+    },
+  );
+  const detailDialog = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  const modalDialog = h.document.getElementById("modal");
+  const modalForm = h.api.releaseForm;
+  modalForm.setAttribute("action", "/dashboard/release");
+  modalDialog.contains = (node: any) => node === modalForm;
+  const modalTarget = h.document.getElementById("target");
+  const modalConfirm = h.document.getElementById("confirmRepo");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  modalForm.append(modalTarget, modalConfirm);
+  const modalTitle = h.document.getElementById("create-title");
+  const modalSubmit = h.document.getElementById("submit");
+  const modalWarning = h.document.getElementById("warning");
+  const modalCancel = h.document.getElementById("cancel");
+
+  const walk = (node: any, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) walk(child, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  // 1. Both reason.code and legacy-only creation_interrupted render Nueva release… and updated copy
+  for (const rel of [interruptedByCode, interruptedLegacyOnly]) {
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    expect(detailDialog.open).toBeTrue();
+    const detailText = textOf(detailContent);
+    expect(detailText).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+    expect(detailText).not.toContain("antes de reintentar");
+    expect(
+      walk(detailContent).find(
+        (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+      ),
+    ).toBeUndefined();
+    const newBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+    );
+    expect(newBtn).toBeDefined();
+    expect(newBtn.disabled).toBeFalse();
+
+    // Clicking Nueva release… opens #modal without a retry input and submits without retry
+    newBtn.onclick();
+    expect(detailDialog.open).toBeFalse();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalTitle.textContent).toBe("Crear release manual");
+    expect(modalSubmit.textContent).toBe("Encolar release");
+    expect(modalSubmit.disabled).toBeFalse();
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput).toBeUndefined();
+
+    const countBefore = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(countBefore + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("repo")).toBe(repo);
+    expect(requests[requests.length - 1].body.get("retry")).toBeNull();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 2. Existing publishEnabled and paused guards remain enforced for Nueva release…
+  h.api.getData().publish = [];
+  h.api.getData().stopped = [];
+  h.api.getData().releases = [interruptedByCode];
+  h.api.releaseDetail(interruptedByCode);
+  const disabledPublishBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+  );
+  expect(disabledPublishBtn?.disabled).toBeTrue();
+  expect(disabledPublishBtn?.title).toBe("Releases no habilitadas");
+
+  h.api.getData().publish = [repo];
+  h.api.getData().stopped = [repo];
+  h.api.releaseDetail(interruptedByCode);
+  const pausedBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+  );
+  expect(pausedBtn?.disabled).toBeTrue();
+  expect(pausedBtn?.title).toBe("Proyecto en pausa");
+  expect(textOf(detailContent)).toContain(
+    "El proyecto está en pausa. Reanudalo para crear una nueva release.",
+  );
+
+  // 3. releaseRetryBlockReason blocks interrupted releases (both reason.code and legacy)
+  expect(h.api.releaseRetryBlockReason(interruptedByCode, interruptedByCode)).toContain(
+    "no se puede reintentar",
+  );
+  expect(h.api.releaseRetryBlockReason(interruptedLegacyOnly, interruptedLegacyOnly)).toContain(
+    "no se puede reintentar",
+  );
+  expect(h.api.releaseRetryBlockReason(interruptedByCode, null)).toContain(
+    "no se puede reintentar",
+  );
+  expect(
+    h.api.releaseRetryBlockReason(interruptedByCode, {
+      repo,
+      version: "v2.0.0",
+      state: "done",
+      start: now + 60_000,
+    }),
+  ).toContain("Ya existe una release posterior (v2.0.0 · Desplegada).");
+
+  const retryablePrePr = {
+    repo,
+    version: "manual-20261225174500",
+    state: "blocked",
+    start: now - 15 * 60_000,
+    message: "Existing branch",
+    reason: { code: "existing_branch" },
+  };
+
+  // 4. Open retry modal becomes blocked when poll updates latest to unretryable creation_interrupted (no pr/merge)
+  for (const transitioned of [
+    { ...retryablePrePr, state: "blocked", reason: { code: "creation_interrupted" } },
+    { ...retryablePrePr, state: "blocked", message: legacyMessage, reason: undefined },
+  ]) {
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [retryablePrePr];
+    h.api.releaseDetail(retryablePrePr);
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+    );
+    expect(retryBtn).toBeDefined();
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+
+    // Poll updates latest to unretryable creation_interrupted while modal is open
+    h.api.getData().releases = [transitioned];
+    h.api.display();
+    expect(modalSubmit.disabled).toBeTrue();
+    expect(modalWarning.textContent).toContain("no se puede reintentar");
+    const reqsBeforeBlocked = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeBlocked);
+    modalCancel.onclick();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 4b. Recoverable creation_interrupted releases (with pr, merge, or projected recoverable flag) keep retry enabled in detail and modal
+  for (const recoverable of [
+    {
+      ...retryableFailed,
+      state: "blocked",
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      message: legacyMessage,
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      merge: "c".repeat(40),
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Verificar producción…",
+    },
+    {
+      repo,
+      version: "manual-20261225180700",
+      state: "blocked",
+      start: now + 7 * 60_000,
+      recoverable: true,
+      message: legacyMessage,
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      repo,
+      version: "manual-20261225180800",
+      state: "blocked",
+      start: now + 8 * 60_000,
+      recoverable: true,
+      message: legacyMessage,
+      expectedLabel: "Reintentar release…",
+    },
+  ]) {
+    const { expectedLabel, ...rel } = recoverable;
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    const recoverableDetailText = textOf(detailContent);
+    expect(recoverableDetailText).toContain("La creación de la release se interrumpió");
+    expect(recoverableDetailText).not.toContain("nueva release");
+    expect(
+      walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…"),
+    ).toBeUndefined();
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === expectedLabel,
+    );
+    expect(retryBtn).toBeDefined();
+    expect(retryBtn.disabled).toBeFalse();
+    expect(h.api.releaseRetryBlockReason(rel, rel)).toBe("");
+
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).toContain(rel.version);
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput?.value).toBe(rel.version);
+
+    // Poll keeps retry enabled when latest still has pr/merge
+    h.api.display();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const reqsBeforeRetry = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeRetry + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("retry")).toBe(rel.version);
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 5. submitMutation displays payload.error verbatim for HTTP 409 result: "unretryable"
+  const serverError =
+    "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.";
+  h.api.getData().publish = [repo];
+  h.api.getData().stopped = [];
+  h.api.getData().releases = [retryableFailed];
+  h.api.releaseDetail(retryableFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  nextFetch = async (url, init) => {
+    requests.push({ url, body: new URLSearchParams(String(init?.body ?? "")) });
+    return Response.json(
+      {
+        result: "unretryable",
+        error: serverError,
+        snapshot: sampleSnapshot({ publish: [repo], releases: [interruptedByCode] }),
+      },
+      { status: 409 },
+    );
+  };
+  await h.api.submitMutation(modalForm, modalSubmit, "release");
+  expect(modalDialog.open).toBeTrue();
+  expect(textOf(modalForm)).toContain(serverError);
+  modalCancel.onclick();
+});
+
+test("POST /dashboard/release returns 409 unretryable for creation_interrupted (code and legacy) vs 409 stale for genuine conflicts", async () => {
+  const { panel, send, login } = setup();
+  await login();
+
+  const postRetry = async (version: string) => {
+    const snap = await (await send("/data")).json();
+    return send("/release", { csrf: snap.csrf, repo, confirm: repo, retry: version }, origin, {
+      accept: "application/json",
+    });
+  };
+
+  // 1. Modern creation_interrupted record -> 409 unretryable
+  const interruptedVersion = "manual-20261225180000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    interruptedVersion,
+    JSON.stringify({
+      repo,
+      version: interruptedVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 0, 0),
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapCode = await (await send("/data")).json();
+  const projectedCode = snapCode.releases.find((r: any) => r.version === interruptedVersion);
+  expect(projectedCode?.recoverable).toBeUndefined();
+  const resCode = await postRetry(interruptedVersion);
+  expect(resCode.status).toBe(409);
+  const bodyCode = await resCode.json();
+  expect(bodyCode.result).toBe("unretryable");
+  expect(bodyCode.error).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("blocked");
+
+  // 2. Legacy creation_interrupted record (no reason.code, only legacy message) -> 409 unretryable
+  const legacyVersion = "manual-20261225180500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    legacyVersion,
+    JSON.stringify({
+      repo,
+      version: legacyVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 5, 0),
+      message: "Creation interrupted. Inspect branch before retrying.",
+    }),
+  ]);
+  const resLegacy = await postRetry(legacyVersion);
+  expect(resLegacy.status).toBe(409);
+  const bodyLegacy = await resLegacy.json();
+  expect(bodyLegacy.result).toBe("unretryable");
+  expect(bodyLegacy.error).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("blocked");
+
+  // 3. Genuine stale conflict (retrying an older version when a newer release exists) -> 409 stale
+  const resStaleVersion = await postRetry(interruptedVersion);
+  expect(resStaleVersion.status).toBe(409);
+  const bodyStaleVersion = await resStaleVersion.json();
+  expect(bodyStaleVersion.result).toBe("stale");
+  expect(bodyStaleVersion.error).toBe(
+    "La release cambió o ya hay otra en curso. Actualizá el panel.",
+  );
+
+  // 4. Genuine stale conflict (target release already done) -> 409 stale
+  const doneVersion = "manual-20261225181000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    doneVersion,
+    JSON.stringify({
+      repo,
+      version: doneVersion,
+      state: "done",
+      start: Date.UTC(2026, 11, 25, 18, 10, 0),
+      message: "Production deployment done",
+    }),
+  ]);
+  const resStaleState = await postRetry(doneVersion);
+  expect(resStaleState.status).toBe(409);
+  const bodyStaleState = await resStaleState.json();
+  expect(bodyStaleState.result).toBe("stale");
+  expect(bodyStaleState.error).toBe(
+    "La release cambió o ya hay otra en curso. Actualizá el panel.",
+  );
+
+  // 5. Recoverable creation_interrupted with an existing PR is allowed to retry (transitions to checking)
+  const recoverableVersion = "manual-20261225181500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    recoverableVersion,
+    JSON.stringify({
+      repo,
+      version: recoverableVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 15, 0),
+      pr: 88,
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const resRecoverable = await postRetry(recoverableVersion);
+  expect(resRecoverable.status).toBe(200);
+  const bodyRecoverable = await resRecoverable.json();
+  expect(bodyRecoverable.result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("checking");
+
+  // 6. Recoverable creation_interrupted with a pending write (no pr/merge) projects recoverable: true and retries to creating
+  panel.worker.q.db.run("UPDATE releases SET data=? WHERE repo=? AND version=?", [
+    JSON.stringify({ ...panel.releases.listRecentPerRepo([repo], 1)[0], state: "done" }),
+    repo,
+    recoverableVersion,
+  ]);
+  const writeVersion = "manual-20261225182000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    writeVersion,
+    JSON.stringify({
+      repo,
+      version: writeVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 20, 0),
+      write: { op: "ref", at: Date.UTC(2026, 11, 25, 18, 20, 0), sync: false },
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapWrite = await (await send("/data")).json();
+  const projectedWrite = snapWrite.releases.find((r: any) => r.version === writeVersion);
+  expect(projectedWrite?.recoverable).toBeTrue();
+  expect(Object.hasOwn(projectedWrite, "write")).toBeFalse();
+  const resWrite = await postRetry(writeVersion);
+  expect(resWrite.status).toBe(200);
+  expect((await resWrite.json()).result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("creating");
+
+  // 7. Recoverable creation_interrupted with resumeCreation (no pr/merge) projects recoverable: true and retries to creating
+  panel.worker.q.db.run("UPDATE releases SET data=? WHERE repo=? AND version=?", [
+    JSON.stringify({ ...panel.releases.listRecentPerRepo([repo], 1)[0], state: "done" }),
+    repo,
+    writeVersion,
+  ]);
+  const resumeVersion = "manual-20261225182500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    resumeVersion,
+    JSON.stringify({
+      repo,
+      version: resumeVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 25, 0),
+      resumeCreation: "pull",
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapResume = await (await send("/data")).json();
+  const projectedResume = snapResume.releases.find((r: any) => r.version === resumeVersion);
+  expect(projectedResume?.recoverable).toBeTrue();
+  expect(Object.hasOwn(projectedResume, "resumeCreation")).toBeFalse();
+  const resResume = await postRetry(resumeVersion);
+  expect(resResume.status).toBe(200);
+  expect((await resResume.json()).result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("creating");
+});
+
 test("leading-zero integers normalize cleanly on /dashboard/worker while bounds and negatives remain rejected", async () => {
   const { panel, send, login } = setup("42", {
     NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_zero",
@@ -27469,4 +28236,334 @@ test("manual release 409 without snapshot or with zero publishable projects keep
   );
   expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
   expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
+});
+
+test("#help renders search, four topic tabs, plain-language default copy, and collapsed Detalles técnicos disclosures", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  const helpButtons = page.match(/<button[^>]*data-help[^>]*>/g) ?? [];
+  expect(helpButtons.length).toBeGreaterThanOrEqual(4);
+  for (const tag of helpButtons) {
+    expect(tag).toContain('aria-haspopup="dialog"');
+    expect(tag).toMatch(/data-help-topic="(resumen|loops|lotes|metricas|auto)"/);
+  }
+  expect(page).toContain('data-help data-help-topic="lotes"');
+  expect(page).toContain('data-help data-help-topic="resumen"');
+
+  const helpMatch = page.match(/<dialog id="help"[\s\S]*?<\/dialog>/);
+  expect(helpMatch).toBeTruthy();
+  const helpHtml = helpMatch![0];
+
+  expect(helpHtml).toContain('id="help-search"');
+  expect(helpHtml).toContain('id="help-clear"');
+  expect(helpHtml).toContain('id="help-empty"');
+  expect(helpHtml).toContain('id="batch-rule"');
+  expect(helpHtml).toContain('<ol class="steps">');
+  expect(helpHtml.match(/<dl class="guide">/g)?.length).toBe(2);
+
+  for (const topic of ["resumen", "loops", "lotes", "metricas"]) {
+    expect(helpHtml).toContain(`data-topic="${topic}"`);
+    expect(helpHtml).toContain(`data-help-panel="${topic}"`);
+  }
+
+  // Inaccurate UI claim and internal Python AST heuristics are completely removed
+  expect(helpHtml).not.toContain("reintentar descartes");
+  expect(helpHtml).not.toContain("EXPECTED_");
+  expect(helpHtml).not.toContain("pytest.raises");
+  expect(helpHtml).toContain("Reintentar consulta");
+
+  // Technical disclosures are native <details> collapsed by default
+  const detailsBlocks = helpHtml.match(/<details\b[^>]*>[\s\S]*?<\/details>/g) ?? [];
+  expect(detailsBlocks.length).toBeGreaterThanOrEqual(4);
+  for (const block of detailsBlocks) {
+    expect(block).not.toMatch(/<details\b[^>]*\bopen\b/);
+    expect(block).toContain("Detalles técnicos");
+  }
+
+  // Default visible HTML keeps closed <details> summaries and omits only collapsible bodies
+  const defaultVisibleHtml = helpHtml.replace(
+    /<details\b[^>]*>[\s\S]*?<\/details>/g,
+    (block) => block.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? "",
+  );
+  expect(defaultVisibleHtml).toContain("Detalles técnicos");
+  expect(defaultVisibleHtml).not.toContain("HTTP 429");
+  expect(defaultVisibleHtml).not.toContain("Retry-After");
+  expect(defaultVisibleHtml).not.toContain("80 °C");
+  expect(defaultVisibleHtml).not.toContain("stitch-ci");
+  expect(defaultVisibleHtml).not.toContain("<code>advice</code>");
+  expect(defaultVisibleHtml).not.toContain("<code>history</code>");
+
+  // Technical specs remain searchable inside collapsed Detalles técnicos bodies
+  const collapsedDetailsBodies = detailsBlocks
+    .map((block) => block.replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/, ""))
+    .join("\n");
+  expect(collapsedDetailsBodies).toContain("HTTP 429");
+  expect(collapsedDetailsBodies).toContain("Retry-After");
+  expect(collapsedDetailsBodies).toContain("80 °C");
+  expect(collapsedDetailsBodies).toContain("stitch-ci");
+  expect(collapsedDetailsBodies).toContain("<code>repo</code>");
+  expect(collapsedDetailsBodies).toContain("<code>page</code>");
+});
+
+test("openHelp selects contextual topics, infers active view, and filterHelp searches across topics with auto-expanding details", () => {
+  const { api, document, location } = createPanelHarness(sampleSnapshot(), { hash: "#resumen" });
+
+  const makeMockNode = (tagName: string, attrs: Record<string, string> = {}, text = "") => {
+    const attrMap = new Map<string, string>(Object.entries(attrs));
+    const dataset: Record<string, string> = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        dataset[camel] = v;
+      }
+    }
+    const node: any = {
+      tagName: tagName.toUpperCase(),
+      hidden: false,
+      open: false,
+      tabIndex: 0,
+      textContent: text,
+      dataset,
+      children: [] as any[],
+      setAttribute(name: string, value: string) {
+        attrMap.set(name, String(value));
+      },
+      getAttribute(name: string) {
+        return attrMap.get(name) ?? null;
+      },
+      removeAttribute(name: string) {
+        attrMap.delete(name);
+      },
+      querySelectorAll(sel: string) {
+        const out: any[] = [];
+        const walkNodes = (curr: any) => {
+          for (const child of curr.children ?? []) {
+            const match =
+              (sel === "[data-topic]" && child.getAttribute("data-topic") !== null) ||
+              (sel === "[data-help-panel]" && child.getAttribute("data-help-panel") !== null) ||
+              (sel === "[data-help-item]" && child.getAttribute("data-help-item") !== null) ||
+              (sel === "details[data-search-opened]" &&
+                child.tagName === "DETAILS" &&
+                (child.dataset.searchOpened === "1" ||
+                  child.getAttribute("data-search-opened") === "1"));
+            if (match) out.push(child);
+            walkNodes(child);
+          }
+        };
+        walkNodes(node);
+        return out;
+      },
+    };
+    return node;
+  };
+
+  const helpDialog = document.getElementById("help");
+  const helpBody = makeMockNode("div", { class: "dialog-body" });
+  helpBody.scrollTop = 180;
+  const searchInput = document.getElementById("help-search");
+  const clearBtn = document.getElementById("help-clear");
+  const statusEl = document.getElementById("help-status");
+  const emptyEl = document.getElementById("help-empty");
+
+  const tabs = [
+    makeMockNode("button", { "data-topic": "resumen", "aria-selected": "true" }),
+    makeMockNode("button", { "data-topic": "loops", "aria-selected": "false" }),
+    makeMockNode("button", { "data-topic": "lotes", "aria-selected": "false" }),
+    makeMockNode("button", { "data-topic": "metricas", "aria-selected": "false" }),
+  ];
+
+  const resumenCard = makeMockNode(
+    "article",
+    { "data-help-item": "" },
+    "Configuración de revisores y límites",
+  );
+  const loopsCard = makeMockNode(
+    "article",
+    { "data-help-item": "" },
+    "Acciones manuales: Usá Reintentar consulta o Actualizar loops.",
+  );
+  const loopsDetails = makeMockNode(
+    "details",
+    { "data-help-item": "" },
+    "Detalles técnicos: Ante HTTP 429 respeta Retry-After hasta 1 hora.",
+  );
+  const lotesGlossary = makeMockNode(
+    "div",
+    { "data-help-item": "" },
+    "Bloqueado: Hay una condición pendiente.",
+  );
+  const metricasCard = makeMockNode(
+    "article",
+    { "data-help-item": "" },
+    "Métricas y conteos: Abiertos, Revisados, Modificados, Rechazados.",
+  );
+
+  const panels = [
+    Object.assign(
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "resumen",
+        "data-help-label": "Resumen y configuración",
+      }),
+      { children: [resumenCard] },
+    ),
+    Object.assign(
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "loops",
+        "data-help-label": "Loops",
+      }),
+      { children: [loopsCard, loopsDetails], hidden: true },
+    ),
+    Object.assign(
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "lotes",
+        "data-help-label": "Lotes y PRs",
+      }),
+      { children: [lotesGlossary], hidden: true },
+    ),
+    Object.assign(
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "metricas",
+        "data-help-label": "Métricas y conteos",
+      }),
+      { children: [metricasCard], hidden: true },
+    ),
+  ];
+
+  const classes = new Set<string>();
+  helpDialog.classList = {
+    add: (c: string) => classes.add(c),
+    remove: (c: string) => classes.delete(c),
+    contains: (c: string) => classes.has(c),
+  };
+  helpDialog.children = [...tabs, ...panels];
+  helpDialog.querySelector = (sel: string) => (sel === ".dialog-body" ? helpBody : null);
+  helpDialog.querySelectorAll = (sel: string) => {
+    const out: any[] = [];
+    const walkNodes = (list: any[]) => {
+      for (const child of list) {
+        const match =
+          (sel === "[data-topic]" && child.getAttribute("data-topic") !== null) ||
+          (sel === "[data-help-panel]" && child.getAttribute("data-help-panel") !== null) ||
+          (sel === "[data-help-item]" && child.getAttribute("data-help-item") !== null) ||
+          (sel === "details[data-search-opened]" &&
+            child.tagName === "DETAILS" &&
+            (child.dataset.searchOpened === "1" ||
+              child.getAttribute("data-search-opened") === "1"));
+        if (match) out.push(child);
+        if (child.children?.length) walkNodes(child.children);
+      }
+    };
+    walkNodes(helpDialog.children);
+    return out;
+  };
+
+  // 1. Explicit contextual topic selection clears search and resets scroll
+  searchInput.value = "previo";
+  api.openHelp("lotes");
+  expect(helpDialog.open).toBeTrue();
+  expect(searchInput.value).toBe("");
+  expect(helpBody.scrollTop).toBe(0);
+  expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+  expect(panels[2].hidden).toBeFalse();
+  expect(panels[0].hidden).toBeTrue();
+
+  // 2. Auto topic inference from active dashboard hash
+  location.hash = "#loops";
+  api.openHelp("auto");
+  expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+  expect(panels[1].hidden).toBeFalse();
+
+  location.hash = "#prs";
+  api.openHelp();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(panels[3].hidden).toBeFalse();
+
+  // 3. Accent-insensitive search across all topics
+  const metricHits = api.filterHelp("metricas");
+  expect(metricHits).toBe(1);
+  expect(classes.has("help-searching")).toBeTrue();
+  expect(clearBtn.hidden).toBeFalse();
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels[0].hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(panels[3].getAttribute("role")).toBe("tabpanel");
+  expect(statusEl.textContent).toContain("1 resultado");
+
+  // 4. Cross-topic search (active topic is "metricas", match is only in "loops")
+  // syncs tab selection to the visible topic and auto-expands <details>
+  expect(loopsDetails.open).toBeFalse();
+  const techHits = api.filterHelp("HTTP 429");
+  expect(techHits).toBe(1);
+  expect(panels[1].hidden).toBeFalse();
+  expect(panels[3].hidden).toBeTrue();
+  expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[1].tabIndex).toBe(0);
+  expect(tabs[3].getAttribute("aria-selected")).toBe("false");
+  expect(tabs[3].tabIndex).toBe(-1);
+  expect(panels[1].getAttribute("role")).toBe("tabpanel");
+  expect(loopsDetails.hidden).toBeFalse();
+  expect(loopsDetails.open).toBeTrue();
+  expect(loopsDetails.dataset.searchOpened).toBe("1");
+
+  // 5. Multi-topic search clears single-tab selection and exposes result panels as regions
+  const multiHits = api.filterHelp("revis");
+  expect(multiHits).toBe(2);
+  expect(panels[0].hidden).toBeFalse();
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels[1].hidden).toBeTrue();
+  expect(panels[2].hidden).toBeTrue();
+  expect(tabs.every((t) => t.getAttribute("aria-selected") === "false")).toBeTrue();
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(tabs[0].tabIndex).toBe(-1);
+  expect(panels.every((p) => p.getAttribute("role") === "region")).toBeTrue();
+
+  // 6. Clearing search restores previously active topic ("metricas"), tabpanel roles, and collapses details
+  api.filterHelp("");
+  expect(loopsDetails.open).toBeFalse();
+  expect(classes.has("help-searching")).toBeFalse();
+  expect(clearBtn.hidden).toBeTrue();
+  expect(statusEl.hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+  expect(tabs[1].tabIndex).toBe(-1);
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels[1].hidden).toBeTrue();
+  expect(panels.every((p) => p.getAttribute("role") === "tabpanel")).toBeTrue();
+
+  // 7. Empty state when no topic matches deselects all tabs and restores on clear
+  const zeroHits = api.filterHelp("termino-inexistente-xyz");
+  expect(zeroHits).toBe(0);
+  expect(emptyEl.hidden).toBeFalse();
+  expect(statusEl.textContent).toContain("Sin resultados");
+  expect(panels.every((p) => p.hidden)).toBeTrue();
+  expect(tabs.every((t) => t.getAttribute("aria-selected") === "false")).toBeTrue();
+  expect(tabs[3].tabIndex).toBe(0);
+
+  api.filterHelp("");
+  expect(emptyEl.hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels.every((p) => p.getAttribute("role") === "tabpanel")).toBeTrue();
+});
+
+test("panel.css stacks full-width .picker above #loop-settings at max-width: 600px without requiring #new", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  const mobileBlock = css.match(/@media\s*\(max-width:\s*600px\)\s*\{[\s\S]*?\n\}/);
+  expect(mobileBlock).not.toBeNull();
+  const block = mobileBlock?.[0] ?? "";
+  expect(block).toMatch(
+    /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s*\{[^}]*flex-wrap:\s*wrap;[^}]*width:\s*100%;/s,
+  );
+  expect(block).toMatch(
+    /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s+\.picker\s*\{[^}]*flex-basis:\s*100%;[^}]*max-width:\s*none;[^}]*min-width:\s*0;/s,
+  );
+  expect(block).not.toContain(":has(#new:not([hidden]))");
 });

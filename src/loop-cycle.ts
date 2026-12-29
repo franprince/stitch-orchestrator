@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { autonomousHold, reservations } from "./auto-recovery";
+import { BookmarkGroup } from "./bookmark-group";
 import { mapWithConcurrency } from "./concurrency";
-import { githubRetryAt, loopPullAPI } from "./github";
+import { GitHubError, githubRetryAt, loopPullAPI } from "./github";
 import {
   accepting,
   type Board,
@@ -68,6 +69,7 @@ const syncing = "Esperando la sincronización con Stitch.";
 const credits = "Cupo de modelos agotado.";
 const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
 const GOAL_CONCURRENCY = 4;
+const admissionLifetime = 15 * 60_000;
 const noWork = (b: Board, id: string) =>
   !(b.activeInsights ?? []).some((i) => !i.goals.length || i.goals.includes(id)) &&
   !b.solutions.some((s) => s.goals.includes(id)) &&
@@ -93,7 +95,29 @@ export class LoopCycle {
   recheck(repo: string, num: number, sha: string) {
     this.requested.set(repo + "/" + num, sha);
   }
-  private holds = new Map<string, { sha: string; reason: string; progress?: boolean }>();
+  private holds = new Map<
+    string,
+    {
+      sha: string;
+      reason: string;
+      progress?: boolean;
+      repair?: { batch: string; session: string; base: string; task: string; at: number };
+    }
+  >();
+  timeoutRepair(board: Board, batch: Batch, num: number, sha: string, base: string) {
+    const tasks = board.tasks.filter((t) => t.pr === num);
+    if (tasks.length !== 1 || tasks[0].ambiguousPR || tasks[0].state !== "COMPLETED") return false;
+    const hold = this.holds.get(batch.repo + "/" + tasks[0].id);
+    return (
+      !!hold?.repair &&
+      hold.sha === sha &&
+      hold.repair.batch === batch.id &&
+      hold.repair.session === batch.session &&
+      hold.repair.base === base &&
+      Date.now() - hold.repair.at < admissionLifetime &&
+      hold.repair.task === this.association(board, tasks[0])
+    );
+  }
   private approvals;
   held(repo: string, id: string, sha: string) {
     const entry = this.holds.get(repo + "/" + id);
@@ -164,7 +188,8 @@ export class LoopCycle {
   admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
     const key = repo + "/" + num + "/" + sha;
     const value = this.getApproved(key);
-    if (!value || Date.now() - value.at >= 900000 || (base && base !== value.base)) return false;
+    if (!value || Date.now() - value.at >= admissionLifetime || (base && base !== value.base))
+      return false;
     const matches = board.tasks.filter((t) => t.pr === num);
     return (
       matches.length === 1 &&
@@ -233,16 +258,80 @@ export class LoopCycle {
     // Give a verified PC response a chance before it expires. inspect()
     // still checks the live base, approval and jobs before any merge.
     const ready = freshChecks(this.db, repo);
+    const group =
+      repo === "bookmark-save" && subscription && !this.config.batches.includes(repo)
+        ? new BookmarkGroup(
+            this.db,
+            this.effects,
+            board.workspace,
+            this.config.batchSize?.() ?? 1,
+            () => current() && !board.readOnly && !signal?.aborted,
+          )
+        : undefined;
+    // Resume work already synchronized by an older worker. This affects
+    // scheduling only. The new commit still needs an independent review.
+    const synchronized = new Set<number>();
+    if (group)
+      for (const t of relevant) {
+        const row = t.pr ? rows.get(t.pr) : undefined;
+        if (row?.state !== "OPEN" || row.sha === prior.get(row.num)?.sha) continue;
+        const update = this.effects.latest(
+          repo,
+          "loop-update-branch",
+          board.workspace + "/pr/" + row.num,
+        );
+        if (
+          update?.state === "sent" &&
+          update.created > Date.now() - 3600000 &&
+          update.result !== row.sha &&
+          !this.recent.has(board.workspace + "/" + t.id)
+        )
+          synchronized.add(row.num);
+      }
+    // Keep space for collecting pending reviews and rotating the backlog.
+    // A receipt ranks a task, never authorizes it. inspect rechecks the
+    // current patch, task, feedback and base before offering it to a group.
+    const readyMembers = new Set<string>();
+    if (group) {
+      for (const t of relevant
+        .filter((t) => t.state === "COMPLETED" && t.pr)
+        .sort((a, b) => seen(a) - seen(b))) {
+        const n = t.pr!;
+        const row = rows.get(n);
+        const job = prior.get(n);
+        if (
+          row?.state !== "OPEN" ||
+          row.draft ||
+          row.conflict ||
+          row.rejected ||
+          t.ambiguousPR ||
+          t.remoteArchived
+        )
+          continue;
+        if (job?.sha === row.sha && job.approved) readyMembers.add(t.id);
+        if (readyMembers.size === 2) break;
+      }
+    }
     const priority = (t: LoopTask) => {
       const sha = t.pr && rows.get(t.pr)?.sha;
       if (t.pr && sha) {
         if (this.requested.get(repo + "/" + t.pr) === sha) return 4;
         if (ready.get(t.pr) === sha) return 3;
+        if (group?.priority(t.pr, sha)) return 2;
         // The completion request is already acknowledged. Revisit the
         // changed task once before the PC check expires.
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
       }
-      return Number(pending.has(t.id));
+      if (readyMembers.has(t.id)) return 1.5;
+      if (pending.has(t.id)) return 1;
+      if (
+        group &&
+        t.state === "COMPLETED" &&
+        t.pr &&
+        !this.recent.has(board.workspace + "/" + t.id)
+      )
+        return 0.75;
+      return t.pr && synchronized.has(t.pr) ? 0.5 : 0;
     };
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;
@@ -268,7 +357,8 @@ export class LoopCycle {
         if (this.effects.pendingRefresh(repo, base)) return false;
         refreshBase = base;
       }
-      const size = this.config.batches.includes(repo) ? (this.config.batchSize?.() ?? 1) : 1;
+      const size =
+        group || this.config.batches.includes(repo) ? (this.config.batchSize?.() ?? 1) : 1;
       const single =
         isolated || item.conflict || item.incomplete || inspectionOnly(item) || largeChange(item);
       if (
@@ -686,13 +776,19 @@ export class LoopCycle {
           }
         }
         if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
+        // A new inspection invalidates the preceding split decision even if it fails.
+        const previous = this.holds.get(repo + "/" + t.id);
+        if (previous) delete previous.repair;
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
         const result = await this.review.inspect(
           repo,
           board,
           t,
           row,
-          batch?.reviewVerdict === "blocked",
+          // A queued source needs admission before its independent retry.
+          // Carrying the original batch veto into that review makes approval
+          // impossible. Live findings and the admission-only guard still apply.
+          !queuedRecovery && batch?.reviewVerdict === "blocked",
           eligible,
           verified,
           {
@@ -702,11 +798,14 @@ export class LoopCycle {
             priorRegression:
               row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
             claimRefresh,
+            group,
             admissionOnly: retry
               ? { base: retry.timeoutRetry ? undefined : retry.base_sha }
-              : queuedRecovery || stranded || expired
-                ? {}
-                : undefined,
+              : expired
+                ? { checkSiblingRepair: expired.items.length > 1 }
+                : queuedRecovery || stranded
+                  ? {}
+                  : undefined,
             signal,
           },
         );
@@ -728,6 +827,16 @@ export class LoopCycle {
             sha: row.sha,
             reason: result.note,
             progress: result.progress,
+            ...(expired?.session &&
+              result.repairBase && {
+                repair: {
+                  batch: expired.id,
+                  session: expired.session,
+                  base: result.repairBase,
+                  task: this.association(board, t),
+                  at: Date.now(),
+                },
+              }),
           });
         if (result.action === "handoff" && row && result.base) {
           if (
@@ -827,6 +936,37 @@ export class LoopCycle {
           return;
         }
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
+      }
+    }
+    if (group && current() && !board.readOnly) {
+      try {
+        const heads = new Map<number, string>();
+        for (const t of relevant) {
+          const row = t.pr ? rows.get(t.pr) : undefined;
+          if (
+            row?.state === "OPEN" &&
+            !row.draft &&
+            !row.conflict &&
+            !row.rejected &&
+            !t.ambiguousPR &&
+            row.base === "develop" &&
+            (t.state === "COMPLETED" || t.state === "FAILED") &&
+            board.tasks.filter((other) => other.pr === row.num).length === 1
+          )
+            heads.set(row.num, row.sha);
+        }
+        await group.advance(heads);
+        for (const t of relevant)
+          if (t.pr && group.description(t.pr)) waiting(t, group.description(t.pr)!);
+      } catch (error) {
+        console.warn(
+          "Bookmark Save integration deferred",
+          error instanceof GitHubError
+            ? error.message
+            : error instanceof Error
+              ? error.name
+              : "unknown",
+        );
       }
     }
     const toAssess: Array<{ goal: Goal; issue: string }> = [];

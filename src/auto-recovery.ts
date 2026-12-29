@@ -24,6 +24,7 @@ export type Resolution = {
   reason: string;
   next?: string;
   loopHead?: string;
+  timeoutRepair?: true;
 };
 
 export const astraReviewWait = "Astra limitó la revisión. Se reintentará cuando haya cupo.";
@@ -489,6 +490,10 @@ async function assess(
   const item = source.item;
   const sha = item.head_sha;
   const same = includesRevision(b, pr, sha);
+  const repair = b.recovery?.find(
+    (r) => r.pr === pr && r.timeoutRepair && r.sha === sha && r.status === "waiting",
+  );
+  if (same && repair && resultTimedOut(b)) return repair;
   if (same && b.scopeRepair)
     return { pr, sha, status: "waiting", reason: b.message || "Se espera un cambio en el PR." };
   const reassess = same && !inspectionOnly(item) && (await obsoleteInspection(api, b, item));

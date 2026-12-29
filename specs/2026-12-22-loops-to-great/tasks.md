@@ -133,3 +133,11 @@ Production rollout is separate. Deploy worker and dashboard after CI and verify 
 - [x] Update the Loops spec, implementation plan, spec index, README operator guide, and dashboard help (`#help`) to document preemption behavior, `loop_model_calls` accounting, and in-flight routine completion.
 
 Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript (`tsc --noEmit`), `1,167` Bun tests (`18,072` assertions across `66` files), and `56` PC CI Python tests. Provider responses were simulated; production worker and dashboard rollout is separate.
+
+## Automatic progress across projects
+
+- [x] Verify rotation under simultaneous direct and subscription budgets.
+- [x] Reproduce the blocked recovery cycle and test admission with current evidence.
+- [x] Check the displayed waits, operator documentation and repository gates.
+
+Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 Bun tests and 73 offline PC CI tests. The tests simulated provider responses. Production rollout and verification remain separate.

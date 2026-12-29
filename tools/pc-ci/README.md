@@ -6,9 +6,31 @@ El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesi
 
 En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir los PRs de ese proyecto de la cola de respaldo. **GitHub con respaldo en la PC** vuelve a habilitar la consulta. El ajuste no cancela trabajos en curso ni altera los checks necesarios, la instalación de workflows, la revisión con Codex, las releases o el post-merge.
 
+## Ruta directa de Bookmark Save
+
+En Bookmark Save, Actions puede mostrar la ejecución como `pending` aunque el job `Stitch verify` esté en `queued`. Para la primera ejecución directa, el worker y la PC comprueban que sea el único job, que no tenga runner asignado y que coincidan la etiqueta, el PR, la base y el commit. Esto permite gestionar la espera. La integración sigue requiriendo pruebas exitosas.
+
+El timer de usuario `stitch-billing.timer` consulta al worker y a GitHub cada minuto. Ante un rechazo de facturación verificado en el último PR de Stitch del proyecto privado, registra el run y su vencimiento en la variable de Actions `STITCH_PC_BILLING`. La hora se calcula desde el inicio del intento alojado. El timer borra la variable al vencer el plazo de una hora, al pausar el proyecto o al elegir **Solo GitHub**. Requiere la PC conectada, acceso SSH al worker y permisos locales de escritura de variables del repositorio. Un reinicio conserva la hora original.
+
+El worker selecciona primero los PRs aprobados de Bookmark Save y pide un único job para la rama temporal `stitch/integration-…` de cada conjunto. Conserva la selección en `bookmark_groups` y los comprobantes de publicación en `loop_effects`. La PC exige la solicitud del worker para el PR de integración. Una etiqueta en cola en un PR original no autoriza otra VM. Una espera individual por facturación puede quedar pendiente mientras se verifica un lote independiente. El agente sigue ejecutando una VM por vez.
+
+La plantilla de `develop` elige `stitch-direct-ID` para los nuevos checks de ramas internas `stitch/` del propietario o Stitch. El agente espera la aprobación y la solicitud del worker para iniciar la VM. Comprueba ambos commits, la plantilla, el actor, el único job y su etiqueta. La ruta directa conserva el mismo run y exige el paso **Run project checks**. El rechazo inicial que activó el modo sigue su respaldo habitual con `stitch-ci-pc`. Al vencer el plazo se prueba GitHub con el próximo trabajo real. Las releases, el post-merge y Dependabot conservan su ruta.
+
+Instalá el worker y el agente actualizado entre trabajos. Actualizá el workflow de Bookmark Save con la plantilla exacta de este directorio mediante un PR verificado. Desde la raíz del orquestador ejecutá lo siguiente.
+
+```sh
+install -m 600 tools/pc-ci/billing.py ~/.local/share/stitch-ci/
+install -m 644 tools/pc-ci/stitch-billing.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-billing.timer
+journalctl --user -u stitch-billing.service -n 10
+```
+
+Para desactivar el cambio elegí **Solo GitHub** y comprobá que desaparezca la variable antes de detener el timer. Si la PC está desconectada, los trabajos directos pueden quedar en cola hasta que se reconecte. Conservá el agente actualizado para los pedidos en curso.
+
 ## Cuenta del agente
 
-El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor predeterminado `franprince`. Debe coincidir con la cuenta personal configurada en el worker y en la sesión de GitHub de la PC. Una cuenta inválida impide el arranque. Los proyectos de otro propietario se descartan. No compartas el directorio de reservas entre cuentas. Para actualizar, instalá juntos `agent.py`, `enroll.py`, `native.py` y `postmerge.py` entre jobs y reiniciá `stitch-ci.service`. La verificación especial de producción de Asaichi sigue limitada a la cuenta original.
+El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor predeterminado `franprince`. Debe coincidir con la cuenta personal configurada en el worker y en la sesión de GitHub de la PC. Una cuenta inválida impide el arranque. Los proyectos de otro propietario se descartan. No compartas el directorio de reservas entre cuentas. Para actualizar, instalá juntos `agent.py`, `thermal_retry.py`, `enroll.py`, `native.py` y `postmerge.py` entre jobs y reiniciá `stitch-ci.service`. La verificación especial de producción de Asaichi sigue limitada a la cuenta original.
 
 ## Proyectos importados
 
@@ -48,13 +70,17 @@ Las ramas `stitch-pc/post-RAMA-SHA` y su variante con sufijo de intento contiene
 
 El resultado aparece en GitHub en el commit integrado como **Stitch post-merge / RAMA** con enlace a Actions. Solo se informa éxito después de comprobar de nuevo la punta, la membresía, los intentos, los runners y los pasos. Si GitHub ya verificó directamente el push no se agrega otro estado. Los rechazos originales se conservan. Para diagnosticar, revisá `journalctl --user -u stitch-ci.service`, Actions y las reservas en `~/.local/share/stitch-ci/postmerge/PROYECTO/RAMA-SHA/`. Una respuesta ambigua bloquea escrituras duplicadas. Verificá las referencias antes de intervenir.
 
-Para actualizar, instalá `postmerge.py` junto a `agent.py` con el servicio entre jobs y reinicialo. La sesión local de GitHub necesita publicar workflows en ramas de verificación y estados de commit, además de administrar runners. El worker conserva sus permisos. Volver a la versión anterior del agente entre jobs desactiva este respaldo y conserva las reservas.
+Para actualizar, instalá `postmerge.py` y `thermal_retry.py` junto a `agent.py` con el servicio entre jobs y reinicialo. La sesión local de GitHub necesita publicar workflows en ramas de verificación y estados de commit, además de administrar runners. El worker conserva sus permisos. Volver a la versión anterior del agente entre jobs desactiva este respaldo y conserva las reservas.
 
 ## Releases de Asaichi Coffee
 
 Para `asaichi-coffee` habilitado en `RELEASE_REPOS`, el worker puede ofrecer a la PC el último candidato verificado de `release/*` a `main`. La PC comprueba la rama, el PR abierto, los tres commits y el workflow de la punta contra el de `develop`. Antes de agregar la etiqueta comprueba la anotación de facturación de cada job fallido. Una respuesta perdida conserva la reserva por ejecución e intento.
 
-La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit, un fallo de pruebas o un intento ambiguo impiden usar ese resultado. Si la PC está desconectada, rige el plazo configurado para la release. El backup y el despliegue quedan fuera del respaldo.
+La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit o un intento ambiguo impiden usar ese resultado. El backup y el despliegue quedan fuera del respaldo.
+
+Si un job obligatorio se ejecutó y falló, Stitch marca la release como **Falló** y libera el proyecto para lotes de `develop`, aunque queden jobs en cola. La PC puede investigar la última release nocturna programada dentro de su plazo original. Requiere la reserva local del primer respaldo, las anotaciones de facturación, la rama y los commits registrados, el workflow verificado y los cuatro jobs del mismo intento. Al menos un job fallido debe tener la anotación de GitHub que confirma la desconexión del runner. Otro job del mismo intento puede haber agotado su plazo si GitHub lo canceló y registró exactamente el límite de ese job (10 minutos para Verify, 5 para Security audit y 15 para Integration tests y Container image). Se requiere un paso exitoso y ningún paso fallido. Una cancelación manual o un vencimiento aislado no habilitan la recuperación. Un paso fallido, una pausa o un resultado ambiguo impiden la recuperación.
+
+La PC completa los jobs en cola del primer intento. Cuando termina la ejecución, confirma la desconexión por SSH. El worker revisa de nuevo el candidato y las revisiones antes de aceptar la solicitud. La PC guarda `dispatched/recovery-ID` antes de pedir una sola repetición completa de la misma ejecución. Si se pierde la respuesta, la reserva evita otra solicitud. El worker exige el intento 2 con los cuatro jobs ejecutados con éxito. Si avanzó `develop`, vuelve a validar la actualización y exige CI nuevo. No se cancelan jobs ni se combinan resultados. El reintento necesita permisos de escritura de Actions en la sesión local. Actualizá el worker y, entre jobs, instalá juntos `agent.py`, `thermal_retry.py` y `thermal.py` antes de reiniciar el servicio.
 
 Primero integrá el workflow de Asaichi en `develop`. Actualizá `agent.py` con el servicio local inactivo entre jobs, reiniciá el servicio y desplegá el worker. Para verificar sin publicar, usá `bun --no-env-file src/service.ts refresh-release asaichi-coffee 353` dentro del worker. Compará la ejecución inicial, sus anotaciones y los cuatro resultados de la nueva ejecución con los commits del PR. La verificación solo puede actualizar el PR de release existente.
 
@@ -83,7 +109,7 @@ curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-am
 curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
 "$scripts/prepare.sh"
 "$scripts/smoke.sh"
-install -m 600 "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
+install -m 600 "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
 install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
 install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
 printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env
@@ -91,11 +117,11 @@ systemctl --user daemon-reload
 systemctl --user enable --now stitch-ci.service
 ```
 
-El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. La VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
+El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
 ## Confirmación de Loops
 
-Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en la consulta `bun src/pc-queue.ts managed`.
+Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 600 tools/pc-ci/thermal_retry.py ~/.local/share/stitch-ci/`, `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en la consulta `bun src/pc-queue.ts managed`.
 
 Si el resumen de GitHub no confirma un respaldo de **Stitch verify**, la PC lee todos los checks y estados del commit, las anotaciones de facturación y los pasos reales. Confirma por SSH con `bun src/loop-checks.ts ID` solo el pedido vigente, ligado al PR, rama, base, punta, ejecución y job. La lectura de un job ya terminado puede esperar hasta 30 minutos si la VM está ocupada. El comprobante dura tres minutos y tiene prioridad en el próximo ciclo. Los pedidos de ejecución y de etiquetas siguen venciendo a los tres minutos. El worker vuelve a verificar la aprobación, los jobs y el estado de merge. Un check adicional fallido o pendiente impide la confirmación. Buscá **Loop CI** en el registro del servicio.
 
@@ -106,7 +132,8 @@ Si el propio PR conserva la base de un respaldo anterior, el worker puede pedir 
 En Linux con sensores Intel `coretemp`, podés activar el monitor para todos los proyectos del agente. Instalalo desde la raíz del repo entre jobs. Conservá los límites locales de CPU y memoria. Este archivo reemplaza el control anterior de arranque con el mismo nombre.
 
 ```bash
-install -m 600 tools/pc-ci/thermal.py ~/.local/share/stitch-ci/
+install -m 600 tools/pc-ci/thermal.py tools/pc-ci/thermal_retry.py ~/.local/share/stitch-ci/
+install -m 700 tools/pc-ci/agent.py tools/pc-ci/vm.sh ~/.local/share/stitch-ci/
 mkdir -p ~/.config/systemd/user/stitch-ci.service.d
 install -m 644 tools/pc-ci/60-startup-headroom.conf ~/.config/systemd/user/stitch-ci.service.d/
 systemctl --user daemon-reload
@@ -114,9 +141,21 @@ systemctl --user restart stitch-ci.service
 journalctl --user -u stitch-ci.service -f
 ```
 
-El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. A partir de 80 °C o si falla la lectura, suspende el grupo del agente, incluida la VM activa. El monitor sigue ejecutándose. Para arrancar o continuar exige un minuto seguido por debajo de 70 °C, con carga media de un minuto menor que 6 y al menos 16 GiB disponibles. Si falta el sensor, queda en espera. Los registros indican `waiting to start`, `started`, `paused` y `resumed`.
+El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. Desde 76 °C hasta menos de 80 °C limita el trabajo del agente y su VM a 100 ms cada 500 ms para mantener la conexión. A partir de 80 °C o si falla la lectura, suspende el grupo por completo. Con una lectura inferior a 80 °C y al menos 1 GiB disponible puede reanudar el trabajo limitado. Una temperatura alta sostenida puede interrumpir la conexión.
+
+Para recuperar la velocidad normal o arrancar otra VM, con una cuota de hasta un núcleo exige tres lecturas seguidas por debajo de 76 °C en cuatro segundos. Con una cuota mayor o sin cuota, exige un minuto seguido por debajo de 70 °C. El agente recibe del monitor la autorización para iniciar nuevas VMs. Los registros indican `waiting to start`, `started`, `throttled`, `paused` y `resumed`.
+
+Antes de registrar cada runner y otra vez al lanzar QEMU, el agente mide los recursos. Asigna entre 2 y 6 GiB en pasos de 512 MiB, hasta la mitad de la memoria disponible. Deja 512 MiB adicionales dentro de los límites de memoria del servicio para el agente y QEMU. Con 6 GiB disponibles y margen suficiente en el servicio, asigna 3 GiB. Ajusta de 1 a 4 vCPU según la afinidad, la carga de un minuto, la memoria y la cuota del servicio. Desde 70 °C usa una sola vCPU. Si hay menos de 4 GiB disponibles, falta margen en el servicio o la carga alcanza el número de CPU permitidas, aplaza la VM y vuelve a evaluar la solicitud en otro ciclo. Buscá `waiting for capacity` y `Stitch CI VM` en el registro. La VM conserva su tamaño durante el job.
 
 La suspensión conserva los procesos. Los plazos de GitHub, las conexiones y los temporizadores de los jobs siguen corriendo. Si vence un plazo, revisá el resultado real en Actions y la reserva antes de reintentar. El monitor no cambia los estados de GitHub. Para volver al servicio sin monitor, entre jobs mové el archivo `60-startup-headroom.conf` fuera del directorio de configuración, recargá systemd y reiniciá el servicio.
+
+### Reintento por timeout térmico
+
+Los PRs y lotes de Loop con el workflow administrado pueden repetir una vez la misma ejecución. Durante diez minutos tras el primer fallo de **Run project checks** en la PC, el worker conserva el candidato para que el agente compruebe el job. Aplica tanto al envío directo como al respaldo por facturación. Requiere permiso de escritura de Actions. El agente vuelve a comprobar la cola, el PR privado, la base, la punta y el workflow antes de solicitar el intento 2.
+
+El supervisor registra los intervalos de suspensión completa por temperatura de cada VM en el host. El agente contrasta `thermal/NOMBRE_DEL_RUNNER` con el runner de GitHub. Exige una suspensión dentro del paso fallido que cubra al menos el timeout más largo indicado por Vitest. Solo admite vencimientos de tests o hooks. La reducción de velocidad, la pérdida de telemetría, otros errores o una ejecución sin registro local impiden repetirla.
+
+Antes de solicitar el reintento, exige un minuto seguido por debajo de 76 °C y capacidad para arrancar la VM. Reserva `dispatched/thermal-ID` antes del pedido a GitHub. Si la respuesta se pierde, consultá el historial del run. La reserva evita duplicados tras reinicios. El segundo intento debe ejecutar los checks y pasar todas las verificaciones. Si vuelve a fallar o vence la ventana de inspección, se aplica el manejo habitual del fallo. No se reabren lotes cerrados.
 
 ## Operación
 

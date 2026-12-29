@@ -1,4 +1,4 @@
-import { checks, matchesRunPR, workflows } from "./ci-config";
+import { attemptJobsPath, checks, matchesRunPR, workflows } from "./ci-config";
 import type { API } from "./github";
 import { fullName } from "./queue";
 import type { Batch } from "./worker";
@@ -6,7 +6,11 @@ import type { Batch } from "./worker";
 export const pcWait = "GitHub no inició los checks. Esperando verificación de cupo desde la PC.";
 type Refusal = { run: number; attempt: number; checkIds: number[] };
 export type NativeFlow = Refusal & { workflow: string; jobs: string[] };
-export type PCRequest = Refusal & { custom?: NativeFlow[] };
+export type PCRequest = Refusal & {
+  custom?: NativeFlow[];
+  direct?: true;
+  thermal?: { run: number; job: number; until: number };
+};
 export function waitingOnPC(b: Batch): b is Batch & { pc: PCRequest; pr: number; head: string } {
   return (
     (b.state === "hold" || b.state === "waiting") &&
@@ -42,9 +46,7 @@ export async function unstarted(
   )
     return;
   const result =
-    payload !== undefined
-      ? (payload ?? {})
-      : await api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100");
+    payload !== undefined ? (payload ?? {}) : await api(attemptJobsPath(run.id, run.run_attempt));
   return refusedJobs(result, repo, sha, run, required);
 }
 
