@@ -41,3 +41,7 @@ minute below 70 °C. Require 1 GiB available to resume. Re-evaluate host load, a
 RAM and service limits for each new VM. Bound guests to 1–4 vCPUs and 2–6 GiB in
 512 MiB steps, reserving at least half of available host memory. Defer without
 registering a runner on insufficient capacity. Never bypass a required check.
+
+## December 29 · Runner continuity
+
+Throttle before the 80 °C cutoff to preserve CI connections during sustained load. Allow short recovery intervals for existing work with safe readings and memory while retaining the full cooldown for new guests. Keep the hard stop at 80 °C and on unavailable telemetry. Exercise a live process group and verify the runner between jobs.

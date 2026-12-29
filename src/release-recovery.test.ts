@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checks, workflows } from "./ci-config";
 import { type API, GitHubError } from "./github";
-import { requests } from "./pc-queue";
+import { disconnectRequest, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
 import { defaultPolicy, nightly } from "./release-policy";
 import {
@@ -328,6 +328,326 @@ test("a verified private release survives restarts and needs a newer PC run with
   await s.tick(7);
   expect(s.latest().reason?.code).toBe("prepared");
   expect(queued()).toEqual([]);
+  expect(s.writes).not.toContain("pulls/353/merge");
+});
+
+test("a confirmed PC job failure releases the project while other release jobs are queued", async () => {
+  for (const status of ["queued", "in_progress"]) {
+    const s = await storeRelease();
+    await s.tick(4);
+    const request = requests(s.db, [], [store]);
+    expect(request).toHaveLength(1);
+    const writes = [...s.writes];
+    s.run.id++;
+    const jobs = checks[store].map((name, i) => {
+      const failed = name === "Container image";
+      return {
+        id: 30 + i,
+        name,
+        run_id: s.run.id,
+        run_attempt: 1,
+        head_sha: synced,
+        labels: ["stitch-pc-" + s.run.id],
+        status: failed ? "completed" : "queued",
+        conclusion: failed ? "failure" : null,
+        runner_id: failed ? 501 : 0,
+        steps: failed ? [{ name: "Build", conclusion: "cancelled" }] : [],
+      };
+    });
+    const payload = { total_count: jobs.length, jobs };
+    const api: API = async (path, ...args) => {
+      if (path.startsWith("actions/runs?"))
+        return { total_count: 1, workflow_runs: [{ ...s.run, status, conclusion: null }] };
+      if (path === "actions/runs/33/attempts/1/jobs?per_page=100") return payload;
+      return s.api(path, ...args);
+    };
+    for (const invalid of [
+      jobs.slice(1),
+      jobs.map((j, i) => (i ? j : { ...j, labels: ["ubuntu-latest"] })),
+      jobs.map((j) => ({ ...j, runner_id: 0 })),
+      jobs.map((j) => ({ ...j, steps: [] })),
+      jobs.map((j) => ({ ...j, conclusion: null })),
+    ]) {
+      payload.jobs = invalid;
+      expect((await gate(s.latest(), api)).state).toBe("waiting");
+    }
+    payload.jobs = jobs;
+    s.run.pull_requests[0].base.sha = before;
+    expect((await gate(s.latest(), api)).state).toBe("waiting");
+    s.run.pull_requests[0].base.sha = main;
+    expect(requests(s.db, [], [store])).toEqual(request);
+    await new Releases(s.db, () => api).tick([store], new Date(start + 5 * minute));
+    expect(s.latest()).toMatchObject({
+      state: "failed",
+      reason: { code: "release_ci" },
+      pc: { run: 32 },
+    });
+    expect(s.r.listActive([store])).toEqual([]);
+    expect(requests(s.db, [], [store])).toEqual([]);
+    expect(s.writes).toEqual(writes);
+  }
+});
+
+async function disconnectedRelease() {
+  const s = fixture(store);
+  // The nightly window picks up the last tracked release PR and refreshes it.
+  expect(s.r.policies.change(store, form({ time: "15:01" }))).toBe("saved");
+  await s.tick(0);
+  s.r.save(s.latest(), "failed");
+  s.control.head = dev;
+  for (const n of [1, 2, 3]) await s.tick(n);
+  s.run.conclusion = "failure";
+  s.control.job = "failure";
+  await s.tick(4);
+  const queue = () => requests(s.db, [], [store]);
+  const [hosted] = queue();
+  if (!hosted || !("releaseDevelop" in hosted)) throw Error("Expected the release PC request");
+  expect(hosted).toMatchObject({ run: 32, attempt: 1, pr: 353, head: synced });
+  const run = { ...structuredClone(s.run), id: 33, triggering_actor: { ...s.run.actor } };
+  const jobs = checks[store].map((name, i) => ({
+    name,
+    id: 40 + i,
+    run_id: run.id,
+    run_attempt: 1,
+    head_sha: synced,
+    status: "completed",
+    conclusion: i ? "success" : "failure",
+    labels: ["stitch-pc-33"],
+    runner_id: 500 + i,
+    runner_name: "stitch-" + String(i).padStart(16, "0"),
+    check_run_url: `https://api.github.com/repos/${fullName(store)}/check-runs/${40 + i}`,
+    steps: [{ name: "Run checks", status: "completed", conclusion: i ? "success" : "cancelled" }],
+  }));
+  const api: API = async (path, ...args) => {
+    if (path.startsWith("actions/runs?")) return { total_count: 2, workflow_runs: [run, s.run] };
+    if (path === "actions/runs/33") return run;
+    if (path === "actions/runs/32") return s.run;
+    if (
+      path === "actions/runs/33/jobs?per_page=100" ||
+      path === `actions/runs/33/attempts/${run.run_attempt}/jobs?per_page=100`
+    )
+      return { total_count: jobs.length, jobs };
+    return s.api(path, ...args);
+  };
+  const boot = () => new Releases(s.db, () => api);
+  const tick = (n: number) => boot().tick([store], new Date(start + n * minute));
+  await tick(5);
+  expect(s.latest()).toMatchObject({
+    version: "nightly-2026-12-23",
+    state: "failed",
+    reason: { code: "release_ci" },
+    pc: { run: 32 },
+  });
+  const now = start + 6 * minute;
+  const disconnect = () => disconnectRequest(s.db, [store], [store], now);
+  const recover = () => boot().recoverRunner(32, 33, now);
+  const secondAttempt = () => {
+    run.run_attempt = 2;
+    run.conclusion = "success";
+    for (const job of jobs) {
+      job.run_attempt = 2;
+      job.conclusion = "success";
+      job.steps[0].conclusion = "success";
+    }
+  };
+  return {
+    ...s,
+    api,
+    r: boot(),
+    tick,
+    hosted,
+    queue,
+    now,
+    run,
+    jobs,
+    disconnect,
+    recover,
+    secondAttempt,
+  };
+}
+
+test("a scheduled release reserves one runner recovery and waits for the exact second attempt", async () => {
+  const s = await disconnectedRelease();
+  const writes = [...s.writes];
+  expect(s.queue()).toEqual([]);
+  expect(s.disconnect()).toEqual({ ...s.hosted, disconnectRun: 33 });
+  expect((await Promise.all([s.recover(), s.recover()])).sort()).toEqual([false, true]);
+  expect(s.disconnect()).toBeUndefined();
+  expect(s.queue()).toEqual([{ ...s.hosted, recoveryRun: 33 }]);
+  await s.tick(7);
+  expect(s.latest()).toMatchObject({ state: "checking", recoveryRun: 33, pc: { run: 32 } });
+  s.secondAttempt();
+  s.run.status = "in_progress";
+  await s.tick(8);
+  expect(s.latest().state).toBe("checking");
+  expect(s.writes).toEqual(writes);
+  s.run.status = "completed";
+  await s.tick(9);
+  expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
+  expect(s.writes).toEqual([...writes, "pulls/353/merge"]);
+  expect(s.queue()).toEqual([]);
+});
+
+test("runner recovery rejects mismatches, invalidated reviews, pauses and expired releases", async () => {
+  const s = await disconnectedRelease();
+  const prior = s.latest();
+  const writes = [...s.writes];
+  expect(disconnectRequest(s.db, [], [store], s.now)).toBeUndefined();
+  expect(disconnectRequest(s.db, [store], [], s.now)).toBeUndefined();
+  expect(disconnectRequest(s.db, [store], [store], s.now + 31 * minute)).toBeUndefined();
+  expect(await s.r.recoverRunner(32, 33, s.now + 31 * minute)).toBeFalse();
+  expect(await s.r.recoverRunner(31, 33, s.now)).toBeFalse();
+  expect(await s.r.recoverRunner(32, 34, s.now)).toBeFalse();
+  for (const invalid of [
+    { runner_id: 0 },
+    { status: "queued" },
+    { labels: ["ubuntu-latest"] },
+    { head_sha: dev },
+    { run_attempt: 2 },
+    { steps: [{ name: "Run checks", status: "completed", conclusion: "failure" }] },
+  ]) {
+    const original = s.jobs[0];
+    s.jobs[0] = { ...original, ...invalid };
+    expect(await s.recover()).toBeFalse();
+    s.jobs[0] = original;
+  }
+  s.control.requested = true;
+  expect(await s.recover()).toBeFalse();
+  s.control.requested = false;
+  const originalBody = s.pr.body;
+  s.pr.body = "edited";
+  expect(await s.recover()).toBeFalse();
+  s.pr.body = originalBody;
+  s.run.pull_requests[0].base.sha = before;
+  expect(await s.recover()).toBeFalse();
+  s.run.pull_requests[0].base.sha = main;
+  s.r.controls.change(
+    new URLSearchParams({ action: "stop", scope: store, revision: "0" }),
+    [store],
+    [store],
+    s.now,
+  );
+  expect(s.disconnect()).toBeUndefined();
+  expect(await s.recover()).toBeFalse();
+  expect(s.latest()).toEqual(prior);
+  expect(s.writes).toEqual(writes);
+});
+
+test("only a current scheduled release failure can request a runner diagnosis", async () => {
+  const s = await disconnectedRelease();
+  const original = s.latest();
+  for (const fields of [
+    { onlyPR: 353 },
+    { merge: merged },
+    { pc: undefined },
+    { ciUrl: original.ciUrl?.replace("/33", "/32") },
+    { ciUrl: "https://github.com/other/other/actions/runs/33" },
+    { write: { op: "merge" as const, at: s.now } },
+  ]) {
+    s.r.save({ ...original, ...fields }, "failed", original.message, original.reason);
+    expect(s.disconnect()).toBeUndefined();
+  }
+  s.r.save({ ...original }, "blocked", "Timeout", { code: "timeout" });
+  expect(s.disconnect()).toBeUndefined();
+  s.r.save(original, "failed", original.message, original.reason);
+  expect(s.disconnect()).toBeDefined();
+  expect(s.r.policies.change(store, form({ mode: "manual", revision: "1" }))).toBe("saved");
+  expect(s.disconnect()).toBeUndefined();
+  expect(await s.recover()).toBeFalse();
+});
+
+test("a recovery cannot accept missing, stale or unexecuted jobs or recover twice", async () => {
+  const s = await disconnectedRelease();
+  expect(await s.recover()).toBeTrue();
+  s.secondAttempt();
+  const verdict = async () => (await gate(s.latest(), s.api)).state;
+  expect(await verdict()).toBe("green");
+  const [first] = s.jobs;
+  s.jobs.shift();
+  expect(await verdict()).not.toBe("green");
+  s.jobs.unshift(first);
+  for (const invalid of [
+    { runner_id: 0 },
+    { status: "queued" },
+    { labels: ["stitch-pc-32"] },
+    { head_sha: dev },
+    { run_attempt: 1 },
+    { run_id: 32 },
+    { conclusion: "skipped" },
+    { steps: [] },
+    { steps: [{ name: "Set up job", status: "completed", conclusion: "success" }] },
+  ]) {
+    s.jobs[0] = { ...first, ...invalid };
+    expect(await verdict()).not.toBe("green");
+  }
+  s.jobs[0] = first;
+  s.run.id = 34;
+  expect(await verdict()).not.toBe("green");
+  s.run.id = 33;
+  s.run.triggering_actor.login = "other";
+  expect(await verdict()).not.toBe("green");
+  s.run.triggering_actor.login = s.run.actor.login;
+  s.run.run_attempt = 3;
+  expect(await verdict()).not.toBe("green");
+  s.run.run_attempt = 2;
+  s.run.conclusion = "failure";
+  first.conclusion = "failure";
+  first.steps[0].conclusion = "cancelled";
+  await s.tick(7);
+  expect(s.latest().state).toBe("failed");
+  expect(s.queue()).toEqual([]);
+  expect(s.disconnect()).toBeUndefined();
+  expect(await s.recover()).toBeFalse();
+  expect(s.writes).not.toContain("pulls/353/merge");
+});
+
+test("a changed develop requires a normal refresh and retires the disconnected PC run", async () => {
+  const s = await disconnectedRelease();
+  const next = "f".repeat(40);
+  const refreshed = "9".repeat(40);
+  Object.assign(s.run, { status: "queued", conclusion: null });
+  Object.assign(s.jobs[1], {
+    status: "queued",
+    conclusion: null,
+    runner_id: 0,
+    runner_name: "",
+    steps: [],
+  });
+  // An incomplete attempt cannot be rerun on the same candidate.
+  expect(await s.recover()).toBeFalse();
+  s.control.head = next;
+  expect(await s.recover()).toBeTrue();
+  const runner = new Releases(s.db, () => async (path, method, body) => {
+    if (path === `compare/${dev}...${next}?per_page=1`)
+      return {
+        base_commit: { sha: dev },
+        merge_base_commit: { sha: dev },
+        status: "ahead",
+        ahead_by: 1,
+        behind_by: 0,
+      };
+    if (path === "merges" && method === "POST") {
+      expect(body).toMatchObject({ base: s.pr.head.ref, head: next });
+      return { sha: refreshed, parents: [{ sha: synced }, { sha: next }] };
+    }
+    return s.api(path, method, body);
+  });
+  await runner.tick([store], new Date(s.now + minute));
+  expect(s.latest()).toMatchObject({ state: "checking", dev: next, sha: refreshed, refreshed: 2 });
+  expect(s.latest().pc).toBeUndefined();
+  expect(s.latest().recoveryRun).toBeUndefined();
+  expect(s.queue()).toEqual([]);
+  expect(s.writes).not.toContain("pulls/353/merge");
+});
+
+test("recovery cannot re-use a successful retry when develop diverges", async () => {
+  const s = await disconnectedRelease();
+  expect(await s.recover()).toBeTrue();
+  s.secondAttempt();
+  s.control.head = "f".repeat(40);
+  s.control.forward = false;
+  await s.tick(7);
+  expect(s.latest()).toMatchObject({ state: "blocked", reason: { code: "develop_changed" } });
   expect(s.writes).not.toContain("pulls/353/merge");
 });
 

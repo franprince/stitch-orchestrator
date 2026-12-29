@@ -432,6 +432,63 @@ test("exhausted Loop credit keeps pending reviews out of En curso even with free
   expect(status(1, app)?.reason).not.toContain("Cupo de modelos");
 });
 
+test("queued Loop reviews explain free batch slots and keep manual requests independent", async () => {
+  const { panel, worker, pr, sync, save, status } = fixture();
+  const loops = new Loops(
+    worker.q.db,
+    [repo],
+    new StitchLoops(
+      "test",
+      (r) => r,
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+  );
+  panel.loops = loops;
+  loops.dashboardPRs = () => ({ linked: new Set([1, 2, 3, 4, 5]) });
+  loops.pendingReview = (_, n) => {
+    if (n === 1) return "codex-queued";
+    if (n === 2) return "routine";
+    if (n === 3) return { reason: "Falta confirmar el CI." };
+    if (n === 4) return "running";
+    return "api";
+  };
+  await sync([pr(1), pr(2), pr(3), pr(4), pr(5)]);
+  for (const n of [1, 3, 4])
+    save(n, "recovering", {
+      message: blockedReview,
+      recovery: [{ pr: n, sha: sha(n), status: "queued", reason: "En cola." }],
+    });
+  const snapshot = () => panel.snapshot("csrf");
+  expect(snapshot().quota.activeRepos).toEqual([]);
+  expect(snapshot().turns[0]).toMatchObject({
+    status: "waiting",
+    eligible: 3,
+    loopWaiting: 3,
+    reason: expect.stringContaining("Codex"),
+  });
+  expect(status(1)?.reason).toContain("Codex");
+  expect(status(2)?.reason).toContain("rutina de Claude");
+  expect(status(3)).toEqual({ status: "blocked", reason: "Falta confirmar el CI." });
+  expect(status(4)?.status).toBe("active");
+  expect(status(5)?.reason).toContain("API");
+
+  worker.requests.enqueue({ repo, num: 1, sha: sha(1) });
+  expect(status(1)?.reason).toContain("individual");
+  expect(snapshot().turns[0]).toMatchObject({ status: "pending", eligible: 3, loopWaiting: 2 });
+  save(1, "checking");
+  expect(status(1)?.status).toBe("active");
+  expect(snapshot().turns[0]).toMatchObject({ status: "active", eligible: 2, loopWaiting: 2 });
+
+  const wait = "Se espera una sincronización reciente de Stitch.";
+  loops.dashboardPRs = () => ({ linked: new Set([1, 2, 3]), wait });
+  await sync([pr(1), pr(2), pr(3)]);
+  expect(status(1)?.status).toBe("active");
+  expect(status(2)).toEqual({ status: "blocked", reason: wait });
+  expect(status(3)).toEqual({ status: "blocked", reason: wait });
+});
+
 test("routine repairs stay visible while only completed tasks can enter integration", async () => {
   const { panel, worker, pr, sync, status, save, row } = fixture();
   const repos = [ownRepo, repo];
@@ -1965,4 +2022,22 @@ test("Dashboard snapshot and default listPRs exclude persisted open integration 
     manual: 1,
     closed: 0,
   });
+});
+
+test("the held sibling shows its repair requirement after a partial timeout retry", async () => {
+  const { sync, pr, save, status } = fixture();
+  await sync([pr(4)]);
+  save(4, "waiting", {
+    message: "No result after 1h",
+    recovery: [
+      {
+        pr: 4,
+        sha: sha(4),
+        status: "waiting",
+        timeoutRepair: true,
+        reason: "Loop detectó un defecto.",
+      },
+    ],
+  });
+  expect(status(4)).toEqual({ status: "blocked", reason: "Loop detectó un defecto." });
 });
