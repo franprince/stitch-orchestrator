@@ -5243,6 +5243,50 @@ test("a completed task missing a required regression gets one reminder despite a
   }
 });
 
+test("a saved wait keeps a missing regression visible only after a confirmed original repair", async () => {
+  for (const mode of [
+    "same",
+    "base",
+    "codex",
+    "no-claim",
+    "no-fix",
+    "uncertain",
+    "before-fix",
+    "failed-review",
+  ]) {
+    const s = stalledBookmark("missing-evidence");
+    if (mode !== "no-fix") s.record("fix", "w/t", fingerprint(8, "7".repeat(40)), "original");
+    if (mode === "uncertain") s.db.run("UPDATE loop_effects SET state='unknown' WHERE kind='fix'");
+    // Authenticate the response before the publication window opens.
+    const completed = s.task.updated;
+    s.task.updated = Date.now();
+    await s.next();
+    s.sign("verified");
+    await s.next();
+    expect(s.messages, mode).toEqual([]);
+    s.task.updated = mode === "before-fix" ? completed - 60000 : completed;
+    if (mode === "base") s.pull.base.sha = s.pr.base.sha = "c".repeat(40);
+    if (mode === "codex" || mode === "no-claim")
+      s.db.run(
+        "UPDATE loop_effects SET result=json_set(json_remove(result,'$.session','$.id'),'$.provider','codex','$.purpose','review','$.claim',?) WHERE kind='routine-review'",
+        [mode === "codex" ? "a".repeat(32) : null],
+      );
+    if (mode === "failed-review")
+      s.db.run(
+        "UPDATE loop_effects SET result=json_set(result,'$.failed',1) WHERE kind='routine-review'",
+      );
+    await s.next();
+    await s.next();
+    expect(
+      s.events.filter((e) => e.endsWith("/fire")),
+      mode,
+    ).toHaveLength(1);
+    expect(s.messages, mode).toHaveLength(["same", "base", "codex"].includes(mode) ? 1 : 0);
+    expect(s.pr.merged).toBeFalse();
+    expect(pendingChecks(s.db, ["bookmark-save"])).toEqual([]);
+  }
+});
+
 test("stalled Bookmark Save tasks receive one scoped request with no CI or approval across restart", async () => {
   for (const kind of ["size", "response", "wait"] as const) {
     const s = stalledBookmark(kind);

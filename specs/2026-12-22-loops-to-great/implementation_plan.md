@@ -142,6 +142,8 @@ Reproduce the production case with queued and waiting PR repairs. Keep each PR r
 
 In the grouped integration path, recognize a missing control independently of the wait reason. Revalidate ownership, source and base before using the one-shot repair receipt. Never forward the wait verdict as a diagnosis. Exercise a signed return, unsigned response, ordinary wait, shared task, changed source, pause, time window and restart.
 
+Distinguish verified holds from pending and uncertain responses without returning a reusable verdict. Check the original repair receipt, completed task chronology and fresh comparison before sending the existing first reminder. Exercise a stored wait across restart and unrelated base change, missing and uncertain receipts, and a task that predates delivery.
+
 ## Read-only inspection and base-branch advice
 
 - 50. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.

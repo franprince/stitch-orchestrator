@@ -172,6 +172,8 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 
 - [x] Reproduce and cover the missed reminder on a reviewed revision, with single delivery and no CI, merge or task changes on insufficient evidence.
 
+- [x] Exercise a saved wait after a delayed publication window on both the original and a new base. Check one delivery, no session replay and no reminder with missing proof.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.

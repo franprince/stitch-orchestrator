@@ -210,6 +210,8 @@ A recovery waiting for another commit reserves its source PR. It must not block 
 
 A wait verdict alone cannot prompt edits. If the worker has an independent regression requirement on an earlier revision and the current comparison still lacks new coverage, allow its first reminder after a 15-minute publication window on the same unambiguous completed task. Keep the existing approval, ownership, feedback, CI and delivery protections. A new commit requires fresh review.
 
+Keep stored waits passive after restart or an unrelated target change. Independently enforce a missing regression control on the live comparison if the original repair was sent before the completed response, the verified wait still describes the same task and head and all other reminder checks pass. Do not reuse any prior instruction, start another session or inherit an approval.
+
 ## Read-only inspection and base-branch advice
 
 50. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links. Keep the API advice verdict backward-compatible by emitting only pre-existing verdicts (`suggest`, `review`, `reject`, `stale`), returning `suggest` with the read-only base-branch reason when no conflict or high risk applies, and derive the neutral `Solo lectura` display, ordering, search label, and filter in `src/ui/loops.js` from `project.readOnly`.
