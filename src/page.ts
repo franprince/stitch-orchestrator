@@ -289,7 +289,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad por proyecto y panel</h4>
-            <p>Elegí un proyecto en <strong>Resumen</strong> para ver sus PRs abiertos o tocá un contador para ir a esa cola. <strong>con acciones de lote</strong> reúne PRs de varias colas que admiten acción. <strong>Actualizar panel</strong> renueva los datos; recargá la pestaña para ver cambios visuales de la interfaz.</p>
+            <p>Elegí un proyecto en <strong>Resumen</strong> para ver sus PRs abiertos o tocá un contador para ir a esa cola. <strong>con acciones de lote</strong> reúne PRs de varias colas que admiten acción. <strong>Actualizar panel</strong> renueva el alcance visible; recargá la pestaña para ver cambios visuales de la interfaz.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
@@ -389,6 +389,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
           <article class="help-card" data-help-item>
             <h4>Conflictos y acciones manuales</h4>
             <p>En un PR con conflictos, usá <strong>Resolver conflictos</strong> para revisar una propuesta antes de <strong>Aplicar al PR</strong>. También podés usar <strong>Nueva revisión</strong>, <strong>Reintentar lote</strong>, <strong>Resolver</strong> (pedir propuesta a Astra, pasar a observación o descartar), <strong>Desbloquear en lote</strong> en todas las páginas o <strong>Pedir a Codex</strong> y luego confirmar <strong>Mergear</strong> en PRs del orquestador.</p>
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Errores de carga y reintentos</h4>
+            <p>Si falla una consulta de lista cuando ya había filas cargadas, el panel conserva esas filas y vuelve los filtros, el proyecto, los botones y la URL al último alcance cargado. En ese aviso, <strong>Reintentar</strong> vuelve a aplicar y consultar el cambio que falló, mientras que <strong>Actualizar panel</strong> refresca el alcance visible. En el detalle de un lote o PR, si falla la carga en vivo, un aviso indica qué datos faltan sobre el resumen guardado y ofrece <strong>Reintentar</strong>.</p>
           </article>
         </div>
         <div class="help-glossary" data-help-item>
