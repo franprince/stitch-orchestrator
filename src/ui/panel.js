@@ -1236,11 +1236,12 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       const help = button(
         "text-link",
         "Cómo funciona",
-        () => openHelp(),
+        () => openHelp("lotes"),
         "Cómo funciona",
         icon("help"),
       );
       help.setAttribute("aria-haspopup", "dialog");
+      help.setAttribute("data-help-topic", "lotes");
       box.append(
         el("h3", "", "Todavía no hay lotes"),
         div(
@@ -2455,12 +2456,148 @@ function restoreDetailFocus() {
   if (document.querySelector("dialog[open]")) return;
   restoreFocusTarget(target, { force: true });
 }
-function openHelp() {
-  const help = $("help");
-  if (!help.open) help.showModal();
+const helpTopics = ["resumen", "loops", "lotes", "metricas"];
+let activeHelpTopic = "resumen";
+function normalizeHelpText(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+function inferHelpTopic() {
+  const current = typeof section === "function" ? section() : "";
+  if (current === "#loops") return "loops";
+  if (current === "#prs") return "metricas";
+  if (current === "#releases") return "lotes";
+  return "resumen";
+}
+function resolveHelpTopic(topic) {
+  return helpTopics.includes(topic) ? topic : inferHelpTopic();
+}
+function helpNodes(root, selector) {
+  return root?.querySelectorAll ? [...root.querySelectorAll(selector)] : [];
+}
+function collapseSearchOpenedDetails(help) {
+  for (const details of helpNodes(help, "details[data-search-opened]")) {
+    details.open = false;
+    if (details.dataset) delete details.dataset.searchOpened;
+    details.removeAttribute?.("data-search-opened");
+  }
+}
+function resetHelpScroll(help) {
+  if (!help) return;
   help.scrollTop = 0;
   const body = help.querySelector?.(".dialog-body");
   if (body) body.scrollTop = 0;
+}
+function syncHelpTabs(help, selectedTopic, focusTopic = selectedTopic || activeHelpTopic) {
+  const panelRole = selectedTopic ? "tabpanel" : "region";
+  for (const tab of helpNodes(help, "[data-topic]")) {
+    const tabTopic = tab.dataset?.topic || tab.getAttribute?.("data-topic");
+    const selected = Boolean(selectedTopic) && tabTopic === selectedTopic;
+    tab.setAttribute("aria-selected", selected ? "true" : "false");
+    tab.tabIndex = tabTopic === focusTopic ? 0 : -1;
+  }
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    panel.setAttribute?.("role", panelRole);
+  }
+}
+function selectHelpTopic(topic, { resetScroll = true, clearSearch = true } = {}) {
+  const help = $("help");
+  activeHelpTopic = resolveHelpTopic(topic);
+  if (!help) return activeHelpTopic;
+  if (clearSearch) {
+    const input = $("help-search");
+    if (input) input.value = "";
+  }
+  help.classList?.remove("help-searching");
+  collapseSearchOpenedDetails(help);
+  syncHelpTabs(help, activeHelpTopic, activeHelpTopic);
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    const panelTopic = panel.dataset?.helpPanel || panel.getAttribute?.("data-help-panel");
+    panel.hidden = panelTopic !== activeHelpTopic;
+    for (const item of helpNodes(panel, "[data-help-item]")) item.hidden = false;
+  }
+  const clearBtn = $("help-clear");
+  if (clearBtn) clearBtn.hidden = true;
+  const status = $("help-status");
+  if (status) {
+    status.textContent = "";
+    status.hidden = true;
+  }
+  const empty = $("help-empty");
+  if (empty) empty.hidden = true;
+  if (resetScroll) resetHelpScroll(help);
+  return activeHelpTopic;
+}
+function filterHelp(rawQuery) {
+  const help = $("help");
+  if (!help) return 0;
+  const trimmed = String(rawQuery || "").trim();
+  const clearBtn = $("help-clear");
+  if (clearBtn) clearBtn.hidden = !trimmed;
+  if (!trimmed) {
+    selectHelpTopic(activeHelpTopic, { resetScroll: true, clearSearch: false });
+    return -1;
+  }
+  const terms = normalizeHelpText(trimmed).split(/\s+/).filter(Boolean);
+  help.classList?.add("help-searching");
+  let matches = 0;
+  const matchingTopics = [];
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    const panelTopic = panel.dataset?.helpPanel || panel.getAttribute?.("data-help-panel") || "";
+    const label = normalizeHelpText(
+      panel.dataset?.helpLabel || panel.getAttribute?.("data-help-label") || "",
+    );
+    let panelMatches = 0;
+    for (const item of helpNodes(panel, "[data-help-item]")) {
+      const haystack = label + " " + normalizeHelpText(item.textContent || "");
+      const hit = terms.every((term) => haystack.includes(term));
+      item.hidden = !hit;
+      if (item.tagName === "DETAILS") {
+        if (hit) {
+          if (!item.open) {
+            item.open = true;
+            if (item.dataset) item.dataset.searchOpened = "1";
+            item.setAttribute?.("data-search-opened", "1");
+          }
+        } else if (
+          item.dataset?.searchOpened === "1" ||
+          item.getAttribute?.("data-search-opened") === "1"
+        ) {
+          item.open = false;
+          if (item.dataset) delete item.dataset.searchOpened;
+          item.removeAttribute?.("data-search-opened");
+        }
+      }
+      if (hit) {
+        panelMatches++;
+        matches++;
+      }
+    }
+    panel.hidden = panelMatches === 0;
+    if (panelMatches > 0 && panelTopic) matchingTopics.push(panelTopic);
+  }
+  const selectedTopic = matchingTopics.length === 1 ? matchingTopics[0] : "";
+  syncHelpTabs(help, selectedTopic, selectedTopic || activeHelpTopic);
+  const status = $("help-status");
+  if (status) {
+    status.textContent =
+      matches > 0
+        ? matches + (matches === 1 ? " resultado en la ayuda" : " resultados en la ayuda")
+        : 'Sin resultados para "' + trimmed + '"';
+    status.hidden = false;
+  }
+  const empty = $("help-empty");
+  if (empty) empty.hidden = matches > 0;
+  resetHelpScroll(help);
+  return matches;
+}
+function openHelp(topic) {
+  const help = $("help");
+  selectHelpTopic(topic, { resetScroll: false, clearSearch: true });
+  if (!help.open) help.showModal();
+  resetHelpScroll(help);
   const guide = $("guide");
   guide.tabIndex = -1;
   guide.focus({ preventScroll: true });
@@ -6694,7 +6831,49 @@ for (const b of document.querySelectorAll("dialog .dismiss"))
     }
     dialog.close();
   };
-for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => openHelp();
+for (const b of document.querySelectorAll("[data-help]")) {
+  b.onclick = () => openHelp(b.getAttribute("data-help-topic") || b.dataset?.helpTopic);
+}
+const helpEl = $("help");
+const helpSearchInput = $("help-search");
+if (helpSearchInput) {
+  helpSearchInput.oninput = () => filterHelp(helpSearchInput.value);
+}
+const clearHelpSearch = () => {
+  if (helpSearchInput) helpSearchInput.value = "";
+  filterHelp("");
+  helpSearchInput?.focus?.({ preventScroll: true });
+};
+const helpClearBtn = $("help-clear");
+if (helpClearBtn) helpClearBtn.onclick = clearHelpSearch;
+const helpEmptyClearBtn = $("help-empty-clear");
+if (helpEmptyClearBtn) helpEmptyClearBtn.onclick = clearHelpSearch;
+const helpTabList = helpEl?.querySelector?.(".help-tabs");
+if (helpTabList) {
+  const helpTabButtons = helpNodes(helpTabList, "[data-topic]");
+  for (const tab of helpTabButtons) {
+    tab.onclick = () => selectHelpTopic(tab.dataset?.topic || tab.getAttribute?.("data-topic"));
+  }
+  helpTabList.onkeydown = (event) => {
+    const idx = helpTabButtons.indexOf(document.activeElement);
+    if (idx < 0) return;
+    let next = -1;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      next = (idx + 1) % helpTabButtons.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      next = (idx - 1 + helpTabButtons.length) % helpTabButtons.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = helpTabButtons.length - 1;
+    }
+    if (next < 0) return;
+    event.preventDefault();
+    const target = helpTabButtons[next];
+    selectHelpTopic(target.dataset?.topic || target.getAttribute?.("data-topic"));
+    target.focus({ preventScroll: true });
+  };
+}
 $("notice").querySelector(".dismiss").onclick = clearNotice;
 function mode(unassigned) {
   clearSearchTimer();

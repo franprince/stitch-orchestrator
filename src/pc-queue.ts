@@ -151,15 +151,36 @@ export function requests(
     }
   }
   if (!publish.includes(repo) || paused.has(repo)) return ready;
+  const x = latestRelease(db, repo);
+  if (!x) return ready;
+  const request = x.state === "checking" && releaseRequest(x);
+  return request ? [request, ...ready] : ready;
+}
+
+export function latestRelease(db: Database, repo: string): Release | undefined {
   const row = db
     .query<{ data: string }, [string]>(
       "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
     )
     .get(repo);
-  if (!row) return ready;
-  const x: Release = JSON.parse(row.data);
-  const request = x.state === "checking" && releaseRequest(x);
-  return request ? [request, ...ready] : ready;
+  if (!row) return;
+  return JSON.parse(row.data);
+}
+
+function eligibleLatestRelease(
+  db: Database,
+  enabled: string[],
+  publish: string[],
+  repo = "asaichi-coffee",
+): Release | undefined {
+  if (
+    GITHUB_OWNER !== DEFAULT_GITHUB_OWNER ||
+    !enabled.includes(repo) ||
+    !publish.includes(repo) ||
+    !activeProjects(db, enabled).includes(repo)
+  )
+    return;
+  return latestRelease(db, repo);
 }
 
 function releaseRequest(x: Release) {
@@ -201,20 +222,8 @@ export function disconnectRequest(
   now = Date.now(),
 ) {
   const repo = "asaichi-coffee";
-  if (
-    GITHUB_OWNER !== DEFAULT_GITHUB_OWNER ||
-    !enabled.includes(repo) ||
-    !publish.includes(repo) ||
-    !activeProjects(db, enabled).includes(repo)
-  )
-    return;
-  const row = db
-    .query<{ data: string }, [string]>(
-      "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
-    )
-    .get(repo);
-  if (!row) return;
-  const x: Release = JSON.parse(row.data);
+  const x = eligibleLatestRelease(db, enabled, publish, repo);
+  if (!x) return;
   if (
     x.state !== "failed" ||
     x.reason?.code !== "release_ci" ||
@@ -244,21 +253,9 @@ export function disconnectRequest(
 
 // Production retries have no open PR. Never route them through the label dispatcher.
 export function productionRequest(db: Database, enabled: string[], publish: string[]) {
-  if (GITHUB_OWNER !== DEFAULT_GITHUB_OWNER) return;
   const repo = "asaichi-coffee";
-  if (
-    !enabled.includes(repo) ||
-    !publish.includes(repo) ||
-    !activeProjects(db, enabled).includes(repo)
-  )
-    return;
-  const row = db
-    .query<{ data: string }, [string]>(
-      "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
-    )
-    .get(repo);
-  if (!row) return;
-  const x: Release = JSON.parse(row.data);
+  const x = eligibleLatestRelease(db, enabled, publish, repo);
+  if (!x) return;
   if (
     x.repo !== repo ||
     x.state !== "failed" ||
