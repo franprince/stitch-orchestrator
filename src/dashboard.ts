@@ -1047,10 +1047,14 @@ export class Dashboard {
     });
   }
   private pcStatusSnapshot(now = Date.now()): PCStatusSnapshot {
-    const controls = this.worker.controls.read();
-    const policy = controls.projects?.[billingRepo]?.ci ?? "auto";
+    const billing = this.billingRoute.hasActive(now)
+      ? this.billingRoute.snapshot(
+          this.worker.controls.read().projects?.[billingRepo]?.ci ?? "auto",
+          now,
+        )
+      : null;
     return {
-      billing: this.billingRoute.snapshot(policy, now),
+      billing,
       queue: pcQueueStatus(this.worker.q.db, this.pcQueueSeen, now),
       bookmarkGroup: bookmarkGroupStatus(this.worker.q.db),
     };

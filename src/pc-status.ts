@@ -1,18 +1,17 @@
 import type { Database } from "bun:sqlite";
 import { collectMs, separateMs } from "./bookmark-group";
 import { type API, billingVariableAPI, GitHubError, githubRetryAt } from "./github";
-import { hasTable } from "./schema";
 
 export const billingRepo = "bookmark-save";
 const activeLoopPCWindowMs = 180_000;
 
-export type BillingRoute = {
+type BillingRoute = {
   repo: typeof billingRepo;
   runId: number;
   until: number;
 };
 
-export type PCQueueItem = {
+type PCQueueItem = {
   repo: string;
   pr: number;
   since: number;
@@ -20,13 +19,13 @@ export type PCQueueItem = {
   direct?: true;
 };
 
-export type PCQueueSnapshot = {
+type PCQueueSnapshot = {
   count: number;
   oldestSince: number | null;
   items: PCQueueItem[];
 };
 
-export type BookmarkGroupSnapshot = {
+type BookmarkGroupSnapshot = {
   active?: {
     members: number[];
     pr?: number;
@@ -98,6 +97,9 @@ export class BillingRouteCache {
       // Preserve any unexpired cached value on transient errors or rate limits.
     }
   }
+  hasActive(now = Date.now()): boolean {
+    return !!this.cached && this.cached.until > now;
+  }
   snapshot(policy: string, now = Date.now()): BillingRoute | null {
     if (policy !== "auto" || !this.cached || this.cached.until <= now) return null;
     return this.cached;
@@ -109,19 +111,21 @@ export function pcQueueStatus(
   firstSeen: Map<string, number>,
   now = Date.now(),
 ): PCQueueSnapshot {
-  if (!hasTable(db, "loop_pc")) {
+  const cutoff = now - activeLoopPCWindowMs;
+  let rows: { repo: string; pr: number; head: string; base: string; pc: string; updated: number }[];
+  try {
+    rows = db
+      .query<
+        { repo: string; pr: number; head: string; base: string; pc: string; updated: number },
+        [number]
+      >(
+        "SELECT repo,pr,head,base,pc,updated FROM loop_pc WHERE pc IS NOT NULL AND updated>? ORDER BY updated ASC",
+      )
+      .all(cutoff);
+  } catch {
     firstSeen.clear();
     return { count: 0, oldestSince: null, items: [] };
   }
-  const cutoff = now - activeLoopPCWindowMs;
-  const rows = db
-    .query<
-      { repo: string; pr: number; head: string; base: string; pc: string; updated: number },
-      [number]
-    >(
-      "SELECT repo,pr,head,base,pc,updated FROM loop_pc WHERE pc IS NOT NULL AND updated>? ORDER BY updated ASC",
-    )
-    .all(cutoff);
   const liveKeys = new Set<string>();
   const items: PCQueueItem[] = [];
   for (const row of rows) {
@@ -174,8 +178,12 @@ type StoredGroupState = {
 };
 
 export function bookmarkGroupStatus(db: Database): BookmarkGroupSnapshot | null {
-  if (!hasTable(db, "bookmark_groups")) return null;
-  const rows = db.query<{ data: string }, []>("SELECT data FROM bookmark_groups").all();
+  let rows: { data: string }[];
+  try {
+    rows = db.query<{ data: string }, []>("SELECT data FROM bookmark_groups").all();
+  } catch {
+    return null;
+  }
   for (const row of rows) {
     let state: StoredGroupState;
     try {
