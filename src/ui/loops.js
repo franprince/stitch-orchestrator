@@ -1892,6 +1892,8 @@ function createLoopPanel() {
               ? " · Inicio automático"
               : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
+      $("loop-capacity").title =
+        "En proyectos con lotes, las tareas en curso o pendientes y los PRs abiertos de Loop a develop ocupan espacio en el próximo lote. Las correcciones verificadas reutilizan la rama original.";
       const globalAlerts = [];
       const urgentGoalAlerts = [];
       const projectAlerts = [];

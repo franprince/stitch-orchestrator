@@ -48,7 +48,7 @@ export function repairSnapshot(item: Item, p: any) {
 
 // Compare the actual trees, including modes and deletions. Comparing the
 // source tip to the routine's commit would misclassify changes in develop.
-async function testMerge(api: API, p: any) {
+export async function testMerge(api: API, p: any) {
   if (p.mergeable === false && p.mergeable_state === "dirty") return "conflict";
   if (p.mergeable !== true || !oid.test(p.merge_commit_sha)) return "waiting";
   const m = await api("git/commits/" + p.merge_commit_sha);

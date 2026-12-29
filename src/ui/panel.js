@@ -190,7 +190,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Si el PR original espera aprobación de Loop, el worker puede procesar otros PRs aprobados mientras tanto.",
+    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -2281,6 +2281,16 @@ async function fetchDashboard(url, init) {
   }
   return res;
 }
+function applyListState(state) {
+  page = state.page;
+  loose = state.loose;
+  category = state.category;
+  processingFilter = state.processingFilter;
+  $("repo").value = state.repo;
+  $("search").value = state.search;
+  $("order").value = state.order;
+  for (const id of filterKeys) $(id).value = state.filters[id] || "";
+}
 async function displayList(prefetched) {
   const groups = overview() && !loose;
   const integrated = location.hash === integratedHash;
@@ -2339,17 +2349,28 @@ async function displayList(prefetched) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
     if (attemptedState.hash !== location.hash) return;
     const keepRows = committedListState?.hash === attemptedState.hash;
+    const repoChanged = keepRows && attemptedState.repo !== committedListState.repo;
     const retry = () => {
       if (seq !== listSeq || location.hash !== attemptedState.hash) return;
-      page = attemptedState.page;
-      void displayList();
+      applyListState(attemptedState);
+      updatePressed();
+      if (repoChanged) display();
+      else void displayList();
     };
     if (keepRows) {
-      page = committedListState.page;
+      applyListState(committedListState);
       listPages = committedListState.pages;
       unblockBtn.hidden = committedListState.unblockHidden;
       prevBtn.disabled = page === 0;
       nextBtn.disabled = page + 1 >= listPages;
+      pendingListState = committedListState;
+      if (repoChanged) display(undefined, true);
+      updatePressed();
+      syncListToolbar(
+        overview() && !loose,
+        location.hash === integratedHash,
+        currentSummary().unassigned,
+      );
     } else {
       listEl.replaceChildren(listErrorState(retry));
       $("count").textContent = "Sin datos";
@@ -2677,9 +2698,24 @@ function fields(...entries) {
   for (const [label, val] of entries) list.append(el("dt", "", label), el("dd", "", val));
   return list;
 }
-function renderBatchDetail(detail) {
+function detailWarningCallout(message, onRetry) {
+  const retry = button("text-link detail-retry", "Reintentar", onRetry, "Reintentar");
+  retry.type = "button";
+  const box = div(
+    "callout orange detail-warning",
+    icon("warning"),
+    div("detail-warning-body", el("p", "", message), retry),
+  );
+  box.setAttribute("role", "alert");
+  return box;
+}
+function renderBatchDetail(detail, options = {}) {
   const b = detail.batch;
-  const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
+  const content = [
+    ...(options.warning ? [options.warning] : []),
+    batchMap(b),
+    el("p", "", batchStage(b)[2] || ""),
+  ];
   const originals = div("originals", el("h3", "", "PRs de origen"));
   const repairBranch = b.scopeRepair ? b.scopeRepair.branch || b.originalBranch || "" : "";
   const branchName = b.scopeRepair ? repairBranch : b.originalBranch || "claude/stitch-" + b.id;
@@ -3013,19 +3049,37 @@ async function batchDetail(batchOrId) {
     div("detail-loading flex", span("spinner"), span("", "Cargando detalle del lote…")),
   );
   $("detail-content").setAttribute("aria-busy", "true");
-  const render = (detail) => {
+  const render = (detail, options) => {
     try {
-      renderBatchDetail(detail);
+      renderBatchDetail(detail, options);
     } catch {
       showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo mostrar el detalle del lote."));
     }
   };
-  await fetchDetail("/dashboard/batch?" + new URLSearchParams({ id }), render, () => {
-    if (typeof batchOrId === "object" && batchOrId?.items)
-      render({ batch: batchOrId, recoveryNext: {} });
-    else
-      showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
-  });
+  await fetchDetail(
+    "/dashboard/batch?" + new URLSearchParams({ id }),
+    (detail) => render(detail),
+    () => {
+      if (typeof batchOrId === "object" && batchOrId?.items)
+        render(
+          { batch: batchOrId, recoveryNext: {} },
+          {
+            warning: detailWarningCallout(
+              "No se pudieron cargar los datos actualizados del lote ni los enlaces de recuperación. Se muestra el resumen guardado.",
+              () => void batchDetail(batchOrId),
+            ),
+          },
+        );
+      else
+        showDetail(
+          "Lote " + id.slice(0, 7),
+          detailWarningCallout(
+            "No se pudo cargar el detalle del lote.",
+            () => void batchDetail(batchOrId),
+          ),
+        );
+    },
+  );
 }
 function ciRetryButton(b) {
   const label = "Reintentar CI";
@@ -3847,7 +3901,7 @@ function integrationPRFields(r, batch) {
     ["Actualizado", date(r.updated)],
   );
 }
-function renderPRDetail(detail) {
+function renderPRDetail(detail, options = {}) {
   const r = detail.pr;
   const batch = detail.batch;
   const item = itemFor(batch, r);
@@ -3858,6 +3912,7 @@ function renderPRDetail(detail) {
     r.eligibility.reasons.length === 1 &&
     r.eligibility.reasons[0] === "astra-error";
   const content = [
+    ...(options.warning ? [options.warning] : []),
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
     r.integration
@@ -4038,18 +4093,26 @@ async function prDetail(r) {
   $("detail-content").setAttribute("aria-busy", "true");
   await fetchDetail(
     "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
-    renderPRDetail,
+    (detail) => renderPRDetail(detail),
     () => {
       if (r.sha)
-        renderPRDetail({
-          pr: r,
-          batch: byBatch.get(r.batchId || r.originBatchId),
-          history: [],
-        });
+        renderPRDetail(
+          {
+            pr: r,
+            batch: byBatch.get(r.batchId || r.originBatchId),
+            history: [],
+          },
+          {
+            warning: detailWarningCallout(
+              "No se pudieron cargar los datos actualizados del PR, las decisiones de alcance ni el historial de lotes. Se muestra el resumen guardado.",
+              () => void prDetail(r),
+            ),
+          },
+        );
       else
         showDetail(
           r.repo + " #" + r.num,
-          el("p", "", "No se pudo cargar el detalle del PR."),
+          detailWarningCallout("No se pudo cargar el detalle del PR.", () => void prDetail(r)),
           link(r.repo, r.num, "Ver #" + r.num + " en GitHub", icon("external")),
         );
     },
@@ -5655,17 +5718,22 @@ function projectControls(initialRepo) {
       );
     const policy = track(
       select("ci", ci, [
-        ["auto", "GitHub con respaldo en la PC"],
+        ["auto", "Automático · GitHub con respaldo en la PC"],
         ["github", "Solo GitHub"],
+        ...(entry.directPC ? [["pc", "Siempre PC"]] : []),
       ]),
       ci,
     );
     const hint = note("");
     const describe = () => {
-      hint.textContent =
-        policy.value === "auto"
-          ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
-          : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
+      hint.textContent = {
+        auto: entry.directPC
+          ? "GitHub primero. Si la facturación bloquea el CI, la PC ejecuta los checks de Stitch durante una hora."
+          : "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar.",
+        github:
+          "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.",
+        pc: "Los nuevos PRs y lotes de Stitch esperan a la PC desde el primer intento. Se aplica tras la próxima sincronización con GitHub. No cambia Dependabot ni las publicaciones.",
+      }[policy.value];
     };
     policy.onchange = () => {
       describe();
