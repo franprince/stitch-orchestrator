@@ -99,3 +99,33 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`), TypeScri
 - [x] Verify locally (`bun run check`, `bun run typecheck`, `bun test src/dashboard.test.ts`, and headless Chromium at `1280x800` and `390x844`) and confirm GitHub Actions CI (`Verify` and `Build and smoke test container`) passes (production rollout remains separate).
 
 Verified locally with strict Biome checks (`bun run check`, 0 errors/warnings), TypeScript (`bun run typecheck`, 0 errors), and `bun test src/dashboard.test.ts` (227 passing tests, 0 failed), plus headless Chromium preview checks at `1280x800` and `390x844` confirming desktop rail layout, live search auto-expanding `Detalles técnicos`, `#batch-rule` population, wrap-safe mobile pills, and zero console errors or horizontal overflow. Full-suite CI verification (`Verify` on Bun 1.4.5 with `test:pc-ci` and `Build and smoke test container`) ran on GitHub Actions; the local sandbox had Bun 1.2.14 (lacking `Bun.YAML.parse` needed by unrelated suites) and no `PyYAML` installed. Production rollout remains a separate step after CI and merge to `develop`.
+
+## List query rollback and detail modal warning banners
+
+- [x] Roll back list controls, mode buttons, filter chips, pagination, `location.search`, and repository-dependent UI (`display(undefined, true)`) to `committedListState` when `fetchListPage` fails with preserved rows (`keepRows`), while binding the error notice's **Reintentar** action to reapply `attemptedState` and retry the rejected query.
+- [x] Add `.callout.orange` warning banners (`role="alert"`) with inline **Reintentar** buttons to `batchDetail` and `prDetail` for both cached-fallback and non-cached error states, preserving `AbortError` and sequence guards (`listSeq` / `detailSeq`).
+- [x] Add unit tests in `src/dashboard.test.ts` covering list rollback, repository-change rollback, `Reintentar` recovery across `#resumen` and `#prs`, and `batchDetail` / `prDetail` warning banners and abort safety.
+- [x] Update `README.md`, `#help` in `src/page.ts`, and `specs/2026-12-24-dashboard-overview/` to document list rollback, the distinction between **Reintentar** and **Actualizar panel**, and detail modal cached-data warnings.
+- [x] Run local CI parity gates (`bun run check`, `bun run typecheck`, `bun test`, `bun run test:pc-ci`) and record final verification results (production rollout remains separate).
+
+Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files, 0 errors/warnings), TypeScript (`bun run typecheck`, 0 errors), 1,351 Bun tests across 70 files (`bun test`, 0 failures, covering list rollback, repository-change rollback, `Reintentar` recovery across `#resumen` and `#prs`, `batchDetail` / `prDetail` warning banners, and `#help` copy), and 93 offline PC CI Python tests (`bun run test:pc-ci`). Headless Chromium against `preview.ts` also verified the list rollback notice and cached batch/PR detail warning banners. Production rollout remains a separate step after CI and merge to `develop`.
+
+## Loop batches in the map
+
+- [x] Connect individual and grouped Loop work to dashboard rows without changing the worker queue or its checks.
+- [x] Verify the compact row and read-only detail, current revisions, filters, membership, totals, absence of duplicate work and bounded queries locally.
+- [x] Update the operator guide and panel help. Verify the deployed API and panel independently of the local fixtures.
+
+## Live worker activity
+
+- [x] Verify session protection, six concurrent operations, project reservation priority, log bounds and safe errors. Check sticky layout at 1280 and 390 px and retained jobs after a failed poll in the local preview. Production rollout remains manual.
+
+## CI and review diagnostics
+
+- [x] Verify failed check names, review-only verdicts, conflicting sources and fresh versus stale PC and confirmation requests in focused tests. Update the panel help and operator guide.
+
+- [x] Check running and waiting counts, more than four tasks, project blockers, slot usage, current head notes, logs, expansion and retained data on disconnect. Exercise local preview at phone and desktop widths. Verify production separately after the manual rollout.
+
+- [x] Check partial Loop waits, all pending, and a recovery ahead of the inventory in the project view.
+
+- [x] Restored missing project rows in Lotes. Verified inventory order, live checks, worker attribution and slot totals with and without a shared turn. Checked the local preview at widths of 320, 360, 390, 1024 and 1460 px.

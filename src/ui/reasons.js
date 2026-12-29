@@ -80,8 +80,9 @@ const batchReasons = {
       : "El CI falló en dos intentos consecutivos. Revisá los logs del PR de integración para corregir el error.",
   missing_opus_routine:
     "Falta configurar la rutina de Opus para reintentar tras el fallo de CI. Configurá las credenciales de Opus del proyecto.",
-  ci_retry_queued:
-    "Falló el CI. La corrección con Opus sigue en cola. El worker verifica el alcance, las aprobaciones y el cupo antes de enviarla.",
+  ci_retry_queued: (p) =>
+    (p?.detail ? "Falló el CI en " + p.detail + "." : "Falló el CI.") +
+    " La corrección con Opus sigue en cola. El worker verifica el alcance, las aprobaciones y el cupo antes de enviarla.",
   ci_state_changed:
     "Cambió el estado del CI mientras el lote esperaba turno. Revisá el PR de integración en GitHub.",
   review_required:

@@ -31,3 +31,13 @@ Local verification passed with 1,332 Bun tests, 85 PC CI tests, Biome and TypeSc
 Thermal retry verification passed with 1,335 Bun tests, 93 PC tests, Biome and
 TypeScript. A read-only replay of the recorded stops and Actions annotations for
 Bookmark Save #167 matched the five-second timeout. The closed PR was not retried.
+
+## Per-job timings
+
+- [x] Verify journal correlation, failure paths and operator report.
+
+Verified 103 dispatcher tests, 1,382 Bun tests, typecheck and Biome. Replayed Bookmark Save run 52559663770 with the existing VM start log and Actions timestamps. The project check ran for 422 seconds, including approximately 140 throttled and 2 paused.
+
+- [x] Check private dashboard logs and local refresh.
+
+Verified 1,383 Bun tests, 104 dispatcher tests, Biome and typecheck. Local timer and live Actions steps verified. Hosted worker and UI deployment and SSH delivery remain pending.

@@ -10,6 +10,7 @@ from enroll import OWNER, WORKFLOW, VERIFY, TEMPLATE
 REPO = OWNER + "/bookmark-save"
 NAME = "STITCH_PC_BILLING"
 WINDOW = 3600
+MANUAL = "pc:manual"
 
 
 def timestamp(text):
@@ -36,7 +37,12 @@ def refusal(repo, run, get, now):
         return created + WINDOW
 
 
-def reconcile(enabled, api, now):
+def route(directory):
+    enabled = REPO in directory.get("billingRouting", [])
+    return enabled, enabled and REPO in directory.get("pcOnly", [])
+
+
+def reconcile(enabled, api, now, pc_only=False, current=None):
     def get(path):
         return api(REPO, path)
 
@@ -44,16 +50,43 @@ def reconcile(enabled, api, now):
     if len(variables["variables"]) != variables["total_count"]:
         raise ValueError("Incomplete Actions variables")
     entry = next((v for v in variables["variables"] if v["name"] == NAME), None)
-    if entry:
+
+    def write(value):
+        if current and current() != (enabled, pc_only):
+            return
+        if value is None:
+            api(REPO, "/actions/variables/" + NAME, method="DELETE")
+            return "github"
+        data = {"name": NAME, "value": value}
+        if entry:
+            api(REPO, "/actions/variables/" + NAME, data, "PATCH")
+        else:
+            api(REPO, "/actions/variables", data, "POST")
+        return "pc"
+
+    manual = entry and entry["value"] == MANUAL
+    if entry and not manual:
         match = re.fullmatch(r"pc:(\d+):(\d+)", entry["value"])
         if not match:
             raise ValueError("Unrecognized billing setting")
-        if enabled and now < int(match[2]) <= now + WINDOW:
+        if enabled and not pc_only and now < int(match[2]) <= now + WINDOW:
             return
-        api(REPO, "/actions/variables/" + NAME, method="DELETE")
-        return "github"
     if not enabled:
-        return
+        return write(None) if entry else None
+    if pc_only:
+        if manual:
+            return
+        info = get("")
+        if (info["full_name"] != REPO or info["private"] is not True or info["fork"]
+                or info["archived"] or info["disabled"]):
+            return
+        base = get("/branches/develop")["commit"]["sha"]
+        if base64.b64decode(get("/contents/" + WORKFLOW + "?ref=" + base)["content"]) != TEMPLATE:
+            return
+        return write(MANUAL)
+    if entry:
+        # Return to the hosted probe. A manual preference is not a refusal.
+        return write(None)
     # Use the most recent completed PR run. Never resurrect an older refusal
     # after a hosted success, a real test failure or a PC run.
     runs = get("/actions/workflows/stitch-ci.yml/runs?event=pull_request&status=completed&per_page=1")
@@ -67,15 +100,17 @@ def reconcile(enabled, api, now):
     if (run["pull_requests"][0]["base"]["sha"] != base
             or base64.b64decode(get("/contents/" + WORKFLOW + "?ref=" + base)["content"]) != TEMPLATE):
         return
-    api(REPO, "/actions/variables", {"name": NAME, "value": f"pc:{run['id']}:{until}"}, "POST")
-    return "pc"
+    return write(f"pc:{run['id']}:{until}")
 
 
 def main():
     # Fixed repository even when paused, so a stale route can be cleared.
-    directory = agent.queue(managed=True)
+    def current():
+        return route(agent.queue(managed=True))
+
+    enabled, pc_only = current()
     agent.MANAGED.add(REPO)
-    result = reconcile(REPO in directory.get("billingRouting", []), agent.api, int(time.time()))
+    result = reconcile(enabled, agent.api, int(time.time()), pc_only, current)
     if result:
         print("Billing route", REPO, result)
 

@@ -21,6 +21,7 @@ import { fingerprint, LoopEffects } from "./loop-effects";
 import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
 import { DEPENDABOT_REASON_CODES, type DependabotReasonCode } from "./reasons";
+import { RepoTurns } from "./repo-turns";
 import { oid } from "./review-patch";
 
 type Status =
@@ -191,6 +192,7 @@ export function dependencyStatus(
 }
 
 export class Dependencies {
+  turns = new RepoTurns();
   private effects: LoopEffects;
   private controls: ReviewControls;
   constructor(
@@ -270,6 +272,8 @@ export class Dependencies {
   async tick(busy: (repo: string) => boolean = () => false) {
     await mapWithConcurrency([...projects(this.db, this.enabled)], 3, async (repo) => {
       if (!active(this.controls, repo) || busy(repo)) return;
+      const done = this.turns.claim(repo, "dependency");
+      if (!done) return;
       try {
         await this.scan(repo, this.controls.guard(repo, this.client(repo)), busy);
       } catch (e) {
@@ -278,6 +282,8 @@ export class Dependencies {
           repo,
           e instanceof GitHubError ? e.message : "unavailable",
         );
+      } finally {
+        done();
       }
     });
   }

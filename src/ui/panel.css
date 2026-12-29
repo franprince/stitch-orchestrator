@@ -3327,6 +3327,22 @@ dialog .pink {
   font-size: 13.5px;
   line-height: 1.55;
 }
+.detail-warning {
+  margin-bottom: 14px;
+  border-color: color-mix(in srgb, var(--orange) 35%, transparent);
+  background: color-mix(in srgb, var(--orange) 10%, var(--inset));
+}
+.detail-warning .icon {
+  color: var(--orange);
+}
+.detail-warning-body {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+.detail-retry {
+  font-size: 13px;
+}
 .detail-links {
   flex-wrap: wrap;
   gap: 10px 22px;
@@ -4712,7 +4728,8 @@ dialog .selector-consent:has(input:disabled) {
   width: 100%;
   min-width: 0;
 }
-.policy-field input[aria-invalid="true"] {
+.policy-field input[aria-invalid="true"],
+.project-field input[aria-invalid="true"] {
   border-color: color-mix(in srgb, var(--pink) 70%, var(--border));
 }
 .policy-days-group {

@@ -62,13 +62,20 @@ async function compare(api: API, base: string, head: string, target = false) {
 
 // Reconstruct historical checks only from the rejected proposal. Including
 // concurrent changes from develop here could hide a new test on the repair.
-export async function rejectedPythonFiles(api: API, base: string, head: string): Promise<Patch[]> {
+export async function rejectedCheckFiles(
+  api: API,
+  base: string,
+  head: string,
+  kind: "python" | "inline",
+): Promise<Patch[]> {
   const { files } = await compare(api, base, head);
   if (!files.length || new Set(files.map((f: Patch) => f.filename)).size !== files.length)
     throw Error("Comparación incompleta");
-  const python: Patch[] = files.filter((file: Patch) => file.filename.endsWith(".py"));
-  if (Buffer.byteLength(JSON.stringify(python)) > 300_000) throw Error("Diff demasiado grande");
-  for (const file of python) {
+  const relevant: Patch[] = files.filter((file: Patch) =>
+    kind === "python" ? file.filename.endsWith(".py") : /\.[cm]?[jt]sx?$/.test(file.filename),
+  );
+  if (Buffer.byteLength(JSON.stringify(relevant)) > 300_000) throw Error("Diff demasiado grande");
+  for (const file of relevant) {
     if (
       !reviewable(file.filename) ||
       file.previous_filename ||
@@ -79,7 +86,7 @@ export async function rejectedPythonFiles(api: API, base: string, head: string):
       throw Error("Parche histórico no verificable");
     hunkChanges(file);
   }
-  return python;
+  return relevant;
 }
 
 // Each CLI sees the proposal and changes on the target branch to the same

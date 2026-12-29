@@ -9,6 +9,7 @@ export type Regression = {
   path?: string;
   baseline: string[];
   pythonEvidence?: true;
+  inlineEvidence?: true;
   reminded?: boolean;
 };
 
@@ -152,12 +153,48 @@ async function checks(path: string, text: string) {
   return found;
 }
 
+// Only the first line of the file can establish this candidate. A rule
+// in a later hunk could be quoted text. Keep imports separate so an edit
+// that merely removes or reorders restrictions cannot earn credit.
+function inlineImports(line: string) {
+  const options = /^\/\*\s*eslint\s+no-restricted-imports:\s*(\[.*\])\s*\*\/\s*$/.exec(line)?.[1];
+  if (!options) return [];
+  try {
+    const rule = JSON.parse(options);
+    if (!Array.isArray(rule) || rule.length !== 2 || rule[0] !== "error") return [];
+    const paths = rule[1]?.paths;
+    if (
+      !Array.isArray(paths) ||
+      Object.keys(rule[1]).length !== 1 ||
+      !paths.every((p) => typeof p === "string" && /^[a-zA-Z0-9@._:/-]+$/.test(p))
+    )
+      return [];
+    if (JSON.stringify(rule) !== options.replace(/\s/g, "")) return [];
+    return paths.map((p: string) => "eslint:no-restricted-imports:" + p);
+  } catch {
+    return [];
+  }
+}
+
 export async function regressionChecks(files: Patch[]) {
   const before = new Set<string>();
   const after = new Map<string, string>();
   const expanded = new Set<string>();
+  const inline = new Set<string>();
   const key = (value: string) => fingerprint(value.replace(/\s+/g, ""));
   for (const { filename, patch } of files) {
+    if (tests.test(filename) && /\.[cm]?[jt]sx?$/.test(filename)) {
+      const first = /^@@ -\d+(?:,\d+)? \+1(?:,\d+)? @@[^\n]*\n(?:-[^\n]*\n)*\+([^\n]+)/.exec(patch);
+      for (const removed of patch.matchAll(/^-(.*eslint.*)$/gm))
+        for (const check of inlineImports(removed[1].trim())) before.add(key(check));
+      if (first && !/^[+ ].*eslint-disable/m.test(patch)) {
+        for (const check of inlineImports(first[1])) {
+          const hash = key(check);
+          inline.add(hash);
+          after.set(hash, filename);
+        }
+      }
+    }
     // Keep hunk context for multiline assertions, but never join code
     // across gaps, use target-branch edits or count a moved assertion.
     for (const hunk of patch.split(/^@@ .*$/m)) {
@@ -183,7 +220,12 @@ export async function regressionChecks(files: Patch[]) {
   }
   return [...after]
     .filter(([hash]) => !before.has(hash))
-    .map(([hash, path]) => ({ hash, path, expanded: expanded.has(hash) }));
+    .map(([hash, path]) => ({
+      hash,
+      path,
+      expanded: expanded.has(hash),
+      inline: inline.has(hash),
+    }));
 }
 
 // Only the reviewer can establish relevance to the reported behavior.
@@ -192,7 +234,7 @@ export async function regressionReview(
   files: Patch[],
   head: string,
   prior?: Regression,
-  rejectedFiles?: (sha: string) => Promise<Patch[]>,
+  rejectedFiles?: (sha: string, kind: "python" | "inline") => Promise<Patch[]>,
 ) {
   const candidates = prior ? await regressionChecks(files) : undefined;
   const baseline = new Set(prior?.baseline);
@@ -200,13 +242,21 @@ export async function regressionReview(
   // the missing fingerprints from the original diagnosis, never a reminder.
   let upgraded = !prior || !!prior.pythonEvidence;
   if (prior && !upgraded && rejectedFiles && candidates?.some((c) => c.expanded)) {
-    const old = await regressionChecks(await rejectedFiles(prior.head));
+    const old = await regressionChecks(await rejectedFiles(prior.head, "python"));
     for (const c of old) if (c.expanded) baseline.add(c.hash);
     upgraded = true;
   }
-  const paths = candidates
-    ?.filter((c) => (!c.expanded || upgraded) && !baseline.has(c.hash))
-    .map((c) => c.path);
+  let inlineReady = !prior || !!prior.inlineEvidence;
+  if (prior && !inlineReady && rejectedFiles && candidates?.some((c) => c.inline)) {
+    const old = await regressionChecks(await rejectedFiles(prior.head, "inline"));
+    for (const c of old) if (c.inline) baseline.add(c.hash);
+    inlineReady = true;
+  }
+  const added = candidates?.filter(
+    (c) => (!c.expanded || upgraded) && (!c.inline || inlineReady) && !baseline.has(c.hash),
+  );
+  const newRestriction = added?.some((c) => c.inline && c.path === prior?.path);
+  const paths = added?.map((c) => c.path);
   const context: RegressionContext | undefined = prior && {
     head: prior.head,
     reason: prior.reason,
@@ -221,7 +271,8 @@ export async function regressionReview(
       path,
       baseline: [...baseline],
       ...(upgraded && { pythonEvidence: true }),
+      ...(inlineReady && { inlineEvidence: true }),
     };
   };
-  return { context, defect };
+  return { context, defect, newRestriction };
 }

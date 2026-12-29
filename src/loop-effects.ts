@@ -11,7 +11,7 @@ import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "./stitch";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
-export const reviewSlots = { project: 4, worker: 12 };
+export const reviewSlots = { project: 1, worker: 12 };
 const hour = 3600_000;
 const routineClaims = `kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','routine-dependency')
   AND state IN ('sent','unknown') AND json_extract(result,'$.provider') IS NOT 'codex'`;
@@ -161,25 +161,38 @@ export class LoopEffects {
       )
       .get(repo, Date.now() - delay(1), base);
   }
-  recentReviews(repo: string) {
+  recentReviews(repo: string, includePCResults = false) {
     return this.db
       .query<
-        { pr: number; sha: string; id: string; created: number; pending: number; approved: number },
-        [string, number]
+        {
+          pr: number;
+          sha: string;
+          id: string | null;
+          created: number;
+          pending: number;
+          approved: number;
+          pcResult: number;
+        },
+        [string, number, number]
       >(
         `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha,
           json_extract(result,'$.id') id, created,
+          json_extract(result,'$.provider') IS 'codex' pcResult,
           json_extract(result,'$.vote.verdict')='approve' approved,
-          (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
+          (json_extract(result,'$.provider') IS NOT 'codex' AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
         FROM loop_effects e
         WHERE repo=? AND kind='routine-review' AND created>? AND state='sent'
-          AND json_extract(result,'$.provider') IS NOT 'codex'
+          AND (json_extract(result,'$.provider') IS NOT 'codex' OR
+            (?3=1 AND json_extract(result,'$.purpose')='review'
+            AND json_extract(result,'$.autonomous')=1 AND json_extract(result,'$.claim') IS NOT NULL
+            AND json_extract(result,'$.failed') IS NULL
+            AND json_extract(result,'$.vote.verdict') IN ('approve','repair')))
           AND e.rowid=(SELECT rowid FROM loop_effects
             WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
             ORDER BY created DESC,rowid DESC LIMIT 1)
         ORDER BY created,rowid`,
       )
-      .all(repo, Date.now() - hour);
+      .all(repo, Date.now() - hour, Number(includePCResults));
   }
 
   codexState(repo: string, pr: number, sha: string) {

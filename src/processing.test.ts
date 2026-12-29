@@ -217,7 +217,8 @@ test("free global slots do not let a project start a second batch or bypass PC C
   save(4, "waiting", fields);
   expect(status(5, other)?.reason).not.toContain("PC");
   expect(panel.snapshot("csrf").turns[1]).toMatchObject({
-    status: "pending",
+    status: "waiting",
+    batchId: "batch-4",
     eligible: 1,
   });
 });
@@ -466,7 +467,7 @@ test("queued Loop reviews explain free batch slots and keep manual requests inde
     status: "waiting",
     eligible: 3,
     loopWaiting: 3,
-    reason: expect.stringContaining("Codex"),
+    batchId: "batch-4",
   });
   expect(status(1)?.reason).toContain("Codex");
   expect(status(2)?.reason).toContain("rutina de Claude");
@@ -475,8 +476,8 @@ test("queued Loop reviews explain free batch slots and keep manual requests inde
   expect(status(5)?.reason).toContain("API");
 
   worker.requests.enqueue({ repo, num: 1, sha: sha(1) });
-  expect(status(1)?.reason).toContain("individual");
-  expect(snapshot().turns[0]).toMatchObject({ status: "pending", eligible: 3, loopWaiting: 2 });
+  expect(status(1)?.reason).toContain("batch-4");
+  expect(snapshot().turns[0]).toMatchObject({ status: "waiting", eligible: 3, loopWaiting: 2 });
   save(1, "checking");
   expect(status(1)?.status).toBe("active");
   expect(snapshot().turns[0]).toMatchObject({ status: "active", eligible: 2, loopWaiting: 2 });
@@ -745,7 +746,7 @@ test("inspection and the actual failed attempt take precedence over a generic wa
   expect(status(267)?.reason).toContain("versión anterior");
   expect(status(267)?.reason).not.toContain("Claude");
   worker.requests.enqueue({ repo, num: 10, sha: sha(10) });
-  expect(status(10)?.reason).toContain("compartir lote");
+  expect(status(10)?.reason).toContain("batch-9");
   save(10, "recovering", {
     session: "cse_previous",
     reviewVerdict: "ok",
@@ -755,7 +756,7 @@ test("inspection and the actual failed attempt take precedence over a generic wa
   expect(status(10)?.reason).toContain("compartir lote");
   await sync([pr(11, undefined, { additions: 1400 })]);
   worker.requests.enqueue({ repo, num: 11, sha: sha(11) });
-  expect(status(11)?.reason).toContain("individual");
+  expect(status(11)?.reason).toContain("batch-1");
 });
 
 test("live pauses, review budgets and releases explain delays without hiding an active review", async () => {
@@ -1033,7 +1034,7 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
   };
 
   let now = Date.now();
-  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+  for (let i = 0; i < cases.length; i++) {
     await panel.advanceLoopPRs(now);
     now += 30_000;
   }
@@ -1345,10 +1346,12 @@ test("Loop review sweeps rotate through live heads and ignore repeated worker wa
   const now = Date.now();
   await panel.advanceLoopPRs(now);
   await panel.advanceLoopPRs(now + 100);
-  expect(checked).toHaveLength(2);
+  expect(checked).toHaveLength(1);
   await panel.advanceLoopPRs(now + 30_000);
   await panel.advanceLoopPRs(now + 60_000);
-  expect(checked).toHaveLength(6);
+  await panel.advanceLoopPRs(now + 90_000);
+  await panel.advanceLoopPRs(now + 120_000);
+  expect(checked).toHaveLength(5);
   expect(new Set(checked.slice(0, 5))).toEqual(new Set(nums));
 });
 
@@ -1663,7 +1666,7 @@ test("Astra error and ci_failed Loop blocks preserve blocked status while disabl
     return resultsByNum.get(row.num) ?? "waiting";
   };
 
-  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+  for (let i = 0; i < cases.length; i++) {
     await panel.advanceLoopPRs(currentNow);
     currentNow += 30_000;
   }
