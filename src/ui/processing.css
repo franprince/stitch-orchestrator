@@ -677,7 +677,7 @@ dialog .processing-info {
 }
 @media (min-width: 926px) {
   #live-projects {
-    max-height: min(32dvh, 312px);
+    max-height: min(40dvh, 350px);
   }
 }
 #live-work.expanded .live-list {
@@ -842,5 +842,14 @@ dialog .processing-info {
   }
   .live-job {
     padding-block: 8px;
+  }
+}
+@media (max-width: 380px) {
+  #live-views {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #live-status {
+    max-width: 23vw;
   }
 }

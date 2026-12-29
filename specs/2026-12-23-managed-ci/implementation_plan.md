@@ -47,4 +47,4 @@ Distinguish an outdated merge base from a missing or incorrect merge. Discard ou
 
 Include only the latest confirmed autonomous PC review decisions in the grouped scheduling query. Preserve the default query for other consumers. Rank matching approvals within the existing two member limit. Prioritize at most one additional returned decision before ordinary rotation. The review engine rechecks the task, evidence, head, base and CI even for priority entries.
 
-Read the persisted active group before ranking candidate approvals. Test a restart during combined CI with four other approvals, pending repair decisions and ordinary work. Verify that a spare turn remains available without changing group membership, review limits or CI authorization.
+Read persisted group membership before selecting work. Verify only group members advance across polls and that other candidates become eligible afterwards.

@@ -143,3 +143,7 @@ Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript 
 Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 Bun tests and 73 offline PC CI tests. The tests simulated provider responses. Production rollout and verification remain separate.
 
 - [x] Reproduce a suppressed repair, test same-head deduplication across restarts, saturated capacity and automatic start resumption.
+
+## Shared repository turn
+
+- [x] Serialize project work across timers, including PC pickup and scope evaluation. Verify batch grouping, sequential Loop approvals and independent projects locally. Worker deployment remains separate.

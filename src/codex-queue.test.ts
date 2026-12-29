@@ -10,6 +10,7 @@ import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
 import { fromGitHub } from "./review-patch";
+import { ensureWorkerSchema } from "./schema";
 
 const base = "b".repeat(40);
 const head = "a".repeat(40);
@@ -122,6 +123,13 @@ test("Codex rechecks imported apps before handing off a queued review", async ()
   ).toBeNull();
   expect(reads).toBe(0);
   db.run("INSERT INTO loop_imports VALUES(?, ?)", [repo, "ws-fresh"]);
+  ensureWorkerSchema(db);
+  db.run("INSERT INTO batches VALUES(?,?)", [
+    "active",
+    JSON.stringify({ repo, state: "checking" }),
+  ]);
+  expect(await claimCodex(db, env, () => api)).toBeNull();
+  db.run("UPDATE batches SET data=json_set(data,'$.state','done') WHERE id='active'");
   const job = await claimCodex(db, env, () => api);
   expect(job).not.toBeNull();
   expect(job?.id).toBe("a".repeat(64));
@@ -270,8 +278,8 @@ test("claimCodex caches branches/develop per repo for initial filtering, skips i
     `pulls/${validPr}`,
     "branches/develop",
   ]);
-  // 4 snapshot queries + 6 controls.guard() pause checks + 4 fresh take() readiness queries = 14.
-  expect(readinessQueries).toBe(14);
+  // 4 snapshot queries + 6 controls.guard() pause checks + 4 fresh take() readiness queries + 4 ownership table probes = 18.
+  expect(readinessQueries).toBe(18);
 });
 
 test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {

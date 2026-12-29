@@ -10,6 +10,7 @@ import { routineReview, usesReviewRoutine } from "./loop-routine";
 import { ModelHTTPError } from "./openai-responses";
 import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { projectPolicies } from "./quota";
+import { runningRoutine } from "./repo-turns";
 import { fromGitHub, oid } from "./review-patch";
 import { astraKey } from "./review-selector";
 
@@ -92,7 +93,10 @@ function isRetryableVerdict(verdict: string, updated: number, cutoff: number) {
 // A branch name is never evidence. Both sides of the comparison are immutable.
 // The next planning pass rereads the PR instead of acting on a background result.
 export class AstraScope {
-  private active = new Set<string>();
+  private active = new Map<string, string>();
+  busy(repo: string) {
+    return [...this.active.values()].includes(repo);
+  }
   private routinePoll = new Map<string, number>();
   constructor(
     private db: Database,
@@ -371,7 +375,10 @@ export class AstraScope {
     if (row?.verdict === "sent") return Date.now() - row.updated < retryMs ? "pending" : "error";
     if (row && Date.now() - row.updated < retryMs)
       return row.verdict === "backoff" ? "backoff" : "unavailable";
-    if (this.active.size >= 3) return "pending";
+    const routine = runningRoutine(this.db, repo);
+    if (routine && (routine.kind !== "routine-scope" || routine.subject !== repo + "/" + item.pr))
+      return "pending";
+    if (this.busy(repo) || this.active.size >= 3) return "pending";
     // A routine reads the original PR from GitHub. Synthetic repair commits and
     // redacted environment templates require the dedicated evidence path.
     if (
@@ -380,7 +387,7 @@ export class AstraScope {
       (usesReviewRoutine(repo, this.env) || projectPolicies(this.db)[repo]?.reviewer === "codex")
     ) {
       if ((this.routinePoll.get(id) ?? 0) > Date.now()) return "pending";
-      this.active.add(id);
+      this.active.set(id, repo);
       this.routinePoll.set(id, Date.now() + 30000);
       const job = this.routineScope(
         api,
@@ -419,7 +426,7 @@ export class AstraScope {
       ).changes
     )
       return "pending";
-    this.active.add(id);
+    this.active.set(id, repo);
     const job = this.evaluate(
       api,
       repo,

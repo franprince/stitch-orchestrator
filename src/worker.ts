@@ -102,6 +102,7 @@ import {
 import { quota, ReviewControls } from "./quota";
 import type { BatchReason } from "./reasons";
 import { type TestProof, verifyTest } from "./recovery";
+import { RepoTurns } from "./repo-turns";
 import { runCLI } from "./review-cli";
 import {
   backendPath,
@@ -380,6 +381,7 @@ function scopeRepairPullEligible(pull: Awaited<ReturnType<API>>, repo: Repo, ite
   );
 }
 export class Worker {
+  readonly turns = new RepoTurns();
   readonly activity = new Activity();
   readonly controls: ReviewControls;
   readonly selectors: ReviewSelectors;
@@ -492,6 +494,9 @@ export class Worker {
   }
   scopeDecisions(targets: readonly { repo: Repo; num: number; sha: string }[]) {
     return this.astraScope.latestBatch(targets);
+  }
+  evaluating(repo: Repo) {
+    return this.astraScope.busy(repo);
   }
   retryAstraScope(repo: Repo, pr: number, head: string) {
     if (!this.astraScope.retry(repo, pr, head)) return false;
@@ -4096,10 +4101,13 @@ export class Worker {
     while (this.running) await this.running.catch(() => {});
     const b = this.findById(id);
     if (!b || b.head !== head || !enabled.includes(b.repo)) return "stale";
+    const done = this.turns.claim(b.repo, "batch");
+    if (!done) return "stale";
     const ticket = this.requestRetry(b, this.client(b.repo), authorized, false).catch(
       () => "unavailable",
     );
     this.running = ticket.then(() => {
+      done();
       this.running = undefined;
     });
     return ticket;
@@ -4112,6 +4120,19 @@ export class Worker {
   }
 
   private async run(enabled: Repo[], participants: Repo[]) {
+    const release: (() => void)[] = [];
+    try {
+      const selected = [...new Set(enabled)].filter((repo) => {
+        const done = this.turns.claim(repo, "batch");
+        if (done) release.push(done);
+        return !!done;
+      });
+      if (selected.length) await this.runSelected(selected, participants);
+    } finally {
+      for (const done of release) done();
+    }
+  }
+  private async runSelected(enabled: Repo[], participants: Repo[]) {
     const activeByRepo = new Map<string, Batch>();
     for (const b of this.findActive()) {
       if (!activeByRepo.has(b.repo)) activeByRepo.set(b.repo, b);
@@ -4137,7 +4158,6 @@ export class Worker {
         console.warn("CI check deferred", b.repo, b.id);
       }
       await this.reconcileHolds([b.repo]);
-      await this.continueScope(b.repo, participants);
     });
     if (free.length)
       work.push(
@@ -4407,57 +4427,10 @@ export class Worker {
     }
   }
 
-  // Scope calls can outlast the planning pass or run out of evaluator slots.
-  // Drain one already queued evaluation while a batch owns the project. A
-  // scope result never schedules a second batch or authorizes a merge here.
-  private async continueScope(repo: Repo, participants: Repo[]) {
-    const deferred = this.store.deferredScopes(repo);
-    if (!deferred.length || !this.budget(participants).order.includes(repo)) return;
-    const reserved = reservations(this.findHeld([repo]), repo);
-    const next = deferred.find(
-      ({ num, sha }) => !reserved.has(num) && !this.requests.get({ repo, num, sha }),
-    );
-    if (!next) return;
-    const { num, sha } = next;
-    try {
-      const api = this.client(repo);
-      const { item } = await inspectSource(api, repo, num, sha);
-      if (!item) {
-        this.recordEligibility(repo, num, sha, {
-          status: "waiting",
-          source: "worker",
-          reason: "incomplete-files",
-        });
-        return;
-      }
-      const base = (await api("branches/develop")).commit.sha;
-      if (this.controls.read().paused || this.controls.stopped(repo)) return;
-      // Keep the existing reservation visible while refreshing the GitHub
-      // guards. Publish one outcome, after the asynchronous checks finish.
-      if (
-        this.scope(api, repo, item, base) === "manual" &&
-        (await this.repairPlan(repo, item, base)) &&
-        this.repairEnabled(repo, item)
-      ) {
-        this.recordEligibility(repo, num, sha, {
-          status: "waiting",
-          source: "worker",
-          reason: "scope-repair",
-        });
-        this.planNotes.deleteSource(repo, num, sha);
-      } else if (this.admitted(api, repo, item, base)) {
-        this.recordEligibility(repo, num, sha, { status: "eligible", source: "worker" });
-        this.planNotes.deleteSource(repo, num, sha);
-      }
-    } catch {
-      console.warn("Scope check deferred", repo, num);
-    }
-  }
-
   private async dispatch(r: Repo, participants: Repo[], expired?: Batch) {
     this.planNotes.clear(r);
     const history = this.findHeld([r]);
-    if (this.projectCIWait(r, history)) return this.continueScope(r, participants);
+    if (this.projectCIWait(r, history)) return;
     const pending = this.findPending(r);
     if (pending?.state === "retryQueued" && pending.pr) {
       await this.step(pending, true, participants);
@@ -4467,7 +4440,7 @@ export class Worker {
     if (expired && !this.requests.pending(r).some((x) => expired.items.some((i) => i.pr === x.num)))
       return this.dispatchRecovery(expired, participants);
     const plan = await this.nextPlan(r, history);
-    if (!plan) return;
+    if (!plan || this.evaluating(r)) return;
     const verifiedScopeRepair = this.consumeVerifiedScopeRepair(plan);
     // A request may arrive while the ordinary planner is reading GitHub.
     if (

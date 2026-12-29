@@ -603,20 +603,4 @@ export class BatchStore {
       [r, num, sha],
     );
   }
-
-  deferredScopes(repo: Repo) {
-    return this.db
-      .query<{ num: number; sha: string }, [string, number]>(
-        `SELECT j.num,j.sha FROM jobs j LEFT JOIN pr_eligibility e
-      ON e.repo=j.repo AND e.num=j.num AND e.sha=j.sha
-      WHERE j.repo=? AND j.active=1 AND j.draft=0 AND j.state='queued' AND
-      (json_extract(e.data,'$.reason') IN ('astra-pending','astra-backoff')
-       OR ((e.num IS NULL OR (e.updated<? AND
-          (json_extract(e.data,'$.reasons[0]')='astra-manual' OR json_extract(e.data,'$.reason')='scope-repair'))) AND EXISTS (
-         SELECT 1 FROM astra_scope_details d JOIN astra_scope s ON s.id=d.id
-         WHERE d.repo=j.repo AND d.num=j.num AND d.head=j.sha AND s.verdict='manual'
-       ))) ORDER BY e.updated,j.created,j.num LIMIT 15`,
-      )
-      .all(repo, Date.now() - 120000);
-  }
 }
