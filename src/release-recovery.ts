@@ -26,6 +26,8 @@ export type Release = {
   blocker?: number;
   onlyPR?: number;
   pc?: PCRequest;
+  // The only PC workflow allowed a second attempt on this release candidate.
+  recoveryRun?: number;
   policy?: { timeoutMinutes: number; retries: number; retryMinutes: number };
   failures?: number;
   retryAt?: number;
@@ -119,6 +121,7 @@ export function applyRefresh(x: Release, sha: string) {
   delete x.write;
   delete x.ciUrl;
   delete x.pc;
+  delete x.recoveryRun;
 }
 
 // Resolve only positive evidence. A missing ref, PR or merge can still be
