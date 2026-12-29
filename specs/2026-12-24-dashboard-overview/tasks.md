@@ -123,3 +123,5 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files
 ## CI and review diagnostics
 
 - [x] Verify failed check names, review-only verdicts, conflicting sources and fresh versus stale PC and confirmation requests in focused tests. Update the panel help and operator guide.
+
+- [x] Check running and waiting counts, more than four tasks, project blockers, slot usage, current head notes, logs, expansion and retained data on disconnect. Exercise local preview at phone and desktop widths. Verify production separately after the manual rollout.

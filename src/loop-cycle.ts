@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { autonomousHold, reservations } from "./auto-recovery";
+import { autonomousHold, reservations, splitTimeoutRepair } from "./auto-recovery";
 import { BookmarkGroup } from "./bookmark-group";
 import {
   bookmarkRecovery,
@@ -7,6 +7,7 @@ import {
   recoveryMessage,
   soleBookmarkTask,
 } from "./bookmark-recovery";
+import { includesRevision } from "./candidate";
 import { EmptyReviewMessage } from "./cloud-review";
 import { mapWithConcurrency } from "./concurrency";
 import { GitHubError, githubRetryAt, loopPullAPI } from "./github";
@@ -450,20 +451,26 @@ export class LoopCycle {
           reservation.id
           ? reservation
           : undefined;
+      const splitRepair = !!(row && reservation && splitTimeoutRepair(reservation, row.num));
       const queuedRecovery =
         row?.state === "OPEN" &&
         t.state === "COMPLETED" &&
         this.config.batches.includes(repo) &&
-        reservation?.state === "recovering" &&
-        !reservation.manual &&
+        reservation &&
         (!batch || batch.id === reservation.id) &&
-        reservation.recovery?.some(
-          (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
-        ) &&
+        (splitRepair
+          ? reservation.items.some((i) => i.pr === row.num && i.head_sha === row.sha)
+          : reservation.state === "recovering" &&
+            // A manual parent needs fresh admission only for another revision.
+            (!reservation.manual || !includesRevision(reservation, row.num, row.sha)) &&
+            reservation.recovery?.some(
+              (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
+            )) &&
         this.config.currentHold?.(reservation, row.num)
           ? reservation
           : undefined;
       const expired =
+        !splitRepair &&
         reservation &&
         row?.state === "OPEN" &&
         t.state === "COMPLETED" &&
@@ -500,7 +507,9 @@ export class LoopCycle {
         !closing &&
         !retry &&
         !queuedRecovery &&
-        (((reservation?.state === "observing" || reservation?.state === "recovering") &&
+        (((splitRepair ||
+          reservation?.state === "observing" ||
+          reservation?.state === "recovering") &&
           row?.state === "OPEN") ||
           Boolean(
             batch &&
@@ -559,6 +568,7 @@ export class LoopCycle {
         closing,
         idle,
         queuedRecovery,
+        splitRepair,
         expired,
         eligible,
         retry,
@@ -698,6 +708,7 @@ export class LoopCycle {
           closing,
           idle,
           queuedRecovery,
+          splitRepair,
           expired,
           eligible,
           retry,
@@ -874,7 +885,8 @@ export class LoopCycle {
               : expired
                 ? { checkSiblingRepair: expired.items.length > 1 }
                 : queuedRecovery || stranded
-                  ? { queuedRecovery: !!queuedRecovery }
+                  ? // A manual parent permits admission only, never a repair message.
+                    { queuedRecovery: !!queuedRecovery && !queuedRecovery.manual, splitRepair }
                   : undefined,
             signal,
           },

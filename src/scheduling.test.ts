@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { reviewable } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { loopBudget } from "./loop-budget";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
 import { classifyReview, inspectionOnly } from "./review-model";
@@ -245,6 +246,7 @@ function batchQueue(count: number, repo = repos[0]) {
     () => async (path) => {
       if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
       if (path.startsWith("pulls?")) return pulls;
+      if (path.includes("/reviews?")) return [];
       if (path === "branches/develop") return { commit: { sha: "base" } };
       const p = pulls[Number(path.split("/")[1]) - 1];
       return path.includes("/files?") ? p.paths.map((filename) => ({ filename, patch: "+" })) : p;
@@ -778,4 +780,93 @@ test("an unfinished batch reserves only its project across restarts until comple
   next.save(waiting, "done");
   await boot().tick([repo]);
   expect(dispatched).toHaveLength(2);
+});
+
+test("terminal PR waits stay isolated while unrelated work starts in the same project", async () => {
+  for (const mode of [
+    "observation",
+    "revision",
+    "split",
+    "operator",
+    "integration",
+    "unsplit",
+    "admission",
+  ]) {
+    const { worker, repo, pulls, calls } = batchQueue(3);
+    pulls[1].additions = 450;
+    const split = mode === "split" || mode === "unsplit";
+    const sha = pulls[0].head.sha;
+    const interrupted = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
+    const state =
+      mode === "admission" ? "recovering" : mode === "revision" || split ? "waiting" : "observing";
+    const b: Batch = {
+      repo,
+      id: "held",
+      state,
+      started: now - 4 * 3600000,
+      attempt: 1,
+      base_sha: "base",
+      items: [
+        {
+          pr: 1,
+          paths: ["src/1.ts"],
+          lines: 1,
+          head_sha: mode === "admission" ? "a".repeat(40) : sha,
+        },
+      ],
+      manual: !split,
+      astra: split ? undefined : { interrupted: true },
+      pr: mode === "integration" ? 89 : undefined,
+      recoveryChecked: Date.now(),
+      recovery: [
+        {
+          pr: 1,
+          sha,
+          status: mode === "admission" ? "queued" : state === "observing" ? "observing" : "waiting",
+          reason:
+            mode === "operator"
+              ? "En observación hasta que lo retomes desde el panel."
+              : mode === "revision"
+                ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
+                : interrupted,
+          timeoutRepair: split ? true : undefined,
+        },
+      ],
+    };
+    if (split) {
+      b.session = "cse_expired";
+      b.items.push({ pr: 90, paths: ["src/90.ts"], head_sha: "9".repeat(40) });
+      if (mode === "split")
+        b.recovery!.push({
+          pr: 90,
+          status: "sent",
+          sha: "9".repeat(40),
+          next: "retry",
+          reason: "Enviado",
+        });
+      worker.save(b, state, "No result after 1h", { code: "result_timeout" });
+    } else worker.save(b, state, interrupted);
+    worker.loopAdmission = (_, pr) => pr !== 1;
+    await worker.tick([repo]);
+    if (["operator", "integration", "unsplit"].includes(mode)) {
+      expect(calls).toHaveLength(0);
+    } else {
+      expect(calls.map((call) => call.items.map((i) => i.pr))).toEqual([[2, 3]]);
+      expect(worker.findById(b.id)?.recovery?.[0].status).toBe(b.recovery![0].status);
+    }
+  }
+});
+
+test("a routine cooldown explains why the project cannot use its turn", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(2);
+  pulls[1].additions = 450;
+  const until = Date.now() + 60000;
+  loopBudget(worker.q.db).limitRoutine(undefined, until);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(0);
+  expect(worker.planningNote(repo)).toMatchObject({
+    status: "blocked",
+    until,
+    reason: expect.stringContaining("Claude"),
+  });
 });

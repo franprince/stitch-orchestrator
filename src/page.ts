@@ -369,7 +369,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad en vivo</h4>
-            <p>Se actualiza cada 5 segundos en todas las vistas. Las operaciones del worker pueden avanzar dentro de un lote. Loop, releases y CI de respaldo se muestran por separado. El registro conserva hasta 100 eventos desde el último reinicio. Si se corta la conexión, quedan visibles los últimos datos recibidos.</p>
+            <p><strong>En curso</strong> muestra tareas y operaciones del worker. <strong>En espera</strong> reúne colas, pausas y PRs que requieren atención. <strong>Lotes</strong> explica el uso de turnos por proyecto. Solo un lote activo ocupa un turno. Un PR elegible todavía puede necesitar la aprobación de Loop. <strong>Registro</strong> conserva los últimos 100 eventos desde el reinicio del worker. Usá Ampliar para leer listas largas. La actividad se consulta cada 5 segundos. Los datos del mapa se actualizan cada minuto. Si falla la conexión, se conserva la última lectura.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
@@ -508,9 +508,24 @@ export function dashboardPage(
   </div>
   <div id="notice" class="flex" hidden><span></span>${close}</div>
   <section class="card" id="live-work" aria-labelledby="live-heading">
-    <div class="flex live-head"><h2 id="live-heading">Actividad en vivo</h2><span id="live-status" role="status">Conectando…</span></div>
-    <div id="live-jobs"></div>
-    <details open><summary>Registro del worker · últimos 100 eventos</summary><div id="live-log" tabindex="0"></div></details>
+    <div class="live-head">
+      <h2 id="live-heading"><span class="dot" aria-hidden="true"></span>Actividad en vivo</h2>
+      <div id="live-views" role="group" aria-label="Vista de actividad">
+        <button type="button" aria-controls="live-jobs" aria-pressed="true">En curso <span id="live-count">–</span></button>
+        <button type="button" aria-controls="live-waits" aria-pressed="false">En espera <span id="live-wait-count">–</span></button>
+        <button type="button" aria-controls="live-projects" aria-pressed="false">Lotes <span id="live-slots">–</span></button>
+        <button type="button" aria-controls="live-log" aria-pressed="false">Registro</button>
+      </div>
+      <span id="live-status" role="status">Conectando…</span>
+      <button type="button" id="live-expand" aria-expanded="false" aria-controls="live-content">Ampliar</button>
+    </div>
+    <div id="live-content">
+      <div class="live-list" id="live-jobs" tabindex="0" role="region" aria-label="Trabajo en curso"></div>
+      <div class="live-list" id="live-waits" tabindex="0" role="region" aria-label="Esperas y pausas" hidden></div>
+      <div class="live-list" id="live-projects" tabindex="0" role="region" aria-label="Lotes por proyecto" hidden></div>
+      <div class="live-list" id="live-log" tabindex="0" role="region" aria-label="Últimos 100 eventos del worker" hidden></div>
+    </div>
+    <button type="button" id="live-summary" aria-controls="live-projects" hidden><span></span><strong>Ver por proyecto →</strong></button>
   </section>
   <section class="hero" id="hero">
     <div class="intro">

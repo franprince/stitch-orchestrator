@@ -91,3 +91,7 @@ Keep live worker activity pinned across views and filters, independent of batch 
 ## CI and review diagnostics
 
 24. Show available failed check names on the first CI retry, affected PRs on review blocks and a clear fallback for verdict-only records. Reserve active Loop CI status for current requests. Do not treat an approval as running checks or a generic CI wait as a pause while the PC is validating that revision.
+
+## Activity and available batch slots
+
+Give running work, waits, native batch slots and worker events separate views in the sticky panel. Count all current tasks, excluding queued, paused and stale work from the running count. Explain each project's capacity and blocking PR from the complete inventory. Differentiate waits that reserve only a PR. Keep the last reading visible on failed polls.

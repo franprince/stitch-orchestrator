@@ -9,3 +9,7 @@
 Keep admission and repair selection in the ordered consumer of `fillPlan`. Exercise the case where a later file list finishes first and the first PR fills the batch.
 
 Use persisted batch and recovery states to restrict planning and dashboard availability. Keep pending CI retries exclusive. Verify restarts, manual queues, timeout and terminal release.
+
+## Isolated waits and recovery admission
+
+Use the newest actionable project reservation while retaining all per-source exclusions. Record Loop waits only during ordered consumption. Attempt a verified recovery before considering fresh work. For a split timeout, bind the repair to the original task, exact revision and review evidence. Recheck current ownership and use the durable delivery receipt. Preserve all other timeout and approval guards.
