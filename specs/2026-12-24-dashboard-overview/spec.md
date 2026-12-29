@@ -98,6 +98,8 @@ Give running work, waits, native batch slots and worker events separate views in
 
 Explain a mixed queue with the specific PRs waiting for Loop and the remaining candidate count, including when a deferred recovery is newer than the project inventory.
 
+The live Lotes view must list every dashboard project once, in the same order as the overview, including projects with no shared worker turn or current PR. Use the complete inventory for project attribution and counts, independent of filters and pagination. Show current integrations and checks alongside review, pause and idle states. Identify the worker's shared capacity separately from the number of projects. Never grant a project dispatch permissions or consume a slot for displaying it.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
 25. Expose server-side `pcStatus` (`billing`, `queue`, `bookmarkGroup`) in the private dashboard snapshot and ETag without modifying `tools/pc-ci/` scripts or systemd units: read `STITCH_PC_BILLING` via a least-privilege read-only GitHub client with ETag revalidation only on scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` CI mode, and not rate-limited (clearing on HTTP 404 or expiry); persist the initial wait timestamp (`loop_pc.created`) across worker heartbeats in `loopFallback.save()` and query active `loop_pc` rows (`updated > now - 180_000`, excluding `inactive: true`) so wait age survives cold dashboard visits and restarts; query `bookmark_groups` safely for `active`, `waiting`, and `separate` (distinguishing `reviewUntil` pending review from solo fallback windows); and report distinct `es-AR` batching/solo descriptions in Loops.

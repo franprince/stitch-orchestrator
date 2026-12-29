@@ -64,6 +64,10 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 - [x] Reproduce a saturated queue missing completed Codex decisions, then exercise head mismatches, incomplete and failed claims, two cycles of rotation and no automatic approval from ordering alone.
 - [x] Keep the existing admission and CI checks intact. Update operator and PC documentation and panel help.
 
+- [x] Verify exclusive group progress across polls, queued repairs and resumed selection.
+
+- [x] Replay inherited tasks, restart, and PC offer admission after the last task completes.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 - [x] Verify read-only `STITCH_PC_BILLING` polling (`auto` only, ETag, 404/expiry clearing, rate-limit respect), `loop_pc` `firstSeen` wait tracking, `bookmark_groups` / `reviewUntil` status descriptions, live in-dialog timer refresh, and zero changes to `tools/pc-ci/`.

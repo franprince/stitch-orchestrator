@@ -11,6 +11,7 @@ import { fingerprint, LoopEffects } from "./loop-effects";
 import { projectName } from "./onboard";
 import { fullName } from "./queue";
 import { ReviewControls } from "./quota";
+import { pcReviewBlocked } from "./repo-turns";
 import { oid, type Patch } from "./review-patch";
 import { rejectionLabel } from "./review-report";
 
@@ -317,6 +318,7 @@ export async function claimDependency(db: Database, enabled: string[], client = 
           .transaction(
             () =>
               ready() &&
+              !pcReviewBlocked(db, x.repo) &&
               db.run(
                 "UPDATE loop_effects SET state='sent',result=? WHERE id=? AND state='retry' AND result=?",
                 [result, row.id, row.result],

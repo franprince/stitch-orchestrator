@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { mapWithConcurrency } from "./concurrency";
+import { coordinateWork } from "./coordinate-work";
 import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
@@ -128,7 +129,6 @@ if (cmd === "refresh-release") {
       refreshGitHub: canRefreshGitHub,
     });
     loops.activity = worker.activity;
-    loops.poll();
   } else {
     wireLoopCoordination({
       worker,
@@ -138,6 +138,8 @@ if (cmd === "refresh-release") {
     });
   }
   const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
+  coordinateWork(worker, releases, dependencies, panel.loops, () => panel.reviewOwner());
+  panel.loops?.poll();
   const dependenciesTask = lifecycle.schedule({
     name: "dependencies",
     intervalMs: 45_000,
@@ -350,17 +352,7 @@ if (cmd === "refresh-release") {
               releaseRepos.includes(x.repo) &&
               !stopped(x.repo),
           );
-          const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
-          await worker.activity.run("Procesar lotes de integración", () =>
-            worker.tick(
-              batches.filter(
-                (r) =>
-                  !publishingRepos.has(r) &&
-                  (!dependencies.busy(r) || worker.findActive().some((b) => b.repo === r)),
-              ),
-              batches,
-            ),
-          );
+          await worker.activity.run("Procesar lotes de integración", () => worker.tick(batches));
           if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
           const budget = worker.budget(batches);
           delay = worker.delayMs(batches, releasePending, budget);

@@ -1,5 +1,6 @@
 // Read-only command invoked over the owner's existing SSH connection.
 // Never send patches, tokens or routine details to the runner host.
+
 import type { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import { builtins, fullName, openDatabase } from "./queue";
 import { projectPolicies, supportsDirectPC } from "./quota";
 import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
+import { activeBookmarkGroup } from "./repo-turns";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
@@ -82,6 +84,17 @@ export function requests(
   publish: string[] = [],
   registered = enabled,
 ) {
+  const group = activeBookmarkGroup(db, "bookmark-save");
+  const seen = new Set<string>();
+  return candidates(db, enabled, publish, registered).filter((item) => {
+    if (group && item.repo === fullName("bookmark-save") && item.pr !== group.pr) return false;
+    if (seen.has(item.repo)) return false;
+    seen.add(item.repo);
+    return true;
+  });
+}
+
+function candidates(db: Database, enabled: string[], publish: string[] = [], registered = enabled) {
   const ready = [];
   const paused = new Set(
     db

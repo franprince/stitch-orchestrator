@@ -60,6 +60,10 @@ A potential merge from a previous develop cannot be used for a combined check. F
 
 The Bookmark Save scheduler must consider completed Codex approvals on the current PR head for group selection. Give a returned repair or failed task a bounded opportunity while the backlog rotates. Do not treat partial, failed, superseded or waiting Codex claims as pending Claude refs. Preserve selected members, live confirmations and all revalidation before effects.
 
+An active group owns the repository until its CI and integration finish. Only its members may advance. Other repositories remain independent.
+
+A queued PC review must wait while the last successful Stitch sync reports an active task for that repository, including after restart. Other repositories remain eligible.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Surface `bookmark_groups` batching/solo/pending-review states, active `loop_pc` queue wait age, and the active `STITCH_PC_BILLING` direct PC window in the private dashboard without changing `tools/pc-ci/` scripts or systemd units. Poll `STITCH_PC_BILLING` read-only with ETag revalidation only during scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` mode, and outside REST rate limits, clearing on HTTP 404 or expiry. Warn operators in orange when a PC queue wait reaches 5 minutes while explicitly stating that host temperature and memory are not reported directly, and refresh time-derived values live while **Estado del servicio** stays open.

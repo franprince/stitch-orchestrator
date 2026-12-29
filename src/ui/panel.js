@@ -5299,7 +5299,7 @@ function reviewControls(...intro) {
           : "";
     capacityNote.textContent =
       (note ? note + " " : "") +
-      "El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa.";
+      "Cada proyecto comparte un turno entre Loops, revisiones, correcciones y CI. Un lote puede incluir varios PRs. Si bajás los límites, el trabajo en curso continúa.";
     idleSeconds.setCustomValidity(
       idleSeconds.valueAsNumber < busySeconds.valueAsNumber
         ? "La espera en reposo debe ser igual o mayor que la espera con trabajo."

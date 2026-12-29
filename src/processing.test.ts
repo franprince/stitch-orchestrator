@@ -1034,7 +1034,7 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
   };
 
   let now = Date.now();
-  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+  for (let i = 0; i < cases.length; i++) {
     await panel.advanceLoopPRs(now);
     now += 30_000;
   }
@@ -1346,10 +1346,12 @@ test("Loop review sweeps rotate through live heads and ignore repeated worker wa
   const now = Date.now();
   await panel.advanceLoopPRs(now);
   await panel.advanceLoopPRs(now + 100);
-  expect(checked).toHaveLength(2);
+  expect(checked).toHaveLength(1);
   await panel.advanceLoopPRs(now + 30_000);
   await panel.advanceLoopPRs(now + 60_000);
-  expect(checked).toHaveLength(6);
+  await panel.advanceLoopPRs(now + 90_000);
+  await panel.advanceLoopPRs(now + 120_000);
+  expect(checked).toHaveLength(5);
   expect(new Set(checked.slice(0, 5))).toEqual(new Set(nums));
 });
 
@@ -1664,7 +1666,7 @@ test("Astra error and ci_failed Loop blocks preserve blocked status while disabl
     return resultsByNum.get(row.num) ?? "waiting";
   };
 
-  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+  for (let i = 0; i < cases.length; i++) {
     await panel.advanceLoopPRs(currentNow);
     currentNow += 30_000;
   }

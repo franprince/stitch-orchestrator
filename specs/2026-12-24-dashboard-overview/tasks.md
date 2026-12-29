@@ -128,6 +128,8 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files
 
 - [x] Check partial Loop waits, all pending, and a recovery ahead of the inventory in the project view.
 
+- [x] Restored missing project rows in Lotes. Verified inventory order, live checks, worker attribution and slot totals with and without a shared turn. Checked the local preview at widths of 320, 360, 390, 1024 and 1460 px.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
 - [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `BookmarkGroup.description(pr)` (`src/bookmark-group.ts`).

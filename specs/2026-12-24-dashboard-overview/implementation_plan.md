@@ -61,6 +61,8 @@ Compute project reasons alongside the cached global map. Match current ownership
 
 Deduplicate worker admission notes and the global PR list by project and PR. Show admission waits alongside candidates still being evaluated, even when no batch owns the project.
 
+Drive the live list and worker activity attribution from the same project inventory as Resumen. Index turns, processing counts and integrations as activity details. Retain the five-second worker feed, existing map refresh, server-side controls and real shared capacity. Exercise mixed projects, duplicate appearances, a newly registered project, pauses and narrow screens.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
 16. For criteria 25–26, add `billingVariableAPI` in `src/github.ts`, `parseBillingVariable` / `BillingRouteCache` / `pcQueueStatus` / `bookmarkGroupStatus` in `src/pc-status.ts`, scheduled `onTick` polling in `src/metrics.ts` and `src/service.ts`, distinct `BookmarkGroup.description(pr)` copy in `src/bookmark-group.ts`, and `pcStatus` snapshot + ETag integration in `src/dashboard.ts`. Render **Respaldo en PC y lotes** in `healthDetail` and the inline billing callout in `projectControls` in `src/ui/panel.js`, adding an in-dialog `pcStatusTimer` (`nextPcStatusTickMs` / `schedulePcStatusRefresh` / `clearPcStatusTimer`) that updates queue age, the 5-minute warning transition, billing expiry, and batching/solo countdowns while the dialog stays open and cleans up on close or `showDetail` replacement. Cover unit, snapshot, and live-timer regression tests in `src/bookmark-group.test.ts`, `src/pc-status.test.ts`, and `src/dashboard.test.ts`, and update `README.md`, `tools/pc-ci/README.md`, `src/page.ts` dashboard help, and Chōwa specs.
