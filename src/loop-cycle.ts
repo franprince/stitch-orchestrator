@@ -880,21 +880,21 @@ export class LoopCycle {
         // result appears, inspect() still authenticates it and all inputs.
         if (remote && pending.has(t.id)) {
           const job = prior.get(row.num);
-          if (job?.id) {
-            if (githubRetryAt() || !eligible()) return;
-            const prefetched = prefetchedRefs.get(t.id);
-            let hasRef: boolean;
-            if (prefetched) {
-              if (!prefetched.ok) throw prefetched.error;
-              hasRef = prefetched.ready;
-            } else {
-              hasRef = await hasClaudeReviewRef(row, job.id);
-            }
-            if (!eligible()) return;
-            if (!hasRef) {
-              waiting(t, "Esperando el resultado de la rutina de Claude.");
-              continue;
-            }
+          if (githubRetryAt() || !eligible()) return;
+          const prefetched = prefetchedRefs.get(t.id);
+          let hasRef: boolean;
+          if (!job?.id) {
+            hasRef = false;
+          } else if (prefetched) {
+            if (!prefetched.ok) throw prefetched.error;
+            hasRef = prefetched.ready;
+          } else {
+            hasRef = await hasClaudeReviewRef(row, job.id);
+          }
+          if (!eligible()) return;
+          if (!hasRef) {
+            waiting(t, "Esperando el resultado de la rutina de Claude.");
+            continue;
           }
         }
         if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);

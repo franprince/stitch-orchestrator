@@ -5179,6 +5179,101 @@ test("LoopCycle.advance revalidates cached reviewContext on currentHold changes 
   expect(tasks[0].progress).toBe("Integración o pausa de revisión en curso.");
 });
 
+test("LoopCycle.advance waits safely without inspecting when a pending remote review lacks a job id", async () => {
+  const makeCase = async (invalidateOnClaim: boolean) => {
+    const s = fixture();
+    s.cycle.env = {
+      SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_review",
+      SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
+    };
+    const effects = new LoopEffects(s.db);
+    const sha = "7".repeat(40);
+    const task: LoopTask = {
+      id: invalidateOnClaim ? "pending-no-id-ineligible" : "pending-no-id-wait",
+      title: "Pending review without job id",
+      assessment: "a-no-id",
+      insights: ["i-no-id"],
+      goals: ["g-no-id"],
+      updated: 1,
+      state: "COMPLETED",
+      pr: 340,
+    };
+    const goal: Goal = { id: "g-no-id", title: "Goal no id", health: 2 };
+    const insight = { id: "i-no-id", title: "Insight no id", goals: ["g-no-id"], updated: 1 };
+    const row = {
+      repo,
+      num: 340,
+      title: "PR 340",
+      sha,
+      base: "develop",
+      state: "OPEN" as const,
+      draft: false,
+      merged: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      checks: false,
+      modified: false,
+      scope: { status: "ok" as const },
+      updated: "2026-12-24T00:00:00Z",
+      head: "stitch/pr-340",
+    };
+    await effects.once(repo, "routine-review", `${repo}/340`, "rev-340", async () =>
+      JSON.stringify({ pr: 340, sha, id: null, provider: "claude" }),
+    );
+    s.board.tasks = [task];
+    s.board.goals = [goal];
+    s.board.activeInsights = [insight];
+    s.board.etags = new Map([["i-no-id", "etag-i-no-id"]]);
+
+    const refLookups: string[] = [];
+    s.cycle.client = () => async (path, method, data) => {
+      if (path.startsWith("git/matching-refs/")) {
+        refLookups.push(path);
+        return [];
+      }
+      return s.api(path, method, data);
+    };
+
+    const cycle = new LoopCycle(s.db, s.cycle);
+    const inspected: string[] = [];
+    const review = (cycle as unknown as { review: LoopReview }).review;
+    review.inspect = async (...args) => {
+      inspected.push(args[2].id);
+      return { action: "hold", note: "unexpected inspect", pending: false, queued: false };
+    };
+
+    let stillCurrent = true;
+    await cycle.advance({
+      claimReview: () => {
+        (cycle as unknown as { pending: Map<string, Map<string, string>> }).pending
+          .get(repo)
+          ?.set(task.id, sha);
+        if (invalidateOnClaim) stillCurrent = false;
+        return true;
+      },
+      repo,
+      board: s.board,
+      tasks: [task],
+      rows: [row],
+      history: [],
+      current: () => stillCurrent,
+    });
+
+    return { task, refLookups, inspected };
+  };
+
+  const waitingCase = await makeCase(false);
+  expect(waitingCase.refLookups).toEqual([]);
+  expect(waitingCase.inspected).toEqual([]);
+  expect(waitingCase.task.progress).toBe("Esperando el resultado de la rutina de Claude.");
+
+  const ineligibleCase = await makeCase(true);
+  expect(ineligibleCase.refLookups).toEqual([]);
+  expect(ineligibleCase.inspected).toEqual([]);
+  expect(ineligibleCase.task.progress).toBeUndefined();
+});
+
 test("LoopCycle.followUp reads linked goals concurrently and stops early on stale goal or invalidation", async () => {
   const makeStalled = (staleGoalId?: string, invalidateOnGoal?: string) => {
     const s = fixture();
