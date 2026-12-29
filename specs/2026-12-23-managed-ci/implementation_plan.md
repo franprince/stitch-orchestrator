@@ -38,3 +38,7 @@ Lower repeat scheduling priority for unselected review receipts checked within t
 ## Per-project runner override
 
 Extend the existing project policy and editor. Reconcile the saved preference through the billing timer and the pinned private workflow. Distinguish a manual marker from an expiring billing refusal. Validate active membership and current selection before writing. Test switching, expiry, stale forms, pauses, unsupported projects and unrecognized variables. Verify the merged images and update the timer script without disturbing active VMs.
+
+## Rebuild selections with stale test merges
+
+Distinguish an outdated merge base from a missing or incorrect merge. Discard outdated trees before constructing a candidate. Use the individual eligibility checks, task and branch verification and durable update receipt to request eligible updates in order. Rebuild the selection from fresh approvals. Keep unrelated active turns, conflicts, ambiguous updates and real CI failures separate.

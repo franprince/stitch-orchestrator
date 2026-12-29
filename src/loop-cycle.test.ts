@@ -5724,3 +5724,107 @@ test("only a recent confirmed completion may keep an individual Bookmark turn wh
     expect(s.body()).toBeUndefined();
   }
 });
+
+test("a selected stale Bookmark merge can only request a pinned update on verified ancestry and a current approval", async () => {
+  const workflow = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  for (const mode of [
+    "ok",
+    "unknown",
+    "diverged",
+    "workflow",
+    "changed",
+    "task",
+    "paused",
+    "feedback",
+  ]) {
+    const s = reviewFixture();
+    const project = "bookmark-save",
+      old = "1".repeat(40),
+      previous = "2".repeat(40);
+    const effects = new LoopEffects(s.db);
+    const group = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    let refresh: ((previous: string) => Promise<boolean>) | undefined;
+    group.offer = (o) => {
+      refresh = o.refresh;
+    };
+    loopFallback(s.db, project, 8, "stitch/test", head, old).save({
+      run: 21,
+      attempt: 1,
+      checkIds: [7],
+    });
+    const writes: unknown[] = [];
+    let selected = false;
+    const owner = { private: true, full_name: "franprince/" + project };
+    const mock = s.cycle.client!(project, 8, head);
+    const client: API = async (path, method, body) => {
+      if (method === "PUT") {
+        writes.push([path, body]);
+        if (mode === "unknown") throw Error("lost");
+        return {};
+      }
+      if (path === "pulls/8" && !method)
+        return {
+          ...s.pr,
+          requested_reviewers: mode === "feedback" && selected ? [{}] : [],
+          requested_teams: [],
+          base: { ref: "develop", sha: old, repo: owner },
+          head: { ...s.pr.head, sha: mode === "changed" && selected ? old : head, repo: owner },
+        };
+      for (const sha of [old, previous]) {
+        if (path === "compare/" + sha + "..." + base + "?per_page=1")
+          return {
+            base_commit: { sha },
+            merge_base_commit: { sha },
+            files: [],
+            status: mode === "diverged" && sha === previous ? "diverged" : "ahead",
+            behind_by: 0,
+            ahead_by: 1,
+          };
+      }
+      if (path.startsWith("contents/.github/workflows/"))
+        return {
+          type: "file",
+          encoding: "base64",
+          sha: mode === "workflow" && path.endsWith(head) ? old : head,
+          content: Buffer.from(workflow).toString("base64"),
+        };
+      return mock(path, method, body);
+    };
+    const review = new LoopReview(s.db, effects, {
+      ...s.cycle,
+      batches: [],
+      client: () => client,
+      env: {
+        BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+        BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+      },
+    });
+    const row = { ...new Metrics(s.db).rowsForRepos([repo])[0], repo: project };
+    const inspect = () =>
+      review.inspect(
+        project,
+        s.board,
+        s.task,
+        row,
+        false,
+        () => !(selected && mode === "paused"),
+        async () => !(selected && mode === "task"),
+        { group, claimRefresh: () => true },
+      );
+    await inspect();
+    expect(refresh).toBeUndefined();
+    s.sign("verified");
+    await inspect();
+    expect(refresh).toBeDefined();
+    expect(writes).toEqual([]);
+    selected = true;
+    for (let n = 0; n < 2; n++) expect(await refresh!(previous), mode).toBe(mode === "ok");
+    expect(writes, mode).toEqual(
+      ["ok", "unknown"].includes(mode)
+        ? [["pulls/8/update-branch", { expected_head_sha: head }]]
+        : [],
+    );
+    expect(s.pr.merged).toBeFalse();
+    expect(pendingChecks(s.db, [project])).toEqual([]);
+  }
+});
