@@ -52,6 +52,13 @@ export function runningRoutine(db: Database, repo: string) {
 export function pcReviewBlocked(db: Database, repo: string, pr?: number) {
   const group = activeBookmarkGroup(db, repo);
   if (group && !group.members.some((m) => m.pr === pr)) return true;
+  if (hasTable(db, "loop_busy") && db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))
+    return true;
+  if (
+    hasTable(db, "loop_orders") &&
+    db.query("SELECT 1 FROM loop_orders WHERE repo=? AND state='UNKNOWN' LIMIT 1").get(repo)
+  )
+    return true;
   if (runningRoutine(db, repo)) return true;
   if (
     hasTable(db, "batches") &&
