@@ -141,3 +141,5 @@ Reproduce the production case with queued and waiting PR repairs. Keep each PR r
 ## Pending regression evidence on a completed task
 
 In the grouped integration path, recognize a missing control independently of the wait reason. Revalidate ownership, source and base before using the one-shot repair receipt. Never forward the wait verdict as a diagnosis. Exercise a signed return, unsigned response, ordinary wait, shared task, changed source, pause, time window and restart.
+
+Distinguish verified holds from pending and uncertain responses without returning a reusable verdict. Check the original repair receipt, completed task chronology and fresh comparison before sending the existing first reminder. Exercise a stored wait across restart and unrelated base change, missing and uncertain receipts, and a task that predates delivery.
