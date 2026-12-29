@@ -102,7 +102,8 @@ export async function loopCI(
       matchesRunPR(last, num, base, head) &&
       last.head_branch === branch &&
       ((last.status === "completed" && last.id === gate.pc.run && last.conclusion === "failure") ||
-        (last.status === "queued" && last.id >= gate.pc.run))
+        (last.status === "queued" && last.id >= gate.pc.run) ||
+        (last.status === "pending" && last.id === gate.pc.run && gate.pendingJobVerified))
     )
       fallback.onPCWait?.();
     if (gate.state === "failed") return "failed";
