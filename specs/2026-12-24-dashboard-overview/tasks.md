@@ -138,10 +138,8 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files
 
 Local verification used 12 newer Bookmark Save PRs alongside four active projects, a group integration, waiting and expired PC checks, and pauses. The preview showed four distinct projects. Checked **Ver mapa**, the history switch and detail at desktop width and the sticky activity offset at 360 px. Bun 1.4.5 passed the frozen install, Biome, typecheck, lint, formatting, 1,420 Bun tests and 105 offline PC tests. Production requires the updated worker snapshot and dashboard UI.
 
-### Projects awaiting a batch
+### Only work in progress
 
-- [x] Reproduce the empty map with four free slots and eight eligible PRs, and with a single Loop wait.
-- [x] Fill remaining rows with project queues. Verify scope, priority, navigation, refresh and empty results.
-- [x] Check responsive layout and repository checks separately from deployment.
+- [x] Verify the eight-candidate empty case, mixed work, reservations and four distinct projects. Update the operator guide and dashboard help.
 
-Local Chromium showed four projects at 320, 360, 390, 1024, 1101 and 1396 px with six PRs waiting for Loop, two other candidates and all four slots free. Verified the history switch and navigation to the selected queue. Moved three markup tests to the standalone UI suite to keep both files within Biome's size limit. The frozen install, strict Biome checks, typecheck, 1,426 Bun tests and 105 PC tests passed. This follow-up uses the deployed worker snapshot and only needs the panel release.
+Chromium confirmed zero current rows with six Loop waits and two other candidates at 320, 360, 390, 1024, 1101 and 1396 px. The waiting summary still reports four free worker slots.

@@ -180,6 +180,8 @@ export class Loops {
   private totalChangesStmt;
   private cachedView?: { key: string; value: ReturnType<Loops["withAdvice"]> };
   refreshGitHub?: () => Promise<void>;
+  parallelProjects?: () => number;
+  onBatchReady?: () => void;
   private githubSyncing?: Promise<void>;
   syncRevision = 0;
   wake = () => {};
@@ -1330,7 +1332,8 @@ export class Loops {
         const repos = projects.map((p) => p.repo);
         const rows = Map.groupBy(this.metrics.rowsForRepos(repos), (r) => r.repo);
         const history = Map.groupBy(this.batches?.(repos) ?? [], (b) => b.repo);
-        await mapWithConcurrency(projects, 2, async (p) => {
+        const parallel = this.parallelProjects?.() ?? cap;
+        await mapWithConcurrency(projects, parallel, async (p) => {
           const repo = p.repo;
           const snapshot = this.boards.get(repo);
           if (!snapshot) return;
@@ -1362,6 +1365,7 @@ export class Loops {
           }
           const done = this.turns.claim(repo, "loop");
           if (!done) return;
+          let batchReady = false;
           try {
             const claimReview = (subscription: boolean) => {
               if (subscription) {
@@ -1375,6 +1379,9 @@ export class Loops {
             };
             let recovering = false;
             await this.cycle!.advance({
+              onAdmission: () => {
+                batchReady = true;
+              },
               claimRecovery: () => {
                 if (recovering || inventory.active + recoveries >= inventory.limit) return false;
                 recovering = true;
@@ -1395,6 +1402,7 @@ export class Loops {
               snapshot.error = "Error de verificación. Se volverá a intentar.";
           } finally {
             done();
+            if (batchReady) this.onBatchReady?.();
           }
         });
       }

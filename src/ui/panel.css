@@ -1229,13 +1229,6 @@ dialog select {
   --rail: minmax(0, 1fr) 5.8% 106px 7% 104px 7% 106px;
   grid-template-columns: minmax(170px, 0.94fr) minmax(0, 3.65fr) 152px 24px;
 }
-.batch-row.map-queue {
-  min-height: 76px;
-}
-.map-queue-reason {
-  color: var(--soft);
-  overflow-wrap: anywhere;
-}
 .pr-row {
   grid-template-columns: minmax(0, 1fr) 118px 322px 190px 88px 22px;
   min-height: 80px;
@@ -3477,11 +3470,10 @@ dialog .pink {
   }
   .batch-row {
     --rail: minmax(0, 1fr) 5% 106px 6% 104px 6% 106px;
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: 1fr auto 24px;
     gap: 14px;
     padding-block: 18px;
   }
-  .map-queue-reason,
   .pipeline {
     grid-column: 1 / -1;
     grid-row: 2;
@@ -3931,6 +3923,7 @@ dialog .pink {
 }
 @media (max-width: 680px) {
   .batch-row {
+    grid-template-columns: minmax(0, 1fr) auto 24px;
     padding: 16px var(--pad);
     row-gap: 14px;
   }

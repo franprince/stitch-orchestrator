@@ -60,6 +60,7 @@ export type CycleConfig = ReviewConfig & {
   >;
 };
 type Context = {
+  onAdmission?: () => void;
   claimRecovery?: () => boolean;
   claimReview: (subscription: boolean) => boolean;
   repo: string;
@@ -208,17 +209,20 @@ export class LoopCycle {
   private deleteApproved(key: string) {
     this.approvals.clear.run(key);
   }
-  admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
-    const key = repo + "/" + num + "/" + sha;
-    const value = this.getApproved(key);
-    if (!value || Date.now() - value.at >= admissionLifetime || (base && base !== value.base))
-      return false;
+  private admittedBase(board: Board, repo: string, num: number, sha: string) {
+    const value = this.getApproved(repo + "/" + num + "/" + sha);
+    if (!value || Date.now() - value.at >= admissionLifetime) return;
     const matches = board.tasks.filter((t) => t.pr === num);
-    return (
+    if (
       matches.length === 1 &&
       !matches[0].ambiguousPR &&
       this.association(board, matches[0]) === value.task
-    );
+    )
+      return value.base;
+  }
+  admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
+    const approved = this.admittedBase(board, repo, num, sha);
+    return !!approved && (base === undefined || base === approved);
   }
 
   async advance(ctx: Context) {
@@ -912,6 +916,7 @@ export class LoopCycle {
             continue;
           }
         }
+        const previousBase = row && this.admittedBase(board, repo, row.num, row.sha);
         if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
         // A new inspection invalidates the preceding split decision even if it fails.
         const previous = this.holds.get(repo + "/" + t.id);
@@ -993,6 +998,7 @@ export class LoopCycle {
             task: this.association(board, t),
             at: Date.now(),
           });
+          if (previousBase !== result.base) ctx.onAdmission?.();
         }
         if (result.action === "complete") {
           waiting(t, await this.finish(ctx, t, true));

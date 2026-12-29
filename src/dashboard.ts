@@ -160,8 +160,7 @@ function projectBatches(
   const active = [],
     checks = [],
     integrations = [],
-    running = [],
-    reserved = [];
+    running = [];
   for (const b of latest) {
     if (stopped.includes(b.repo)) continue;
     if (b.loop) {
@@ -173,14 +172,9 @@ function projectBatches(
     if (turn?.batchId !== b.id) continue;
     if (turn.status === "active") active.push(b);
     else if (turn.status === "pc") checks.push(b);
-    else if (
-      turn.status === "waiting" &&
-      ["recovering", "retryQueued", "requeued"].includes(b.state)
-    )
-      reserved.push(b);
   }
   const projects = new Map<string, (typeof latest)[number]>();
-  for (const b of [...active, ...checks, ...integrations, ...running, ...reserved])
+  for (const b of [...active, ...checks, ...integrations, ...running])
     if (!projects.has(b.repo)) projects.set(b.repo, b);
   return [...projects.values()];
 }

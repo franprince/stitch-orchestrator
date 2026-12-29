@@ -173,6 +173,7 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 
 ## Automatic progress across projects
 
+- Advance as many ready projects concurrently as the configured parallelism and review limits allow. On a fresh exact batch admission, release the project and wake the worker promptly. Rechecking the same live approval must not cause repeated wakes.
 - Rotate the first eligible project on each verification pass, including across restarts and pauses, independently of which provider takes the last slot. Preserve the separate global and project limits.
 - For an automatic queued recovery, evaluate the exact source on current develop. A historical blocked verdict on the originating batch must not itself veto this admission. Recheck task, SHA, reservation, feedback and all current gates. Only relay a checked repair on the original branch. No direct merge or closure during admission. The worker owns replacement, independent review and CI.
 - Distinguish known Loop waits from eligible PRs without a recorded wait in the dashboard, including mixed queues.
