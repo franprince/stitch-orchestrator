@@ -610,7 +610,13 @@ export class LoopCycle {
         blockedIdleRetry,
       };
     };
-    const checkLimit = 3 + (subscription ? reviewSlots.project : 0);
+    const checkLimit =
+      3 +
+      (group
+        ? Math.max(4, this.config.batchSize?.() ?? 1)
+        : subscription
+          ? reviewSlots.project
+          : 0);
     const checkEligibility = (
       t: LoopTask,
     ): { wait: string } | { row: ClassifiedRow | undefined; stalled: boolean } => {
@@ -709,10 +715,7 @@ export class LoopCycle {
         continue;
       }
       const { row, stalled } = eligibility;
-      if (
-        checked++ >=
-        (group ? 3 + Math.max(4, this.config.batchSize?.() ?? 1) : checkLimit)
-      ) {
+      if (checked++ >= checkLimit) {
         waiting(t, "En cola de verificación.");
         continue;
       }
