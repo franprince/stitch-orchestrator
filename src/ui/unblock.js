@@ -452,6 +452,7 @@ function unblockDialog(rows) {
     const failed = new Set();
     const deferred = new Set();
     const retryable = new Map();
+    const unsent = new Set();
     const unconfirmed = new Set();
     let stopRequested = false;
     let running = false;
@@ -678,6 +679,7 @@ function unblockDialog(rows) {
           failed.delete(key);
           deferred.delete(key);
           retryable.delete(key);
+          unsent.delete(key);
           unconfirmed.delete(key);
           const status = states.get(key);
           if (status) {
@@ -747,8 +749,11 @@ function unblockDialog(rows) {
             if (isRetryableOutcome) {
               retryable.set(key, task);
               unconfirmed.delete(key);
+              if (isQueuedStopped || isQueuedAborted) unsent.add(key);
+              else unsent.delete(key);
             } else {
               retryable.delete(key);
+              unsent.delete(key);
               if (isUnconfirmedOutcome) unconfirmed.add(key);
               else unconfirmed.delete(key);
             }
@@ -816,6 +821,7 @@ function unblockDialog(rows) {
         return;
       }
       const retryCount = retryTasks().length;
+      const unsentCount = unsent.size;
       const unconfirmedCount = unconfirmed.size;
       const unconfirmedNote =
         unconfirmedCount === 1
@@ -823,18 +829,25 @@ function unblockDialog(rows) {
           : unconfirmedCount > 1
             ? "Revisá los " + unconfirmedCount + " PRs sin confirmación en GitHub"
             : "";
-      const retryAbortedNote =
-        retryCount === 1
-          ? "1 PR quedó sin enviar y podés reintentarlo ahora."
-          : retryCount > 1
-            ? retryCount + " PRs quedaron sin enviar y podés reintentarlos ahora."
-            : "";
       const retryGeneralNote =
         retryCount === 1
           ? "Podés reintentar 1 PR pendiente desde acá."
           : retryCount > 1
             ? "Podés reintentar " + retryCount + " PRs pendientes desde acá."
             : "";
+      const retryAbortedNote =
+        unsentCount > 0
+          ? unsentCount === retryCount
+            ? unsentCount === 1
+              ? "1 PR quedó sin enviar y podés reintentarlo ahora."
+              : unsentCount + " PRs quedaron sin enviar y podés reintentarlos ahora."
+            : (unsentCount === 1
+                ? "1 PR quedó sin enviar"
+                : unsentCount + " PRs quedaron sin enviar") +
+              " y podés reintentar " +
+              retryCount +
+              " PRs pendientes desde acá."
+          : retryGeneralNote;
       if (outcome?.aborted) {
         progress.className = "orange";
         progress.setAttribute("role", "alert");
@@ -845,7 +858,9 @@ function unblockDialog(rows) {
             "). " +
             unconfirmedNote +
             "; " +
-            retryAbortedNote;
+            (unsentCount > 0
+              ? retryAbortedNote
+              : retryAbortedNote.charAt(0).toLowerCase() + retryAbortedNote.slice(1));
         } else if (unconfirmedNote) {
           progress.textContent =
             "Envío interrumpido por un error de red (" +

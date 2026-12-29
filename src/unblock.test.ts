@@ -2577,3 +2577,164 @@ test("GitHub REST cooldown expiration updates retry controls without rebuilding 
     "Reintentar pendientes (2)",
   ]);
 });
+
+test("network abort after a prior per-PR error counts only unsent PRs as unsent while retrying both failed and unsent PRs", async () => {
+  // Case 1: PR #12 returns 409 error, PR #13 throws network error (unconfirmed), PR #14 stays unsent
+  {
+    const { panel } = fixture();
+    const sid = [...panel.sessions.keys()][0]!;
+    const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+    const calls: string[] = [];
+    let fail12 = true;
+    let failNetwork13 = true;
+
+    const send = async (path: string, { body }: { body: URLSearchParams }) => {
+      const key = body.get("action") + "/" + body.get("pr");
+      calls.push(key);
+      if (key === "astra/12" && fail12) {
+        fail12 = false;
+        return new Response("stale", { status: 409 });
+      }
+      if (key === "astra/13" && failNetwork13) {
+        failNetwork13 = false;
+        throw Error("network reset");
+      }
+      return panel.handle(
+        new Request(origin + path, {
+          method: "POST",
+          body,
+          headers: { cookie: "__Host-stitch=" + sid, origin },
+        }),
+      );
+    };
+
+    const h = dialogHarness(send, data);
+    const rows = [12, 13, 14].map((n) => data.rows.find((r) => r.num === n)!);
+    h.client.unblockDialog(rows);
+    const root = h.getPanel();
+
+    for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+      const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+      for (const input of rowInputs) {
+        input.checked = true;
+        input.onchange?.();
+      }
+    }
+    h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+    for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+      consent.checked = true;
+      consent.onchange?.();
+    }
+    await (h
+      .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+    const rowsDom = h.findAll(root, (n) => n.className === "unblock-summary");
+    const status12 = rowsDom[0]!.children[1] as { textContent: string };
+    const status13 = rowsDom[1]!.children[1] as { textContent: string };
+    const status14 = rowsDom[2]!.children[1] as { textContent: string };
+    const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+
+    expect(calls).toEqual(["astra/12", "astra/13"]);
+    expect(status12.textContent).toContain("Cambió el PR");
+    expect(status13.textContent).toContain("Sin confirmación");
+    expect(status14.textContent).toBe("Sin enviar · listo para reintentar");
+    expect(progress.className).toBe("orange");
+    expect(progress.getAttribute("role")).toBe("alert");
+    expect(progress.textContent).toBe(
+      "Envío interrumpido por un error de red (0 de 3 · 1 con error). Revisá el PR sin confirmación en GitHub; 1 PR quedó sin enviar y podés reintentar 2 PRs pendientes desde acá.",
+    );
+
+    const footerButtons = h.findAll(footer, (n) => n.tag === "button");
+    expect(footerButtons.map((b) => b.textContent)).toEqual([
+      "Cerrar",
+      "Reintentar pendientes (2)",
+    ]);
+
+    await (footerButtons[1]!.onclick?.() as unknown as Promise<void>);
+
+    expect(calls).toEqual(["astra/12", "astra/13", "astra/12", "astra/14"]);
+    expect(status12.textContent).toBe("Astra en cola");
+    expect(status13.textContent).toContain("Sin confirmación");
+    expect(status14.textContent).toBe("Astra en cola");
+    expect(progress.textContent).toBe("2 de 3 · Revisá el PR sin confirmación en GitHub.");
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+    ]);
+  }
+
+  // Case 2: PR #12 returns 409 error, PR #13 throws network error (0 unsent PRs)
+  {
+    const { panel } = fixture();
+    const sid = [...panel.sessions.keys()][0]!;
+    const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+    const calls: string[] = [];
+    let fail12 = true;
+    let failNetwork13 = true;
+
+    const send = async (path: string, { body }: { body: URLSearchParams }) => {
+      const key = body.get("action") + "/" + body.get("pr");
+      calls.push(key);
+      if (key === "astra/12" && fail12) {
+        fail12 = false;
+        return new Response("stale", { status: 409 });
+      }
+      if (key === "astra/13" && failNetwork13) {
+        failNetwork13 = false;
+        throw Error("network reset");
+      }
+      return panel.handle(
+        new Request(origin + path, {
+          method: "POST",
+          body,
+          headers: { cookie: "__Host-stitch=" + sid, origin },
+        }),
+      );
+    };
+
+    const h = dialogHarness(send, data);
+    const rows = [12, 13].map((n) => data.rows.find((r) => r.num === n)!);
+    h.client.unblockDialog(rows);
+    const root = h.getPanel();
+
+    for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+      const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+      for (const input of rowInputs) {
+        input.checked = true;
+        input.onchange?.();
+      }
+    }
+    h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+    for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+      consent.checked = true;
+      consent.onchange?.();
+    }
+    await (h
+      .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+    const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+
+    expect(calls).toEqual(["astra/12", "astra/13"]);
+    expect(progress.textContent).not.toContain("sin enviar");
+    expect(progress.textContent).toBe(
+      "Envío interrumpido por un error de red (0 de 2 · 1 con error). Revisá el PR sin confirmación en GitHub; podés reintentar 1 PR pendiente desde acá.",
+    );
+
+    const footerButtons = h.findAll(footer, (n) => n.tag === "button");
+    expect(footerButtons.map((b) => b.textContent)).toEqual([
+      "Cerrar",
+      "Reintentar pendientes (1)",
+    ]);
+
+    await (footerButtons[1]!.onclick?.() as unknown as Promise<void>);
+
+    expect(calls).toEqual(["astra/12", "astra/13", "astra/12"]);
+    expect(progress.textContent).toBe("1 de 2 · Revisá el PR sin confirmación en GitHub.");
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+    ]);
+  }
+});
