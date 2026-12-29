@@ -288,6 +288,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
       <p>Según el horario de cada proyecto en Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
+      <p>En el respaldo de Asaichi en la PC, si Stitch confirma que un job obligatorio se ejecutó y terminó con error, la release pasa a <strong>Falló</strong>. Los lotes de <code>develop</code> pueden continuar aunque queden jobs en cola.</p>
     </li>
   </ol>
   <h3>Procesamiento de los PRs</h3>

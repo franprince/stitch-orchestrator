@@ -10,6 +10,7 @@ Fran approved extending the existing PC fallback to Asaichi release PRs after fo
 2. Verify the recorded release, open PR, release branch, current main, develop and head commits, workflow and attempt. No forks, unrelated branches, paused projects, stale inputs or duplicate dispatches.
 3. Run Verify, Security audit, Integration tests and Container image in disposable VMs. Require fresh successful evidence from the exact PR, base, head and run. Real failures and missing checks remain blocking.
 4. Preserve develop routing and the production backup, deployment and smoke checks. Test on #353 in refresh-only mode. No merge to main or automatic re-review.
+5. For the matched private Asaichi release PR fallback, mark the release failed as soon as a required job is verified to have run and finished with a failure. Allow develop batches to resume even with other jobs queued. Do not cancel jobs, retry or merge. Incomplete CI without a confirmed failure retains the configured timeout.
 
 ## Spec refinement
 
