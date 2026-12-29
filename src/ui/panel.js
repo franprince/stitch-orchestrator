@@ -4403,7 +4403,8 @@ function releaseDetail(x) {
       const publishEnabled = data.publish.includes(x.repo);
       const busy = isReleaseBusy(latest);
       const disabled = !publishEnabled || paused || busy;
-      const retryCopy = releaseRetryCopy(x, x.repo);
+      const interrupted = isUnretryableCreationInterrupted(latest);
+      const retryCopy = interrupted ? null : releaseRetryCopy(x, x.repo);
       const title = !publishEnabled
         ? "Releases no habilitadas"
         : paused
@@ -4414,24 +4415,32 @@ function releaseDetail(x) {
       const hint = !publishEnabled
         ? "Las releases no están habilitadas para este proyecto."
         : paused
-          ? "El proyecto está en pausa. Reanudalo para reintentar la release."
+          ? interrupted
+            ? "El proyecto está en pausa. Reanudalo para crear una nueva release."
+            : "El proyecto está en pausa. Reanudalo para reintentar la release."
           : busy
             ? releaseBusyMessage(x.repo, true)
-            : retryCopy.help;
-      const retryBtn = Object.assign(el("button", "btn primary", retryCopy.actionLabel + "…"), {
-        type: "button",
-        disabled,
-      });
-      if (title) retryBtn.title = title;
-      retryBtn.onclick = () => {
+            : interrupted
+              ? "Inspeccioná la rama en GitHub antes de iniciar una nueva release desde develop."
+              : retryCopy.help;
+      const actionBtn = Object.assign(
+        el("button", "btn primary", interrupted ? "Nueva release…" : retryCopy.actionLabel + "…"),
+        {
+          type: "button",
+          disabled,
+        },
+      );
+      if (title) actionBtn.title = title;
+      actionBtn.onclick = () => {
         detailReturnFocus = null;
         if ($("detail").open) $("detail").close();
-        openReleaseModal(x.repo, x);
+        if (interrupted) openReleaseModal(x.repo);
+        else openReleaseModal(x.repo, x);
       };
       content.push(
         div(
           "modal-footer",
-          div("dialog-actions flex", closeBtn, retryBtn),
+          div("dialog-actions flex", closeBtn, actionBtn),
           el("p", "footer-hint" + (disabled ? " orange" : ""), hint),
         ),
       );
@@ -5350,6 +5359,8 @@ function projectControls(initialRepo) {
   let eligible = [];
   let choices = [];
   const form = workerForm("review-controls project-controls");
+  form.noValidate = true;
+  const intPattern = /^(0|[1-9]\d*)$/;
   const body = div("dialog-body");
   const editor = div("project-editor");
   const jumps = div("project-jumps flex");
@@ -5374,6 +5385,10 @@ function projectControls(initialRepo) {
       value: value ?? "",
     });
     input.onblur = () => normalizeNumericInput(input);
+    input.oninput = () => {
+      clearFieldError(input);
+      syncDirty();
+    };
     return input;
   }
   const repoSelect = select("repo", "", []);
@@ -5444,7 +5459,13 @@ function projectControls(initialRepo) {
   const actions = div("dialog-actions flex", save);
   const mutation = createModalMutation({ actions, submitButton: save });
   form._modalMutation = mutation;
+  const clearFieldError = (input) => {
+    if (input.getAttribute?.("aria-invalid") !== "true") return;
+    input.removeAttribute?.("aria-invalid");
+    if (!mutation.isLocked()) mutation.setIdle("");
+  };
   let active;
+  let limitFields = [];
   let isDirty = () => false;
   const confirmMessage = () =>
     active === "*"
@@ -5491,6 +5512,7 @@ function projectControls(initialRepo) {
   function render(repo) {
     if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
+    limitFields = [];
     isDirty = () => false;
     syncDirty();
     mutation.setIdle();
@@ -5580,14 +5602,16 @@ function projectControls(initialRepo) {
         providerInputs = inputs;
       });
       for (const input of providerInputs) track(input, routine[input.name] ?? "claude");
+      const claudeLimitInput = track(limit("claudeLimit", routine.limit), routine.limit, trimValue);
+      limitFields.push([
+        claudeLimitInput,
+        "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+      ]);
       section(
         "loops",
         "Proveedores de Loops",
         ...fields,
-        field(
-          "Tope de Claude en 5 h",
-          track(limit("claudeLimit", routine.limit), routine.limit, trimValue),
-        ),
+        field("Tope de Claude en 5 h", claudeLimitInput),
         div(
           "routine-usage",
           el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
@@ -5669,15 +5693,21 @@ function projectControls(initialRepo) {
         models.type = "button";
         links.push(models);
       }
+      const batchLimitInput = track(
+        limit("batchLimit", data.quota.caps[repo]),
+        data.quota.caps[repo],
+        trimValue,
+      );
+      limitFields.push([
+        batchLimitInput,
+        "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+      ]);
       section(
         "layers",
         "Lotes",
         div(
           "project-fields",
-          field(
-            "Máximo de intentos en 24 h",
-            track(limit("batchLimit", data.quota.caps[repo]), data.quota.caps[repo], trimValue),
-          ),
+          field("Máximo de intentos en 24 h", batchLimitInput),
           div(
             "project-usage",
             el("strong", "", data.quota.counts[repo] + " usados en 24 h"),
@@ -5704,6 +5734,22 @@ function projectControls(initialRepo) {
     event.preventDefault();
     if (mutation.isLocked()) return;
     normalizeNumericInputs(form);
+    for (const [input] of limitFields) {
+      normalizeNumericInput(input);
+      input.removeAttribute?.("aria-invalid");
+    }
+    for (const [input, message] of limitFields) {
+      const raw = String(input.value ?? "").trim();
+      const badInput = !!input.validity?.badInput;
+      if (!badInput && raw === "") continue;
+      const value = Number(raw);
+      if (badInput || !intPattern.test(raw) || value < 0 || value > 9999) {
+        input.setAttribute("aria-invalid", "true");
+        mutation.setIdle(message);
+        input.focus?.();
+        return;
+      }
+    }
     void submitMutation(form, save, "worker");
   };
   body.append(div("project-nav", field("Proyecto", repoSelect), jumps), editor);
@@ -6640,12 +6686,20 @@ function releaseRetryCopy(release, repo = release?.repo) {
     actionLabel: release?.merge ? "Verificar producción" : "Reintentar release",
   };
 }
+const LEGACY_CREATION_INTERRUPTED = "Creation interrupted. Inspect branch before retrying.";
+function isUnretryableCreationInterrupted(release) {
+  return Boolean(
+    release &&
+      !release.merge &&
+      !release.pr &&
+      !release.recoverable &&
+      (release.reason?.code === "creation_interrupted" ||
+        release.message === LEGACY_CREATION_INTERRUPTED),
+  );
+}
 function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) {
   if (!retry) return "";
-  if (!latest) {
-    return "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.";
-  }
-  if (!isLatestRelease(retry, latest)) {
+  if (latest && !isLatestRelease(retry, latest)) {
     return (
       "Ya existe una release posterior (" +
       latest.version +
@@ -6654,12 +6708,18 @@ function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) 
       ")."
     );
   }
-  if (!["failed", "blocked"].includes(latest.state)) {
+  if (latest && !["failed", "blocked"].includes(latest.state)) {
     return (
       "La release cambió de estado (" +
       releaseState(latest.state, latest.reason)[0] +
       "). Actualizá el panel."
     );
+  }
+  if (isUnretryableCreationInterrupted(latest ?? retry)) {
+    return "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.";
+  }
+  if (!latest) {
+    return "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.";
   }
   return "";
 }
@@ -6672,6 +6732,10 @@ function setReleaseRetry(release) {
           start: release.start,
           merge: Boolean(release.merge),
           onlyPR: Boolean(release.onlyPR),
+          ...(release.pr ? { pr: release.pr } : {}),
+          ...(release.recoverable ? { recoverable: true } : {}),
+          ...(release.reason ? { reason: release.reason } : {}),
+          ...(release.message ? { message: release.message } : {}),
         }
       : null;
   syncReleaseRetryInput();

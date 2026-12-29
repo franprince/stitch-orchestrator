@@ -2674,6 +2674,8 @@ function createPanelHarness(
           const idx = this._parent.children.indexOf(this);
           if (idx >= 0) this._parent.children.splice(idx, 1);
         }
+        this._parent = null;
+        setConnected(this, false);
       },
       replaceChildren(...nodes: any[]) {
         for (const prev of this.children) {
@@ -2957,6 +2959,8 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      releaseRetryBlockReason,
+      releaseForm,
       editReleasePolicy,
       showReleases,
       submitMutation,
@@ -6040,11 +6044,37 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   reopenedBack.onclick!();
   const reopenedConfirm = reopenedRoot.querySelector(".selector-confirm")!;
   expect(reopenedConfirm.hidden).toBeFalse();
+  expect(textOfNode(reopenedConfirm)).toContain(
+    `Hay cambios sin guardar en ${repo}. Si volvés a Estado del servicio, se van a descartar.`,
+  );
   const discardBackBtn = reopenedForm.elements.find(
     (e) => e.tag === "button" && e.textContent === "Descartar y salir",
   )!;
   discardBackBtn.onclick!();
   expect(healthCalls.length).toBe(2);
+  expect(healthCalls[1]).toEqual({ tab: "status" });
+
+  // 11. Scoped selectorDetail(repo) opened from Configuración shows "Configuración" in the back discard confirmation and returns to Projects.
+  selectorDetail(secondRepo);
+  const scopedRoot = shownSection!;
+  const scopedBack = scopedRoot.children[0] as FakeNode;
+  expect(scopedBack.textContent).toBe("← Configuración");
+  const scopedForm = (scopedRoot.children[2] as FakeNode).children[0] as FakeNode;
+  const scopedFiles = scopedForm.elements.find((e) => e.name === "files")!;
+  scopedFiles.value = "25";
+  scopedForm.oninput!();
+  scopedBack.onclick!();
+  const scopedConfirm = scopedRoot.querySelector(".selector-confirm")!;
+  expect(scopedConfirm.hidden).toBeFalse();
+  expect(textOfNode(scopedConfirm)).toContain(
+    `Hay cambios sin guardar en ${secondRepo}. Si volvés a Configuración, se van a descartar.`,
+  );
+  const scopedDiscardBackBtn = scopedForm.elements.find(
+    (e) => e.tag === "button" && e.textContent === "Descartar y salir",
+  )!;
+  scopedDiscardBackBtn.onclick!();
+  expect(healthCalls.length).toBe(3);
+  expect(healthCalls[2]).toEqual({ tab: "projects", repo: secondRepo });
 });
 
 test("panel #detail before-close hook guards dirty selector dismiss/cancel and keeps other dialogs and views immediate", async () => {
@@ -25670,6 +25700,241 @@ test("projectControls derives dirtiness from form values, clears stale confirm o
   }
 });
 
+test("projectControls validates claudeLimit and batchLimit inline in es-AR with noValidate, leading-zero normalization, and badInput handling", async () => {
+  const { panel, send, login } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  await login();
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  panel.loops.wake = () => {};
+  const initialData = await (await send("/data")).json();
+  const snapshot = panel.snapshot(initialData.csrf);
+
+  class ProjectFormData {
+    entries: Array<[string, string]> = [];
+    constructor(form: any) {
+      const walkInputs = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          node.name &&
+          !node.disabled
+        ) {
+          this.entries.push([node.name, String(node.value ?? "")]);
+        }
+        for (const child of node.children ?? []) walkInputs(child);
+      };
+      walkInputs(form);
+    }
+    append(k: string, v: string) {
+      this.entries.push([k, String(v)]);
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  let fetchCalls = 0;
+  let lastBody: Record<string, string> = {};
+  const h = createPanelHarness(
+    sampleSnapshot({
+      csrf: initialData.csrf,
+      quota: snapshot.quota,
+      projectSettings: snapshot.projectSettings,
+      loopRepos: snapshot.loopRepos,
+    }),
+    {
+      manualTimers: true,
+      formData: ProjectFormData,
+      fetchImpl: async (url, init) => {
+        fetchCalls++;
+        const params = new URLSearchParams(init?.body ?? "");
+        lastBody = Object.fromEntries(params.entries());
+        const path = String(url).replace("/dashboard", "");
+        return send(path, lastBody, origin, { accept: "application/json" });
+      },
+    },
+  );
+
+  h.elements.get("loop-settings").click();
+  const content = h.elements.get("detail-content");
+  const projectsPanel = collectNodes(content, (n) => n.id === "service-panel-projects")[0];
+  const form = collectNodes(projectsPanel, (n) => n.tagName === "FORM")[0];
+  expect(form).toBeDefined();
+  expect(form.noValidate).toBeTrue();
+
+  const field = (name: string) => collectNodes(form, (n) => n.name === name)[0];
+  const modalAlert = collectNodes(
+    form,
+    (n) => typeof n.className === "string" && n.className.includes("modal-alert"),
+  )[0];
+
+  // Switch from bulk "*" to single project repo
+  field("repo").value = repo;
+  field("repo").onchange();
+
+  const claudeLimit = field("claudeLimit");
+  const batchLimit = field("batchLimit");
+  expect(claudeLimit).toBeDefined();
+  expect(batchLimit).toBeDefined();
+
+  // Invalid values on claudeLimit: negative, decimal, over-max, and browser badInput with empty value
+  for (const [value, badInput] of [
+    ["-1", false],
+    ["1.5", false],
+    ["10000", false],
+    ["", true],
+  ] as const) {
+    claudeLimit.value = value;
+    claudeLimit.validity = { badInput };
+    form.onsubmit({ preventDefault() {} });
+    expect(fetchCalls).toBe(0);
+    expect(claudeLimit.getAttribute("aria-invalid")).toBe("true");
+    expect(batchLimit.getAttribute("aria-invalid")).toBeNull();
+    expect(h.document.activeElement).toBe(claudeLimit);
+    expect(collectText(modalAlert)).toContain(
+      "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+    );
+
+    claudeLimit.validity = { badInput: false };
+    claudeLimit.value = "5";
+    claudeLimit.oninput?.({ type: "input" });
+    expect(claudeLimit.getAttribute("aria-invalid")).toBeNull();
+    expect(collectText(modalAlert)).toBe("");
+  }
+
+  // Invalid values on batchLimit: negative, decimal, over-max, and browser badInput with empty value
+  for (const [value, badInput] of [
+    ["-2", false],
+    ["2.5", false],
+    ["10000", false],
+    ["", true],
+  ] as const) {
+    batchLimit.value = value;
+    batchLimit.validity = { badInput };
+    form.onsubmit({ preventDefault() {} });
+    expect(fetchCalls).toBe(0);
+    expect(batchLimit.getAttribute("aria-invalid")).toBe("true");
+    expect(claudeLimit.getAttribute("aria-invalid")).toBeNull();
+    expect(h.document.activeElement).toBe(batchLimit);
+    expect(collectText(modalAlert)).toContain(
+      "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+    );
+
+    batchLimit.validity = { badInput: false };
+    batchLimit.value = "2";
+    batchLimit.oninput?.({ type: "input" });
+    expect(batchLimit.getAttribute("aria-invalid")).toBeNull();
+    expect(collectText(modalAlert)).toBe("");
+  }
+
+  // Editing the other valid limit field preserves the active validation alert and aria-invalid state
+  claudeLimit.value = "10000";
+  claudeLimit.validity = { badInput: false };
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(claudeLimit.getAttribute("aria-invalid")).toBe("true");
+  expect(collectText(modalAlert)).toContain(
+    "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+  );
+  batchLimit.value = "3";
+  batchLimit.oninput?.({ type: "input" });
+  expect(claudeLimit.getAttribute("aria-invalid")).toBe("true");
+  expect(batchLimit.getAttribute("aria-invalid")).toBeNull();
+  expect(collectText(modalAlert)).toBe(
+    "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+  );
+  claudeLimit.value = "5";
+  claudeLimit.oninput?.({ type: "input" });
+  expect(claudeLimit.getAttribute("aria-invalid")).toBeNull();
+  expect(collectText(modalAlert)).toBe("");
+
+  batchLimit.value = "10000";
+  batchLimit.validity = { badInput: false };
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(batchLimit.getAttribute("aria-invalid")).toBe("true");
+  expect(collectText(modalAlert)).toContain(
+    "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+  );
+  claudeLimit.value = "4";
+  claudeLimit.oninput?.({ type: "input" });
+  expect(batchLimit.getAttribute("aria-invalid")).toBe("true");
+  expect(claudeLimit.getAttribute("aria-invalid")).toBeNull();
+  expect(collectText(modalAlert)).toBe(
+    "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+  );
+  batchLimit.value = "2";
+  batchLimit.oninput?.({ type: "input" });
+  expect(batchLimit.getAttribute("aria-invalid")).toBeNull();
+  expect(collectText(modalAlert)).toBe("");
+
+  // Leading-zero normalization succeeds and sends normalized integers
+  claudeLimit.value = "05";
+  batchLimit.value = "00";
+  form.onsubmit({ preventDefault() {} });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(fetchCalls).toBe(1);
+  expect(claudeLimit.value).toBe("5");
+  expect(batchLimit.value).toBe("0");
+  expect(lastBody?.claudeLimit).toBe("5");
+  expect(lastBody?.batchLimit).toBe("0");
+
+  // Empty values without badInput remain valid and clear per-project caps
+  const freshData = await (await send("/data")).json();
+  const freshSnapshot = panel.snapshot(freshData.csrf);
+  const h2 = createPanelHarness(
+    sampleSnapshot({
+      csrf: freshData.csrf,
+      quota: freshSnapshot.quota,
+      projectSettings: freshSnapshot.projectSettings,
+      loopRepos: freshSnapshot.loopRepos,
+    }),
+    {
+      manualTimers: true,
+      formData: ProjectFormData,
+      fetchImpl: async (url, init) => {
+        fetchCalls++;
+        const params = new URLSearchParams(init?.body ?? "");
+        lastBody = Object.fromEntries(params.entries());
+        const path = String(url).replace("/dashboard", "");
+        return send(path, lastBody, origin, { accept: "application/json" });
+      },
+    },
+  );
+  h2.elements.get("loop-settings").click();
+  const projectsPanel2 = collectNodes(
+    h2.elements.get("detail-content"),
+    (n) => n.id === "service-panel-projects",
+  )[0];
+  const form2 = collectNodes(projectsPanel2, (n) => n.tagName === "FORM")[0];
+  const field2 = (name: string) => collectNodes(form2, (n) => n.name === name)[0];
+  field2("repo").value = repo;
+  field2("repo").onchange();
+  field2("claudeLimit").value = "";
+  field2("claudeLimit").validity = { badInput: false };
+  field2("batchLimit").value = "";
+  field2("batchLimit").validity = { badInput: false };
+  form2.onsubmit({ preventDefault() {} });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(fetchCalls).toBe(2);
+  expect(lastBody?.claudeLimit).toBe("");
+  expect(lastBody?.batchLimit).toBe("");
+
+  // CSS highlights invalid .project-field inputs consistently with .policy-field
+  expect(uiText("panel.css")).toContain('.project-field input[aria-invalid="true"]');
+});
+
 test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, scopes notices to loops, and preserves refresh icon", async () => {
   const snap = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-retry-1" });
   const makeBoard = (
@@ -25887,6 +26152,488 @@ test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, s
   h.window.onhashchange();
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("creation_interrupted releases render Nueva release… CTA, block open retry modals, and handle legacy message fallback", async () => {
+  const now = Date.UTC(2026, 11, 25, 18, 0, 0);
+  const legacyMessage = "Creation interrupted. Inspect branch before retrying.";
+  const interruptedByCode = {
+    repo,
+    version: "manual-20261225180000",
+    state: "blocked",
+    start: now,
+    sha: "a".repeat(40),
+    message: legacyMessage,
+    reason: { code: "creation_interrupted" },
+  };
+  const interruptedLegacyOnly = {
+    repo,
+    version: "manual-20261225180500",
+    state: "blocked",
+    start: now + 5 * 60_000,
+    sha: "b".repeat(40),
+    message: legacyMessage,
+  };
+  const retryableFailed = {
+    repo,
+    version: "manual-20261225175000",
+    state: "failed",
+    start: now - 10 * 60_000,
+    pr: 88,
+    message: "Release CI",
+  };
+
+  const requests: Array<{ url: string; body: URLSearchParams }> = [];
+  let nextFetch: (url: string, init?: any) => Promise<Response> = async (url, init) => {
+    const body = new URLSearchParams(String(init?.body ?? ""));
+    requests.push({ url, body });
+    return Response.json({
+      result: "queued",
+      snapshot: sampleSnapshot({
+        publish: [repo],
+        releases: [
+          {
+            repo,
+            version: "manual-20261225181000",
+            state: "queued",
+            start: now + 10 * 60_000,
+          },
+          interruptedByCode,
+        ],
+      }),
+    });
+  };
+
+  const h = createPanelHarness(
+    sampleSnapshot({
+      publish: [repo],
+      stopped: [],
+      releases: [interruptedByCode],
+    }),
+    {
+      manualTimers: true,
+      fetchImpl: (url: string, init?: any) => nextFetch(url, init),
+    },
+  );
+  const detailDialog = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  const modalDialog = h.document.getElementById("modal");
+  const modalForm = h.api.releaseForm;
+  modalForm.setAttribute("action", "/dashboard/release");
+  modalDialog.contains = (node: any) => node === modalForm;
+  const modalTarget = h.document.getElementById("target");
+  const modalConfirm = h.document.getElementById("confirmRepo");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  modalForm.append(modalTarget, modalConfirm);
+  const modalTitle = h.document.getElementById("create-title");
+  const modalSubmit = h.document.getElementById("submit");
+  const modalWarning = h.document.getElementById("warning");
+  const modalCancel = h.document.getElementById("cancel");
+
+  const walk = (node: any, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) walk(child, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  // 1. Both reason.code and legacy-only creation_interrupted render Nueva release… and updated copy
+  for (const rel of [interruptedByCode, interruptedLegacyOnly]) {
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    expect(detailDialog.open).toBeTrue();
+    const detailText = textOf(detailContent);
+    expect(detailText).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+    expect(detailText).not.toContain("antes de reintentar");
+    expect(
+      walk(detailContent).find(
+        (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+      ),
+    ).toBeUndefined();
+    const newBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+    );
+    expect(newBtn).toBeDefined();
+    expect(newBtn.disabled).toBeFalse();
+
+    // Clicking Nueva release… opens #modal without a retry input and submits without retry
+    newBtn.onclick();
+    expect(detailDialog.open).toBeFalse();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalTitle.textContent).toBe("Crear release manual");
+    expect(modalSubmit.textContent).toBe("Encolar release");
+    expect(modalSubmit.disabled).toBeFalse();
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput).toBeUndefined();
+
+    const countBefore = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(countBefore + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("repo")).toBe(repo);
+    expect(requests[requests.length - 1].body.get("retry")).toBeNull();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 2. Existing publishEnabled and paused guards remain enforced for Nueva release…
+  h.api.getData().publish = [];
+  h.api.getData().stopped = [];
+  h.api.getData().releases = [interruptedByCode];
+  h.api.releaseDetail(interruptedByCode);
+  const disabledPublishBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+  );
+  expect(disabledPublishBtn?.disabled).toBeTrue();
+  expect(disabledPublishBtn?.title).toBe("Releases no habilitadas");
+
+  h.api.getData().publish = [repo];
+  h.api.getData().stopped = [repo];
+  h.api.releaseDetail(interruptedByCode);
+  const pausedBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+  );
+  expect(pausedBtn?.disabled).toBeTrue();
+  expect(pausedBtn?.title).toBe("Proyecto en pausa");
+  expect(textOf(detailContent)).toContain(
+    "El proyecto está en pausa. Reanudalo para crear una nueva release.",
+  );
+
+  // 3. releaseRetryBlockReason blocks interrupted releases (both reason.code and legacy)
+  expect(h.api.releaseRetryBlockReason(interruptedByCode, interruptedByCode)).toContain(
+    "no se puede reintentar",
+  );
+  expect(h.api.releaseRetryBlockReason(interruptedLegacyOnly, interruptedLegacyOnly)).toContain(
+    "no se puede reintentar",
+  );
+  expect(h.api.releaseRetryBlockReason(interruptedByCode, null)).toContain(
+    "no se puede reintentar",
+  );
+  expect(
+    h.api.releaseRetryBlockReason(interruptedByCode, {
+      repo,
+      version: "v2.0.0",
+      state: "done",
+      start: now + 60_000,
+    }),
+  ).toContain("Ya existe una release posterior (v2.0.0 · Desplegada).");
+
+  const retryablePrePr = {
+    repo,
+    version: "manual-20261225174500",
+    state: "blocked",
+    start: now - 15 * 60_000,
+    message: "Existing branch",
+    reason: { code: "existing_branch" },
+  };
+
+  // 4. Open retry modal becomes blocked when poll updates latest to unretryable creation_interrupted (no pr/merge)
+  for (const transitioned of [
+    { ...retryablePrePr, state: "blocked", reason: { code: "creation_interrupted" } },
+    { ...retryablePrePr, state: "blocked", message: legacyMessage, reason: undefined },
+  ]) {
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [retryablePrePr];
+    h.api.releaseDetail(retryablePrePr);
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+    );
+    expect(retryBtn).toBeDefined();
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+
+    // Poll updates latest to unretryable creation_interrupted while modal is open
+    h.api.getData().releases = [transitioned];
+    h.api.display();
+    expect(modalSubmit.disabled).toBeTrue();
+    expect(modalWarning.textContent).toContain("no se puede reintentar");
+    const reqsBeforeBlocked = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeBlocked);
+    modalCancel.onclick();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 4b. Recoverable creation_interrupted releases (with pr, merge, or projected recoverable flag) keep retry enabled in detail and modal
+  for (const recoverable of [
+    {
+      ...retryableFailed,
+      state: "blocked",
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      message: legacyMessage,
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      merge: "c".repeat(40),
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Verificar producción…",
+    },
+    {
+      repo,
+      version: "manual-20261225180700",
+      state: "blocked",
+      start: now + 7 * 60_000,
+      recoverable: true,
+      message: legacyMessage,
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      repo,
+      version: "manual-20261225180800",
+      state: "blocked",
+      start: now + 8 * 60_000,
+      recoverable: true,
+      message: legacyMessage,
+      expectedLabel: "Reintentar release…",
+    },
+  ]) {
+    const { expectedLabel, ...rel } = recoverable;
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    const recoverableDetailText = textOf(detailContent);
+    expect(recoverableDetailText).toContain("La creación de la release se interrumpió");
+    expect(recoverableDetailText).not.toContain("nueva release");
+    expect(
+      walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…"),
+    ).toBeUndefined();
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === expectedLabel,
+    );
+    expect(retryBtn).toBeDefined();
+    expect(retryBtn.disabled).toBeFalse();
+    expect(h.api.releaseRetryBlockReason(rel, rel)).toBe("");
+
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).toContain(rel.version);
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput?.value).toBe(rel.version);
+
+    // Poll keeps retry enabled when latest still has pr/merge
+    h.api.display();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const reqsBeforeRetry = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeRetry + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("retry")).toBe(rel.version);
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 5. submitMutation displays payload.error verbatim for HTTP 409 result: "unretryable"
+  const serverError =
+    "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.";
+  h.api.getData().publish = [repo];
+  h.api.getData().stopped = [];
+  h.api.getData().releases = [retryableFailed];
+  h.api.releaseDetail(retryableFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  nextFetch = async (url, init) => {
+    requests.push({ url, body: new URLSearchParams(String(init?.body ?? "")) });
+    return Response.json(
+      {
+        result: "unretryable",
+        error: serverError,
+        snapshot: sampleSnapshot({ publish: [repo], releases: [interruptedByCode] }),
+      },
+      { status: 409 },
+    );
+  };
+  await h.api.submitMutation(modalForm, modalSubmit, "release");
+  expect(modalDialog.open).toBeTrue();
+  expect(textOf(modalForm)).toContain(serverError);
+  modalCancel.onclick();
+});
+
+test("POST /dashboard/release returns 409 unretryable for creation_interrupted (code and legacy) vs 409 stale for genuine conflicts", async () => {
+  const { panel, send, login } = setup();
+  await login();
+
+  const postRetry = async (version: string) => {
+    const snap = await (await send("/data")).json();
+    return send("/release", { csrf: snap.csrf, repo, confirm: repo, retry: version }, origin, {
+      accept: "application/json",
+    });
+  };
+
+  // 1. Modern creation_interrupted record -> 409 unretryable
+  const interruptedVersion = "manual-20261225180000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    interruptedVersion,
+    JSON.stringify({
+      repo,
+      version: interruptedVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 0, 0),
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapCode = await (await send("/data")).json();
+  const projectedCode = snapCode.releases.find((r: any) => r.version === interruptedVersion);
+  expect(projectedCode?.recoverable).toBeUndefined();
+  const resCode = await postRetry(interruptedVersion);
+  expect(resCode.status).toBe(409);
+  const bodyCode = await resCode.json();
+  expect(bodyCode.result).toBe("unretryable");
+  expect(bodyCode.error).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("blocked");
+
+  // 2. Legacy creation_interrupted record (no reason.code, only legacy message) -> 409 unretryable
+  const legacyVersion = "manual-20261225180500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    legacyVersion,
+    JSON.stringify({
+      repo,
+      version: legacyVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 5, 0),
+      message: "Creation interrupted. Inspect branch before retrying.",
+    }),
+  ]);
+  const resLegacy = await postRetry(legacyVersion);
+  expect(resLegacy.status).toBe(409);
+  const bodyLegacy = await resLegacy.json();
+  expect(bodyLegacy.result).toBe("unretryable");
+  expect(bodyLegacy.error).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("blocked");
+
+  // 3. Genuine stale conflict (retrying an older version when a newer release exists) -> 409 stale
+  const resStaleVersion = await postRetry(interruptedVersion);
+  expect(resStaleVersion.status).toBe(409);
+  const bodyStaleVersion = await resStaleVersion.json();
+  expect(bodyStaleVersion.result).toBe("stale");
+  expect(bodyStaleVersion.error).toBe(
+    "La release cambió o ya hay otra en curso. Actualizá el panel.",
+  );
+
+  // 4. Genuine stale conflict (target release already done) -> 409 stale
+  const doneVersion = "manual-20261225181000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    doneVersion,
+    JSON.stringify({
+      repo,
+      version: doneVersion,
+      state: "done",
+      start: Date.UTC(2026, 11, 25, 18, 10, 0),
+      message: "Production deployment done",
+    }),
+  ]);
+  const resStaleState = await postRetry(doneVersion);
+  expect(resStaleState.status).toBe(409);
+  const bodyStaleState = await resStaleState.json();
+  expect(bodyStaleState.result).toBe("stale");
+  expect(bodyStaleState.error).toBe(
+    "La release cambió o ya hay otra en curso. Actualizá el panel.",
+  );
+
+  // 5. Recoverable creation_interrupted with an existing PR is allowed to retry (transitions to checking)
+  const recoverableVersion = "manual-20261225181500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    recoverableVersion,
+    JSON.stringify({
+      repo,
+      version: recoverableVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 15, 0),
+      pr: 88,
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const resRecoverable = await postRetry(recoverableVersion);
+  expect(resRecoverable.status).toBe(200);
+  const bodyRecoverable = await resRecoverable.json();
+  expect(bodyRecoverable.result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("checking");
+
+  // 6. Recoverable creation_interrupted with a pending write (no pr/merge) projects recoverable: true and retries to creating
+  panel.worker.q.db.run("UPDATE releases SET data=? WHERE repo=? AND version=?", [
+    JSON.stringify({ ...panel.releases.listRecentPerRepo([repo], 1)[0], state: "done" }),
+    repo,
+    recoverableVersion,
+  ]);
+  const writeVersion = "manual-20261225182000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    writeVersion,
+    JSON.stringify({
+      repo,
+      version: writeVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 20, 0),
+      write: { op: "ref", at: Date.UTC(2026, 11, 25, 18, 20, 0), sync: false },
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapWrite = await (await send("/data")).json();
+  const projectedWrite = snapWrite.releases.find((r: any) => r.version === writeVersion);
+  expect(projectedWrite?.recoverable).toBeTrue();
+  expect(Object.hasOwn(projectedWrite, "write")).toBeFalse();
+  const resWrite = await postRetry(writeVersion);
+  expect(resWrite.status).toBe(200);
+  expect((await resWrite.json()).result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("creating");
+
+  // 7. Recoverable creation_interrupted with resumeCreation (no pr/merge) projects recoverable: true and retries to creating
+  panel.worker.q.db.run("UPDATE releases SET data=? WHERE repo=? AND version=?", [
+    JSON.stringify({ ...panel.releases.listRecentPerRepo([repo], 1)[0], state: "done" }),
+    repo,
+    writeVersion,
+  ]);
+  const resumeVersion = "manual-20261225182500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    resumeVersion,
+    JSON.stringify({
+      repo,
+      version: resumeVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 25, 0),
+      resumeCreation: "pull",
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapResume = await (await send("/data")).json();
+  const projectedResume = snapResume.releases.find((r: any) => r.version === resumeVersion);
+  expect(projectedResume?.recoverable).toBeTrue();
+  expect(Object.hasOwn(projectedResume, "resumeCreation")).toBeFalse();
+  const resResume = await postRetry(resumeVersion);
+  expect(resResume.status).toBe(200);
+  expect((await resResume.json()).result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("creating");
 });
 
 test("leading-zero integers normalize cleanly on /dashboard/worker while bounds and negatives remain rejected", async () => {
