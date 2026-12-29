@@ -65,3 +65,5 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 - [x] Keep the existing admission and CI checks intact. Update operator and PC documentation and panel help.
 
 - [x] Verify exclusive group progress across polls, queued repairs and resumed selection.
+
+- [x] Replay inherited tasks, restart, and PC offer admission after the last task completes.
