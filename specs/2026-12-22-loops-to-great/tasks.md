@@ -163,3 +163,7 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 ## Shared project turns
 
 - [x] Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
+
+## Independent task selection
+
+- [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.
