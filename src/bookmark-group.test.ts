@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { type Approved, BookmarkGroup, compatible } from "./bookmark-group";
 import { GITHUB_OWNER } from "./config";
 import { type API, bookmarkPublisher } from "./github";
+import { confirmChecks, pendingChecks } from "./loop-checks";
 import { LoopEffects } from "./loop-effects";
 import { managedWorkflow } from "./managed-ci";
 import { fullName, Queue } from "./queue";
@@ -22,6 +23,8 @@ function fixture() {
   const config = {
     live: true,
     refused: false,
+    attempt: 1,
+    runner: "",
     changed: false,
     more: false,
     merge: true,
@@ -116,8 +119,9 @@ function fixture() {
       head_repository: origin,
       head_sha: head,
       head_branch: branch,
-      run_attempt: 1,
+      run_attempt: config.attempt,
       actor: { login: GITHUB_OWNER },
+      triggering_actor: { login: GITHUB_OWNER },
       status: ["queued", "in_progress"].includes(config.job) ? config.job : "completed",
       conclusion: ["queued", "in_progress"].includes(config.job) ? null : config.job,
       pull_requests: [{ number: 20, head: { sha: head }, base: { ref: "develop", sha: base } }],
@@ -128,9 +132,11 @@ function fixture() {
         total_count: 1,
         jobs: [
           {
-            id: 50,
+            id: 49 + config.attempt,
+            runner_name: config.runner,
+            completed_at: new Date(Date.now() - 1000).toISOString(),
             run_id: 40,
-            run_attempt: 1,
+            run_attempt: config.attempt,
             head_sha: head,
             name: "Stitch verify",
             status: run.status,
@@ -331,4 +337,25 @@ test("description reports distinct Argentine Spanish messages for waiting, activ
     "Respaldo individual en curso · quedan 40 min de ventana.",
   );
   expect(s.boot(540_000).description(9)).toBe("En cola de respaldo individual (puesto 2).");
+});
+
+test("a direct PC timeout keeps the group intact until a real, separately verified retry succeeds", async () => {
+  const s = fixture();
+  await s.tick();
+  await s.tick();
+  s.config.runner = "stitch-abcdef1234567890";
+  s.config.job = "failure";
+  await s.tick();
+  expect(s.calls).toHaveLength(4);
+  s.config.attempt = 2;
+  s.config.job = "queued";
+  await s.tick();
+  s.config.job = "success";
+  await s.tick();
+  expect(s.calls).toHaveLength(4);
+  const [receipt] = pendingChecks(s.db, [repo]);
+  expect(receipt).toMatchObject({ original: { thermal: { run: 40, job: 50 } }, run: 40, job: 51 });
+  expect(confirmChecks(s.db, receipt.id)).toBeTrue();
+  await s.tick();
+  expect(s.calls.slice(4)).toEqual(["PUT pulls/20/merge"]);
 });

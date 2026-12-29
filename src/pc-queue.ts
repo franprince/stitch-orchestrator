@@ -124,7 +124,7 @@ export function requests(
         )
         .all(project, Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
-        const { run, attempt, checkIds, custom, inactive, direct } = JSON.parse(pc);
+        const { run, attempt, checkIds, custom, inactive, direct, thermal } = JSON.parse(pc);
         if (inactive) continue;
         if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
           continue;
@@ -145,6 +145,7 @@ export function requests(
           attempt,
           checkIds,
           ...(direct === true && { direct: true }),
+          ...(!dependency && thermal && { thermal }),
         });
       }
     }
