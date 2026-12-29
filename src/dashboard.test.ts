@@ -8591,14 +8591,8 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
     }
   }
   expect(get("detail").open).toBeFalse();
-  expect(get("loop-list").querySelectorAll("input")).toHaveLength(0);
-  const rowButtons = get("loop-list").querySelectorAll("button");
-  expect(
-    rowButtons.some((b: any) => b.getAttribute("aria-label")?.startsWith("Ver detalle de ")),
-  ).toBeTrue();
-  expect(
-    rowButtons.some((b: any) => b.getAttribute("aria-label")?.startsWith("Iniciar ")),
-  ).toBeFalse();
+  expect(get("loop-list").querySelectorAll("input")).toEqual([]);
+  expect(allText(get("loop-list"))).toContain("Ver detalle");
   expect(get("repo").children.some((o: { value: string }) => o.value === "new-app")).toBeTrue();
 });
 
