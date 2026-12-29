@@ -109,3 +109,9 @@ Verified locally with strict Biome checks (`bun run check`, 0 errors/warnings), 
 - [x] Run local CI parity gates (`bun run check`, `bun run typecheck`, `bun test`, `bun run test:pc-ci`) and record final verification results (production rollout remains separate).
 
 Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files, 0 errors/warnings), TypeScript (`bun run typecheck`, 0 errors), 1,351 Bun tests across 70 files (`bun test`, 0 failures, covering list rollback, repository-change rollback, `Reintentar` recovery across `#resumen` and `#prs`, `batchDetail` / `prDetail` warning banners, and `#help` copy), and 93 offline PC CI Python tests (`bun run test:pc-ci`). Headless Chromium against `preview.ts` also verified the list rollback notice and cached batch/PR detail warning banners. Production rollout remains a separate step after CI and merge to `develop`.
+
+## Loop batches in the map
+
+- [x] Connect individual and grouped Loop work to dashboard rows without changing the worker queue or its checks.
+- [x] Verify the compact row and read-only detail, current revisions, filters, membership, totals, absence of duplicate work and bounded queries locally.
+- [x] Update the operator guide and panel help. Verify the deployed API and panel independently of the local fixtures.

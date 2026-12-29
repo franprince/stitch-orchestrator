@@ -29,6 +29,7 @@ import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
 import { routineActivity } from "./loop-effects";
+import { loopBatches } from "./loop-map";
 import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
@@ -878,7 +879,7 @@ export class Dashboard {
         preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
       };
     });
-    const batches = batchSummaries(history).map((batch, i) => {
+    const batches: BaseBatchSummary[] = batchSummaries(history).map((batch, i) => {
       const raw = history[i];
       const enabled = this.batchRepos.includes(batch.repo);
       return {
@@ -902,6 +903,12 @@ export class Dashboard {
     if (integrations.length) {
       rows.push(...integrations);
       rows.sort((a, b) => b.updated.localeCompare(a.updated));
+    }
+    // Attach display-only links after the worker's turn and processing calculations.
+    const loop = loopBatches(this.worker.q.db, rows, this.batchRepos);
+    if (loop.length) {
+      batches.push(...loop);
+      batches.sort((a, b) => b.started - a.started);
     }
     const byPR = indexRows(rows);
     const latest = latestBatches(batches);
