@@ -4,15 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ts from "typescript";
 import { Dashboard } from "./dashboard";
-import {
-  batchDetailData,
-  type ClassifiedRow,
-  computeCharts,
-  computeProcessingCounts,
-  computeSummary,
-  queryBatches,
-  queryPRs,
-} from "./dashboard-query";
+import { batchDetailData, type ClassifiedRow, queryBatches, queryPRs } from "./dashboard-query";
+import { sampleSnapshot } from "./fixtures/dashboard-snapshot";
 import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
@@ -3046,126 +3039,6 @@ function createPanelHarness(
       return reloads;
     },
     replaces,
-  };
-}
-
-function sampleSnapshot(overrides: Record<string, any> = {}) {
-  const now = Date.now();
-  const baseRows = overrides.rows ?? [
-    {
-      repo,
-      num: 101,
-      sha: "aaaa111",
-      title: "Add kanji practice filter",
-      updated: new Date(now - 2 * 3600000).toISOString(),
-      state: "OPEN",
-      base: "develop",
-      reviewed: false,
-      modified: false,
-      rejected: false,
-      integrated: false,
-      draft: false,
-      batchId: "batch-1",
-      batch: 201,
-      preliminary: { level: "standard", reasons: [] },
-    },
-    {
-      repo: "spoty-stats",
-      num: 102,
-      sha: "bbbb222",
-      title: "Optimize artist chart",
-      updated: new Date(now - 40 * 86400000).toISOString(),
-      state: "CLOSED",
-      base: "main",
-      reviewed: true,
-      modified: true,
-      rejected: false,
-      integrated: true,
-      draft: false,
-      preliminary: { level: "complex", reasons: ["large-diff"] },
-    },
-  ];
-  const baseBatches = overrides.batches ?? [
-    {
-      id: "batch-1",
-      repo,
-      state: "checking",
-      attempt: 1,
-      started: now - 3600000,
-      pr: 201,
-      verdict: "ok",
-      review: { model: "sonnet", reasons: [], lines: 40, files: 2 },
-      items: [
-        {
-          pr: 101,
-          sha: "aaaa111",
-          files: 2,
-          classification: { level: "standard", reasons: [], lines: 40 },
-        },
-      ],
-    },
-  ];
-  const prRepos = overrides.prRepos ?? [repo, "spoty-stats"];
-  const repos = overrides.repos ?? [repo, "spoty-stats"];
-  const stopped = overrides.stopped ?? [];
-  const initialBatches = queryBatches(baseBatches, baseRows, new URLSearchParams(), stopped);
-  const currentBatches = queryBatches(
-    baseBatches,
-    baseRows,
-    new URLSearchParams({ latest: "1" }),
-    stopped,
-  );
-  const initialPRs = queryPRs(
-    baseRows,
-    baseBatches,
-    new URLSearchParams({ integrated: "0" }),
-    new Set<string>(repos),
-  );
-  return {
-    _allRows: baseRows,
-    _allBatches: baseBatches,
-    rowsTotal: initialPRs.total,
-    unmergedTotal: initialPRs.unmergedTotal,
-    integratedTotal: initialPRs.integratedTotal,
-    prBatches: initialPRs.batches,
-    batchesTotal: initialBatches.total,
-    currentBatches: currentBatches.items,
-    currentBatchesTotal: currentBatches.total,
-    unblockTargets: currentBatches.unblockTargets,
-    unblockCount: currentBatches.unblockCount,
-    summary: computeSummary(prRepos, baseRows, baseBatches),
-    processingCounts: computeProcessingCounts(prRepos, baseRows, baseBatches),
-    charts: computeCharts(prRepos, baseRows, now),
-    batchRepos: [repo, "spoty-stats"],
-    quota: {
-      limit: 50,
-      used: 2,
-      remaining: 48,
-      paused: false,
-      revision: 1,
-      batchSize: 5,
-      maxBatchSize: 15,
-      parallelBatches: 2,
-      activeRepos: [],
-      caps: {},
-      counts: {},
-    },
-    stopped,
-    onboarding: {},
-    stamps: [
-      { repo, stamp: new Date(now - 120000).toISOString() },
-      { repo: "spoty-stats", stamp: new Date(now - 120000).toISOString() },
-    ],
-    worker: { healthy: true, updated: now - 60000 },
-    repos,
-    prRepos,
-    loopRepos: [],
-    publish: [repo],
-    releases: [],
-    csrf: "csrf-token-1",
-    ...overrides,
-    rows: initialPRs.items,
-    batches: initialBatches.items,
   };
 }
 
@@ -13208,6 +13081,84 @@ function collectText(node: any): string {
   if (!node || typeof node !== "object") return "";
   return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
 }
+
+test("Actuales opens on the current project map and keeps history, search and refresh independent", async () => {
+  const { panel } = setup();
+  const batch = {
+    id: "current",
+    repo,
+    started: 1,
+    attempt: 1,
+    base_sha: "base",
+    state: "checking",
+    items: [{ pr: 41, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
+  };
+  panel.worker.save(batch, "checking");
+  for (let i = 0; i < 8; i++)
+    panel.worker.save(
+      {
+        ...batch,
+        id: "past-" + i,
+        started: 2 + i,
+        items: [{ ...batch.items[0], pr: 100 + i }],
+      },
+      "done",
+    );
+  const snapshot = () => panel.snapshot("test");
+  const requests: string[] = [];
+  const fetchImpl = async (url: string) => {
+    requests.push(url);
+    if (url === "/dashboard/data") return Response.json(snapshot());
+    const u = new URL(url, origin);
+    if (u.pathname === "/dashboard/batches")
+      return Response.json(panel.listBatches(u.searchParams));
+    throw Error(url);
+  };
+  const h = createPanelHarness(snapshot(), { fetchImpl });
+  const get = (id: string) => h.elements.get(id);
+  const list = () => collectText(get("list"));
+  expect(requests).toHaveLength(0);
+  expect(get("map-current").getAttribute("aria-pressed")).toBe("true");
+  expect(get("list-paging").hidden).toBeTrue();
+  expect(get("list-sort").hidden).toBeTrue();
+  h.document.getElementById("live-work").getBoundingClientRect = () => ({ height: 230 });
+  h.document.getElementById("workspace").style = {};
+  get("jump-map").click();
+  expect(get("workspace").style.scrollMarginTop).toBe("calc(var(--gap) + 230px)");
+  expect(list()).toContain("#41");
+  expect(list()).not.toContain("#107");
+  get("groups").click();
+  expect(list()).toContain("#107");
+  expect(get("list-paging").hidden).toBeFalse();
+  expect(get("count").textContent).toBe("1–6 de 9 lotes");
+  expect(h.location.search).toBe("?map=all");
+  const restored = createPanelHarness(snapshot(), { search: h.location.search, fetchImpl });
+  expect(restored.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  get("map-current").click();
+  expect(h.location.search).toBe("");
+  get("search").value = "#100";
+  await h.api.displayList();
+  expect(list()).toContain("#100");
+  expect(get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(requests.at(-1)).not.toContain("map=current");
+  get("map-current").click();
+  expect(list()).toContain("#41");
+  expect(get("search").value).toBe("");
+  get("stage").value = "done";
+  await h.api.displayList();
+  expect(get("count").textContent).toBe("1–6 de 8 lotes");
+  get("map-current").click();
+  get("repo").value = repo;
+  await h.api.displayList();
+  expect(requests.at(-1)).toContain("map=current");
+  expect(list()).toContain("#41");
+  panel.worker.save(batch, "done");
+  await h.api.refresh();
+  expect(list()).toContain("No hay lotes en curso");
+  expect(list()).not.toContain("#41");
+  expect(get("unblock").hidden).toBeTrue();
+  expect(createPanelHarness(sampleSnapshot()).elements.get("map-current").hidden).toBeTrue();
+});
 
 test("compact and expanded maps and PR labels use the displayed reviewer's icon", () => {
   const { api, elements } = createPanelHarness(sampleSnapshot());

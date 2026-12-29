@@ -3,6 +3,7 @@ import { Dashboard } from "./dashboard";
 import type { ClassifiedRow } from "./dashboard-query";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { ownRepo, StitchLoops } from "./loop-api";
+import { fingerprint, LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
@@ -210,17 +211,90 @@ test("free global slots do not let a project start a second batch or bypass PC C
     { repo: other, status: "pc", batchId: "batch-4", eligible: 1 },
   ]);
   expect(snapshot.turns[1].reason).toMatch(/#4.*ART/);
+  expect(snapshot.projectMap.items.map((b) => b.id)).toEqual(["batch-1", "batch-4"]);
   expect(status(5, other)?.status).toBe("eligible");
   expect(status(5, other)?.reason).toBe(snapshot.turns[1].reason);
   expect(JSON.stringify(snapshot.turns)).not.toContain(fields.session);
   fields.direct.ci.start -= 2 * 3600_000;
   save(4, "waiting", fields);
   expect(status(5, other)?.reason).not.toContain("PC");
+  expect(panel.snapshot("csrf").projectMap.items.map((b) => b.id)).toEqual(["batch-1"]);
   expect(panel.snapshot("csrf").turns[1]).toMatchObject({
     status: "waiting",
     batchId: "batch-4",
     eligible: 1,
   });
+});
+
+test("current map selects four working projects before pagination, even under a flood of Loop PRs", async () => {
+  const { panel, worker, pr, save, sync } = fixture();
+  const app = "bookmark-save";
+  const [coffee, video] = ["asaichi-coffee", "brave-video-downloader"];
+  panel.repos.push(coffee, video);
+  panel.batchRepos.push(coffee, video);
+  new LoopEffects(worker.q.db);
+  panel.loops = new Loops(
+    worker.q.db,
+    [app],
+    new StitchLoops(
+      "test",
+      (r) => r,
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+  );
+  const numbers = Array.from({ length: 12 }, (_, n) => 100 + n);
+  panel.loops.dashboardPRs = (r) => ({ linked: new Set(r === app ? numbers : []) });
+  panel.loops.pendingReview = (_, n) => (n < 102 ? "codex-running" : "codex-queued");
+  await sync(
+    numbers.map((n) =>
+      pr(n, "src/test.ts", { updatedAt: new Date(Date.now() - (120 - n) * 1000).toISOString() }),
+    ),
+    app,
+  );
+  const map = () => panel.snapshot("csrf").projectMap.items;
+  expect(map().map((b) => b.pr)).toEqual([101]);
+  const started = Date.now() - 3600_000;
+  save(1, "checking", { started });
+  save(2, "awaiting", { started, repo: other });
+  save(3, "merging", { started, repo: coffee });
+  save(4, "closing", { started, repo: video });
+  const snapshot = panel.snapshot("csrf");
+  expect(snapshot.currentBatches).toHaveLength(6);
+  expect(snapshot.currentBatches.every((b) => b.repo === app)).toBeTrue();
+  expect(snapshot.currentBatchesTotal).toBe(16);
+  expect(panel.listBatches(new URLSearchParams("latest=1&stage=active")).total).toBe(4);
+  expect(new Set(map().map((b) => b.repo))).toEqual(new Set([repo, other, coffee, video]));
+  expect(map()).toHaveLength(4);
+  expect(
+    panel.listBatches(new URLSearchParams("map=current&repo=" + app)).items.map((b) => b.pr),
+  ).toEqual([101]);
+  expect(panel.listBatches(new URLSearchParams("latest=1&q=108")).items[0].repo).toBe(app);
+  save(4, "done", { repo: video });
+  expect(map().map((b) => b.repo)).toContain(app);
+  save(3, "requeued", { repo: coffee });
+  expect(map().at(-1)?.repo).toBe(coffee);
+  worker.controls.change(
+    new URLSearchParams("action=stop&scope=" + coffee + "&revision=0"),
+    panel.batchRepos,
+  );
+  expect(map().map((b) => b.repo)).not.toContain(coffee);
+  // A confirmed group takes precedence over newer individual review activity.
+  const members = [102, 103].map((pr) => ({ pr, sha: sha(pr) }));
+  const base = sha(1);
+  const id = fingerprint("workspace", base, members).slice(0, 32);
+  const active = { id, base, members, created: 1, pr: 104, head: sha(104) };
+  worker.q.db.run("CREATE TABLE bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)");
+  worker.q.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+    "workspace",
+    JSON.stringify({ active }),
+  ]);
+  expect(map().filter((b) => b.repo === app)).toMatchObject([
+    { id, pr: 104, loop: { kind: "group" } },
+  ]);
+  worker.controls.change(new URLSearchParams("action=stop&scope=*&revision=1"), panel.batchRepos);
+  expect(map()).toEqual([]);
 });
 
 test("14 eligible PRs on two busy projects cannot use the other two slots", async () => {
