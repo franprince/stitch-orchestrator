@@ -1,12 +1,12 @@
 # Batch planner for all projects
 
-Status — In Progress
+Status — Done
 
 ## One planner for all projects
 
 **Always work on the maximum possible number of distinct projects at once.** The default target is four. A project with a runnable review, correction or task can take a turn before it has an approved integration PR. Each project occupies at most one turn across all workflows.
 
-In #373, `src/service.ts` builds its batch list from four built-in repositories. `Dashboard.advanceLoopPRs` handles the orchestrator separately. `LoopCycle` selects groups for Bookmark Save by repository name. The dashboard can therefore report zero occupied turns while work is running. The common registry and planner described here remain to be implemented.
+The worker and PC use persisted imports and a shared admission transaction. Review, grouping and protected integration remain separate capabilities. A completion on the PC wakes the worker. During a temporary claim the project holds capacity until it yields or records a durable result. A restart reconciles outstanding claims against receipts before admitting a peer.
 
 ### Membership and equal treatment
 

@@ -1,6 +1,6 @@
 # Dependabot maintenance
 
-Status — In Progress
+Status — Done
 
 Fran authorized automatic review, correction, closure and CI-gated integration in registered projects, including future imports. Only verified same-repository Dependabot updates to develop are in scope. Keep publication, deployment, ordinary human PRs and unregistered projects separate.
 

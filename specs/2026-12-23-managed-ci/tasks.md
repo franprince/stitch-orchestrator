@@ -71,3 +71,7 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 - [x] Verify the scheduler hands fresh compatible offers to selection before unrelated work, still admits up to four members and lets repairs proceed when no group can form.
 
 - [x] Exercise an approved individual followed by another repair, missing and unrelated approvals, workspace isolation, expiry and feedback admission through a restart.
+
+## Shared project turns
+
+- [x] Use the registry to select CI candidates and preserve verified workflow and runner restrictions. Resolve active groups by workspace.

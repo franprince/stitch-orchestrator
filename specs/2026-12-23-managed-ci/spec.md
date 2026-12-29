@@ -1,6 +1,6 @@
 # Managed project CI
 
-Status — In Progress
+Status — Done
 
 Apply the same CI eligibility rules to every [imported project](../2026-12-22-loops-to-great/spec.md#one-import-registry). Install real PR checks where authorized and missing. Preserve existing workflows. Keep the worker's token read-only for Actions. Run only trusted same-repository jobs in disposable PC guests. Require a proven billing refusal for fallback and a verified direct route for an explicit PC policy. Require fresh successful checks for the current PR and develop commits. Preserve review subscriptions, deduplication, pauses and all existing merge controls.
 

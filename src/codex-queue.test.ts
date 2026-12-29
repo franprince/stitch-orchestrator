@@ -282,8 +282,8 @@ test("claimCodex caches branches/develop per repo for initial filtering, skips i
     `pulls/${validPr}`,
     "branches/develop",
   ]);
-  // 4 snapshot queries + 6 controls.guard() pause checks + 4 fresh take() readiness queries + 6 ownership table probes = 20.
-  expect(readinessQueries).toBe(20);
+  // The seven additional registry/capacity probes are constant across offers.
+  expect(readinessQueries).toBe(27);
 });
 
 test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {

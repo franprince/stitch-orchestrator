@@ -1,6 +1,6 @@
 # Make the private dashboard explain current work
 
-Status — In Progress
+Status — Done
 
 Fran requested the redesign and implementation, with ongoing documentation and spec maintenance through Chōwa.
 

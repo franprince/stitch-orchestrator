@@ -50,6 +50,7 @@
   };
   function renderActivity({
     running,
+    usage,
     events,
     now,
     worker,
@@ -71,7 +72,7 @@
         return Math.floor(seconds / 3600) + " h " + Math.floor((seconds % 3600) / 60) + " min";
       return seconds < 60 ? seconds + " s" : Math.floor(seconds / 60) + " min";
     };
-    const used = batches.filter((b) => !b.paused).length;
+    const used = usage?.active.length ?? batches.filter((b) => !b.paused).length;
     const state = {
       active: "Último ciclo hace " + age(worker.updated),
       stale: "Sin ciclo reciente",
@@ -234,7 +235,11 @@
       let reason = p?.blockerPR
         ? "#" + p.blockerPR + " · " + p.reason
         : p?.reason || turn?.reason || (n ? "Pendiente de evaluación." : "No hay PRs elegibles.");
-      if (batch) {
+      const work = usage?.active.find((p) => p.repo === repo);
+      if (work && !batch) {
+        label = "Activo";
+        reason = work.stage + (work.pr ? " · #" + work.pr : "");
+      } else if (batch) {
         label = batch.paused ? "En pausa" : "Activo";
         reason = numbers(batch) + " · " + status(batch);
       } else if (ci) {
@@ -258,7 +263,7 @@
       } else if (data.stopped?.includes("*") || data.stopped?.includes(repo)) {
         label = "En pausa";
         reason = "La automatización está en pausa.";
-      } else if (currentIntegrations.length) {
+      } else if (!usage && currentIntegrations.length) {
         label = currentIntegrations.every((b) => b.pc) ? "CI en PC" : "Activo";
         reason = currentIntegrations.map((b) => numbers(b) + " · " + b.detail).join(" · ");
       } else if (turn?.status === "active" || turn?.status === "pc" || turn?.batchId) {
@@ -299,7 +304,7 @@
         ),
       );
     }
-    const free = Math.max(0, limit - used);
+    const free = Math.max(0, limit - used - (usage?.reserved.length ?? 0));
     const summary = $("live-summary");
     const occupied = reservations.length + pc.length;
     summary.firstElementChild.textContent = [

@@ -1,12 +1,12 @@
 # Run Stitch Loops until Great
 
-Status — In Progress
+Status — Done
 
 Fran requested automatic operation across projects, model decisions on suggestions and finished tasks, repairs with fresh review, cancellation of obsolete work, synchronization with Stitch and another run of each drained goal until Stitch reports Great. The request covers design and implementation. Live deployment and changes to repository permissions are separate operations.
 
 ## Problem and inputs
 
-In #373, `LoopApps` combines server entries, a special orchestrator entry and saved imports. The import catalog and automatic dispatcher use different project lists. A project may appear manual with no switch. A slow project can monopolize dispatch, a temporary refusal can become permanent, and a model can be charged for stale work. The existing poller only starts suggestions. A completed Google task can still have an unmerged PR, and the end of the task list does not tell us whether a goal succeeded.
+Previously, configured projects, the orchestrator and saved imports could disagree about membership. The migration pins the verified workspace of each participating project. The dashboard, PC and worker all read the resulting registry.
 
 Inputs include the selected workspace, repository and develop branch, the goal's health and generation, active insights, alternatives, tasks and artifacts, current GitHub changes, reviews and CI, pauses, limits and durable receipts. Outputs include verified Google requests, model verdicts, review and repair work, merges to develop, feedback and per-goal progress.
 
