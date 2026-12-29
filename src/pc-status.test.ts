@@ -378,3 +378,435 @@ test("Dashboard.snapshot scopes pcStatus queue and bookmarkGroup to authorized r
   expect(otherSnap.pcStatus.bookmarkGroup).toBeNull();
   expect(otherSnap.pcStatus.billing).toBeNull();
 });
+
+test("panel.js billing callout updates remaining minutes while open, removes after expiry, and clears timers on close", async () => {
+  interface FakeNode {
+    id: string;
+    tagName: string;
+    className: string;
+    textContent: string;
+    value: string;
+    name: string;
+    type: string;
+    title: string;
+    hidden: boolean;
+    disabled: boolean;
+    open: boolean;
+    scrollTop: number;
+    tabIndex: number;
+    dataset: Record<string, string>;
+    style: Record<string, string>;
+    children: (FakeNode | string)[];
+    selectedOptions: { text: string }[];
+    parentNode: FakeNode | null;
+    readonly parentElement: FakeNode | null;
+    classList: {
+      add: (...names: string[]) => void;
+      remove: (...names: string[]) => void;
+      toggle: (name: string, force?: boolean) => boolean;
+      contains: (name: string) => boolean;
+    };
+    append: (...nodes: (FakeNode | string | number | boolean | null | undefined)[]) => void;
+    replaceChildren: (
+      ...nodes: (FakeNode | string | number | boolean | null | undefined)[]
+    ) => void;
+    remove: () => void;
+    setAttribute: (key: string, value: string) => void;
+    getAttribute: (key: string) => string | null;
+    removeAttribute: (key: string) => void;
+    addEventListener: (event: string, fn: () => void, opts?: { once?: boolean }) => void;
+    dispatchEvent: (event: string) => void;
+    focus: () => void;
+    closest: (selector: string) => FakeNode | null;
+    querySelector: (selector: string) => FakeNode | null;
+    querySelectorAll: (selector: string) => FakeNode[];
+    onchange?: (() => void) | null;
+    oninput?: (() => void) | null;
+    onclick?: (() => void) | null;
+    onsubmit?: ((event: { preventDefault: () => void }) => void) | null;
+    onblur?: (() => void) | null;
+    _modalMutation?: unknown;
+  }
+
+  const walk = (root: FakeNode): FakeNode[] => {
+    const out: FakeNode[] = [root];
+    for (const child of root.children) {
+      if (typeof child !== "string") out.push(...walk(child));
+    }
+    return out;
+  };
+
+  const textOf = (node: FakeNode): string => {
+    const parts: string[] = [];
+    if (node.textContent) parts.push(node.textContent);
+    for (const child of node.children) {
+      if (typeof child === "string") parts.push(child);
+      else parts.push(textOf(child));
+    }
+    return parts.join("");
+  };
+
+  const makeElement = (id = "", tag = "div"): FakeNode => {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, { fn: () => void; once?: boolean }[]>();
+    const classes = new Set<string>();
+    const node: FakeNode = {
+      id,
+      tagName: tag.toUpperCase(),
+      get className() {
+        return [...classes].join(" ");
+      },
+      set className(value: string) {
+        classes.clear();
+        for (const token of String(value).split(/\s+/).filter(Boolean)) classes.add(token);
+      },
+      textContent: "",
+      value: "",
+      name: "",
+      type: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      open: false,
+      scrollTop: 0,
+      tabIndex: 0,
+      dataset: {},
+      style: {},
+      children: [],
+      selectedOptions: [{ text: "" }],
+      parentNode: null,
+      get parentElement() {
+        return this.parentNode;
+      },
+      classList: {
+        add(...names: string[]) {
+          for (const n of names) if (n) classes.add(n);
+        },
+        remove(...names: string[]) {
+          for (const n of names) classes.delete(n);
+        },
+        toggle(name: string, force?: boolean) {
+          const next = force ?? !classes.has(name);
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name: string) {
+          return classes.has(name);
+        },
+      },
+      append(...nodes: (FakeNode | string | number | boolean | null | undefined)[]) {
+        for (const child of nodes) {
+          if (child === null || child === undefined) continue;
+          if (typeof child !== "object") {
+            this.children.push(String(child));
+          } else {
+            child.parentNode = this;
+            this.children.push(child);
+          }
+        }
+      },
+      replaceChildren(...nodes: (FakeNode | string | number | boolean | null | undefined)[]) {
+        for (const child of this.children) {
+          if (typeof child !== "string") child.parentNode = null;
+        }
+        this.children = [];
+        this.textContent = "";
+        this.append(...nodes);
+      },
+      remove() {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const idx = parent.children.indexOf(this);
+        if (idx >= 0) parent.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      setAttribute(key: string, value: string) {
+        attrs.set(key, String(value));
+      },
+      getAttribute(key: string) {
+        return attrs.get(key) ?? null;
+      },
+      removeAttribute(key: string) {
+        attrs.delete(key);
+      },
+      addEventListener(event: string, fn: () => void, opts?: { once?: boolean }) {
+        const list = listeners.get(event) ?? [];
+        list.push({ fn, once: opts?.once });
+        listeners.set(event, list);
+      },
+      dispatchEvent(event: string) {
+        const list = listeners.get(event) ?? [];
+        listeners.set(
+          event,
+          list.filter((entry) => !entry.once),
+        );
+        for (const entry of list) entry.fn();
+      },
+      focus() {},
+      closest() {
+        return null;
+      },
+      querySelector(sel: string) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel: string) {
+        const all = walk(this);
+        if (sel.startsWith(".")) {
+          const cls = sel.slice(1);
+          return all.filter((n) => n.classList.contains(cls));
+        }
+        if (sel.startsWith("#")) {
+          const targetId = sel.slice(1);
+          return all.filter((n) => n.id === targetId);
+        }
+        const valueMatch = sel.match(/^\[value="([^"]+)"\]$/);
+        if (valueMatch) {
+          return all.filter((n) => n.value === valueMatch[1]);
+        }
+        return [];
+      },
+    };
+    return node;
+  };
+
+  let fakeNow = 1_760_000_000_000;
+  let nextTimerId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  const fakeSetTimeout = (fn: () => void, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { due: fakeNow + Math.max(0, ms), fn });
+    return id;
+  };
+  const fakeClearTimeout = (id: number) => {
+    timers.delete(id);
+  };
+  const advanceTime = (ms: number) => {
+    const target = fakeNow + ms;
+    while (true) {
+      let earliestId = 0;
+      let earliestDue = Infinity;
+      for (const [id, entry] of timers) {
+        if (entry.due <= target && entry.due < earliestDue) {
+          earliestDue = entry.due;
+          earliestId = id;
+        }
+      }
+      if (!earliestId) break;
+      const entry = timers.get(earliestId);
+      timers.delete(earliestId);
+      fakeNow = earliestDue;
+      entry?.fn();
+    }
+    fakeNow = target;
+  };
+
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(value?: string | number | Date) {
+      if (value === undefined) super(fakeNow);
+      else super(value);
+    }
+    static override now() {
+      return fakeNow;
+    }
+  }
+
+  const root = makeElement("root", "div");
+  const elements = new Map<string, FakeNode>();
+  const getEl = (id: string) => {
+    if (!elements.has(id)) {
+      const tag = id === "detail" || id === "modal" || id === "help" ? "dialog" : "div";
+      const el = makeElement(id, tag);
+      root.append(el);
+      elements.set(id, el);
+    }
+    return elements.get(id) as FakeNode;
+  };
+  const noticeEl = getEl("notice");
+  noticeEl.hidden = true;
+  const dismissBtn = makeElement("", "button");
+  dismissBtn.className = "dismiss";
+  noticeEl.append(dismissBtn);
+  const closedOpt = makeElement("", "option");
+  closedOpt.value = "closed";
+  getEl("state").append(closedOpt);
+
+  const csrfInput = makeElement("", "input");
+  csrfInput.name = "csrf";
+  csrfInput.value = "test-csrf";
+
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    getElementById: (id: string) => getEl(id),
+    createElement: (tag: string) => makeElement("", tag),
+    createElementNS: (_ns: string, tag: string) => makeElement("", tag),
+    addEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: (sel: string) => (sel === 'input[name="csrf"]' ? [csrfInput] : []),
+  };
+
+  class FakeOption {
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  const queue = new Queue();
+  const worker = new Worker(queue);
+  const dashboard = new Dashboard(
+    worker,
+    new Releases(queue.db),
+    ["bookmark-save", "other-repo"],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+  );
+  const until = fakeNow + 3 * 60_000;
+  dashboard.billingRoute.set({ repo: "bookmark-save", runId: 501, until });
+  const snapshot = dashboard.snapshot("test-csrf");
+  snapshot.pcStatus = {
+    ...snapshot.pcStatus,
+    billing: { repo: "bookmark-save", runId: 501, until },
+  };
+  snapshot.projectSettings = [
+    { repo: "bookmark-save", ci: "auto", routine: undefined, workflows: [] },
+    { repo: "other-repo", ci: "auto", routine: undefined, workflows: [] },
+  ];
+
+  const classificationSource = await Bun.file(
+    new URL("./ui/classification.js", import.meta.url),
+  ).text();
+  const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
+  const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
+  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const run = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "FormData",
+    "Option",
+    "CSS",
+    "Date",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "createLoopPanel",
+    "createSelector",
+    "createProcessingDialog",
+    "createResolutionDialog",
+    "createConflictsDialog",
+    "createUnblockDialog",
+    "buildBatchMap",
+    [
+      classificationSource,
+      processingSource,
+      reasonsSource,
+      panelSource,
+      "return { projectControls };",
+    ].join("\n"),
+  );
+
+  const env = run(
+    structuredClone(snapshot),
+    doc,
+    { onhashchange: null, scrollTo() {}, addEventListener() {} },
+    { hash: "#releases", search: "", replace() {}, reload() {} },
+    { replaceState() {} },
+    async () => new Response("{}", { status: 200 }),
+    class {},
+    FakeOption,
+    { escape: (v: string) => v },
+    FakeDate,
+    fakeSetTimeout,
+    fakeClearTimeout,
+    () => 1,
+    () => {},
+    () => ({ invalidate() {}, display() {}, sync: async () => {} }),
+    () => ({}),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({}),
+  ) as { projectControls: (initialRepo: string) => { form: FakeNode } };
+
+  // 1. Open project settings while 3 minutes remain in the billing window.
+  const { form } = env.projectControls("bookmark-save");
+  const findCallout = () => form.querySelector(".github-limit-callout");
+  const initialCallout = findCallout();
+  expect(initialCallout).not.toBeNull();
+  expect(initialCallout?.hidden).toBe(false);
+  expect(textOf(initialCallout as FakeNode)).toContain("quedan 3 min");
+
+  // 2. Advance 61s: countdown must refresh to 2 min while dialog stays open.
+  advanceTime(61_000);
+  const after1Min = findCallout();
+  expect(after1Min).not.toBeNull();
+  expect(after1Min?.hidden).toBe(false);
+  expect(textOf(after1Min as FakeNode)).toContain("quedan 2 min");
+
+  // 3. Advance another 60s: countdown must refresh to 1 min.
+  advanceTime(60_000);
+  const after2Min = findCallout();
+  expect(after2Min).not.toBeNull();
+  expect(textOf(after2Min as FakeNode)).toContain("quedan 1 min");
+
+  // 4. Advance past expiry: callout must be removed and no billing timers left pending.
+  advanceTime(61_000);
+  expect(findCallout()).toBeNull();
+  expect(timers.size).toBe(0);
+
+  // 5. Re-open with a fresh active window and close #detail before expiry: timer must be cleared.
+  const until2 = fakeNow + 5 * 60_000;
+  snapshot.pcStatus = {
+    ...snapshot.pcStatus,
+    billing: { repo: "bookmark-save", runId: 502, until: until2 },
+  };
+  const env2 = run(
+    structuredClone(snapshot),
+    doc,
+    { onhashchange: null, scrollTo() {}, addEventListener() {} },
+    { hash: "#releases", search: "", replace() {}, reload() {} },
+    { replaceState() {} },
+    async () => new Response("{}", { status: 200 }),
+    class {},
+    FakeOption,
+    { escape: (v: string) => v },
+    FakeDate,
+    fakeSetTimeout,
+    fakeClearTimeout,
+    () => 1,
+    () => {},
+    () => ({ invalidate() {}, display() {}, sync: async () => {} }),
+    () => ({}),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({ open() {} }),
+    () => ({}),
+  ) as { projectControls: (initialRepo: string) => { form: FakeNode } };
+  const { form: form2 } = env2.projectControls("bookmark-save");
+  expect(timers.size).toBe(1);
+  // Switching to another project must clear the previous project's billing timer.
+  const repoSelect = walk(form2).find((n) => n.tagName === "SELECT" && n.name === "repo");
+  expect(repoSelect).toBeDefined();
+  if (repoSelect) {
+    repoSelect.value = "other-repo";
+    repoSelect.onchange?.();
+  }
+  expect(timers.size).toBe(0);
+  // Switching back re-arms the timer, and closing #detail clears it.
+  if (repoSelect) {
+    repoSelect.value = "bookmark-save";
+    repoSelect.onchange?.();
+  }
+  expect(timers.size).toBe(1);
+  getEl("detail").dispatchEvent("close");
+  expect(timers.size).toBe(0);
+});

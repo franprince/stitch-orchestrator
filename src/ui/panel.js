@@ -5445,6 +5445,14 @@ function projectControls(initialRepo) {
   const mutation = createModalMutation({ actions, submitButton: save });
   form._modalMutation = mutation;
   let active;
+  let billingTimer = 0;
+  let billingCloseBound = false;
+  const clearBillingTimer = () => {
+    if (billingTimer) {
+      clearTimeout(billingTimer);
+      billingTimer = 0;
+    }
+  };
   let isDirty = () => false;
   const confirmMessage = () =>
     active === "*"
@@ -5489,6 +5497,7 @@ function projectControls(initialRepo) {
     run();
   }
   function render(repo) {
+    clearBillingTimer();
     if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
     isDirty = () => false;
@@ -5621,13 +5630,6 @@ function projectControls(initialRepo) {
           "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
         ),
       );
-    let billingExpiryTimer = 0;
-    const clearBillingTimer = () => {
-      if (billingExpiryTimer) {
-        clearTimeout(billingExpiryTimer);
-        billingExpiryTimer = 0;
-      }
-    };
     const policy = track(
       select("ci", ci, [
         ["auto", "GitHub con respaldo en la PC"],
@@ -5637,14 +5639,17 @@ function projectControls(initialRepo) {
     );
     const hint = note("");
     const activeBilling = activeBillingRoute(repo);
-    const billingBox = activeBilling ? billingRouteCallout(activeBilling) : null;
+    const billingCallout = activeBilling ? billingRouteCallout(activeBilling) : null;
+    const billingBox = billingCallout ? billingCallout.node : null;
     const describe = () => {
       hint.textContent =
         policy.value === "auto"
           ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
           : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
-      if (billingBox) {
-        const alive = activeBilling && activeBilling.until > Date.now();
+      if (billingBox && billingCallout) {
+        const now = Date.now();
+        const alive = Boolean(activeBilling && activeBilling.until > now);
+        if (alive) billingCallout.update(now);
         billingBox.hidden = policy.value !== "auto" || !alive;
       }
     };
@@ -5653,16 +5658,6 @@ function projectControls(initialRepo) {
       syncDirty();
     };
     describe();
-    if (billingBox && activeBilling) {
-      const remainingMs = activeBilling.until - Date.now();
-      if (remainingMs > 0) {
-        billingExpiryTimer = setTimeout(() => {
-          billingExpiryTimer = 0;
-          billingBox.remove();
-        }, remainingMs + 250);
-        $("detail").addEventListener("close", clearBillingTimer, { once: true });
-      }
-    }
     section(
       "workflow",
       "CI de pull requests",
@@ -5680,6 +5675,33 @@ function projectControls(initialRepo) {
           ]),
       externalLink(githubBase(repo) + "/actions", "Ver ejecuciones en GitHub", icon("external")),
     );
+    if (billingBox && billingCallout && activeBilling) {
+      const scheduleBillingTick = () => {
+        clearBillingTimer();
+        const now = Date.now();
+        const remainingMs = activeBilling.until - now;
+        if (remainingMs <= 0) {
+          billingBox.remove();
+          return;
+        }
+        billingCallout.update(now);
+        const remainingMin = Math.max(1, Math.ceil(remainingMs / 60000));
+        const nextBoundaryMs = remainingMs - (remainingMin - 1) * 60000;
+        billingTimer = setTimeout(scheduleBillingTick, Math.max(1, nextBoundaryMs) + 250);
+      };
+      scheduleBillingTick();
+      if (!billingCloseBound) {
+        billingCloseBound = true;
+        $("detail")?.addEventListener?.(
+          "close",
+          () => {
+            billingCloseBound = false;
+            clearBillingTimer();
+          },
+          { once: true },
+        );
+      }
+    }
     if (Object.hasOwn(data.quota.counts, repo)) {
       const links = [];
       if (data.selectors?.some((s) => s.repo === repo)) {
@@ -5754,8 +5776,16 @@ function activeBillingRoute(repo) {
   if (repo && billing.repo !== repo) return null;
   return billing;
 }
+function billingRouteBodyText(billing, now = Date.now()) {
+  const remaining = Math.max(1, Math.ceil((billing.until - now) / 60000));
+  return (
+    "GitHub rechazó la ejecución por facturación. Los PRs de Loop se verifican directo en la PC durante esta ventana (quedan " +
+    remaining +
+    " min); al vencer se reintenta en GitHub."
+  );
+}
 function billingRouteCallout(billing) {
-  const remaining = Math.max(1, Math.ceil((billing.until - Date.now()) / 60000));
+  const body = el("p", "github-limit-body", billingRouteBodyText(billing));
   const box = div(
     "github-limit-callout",
     el(
@@ -5763,17 +5793,16 @@ function billingRouteCallout(billing) {
       "github-limit-title",
       "Ruta directa a la PC por facturación activa hasta las " + timeOfDay(billing.until) + " ART",
     ),
-    el(
-      "p",
-      "github-limit-body",
-      "GitHub rechazó la ejecución por facturación. Los PRs de Loop se verifican directo en la PC durante esta ventana (quedan " +
-        remaining +
-        " min); al vencer se reintenta en GitHub.",
-    ),
+    body,
   );
   box.setAttribute("role", "status");
   box.title = date(billing.until) + " · Buenos Aires";
-  return box;
+  return {
+    node: box,
+    update(now = Date.now()) {
+      body.textContent = billingRouteBodyText(billing, now);
+    },
+  };
 }
 function pcStatusSection() {
   const billing = activeBillingRoute();
