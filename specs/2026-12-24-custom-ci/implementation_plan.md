@@ -18,3 +18,9 @@ the launch arguments. Update the installed service only between jobs and follow
 the existing combined PR through the worker and GitHub without editing its queue.
 
 Add a throttled phase to the supervisor and share its admission state with the agent. Verify cooldown, host safety boundaries, process isolation and service continuity.
+
+Record completed hot intervals via the private supervisor descriptor, persist only
+the relevant guest's evidence and use the worker's expiring Loop queue for a
+bounded inspection window. Validate the exact run, attempt and job in the agent.
+Reserve once before POST, survive ambiguous replies, and verify the second attempt
+and the first attempt's evidence before acknowledging a successful replacement.
