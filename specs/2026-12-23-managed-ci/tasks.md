@@ -27,3 +27,8 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 ## Pending direct runs
 
 - [x] Reproduce pending workflow with queued job in both components and check that an assigned job cannot extend the pending wait.
+
+## Keep an individual turn after a branch update
+
+- [x] Verify review priority across branch synchronization, restart, rejected updates, expiry and a second push.
+- [x] Check the order of existing individual work after a split and run the repository gates.
