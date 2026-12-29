@@ -250,6 +250,19 @@ export class BookmarkGroup {
     if (value.item.incomplete) this.individual(value.item.pr, value.item.head_sha);
     else this.offers.push(value);
   }
+  private candidates(valid: (m: Member) => boolean) {
+    return compatible(
+      this.offers.filter(
+        (o) => valid(member(o)) && !this.state.separate?.some((m) => matches(m, o.item)),
+      ),
+      this.size,
+    );
+  }
+  // Only offers verified in this cycle can reserve the selection step.
+  // advance still validates the live heads and the combined tree.
+  get canFormBatch() {
+    return !this.integrating && this.offers.length >= 2 && this.candidates(() => true).length >= 2;
+  }
   private done(split = false) {
     const group = this.state.active!;
     // A failed combination must not jump ahead of the individual already in flight.
@@ -327,12 +340,7 @@ export class BookmarkGroup {
     if (!state.active) {
       // A billing-only task is waiting on its own proof. It cannot join
       // a batch or reserve the entire project while the PC is unavailable.
-      const chosen = compatible(
-        this.offers.filter(
-          (o) => valid(member(o)) && !state.separate?.some((m) => matches(m, o.item)),
-        ),
-        this.size,
-      );
+      const chosen = this.candidates(valid);
       if (state.separate?.length && chosen.length < 2) {
         if (chosen.length && !state.waiting)
           state.waiting = { member: member(chosen[0]), since: this.now, base: chosen[0].base };

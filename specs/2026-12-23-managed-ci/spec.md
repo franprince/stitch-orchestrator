@@ -64,6 +64,8 @@ An active group owns the repository until its CI and integration finish. Only it
 
 A queued PC review must wait while the last successful Stitch sync reports an active task for that repository, including after restart. Other repositories remain eligible.
 
+A set of compatible PRs revalidated together in this cycle must reach batch selection before a different task can take the project for a repair. Keep the one-project turn, all current-source checks and the limit of four reviewed sources. An old approval or an overlapping pair cannot defer a repair on its own.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Surface `bookmark_groups` batching/solo/pending-review states, active `loop_pc` queue wait age, and the active `STITCH_PC_BILLING` direct PC window in the private dashboard without changing `tools/pc-ci/` scripts or systemd units. Poll `STITCH_PC_BILLING` read-only with ETag revalidation only during scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` mode, and outside REST rate limits, clearing on HTTP 404 or expiry. Warn operators in orange when a PC queue wait reaches 5 minutes while explicitly stating that host temperature and memory are not reported directly, and refresh time-derived values live while **Estado del servicio** stays open.

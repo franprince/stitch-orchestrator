@@ -51,6 +51,8 @@ Read persisted group membership before selecting work. Verify only group members
 
 Persist repository occupancy with the board sync and recheck it in the SQLite claim transaction.
 
+Reuse the same compatibility and individual reservation filters for the scheduling decision and actual group selection. Replay a cycle with two compatible approvals and a repair, then exercise incompatible, stale and occupied cases. Confirm deferred tasks remain eligible after the batch.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Read `STITCH_PC_BILLING` through a least-privilege read-only GitHub client (`billingVariableAPI`) cached by `BillingRouteCache` on scheduled `Metrics.poll` ticks, query `loop_pc` (tracking `firstSeen` wait duration) and `bookmark_groups` (including `reviewUntil`) in `src/pc-status.ts`, distinguish `BookmarkGroup.description(pr)` states in `src/bookmark-group.ts`, expose `pcStatus` in `Dashboard.snapshot()` and ETag, and render live-updating **Respaldo en PC y lotes** and inline **CI de pull requests** billing status in `src/ui/panel.js` with updated operator docs and help.
