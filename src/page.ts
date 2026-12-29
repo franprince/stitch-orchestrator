@@ -175,7 +175,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               <select id="model">
                 <option value="">Todos</option><option value="sonnet">Sonnet</option>
                 <option value="codex">Codex</option><option value="astra">Astra</option><option value="haiku">Haiku</option>
-                <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
+                <option value="opus">Opus</option><option value="claude">Claude (Loop)</option><option value="unknown">Modelo sin registrar</option>
               </select>
             </label>
             <label>Veredicto
@@ -369,6 +369,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
+            <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
           </article>
         </div>
