@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
-import { reservations, resultTimedOut } from "./auto-recovery";
+import { passiveReservation, reservations, resultTimedOut } from "./auto-recovery";
 import { BlockResolutions } from "./block-resolution";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { ciDashboard } from "./ci-log";
@@ -39,10 +39,10 @@ import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
-import { processingFor } from "./processing";
+import { displayReservation, processingFor } from "./processing";
 import type { Repo } from "./queue";
 import { parseNonNegativeInt, supportsDirectPC } from "./quota";
-import type { OnboardingStatus } from "./reasons";
+import { formatKnownBatchReason, type OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
 import { oid } from "./review-patch";
@@ -131,6 +131,114 @@ function isActiveDevelopRow(row: ReturnType<typeof classify>[number]): boolean {
   return (
     row.state === "OPEN" && !row.integrated && !row.draft && !row.rejected && row.base === "develop"
   );
+}
+
+type BatchProgress = {
+  repo: string;
+  eligible: number;
+  waitingForLoop: number;
+  reason: string;
+  blockerPR?: number;
+  blocked?: boolean;
+};
+
+// Use the full current PR inventory. A reservation follows a PR number even
+// after its head changes, whereas a planning note belongs to one exact SHA.
+function batchProgress(
+  turns: ReturnType<ReturnType<typeof processingFor>["turns"]>,
+  history: Batch[],
+  rows: ClassifiedRow[],
+  worker: Worker,
+) {
+  const projects = Map.groupBy(history, (b) => b.repo);
+  const pulls = Map.groupBy(
+    rows.filter((r) => r.state === "OPEN" && !r.integrated),
+    (r) => r.repo,
+  );
+  return turns.flatMap<BatchProgress>((turn) => {
+    const { repo, eligible, loopWaiting = 0 } = turn;
+    const batches = projects.get(repo) ?? [];
+    const pending = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
+    const reserved = reservations(batches, repo);
+    const owner = pending ?? displayReservation(reserved, worker).owner;
+    if (!eligible && !owner && turn.status !== "pc") return [];
+    const base = { repo, eligible, waitingForLoop: loopWaiting };
+    if (turn.status === "blocked" && turn.reason)
+      return [{ ...base, reason: turn.reason, blocked: true }];
+    if (turn.status === "active")
+      return [{ ...base, reason: turn.reason || "El proyecto ya tiene un lote activo." }];
+    if (turn.status === "pc" || turn.status === "full") return [{ ...base, reason: turn.reason! }];
+    const current = pulls.get(repo) ?? [];
+    const owns = (pr: number) =>
+      pending
+        ? pending.items.some((i) => i.pr === pr)
+        : owner && reserved.get(pr) === owner && !passiveReservation(owner, pr);
+    const sources = owner
+      ? current.filter((r) => owns(r.num))
+      : current.filter(
+          (r) =>
+            r.processing?.status === "eligible" &&
+            (loopWaiting === eligible || !r.processing.waitingForLoop),
+        );
+    const source =
+      sources.find((r) => r.processing?.waitingForLoop) ??
+      sources.find((r) => r.processing?.until || worker.planningNote(r)) ??
+      sources[0];
+    if (source?.processing) {
+      const { status, reason, until, waitingForLoop } = source.processing;
+      const note = worker.planningNote(source);
+      if (owner || waitingForLoop || until || note) {
+        const blocked = status === "blocked" || status === "manual";
+        // Never copy an arbitrary legacy worker message to the live header.
+        const legacy =
+          owner &&
+          (reason === owner.message ||
+            owner.recovery?.some((r) => r.pr === source.num && r.reason === reason));
+        const detail = legacy
+          ? formatKnownBatchReason(owner) ||
+            (status === "manual"
+              ? "Se requiere una decisión manual."
+              : "El intento anterior sigue en espera.")
+          : reason;
+        return [
+          {
+            ...base,
+            blockerPR: source.num,
+            reason:
+              !blocked && !until && !waitingForLoop && note && !note.waitingForLoop
+                ? note.reason
+                : detail,
+            ...(blocked && { blocked: true }),
+          },
+        ];
+      }
+    }
+    if (owner) {
+      const blockerPR = owner.items.find((i) => owns(i.pr))?.pr;
+      const fallback =
+        owner.state === "retryQueued"
+          ? "Falló el CI. La corrección está en cola."
+          : owner.state === "requeued"
+            ? "Otra revisión del lote está en cola."
+            : owner.state === "observing"
+              ? "En observación. Falta una decisión manual."
+              : formatKnownBatchReason(owner) ||
+                "El lote anterior reserva el proyecto. Falta confirmar el estado actual del PR.";
+      return [
+        {
+          ...base,
+          blockerPR,
+          reason: fallback,
+          ...(owner.state === "observing" && { blocked: true }),
+        },
+      ];
+    }
+    const reason =
+      turn.status === "planning"
+        ? "El worker evalúa el próximo lote."
+        : turn.reason || "Sin motivo de espera registrado en la última evaluación.";
+    return [{ ...base, reason }];
+  });
 }
 
 function parsePrTarget(form: URLSearchParams) {
@@ -898,6 +1006,7 @@ export class Dashboard {
       };
     });
     const turnList = turns(rows);
+    const progress = batchProgress(turnList, history, rows, this.worker);
     const integrations = integrationRows(this.worker, this.batchRepos);
     if (integrations.length) {
       rows.push(...integrations);
@@ -923,6 +1032,7 @@ export class Dashboard {
       stamps,
       sync,
       turns: turnList,
+      batchProgress: progress.length ? progress : undefined,
       batches,
       byPR,
       latest,
@@ -945,6 +1055,7 @@ export class Dashboard {
       selectors,
       rows,
       turns,
+      batchProgress,
       batches,
       stamps,
       sync,
@@ -1025,6 +1136,7 @@ export class Dashboard {
       prBatches: initialPRs.batches,
       turns,
       turnBatches,
+      batchProgress,
       loopIntegrations: loopIntegrations.length ? loopIntegrations : undefined,
       currentBatches: currentBatches.items,
       currentBatchesTotal: currentBatches.total,
@@ -1073,6 +1185,18 @@ export class Dashboard {
     }
     return {
       ...base,
+      // Dependabot deferrals expire independently of the cached PR inventory.
+      batchProgress: base.batchProgress?.map((project) =>
+        !project.blocked &&
+        !base.quota.activeRepos.includes(project.repo) &&
+        state.dependabot.deferredRepos.includes(project.repo)
+          ? {
+              ...project,
+              reason: "Dependabot está trabajando en el proyecto.",
+              blockerPR: undefined,
+            }
+          : project,
+      ),
       githubOwner: GITHUB_OWNER,
       repoSlugs: REPO_SLUGS,
       deployments: state.deployments,
@@ -1108,6 +1232,10 @@ export class Dashboard {
     const paused = (repo: Repo) => stopped.includes("*") || stopped.includes(repo);
     const held = this.worker.findHeld(this.batchRepos);
     const active = this.worker.findActive();
+    const reservedByRepo = this.batchRepos.map((repo) => {
+      const reserved = reservations(held, repo);
+      return { repo, reserved, ...displayReservation(reserved, this.worker) };
+    });
     const pc = this.batchRepos.flatMap((repo) => {
       const wait = this.worker.projectCIWait(repo, held);
       return wait ? [{ repo, pr: wait.pr, until: wait.until, paused: paused(repo) }] : [];
@@ -1136,14 +1264,29 @@ export class Dashboard {
         paused: paused(r.repo),
       })),
       // Mirror dispatch and nextPlan. Historical holds do not all own a turn.
-      reservations: this.batchRepos.flatMap((repo) => {
+      held: reservedByRepo.flatMap(({ repo, reserved, loopWait }) =>
+        [...reserved].flatMap(([pr, b]) => {
+          if (loopWait?.pr === pr)
+            return [{ repo, pr, state: b.state, paused: paused(repo), reason: loopWait.reason }];
+          if (!passiveReservation(b, pr)) return [];
+          const reason =
+            b.state === "observing"
+              ? "En observación tras la evaluación de Astra."
+              : b.recovery?.some((r) => r.pr === pr && r.timeoutRepair)
+                ? "Loop debe corregir el PR antes de reintentar la revisión."
+                : "Se espera una revisión o un cambio en este PR.";
+          return [{ repo, pr, state: b.state, paused: paused(repo), reason }];
+        }),
+      ),
+      reservations: reservedByRepo.flatMap(({ repo, reserved, owner: currentOwner }) => {
         if (active.some((b) => b.repo === repo) || pc.some((p) => p.repo === repo)) return [];
-        const reserved = reservations(held, repo);
         const pending = this.worker.findPending(repo);
-        const owner = pending ?? reserved.values().next().value;
+        const owner = pending ?? currentOwner;
         if (!owner) return [];
         const prs = owner.items
-          .filter((i) => pending || reserved.get(i.pr) === owner)
+          .filter(
+            (i) => pending || (reserved.get(i.pr) === owner && !passiveReservation(owner, i.pr)),
+          )
           .map((i) => i.pr);
         return [{ repo, prs, state: owner.state, paused: paused(repo) }];
       }),

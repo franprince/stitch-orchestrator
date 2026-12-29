@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { Dashboard } from "./dashboard";
 import { dashboardUI } from "./dashboard-ui";
 import { statusResponse } from "./health";
+import { StitchLoops } from "./loop-api";
+import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
+import { pcWait } from "./pc-ci";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import {
@@ -534,4 +537,316 @@ test("map explanations distinguish the first failed check, review findings and m
   expect(reason({ loop: { detail: "Pendiente de confirmación" } }, "blocked")).toBe(
     "Pendiente de confirmación",
   );
+});
+
+function insertOpenPR(panel: Dashboard, num: number, head: string) {
+  const repo = panel.batchRepos[0];
+  const row = {
+    repo,
+    num,
+    sha: head,
+    base: "develop",
+    state: "OPEN",
+    title: "PR " + num,
+    updated: new Date(num * 1000).toISOString(),
+    draft: false,
+    scope: { status: "ok" },
+    reviewed: false,
+    modified: false,
+    rejected: false,
+  };
+  panel.worker.q.db.run("INSERT INTO metrics VALUES (?,?,?)", [repo, num, JSON.stringify(row)]);
+}
+
+test("batch progress follows the reserved PR's current head outside the first page", async () => {
+  const { panel, cookie } = createTestPanel();
+  const repo = panel.batchRepos[0];
+  const db = panel.worker.q.db;
+  const read = async () => {
+    const response = await panel.handle(
+      new Request("https://stitch.example/dashboard/data", { headers: { cookie } }),
+    );
+    expect(response.status).toBe(200);
+    return response.json() as Promise<ReturnType<Dashboard["snapshot"]>>;
+  };
+  expect((await read()).batchProgress).toBeUndefined();
+  const head = "1".repeat(40);
+  panel.worker.save(
+    {
+      repo,
+      id: "reserved",
+      attempt: 1,
+      started: Date.now(),
+      base_sha: "a".repeat(40),
+      state: "recovering",
+      items: [{ pr: 1, head_sha: "0".repeat(40), paths: ["src/example.ts"] }],
+      recovery: [{ pr: 1, sha: head, status: "queued", reason: "En cola." }],
+    },
+    "recovering",
+  );
+  for (let num = 1; num <= 12; num++) insertOpenPR(panel, num, head);
+  panel.loops = new Loops(
+    db,
+    [repo],
+    new StitchLoops(
+      "fixture",
+      () => repo,
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+  );
+  panel.loops.dashboardPRs = () => ({ linked: new Set([1]) });
+  panel.loops.pendingReview = () => "routine";
+  const snap = await read();
+  expect(snap.rows.some((r) => r.num === 1)).toBeFalse();
+  expect(snap.batchProgress).toEqual([
+    {
+      repo,
+      eligible: 12,
+      waitingForLoop: 1,
+      blockerPR: 1,
+      reason: expect.stringContaining("rutina de Claude"),
+    },
+  ]);
+  // The planner can discover an out-of-date Loop approval even if the
+  // synchronized PR still looks eligible. Keep only this revision waiting.
+  const reason = "Falta la aprobación de Loop para el commit y la base actuales.";
+  panel.loops.pendingReview = () => undefined;
+  panel.worker.planningNote = (source) =>
+    typeof source !== "string" && source.num === 1 && source.sha === head
+      ? { status: "eligible", waitingForLoop: true, reason }
+      : undefined;
+  panel.lastTick = Date.now();
+  const evaluating = await read();
+  expect(evaluating.turns[0]).toMatchObject({ status: "pending", eligible: 12, loopWaiting: 1 });
+  expect(evaluating.batchProgress?.[0]?.blockerPR).toBeUndefined();
+  expect(panel.activitySnapshot().reservations).toEqual([]);
+  expect(panel.activitySnapshot().held).toMatchObject([{ repo, pr: 1, reason }]);
+  expect(panel.prDetail(repo, 1)?.pr.processing).toMatchObject({ waitingForLoop: true, reason });
+  panel.worker.requests.enqueue({ repo, num: 1, sha: head });
+  expect(panel.activitySnapshot().reservations).toMatchObject([{ repo, prs: [1] }]);
+  expect((await read()).batchProgress?.[0]).toMatchObject({
+    blockerPR: 1,
+    waitingForLoop: 0,
+    reason: expect.stringMatching(/en cola/i),
+  });
+  db.run(
+    "UPDATE batches SET data=json_set(data,'$.state','observing','$.recovery[0].status','observing','$.recovery[0].reason','Esperando decisión manual.')",
+  );
+  expect((await read()).batchProgress?.[0]).toMatchObject({
+    blockerPR: 1,
+    blocked: true,
+    reason: "Se requiere una decisión manual.",
+  });
+  panel.worker.controls.change(
+    new URLSearchParams({ action: "stop", scope: repo, revision: "0" }),
+    [repo],
+  );
+  expect((await read()).batchProgress?.[0]).toMatchObject({
+    eligible: 0,
+    blocked: true,
+    reason: expect.stringContaining("pausa"),
+  });
+});
+
+test("batch progress explains a retry before PR sync and a persistent PC wait", () => {
+  const { panel, csrf } = createTestPanel();
+  const repo = panel.batchRepos[0];
+  const head = "1".repeat(40);
+  const batch = {
+    repo,
+    id: "retry",
+    attempt: 1,
+    started: Date.now(),
+    base_sha: "a".repeat(40),
+    state: "retryQueued",
+    items: [{ pr: 71, head_sha: head, paths: ["src/example.ts"] }],
+  };
+  panel.worker.save(batch, "retryQueued");
+  expect(panel.snapshot(csrf).batchProgress).toMatchObject([
+    { repo, blockerPR: 71, eligible: 0, waitingForLoop: 0, reason: expect.stringContaining("CI") },
+  ]);
+  panel.worker.save(
+    {
+      ...batch,
+      session: "private-session",
+      reviewVerdict: "ok",
+      pr: 71,
+      head,
+      pc: { run: 1, attempt: 1, checkIds: [2] },
+    },
+    "waiting",
+    pcWait,
+  );
+  const progress = panel.snapshot(csrf).batchProgress;
+  expect(progress?.[0].reason).toMatch(/CI en la PC.*#71.*ART/);
+  expect(JSON.stringify(progress)).not.toContain("private-session");
+});
+
+test("a passive PR remains visible without reserving other PRs or masking another project owner", () => {
+  const { panel, csrf } = createTestPanel();
+  const repo = panel.batchRepos[0];
+  const sha = "a".repeat(40);
+  const batch = (pr: number) => ({
+    id: "batch-" + pr,
+    repo,
+    state: "observing",
+    started: Date.now(),
+    attempt: 1,
+    base_sha: "b".repeat(40),
+    items: [{ pr, head_sha: sha, paths: ["src/example.ts"] }],
+  });
+  // The older project owner predates the current GitHub inventory.
+  panel.worker.save(batch(500), "observing");
+  const reason = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
+  panel.worker.save(
+    {
+      ...batch(525),
+      astra: { interrupted: true },
+      recovery: [{ pr: 525, sha, status: "observing", reason }],
+    },
+    "observing",
+    reason,
+  );
+  insertOpenPR(panel, 525, sha);
+  insertOpenPR(panel, 526, sha);
+  const busy = panel.snapshot(csrf);
+  expect(busy.turns[0]).toMatchObject({ status: "waiting", eligible: 1, batchId: "batch-500" });
+  expect(busy.batchProgress?.[0]).toMatchObject({ blockerPR: 500, blocked: true });
+  expect(panel.activitySnapshot().reservations.map((b) => b.prs)).toEqual([[500]]);
+  panel.worker.save(batch(500), "discarded");
+  const open = panel.snapshot(csrf);
+  expect(open.turns[0]).toMatchObject({ status: "pending", eligible: 1 });
+  expect(open.batchProgress?.[0]?.blockerPR).toBeUndefined();
+  expect(open.rows.find((r) => r.num === 526)?.processing?.reason).not.toContain("batch-5");
+  expect(open.rows.find((r) => r.num === 525)?.processing?.status).toBe("manual");
+  expect(panel.activitySnapshot().reservations).toEqual([]);
+  panel.worker.save(batch(526), "checking");
+  const active = panel.activitySnapshot();
+  expect(active.batches[0].prs).toEqual([526]);
+  expect(active.held).toMatchObject([
+    { repo, pr: 525, state: "observing", reason: expect.stringContaining("Astra") },
+  ]);
+});
+
+test("a split timeout exposes only the source still waiting for repair, without raw text", () => {
+  const { panel, csrf } = createTestPanel();
+  const repo = panel.batchRepos[0];
+  const sha = "a".repeat(40);
+  panel.worker.save(
+    {
+      repo,
+      id: "original",
+      attempt: 1,
+      started: Date.now() - 4 * 3600_000,
+      base_sha: "b".repeat(40),
+      state: "waiting",
+      session: "private-session",
+      items: [531, 532].map((pr) => ({ pr, head_sha: sha, paths: ["src/example.ts"] })),
+      recovery: [
+        {
+          pr: 531,
+          sha,
+          status: "waiting",
+          timeoutRepair: true,
+          reason: "private-recovery-message",
+        },
+        { pr: 532, sha, status: "sent", next: "retry", reason: "Enviado" },
+      ],
+    },
+    "waiting",
+    "No result after 1h",
+    { code: "result_timeout" },
+  );
+  const live = panel.activitySnapshot();
+  expect(live.reservations).toEqual([]);
+  expect(live.held).toEqual([
+    { repo, pr: 531, state: "waiting", paused: false, reason: expect.stringContaining("Loop") },
+  ]);
+  expect(JSON.stringify(live)).not.toContain("private-");
+  expect(panel.snapshot(csrf).batchProgress).toBeUndefined();
+});
+
+test("live views separate all running work from waits, project capacity and the event log", () => {
+  const script = uiText("activity.js");
+  const nodes = new Map<string, { textContent?: string | number; children: unknown[] }>();
+  function get(id: string) {
+    if (!nodes.has(id)) {
+      const node = {
+        hidden: id !== "live-jobs",
+        firstElementChild: {},
+        setAttribute() {},
+        replaceChildren(...children: unknown[]) {
+          this.children = children;
+        },
+        children: [] as unknown[],
+      };
+      nodes.set(id, node);
+    }
+    return nodes.get(id)!;
+  }
+  const textNode = (_class: string, ...children: unknown[]) => children.flat().join(" ");
+  const render = new Function(
+    "$",
+    "document",
+    "data",
+    "el",
+    "div",
+    "span",
+    "stages",
+    script.slice(0, script.indexOf("async function pollActivity")) + "\nreturn renderActivity; }",
+  )(
+    get,
+    { querySelectorAll: () => [] },
+    {
+      turns: [{ repo: "one", eligible: 7, status: "waiting" }],
+      batchProgress: [
+        {
+          repo: "one",
+          eligible: 7,
+          waitingForLoop: 3,
+          reason: "Revisión pendiente",
+          blockerPR: 12,
+        },
+      ],
+    },
+    (_tag: string, c: string, ...children: unknown[]) => textNode(c, ...children),
+    textNode,
+    textNode,
+    {},
+  );
+  const now = Date.now();
+  render({
+    now,
+    worker: { state: "active", updated: new Date(now).toISOString() },
+    limit: 4,
+    loops: [
+      ...Array.from({ length: 6 }, (_, i) => ({
+        title: "task " + i,
+        repo: "two",
+        state: "ACTIVE",
+        updated: now,
+      })),
+      { title: "paused", state: "ACTIVE", paused: true, repo: "one" },
+      { title: "queued", state: "CODEX_QUEUED", repo: "one" },
+    ],
+    running: [{ at: now, description: "Sincronizar tareas de Loop" }],
+    batches: [],
+    pc: [],
+    releases: [],
+    dependencies: [],
+    checks: [],
+    reservations: [{ repo: "one", prs: [12], state: "recovering" }],
+    held: [{ repo: "two", pr: 33, reason: "Falta un cambio" }],
+    events: [{ at: now, description: "Fin · Actualizar PRs" }],
+  });
+  expect(get("live-slots").textContent).toBe("0/4");
+  expect(get("live-count").textContent).toBe(7);
+  expect(get("live-jobs").children.join(" ")).toContain("task 5");
+  expect(get("live-jobs").children.join(" ")).not.toContain("paused");
+  expect(get("live-wait-count").textContent).toBe(4);
+  expect(get("live-waits").children.join(" ")).toContain("#33 · Falta un cambio");
+  expect(get("live-projects").children.join(" ")).toContain("#12 · Revisión pendiente");
+  expect(get("live-log").children.join(" ")).toContain("Actualizar PRs");
 });
