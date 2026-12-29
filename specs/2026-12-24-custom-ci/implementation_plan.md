@@ -5,3 +5,22 @@
 5. Verify every job and revalidate the target before publishing a distinct commit status. Test refusal, interruption, changed inputs and pauses. Install the dispatcher between jobs, verify a real merge and confirm that production did not move.
 
 Centralize core DDL and state predicates. Stamp the version inside the worker transaction. Bound overlap detection by the earliest candidate per repository and check the production query plan on Bun SQLite.
+
+Run a small supervisor in stitch-ci.service on opted-in PCs. Keep the agent and its
+children in a separate process group. Stop or continue that group while systemd
+retains service cleanup. Exercise a real sleeping process tree with scripted readings,
+check missing sensors and cooldown resets, then verify the live unit and sensor.
+
+Read Linux affinity, cgroup v2 quota and memory limits in the optional supervisor.
+Separate recovery from new VM admission. Recheck at dispatch and before starting
+QEMU. Test constrained, insufficient and ample capacity, sensor loss, timing and
+the launch arguments. Update the installed service only between jobs and follow
+the existing combined PR through the worker and GitHub without editing its queue.
+
+Add a throttled phase to the supervisor and share its admission state with the agent. Verify cooldown, host safety boundaries, process isolation and service continuity.
+
+Record completed hot intervals via the private supervisor descriptor, persist only
+the relevant guest's evidence and use the worker's expiring Loop queue for a
+bounded inspection window. Validate the exact run, attempt and job in the agent.
+Reserve once before POST, survive ambiguous replies, and verify the second attempt
+and the first attempt's evidence before acknowledging a successful replacement.

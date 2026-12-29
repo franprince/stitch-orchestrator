@@ -8,7 +8,7 @@ import { LoopEffects } from "./loop-effects";
 import { escalationModel, loopOpinion, modelFailure } from "./loop-model";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
 import { ModelHTTPError } from "./openai-responses";
-import { decision, prepareReview } from "./primary-review";
+import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { projectPolicies } from "./quota";
 import { fromGitHub, oid } from "./review-patch";
 import { astraKey } from "./review-selector";
@@ -298,6 +298,7 @@ export class AstraScope {
     finding: ScopeFinding,
     refusal: string,
   ) {
+    const repairVerdicts = ["propose", "manual"] as const;
     const { text } = await loopOpinion(
       repo,
       this.directEnv(repo),
@@ -312,19 +313,10 @@ export class AstraScope {
         input: JSON.stringify({ source: JSON.parse(evidence), finding: finding.reason, refusal }),
         maxOutputTokens: 8192,
         schemaName: "alternative_repair",
-        schema: {
-          type: "object",
-          properties: {
-            verdict: { type: "string", enum: ["propose", "manual"] },
-            path: { type: "string" },
-            reason: { type: "string" },
-          },
-          required: ["verdict", "path", "reason"],
-          additionalProperties: false,
-        },
+        schema: decisionSchema(repairVerdicts),
       },
     );
-    const result = decision(text, ["propose", "manual"] as const, item.paths);
+    const result = decision(text, repairVerdicts, item.paths);
     const reason = safeReason(result.reason);
     if (
       result.verdict !== "propose" ||

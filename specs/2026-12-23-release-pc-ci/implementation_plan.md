@@ -6,3 +6,6 @@
 
 4. Read the latest failed production request over the existing SSH connection. Verify GitHub on the PC, pin both approved workflow sources and create a single-purpose verification ref via the Git data API. Launch disposable JIT runners serially.
 5. Verify results independently in the worker against GitHub before completing the same failed request transactionally. Test negative cases and the generated definition, install the agent between jobs and verify #353 and the live store.
+6. Check executed required jobs in the matched release PR fallback before waiting for the whole run. Verify that a confirmed failure clears the release hold on develop and that incomplete evidence preserves the normal wait.
+7. Pass a distinct failed nightly candidate through the managed PC queue. Validate annotations on the owner PC and recheck the run, jobs, release and controls on the worker before a conditional state change. Bind the rerun and its four jobs to one run ID and attempt. Exercise missing evidence, real failures, races, refresh, replay and success, then verify the deployed automatic path.
+8. Check the interrupted job inventory against the runner-loss and named timeout annotations. Preserve the single retry and require fresh job results.

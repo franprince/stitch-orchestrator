@@ -45,7 +45,7 @@ export const REPO_SLUGS: Readonly<Record<string, string>> = {
   "brave-video-downloader": "video-downloader-plugin",
 };
 
-export const LEGACY_REPO_ALIASES: Readonly<Record<string, readonly string[]>> = {
+const LEGACY_REPO_ALIASES: Readonly<Record<string, readonly string[]>> = {
   "nihongo-renshuu": ["japanese-practice"],
 };
 
