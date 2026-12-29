@@ -242,7 +242,7 @@ export class BookmarkGroup {
     const reviewUntil = update.created + 15 * 60000;
     if (this.now < reviewUntil) return { pr: first.pr, sha, reviewUntil };
   }
-  async advance(heads: Map<number, string>) {
+  async advance(heads: Map<number, string>, completing?: Member) {
     const valid = (m: Member) => heads.get(m.pr) === m.sha;
     const state = this.state;
     if (!state.active && state.separate?.length) {
@@ -261,7 +261,17 @@ export class BookmarkGroup {
         )
           state.separate[0] = { pr: selected.pr, sha: selected.sha };
       } else if (this.now - (state.since ?? 0) > 45 * 60000) state.separate.shift();
-      state.separate = state.separate.filter(valid);
+      // A reply to a completion request can temporarily put the selected
+      // task back in ACTIVE. Keep its place only, never add it to heads.
+      state.separate = state.separate.filter(
+        (m) =>
+          valid(m) ||
+          (m === first &&
+            !first.reviewUntil &&
+            !heads.has(m.pr) &&
+            completing?.pr === m.pr &&
+            completing.sha === m.sha),
+      );
       if (first !== state.separate[0]) state.since = this.now;
       this.save();
     }
@@ -431,13 +441,13 @@ export class BookmarkGroup {
     };
     const ci = stale ? "stale" : await loopCI(client, repo, pr, head, g.base, branch, fallback);
     if (!this.current()) return;
-    if (ci === "stale" || ci === "failed") {
+    if (ci === "stale" || ci === "failed" || ci === "installation") {
       await once("close", async () => {
         const closed = await client(path, "PATCH", { state: "closed" });
         if (closed.state !== "closed") throw Error("Unconfirmed close");
         return "closed";
       });
-      this.done(ci === "failed" || expired);
+      this.done(ci === "failed" || ci === "installation" || expired);
       return;
     }
     if (ci !== "passed" || !complete || !readyBookmarkPR(p, true)) return;

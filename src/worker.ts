@@ -1402,8 +1402,9 @@ export class Worker {
     return { kind: "ready", item, latest, base_sha, previousPC, failure };
   }
 
-  private async nextPlan(r: Repo): Promise<Plan | undefined> {
+  private async nextPlan(r: Repo, reserved?: Set<number>): Promise<Plan | undefined> {
     const requests = this.requests.pending(r);
+    if (reserved && !requests.length) return this.plan(r, false, reserved);
     // The queue records priority, never permission. A busy project can have
     // accumulated corrections over several CI polls or a worker restart.
     if (!requests.length) {
@@ -1440,6 +1441,7 @@ export class Worker {
     if (requests.length || automatic.length) {
       const history = this.listForRepos([r]);
       for (const request of [...requests, ...automatic]) {
+        if (reserved?.has(request.num)) continue;
         const target = reviewTarget(history, request);
         if (!target) {
           if (!automaticSet.has(request))
@@ -1473,7 +1475,7 @@ export class Worker {
       )
       .sort((a, b) => Number(a.changed) - Number(b.changed) || a.b.started - b.b.started);
     for (const { b, row } of queue) {
-      if (!row.sha || requests.some((x) => x.num === row.pr)) continue;
+      if (!row.sha || reserved?.has(row.pr) || requests.some((x) => x.num === row.pr)) continue;
       candidates.push({
         request: { repo: r, num: row.pr, sha: row.sha },
         parent: b,
@@ -1641,6 +1643,10 @@ export class Worker {
       },
     );
     if (winner) return winner;
+    // A pending review may itself be waiting on the reserved CI retry. Do
+    // not let the ordinary queue take either source at a different revision.
+    const excluded = new Set(reserved);
+    for (const request of requests) excluded.add(request.num);
     if (first) {
       // Keep the original single-PR plan if no compatible sibling fits.
       const group = {
@@ -1655,7 +1661,7 @@ export class Worker {
           api,
           open.rows,
           group,
-          new Set(requests.map((x) => x.num)),
+          excluded,
           maxBatchSize - inspected,
           pullCache,
         );
@@ -1665,8 +1671,8 @@ export class Worker {
       return group;
     }
     // Preserve any per-PR waits discovered during individual recovery.
-    if (!requests.length && !open.integrating())
-      return this.fillPlan(r, api, open.rows, undefined, undefined, maxBatchSize, pullCache);
+    if ((!requests.length || reserved) && !open.integrating())
+      return this.fillPlan(r, api, open.rows, undefined, excluded, maxBatchSize, pullCache);
     if (!this.planNotes.hasProjectNote(r))
       this.note(r, {
         status: "eligible",
@@ -4334,7 +4340,6 @@ export class Worker {
       if ((await this.step(pending, true, participants)) !== "waitingForAdmission") return;
       // A corrected original head can be a new queue entry. Reserve the
       // entire PR until its retry is replaced, even across worker restarts.
-      if (this.requests.pending(r).length) return;
       reserved = new Set(this.store.listPending(r).flatMap((b) => b.items.map((i) => i.pr)));
     }
     if (
@@ -4351,9 +4356,7 @@ export class Worker {
       )
         return;
     }
-    const plan: Plan | undefined = reserved
-      ? await this.plan(r, false, reserved)
-      : await this.nextPlan(r);
+    const plan = await this.nextPlan(r, reserved);
     if (!plan) return;
     const verifiedScopeRepair = this.consumeVerifiedScopeRepair(plan);
     // A request may arrive while the ordinary planner is reading GitHub.

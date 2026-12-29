@@ -36,6 +36,19 @@ type Gate =
     }
   | { state: "failed"; failures: FailedJob[]; thermal?: PCRequest["thermal"] };
 const blocked: Gate = { state: "blocked" };
+
+// A setup failure still blocks CI, but it isn't a failed project assertion.
+export function installationFailure(gate: Gate) {
+  if (gate.state !== "failed" || gate.failures.length !== 1) return false;
+  const [failure] = gate.failures;
+  return (
+    failure.workflow === managedWorkflow &&
+    failure.name === managedJobs[0] &&
+    failure.steps.length === 1 &&
+    failure.steps[0].name === "Install media test dependencies"
+  );
+}
+
 // Only the latest run per workflow counts. A successful rollup can be
 // entirely skipped. Require an actual execution pinned to this PR and base.
 export async function dependencyCI(
