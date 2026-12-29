@@ -400,3 +400,83 @@ test("TEMP change-tracking triggers use unqualified UPDATE targets and invalidat
   expect(getRebuilds()).toBe(4);
   q.db.close();
 });
+
+test("rolled-back outer transaction writes and reads do not poison warm PR index when a direct write reuses the same generation", () => {
+  const q = new Queue();
+  new Worker(q);
+  const store = new BatchStore(q.db);
+
+  const initial = makeBatch("outer-base", 201, "hold");
+  store.save(initial);
+  // Warm the in-memory PR index before entering the outer transaction.
+  expect(store.listForPRs(repo, [201]).map((b) => b.id)).toEqual(["outer-base"]);
+  expect(store.hasNewerBatchForPRs(initial)).toBe(false);
+
+  // 1) save() inside an outer transaction that rolls back, followed by a direct SQL write reusing the same gen.
+  const rolledBackSave = makeBatch("outer-rolled-back-save", 201, "checking");
+  expect(() =>
+    q.db.transaction(() => {
+      store.save(rolledBackSave);
+      // Reads inside the outer transaction must see the uncommitted write without caching it.
+      expect(store.listForPRs(repo, [201]).map((b) => b.id)).toEqual([
+        "outer-rolled-back-save",
+        "outer-base",
+      ]);
+      expect(store.hasNewerBatchForPRs(initial)).toBe(true);
+      throw Error("rollback outer save");
+    })(),
+  ).toThrow("rollback outer save");
+
+  // Direct SQL write increments temp._batch_store_gen.gen to the exact value the rolled-back save had reached.
+  const directAfterSave = makeBatch("direct-after-save", 202, "done");
+  q.db.run("INSERT INTO batches VALUES(?,?)", [
+    directAfterSave.id,
+    JSON.stringify(directAfterSave),
+  ]);
+
+  expect(store.listForPRs(repo, [201]).map((b) => b.id)).toEqual(["outer-base"]);
+  expect(store.listForPRs(repo, [202]).map((b) => b.id)).toEqual(["direct-after-save"]);
+  expect(store.hasNewerBatchForPRs(initial)).toBe(false);
+  expect(store.hasNewerBatchForPRs(rolledBackSave)).toBe(false);
+
+  // 2) replaceIfCurrent() inside an outer transaction that rolls back, followed by a direct SQL write reusing the same gen.
+  const replacedInOuter: Batch = {
+    ...directAfterSave,
+    state: "observing",
+    items: [{ pr: 203, head_sha: sha2, paths: ["src/c.ts"] }],
+  };
+  expect(() =>
+    q.db.transaction(() => {
+      store.replaceIfCurrent(directAfterSave.id, JSON.stringify(directAfterSave), replacedInOuter);
+      expect(store.listForPRs(repo, [203]).map((b) => b.id)).toEqual(["direct-after-save"]);
+      expect(store.listForPRs(repo, [202])).toEqual([]);
+      throw Error("rollback outer replace");
+    })(),
+  ).toThrow("rollback outer replace");
+
+  const directAfterReplace = makeBatch("direct-after-replace", 201, "done");
+  q.db.run("INSERT INTO batches VALUES(?,?)", [
+    directAfterReplace.id,
+    JSON.stringify(directAfterReplace),
+  ]);
+
+  expect(store.listForPRs(repo, [201]).map((b) => b.id)).toEqual([
+    "direct-after-replace",
+    "outer-base",
+  ]);
+  expect(store.listForPRs(repo, [202]).map((b) => b.id)).toEqual(["direct-after-save"]);
+  expect(store.listForPRs(repo, [203])).toEqual([]);
+  expect(store.hasNewerBatchForPRs(initial)).toBe(true);
+
+  // 3) Committed outer transaction writes are visible on the next read outside the transaction.
+  const committedInOuter = makeBatch("outer-committed", 202, "done");
+  q.db.transaction(() => {
+    store.save(committedInOuter);
+  })();
+  expect(store.listForPRs(repo, [202]).map((b) => b.id)).toEqual([
+    "outer-committed",
+    "direct-after-save",
+  ]);
+  expect(store.hasNewerBatchForPRs(directAfterSave)).toBe(true);
+  q.db.close();
+});

@@ -222,7 +222,7 @@ export class BatchStore {
 
   private ensureRepoIndex(repo: Repo): RepoPrIndex {
     const tracking = this.ensureTempTracking();
-    if (!this.tracking) {
+    if (this.db.inTransaction || !this.tracking) {
       return this.buildRepoIndex(repo, tracking);
     }
     const { dataVersion, gen } = this.readVersions(tracking);
@@ -240,7 +240,7 @@ export class BatchStore {
   }
 
   private applyBatchWrite(b: Batch, batchId = b.id): void {
-    if (!this.repoIndexes.size) return;
+    if (this.db.inTransaction || !this.repoIndexes.size) return;
     const { dataVersion, gen } = this.readVersions();
     if (dataVersion !== this.cachedDataVersion || gen !== this.cachedGen + 1) {
       this.repoIndexes.clear();
