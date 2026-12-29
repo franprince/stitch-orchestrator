@@ -95,26 +95,32 @@ async function tree(api: API, sha: string) {
 // develop. Reject any additional change, mode switch or overlapping path.
 async function combinedTree(api: API, offers: Approved[]) {
   const base = offers[0].base;
-  const commit = await api("git/commits/" + base);
-  if (commit.sha !== base || !oid.test(commit.tree?.sha)) throw Error("Missing base");
-  const original = await tree(api, commit.tree.sha);
-  const changes = new Map<string, Blob>();
-  for (const { item, check } of offers) {
+  const baseTree = async () => {
+    const commit = await api("git/commits/" + base);
+    if (commit.sha !== base || !oid.test(commit.tree?.sha)) throw Error("Missing base");
+    return { sha: commit.tree.sha as string, files: await tree(api, commit.tree.sha) };
+  };
+  const offerTree = async ({ check }: Approved) => {
     const pull = await check();
     if (!pull) return;
     const merged = await mergeTree(api, pull, base);
     if (!oid.test(merged)) return;
-    const incoming = await tree(api, merged);
-    const paths = new Set(item.paths);
-    for (const path of new Set([...original.keys(), ...incoming.keys()])) {
-      const old = original.get(path),
-        next = incoming.get(path);
-      if (old?.sha === next?.sha && old?.mode === next?.mode && old?.type === next?.type) continue;
+    return tree(api, merged);
+  };
+  const [origin, ...incomingTrees] = await Promise.all([baseTree(), ...offers.map(offerTree)]);
+  const original = origin.files;
+  const changes = new Map<string, Blob>();
+  for (let i = 0; i < offers.length; i++) {
+    const incoming = incomingTrees[i];
+    if (!incoming) return;
+    const paths = new Set(offers[i].item.paths);
+    for (const [path, next] of incoming) {
+      const old = original.get(path);
+      if (old?.sha === next.sha && old?.mode === next.mode && old?.type === next.type) continue;
       if (
         !paths.delete(path) ||
         !reviewable(path) ||
         changes.has(path) ||
-        !next ||
         next.mode !== "100644" ||
         next.type !== "blob" ||
         (old && (old.mode !== "100644" || old.type !== "blob"))
@@ -122,11 +128,14 @@ async function combinedTree(api: API, offers: Approved[]) {
         return;
       changes.set(path, { path, sha: next.sha, mode: "100644", type: "blob" });
     }
+    for (const path of original.keys()) {
+      if (!incoming.has(path)) return;
+    }
     if (paths.size) return;
   }
   if (!changes.size) return;
   const result = await api("git/trees", "POST", {
-    base_tree: commit.tree.sha,
+    base_tree: origin.sha,
     tree: [...changes.values()],
   });
   if (!oid.test(result.sha)) throw Error("Invalid combined tree");
