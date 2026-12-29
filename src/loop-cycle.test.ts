@@ -5631,7 +5631,7 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
   }
 });
 
-test("Bookmark Save collects delivered Codex decisions before losing their base and rotates the remaining slots", async () => {
+function bookmarkCodexRotation() {
   const s = parallelFixture(10);
   const project = "bookmark-save";
   const effects = new LoopEffects(s.db);
@@ -5658,17 +5658,6 @@ test("Bookmark Save collects delivered Codex decisions before losing their base 
       }),
     ]);
   };
-  insert(8, undefined, head, { failed: true });
-  insert(9, "approve", "f".repeat(40));
-  insert(10, "approve", head, { failed: true });
-  insert(11, "wait");
-  insert(12, "repair");
-  insert(13, "approve");
-  insert(14, "approve");
-  insert(15, "approve");
-  insert(16, "repair");
-  insert(17, "approve");
-  expect(effects.recentReviews(project)).toEqual([]);
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
     batches: [],
@@ -5687,7 +5676,7 @@ test("Bookmark Save collects delivered Codex decisions before losing their base 
     return { action: "hold", note: "Need current base and checks" };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
-  const tick = async () => {
+  const tick = async (expected = 4) => {
     visited.length = 0;
     let claims = 0;
     await cycle.advance({
@@ -5699,15 +5688,57 @@ test("Bookmark Save collects delivered Codex decisions before losing their base 
       claimReview: () => ++claims <= 4,
       current: () => true,
     });
-    expect(claims).toBe(4);
+    expect(claims).toBe(expected);
     return [...visited];
   };
+  return { s, effects, project, insert, tick };
+}
+
+test("Bookmark Save collects delivered Codex decisions before losing their base and rotates the remaining slots", async () => {
+  const { s, effects, project, insert, tick } = bookmarkCodexRotation();
+  insert(8, undefined, head, { failed: true });
+  insert(9, "approve", "f".repeat(40));
+  insert(10, "approve", head, { failed: true });
+  insert(11, "wait");
+  insert(12, "repair");
+  insert(13, "approve");
+  insert(14, "approve");
+  insert(15, "approve");
+  insert(16, "repair");
+  insert(17, "approve");
+  expect(effects.recentReviews(project)).toEqual([]);
   const first = await tick();
   expect(first.slice(0, 3)).toEqual([13, 14, 12]);
   expect(first).toContain(8);
   const second = await tick();
   expect(second.slice(0, 3)).toEqual([15, 17, 16]);
   expect(second).toContain(9);
+  expect(s.fired).toEqual([]);
+  expect(s.messages).toEqual([]);
+  expect(s.pr.merged).toBeFalse();
+});
+
+test("Bookmark Save checks only the fixed group until its combined CI releases the repository", async () => {
+  const { s, effects, insert, tick } = bookmarkCodexRotation();
+  new BookmarkGroup(s.db, effects, "w", 4, () => true);
+  // Replay only the selection phase with a persisted group and no publisher.
+  s.board.readOnly = true;
+  const members = [16, 17].map((pr) => ({ pr, sha: head }));
+  const active = {
+    members,
+    base,
+    id: fingerprint("w", base, members).slice(0, 32),
+    pr: 18,
+    created: Date.now(),
+  };
+  s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", ["w", JSON.stringify({ active })]);
+  insert(8, "repair");
+  insert(9, "repair");
+  for (const pr of [12, 13, 14, 15, 16, 17]) insert(pr, "approve");
+  expect(await tick(2)).toEqual([16, 17]);
+  expect(await tick(2)).toEqual([16, 17]);
+  s.db.run("DELETE FROM bookmark_groups WHERE workspace='w'");
+  expect((await tick()).slice(0, 2)).toEqual([12, 13]);
   expect(s.fired).toEqual([]);
   expect(s.messages).toEqual([]);
   expect(s.pr.merged).toBeFalse();
