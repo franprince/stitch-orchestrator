@@ -4,12 +4,16 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 INTERVAL = 2
 COOLDOWN = 60
+THROTTLE_C = 76
 PAUSE_C = 80
 RESUME_C = 70
+BURST_PERIOD = .5
+BURST_SECONDS = .1
 MIB = 1024 * 1024
 
 
@@ -51,7 +55,7 @@ def size(reading, cpus, limit, remaining):
     if remaining is not None:
         mib = min(mib, remaining - 512)
     mib = mib // 512 * 512
-    if temp >= PAUSE_C or mib < 2048 or load >= cpus:
+    if temp >= THROTTLE_C or mib < 2048 or load >= cpus:
         return None
     cores = min(4, max(1, int(cpus - load)), mib // 1536)
     if limit is not None:
@@ -65,7 +69,10 @@ def capacity():
     group = service_group()
     reading = sample()
     result = size(reading, len(os.sched_getaffinity(0)), quota(group), service_memory(group))
-    if result is None:
+    # A single cool reading is insufficient during recovery. The supervisor
+    # permits allocations only after continuous headroom, including at JIT time.
+    gate = os.environ.get("STITCH_CAPACITY_FD")
+    if result is None or not gate or os.pread(int(gate), 1, 0) != b"1":
         print("Stitch CI waiting for capacity: %.1f C, load %.2f, available %.1f GiB" % reading,
               flush=True)
         raise RuntimeError("insufficient guest capacity")
@@ -93,17 +100,26 @@ def sample():
     return hottest_package(), os.getloadavg()[0], memory / 1048576
 
 
-def launch():
+def launch(gate):
     # vm.sh execs QEMU in the agent's group. The monitor must stay outside it.
     return subprocess.Popen([sys.executable, "-Bu", str(Path(__file__).with_name("agent.py"))],
-                            start_new_session=True, env={**os.environ, "STITCH_MONITORED": "1"})
+                            start_new_session=True, pass_fds=(gate,),
+                            env={**os.environ, "STITCH_MONITORED": "1",
+                                 "STITCH_CAPACITY_FD": str(gate)})
+
+
+def sleep_until(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
 
 
 class Supervisor:
-    def __init__(self, limited=False):
+    def __init__(self, gate, limited=False):
+        self.gate = gate
         self.limited = limited
         self.agent = None
-        self.paused = True
+        self.state = "waiting to start"
         self.cool_since = None
         self.last = None
         self.report_at = 0
@@ -114,21 +130,20 @@ class Supervisor:
         self.last = now
         if reading is None:
             status = "host telemetry unavailable"
-            hot, ready = True, False
+            safe, ready = False, False
         else:
             temp, load, memory = reading
             status = "package %.1f C, load %.2f, available %.1f GiB" % reading
-            hot = temp >= PAUSE_C
+            if self.state == "running" and temp < THROTTLE_C:
+                return
             # A paused guest already owns its memory. Only charge new allocations
             # at dispatch. A one-CPU service can resume with less thermal headroom.
-            ready = temp < (76 if self.limited else RESUME_C) and memory >= 1
+            safe = temp < PAUSE_C and memory >= 1
+            ready = safe and temp < (THROTTLE_C if self.limited else RESUME_C)
 
-        if not self.paused and not hot:
-            return
-        if not self.paused:
-            self.paused = True
-            self.report_at = 0
         if self.agent is not None:
+            if self.state == "running":
+                os.pwrite(self.gate, b"0", 0)
             # Repeat STOP to catch a concurrent fork. Never signal the host session.
             os.killpg(self.agent.pid, signal.SIGSTOP)
         if not ready:
@@ -136,24 +151,43 @@ class Supervisor:
         elif self.cool_since is None:
             self.cool_since = now
         elif now - self.cool_since >= (2 * INTERVAL if self.limited else COOLDOWN):
+            os.pwrite(self.gate, b"1", 0)
             if self.agent is None:
-                self.agent = launch()
+                self.agent = launch(self.gate)
                 action = "started"
             else:
                 os.killpg(self.agent.pid, signal.SIGCONT)
                 action = "resumed"
-            self.paused = False
+            self.state = "running"
             self.cool_since = None
             print("Stitch CI", action, status, flush=True)
             return
-        if now >= self.report_at:
-            print("Stitch CI", "paused" if self.agent else "waiting to start", status, flush=True)
+        state = "waiting to start" if self.agent is None else "throttled" if safe else "paused"
+        if self.state != state or now >= self.report_at:
+            self.state = state
+            print("Stitch CI", state, status, flush=True)
             self.report_at = now + 300
 
+    def wait(self):
+        # Keep guest networking responsive without allowing a full interval
+        # of CPU work. Never make up missed bursts after a monitor delay.
+        if self.state == "throttled":
+            for i in range(int(INTERVAL / BURST_PERIOD)):
+                start = self.last + i * BURST_PERIOD
+                sleep_until(start)
+                if time.monotonic() >= start + BURST_SECONDS:
+                    continue
+                try:
+                    os.killpg(self.agent.pid, signal.SIGCONT)
+                    sleep_until(start + BURST_SECONDS)
+                finally:
+                    os.killpg(self.agent.pid, signal.SIGSTOP)
+        sleep_until(self.last + INTERVAL)
 
-def main():
+
+def monitor(gate):
     limit = quota(service_group())
-    supervisor = Supervisor(limited=limit is not None and 0 < limit <= 1)
+    supervisor = Supervisor(gate, limited=limit is not None and 0 < limit <= 1)
     while True:
         # On failure systemd cleans up the entire cgroup before restarting.
         if supervisor.agent is not None and supervisor.agent.poll() is not None:
@@ -163,8 +197,10 @@ def main():
         except (OSError, ValueError, StopIteration, IndexError):
             reading = None
         supervisor.tick(time.monotonic(), reading)
-        time.sleep(INTERVAL)
+        supervisor.wait()
 
 
 if __name__ == "__main__":
-    main()
+    # Anonymous shared state. Only the dispatcher inherits this descriptor.
+    with tempfile.TemporaryFile() as gate:
+        monitor(gate.fileno())

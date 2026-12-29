@@ -16,3 +16,5 @@ Separate recovery from new VM admission. Recheck at dispatch and before starting
 QEMU. Test constrained, insufficient and ample capacity, sensor loss, timing and
 the launch arguments. Update the installed service only between jobs and follow
 the existing combined PR through the worker and GitHub without editing its queue.
+
+Add a throttled phase to the supervisor and share its admission state with the agent. Verify cooldown, host safety boundaries, process isolation and service continuity.

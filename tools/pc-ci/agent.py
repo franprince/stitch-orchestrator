@@ -86,10 +86,10 @@ def target_base(q):
     return None
 
 
-def trusted_release(q, get):
+def trusted_release(q, get, *, pinned=False):
     # During rollout main still has the old workflow. Require the exact
     # reviewed workflow on the pinned develop commit and the release head.
-    if get("/branches/develop")["commit"]["sha"] != q["releaseDevelop"]:
+    if not pinned and get("/branches/develop")["commit"]["sha"] != q["releaseDevelop"]:
         return False
     path = "/contents/" + q["workflow"] + "?ref="
     source = get(path + q["releaseDevelop"])
@@ -108,12 +108,17 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False, completion=None, ack=None):
+def queue(managed=False, completion=None, ack=None, recover=None):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
               'sudo -n docker exec "$id" bun src/')
-    if ack is not None:
+    if recover is not None:
+        hosted, pc = recover
+        if type(hosted) is not int or type(pc) is not int or not 0 < hosted < pc:
+            raise ValueError("Invalid release runs")
+        remote += "release-runner.ts %d %d" % (hosted, pc)
+    elif ack is not None:
         if not re.fullmatch("[a-f0-9]{64}", ack):
             raise ValueError("Invalid Loop request")
         remote += "loop-checks.ts " + ack
@@ -128,7 +133,9 @@ def queue(managed=False, completion=None, ack=None):
         raise ValueError("Missing SSH target")
     output = subprocess.check_output(
         ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-         "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion else 25)
+         "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion or recover else 25)
+    if recover is not None:
+        return json.loads(output) is True
     if not completion and ack is None:
         return json.loads(output)
 
@@ -351,6 +358,10 @@ def run_vm(repo, target):
 
 
 def process(q, eligible=None):
+    if "disconnectRun" in q:
+        return False
+    if "recoveryRun" in q:
+        return process_release(q, recovery=True)
     repo = q["repo"]
     if q.get("setup") and not eligible:
         return False
@@ -393,6 +404,143 @@ def process(q, eligible=None):
     else:
         run_vm(repo, action)
     return True
+
+
+DISCONNECT = "The self-hosted runner lost communication with the server."
+
+
+def release_jobs(run, get, attempt):
+    """Pin every job to a single PC attempt. Never combine results across attempts."""
+    jobs = production.jobs(dict(run, run_attempt=attempt), STORE_JOBS, get)
+    if len({job["id"] for job in jobs}) != len(jobs):
+        return
+    target = "stitch-pc-%d" % run["id"]
+    failed = queued = False
+    for job in jobs:
+        if job["labels"] != [target] or type(job["id"]) is not int or job["id"] <= 0:
+            return
+        if (job["status"] == "queued" and job["conclusion"] is None
+                and job["runner_id"] in (None, 0) and not job.get("runner_name") and not job.get("steps")):
+            queued = True
+            continue
+        if (job["status"] != "completed" or not job["steps"] or job["runner_id"] <= 0
+                or not re.fullmatch(r"stitch-[0-9a-f]{16}", job["runner_name"])
+                or any(s["conclusion"] not in ("success", "skipped", "cancelled") for s in job["steps"])):
+            return
+        if job["conclusion"] == "success":
+            continue
+        if attempt != 1 or job["conclusion"] != "failure":
+            return
+        notes = get("/check-runs/%d/annotations" % job["id"])
+        if (len(notes) != 1 or notes[0]["annotation_level"] != "failure"
+                or not notes[0]["message"].startswith(DISCONNECT)):
+            return
+        failed = True
+    if attempt == 1 and not failed:
+        return
+    return "queued" if queued else "complete"
+
+
+def release_current(q, get):
+    pr = get("/pulls/%d" % q["pr"])
+    return (current(q, pr) and pr["mergeable"] is True
+            and LABEL in {label["name"] for label in pr["labels"]}
+            and get("/branches/main")["commit"]["sha"] == q["base"])
+
+
+def release_runs(q, get, pc):
+    runs = get("/actions/runs?" + urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100}))
+    if runs["total_count"] != len(runs["workflow_runs"]):
+        return
+    matches = sorted([r for r in runs["workflow_runs"] if r["path"] == q["workflow"]
+                      and r["head_branch"] == q["branch"]], key=lambda r: r["id"], reverse=True)
+    if len(matches) < 2 or [r["id"] for r in matches[:2]] != [pc, q["run"]]:
+        return
+    latest, original = matches[:2]
+    if not all(same_run(q, r) and r["actor"]["login"] == OWNER and r["triggering_actor"]["login"] == OWNER
+               and len(r["pull_requests"]) == 1 for r in (original, latest)):
+        return
+    if (original["run_attempt"] == q["attempt"] and original["status"] == "completed"
+            and original["conclusion"] == "failure" and latest["run_attempt"] in (1, 2)):
+        return latest, original
+
+
+def release_action(q, get, pc, recovery):
+    if not release_current(q, get) or not trusted_release(q, get, pinned=True):
+        return
+    pair = release_runs(q, get, pc)
+    if not pair:
+        return
+    latest, original = pair
+    if not rejected(q, original, production.jobs(original, STORE_JOBS, get), get):
+        return
+    first = release_jobs(latest, get, 1)
+    if not first:
+        return
+    moved = get("/branches/develop")["commit"]["sha"] != q["releaseDevelop"]
+    pending = latest["status"] in ("queued", "in_progress") and latest["conclusion"] is None
+    if latest["run_attempt"] == 2:
+        if (recovery and not moved and first == "complete" and pending
+                and release_jobs(latest, get, 2) == "queued"):
+            return "vm"
+        return
+    if first == "queued" and pending and not recovery:
+        return "recover" if moved else "vm"
+    if first == "complete" and latest["status"] == "completed" and latest["conclusion"] == "failure":
+        if not recovery:
+            return "recover"
+        if not moved:
+            return "rerun"
+
+
+def process_release(q, recovery=False):
+    """Only the worker may convert an observed disconnect into permission to rerun."""
+    repo = q["repo"]
+    pc = q["recoveryRun" if recovery else "disconnectRun"]
+    if (repo != production.REPO or target_base(q) != "main"
+            or ("disconnectRun" in q and "recoveryRun" in q)
+            or not all(type(n) is int and n > 0 for n in (pc, q["run"], q["attempt"], q["pr"]))
+            or pc <= q["run"]):
+        return False
+    folder = HOME / "dispatched"
+    receipt = folder / ("recovery-%d" % pc)
+    if not (folder / ("%d-%d" % (q["run"], q["attempt"]))).is_file():
+        return False
+    def get(path):
+        return api(repo, path)
+    try:
+        action = release_action(q, get, pc, recovery)
+    except (KeyError, ValueError, TypeError, IndexError):
+        return False
+    if not action:
+        return False
+    authorized = q in queue() if recovery else queue(managed=True).get("releaseRecovery") == q
+    if not authorized or not release_current(q, get):
+        return False
+    if action == "recover":
+        return queue(recover=(q["run"], pc))
+    if get("/branches/develop")["commit"]["sha"] != q["releaseDevelop"]:
+        return False
+    # Another rerun or a newer workflow supersedes our evidence.
+    pair = release_runs(q, get, pc)
+    if not pair:
+        return False
+    latest, _ = pair
+    if action == "rerun":
+        if (latest["run_attempt"] != 1 or latest["status"] != "completed"
+                or latest["conclusion"] != "failure"):
+            return False
+        try:
+            receipt.touch(exist_ok=False)
+        except FileExistsError:
+            return False
+        api(repo, "/actions/runs/%d/rerun" % pc, method="POST")
+        return True
+    if (action == "vm" and receipt.is_file() == recovery and latest["run_attempt"] == (2 if recovery else 1)
+            and latest["status"] in ("queued", "in_progress") and latest["conclusion"] is None):
+        run_vm(repo, "stitch-pc-%d" % pc)
+        return True
+    return False
 
 
 def production_step(q):
@@ -561,6 +709,17 @@ def main():
             MANAGED.update(names)
             NATIVE.clear()
             NATIVE.update(projects(directory, "fallback"))
+            failed = directory.get("releaseRecovery")
+            if failed and next_check.get("releaseRecovery", 0) <= time.monotonic():
+                next_check["releaseRecovery"] = time.monotonic() + 120
+                try:
+                    if process_release(failed):
+                        print("Asaichi release recovery", failed["pr"], failed["disconnectRun"], flush=True)
+                        next_check["releaseRecovery"] = time.monotonic() + 5
+                        delay = 8
+                except Exception as exc:
+                    next_check["releaseRecovery"] = time.monotonic() + 60
+                    print("Release recovery deferred", type(exc).__name__, flush=True)
             release = directory.get("production")
             if release and next_check.get("production", 0) <= time.monotonic():
                 # Bound repeated checks for a real failure. Keep other queues moving.
