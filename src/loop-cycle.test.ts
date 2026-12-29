@@ -688,6 +688,20 @@ test("changed head, changed base, and pause during review invalidate approval", 
   }
 });
 
+test("a fresh Loop admission wakes the batch worker once after releasing the project", async () => {
+  const s = fixture();
+  s.cycle.batches = [repo];
+  const wakes: boolean[] = [];
+  s.loops.onBatchReady = () => {
+    const release = s.loops.turns.claim(repo, "batch");
+    wakes.push(!!release && s.loops.allowsReview(repo, 8, head, base));
+    release?.();
+  };
+  await s.loops.tick();
+  await s.loops.tick();
+  expect(wakes).toEqual([true]);
+});
+
 test("a verified configured batch needs an approval for its precise head and base before admission", async () => {
   const s = fixture();
   s.cycle.batches = [repo];

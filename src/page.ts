@@ -87,7 +87,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="map-current" title="Hasta cuatro proyectos con lotes vigentes o PRs en curso o elegibles">Actuales</button>
+      <button id="map-current" title="Hasta cuatro proyectos con trabajo en curso">Actuales</button>
       <button id="groups">Historial</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
@@ -375,7 +375,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
-            <p><strong>Actuales</strong> muestra hasta cuatro proyectos, uno por fila. Primero aparecen los lotes activos, el CI, las integraciones y revisiones de Loop y las reservas. Si queda lugar, se muestran proyectos con PRs en curso o elegibles. Abrí la fila para ver esos PRs. Esperar a Loop no ocupa un turno. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
+            <p><strong>Actuales</strong> muestra hasta cuatro proyectos con lotes, CI, integraciones o revisiones de Loop en curso. El worker ocupa tantos turnos como permiten los proyectos listos y el cupo, uno por proyecto. Un PR elegible puede seguir esperando la aprobación de Loop. Al liberarse un turno, el worker vuelve a evaluar la cola. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
             <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
             <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
