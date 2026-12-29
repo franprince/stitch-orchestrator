@@ -22392,6 +22392,27 @@ test("loops UI prioritizes blocked message over legacy Great progress when healt
   expect(text(alerts[1])).not.toContain("Great");
 });
 
+test("Resumen counts Loop reviews separately from ready PRs and supports older snapshots", () => {
+  const base = sampleSnapshot();
+  const summary = (turns: unknown[]) =>
+    createPanelHarness(
+      { ...base, quota: { ...base.quota, parallelBatches: 4, activeRepos: [] }, turns },
+      { hash: "#resumen", manualTimers: true },
+    ).elements.get("wait-summary").textContent;
+  expect(summary([{ repo, status: "waiting", eligible: 1, loopWaiting: 1 }])).toBe(
+    "PRs elegibles · 1 espera la revisión de Loop · 4 turnos libres",
+  );
+  expect(
+    summary([
+      { repo, status: "pending", eligible: 5, loopWaiting: 3 },
+      { repo: "spoty-stats", status: "waiting", eligible: 2, loopWaiting: 2 },
+      { repo: "asaichi-coffee", status: "pending", eligible: 1 },
+    ]),
+  ).toBe(
+    "PRs elegibles · 5 esperan la revisión de Loop · 3 sin espera registrada · 4 turnos libres",
+  );
+});
+
 test("Resumen #wait-summary and #batch-capacity surface PC backup CI count and explanation with zero or more eligible PRs", () => {
   const base = sampleSnapshot();
   const other = "spoty-stats";

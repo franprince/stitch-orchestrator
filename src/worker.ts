@@ -375,6 +375,7 @@ export class Worker {
   private localReviews = new Map<string, Promise<void>>();
   onWake?: () => void;
   onBackground?: (job: Promise<unknown>) => void;
+  loopTimeoutRepair?: (batch: Batch, num: number, sha: string, base: string) => boolean;
   loopAdmission?: (repo: Repo, num: number, sha: string, base: string) => boolean;
   loopTargets?: (repo: Repo, conflictRepair?: { num: number; sha: string }) => ReviewRequest[];
 
@@ -2545,6 +2546,7 @@ export class Worker {
           )
             throw Error("Recovery already claimed");
           if (expired || prior.timeoutRetry) {
+            const expected = expired ? this.timeoutItems(prior, b.base_sha) : prior.items;
             if (
               b.attempt !== 2 ||
               prior.repo !== b.repo ||
@@ -2555,21 +2557,46 @@ export class Worker {
               this.hasNewerBatchForPRs(prior) ||
               this.controls.stopped(prior.repo) ||
               this.controls.read().paused ||
-              prior.items.length !== b.items.length ||
-              prior.items.some(
+              !expected.length ||
+              expected.length !== b.items.length ||
+              expected.some(
                 (item, index) =>
                   item.pr !== b.items[index].pr || item.head_sha !== b.items[index].head_sha,
               )
             )
               throw Error("Timed out batch changed");
-            this.save(
-              prior,
-              "superseded",
-              (expired ? "Reintento automático" : "Reintento manual") +
-                " en el lote " +
-                b.id.slice(0, 7) +
-                ".",
-            );
+            if (expected.length < prior.items.length) {
+              // Leave the rejected sources on the original reservation. A
+              // sent sibling consumes the group's one retry, even on restart.
+              this.recordRecovery(
+                prior,
+                prior.items.map((item) =>
+                  expected.includes(item)
+                    ? {
+                        pr: item.pr,
+                        sha: item.head_sha,
+                        status: "sent",
+                        next: b.id,
+                        reason: "Reintento automático en otro lote.",
+                      }
+                    : {
+                        pr: item.pr,
+                        sha: item.head_sha,
+                        status: "waiting",
+                        timeoutRepair: true,
+                        reason: "Loop detectó un defecto. Se espera una corrección.",
+                      },
+                ),
+              );
+            } else
+              this.save(
+                prior,
+                "superseded",
+                (expired ? "Reintento automático" : "Reintento manual") +
+                  " en el lote " +
+                  b.id.slice(0, 7) +
+                  ".",
+              );
           } else
             this.save(
               prior,
@@ -4348,6 +4375,18 @@ export class Worker {
     }
   }
 
+  // An absent approval is not a rejection. Split only for a verified repair
+  // against this exact session, source and base. Repeat under the launch lock.
+  private timeoutItems(batch: Batch, base: string) {
+    const admitted: Item[] = [];
+    for (const item of batch.items) {
+      if (this.loopAdmission?.(batch.repo, item.pr, item.head_sha, base) !== false)
+        admitted.push(item);
+      else if (!this.loopTimeoutRepair?.(batch, item.pr, item.head_sha, base)) return [];
+    }
+    return admitted;
+  }
+
   private async dispatchRecovery(source: Batch, participants: Repo[]) {
     const expired = source.state === "waiting" ? source : undefined;
     const b = expired ? { ...expired, timeoutRetry: true as const } : source;
@@ -4366,11 +4405,10 @@ export class Worker {
     }
     const base_sha =
       b.state === "retryQueued" ? b.base_sha : (await api("branches/develop")).commit.sha;
-    if (
-      expired &&
-      b.items.some((i) => this.loopAdmission?.(r, i.pr, i.head_sha, base_sha) === false)
-    )
-      return;
+    if (expired) {
+      b.items = this.timeoutItems(expired, base_sha);
+      if (!b.items.length) return;
+    }
     const updated = { ...b, base_sha };
     if (b.timeoutRetry) {
       const fresh: Item[] = [];
