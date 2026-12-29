@@ -508,7 +508,7 @@
   font-weight: 560;
   white-space: nowrap;
 }
-.loop-review-sync:hover {
+.loop-review-sync:not(:disabled):hover {
   color: #ffd3a8;
 }
 #loop-alerts p.loop-alert-readonly {
