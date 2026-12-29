@@ -462,8 +462,10 @@ export class Releases {
       p.base.repo.private !== true ||
       p.head.repo.private !== true ||
       p.body !== (await this.renderReleaseNotes(x, api)) ||
-      (await api("branches/main")).commit.sha !== q.base ||
-      (await api("branches/" + q.branch)).commit.sha !== q.head
+      (await branchesMoved(api, [
+        ["main", q.base],
+        [q.branch, q.head],
+      ]))
     )
       return false;
     return this.db
@@ -638,9 +640,11 @@ export class Releases {
     const p = await api("pulls/" + x.pr);
     if (!matchesCandidateTitle(x, p) || p.body !== old) return this.stop(x, "candidate_changed");
     if (
-      (await api("branches/main")).commit.sha !== x.main ||
-      (await api("branches/develop")).commit.sha !== dev ||
-      (await api("branches/" + branch)).commit.sha !== x.sha
+      await branchesMoved(api, [
+        ["main", x.main],
+        ["develop", dev],
+        [branch, x.sha],
+      ])
     )
       return this.stop(x, "branches_moved");
     if (this.controls.stopped(x.repo)) return;
@@ -810,9 +814,11 @@ export class Releases {
       const body = this.formatReleaseNotes(x, notes);
       // Do not publish a description for a branch that moved during collection.
       if (
-        (await api("branches/main")).commit.sha !== main ||
-        (await api("branches/develop")).commit.sha !== dev ||
-        (await api("branches/" + branch)).commit.sha !== x.sha
+        await branchesMoved(api, [
+          ["main", main],
+          ["develop", dev],
+          [branch, x.sha],
+        ])
       )
         return this.save(x, "blocked", "Branches moved while preparing notes", {
           code: "branches_moved_preparing_notes",
@@ -933,8 +939,10 @@ export class Releases {
         code: "review_requested",
       });
     if (
-      (await api("branches/main")).commit.sha !== x.main ||
-      (await api("branches/develop")).commit.sha !== x.dev
+      await branchesMoved(api, [
+        ["main", x.main],
+        ["develop", x.dev],
+      ])
     )
       return this.save(x, "blocked", "Branches moved", {
         code: "branches_moved",
