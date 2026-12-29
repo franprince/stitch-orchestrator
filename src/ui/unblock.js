@@ -559,7 +559,7 @@ function unblockDialog(rows) {
       }
     }
 
-    function scheduleRetryRefresh(retryAt, blocksAll) {
+    function scheduleRetryRefresh(retryAt, blocksAll, retryBtn) {
       clearRetryTimer();
       const timeoutMs = Math.max(0, retryAt - Date.now()) + 50;
       if (timeoutMs > 2147483647) return;
@@ -569,11 +569,31 @@ function unblockDialog(rows) {
         const nextRetryAt = activeGithubRetryAt();
         if (nextRetryAt > 0) {
           if (nextRetryAt !== retryAt) renderCooldownCallout(nextRetryAt, blocksAll);
-          scheduleRetryRefresh(nextRetryAt, blocksAll);
+          scheduleRetryRefresh(nextRetryAt, blocksAll, retryBtn);
           return;
         }
-        renderProposals();
+        syncRetryControls(retryBtn);
       }, timeoutMs);
+    }
+
+    function syncRetryControls(retryBtn) {
+      clearRetryTimer();
+      resultsCooldown.replaceChildren();
+      if (!retryBtn) return;
+      const allRetry = retryTasks();
+      const retryAt = activeGithubRetryAt();
+      const discardRetry = allRetry.filter((t) => t.action === "discard");
+      const immediateRetry = allRetry.filter((t) => t.action !== "discard");
+      const cooldownBlocksDiscard = retryAt > 0 && discardRetry.length > 0;
+      const cooldownBlocksAll = cooldownBlocksDiscard && immediateRetry.length === 0;
+      const runnableRetry = cooldownBlocksDiscard ? immediateRetry : allRetry;
+      const retryCount = cooldownBlocksAll ? allRetry.length : runnableRetry.length;
+      retryBtn.textContent = "Reintentar pendientes (" + retryCount + ")";
+      retryBtn.disabled = cooldownBlocksAll;
+      if (cooldownBlocksDiscard) {
+        renderCooldownCallout(retryAt, cooldownBlocksAll);
+        scheduleRetryRefresh(retryAt, cooldownBlocksAll, retryBtn);
+      }
     }
 
     function renderProposals() {
@@ -581,26 +601,10 @@ function unblockDialog(rows) {
       resultsCooldown.replaceChildren();
       proposalsSection.replaceChildren();
       const allRetry = retryTasks();
-      const retryAt = activeGithubRetryAt();
-      const discardRetry = allRetry.filter((t) => t.action === "discard");
-      const immediateRetry = allRetry.filter((t) => t.action !== "discard");
-      const cooldownBlocksDiscard = retryAt > 0 && discardRetry.length > 0;
-      const cooldownBlocksAll = cooldownBlocksDiscard && immediateRetry.length === 0;
-      if (cooldownBlocksDiscard) {
-        renderCooldownCallout(retryAt, cooldownBlocksAll);
-        scheduleRetryRefresh(retryAt, cooldownBlocksAll);
-      }
-      const runnableRetry = cooldownBlocksDiscard ? immediateRetry : allRetry;
       const controls = [close];
       let disableProposals = null;
       if (allRetry.length) {
-        const retryCount = cooldownBlocksAll ? allRetry.length : runnableRetry.length;
-        const retryBtn = el(
-          "button",
-          remainingProposals.length ? "btn" : "btn primary",
-          "Reintentar pendientes (" + retryCount + ")",
-        );
-        retryBtn.disabled = cooldownBlocksAll;
+        const retryBtn = el("button", remainingProposals.length ? "btn" : "btn primary");
         retryBtn.onclick = () => {
           const activeCooldown = activeGithubRetryAt() > 0;
           const currentAll = retryTasks();
@@ -611,6 +615,7 @@ function unblockDialog(rows) {
           disableProposals?.();
           return runPass(target, { retryPass: true });
         };
+        syncRetryControls(retryBtn);
         controls.push(retryBtn);
       }
       if (!remainingProposals.length) {

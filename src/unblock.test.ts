@@ -2458,3 +2458,122 @@ test("extended GitHub REST cooldown reschedules refresh timer and automatically 
     "Cerrar",
   ]);
 });
+
+test("GitHub REST cooldown expiration updates retry controls without rebuilding proposals or clearing user selection", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const clock = createFakeClock(1_700_000_000_000);
+  const retryAt = clock.now() + 60_000;
+  const calls: string[] = [];
+  let rateLimitFirst = true;
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "status/11") {
+      return Response.json({
+        csrf: data.csrf,
+        result: "proposed",
+        id: "prop-11",
+        changes: [],
+        blocks: [],
+      });
+    }
+    if (key === "apply/11") {
+      return Response.json({ csrf: data.csrf, result: "applied" });
+    }
+    if (key === "discard/12" && rateLimitFirst) {
+      rateLimitFirst = false;
+      return Response.json({ csrf: data.csrf, result: "rate_limited", retryAt });
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data, clock);
+  const pr11 = {
+    ...data.rows.find((r) => r.num === 11)!,
+    conflictFix: { ...data.rows.find((r) => r.num === 11)!.conflictFix!, result: "proposed" },
+  };
+  const rows = [pr11, data.rows.find((r) => r.num === 12)!, data.rows.find((r) => r.num === 13)!];
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  const reviewSelect = h.findAll(root, (n) => n.tag === "select")[0]!;
+  reviewSelect.value = "discard";
+  reviewSelect.onchange?.();
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+  expect(calls).toEqual(["status/11", "discard/12"]);
+  expect(clock.pendingCount()).toBe(1);
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(1);
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+    "Reintentar pendientes (2)",
+    "Aplicar propuestas",
+  ]);
+  let [, retryBtn, applyBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryBtn.disabled).toBeTrue();
+  expect(applyBtn.disabled).toBeTrue();
+
+  // User selects the ready conflict proposal while GitHub cooldown is still active
+  const proposalsSection = h.findAll(root, (n) => n.className === "unblock-proposals")[0]!;
+  const [selectAllBefore, proposalCheckboxBefore] = h.findAll(
+    proposalsSection,
+    (n) => n.tag === "input",
+  );
+  proposalCheckboxBefore.checked = true;
+  proposalCheckboxBefore.onchange?.();
+  expect(selectAllBefore.checked).toBeTrue();
+  expect(applyBtn.disabled).toBeFalse();
+  expect(applyBtn.textContent).toBe("Aplicar a 1 PR");
+
+  // Cooldown expires: retry controls unlock without rebuilding proposals or losing selection
+  clock.advanceBy(60_050);
+
+  expect(clock.pendingCount()).toBe(0);
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
+  [, retryBtn, applyBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryBtn.textContent).toBe("Reintentar pendientes (2)");
+  expect(retryBtn.disabled).toBeFalse();
+
+  const [selectAllAfter, proposalCheckboxAfter] = h.findAll(
+    proposalsSection,
+    (n) => n.tag === "input",
+  );
+  expect(proposalCheckboxAfter).toBe(proposalCheckboxBefore);
+  expect(proposalCheckboxAfter.checked).toBeTrue();
+  expect(selectAllAfter.checked).toBeTrue();
+  expect(applyBtn.disabled).toBeFalse();
+  expect(applyBtn.textContent).toBe("Aplicar a 1 PR");
+
+  // Applying the preserved selection still submits apply/11 cleanly
+  await (applyBtn.onclick?.() as unknown as Promise<void>);
+  expect(calls).toEqual(["status/11", "discard/12", "apply/11"]);
+  expect(h.findAll(root, (n) => n.className === "unblock-proposal")).toHaveLength(0);
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+    "Reintentar pendientes (2)",
+  ]);
+});
