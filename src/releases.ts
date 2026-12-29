@@ -14,7 +14,7 @@ import { createLimiter, mapWithConcurrency, runWithConcurrency } from "./concurr
 import { GITHUB_OWNER } from "./config";
 import { type API, changesRequested, GitHubError, github, githubRetryAt } from "./github";
 import { pcWait } from "./pc-ci";
-import { disconnectRequest } from "./pc-queue";
+import { disconnectRequest, latestRelease } from "./pc-queue";
 import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
 import { formatReleaseReason, type ReleaseReason } from "./reasons";
@@ -492,13 +492,8 @@ export class Releases {
     return this.db
       .transaction(() => {
         if (this.controls.stopped(repo) || this.listActive([repo]).length) return false;
-        const row = this.db
-          .query<{ data: string }, [string]>(
-            "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
-          )
-          .get(repo);
-        if (!row) return false;
-        const prior: Release = JSON.parse(row.data);
+        const prior = latestRelease(this.db, repo);
+        if (!prior) return false;
         if (prior.version !== version || !["blocked", "failed"].includes(prior.state)) return false;
         const { timeoutMinutes, retries, retryMinutes } = this.policies.get(repo);
         const x: Release = {
