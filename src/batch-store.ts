@@ -141,13 +141,13 @@ export class BatchStore {
       INSERT OR IGNORE INTO temp._batch_store_gen(id, gen) VALUES(1, 0);
       CREATE TEMP TRIGGER IF NOT EXISTS _batch_store_gen_ins
         AFTER INSERT ON main.batches
-        BEGIN UPDATE temp._batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
+        BEGIN UPDATE _batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
       CREATE TEMP TRIGGER IF NOT EXISTS _batch_store_gen_upd
         AFTER UPDATE ON main.batches
-        BEGIN UPDATE temp._batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
+        BEGIN UPDATE _batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
       CREATE TEMP TRIGGER IF NOT EXISTS _batch_store_gen_del
         AFTER DELETE ON main.batches
-        BEGIN UPDATE temp._batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
+        BEGIN UPDATE _batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
     `);
     const tracking: IndexTrackingStatements = {
       dataVersionStmt: this.db.query<{ data_version: number }, []>("PRAGMA data_version"),

@@ -343,3 +343,60 @@ test("first PR index read inside a rolled-back outer transaction does not break 
   expect(store.hasNewerBatchForPRs(b1)).toBe(false);
   q.db.close();
 });
+
+test("TEMP change-tracking triggers use unqualified UPDATE targets and invalidate on direct INSERT, UPDATE, and DELETE", () => {
+  const q = new Queue();
+  new Worker(q);
+  const getRebuilds = trackIndexRebuilds(q.db);
+  const store = new BatchStore(q.db);
+
+  const b1 = makeBatch("trig-1", 101, "hold");
+  store.save(b1);
+
+  // First read initializes TEMP tracking and warms the per-repo index.
+  expect(store.listForPRs(repo, [101]).map((b) => b.id)).toEqual(["trig-1"]);
+  expect(store.hasNewerBatchForPRs(b1)).toBe(false);
+  expect(getRebuilds()).toBe(1);
+
+  // SQLite forbids schema-qualified table names on INSERT/UPDATE/DELETE statements inside triggers.
+  const triggers = q.db
+    .query<{ name: string; sql: string }, []>(
+      "SELECT name, sql FROM sqlite_temp_master WHERE type = 'trigger' AND name LIKE '_batch_store_gen_%' ORDER BY name",
+    )
+    .all();
+  expect(triggers.map((t) => t.name)).toEqual([
+    "_batch_store_gen_del",
+    "_batch_store_gen_ins",
+    "_batch_store_gen_upd",
+  ]);
+  const qualifiedDmlInTrigger =
+    /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+\w+\./i;
+  for (const trigger of triggers) {
+    expect(trigger.sql).not.toMatch(qualifiedDmlInTrigger);
+  }
+
+  // Direct SQL INSERT invalidates the index.
+  const b2 = makeBatch("trig-2", 101, "checking");
+  q.db.run("INSERT INTO batches VALUES(?,?)", [b2.id, JSON.stringify(b2)]);
+  expect(store.listForPRs(repo, [101]).map((b) => b.id)).toEqual(["trig-2", "trig-1"]);
+  expect(store.hasNewerBatchForPRs(b1)).toBe(true);
+  expect(getRebuilds()).toBe(2);
+
+  // Direct SQL UPDATE invalidates the index.
+  const b2Updated: Batch = {
+    ...b2,
+    items: [{ pr: 102, head_sha: sha2, paths: ["src/b.ts"] }],
+  };
+  q.db.run("UPDATE batches SET data = ? WHERE id = ?", [JSON.stringify(b2Updated), b2.id]);
+  expect(store.listForPRs(repo, [101]).map((b) => b.id)).toEqual(["trig-1"]);
+  expect(store.listForPRs(repo, [102]).map((b) => b.id)).toEqual(["trig-2"]);
+  expect(store.hasNewerBatchForPRs(b1)).toBe(false);
+  expect(getRebuilds()).toBe(3);
+
+  // Direct SQL DELETE invalidates the index.
+  q.db.run("DELETE FROM batches WHERE id = ?", [b2.id]);
+  expect(store.listForPRs(repo, [102])).toEqual([]);
+  expect(store.listForPRs(repo, [101]).map((b) => b.id)).toEqual(["trig-1"]);
+  expect(getRebuilds()).toBe(4);
+  q.db.close();
+});
