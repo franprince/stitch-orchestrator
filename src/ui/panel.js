@@ -1,6 +1,10 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
 const depActiveBtn = $("dependabot-active");
+const currentMapButton = $("map-current");
+const listSort = $("list-sort");
+const listPaging = $("list-paging");
+const mapFilters = ["search", "order", "stage", "level", "model", "verdict"].map($);
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
   node.className = className;
@@ -654,6 +658,7 @@ let page = 0;
 let listPages = 1;
 let category = "";
 let loose = false;
+let mapHistory = false;
 let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
@@ -1256,6 +1261,19 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       div("empty-actions flex", ...actions),
     );
   } else if (groups) {
+    if (currentMap()) {
+      box.append(
+        el("h3", "", "No hay lotes en curso ni reservas en cola."),
+        button(
+          "text-link",
+          "Ver historial",
+          () => $("groups").click(),
+          "Ver historial",
+          icon("arrow"),
+        ),
+      );
+      return box;
+    }
     const viewUnassigned = unassigned
       ? button(
           "text-link",
@@ -1421,6 +1439,7 @@ function buildViewUrl(activeFilters) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
     if (overview() && loose) next.set("loose", "1");
+    if (groups && mapHistory) next.set("map", "all");
     if (!overview()) set("category", category);
     if (!integrated && (!overview() || loose)) set("processing", processingFilter);
     set("q", activeFilters ? activeFilters.q : $("search").value.trim());
@@ -1469,6 +1488,7 @@ function hydrateFromUrl(urlParams) {
   setSelectValue("order", urlParams.get("order"));
   const pageParam = Number.parseInt(urlParams.get("page") || "", 10);
   if (Number.isFinite(pageParam) && pageParam > 0) page = pageParam;
+  mapHistory = groups && (urlParams.get("map") === "all" || page > 0);
   if (!overview()) {
     const cat = urlParams.get("category");
     if (cat && categories.some(([k]) => k === cat) && !(integrated && cat === "open"))
@@ -1999,6 +2019,13 @@ function renderSummary() {
     $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
   }
 }
+// Searching or filtering always reaches the full history. Older workers
+// provide just the paginated list, which cannot identify current projects.
+function currentMap() {
+  return Boolean(
+    data.projectMap && !mapHistory && !page && !mapFilters.some((el) => el.value.trim()),
+  );
+}
 function canUseSnapshotList(groups) {
   return (
     !$("repo").value &&
@@ -2018,6 +2045,7 @@ function canUseSnapshotList(groups) {
   );
 }
 function snapshotListPage(groups) {
+  if (groups && currentMap()) return data.projectMap;
   const pageSize = groups ? 6 : 10;
   const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
   const total = groups
@@ -2050,10 +2078,11 @@ function buildListUrl(groups) {
   params.set("page", String(page));
   if (groups) {
     params.set("latest", "1");
+    if (currentMap()) params.set("map", "current");
+    else params.set("pageSize", "6");
     set("stage", $("stage").value);
     set("model", $("model").value);
     set("verdict", $("verdict").value);
-    params.set("pageSize", "6");
     return "/dashboard/batches?" + params;
   }
   set("category", category);
@@ -2181,16 +2210,20 @@ function renderListPage(groups, result, filtered, unassigned) {
       ? [head, ...rows]
       : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo)]),
   );
-  $("count").textContent = total
-    ? start +
-      1 +
-      "–" +
-      Math.min(start + size, total) +
-      " de " +
-      total +
-      " " +
-      (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
-    : "0 resultados";
+  const current = groups && currentMap();
+  listPaging.hidden = current;
+  $("count").textContent = current
+    ? total + " " + plural(total, "proyecto con lote vigente", "proyectos con lote vigente")
+    : total
+      ? start +
+        1 +
+        "–" +
+        Math.min(start + size, total) +
+        " de " +
+        total +
+        " " +
+        (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
+      : "0 resultados";
   $("page").textContent = page + 1 + " / " + pages;
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
@@ -2238,7 +2271,11 @@ function syncListToolbar(groups, integrated, unassigned) {
   if (overview()) renderSummary();
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
-  $("groups").setAttribute("aria-pressed", String(groups));
+  const current = groups && currentMap();
+  listSort.hidden = current;
+  currentMapButton.hidden = !data.projectMap;
+  currentMapButton.setAttribute("aria-pressed", String(current));
+  $("groups").setAttribute("aria-pressed", String(groups && !current));
   $("loose").setAttribute("aria-pressed", String(loose));
   $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
   $("batch-filter").hidden = !groups;
@@ -2318,6 +2355,7 @@ function syncListToolbar(groups, integrated, unassigned) {
       page,
       pages: listPages,
       loose,
+      mapHistory,
       category,
       processingFilter,
       repo,
@@ -2338,6 +2376,7 @@ async function fetchDashboard(url, init) {
 function applyListState(state) {
   page = state.page;
   loose = state.loose;
+  mapHistory = state.mapHistory;
   category = state.category;
   processingFilter = state.processingFilter;
   $("repo").value = state.repo;
@@ -7341,10 +7380,11 @@ if (helpTabList) {
   };
 }
 $("notice").querySelector(".dismiss").onclick = clearNotice;
-function mode(unassigned) {
+function mode(unassigned, showHistory = false) {
   clearSearchTimer();
-  if (loose === unassigned) return;
+  if (loose === unassigned && mapHistory === showHistory) return;
   loose = unassigned;
+  mapHistory = showHistory;
   page = 0;
   category = "";
   processingFilter = "";
@@ -7366,9 +7406,16 @@ $("unmerged").onclick = () => {
 $("integrated").onclick = $("integrated-pr").onclick = () => {
   location.hash = integratedHash;
 };
+function scrollToWorkspace(force = false) {
+  const workspace = $("workspace");
+  const height = $("live-work").getBoundingClientRect().height;
+  if (!force && workspace.getBoundingClientRect().top >= height) return;
+  if (height) workspace.style.scrollMarginTop = "calc(var(--gap) + " + height + "px)";
+  workspace.scrollIntoView({ block: "start" });
+}
 function jumpToMap() {
   $("heading").focus({ preventScroll: true });
-  $("workspace").scrollIntoView({ block: "start" });
+  scrollToWorkspace(true);
 }
 $("jump-map").onclick = jumpToMap;
 function toggleStage(stage) {
@@ -7382,7 +7429,15 @@ function toggleStage(stage) {
 }
 $("on-hold").onclick = () => toggleStage("hold");
 $("integrated-batches").onclick = () => toggleStage("done");
-$("groups").onclick = () => mode(false);
+currentMapButton.onclick = () => {
+  resetFilters();
+  $("search").value = "";
+  $("order").value = "";
+  loose = false;
+  mapHistory = false;
+  displayList();
+};
+$("groups").onclick = () => mode(false, true);
 $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
   resetFilters();
@@ -7433,8 +7488,7 @@ function paginate(step) {
   if (target === page) return;
   page = target;
   void displayList();
-  if ($("workspace").getBoundingClientRect().top < 0)
-    $("workspace").scrollIntoView({ block: "start" });
+  scrollToWorkspace();
 }
 $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
@@ -7461,6 +7515,8 @@ window.onhashchange = ({ oldURL } = {}) => {
   processingFilter = requestedProcessing;
   requestedProcessing = "";
   loose = false;
+  mapHistory = false;
+  if (overview() && data.projectMap) $("order").value = "";
   display();
   if (overview() && oldURL && new URL(oldURL).hash === "#loops") void refresh();
   window.scrollTo(0, 0);

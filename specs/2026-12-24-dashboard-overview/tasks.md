@@ -130,6 +130,14 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files
 
 - [x] Restored missing project rows in Lotes. Verified inventory order, live checks, worker attribution and slot totals with and without a shared turn. Checked the local preview at widths of 320, 360, 390, 1024 and 1460 px.
 
+## Current projects on the batch map
+
+- [x] Select current batches before pagination and verify project ownership, priority, deduplication, scope and the four-project limit.
+- [x] Connect the default map, history, empty view, search, details and URL state. Update the operator guide and dashboard help.
+- [x] Verify the local preview and repository checks separately from deployment.
+
+Local verification used 12 newer Bookmark Save PRs alongside four active projects, a group integration, waiting and expired PC checks, and pauses. The preview showed four distinct projects. Checked **Ver mapa**, the history switch and detail at desktop width and the sticky activity offset at 360 px. Bun 1.4.5 passed the frozen install, Biome, typecheck, lint, formatting, 1,420 Bun tests and 105 offline PC tests. Production requires the updated worker snapshot and dashboard UI.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
 - [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `BookmarkGroup.description(pr)` (`src/bookmark-group.ts`).

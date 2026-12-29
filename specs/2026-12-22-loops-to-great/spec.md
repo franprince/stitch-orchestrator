@@ -176,3 +176,13 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 - Rotate the first eligible project on each verification pass, including across restarts and pauses, independently of which provider takes the last slot. Preserve the separate global and project limits.
 - For an automatic queued recovery, evaluate the exact source on current develop. A historical blocked verdict on the originating batch must not itself veto this admission. Recheck task, SHA, reservation, feedback and all current gates. Only relay a checked repair on the original branch. No direct merge or closure during admission. The worker owns replacement, independent review and CI.
 - Distinguish known Loop waits from eligible PRs without a recorded wait in the dashboard, including mixed queues.
+
+## Review of withdrawn test edits
+
+When the original finding concerned a modified test file and a later proposal withdraws that edit, the reviewer needs to distinguish the withdrawal from a fix to application behavior. Require the exact, screened rejected comparison and a complete current proposal with real new regression candidates. Withdrawal alone supplies no coverage or approval. Preserve all existing gates and require a functional check of the original objective. Do not require a test that enforces an unrelated timeout change.
+
+## Parameterized interaction tests
+
+A new input to an interaction can expose a defect even when the expected result is already asserted. Recognize a concrete input to an action on the asserted object in a complete, enabled JavaScript or TypeScript test. Ignore title-only edits, reordering or duplicating cases, unused parameters and incomplete evidence. Existing diagnoses require the screened original rejected comparison. Only review can establish relevance.
+
+Revisit a confirmed same-head reminder only when all existing ownership, response and prior approval checks pass and the formerly unrecognized case is in the diagnosed test or the test of its sibling component. Never reinterpret a new finding as a reminder.

@@ -543,6 +543,16 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     ],
     currentBatches: baselineCurrentBatches.items,
     currentBatchesTotal: baselineCurrentBatches.total,
+    // This inventory has completed attempts and a hold, with no ongoing batch.
+    projectMap: {
+      items: [],
+      total: 0,
+      page: 0,
+      pageSize: 4,
+      pages: 1,
+      unblockCount: 0,
+      unblockTargets: [],
+    },
     unblockTargets: baselineCurrentBatches.unblockTargets,
     unblockCount: baselineCurrentBatches.unblockCount,
     summary: computeSummary(prRepos, baselineRows, baselineBatches),
