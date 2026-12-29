@@ -125,11 +125,15 @@ def prepare(q, branch, get, write):
                                   "tree": tree["sha"], "parents": [q["merge"]]})["sha"]
 
 
-def verify_failure(rows, label):
+def verify_failure(rows, label, *, pending=False):
     """Only Verify failed, so its dependent production smoke job never ran."""
     runners = set()
     for job in rows:
-        require(job["labels"] == [label] and job["status"] == "completed")
+        require(job["labels"] == [label])
+        if pending and job["name"] in JOBS[STORE] - {"Verify"} and job["conclusion"] is None:
+            require(job["status"] in ("queued", "in_progress"))
+            continue
+        require(job["status"] == "completed")
         if job["name"] == SMOKE_JOB:
             require(job["conclusion"] == "skipped" and job["steps"] == []
                     and job["runner_id"] in (None, 0) and job["runner_name"] in (None, ""))
@@ -175,6 +179,12 @@ def inspect_run(q, branch, head, get, recheck=None):
             return None, None
         return "rerun", run["id"]
     require(complete or (run["status"] in ("queued", "in_progress", "pending") and run["conclusion"] is None))
+    if not complete and run["run_attempt"] == 2 and any(j["conclusion"] == "failure" for j in rows):
+        # GitHub keeps the run open until all independent store jobs finish.
+        # They share one label with smoke, so reject any runnable smoke job.
+        require(JOBS[STORE] <= {j["name"] for j in rows})
+        verify_failure(rows, label, pending=True)
+        return next_runner(rows, label)
     for job in rows:
         require(job["labels"] == [label] and job["conclusion"] in (None, "success"))
         if job["conclusion"] == "success":
@@ -182,6 +192,10 @@ def inspect_run(q, branch, head, get, recheck=None):
     if complete:
         require(run["conclusion"] == "success" and all(j["conclusion"] == "success" for j in rows))
         return "done", run["id"]
+    return next_runner(rows, label)
+
+
+def next_runner(rows, label):
     if any(j["status"] == "queued" for j in rows) and not any(j["status"] == "in_progress" for j in rows):
         return "vm", label
     return None, None

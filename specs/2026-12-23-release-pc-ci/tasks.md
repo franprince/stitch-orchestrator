@@ -25,3 +25,7 @@ Local verification passed with 1,335 Bun tests, 97 PC CI tests, Biome and TypeSc
 - [x] Exercise one full automatic rerun, uncertain dispatch, replay prevention and independent five-job completion on attempt two.
 
 Local checks passed with 1,369 Bun tests, 100 PC tests, TypeScript and Biome. A read-only check matched the first attempt against both validators. The live rollout must separately confirm the second attempt and the saved release state.
+
+- [x] Allow outstanding independent jobs to finish on the same authorized second attempt after a Verify failure. Preserve smoke dependencies and the release gate.
+
+Local checks passed with 1,373 Bun tests, 101 PC tests, TypeScript and Biome. The read-only replay selected an independent runner on attempt two. The failed Verify result still prevents completion.
