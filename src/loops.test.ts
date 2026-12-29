@@ -5440,3 +5440,198 @@ test("retryCooldownKey and routineDelay preserve results on populated and re-ini
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("retry_dismissal resets REFUSED and UNKNOWN dismissals to RETRY, clears dismissalErrors, aborts consultations, wakes worker, and re-dismisses to SENT", async () => {
+  for (const tc of [
+    { name: "REFUSED", error: new Refused("Stitch 400", 400), initialState: "REFUSED" },
+    { name: "UNKNOWN", error: new Error("network reset"), initialState: "UNKNOWN" },
+  ] as const) {
+    const s = automaticExample(discardVote);
+    s.source.solutions = [{ ...solution("a"), problem: "Redundant " + tc.name, goals: ["goal"] }];
+    s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    s.api.dismiss = async () => {
+      throw tc.error;
+    };
+    await s.loops.tick();
+    const before = s.loops.view();
+    expect(before.projects[0].dismissalErrors).toHaveLength(1);
+    expect(before.projects[0].dismissalErrors[0].state).toBe(tc.initialState);
+
+    let wakes = 0;
+    s.loops.wake = () => {
+      wakes++;
+    };
+    const abortController = new AbortController();
+    (s.loops as unknown as { automationAbort?: AbortController }).automationAbort = abortController;
+
+    const form = new URLSearchParams({
+      action: "retry_dismissal",
+      revision: String(before.revision),
+      repo,
+      insight: "a",
+      confirm: `retry_dismissal:${repo}:a`,
+    });
+    const res = s.loops.mutate(form);
+    expect(res.result).toBe("retried");
+    expect(wakes).toBe(1);
+    expect(abortController.signal.aborted).toBeTrue();
+    expect(res.board?.projects[0].dismissalErrors).toEqual([]);
+    const row = s.db
+      .query<{ state: string; retry_at: number }, [string]>(
+        "SELECT state, retry_at FROM loop_dismissals WHERE insight=?",
+      )
+      .get("a");
+    expect(row).toEqual({ state: "RETRY", retry_at: 0 });
+
+    // Next worker pass re-evaluates and completes dismissal when Stitch accepts it.
+    let dismissedCount = 0;
+    s.api.dismiss = async () => {
+      dismissedCount++;
+    };
+    await s.loops.tick();
+    expect(dismissedCount).toBe(1);
+    const after = s.loops.view().projects[0];
+    expect(after.dismissalErrors).toEqual([]);
+    expect(after.solutions).toEqual([]);
+    expect(after.dismissals).toHaveLength(1);
+    expect(after.dismissals[0].state).toBe("SENT");
+  }
+});
+
+test("clear_dismissal marks REFUSED and UNKNOWN dismissals ACKNOWLEDGED, removes alert, preserves history, and keeps LoopDecisions.plan from auto-retrying", async () => {
+  const s = automaticExample(discardVote);
+  s.source.solutions = [{ ...solution("a"), problem: "Permanently refused", goals: ["goal"] }];
+  s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  s.api.dismiss = async () => {
+    throw new Refused("Stitch 400", 400);
+  };
+  await s.loops.tick();
+  const before = s.loops.view();
+  expect(before.projects[0].dismissalErrors).toHaveLength(1);
+  expect(before.projects[0].dismissalErrors[0].state).toBe("REFUSED");
+
+  let wakes = 0;
+  s.loops.wake = () => {
+    wakes++;
+  };
+  const form = new URLSearchParams({
+    action: "clear_dismissal",
+    revision: String(before.revision),
+    repo,
+    insight: "a",
+    confirm: `clear_dismissal:${repo}:a`,
+  });
+  const res = s.loops.mutate(form);
+  expect(res.result).toBe("cleared");
+  expect(wakes).toBe(0);
+  expect(res.board?.projects[0].dismissalErrors).toEqual([]);
+  expect(res.board?.projects[0].dismissals).toHaveLength(1);
+  expect(res.board?.projects[0].dismissals[0]).toMatchObject({
+    insight: "a",
+    state: "ACKNOWLEDGED",
+  });
+
+  // Subsequent ticks do not auto-retry the acknowledged refusal and keep alerts empty.
+  let dismissCalls = 0;
+  s.api.dismiss = async () => {
+    dismissCalls++;
+  };
+  await s.loops.tick();
+  expect(dismissCalls).toBe(0);
+  const after = s.loops.view().projects[0];
+  expect(after.dismissalErrors).toEqual([]);
+  expect(after.dismissals[0].state).toBe("ACKNOWLEDGED");
+  expect(after.solutions[0].automatic).toContain("Aviso de descarte ocultado.");
+});
+
+test("retry_dismissal and clear_dismissal enforce optimistic revision, confirm token, read-only guard, and state checks", async () => {
+  const s = automaticExample(discardVote);
+  s.source.solutions = [{ ...solution("a"), problem: "Refused insight", goals: ["goal"] }];
+  s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  s.api.dismiss = async () => {
+    throw new Refused("Stitch 400", 400);
+  };
+  await s.loops.tick();
+  const rev = String(s.loops.view().revision);
+
+  // Invalid confirm token -> invalid
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "retry_dismissal",
+        revision: rev,
+        repo,
+        insight: "a",
+        confirm: "wrong",
+      }),
+    ).result,
+  ).toBe("invalid");
+
+  // Missing insight -> invalid
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: rev,
+        repo,
+        insight: "",
+        confirm: `clear_dismissal:${repo}:`,
+      }),
+    ).result,
+  ).toBe("invalid");
+
+  // Stale revision -> stale
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "retry_dismissal",
+        revision: String(Number(rev) + 1),
+        repo,
+        insight: "a",
+        confirm: `retry_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+
+  // Read-only project -> stale
+  s.source.readOnly = true;
+  await s.loops.tick();
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: String(s.loops.view().revision),
+        repo,
+        insight: "a",
+        confirm: `clear_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+
+  // Restore writable and clear once; second clear returns stale because row is already ACKNOWLEDGED.
+  s.source.readOnly = false;
+  await s.loops.tick();
+  const latestRev = String(s.loops.view().revision);
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: latestRev,
+        repo,
+        insight: "a",
+        confirm: `clear_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("cleared");
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: latestRev,
+        repo,
+        insight: "a",
+        confirm: `clear_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+});

@@ -27123,3 +27123,315 @@ test("manual release 409 without snapshot or with zero publishable projects keep
   expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
   expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
 });
+
+test("Loops #loop-alerts renders inline Reintentar descarte and Ocultar aviso actions with focus keys, read-only guards, and es-AR notices", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo, "asaichi-coffee"] });
+  const now = Date.now();
+  const requests: { url: string; body?: string }[] = [];
+  let board = {
+    active: 0,
+    limit: 5,
+    revision: 3,
+    automation: {
+      [repo]: { enabled: true, astra: true },
+      "asaichi-coffee": { enabled: true, astra: true },
+    },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        readOnly: false,
+        at: now,
+        githubAt: now,
+        githubStale: false,
+        goals: [{ id: "g1", title: "Loop Alfa" }],
+        solutions: [],
+        tasks: [],
+        dismissals: [],
+        dismissalErrors: [
+          {
+            insight: "ins-refused",
+            title: "Limpiar caché obsoleta",
+            goals: ["g1"],
+            error: "Stitch rechazó el descarte.",
+            state: "REFUSED",
+            at: now,
+          },
+          {
+            insight: "ins-unknown",
+            title: "Reintentos de descarga",
+            goals: ["g1"],
+            error: "Descarte sin confirmar. Revisá la sugerencia en Stitch.",
+            state: "UNKNOWN",
+            at: now - 1000,
+          },
+        ],
+      },
+      {
+        repo: "asaichi-coffee",
+        paused: false,
+        ready: true,
+        readOnly: true,
+        at: now,
+        githubAt: now,
+        githubStale: false,
+        goals: [{ id: "g2", title: "Loop Beta" }],
+        solutions: [],
+        tasks: [],
+        dismissals: [],
+        dismissalErrors: [
+          {
+            insight: "ins-ro",
+            title: "Alerta en solo lectura",
+            goals: ["g2"],
+            error: "Stitch rechazó el descarte.",
+            state: "REFUSED",
+            at: now - 2000,
+          },
+        ],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const body = init?.body ? String(init.body) : undefined;
+      requests.push({ url: String(url), body });
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        const form = new URLSearchParams(body);
+        const insight = form.get("insight");
+        board = {
+          ...board,
+          projects: board.projects.map((p) =>
+            p.repo === form.get("repo")
+              ? {
+                  ...p,
+                  dismissalErrors: p.dismissalErrors.filter((d) => d.insight !== insight),
+                }
+              : p,
+          ),
+        };
+        return Response.json({
+          result: form.get("action") === "retry_dismissal" ? "retried" : "cleared",
+          csrf: snapshot.csrf,
+          board,
+        });
+      }
+      return url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  const alertsEl = h.elements.get("loop-alerts");
+  const retryRefused = nodes(alertsEl).find(
+    (n) => n.dataset?.focusKey === `loop-dismissal-retry:${repo}:ins-refused`,
+  );
+  const clearUnknown = nodes(alertsEl).find(
+    (n) => n.dataset?.focusKey === `loop-dismissal-clear:${repo}:ins-unknown`,
+  );
+  const retryReadOnly = nodes(alertsEl).find(
+    (n) => n.dataset?.focusKey === "loop-dismissal-retry:asaichi-coffee:ins-ro",
+  );
+  const clearReadOnly = nodes(alertsEl).find(
+    (n) => n.dataset?.focusKey === "loop-dismissal-clear:asaichi-coffee:ins-ro",
+  );
+  const readOnlyLink = nodes(alertsEl).find(
+    (n) =>
+      n.tagName === "A" &&
+      n.href ===
+        "https://stitch.google.com/loop/franprince/asaichi-coffee/loops/g2/insights/ins-ro",
+  );
+
+  expect(retryRefused).toBeTruthy();
+  expect(retryRefused.disabled).toBeFalse();
+  expect(retryRefused.dataset.focusFallback).toContain(`loop-dismissal-clear:${repo}:ins-refused`);
+  expect(clearUnknown).toBeTruthy();
+  expect(clearUnknown.disabled).toBeFalse();
+  expect(retryReadOnly.disabled).toBeTrue();
+  expect(clearReadOnly.disabled).toBeTrue();
+  expect(readOnlyLink).toBeTruthy();
+
+  // Trigger retry_dismissal
+  await retryRefused.onclick();
+  const retryReq = requests.find((r) => r.body?.includes("action=retry_dismissal"));
+  expect(retryReq?.body).toContain("revision=3");
+  expect(retryReq?.body).toContain(`repo=${repo}`);
+  expect(retryReq?.body).toContain("insight=ins-refused");
+  expect(h.elements.get("notice-status").textContent).toContain(`Descarte reencolado para ${repo}`);
+  expect(text(alertsEl)).not.toContain("Limpiar caché obsoleta");
+
+  // Trigger clear_dismissal
+  const clearUnknownAfter = nodes(alertsEl).find(
+    (n) => n.dataset?.focusKey === `loop-dismissal-clear:${repo}:ins-unknown`,
+  );
+  await clearUnknownAfter.onclick();
+  const clearReq = requests.find((r) => r.body?.includes("action=clear_dismissal"));
+  expect(clearReq?.body).toContain("insight=ins-unknown");
+  expect(h.elements.get("notice-status").textContent).toContain(
+    `Aviso de descarte ocultado para ${repo}.`,
+  );
+  expect(text(alertsEl)).not.toContain("Reintentos de descarga");
+});
+
+test("Loops dismissalDetail renders recovery buttons for REFUSED/UNKNOWN, labels ACKNOWLEDGED rows, and handles stale/network errors", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const now = Date.now();
+  let mode: "ok" | "stale" | "error" = "stale";
+  let board = {
+    active: 0,
+    limit: 5,
+    revision: 5,
+    automation: { [repo]: { enabled: true, astra: true } },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        readOnly: false,
+        at: now,
+        githubAt: now,
+        githubStale: false,
+        goals: [{ id: "g1", title: "Loop Alfa" }],
+        solutions: [],
+        tasks: [],
+        dismissals: [
+          {
+            insight: "ins-refused",
+            title: "Sugerencia rechazada",
+            goals: ["g1"],
+            reason: "Duplicada",
+            created: now,
+            state: "REFUSED",
+          },
+          {
+            insight: "ins-ack",
+            title: "Sugerencia ocultada",
+            goals: ["g1"],
+            reason: "Revisada",
+            created: now - 5000,
+            state: "ACKNOWLEDGED",
+          },
+        ],
+        dismissalErrors: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        if (mode === "stale") return new Response("", { status: 409 });
+        if (mode === "error") throw new Error("offline");
+        board = {
+          ...board,
+          projects: [
+            {
+              ...board.projects[0],
+              dismissals: board.projects[0].dismissals.map((d) =>
+                d.insight === "ins-refused" ? { ...d, state: "ACKNOWLEDGED" } : d,
+              ),
+            },
+          ],
+        };
+        return Response.json({ result: "cleared", csrf: snapshot.csrf, board });
+      }
+      return url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // Switch to Historial -> Descartadas
+  const historyTab = nodes(h.elements.get("loop-tabs")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Historial"),
+  );
+  historyTab.onclick();
+  const dismissedToggle = nodes(h.elements.get("loop-history")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Descartadas"),
+  );
+  dismissedToggle.onclick();
+
+  const listText = text(h.elements.get("loop-list"));
+  expect(listText).toContain("Rechazada");
+  expect(listText).toContain("Aviso oculto");
+
+  // Open ACKNOWLEDGED row: no recovery buttons
+  const ackRowBtn = nodes(h.elements.get("loop-list")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Sugerencia ocultada"),
+  );
+  ackRowBtn.onclick();
+  const detailBody = h.elements.get("detail-content");
+  expect(text(detailBody)).toContain("Aviso oculto");
+  expect(
+    nodes(detailBody).find((n) => n.dataset?.focusKey?.startsWith("loop-detail-dismissal-")),
+  ).toBeUndefined();
+
+  // Open REFUSED row: recovery buttons present
+  const refusedRowBtn = nodes(h.elements.get("loop-list")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Sugerencia rechazada"),
+  );
+  refusedRowBtn.onclick();
+  const clearBtn = nodes(detailBody).find(
+    (n) => n.dataset?.focusKey === `loop-detail-dismissal-clear:${repo}:ins-refused`,
+  );
+  const retryBtn = nodes(detailBody).find(
+    (n) => n.dataset?.focusKey === `loop-detail-dismissal-retry:${repo}:ins-refused`,
+  );
+  expect(clearBtn).toBeTruthy();
+  expect(retryBtn).toBeTruthy();
+
+  // 1. Stale 409 shows standard refresh notice
+  await clearBtn.onclick();
+  expect(h.elements.get("notice-alert").textContent).toContain("Cambió el estado del panel");
+
+  // 2. Network error shows unconfirmed notice
+  mode = "error";
+  await retryBtn.onclick();
+  expect(h.elements.get("notice-alert").textContent).toContain("Sin confirmación");
+
+  // 3. Success closes modal and updates row to Aviso oculto
+  mode = "ok";
+  let closed = false;
+  h.elements.get("detail").close = () => {
+    closed = true;
+  };
+  await clearBtn.onclick();
+  expect(closed).toBeTrue();
+  expect(h.elements.get("notice-status").textContent).toContain(
+    `Aviso de descarte ocultado para ${repo}.`,
+  );
+  expect(text(h.elements.get("loop-list"))).not.toContain("Rechazada");
+});
+
+test("Help modal copy mentions retrying and hiding failed dismissal alerts", async () => {
+  const { send, login } = setup();
+  await login();
+  const html = await (await send("")).text();
+  expect(html).toContain(
+    "Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos; desde los avisos o el historial de descartes podés reintentar el descarte u ocultar el aviso.",
+  );
+});

@@ -874,6 +874,7 @@ export class Loops {
       | "saved"
       | "cancelled"
       | "retried"
+      | "cleared"
       | "queued";
 
     if (action === "settings") {
@@ -981,6 +982,39 @@ export class Loops {
           result = this.runOptimisticTx(snap.revision, version, () =>
             this.decisions!.retry(p.repo, board.workspace, optionKeys) ? "retried" : "stale",
           );
+        }
+      }
+    } else if (action === "retry_dismissal" || action === "clear_dismissal") {
+      const repo = form.get("repo") ?? "";
+      const insight = form.get("insight") ?? "";
+      if (!repo || !insight || form.get("confirm") !== action + ":" + repo + ":" + insight) {
+        result = "invalid";
+      } else if (!this.decisions) {
+        result = "stale";
+      } else {
+        const version = this.dbVersion();
+        const snap = this.snapshot(false);
+        const p = snap.projects.find((proj) => proj.repo === repo && proj.ready && !proj.readOnly);
+        const board = p ? this.boards.get(p.repo)?.board : undefined;
+        if (expectedRevision !== String(snap.revision) || !p || !board) {
+          result = "stale";
+        } else {
+          result = this.runOptimisticTx(snap.revision, version, () =>
+            action === "retry_dismissal"
+              ? this.decisions!.retryDismissal(p.repo, board.workspace, insight)
+                ? "retried"
+                : "stale"
+              : this.decisions!.acknowledgeDismissal(p.repo, board.workspace, insight)
+                ? "cleared"
+                : "stale",
+          );
+          if (result === "retried" || result === "cleared") {
+            const repoErrors = this.dismissalErrors.get(p.repo);
+            if (repoErrors) {
+              repoErrors.delete(insight);
+              if (!repoErrors.size) this.dismissalErrors.delete(p.repo);
+            }
+          }
         }
       }
     } else {

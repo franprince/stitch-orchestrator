@@ -52,7 +52,7 @@ export type DismissalRecord = {
   goals: string[];
   reason: string;
   created: number;
-  state: "SENT" | "REFUSED" | "UNKNOWN";
+  state: "SENT" | "REFUSED" | "UNKNOWN" | "ACKNOWLEDGED";
 };
 export type Plan = {
   options: Option[];
@@ -265,7 +265,9 @@ export class LoopDecisions {
         goals = [];
       }
       const state: DismissalRecord["state"] =
-        row.state === "SENT" || row.state === "REFUSED" ? row.state : "UNKNOWN";
+        row.state === "SENT" || row.state === "REFUSED" || row.state === "ACKNOWLEDGED"
+          ? row.state
+          : "UNKNOWN";
       const record: DismissalRecord = {
         insight: row.insight,
         title: row.title || "",
@@ -302,6 +304,24 @@ export class LoopDecisions {
     ]);
   }
 
+  retryDismissal(repo: string, workspace: string, insight: string): boolean {
+    return (
+      this.db.run(
+        "UPDATE loop_dismissals SET state='RETRY',retry_at=0 WHERE repo=? AND workspace=? AND insight=? AND state IN ('REFUSED','UNKNOWN')",
+        [repo, workspace, insight],
+      ).changes > 0
+    );
+  }
+
+  acknowledgeDismissal(repo: string, workspace: string, insight: string): boolean {
+    return (
+      this.db.run(
+        "UPDATE loop_dismissals SET state='ACKNOWLEDGED',retry_at=0 WHERE repo=? AND workspace=? AND insight=? AND state IN ('REFUSED','UNKNOWN')",
+        [repo, workspace, insight],
+      ).changes > 0
+    );
+  }
+
   // One choice per suggestion, in the same order as the dashboard. Never offer
   // a known duplicate for starting. A dismissal still needs a model verdict.
   plan(
@@ -329,6 +349,7 @@ export class LoopDecisions {
           continue;
         }
         if (receipt.state === "REFUSED") return wait("Stitch rechazó el descarte.");
+        if (receipt.state === "ACKNOWLEDGED") return wait("Aviso de descarte ocultado.");
         return wait(
           receipt.state === "SENT"
             ? "Descarte informado a Stitch."
