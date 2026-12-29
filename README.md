@@ -429,6 +429,8 @@ En apps privadas con **Stitch verify**, si el PR de Loop aprobado se abrió ante
 
 En Bookmark Save, si las cuatro plazas están ocupadas, las aprobaciones sin seleccionar y las revisiones pendientes que el worker ya consultó vuelven al orden normal durante tres minutos. Los turnos seleccionados y las confirmaciones vigentes de la PC conservan prioridad. Un commit de revisión sin mensaje carece de sesión verificable. El worker sigue consultando la misma rama y mantiene el bloqueo de ese PR.
 
+En esa misma cola, Loop también recoge los resultados de Codex en la PC. Prioriza hasta dos aprobaciones de tareas completadas para formar lote y puede atender un resultado adicional que pide una corrección o corresponde a una tarea fallida. Solo considera la última respuesta del commit actual. El orden de la cola no reemplaza la revisión contra la base vigente, la verificación de la tarea ni el CI.
+
 GitHub puede seguir mostrando una combinación calculada con una versión anterior de `develop`. El worker descarta ese resultado antes de crear un lote. Si no hay un turno individual en curso, comprueba el historial de ambas bases y puede actualizar las ramas seleccionadas de a una, con los mismos controles y el mismo registro por commit que en el flujo individual. Requiere nuevas aprobaciones y un CI del lote sobre la base vigente.
 
 Cuando Stitch vuelve a poner en curso una tarea para confirmar su finalización tras el CI, el worker conserva el turno individual hasta 15 minutos desde el pedido confirmado para ese commit. La tarea activa queda fuera de los lotes. La reserva no prolonga la validez de la revisión ni del CI.

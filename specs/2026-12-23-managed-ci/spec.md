@@ -55,3 +55,7 @@ Keep Automatic as the default and preserve GitHub-only behavior. Allow persisten
 ## Rebuild selections with stale test merges
 
 A potential merge from a previous develop cannot be used for a combined check. For selected, approved and completed sources only, allow the existing pinned branch synchronization when the old test merge has the exact second parent and a verified earlier develop as its first parent. Respect the individual CI turn, current controls, branch and workflow checks. Never combine a stale tree or authorize integration from the previous review. Require fresh review and CI.
+
+## Completed PC review results in the Bookmark Save queue
+
+The Bookmark Save scheduler must consider completed Codex approvals on the current PR head for group selection. Give a returned repair or failed task a bounded opportunity while the backlog rotates. Do not treat partial, failed, superseded or waiting Codex claims as pending Claude refs. Preserve selected members, live confirmations and all revalidation before effects.
