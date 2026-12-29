@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { mapWithConcurrency } from "./concurrency";
+import { coordinateWork } from "./coordinate-work";
 import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
@@ -12,6 +13,8 @@ import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
+import { projectUsage } from "./project-planner";
+import { integration, registrations, verifiedProjects } from "./project-registry";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
@@ -32,13 +35,21 @@ const list = (raw = "") => [
       .map(projectName),
   ),
 ];
-const enabled = list(process.env.ENABLED_REPOS);
-const requested = list(process.env.BATCH_REPOS ?? enabled.join(","));
+const registry = registrations(worker.q.db);
+const enabled = registry
+  ? registry.filter((r) => r.mode === "batch").map((r) => r.repo)
+  : list(process.env.ENABLED_REPOS);
+const requested = registry ? enabled : list(process.env.BATCH_REPOS ?? enabled.join(","));
 if (requested.some((r) => !enabled.includes(r))) throw Error("Invalid BATCH_REPOS");
 const batches = requested.filter((r) => Object.hasOwn(builtins, r));
 const additions = requested.filter((r) => !Object.hasOwn(builtins, r));
-const releaseRepos = list(process.env.RELEASE_REPOS);
-if (releaseRepos.some((r) => !enabled.includes(r) || !Object.hasOwn(builtins, r)))
+const permittedReleases = list(process.env.RELEASE_REPOS);
+const releaseRepos = permittedReleases.filter(
+  (r) => !registry || !!verifiedProjects(worker.q.db)?.some((a) => a.repo === r),
+);
+if (
+  permittedReleases.some((r) => (!registry && !enabled.includes(r)) || !Object.hasOwn(builtins, r))
+)
   throw Error("Invalid RELEASE_REPOS");
 if (cmd === "refresh-release") {
   if (!releaseRepos.includes(repo) || !version || !/^[1-9]\d*$/.test(version))
@@ -89,8 +100,38 @@ if (cmd === "refresh-release") {
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
   const canRefreshGitHub = Boolean(process.env.GITHUB_TOKEN && panel.login.ready);
+  const preparedRepos = new Set<string>();
   if (token && panel.login.ready) {
     const apps = new LoopApps(worker.q.db, enabled, workspace, stopped, token);
+    apps.onChange = () => {
+      panel.repos = apps.repos;
+      batches.splice(
+        0,
+        batches.length,
+        ...apps.native.filter(
+          (r) =>
+            Object.hasOwn(builtins, r) || (preparedRepos.has(r) && routinesReady(r, process.env)),
+        ),
+      );
+      additions.splice(
+        0,
+        additions.length,
+        ...apps.native.filter((r) => !Object.hasOwn(builtins, r)),
+      );
+      releaseRepos.splice(
+        0,
+        releaseRepos.length,
+        ...permittedReleases.filter((r) => apps.writable(r)),
+      );
+    };
+
+    await apps.migrate(requested);
+    console.log(
+      "Planner imports",
+      JSON.stringify(
+        registrations(worker.q.db)?.map(({ repo, status, mode }) => ({ repo, status, mode })),
+      ),
+    );
     const loops = new Loops(
       worker.q.db,
       apps.repos,
@@ -103,7 +144,7 @@ if (cmd === "refresh-release") {
         repos: apps.repos,
         cycle: {
           google: apps.api,
-          batches: requested,
+          batches: apps.native,
           batchSize: () => worker.controls.read().batchSize,
           env: process.env,
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
@@ -115,7 +156,7 @@ if (cmd === "refresh-release") {
         env: process.env,
         ready: (repo) => {
           const controls = worker.controls.read();
-          return configured && !controls.paused && controls.caps[repo] !== 0;
+          return configured && apps.writable(repo) && !controls.paused && controls.caps[repo] !== 0;
         },
       },
     );
@@ -127,8 +168,27 @@ if (cmd === "refresh-release") {
       stopped,
       refreshGitHub: canRefreshGitHub,
     });
-    loops.poll();
+    loops.activity = worker.activity;
+    loops.afterProject = async (repo) => {
+      if (integration(worker.q.db, repo) === "protected" && apps.writable(repo))
+        await panel.advanceLoopPRs();
+    };
+    const discovery = lifecycle.schedule({
+      name: "registry",
+      intervalMs: 120000,
+      run: async () => {
+        const before = apps.repos.join(",");
+        await apps.migrate([]);
+        if (before !== apps.repos.join(",")) {
+          loops.syncProjects(true);
+          panel.wake();
+        }
+      },
+    });
+    lifecycle.onShutdown(() => clearTimeout(startDiscovery));
+    const startDiscovery = setTimeout(() => void discovery.start(), 120000);
   } else {
+    if (registry) throw Error("Stitch credentials required for imported projects");
     wireLoopCoordination({
       worker,
       dashboard: panel,
@@ -137,29 +197,40 @@ if (cmd === "refresh-release") {
     });
   }
   const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
+  coordinateWork(worker, releases, dependencies, panel.loops, () => panel.reviewOwner());
+  if (panel.loopApps?.unified)
+    worker.turns.planner = {
+      db: worker.q.db,
+      limit: () => worker.controls.read().parallelBatches,
+      elapsed: (r, since) => worker.controls.elapsed(r, since),
+    };
+  panel.loops?.poll();
   const dependenciesTask = lifecycle.schedule({
     name: "dependencies",
     intervalMs: 45_000,
-    run: async () => {
-      try {
-        await dependencies.tick(
-          (r) =>
-            releases.listActive().some((x) => x.repo === r && publishing(x)) ||
-            worker.findActive().some((b) => b.repo === r) ||
-            !!worker.projectCIWait(r),
-        );
-      } catch {
-        console.warn("Dependabot scan deferred");
-      }
-    },
+    run: () =>
+      worker.activity.run("Revisar actualizaciones de Dependabot", async () => {
+        try {
+          await dependencies.tick(
+            (r) =>
+              releases.listActive().some((x) => x.repo === r && publishing(x)) ||
+              worker.findActive().some((b) => b.repo === r) ||
+              !!worker.projectCIWait(r),
+          );
+        } catch {
+          worker.activity.record("Dependabot · Comprobación aplazada");
+          console.warn("Dependabot scan deferred");
+        }
+      }),
   });
   if (configured) void dependenciesTask.start();
   const postMergeTask = lifecycle.schedule({
     name: "post-merge",
     intervalMs: 180_000,
-    run: async () => {
-      await panel.postMerge.refresh(panel.scopes, releaseRepos);
-    },
+    run: () =>
+      worker.activity.run("Verificar CI después del merge", async () => {
+        await panel.postMerge.refresh(panel.scopes, releaseRepos);
+      }),
   });
   if (configured && panel.login.ready) void postMergeTask.start();
   // Background work is independent from the release/CI cycle.
@@ -167,113 +238,118 @@ if (cmd === "refresh-release") {
   const onboardTask = lifecycle.schedule({
     name: "onboard",
     intervalMs: 600_000,
-    run: async () => {
-      for (const r of additions) {
-        if (lifecycle.isStopping) return;
-        if (stopped(r)) continue;
-        try {
-          if (!prepared.has(r)) {
-            register(r);
-            const moved = await prepareRepository(r, worker.client(r));
-            prepared.set(r, moved.length);
-            console.log("Onboarded", r, moved);
+    run: () =>
+      worker.activity.run("Configurar proyectos importados", async () => {
+        for (const r of additions) {
+          if (lifecycle.isStopping) return;
+          if (stopped(r)) continue;
+          try {
+            if (!prepared.has(r)) {
+              register(r);
+              const moved = await prepareRepository(r, worker.client(r));
+              prepared.set(r, moved.length);
+              preparedRepos.add(r);
+              console.log("Onboarded", r, moved);
+            }
+            const ready = routinesReady(r, process.env);
+            if (ready && additions.includes(r) && !batches.includes(r)) batches.push(r);
+            if (lifecycle.isStopping || stopped(r)) continue;
+            const delivery = await notifyPolicy(worker.q.db, r, workspace(r), token);
+            panel.onboarding[r] = {
+              status: "ok",
+              routinesReady: ready,
+              redirectedPRs: prepared.get(r) ?? 0,
+              policyDelivery: delivery as PolicyDeliveryState,
+            };
+          } catch (e) {
+            const raw = e instanceof Error ? e.message : "unknown";
+            panel.onboarding[r] = {
+              status: "error",
+              errorCode: classifyOnboardingError(e),
+            };
+            console.warn("Onboarding", r, raw);
           }
-          const ready = routinesReady(r, process.env);
-          if (ready && !batches.includes(r)) batches.push(r);
-          if (lifecycle.isStopping || stopped(r)) continue;
-          const delivery = await notifyPolicy(worker.q.db, r, workspace(r), token);
-          panel.onboarding[r] = {
-            status: "ok",
-            routinesReady: ready,
-            redirectedPRs: prepared.get(r) ?? 0,
-            policyDelivery: delivery as PolicyDeliveryState,
-          };
-        } catch (e) {
-          const raw = e instanceof Error ? e.message : "unknown";
-          panel.onboarding[r] = {
-            status: "error",
-            errorCode: classifyOnboardingError(e),
-          };
-          console.warn("Onboarding", r, raw);
         }
-      }
-    },
+      }),
   });
   const reconcileTask = lifecycle.schedule({
     name: "reconcile-pulls",
     intervalMs: 300_000,
-    run: async () => {
-      await mapWithConcurrency(
-        [...batches],
-        3,
-        async (r) => {
-          if (lifecycle.isStopping) return;
-          try {
-            if (stopped(r)) return;
-            const moved = await retarget(r, worker.client(r));
-            if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
-          } catch (e) {
-            console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
-          }
-          try {
+    run: () =>
+      worker.activity.run("Revisar destinos de PRs e integraciones anteriores", async () => {
+        await mapWithConcurrency(
+          [...batches],
+          3,
+          async (r) => {
             if (lifecycle.isStopping) return;
-            const closed = await maintainPulls(worker, r);
-            if (closed.length) console.log("Retired superseded integrations", r, closed);
-          } catch {
-            console.warn("PR maintenance deferred", r);
-          }
-        },
-        () => lifecycle.isStopping,
-      );
-      if (lifecycle.isStopping) return;
-      await releases.maintainRepos(releaseRepos, {
-        concurrency: 3,
-        shouldStop: () => lifecycle.isStopping,
-        shouldSkip: (r) =>
-          stopped(r) ||
-          Boolean(worker.projectCIWait(r)) ||
-          worker.findActive().some((b) => b.repo === r),
-        onEnqueued: () => panel.wake(),
-        onError: (r) => console.warn("Release maintenance deferred", r),
-      });
-    },
+            try {
+              if (stopped(r)) return;
+              const moved = await retarget(r, worker.client(r));
+              if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
+            } catch (e) {
+              console.warn(
+                "Cannot route Stitch PRs",
+                r,
+                e instanceof Error ? e.message : "unknown",
+              );
+            }
+            try {
+              if (lifecycle.isStopping) return;
+              const closed = await maintainPulls(worker, r);
+              if (closed.length) console.log("Retired superseded integrations", r, closed);
+            } catch {
+              console.warn("PR maintenance deferred", r);
+            }
+          },
+          () => lifecycle.isStopping,
+        );
+        if (lifecycle.isStopping) return;
+        await releases.maintainRepos(releaseRepos, {
+          concurrency: 3,
+          shouldStop: () => lifecycle.isStopping,
+          shouldSkip: (r) =>
+            stopped(r) ||
+            Boolean(worker.projectCIWait(r)) ||
+            worker.findActive().some((b) => b.repo === r),
+          onEnqueued: () => panel.wake(),
+          onError: (r) => console.warn("Release maintenance deferred", r),
+        });
+      }),
   });
-  const resolvedWorkspace = (repo: string) =>
-    workspace(repo) || panel.loopApps?.workspaceFor(repo) || "";
+  const resolvedWorkspace = (repo: string) => panel.loopApps?.workspaceFor(repo) ?? workspace(repo);
   initFeedbackTable(worker.q.db);
   const feedbackTask = lifecycle.schedule({
     name: "feedback",
     intervalMs: 300_000,
-    run: async () => {
-      const policyRepos = [...new Set([...enabled, ...(panel.loopApps?.repos ?? [])])].filter(
-        (r) => r !== ownRepo,
-      );
-      await syncPolicies({
-        db: worker.q.db,
-        repos: policyRepos,
-        configuredWorkspace: workspace,
-        importedWorkspace: (r) => panel.loopApps?.workspaceFor(r) || "",
-        verifyImportedWritable: async (r, ws) =>
-          !!panel.loopApps && (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop",
-        token,
-        stopped: (r) => lifecycle.isStopping || stopped(r),
-      });
-      if (lifecycle.isStopping) return;
-      await sweepFeedback(worker.q.db, enabled, resolvedWorkspace, token, {
-        request: fetch,
-        stopped: (r) => lifecycle.isStopping || stopped(r),
-        verifyWritable: async (r, ws) => {
-          if (workspace(r)) return workspace(r) === ws;
-          if (!panel.loopApps || panel.loopApps.workspaceFor(r) !== ws) return false;
-          try {
-            return (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop";
-          } catch (err) {
-            if (err instanceof WrongProject) return false;
-            throw err;
-          }
-        },
-      });
-    },
+    run: () =>
+      worker.activity.run("Sincronizar políticas y comentarios de Stitch", async () => {
+        const policyRepos = panel.scopes.filter((r) => r !== ownRepo);
+        await syncPolicies({
+          db: worker.q.db,
+          repos: policyRepos,
+          configuredWorkspace: (r) => (panel.loopApps ? "" : workspace(r)),
+          importedWorkspace: (r) => panel.loopApps?.workspaceFor(r) || "",
+          verifyImportedWritable: async (r, ws) =>
+            !!panel.loopApps && (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop",
+          token,
+          stopped: (r) => lifecycle.isStopping || stopped(r),
+        });
+        if (lifecycle.isStopping) return;
+        await sweepFeedback(worker.q.db, panel.scopes, resolvedWorkspace, token, {
+          request: fetch,
+          stopped: (r) => lifecycle.isStopping || stopped(r),
+          verifyWritable: async (r, ws) => {
+            if (!panel.loopApps && workspace(r)) return workspace(r) === ws;
+            if (!panel.loopApps || panel.loopApps.workspaceFor(r) !== ws) return false;
+            try {
+              return (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop";
+            } catch (err) {
+              if (err instanceof WrongProject) return false;
+              throw err;
+            }
+          },
+        });
+      }),
   });
   if (process.env.GITHUB_TOKEN && additions.length) void onboardTask.start();
   if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length))
@@ -281,9 +357,12 @@ if (cmd === "refresh-release") {
   if (process.env.GITHUB_TOKEN && token && (enabled.length || panel.loopApps))
     void feedbackTask.start();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
-    // Loop PRs for the orchestrator use the dedicated review client, never batches.
+    // Discover PRs for every import, regardless of integration capabilities.
+    panel.metrics.activity = worker.activity;
     void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
-    void lifecycle.track(releases.loadHistory(releaseRepos));
+    void lifecycle.track(
+      worker.activity.run("Cargar historial de releases", () => releases.loadHistory(releaseRepos)),
+    );
   }
   const server = Bun.serve({
     maxRequestBodySize: 4096,
@@ -310,14 +389,15 @@ if (cmd === "refresh-release") {
       let delay = 120_000;
       try {
         if (!configured) {
+          worker.activity.record("Ciclo omitido · Faltan credenciales o proyectos");
           console.log("Paused: credentials or enabled repositories missing");
         } else if (worker.controls.stopped("*")) {
+          worker.activity.record("Ciclo omitido · Pausa global");
           console.log("Worker tick skipped: global pause active");
         } else {
-          void lifecycle.track(
-            panel.advanceLoopPRs().catch(() => console.warn("Loop PR review unavailable")),
+          await worker.activity.run("Comprobar releases y despliegues", () =>
+            releases.tick(releaseRepos),
           );
-          await releases.tick(releaseRepos);
           if (lifecycle.isStopping) return delay;
           const current = releases.listActive();
           const releasePending = current.some(
@@ -326,24 +406,31 @@ if (cmd === "refresh-release") {
               releaseRepos.includes(x.repo) &&
               !stopped(x.repo),
           );
-          const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
-          await worker.tick(
-            batches.filter(
-              (r) =>
-                !publishingRepos.has(r) &&
-                (!dependencies.busy(r) || worker.findActive().some((b) => b.repo === r)),
-            ),
-            batches,
-          );
+          await worker.activity.run("Procesar lotes de integración", () => worker.tick(batches));
           if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
           const budget = worker.budget(batches);
+          if (panel.loopApps) {
+            const usage = projectUsage(worker.q.db);
+            budget.activeRepos = usage.active.map((p) => p.repo);
+            console.log("Planner projects", JSON.stringify(usage));
+          }
           delay = worker.delayMs(batches, releasePending, budget);
+          worker.activity.record(
+            "Ciclo terminado · " +
+              budget.activeRepos.length +
+              "/" +
+              budget.parallelBatches +
+              " lotes activos · Próximo ciclo previsto en " +
+              (mainTask.isWakeRequested() ? 0 : delay / 1000) +
+              " s",
+          );
           console.log(
             "Worker tick complete",
             JSON.stringify({ ...budget, nextDelayMs: mainTask.isWakeRequested() ? 0 : delay }),
           );
         }
       } catch (e) {
+        worker.activity.record("Error en el ciclo del worker");
         console.error(e instanceof Error ? e.message : "worker error");
       }
       return delay;
@@ -351,6 +438,22 @@ if (cmd === "refresh-release") {
   });
   panel.wake = () => mainTask.wake();
   worker.onWake = () => panel.wake();
+  if (panel.loopApps) {
+    // SSH completions happen on a different SQLite connection. Coalesce
+    // notifications without running a new inventory poll on an idle system.
+    const completions = worker.q.db.query<{ n: number }, []>(
+      "SELECT coalesce(sum(completed),0) n FROM project_registry",
+    );
+    let last = completions.get()!.n;
+    const refill = setInterval(() => {
+      const n = completions.get()!.n;
+      if (last === n || lifecycle.isStopping) return;
+      last = n;
+      panel.loops?.wake();
+      panel.wake();
+    }, 2000);
+    lifecycle.onShutdown(() => clearInterval(refill));
+  }
   lifecycle.onShutdown(() => server.stop(false));
   if (panel.loops) lifecycle.onShutdown(() => panel.loops!.stop());
   lifecycle.onShutdown(() => panel.metrics.stop());

@@ -93,6 +93,7 @@ export async function canAdoptCI(api: API, target: Dependency, live: string, add
   return !!(await unstarted(api, repo, head, run, managedJobs));
 }
 
+import { hasTable } from "./schema";
 export function loopFallback(
   db: Database,
   repo: string,
@@ -110,6 +111,16 @@ export function loopFallback(
     )
     .get(repo, pr, branch, head, base);
   return {
+    observe: (running: boolean) => {
+      if (!hasTable(db, "project_registry")) return;
+      if (running)
+        db.run("UPDATE project_registry SET ci_at=?,ci_pr=? WHERE repo=?", [Date.now(), pr, repo]);
+      else
+        db.run("UPDATE project_registry SET ci_at=NULL,ci_pr=NULL WHERE repo=? AND ci_pr=?", [
+          repo,
+          pr,
+        ]);
+    },
     confirm: (check: LoopCheck) => requestChecks(db, { repo, pr, branch, head, base }, check),
     previous: row ? (JSON.parse(row.pc) as PCRequest) : undefined,
     save: (pc?: PCRequest) => {

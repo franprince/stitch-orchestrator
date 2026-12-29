@@ -1,4 +1,4 @@
-import { autonomousHold, groupableRecovery, reservations } from "./auto-recovery";
+import { autonomousHold, groupableRecovery, projectOwner, reservations } from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
@@ -171,6 +171,22 @@ const githubOnly =
 
 const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
 
+// A queued replacement normally has project priority. Only a confirmed
+// admission wait lets the planner consider unrelated PRs in this cycle.
+export function displayReservation(reserved: Map<number, Batch>, worker: Worker) {
+  const owner = projectOwner(reserved);
+  if (owner?.state === "recovering" && owner.items.length === 1) {
+    const next = owner.recovery?.find((r) => r.pr === owner.items[0].pr && r.status === "queued");
+    if (next?.sha) {
+      const target = { repo: owner.repo, num: next.pr, sha: next.sha };
+      const note = worker.planningNote(target);
+      if (note?.waitingForLoop && worker.requests.get(target)?.error !== null)
+        return { loopWait: { pr: next.pr, reason: note.reason } };
+    }
+  }
+  return { owner };
+}
+
 // Classify a snapshot without making GitHub calls or changing dispatch decisions.
 export function processingFor({
   history,
@@ -210,7 +226,7 @@ export function processingFor({
         {
           stop,
           active,
-          retry: retry ?? held.values().next().value,
+          retry: retry ?? displayReservation(held, worker).owner,
           pc,
           pcReason,
           limit: reviewLimit(repo, quota),
@@ -429,7 +445,10 @@ export function processingFor({
           (pcReason ?? "Se verificará de nuevo el alcance antes de actualizar el PR."),
       );
     if (pcReason) return eligible(pcReason);
-    const note = worker.planningNote(row);
+    const recorded = worker.planningNote(row);
+    const note =
+      recorded?.waitingForLoop && worker.requests.get(row)?.error === null ? undefined : recorded;
+    if (note?.waitingForLoop) return waitingForLoop(note.reason);
     if (note?.status === "blocked") return note;
     if (active)
       return eligible("Espera a que termine el lote " + active.id.slice(0, 7) + " del proyecto.");

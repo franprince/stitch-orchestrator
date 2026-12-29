@@ -111,7 +111,9 @@ class ThermalTests(unittest.TestCase):
         with patch.dict(os.environ, launch.call_args.kwargs["env"]):
             guard.tick(6, (75, 1, 16))
             send.assert_not_called()
-            self.assertEqual(thermal.capacity(), (2, 6144))
+            self.assertEqual(guard.state, "running")
+            with self.assertRaises(RuntimeError):
+                thermal.capacity()
             for now, reading in [(8, (76, 1, 16)), (10, COOL), (12, COOL),
                                  (14, (80, 1, 16)), (16, COOL), (18, COOL)]:
                 guard.tick(now, reading)
@@ -119,6 +121,24 @@ class ThermalTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     thermal.capacity()
             guard.tick(20, COOL)
+            self.assertEqual(guard.state, "running")
+            for now in range(22, 76, 2):
+                guard.tick(now, COOL)
+                with self.assertRaises(RuntimeError):
+                    thermal.capacity()
+            guard.tick(76, COOL)
+            self.assertEqual(thermal.capacity(), (2, 6144))
+            # A gap in telemetry invalidates admission even if the agent
+            # remains responsive. An unavailable sensor also resets it.
+            guard.tick(80, COOL)
+            with self.assertRaises(RuntimeError):
+                thermal.capacity()
+            guard.tick(82, None)
+            for now in range(84, 144, 2):
+                guard.tick(now, COOL)
+                with self.assertRaises(RuntimeError):
+                    thermal.capacity()
+            guard.tick(144, COOL)
             self.assertEqual(thermal.capacity(), (2, 6144))
             launch.assert_called_once()
 

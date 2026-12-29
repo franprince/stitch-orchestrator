@@ -58,3 +58,24 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Reproduced the stale first parent on compatible approved branches. No stale tree can be published, even when just one source is stale.
 - [x] Exercised divergent ancestry, update gating, interruption, missing responses and fresh selection. Checked guides, Biome, TypeScript, 1,391 Bun tests and 105 PC tests locally. Production verification is separate.
+
+## Completed PC review results in the Bookmark Save queue
+
+- [x] Reproduce a saturated queue missing completed Codex decisions, then exercise head mismatches, incomplete and failed claims, two cycles of rotation and no automatic approval from ordering alone.
+- [x] Keep the existing admission and CI checks intact. Update operator and PC documentation and panel help.
+
+- [x] Verify exclusive group progress across polls, queued repairs and resumed selection.
+
+- [x] Replay inherited tasks, restart, and PC offer admission after the last task completes.
+
+- [x] Verify the scheduler hands fresh compatible offers to selection before unrelated work, still admits up to four members and lets repairs proceed when no group can form.
+
+- [x] Exercise an approved individual followed by another repair, missing and unrelated approvals, workspace isolation, expiry and feedback admission through a restart.
+
+## Shared project turns
+
+- [x] Use the registry to select CI candidates and preserve verified workflow and runner restrictions. Resolve active groups by workspace.
+
+## Group selection after an interruption
+
+- [x] Reproduce a lost collection window and an unrelated repair taking a ready turn. Check recovery across a restart, changed inputs, stale waits, eligible individual checks and compatible alternatives.
