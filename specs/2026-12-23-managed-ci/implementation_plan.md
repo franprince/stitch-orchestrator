@@ -34,3 +34,7 @@ Fingerprint new error-level import restrictions at the beginning of a test file.
 ## Keep independent reviews moving during CI
 
 Lower repeat scheduling priority for unselected review receipts checked within the previous three minutes. Continue to verify the exact session and revision on every result. Preserve a selected individual only while the task responds to a confirmed recent completion message for that head. Confirm with saturated rotation, stale input and restart tests.
+
+## Per-project runner override
+
+Extend the existing project policy and editor. Reconcile the saved preference through the billing timer and the pinned private workflow. Distinguish a manual marker from an expiring billing refusal. Validate active membership and current selection before writing. Test switching, expiry, stale forms, pauses, unsupported projects and unrecognized variables. Verify the merged images and update the timer script without disturbing active VMs.
