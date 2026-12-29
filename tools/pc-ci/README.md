@@ -8,7 +8,11 @@ En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir 
 
 ## Ruta directa de Bookmark Save
 
+En Bookmark Save, Actions puede mostrar la ejecución como `pending` aunque el job `Stitch verify` esté en `queued`. Para la primera ejecución directa, el worker y la PC comprueban que sea el único job, que no tenga runner asignado y que coincidan la etiqueta, el PR, la base y el commit. Esto permite gestionar la espera. La integración sigue requiriendo pruebas exitosas.
+
 El timer de usuario `stitch-billing.timer` consulta al worker y a GitHub cada minuto. Ante un rechazo de facturación verificado en el último PR de Stitch del proyecto privado, registra el run y su vencimiento en la variable de Actions `STITCH_PC_BILLING`. La hora se calcula desde el inicio del intento alojado. El timer borra la variable al vencer el plazo de una hora, al pausar el proyecto o al elegir **Solo GitHub**. Requiere la PC conectada, acceso SSH al worker y permisos locales de escritura de variables del repositorio. Un reinicio conserva la hora original.
+
+Si Stitch actualiza con `develop` el PR de Bookmark Save que tiene el turno individual, reserva ese turno hasta 15 minutos desde el pedido confirmado para revisar el nuevo commit. Si vence el plazo o cambia otra vez el commit, sigue con la cola. La aprobación y el CI del commit anterior no se trasladan. Los lotes independientes que deban separarse se agregan al final de la cola individual.
 
 El worker selecciona primero los PRs aprobados de Bookmark Save y pide un único job para la rama temporal `stitch/integration-…` de cada conjunto. Conserva la selección en `bookmark_groups` y los comprobantes de publicación en `loop_effects`. La PC exige la solicitud del worker para el PR de integración. Una etiqueta en cola en un PR original no autoriza otra VM. Una espera individual por facturación puede quedar pendiente mientras se verifica un lote independiente. El agente sigue ejecutando una VM por vez.
 

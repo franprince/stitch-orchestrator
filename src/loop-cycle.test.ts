@@ -4900,3 +4900,32 @@ test("a confirmed timeout renews only Loop admission against current develop", a
     expect(b.state).toBe("waiting");
   }
 });
+
+test("Bookmark Save visits a synchronized head before unseen completed tasks after restart", async () => {
+  const s = parallelFixture(7);
+  const project = "bookmark-save";
+  const effects = new LoopEffects(s.db);
+  await effects.once(project, "loop-update-branch", "w/pr/14", "update", async () =>
+    "c".repeat(40),
+  );
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    batches: [],
+    env: {
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+    },
+  });
+  const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
+  await cycle.advance({
+    repo: project,
+    rows,
+    board: s.board,
+    tasks: s.board.tasks,
+    history: [],
+    claimReview: () => true,
+    current: () => true,
+  });
+  expect(s.inspected[0]).toBe(14);
+  expect(s.pr.merged).toBeFalse();
+});
