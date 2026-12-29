@@ -6,7 +6,7 @@ import { githubFeedback } from "./github-review";
 import { loopCI } from "./loop-ci";
 import { fingerprint, type LoopEffects, reviewSlots } from "./loop-effects";
 import { loopFallback, trustedCI } from "./managed-ci";
-import { mergeTree } from "./original-pr";
+import { createVerifiedCommit, mergeTree } from "./original-pr";
 import { fullName } from "./queue";
 import { batchExclusion, inspectionOnly, largeChange } from "./review-model";
 import { oid } from "./review-patch";
@@ -94,26 +94,32 @@ async function tree(api: API, sha: string) {
 // develop. Reject any additional change, mode switch or overlapping path.
 async function combinedTree(api: API, offers: Approved[]) {
   const base = offers[0].base;
-  const commit = await api("git/commits/" + base);
-  if (commit.sha !== base || !oid.test(commit.tree?.sha)) throw Error("Missing base");
-  const original = await tree(api, commit.tree.sha);
-  const changes = new Map<string, Blob>();
-  for (const { item, check } of offers) {
+  const baseTree = async () => {
+    const commit = await api("git/commits/" + base);
+    if (commit.sha !== base || !oid.test(commit.tree?.sha)) throw Error("Missing base");
+    return { sha: commit.tree.sha as string, files: await tree(api, commit.tree.sha) };
+  };
+  const offerTree = async ({ check }: Approved) => {
     const pull = await check();
     if (!pull) return;
     const merged = await mergeTree(api, pull, base);
     if (!oid.test(merged)) return;
-    const incoming = await tree(api, merged);
-    const paths = new Set(item.paths);
-    for (const path of new Set([...original.keys(), ...incoming.keys()])) {
-      const old = original.get(path),
-        next = incoming.get(path);
-      if (old?.sha === next?.sha && old?.mode === next?.mode && old?.type === next?.type) continue;
+    return tree(api, merged);
+  };
+  const [origin, ...incomingTrees] = await Promise.all([baseTree(), ...offers.map(offerTree)]);
+  const original = origin.files;
+  const changes = new Map<string, Blob>();
+  for (let i = 0; i < offers.length; i++) {
+    const incoming = incomingTrees[i];
+    if (!incoming) return;
+    const paths = new Set(offers[i].item.paths);
+    for (const [path, next] of incoming) {
+      const old = original.get(path);
+      if (old?.sha === next.sha && old?.mode === next.mode && old?.type === next.type) continue;
       if (
         !paths.delete(path) ||
         !reviewable(path) ||
         changes.has(path) ||
-        !next ||
         next.mode !== "100644" ||
         next.type !== "blob" ||
         (old && (old.mode !== "100644" || old.type !== "blob"))
@@ -121,11 +127,14 @@ async function combinedTree(api: API, offers: Approved[]) {
         return;
       changes.set(path, { path, sha: next.sha, mode: "100644", type: "blob" });
     }
+    for (const path of original.keys()) {
+      if (!incoming.has(path)) return;
+    }
     if (paths.size) return;
   }
   if (!changes.size) return;
   const result = await api("git/trees", "POST", {
-    base_tree: commit.tree.sha,
+    base_tree: origin.sha,
     tree: [...changes.values()],
   });
   if (!oid.test(result.sha)) throw Error("Invalid combined tree");
@@ -312,15 +321,9 @@ export class BookmarkGroup {
       if (!(await current())) return;
       const message = "Integrate Stitch " + g.members.map((m) => "#" + m.pr).join(", ");
       const parents = [g.base, ...g.members.map((m) => m.sha)];
-      const commit = await api("git/commits", "POST", { message, tree, parents });
-      if (
-        !oid.test(commit.sha) ||
-        commit.tree?.sha !== tree ||
-        commit.parents?.length !== parents.length ||
-        parents.some((sha, i) => sha !== commit.parents[i].sha)
-      )
-        throw Error("Unexpected parents");
-      g.head = commit.sha;
+      const sha = await createVerifiedCommit(api, message, tree, parents);
+      if (!sha) throw Error("Unexpected parents");
+      g.head = sha;
       this.save();
     }
     const head = g.head!;
@@ -372,21 +375,20 @@ export class BookmarkGroup {
       p.base?.ref === "develop" &&
       p.base.repo?.full_name === fullName(repo) &&
       p.user?.login === GITHUB_OWNER;
+    const readyBookmarkPR = (p: any, requireClean = false) =>
+      writablePR(p, repo, pr, head) &&
+      p.head?.repo?.private === true &&
+      p.base?.repo?.private === true &&
+      !p.requested_reviewers?.length &&
+      !p.requested_teams?.length &&
+      (!requireClean || (p.mergeable_state === "clean" && p.mergeable === true));
     const p = await client(path);
     if (!owned(p)) return;
     if (p.state === "closed") {
       this.done(!p.merged);
       return;
     }
-    if (
-      !writablePR(p, repo, pr, head) ||
-      p.head.repo.private !== true ||
-      p.base.repo.private !== true ||
-      p.requested_reviewers?.length ||
-      p.requested_teams?.length ||
-      !this.current()
-    )
-      return;
+    if (!readyBookmarkPR(p) || !this.current()) return;
     const fallback = {
       ...loopFallback(this.db, repo, pr, branch, head, g.base),
       onPCWait: () => {
@@ -406,8 +408,7 @@ export class BookmarkGroup {
       this.done(ci === "failed" || expired);
       return;
     }
-    if (ci !== "passed" || !complete || p.mergeable_state !== "clean" || p.mergeable !== true)
-      return;
+    if (ci !== "passed" || !complete || !readyBookmarkPR(p, true)) return;
     const feedback = await githubFeedback(client, { pr, head_sha: head });
     if (
       feedback.requested ||
@@ -418,11 +419,7 @@ export class BookmarkGroup {
     const latest = await client(path);
     if (
       !owned(latest) ||
-      !writablePR(latest, repo, pr, head) ||
-      latest.requested_reviewers?.length ||
-      latest.requested_teams?.length ||
-      latest.mergeable_state !== "clean" ||
-      latest.mergeable !== true ||
+      !readyBookmarkPR(latest, true) ||
       latest.base.sha !== g.base ||
       !(await current())
     )
