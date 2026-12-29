@@ -19,3 +19,7 @@ Local verification passed with 1,221 Bun tests and 66 PC tests. The live rollout
 - [x] Verify service installation and preserve the local authentication guard.
 
 The service was installed between jobs. Live job assignment and automatic integration are checked separately in the rollout report.
+
+- [x] Exercise throttling, hard stops, admission and recovery with scripted readings and a real process group.
+
+Local verification passed with 1,332 Bun tests, 85 PC CI tests, Biome and TypeScript. Production recovery is verified separately against GitHub and the running service.
