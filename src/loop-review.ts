@@ -545,6 +545,7 @@ export class LoopReview {
     const input = JSON.stringify(assessment);
     if (!current()) return hold("Cambió la tarea o el PR.");
     let vote: Verdict | undefined;
+    let storedWait: string | undefined;
     let codex = false;
     let routineProof: { patch: string; opinion?: string } | undefined;
     if (routine) {
@@ -600,13 +601,24 @@ export class LoopReview {
         },
         signal,
       });
-      if (!result.vote)
-        return { ...hold(result.note), pending: result.pending, queued: result.queued };
+      if (!result.vote) {
+        if (!result.verifiedWait || !priorRegression || !group)
+          return { ...hold(result.note), pending: result.pending, queued: result.queued };
+        // The earlier wait is still a hold. Independently check delivery
+        // of the original requirement and the current proposal below.
+        const original = this.effects.receipt(
+          repo,
+          "fix",
+          subject,
+          fingerprint(num, priorRegression.head),
+        );
+        if (original?.state !== "sent" || original.created >= t.updated) return hold(result.note);
+        storedWait = result.note;
+      }
       vote = result.vote;
       routineProof = result.proof;
       codex = !!result.codex;
     } else vote = await this.opinion(repo, subject, input, item.paths, current, signal);
-    if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");
     const check = async () => {
@@ -642,17 +654,11 @@ export class LoopReview {
       };
     };
     const key = board.workspace + "/pr/" + num;
-    const disapproved = !!(
-      vote.verdict !== "approve" ||
-      blocked ||
-      repairOnly ||
-      (priorRegression && !regression?.checks.length)
-    );
-    if (revisit && disapproved) return hold("Corrección solicitada. Esperando otro commit.");
     // A wait is not a finding. An independently recorded defect can still
     // need its existing one-shot reminder on the new, verified revision.
     if (
-      vote.verdict === "wait" &&
+      (vote?.verdict === "wait" || storedWait !== undefined) &&
+      !revisit &&
       priorRegression &&
       !priorRegression.reminded &&
       priorRegression.head !== sha &&
@@ -680,6 +686,14 @@ export class LoopReview {
         { ...priorRegression, reminded: true },
         { path: priorRegression.path },
       );
+    if (!vote) return storedWait === undefined ? noVote() : hold(storedWait);
+    const disapproved = !!(
+      vote.verdict !== "approve" ||
+      blocked ||
+      repairOnly ||
+      (priorRegression && !regression?.checks.length)
+    );
+    if (revisit && disapproved) return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
     if (
       admissionOnly?.checkSiblingRepair &&
