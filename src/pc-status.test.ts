@@ -180,6 +180,70 @@ test("pcQueueStatus filters active loop_pc rows by authorized repos and preserve
   expect(seen.size).toBe(0);
 });
 
+test("pcQueueStatus resets wait age when run or attempt changes for the same PR and revisions between polls", () => {
+  const { db } = new Queue();
+  const seen = new Map<string, number>();
+  const now = 1_700_000_000_000;
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+
+  db.run(
+    "CREATE TABLE loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
+  );
+  db.run("INSERT INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
+    "bookmark-save",
+    10,
+    "stitch/a",
+    head,
+    base,
+    JSON.stringify({ run: 100, attempt: 1, checkIds: [1] }),
+    now - 60_000,
+  ]);
+
+  const initial = pcQueueStatus(db, seen, ["bookmark-save"], now);
+  expect(initial.count).toBe(1);
+  expect(initial.oldestSince).toBe(now - 60_000);
+  expect(initial.items[0]?.since).toBe(now - 60_000);
+
+  // Same run and attempt with refreshed updated preserves initial wait age
+  const sameAttemptPoll = now + 4 * 60_000;
+  db.run("UPDATE loop_pc SET updated=? WHERE repo=? AND pr=?", [
+    sameAttemptPoll - 5_000,
+    "bookmark-save",
+    10,
+  ]);
+  const refreshed = pcQueueStatus(db, seen, ["bookmark-save"], sameAttemptPoll);
+  expect(refreshed.oldestSince).toBe(now - 60_000);
+
+  // Retry (new attempt) for the same PR, head, and base between polls resets wait age
+  const retryPoll = now + 6 * 60_000;
+  db.run("UPDATE loop_pc SET pc=?, updated=? WHERE repo=? AND pr=?", [
+    JSON.stringify({ run: 100, attempt: 2, checkIds: [2] }),
+    retryPoll - 5_000,
+    "bookmark-save",
+    10,
+  ]);
+  const afterRetry = pcQueueStatus(db, seen, ["bookmark-save"], retryPoll);
+  expect(afterRetry.count).toBe(1);
+  expect(afterRetry.oldestSince).toBe(retryPoll - 5_000);
+  expect(afterRetry.items[0]?.since).toBe(retryPoll - 5_000);
+  expect(seen.size).toBe(1);
+
+  // New workflow run for the same PR, head, and base between polls also resets wait age
+  const newRunPoll = now + 12 * 60_000;
+  db.run("UPDATE loop_pc SET pc=?, updated=? WHERE repo=? AND pr=?", [
+    JSON.stringify({ run: 101, attempt: 1, checkIds: [3] }),
+    newRunPoll - 10_000,
+    "bookmark-save",
+    10,
+  ]);
+  const afterNewRun = pcQueueStatus(db, seen, ["bookmark-save"], newRunPoll);
+  expect(afterNewRun.count).toBe(1);
+  expect(afterNewRun.oldestSince).toBe(newRunPoll - 10_000);
+  expect(afterNewRun.items[0]?.since).toBe(newRunPoll - 10_000);
+  expect(seen.size).toBe(1);
+});
+
 test("bookmarkGroupStatus reads active, waiting, and separate states only for the requested workspace", () => {
   const { db } = new Queue();
   expect(bookmarkGroupStatus(db, "ws-1")).toBeNull();

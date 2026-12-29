@@ -136,14 +136,21 @@ export function pcQueueStatus(
   const liveKeys = new Set<string>();
   const items: PCQueueItem[] = [];
   for (const row of rows) {
-    let parsed: { inactive?: boolean; direct?: boolean } | null = null;
+    let parsed: { run?: unknown; attempt?: unknown; inactive?: boolean; direct?: boolean } | null =
+      null;
     try {
       parsed = JSON.parse(row.pc);
     } catch {
       continue;
     }
     if (!parsed || parsed.inactive) continue;
-    const key = `${row.repo}:${row.pr}:${row.head}:${row.base}`;
+    const run =
+      typeof parsed.run === "number" && Number.isSafeInteger(parsed.run) ? parsed.run : "";
+    const attempt =
+      typeof parsed.attempt === "number" && Number.isSafeInteger(parsed.attempt)
+        ? parsed.attempt
+        : "";
+    const key = `${row.repo}:${row.pr}:${row.head}:${row.base}:${run}:${attempt}`;
     liveKeys.add(key);
     const prev = firstSeen.get(key);
     const observed = Math.min(row.updated, now);
