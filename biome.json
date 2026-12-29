@@ -129,6 +129,7 @@
           "selectedRepo",
           "showDetail",
           "span",
+          "syncUrl",
           "time",
           "postForm"
         ]

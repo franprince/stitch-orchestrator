@@ -1979,7 +1979,7 @@ dialog .review-action {
     radial-gradient(ellipse at 90% 100%, #533477, transparent 70%),
     linear-gradient(105deg, #222039, #252042);
   border: 1px solid #41375b;
-  padding: 24px;
+  padding: 24px calc(7% + 105px) 24px 24px;
   position: relative;
   isolation: isolate;
   overflow: hidden;
@@ -3291,18 +3291,19 @@ dialog .pink {
     font-size: 31px;
   }
   .release-grid {
-    grid-template-columns: 1fr 1.7fr;
+    grid-template-columns: 1fr;
   }
   #projects {
     grid-template-columns: 1fr;
   }
   .schedule {
-    padding: 24px;
+    padding: 24px calc(7% + 98px) 24px 24px;
     width: auto;
   }
   .pixel-rocket {
-    width: 38%;
-    top: 56%;
+    width: 82px;
+    top: 50%;
+    right: 7%;
   }
 }
 @media (max-width: 860px) {
@@ -3510,7 +3511,7 @@ dialog .pink {
   }
   .schedule {
     margin-bottom: 12px;
-    padding: 14px 20px;
+    padding: 14px calc(12% + 94px) 14px 20px;
   }
   .schedule strong {
     font-size: 23px;
@@ -4624,6 +4625,9 @@ dialog .selector-consent:has(input:disabled) {
   text-align: right;
 }
 .project-section .reviewer-row + .settings-note {
+  margin-top: 16px;
+}
+.project-section .settings-note + .project-field {
   margin-top: 16px;
 }
 .project-section p + h3.settings-heading {

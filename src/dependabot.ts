@@ -39,6 +39,7 @@ type StoredPC = {
   attempt?: unknown;
   checkIds?: unknown;
   custom?: PCRequest["custom"];
+  direct?: unknown;
   inactive?: unknown;
   invalid?: unknown;
   reason?: unknown;
@@ -65,7 +66,8 @@ function parseMeta(raw: string | null | undefined): {
       parsed.run !== undefined ||
       parsed.attempt !== undefined ||
       parsed.checkIds !== undefined ||
-      parsed.custom !== undefined;
+      parsed.custom !== undefined ||
+      parsed.direct !== undefined;
     const validPC =
       typeof parsed.run === "number" &&
       Number.isSafeInteger(parsed.run) &&
@@ -80,6 +82,7 @@ function parseMeta(raw: string | null | undefined): {
           parsed.custom.every(
             (flow) => Boolean(flow) && typeof flow === "object" && !Array.isArray(flow),
           ))) &&
+      (parsed.direct === undefined || parsed.direct === true) &&
       (parsed.inactive === undefined || typeof parsed.inactive === "boolean");
     if (validPC) {
       const pc: PCRequest & { inactive?: true } = {
@@ -87,6 +90,7 @@ function parseMeta(raw: string | null | undefined): {
         attempt: parsed.attempt as number,
         checkIds: parsed.checkIds as number[],
         ...(parsed.custom ? { custom: parsed.custom } : {}),
+        ...(parsed.direct === true ? { direct: true as const } : {}),
         ...(parsed.inactive === true ? { inactive: true as const } : {}),
       };
       if (hasReasonField && !reason) return { pc, invalid: true };

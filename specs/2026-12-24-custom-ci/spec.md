@@ -19,3 +19,25 @@ Require real hosted evidence first. When a managed project only has PR checks, r
 ## Queue storage
 
 Only a successful initialization of all core worker tables may mark schema version 1. A read-only PC poll returns eligible requests oldest first. Any newer batch for a shared source PR in the same repository supersedes the request, regardless of its state.
+
+## PC temperature during CI
+
+Fran requested continuous monitoring, merge and rollout on the runner PC.
+The startup check alone cannot protect a running VM. On this Intel host, the optional
+systemd override must sample the hottest coretemp package every two seconds, including
+during blocking operations. At 80 °C or on unreadable telemetry, pause the dispatcher
+and its VM together. Leave unrelated services running. Apply the adaptive recovery policy below. Require
+fresh samples after a monitoring gap. Log transitions, preserve the same job and leave
+GitHub timeouts, billing evidence, approvals and external results unchanged.
+
+## Adaptive capacity
+
+Fran requested sizing according to available resources and autonomous verification of
+Bookmark Save #167. On monitored hosts keep the dispatcher responsive without requiring
+space for a new guest to resume an existing one. Keep the 80 °C stop, sensor failure
+handling and process isolation. With a sustained service quota of at most one CPU allow
+recovery after three readings below 76 °C across four seconds. Otherwise require one
+minute below 70 °C. Require 1 GiB available to resume. Re-evaluate host load, available
+RAM and service limits for each new VM. Bound guests to 1–4 vCPUs and 2–6 GiB in
+512 MiB steps, reserving at least half of available host memory. Defer without
+registering a runner on insufficient capacity. Never bypass a required check.
