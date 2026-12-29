@@ -51,3 +51,7 @@ Allow ordinary work to rotate when repeat visits to unselected approvals and inc
 ## Per-project runner override
 
 Keep Automatic as the default and preserve GitHub-only behavior. Allow persistent PC selection per project with a verified direct route. Bookmark Save's internal Stitch PRs and integration groups have that route. No selection can authorize a runner, bypass approval, change another project or affect release checks.
+
+## Rebuild selections with stale test merges
+
+A potential merge from a previous develop cannot be used for a combined check. For selected, approved and completed sources only, allow the existing pinned branch synchronization when the old test merge has the exact second parent and a verified earlier develop as its first parent. Respect the individual CI turn, current controls, branch and workflow checks. Never combine a stale tree or authorize integration from the previous review. Require fresh review and CI.

@@ -8,6 +8,8 @@ En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir 
 
 ## Ruta directa de Bookmark Save
 
+Si los resultados de combinación de GitHub quedaron desactualizados, el worker puede pedir a GitHub que incorpore `develop` en las ramas seleccionadas, sin forzar y con el commit esperado. Solo lo hace después de validar las bases y los requisitos de la actualización individual. Cada commit nuevo vuelve a revisión. La PC debe verificar el lote nuevo antes de integrar.
+
 Si Stitch vuelve a poner en curso la tarea al recibir una confirmación de CI, el worker conserva su turno individual hasta 15 minutos desde el envío confirmado. La reserva caduca si cambia el commit y no extiende la vigencia del resultado de la PC. La tarea debe completarse y superar las verificaciones actuales antes de integrar.
 
 Cuando el worker identifica una regla de ESLint que un recordatorio anterior omitió, vuelve a pedir una revisión con esa evidencia. La regla solo permite revisar el cambio. El agente sigue verificando el PR, el commit, la base y la ejecución completa del job.

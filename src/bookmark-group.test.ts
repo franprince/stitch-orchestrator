@@ -34,6 +34,7 @@ function fixture() {
     review: false,
     ready: true,
     badCommit: false,
+    stale: new Set<number>(),
     onPull: undefined as ((n: number, pull: any) => void) | undefined,
   };
   let pullReads = 0;
@@ -63,7 +64,10 @@ function fixture() {
       if (path === "git/commits/" + sha(n + 10))
         return {
           sha: sha(n + 10),
-          parents: [{ sha: config.changed ? head : base }, { sha: sha(n) }],
+          parents: [
+            { sha: config.stale.has(n) ? sha(22) : config.changed ? head : base },
+            { sha: sha(n) },
+          ],
           tree: { sha: sha(n + 20) },
         };
       if (path === "git/trees/" + sha(n + 20) + "?recursive=1") {
@@ -759,4 +763,53 @@ test("an unrelated failed combination cannot push an existing individual PR behi
   s.heads.delete(10);
   await s.tick(0);
   expect(s.boot().solo(8, sha(8))).toBeTrue();
+});
+
+test("an outdated GitHub test merge refreshes only selected stale sources and cannot create an integration", async () => {
+  for (const mode of ["one", "both", "failed", "paused", "wrong-parent", "individual", "invalid"]) {
+    const s = fixture();
+    const updates: number[] = [];
+    for (const o of s.offers) {
+      if (mode !== "one" || o.item.pr === 9) s.config.stale.add(o.item.pr);
+      o.refresh = async (previous) => {
+        expect(previous).toBe(sha(22));
+        updates.push(o.item.pr);
+        if (mode === "paused") s.config.live = false;
+        return mode !== "failed";
+      };
+    }
+    if (mode === "invalid") s.offers[1].check = async () => undefined;
+    if (mode === "wrong-parent")
+      s.offers[1].check = async () => ({
+        mergeable: true,
+        head: { sha: sha(81) },
+        merge_commit_sha: sha(19),
+      });
+    if (mode === "individual") {
+      s.heads.set(11, sha(11));
+      const first = s.boot();
+      first.individual(11, sha(11));
+      await first.advance(s.heads);
+    }
+    await s.tick();
+    expect(updates, mode).toEqual(
+      mode === "one"
+        ? [9]
+        : mode === "both"
+          ? [8, 9]
+          : ["paused", "failed"].includes(mode)
+            ? [8]
+            : [],
+    );
+    expect(s.calls).toEqual([]);
+    if (mode === "individual") expect(s.boot().solo(11, sha(11))).toBeTrue();
+    if (mode === "both") {
+      s.heads.set(8, sha(41));
+      s.heads.set(9, sha(42));
+      await s.tick(0);
+      expect(s.calls).toEqual([]);
+      expect(s.boot().solo(8, sha(8))).toBeFalse();
+      expect(s.boot().solo(8, sha(41))).toBeFalse();
+    }
+  }
 });
