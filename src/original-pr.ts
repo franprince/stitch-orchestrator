@@ -48,7 +48,7 @@ export function repairSnapshot(item: Item, p: any) {
 
 // Compare the actual trees, including modes and deletions. Comparing the
 // source tip to the routine's commit would misclassify changes in develop.
-async function testMerge(api: API, p: any) {
+export async function testMerge(api: API, p: any) {
   if (p.mergeable === false && p.mergeable_state === "dirty") return "conflict";
   if (p.mergeable !== true || !oid.test(p.merge_commit_sha)) return "waiting";
   const m = await api("git/commits/" + p.merge_commit_sha);
@@ -77,6 +77,23 @@ async function ancestor(api: API, older: string, newer: string) {
     history.base_commit?.sha === older &&
     history.merge_base_commit?.sha === older
   );
+}
+
+export async function createVerifiedCommit(
+  api: API,
+  message: string,
+  tree: string,
+  parents: string[],
+) {
+  const commit = await api("git/commits", "POST", { message, tree, parents });
+  if (
+    !oid.test(commit.sha) ||
+    commit.tree?.sha !== tree ||
+    commit.parents?.length !== parents.length ||
+    parents.some((sha, index) => commit.parents[index]?.sha !== sha)
+  )
+    return;
+  return commit.sha as string;
 }
 
 export async function prepareOriginal(api: API, b: Batch, result: any) {
@@ -135,27 +152,21 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
     return "No se pudo verificar la base del PR.";
   const parents = [item.head_sha];
   if (diff.merge_base_commit.sha !== b.base_sha) parents.push(b.base_sha);
-  const commit = await api("git/commits", "POST", {
-    message:
-      (lagging
-        ? "chore: sync reviewed develop into Stitch PR #"
-        : "fix: apply reviewed Stitch adjustments for #") +
+  const head = await createVerifiedCommit(
+    api,
+    (lagging
+      ? "chore: sync reviewed develop into Stitch PR #"
+      : "fix: apply reviewed Stitch adjustments for #") +
       item.pr +
       "\n\nStitch batch " +
       b.id,
     tree,
     parents,
-  });
-  if (
-    !oid.test(commit.sha) ||
-    commit.tree?.sha !== tree ||
-    commit.parents?.length !== parents.length ||
-    parents.some((sha, index) => commit.parents[index].sha !== sha)
-  )
-    return "No se pudo confirmar el commit de corrección.";
+  );
+  if (!head) return "No se pudo confirmar el commit de corrección.";
   return {
     direct,
-    head: commit.sha as string,
+    head,
     observedBase: p.base.sha as string,
   };
 }

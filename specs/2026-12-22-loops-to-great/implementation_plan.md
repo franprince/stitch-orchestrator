@@ -109,3 +109,13 @@ Pin the handoff to the current revision using a separate durable PC receipt. Han
 ## Interactive preemption of background Loops inference
 
 Scope an automation-phase `AbortController` around `LoopCycle.advance()` and `Loops.automate()` inside `Loops.run()`, and track active Stitch inventory syncs (`syncing`) separately from `running` so `syncProjects()` wakes the next tick during automation or manual dispatch while preserving in-flight Stitch sync coalescing. Abort `automationAbort` on `requestSync()` and accepted manual mutations (`queued`, `saved`, `retried`, `cancelled`). Thread optional `AbortSignal` through `LoopCycle`, `LoopReview`, `LoopDecisions`, `LoopSelection`, `LoopRoutine`, `triggerRoutine()`, `loopOpinion()`, `createOpenAIResponse()`, `createAnthropicMessage()`, `LoopEffects.once()`, and `fireRoutine()`. Roll back uncommitted `loop_effects` (`unknown`) and `loop_decisions` (`result IS NULL`) claims only when `isAbortError(error, signal)` confirms `signal?.aborted`, leaving real 180s/30s timeouts unconfirmed and keeping `loop_model_calls` metering intact. In `fireRoutine()`, check `signal?.throwIfAborted()` only before sending `POST` so an already-sent routine trigger completes within its 30-second timeout. Verify with offline unit and integration tests covering stalled direct API calls, pre-aborted and in-flight routine triggers, manual start preemption, clean retry recovery, and full local CI gates.
+
+## Automatic progress across projects
+
+Persist the first current project before concurrent Loop visits. In LoopCycle use the existing per-source recovery guard to separate historical verdicts from live findings. Exercise both review providers, mixed budgets, missing approvals, siblings, pauses and restart. Check processing summaries against the individual PR reasons and run repository gates.
+
+Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix receipt and regression checks, and reserve capacity before sending. Limit automatic selection and starts by remaining batch space.
+
+## Shared repository turn
+
+Share repository claims across service timers and dashboard actions. Consult persisted sessions and PC checks before admission. Keep compatible PR grouping in the batch planner. Verify concurrent claims, restart, recovery and cross-project progress.

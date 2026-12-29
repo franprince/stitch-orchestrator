@@ -6,7 +6,7 @@ import { GitHubError } from "./github";
 import { GitHubLogin } from "./oauth";
 import { inspectWorkflow } from "./onboard";
 import { approvedBatch, batchBranch, pcTarget, pcWait, unstarted } from "./pc-ci";
-import { requests } from "./pc-queue";
+import { requests, runnerRouting } from "./pc-queue";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { type Batch, Worker } from "./worker";
@@ -15,6 +15,40 @@ const repo = "asaichi-coffee";
 const dest = { full_name: "franprince/asaichi-coffee", private: true };
 const base = "a".repeat(40),
   head = "b".repeat(40);
+test("runner routing requires an active registered project and explicit PC selection", () => {
+  const q = new Queue();
+  const { db } = q;
+  const { controls } = new Worker(q);
+  const name = "bookmark-save";
+  const active = { billingRouting: ["franprince/" + name], pcOnly: [] };
+  const inactive = { billingRouting: [], pcOnly: [] };
+  const scopes = [repo, name];
+  const save = (ci: string) =>
+    controls.changeProject(
+      new URLSearchParams({
+        action: "project",
+        revision: String(controls.read().revision),
+        repo: name,
+        ci,
+      }),
+      scopes,
+      [],
+      () => false,
+    );
+  expect(runnerRouting(db, scopes)).toEqual(active);
+  expect(save("pc")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual({ ...active, pcOnly: active.billingRouting });
+  expect(runnerRouting(db, [repo])).toEqual(inactive);
+  controls.change(new URLSearchParams("action=stop&scope=bookmark-save&revision=1"), scopes);
+  expect(runnerRouting(db, scopes)).toEqual(inactive);
+  controls.change(new URLSearchParams("action=start&scope=bookmark-save&revision=2"), scopes);
+  expect(runnerRouting(db, scopes)).toEqual({ ...active, pcOnly: active.billingRouting });
+  expect(save("github")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual(inactive);
+  expect(save("auto")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual(active);
+});
+
 function make(manual = false) {
   const q = new Queue();
   const b: Batch = {
@@ -661,4 +695,278 @@ test("automatic retry cannot post after Actions starts a different attempt", asy
   );
   expect(result).toBe("stale");
   expect(s.writes).toEqual([]);
+});
+
+test("retryRun checks branches/develop after post-label run and PR validations and aborts if develop advances", async () => {
+  for (const delayedPath of ["actions/runs?", "pulls/3"] as const) {
+    const s = make(true);
+    const api = s.worker.client(repo);
+    let afterLabel = false;
+    let developSha = base;
+    let postRunsCompleted = false;
+    let postPRCompleted = false;
+    let developCheckedAfterBoth = false;
+    let reserved = false;
+    let markDelayedStarted!: () => void;
+    const delayedStarted = new Promise<void>((resolve) => {
+      markDelayedStarted = resolve;
+    });
+    let releaseDelayed!: () => void;
+    const delayedGate = new Promise<void>((resolve) => {
+      releaseDelayed = resolve;
+    });
+
+    const resultPromise = retryRun(
+      s.b,
+      async (path, method, body) => {
+        if (path === "labels/stitch-ci") {
+          afterLabel = true;
+          return api(path, method, body);
+        }
+        if (afterLabel) {
+          if (path.startsWith("actions/runs?")) {
+            if (delayedPath === "actions/runs?") {
+              markDelayedStarted();
+              await delayedGate;
+            }
+            const res = await api(path, method, body);
+            postRunsCompleted = true;
+            return res;
+          }
+          if (path === "pulls/3") {
+            if (delayedPath === "pulls/3") {
+              markDelayedStarted();
+              await delayedGate;
+            }
+            const res = await api(path, method, body);
+            postPRCompleted = true;
+            return res;
+          }
+          if (path === "branches/develop") {
+            developCheckedAfterBoth = postRunsCompleted && postPRCompleted;
+            return { commit: { sha: developSha } };
+          }
+        }
+        return api(path, method, body);
+      },
+      () => true,
+      () => {
+        reserved = true;
+        return () => {};
+      },
+    );
+
+    await delayedStarted;
+    await Bun.sleep(0);
+    developSha = "d".repeat(40);
+    releaseDelayed();
+
+    const result = await resultPromise;
+    expect(result).toBe("stale");
+    expect(developCheckedAfterBoth).toBe(true);
+    expect(reserved).toBe(false);
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("retryRun checks the PR after post-label run validation and aborts if the PR head changes during the wait", async () => {
+  const s = make(true);
+  const api = s.worker.client(repo);
+  let afterLabel = false;
+  let prHeadSha = head;
+  let postRunsCompleted = false;
+  let prCheckedAfterRuns = false;
+  let reserved = false;
+  let markRunsStarted!: () => void;
+  const runsStarted = new Promise<void>((resolve) => {
+    markRunsStarted = resolve;
+  });
+  let releaseRuns!: () => void;
+  const runsGate = new Promise<void>((resolve) => {
+    releaseRuns = resolve;
+  });
+
+  const resultPromise = retryRun(
+    s.b,
+    async (path, method, body) => {
+      if (path === "labels/stitch-ci") {
+        afterLabel = true;
+        return api(path, method, body);
+      }
+      if (path === "pulls/3") {
+        if (afterLabel) prCheckedAfterRuns = postRunsCompleted;
+        return {
+          ...structuredClone(s.candidate),
+          head: { ...s.candidate.head, sha: prHeadSha },
+        };
+      }
+      if (afterLabel && path.startsWith("actions/runs?")) {
+        markRunsStarted();
+        await runsGate;
+        const res = structuredClone(await api(path, method, body));
+        postRunsCompleted = true;
+        return res;
+      }
+      return structuredClone(await api(path, method, body));
+    },
+    () => true,
+    () => {
+      reserved = true;
+      return () => {};
+    },
+  );
+
+  await runsStarted;
+  await Bun.sleep(0);
+  prHeadSha = "e".repeat(40);
+  releaseRuns();
+
+  const result = await resultPromise;
+  expect(result).toBe("stale");
+  expect(prCheckedAfterRuns).toBe(true);
+  expect(reserved).toBe(false);
+  expect(s.writes).toEqual([]);
+});
+
+test("retryRun checks reviews after run and PR validations and aborts if changes are requested during the wait", async () => {
+  for (const delayedPath of [
+    "actions/runs?",
+    "pulls/1",
+    "contents/",
+    "jobs?",
+    "git/commits/",
+  ] as const) {
+    const s = make(true);
+    s.b.items = s.b.items.slice(0, 1);
+    s.b.pr = s.candidate.number = 1;
+    s.run.head_branch = s.candidate.head.ref = "stitch/test";
+    s.run.conclusion = "cancelled";
+    for (const job of s.jobs) job.conclusion = "cancelled";
+    Object.assign(s.candidate, { merge_commit_sha: "f".repeat(40) });
+    s.b.direct = {
+      tree: "c".repeat(40),
+      result: head,
+      branch: "stitch/test",
+      ci: { after: 4, start: Date.now() },
+    };
+    const api = s.worker.client(repo);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let validationCompleted = false;
+    let reviewsCheckedAfterValidation = false;
+    let changesRequestedDuringWait = false;
+    let reserved = false;
+    let markDelayedStarted!: () => void;
+    const delayedStarted = new Promise<void>((resolve) => {
+      markDelayedStarted = resolve;
+    });
+    let releaseDelayed!: () => void;
+    const delayedGate = new Promise<void>((resolve) => {
+      releaseDelayed = resolve;
+    });
+
+    const resultPromise = retryRun(
+      s.b,
+      async (path, method, body) => {
+        maxInFlight = Math.max(maxInFlight, ++inFlight);
+        try {
+          if (
+            (delayedPath === "actions/runs?" && path.startsWith("actions/runs?")) ||
+            (delayedPath === "pulls/1" && path === "pulls/1") ||
+            (delayedPath === "contents/" && path.startsWith("contents/")) ||
+            (delayedPath === "jobs?" && path.includes("/jobs?")) ||
+            (delayedPath === "git/commits/" && path.startsWith("git/commits/"))
+          ) {
+            markDelayedStarted();
+            await delayedGate;
+            const res = structuredClone(await api(path, method, body));
+            validationCompleted = true;
+            return res;
+          }
+          if (path.includes("/reviews?")) {
+            reviewsCheckedAfterValidation = validationCompleted;
+            if (changesRequestedDuringWait) {
+              return [
+                {
+                  id: 1,
+                  state: "CHANGES_REQUESTED",
+                  author_association: "OWNER",
+                  user: { id: 42, login: "owner" },
+                },
+              ];
+            }
+            return [];
+          }
+          return structuredClone(await api(path, method, body));
+        } finally {
+          inFlight--;
+        }
+      },
+      () => true,
+      () => {
+        reserved = true;
+        return () => {};
+      },
+      true,
+    );
+
+    await delayedStarted;
+    await Bun.sleep(0);
+    changesRequestedDuringWait = true;
+    releaseDelayed();
+
+    const result = await resultPromise;
+    expect(result).toBe("stale");
+    expect(maxInFlight).toBe(1);
+    expect(reviewsCheckedAfterValidation).toBe(true);
+    expect(reserved).toBe(false);
+    expect(s.writes).toEqual([]);
+  }
+
+  // Multi-PR batch: an objection on a source PR stops review checks sequentially
+  // and prevents reserving or posting the retry.
+  const multi = make(true);
+  const multiApi = multi.worker.client(repo);
+  let multiInFlight = 0;
+  let multiMaxInFlight = 0;
+  let multiReserved = false;
+  const checkedPRs: number[] = [];
+  const multiResult = await retryRun(
+    multi.b,
+    async (path, method, body) => {
+      multiMaxInFlight = Math.max(multiMaxInFlight, ++multiInFlight);
+      try {
+        const match = /^pulls\/(\d+)\/reviews\?/.exec(path);
+        if (match) {
+          const pr = Number(match[1]);
+          checkedPRs.push(pr);
+          await Bun.sleep(5);
+          if (pr === multi.b.items[0].pr) {
+            return [
+              {
+                id: 1,
+                state: "CHANGES_REQUESTED",
+                author_association: "OWNER",
+                user: { id: 42, login: "owner" },
+              },
+            ];
+          }
+          return [];
+        }
+        return structuredClone(await multiApi(path, method, body));
+      } finally {
+        multiInFlight--;
+      }
+    },
+    () => true,
+    () => {
+      multiReserved = true;
+      return () => {};
+    },
+  );
+  expect(multiResult).toBe("stale");
+  expect(multiMaxInFlight).toBe(1);
+  expect(checkedPRs).toEqual([multi.b.items[0].pr]);
+  expect(multiReserved).toBe(false);
+  expect(multi.writes).toEqual([]);
 });

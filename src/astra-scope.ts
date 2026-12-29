@@ -8,8 +8,9 @@ import { LoopEffects } from "./loop-effects";
 import { escalationModel, loopOpinion, modelFailure } from "./loop-model";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
 import { ModelHTTPError } from "./openai-responses";
-import { decision, prepareReview } from "./primary-review";
+import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { projectPolicies } from "./quota";
+import { runningRoutine } from "./repo-turns";
 import { fromGitHub, oid } from "./review-patch";
 import { astraKey } from "./review-selector";
 
@@ -92,7 +93,10 @@ function isRetryableVerdict(verdict: string, updated: number, cutoff: number) {
 // A branch name is never evidence. Both sides of the comparison are immutable.
 // The next planning pass rereads the PR instead of acting on a background result.
 export class AstraScope {
-  private active = new Set<string>();
+  private active = new Map<string, string>();
+  busy(repo: string) {
+    return [...this.active.values()].includes(repo);
+  }
   private routinePoll = new Map<string, number>();
   constructor(
     private db: Database,
@@ -298,6 +302,7 @@ export class AstraScope {
     finding: ScopeFinding,
     refusal: string,
   ) {
+    const repairVerdicts = ["propose", "manual"] as const;
     const { text } = await loopOpinion(
       repo,
       this.directEnv(repo),
@@ -312,19 +317,10 @@ export class AstraScope {
         input: JSON.stringify({ source: JSON.parse(evidence), finding: finding.reason, refusal }),
         maxOutputTokens: 8192,
         schemaName: "alternative_repair",
-        schema: {
-          type: "object",
-          properties: {
-            verdict: { type: "string", enum: ["propose", "manual"] },
-            path: { type: "string" },
-            reason: { type: "string" },
-          },
-          required: ["verdict", "path", "reason"],
-          additionalProperties: false,
-        },
+        schema: decisionSchema(repairVerdicts),
       },
     );
-    const result = decision(text, ["propose", "manual"] as const, item.paths);
+    const result = decision(text, repairVerdicts, item.paths);
     const reason = safeReason(result.reason);
     if (
       result.verdict !== "propose" ||
@@ -379,7 +375,10 @@ export class AstraScope {
     if (row?.verdict === "sent") return Date.now() - row.updated < retryMs ? "pending" : "error";
     if (row && Date.now() - row.updated < retryMs)
       return row.verdict === "backoff" ? "backoff" : "unavailable";
-    if (this.active.size >= 3) return "pending";
+    const routine = runningRoutine(this.db, repo);
+    if (routine && (routine.kind !== "routine-scope" || routine.subject !== repo + "/" + item.pr))
+      return "pending";
+    if (this.busy(repo) || this.active.size >= 3) return "pending";
     // A routine reads the original PR from GitHub. Synthetic repair commits and
     // redacted environment templates require the dedicated evidence path.
     if (
@@ -388,7 +387,7 @@ export class AstraScope {
       (usesReviewRoutine(repo, this.env) || projectPolicies(this.db)[repo]?.reviewer === "codex")
     ) {
       if ((this.routinePoll.get(id) ?? 0) > Date.now()) return "pending";
-      this.active.add(id);
+      this.active.set(id, repo);
       this.routinePoll.set(id, Date.now() + 30000);
       const job = this.routineScope(
         api,
@@ -427,7 +426,7 @@ export class AstraScope {
       ).changes
     )
       return "pending";
-    this.active.add(id);
+    this.active.set(id, repo);
     const job = this.evaluate(
       api,
       repo,

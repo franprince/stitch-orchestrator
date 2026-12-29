@@ -21,6 +21,10 @@ function isDeclinedFirstScopeRepair(b) {
 }
 
 function mapReason(b) {
+  if (b.loop)
+    return b.loop.kind === "group"
+      ? "Integración automática de varios PRs con Loop."
+      : "Integración automática del PR original con Loop.";
   if (b.scopeRepair) {
     if (isProjectPaused(b))
       return "Corrección de alcance en pausa hasta que se reanude el proyecto.";
@@ -92,7 +96,7 @@ function batchMap(b) {
   const { ci, merge } = progress(b);
   const ciStatus = {
     current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
-    waiting: "Sin abrir",
+    waiting: b.loop && b.pr ? "Pendiente" : "Sin abrir",
     stopped:
       b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",
@@ -218,9 +222,11 @@ function batchMap(b) {
       control.setAttribute("aria-pressed", String(i === selected));
     const item = b.items[index];
     if (!item) {
-      const count = b.review
-        ? b.review.lines + " " + plural(b.review.lines, "línea", "líneas")
-        : "Modelo";
+      const count = b.loop
+        ? "Loop"
+        : b.review
+          ? b.review.lines + " " + plural(b.review.lines, "línea", "líneas")
+          : "Modelo";
       note.replaceChildren(el("strong", "", count), span("", mapReason(b)));
       return;
     }
@@ -249,7 +255,9 @@ function batchMap(b) {
     const level = (Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown)[0];
     const size = item.classification
       ? item.classification.lines + " " + plural(item.classification.lines, "línea", "líneas")
-      : item.files + " " + plural(item.files, "archivo", "archivos");
+      : b.loop && !item.files
+        ? "Sin datos de tamaño"
+        : item.files + " " + plural(item.files, "archivo", "archivos");
     const control = button(
       "map-pr" + (changed ? " stale" : ""),
       "Seguir PR #" + item.pr + " · " + label + " · " + level + " · " + size,

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { matchesRunPR } from "./ci-config";
+import { attemptJobsPath, matchesRunPR } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
@@ -143,9 +143,7 @@ export async function nativeRequest(
   if (!runs.every((r) => r.status === "completed" && r.conclusion === "failure")) return;
   const custom: NativeFlow[] = [];
   for (const run of runs) {
-    const result = await api(
-      "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-    );
+    const result = await api(attemptJobsPath(run.id, run.run_attempt));
     if (
       !Array.isArray(result?.jobs) ||
       result.total_count !== result.jobs.length ||
