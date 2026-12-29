@@ -27171,8 +27171,12 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
     expect(block).toContain("Detalles técnicos");
   }
 
-  // Default visible text outside <details> omits low-level engineering specs
-  const defaultVisibleHtml = helpHtml.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, "");
+  // Default visible HTML keeps closed <details> summaries and omits only collapsible bodies
+  const defaultVisibleHtml = helpHtml.replace(
+    /<details\b[^>]*>[\s\S]*?<\/details>/g,
+    (block) => block.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? "",
+  );
+  expect(defaultVisibleHtml).toContain("Detalles técnicos");
   expect(defaultVisibleHtml).not.toContain("HTTP 429");
   expect(defaultVisibleHtml).not.toContain("Retry-After");
   expect(defaultVisibleHtml).not.toContain("80 °C");
@@ -27180,14 +27184,16 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
   expect(defaultVisibleHtml).not.toContain("<code>advice</code>");
   expect(defaultVisibleHtml).not.toContain("<code>history</code>");
 
-  // Technical specs remain searchable inside collapsed Detalles técnicos
-  const allDetails = detailsBlocks.join("\n");
-  expect(allDetails).toContain("HTTP 429");
-  expect(allDetails).toContain("Retry-After");
-  expect(allDetails).toContain("80 °C");
-  expect(allDetails).toContain("stitch-ci");
-  expect(allDetails).toContain("<code>repo</code>");
-  expect(allDetails).toContain("<code>page</code>");
+  // Technical specs remain searchable inside collapsed Detalles técnicos bodies
+  const collapsedDetailsBodies = detailsBlocks
+    .map((block) => block.replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/, ""))
+    .join("\n");
+  expect(collapsedDetailsBodies).toContain("HTTP 429");
+  expect(collapsedDetailsBodies).toContain("Retry-After");
+  expect(collapsedDetailsBodies).toContain("80 °C");
+  expect(collapsedDetailsBodies).toContain("stitch-ci");
+  expect(collapsedDetailsBodies).toContain("<code>repo</code>");
+  expect(collapsedDetailsBodies).toContain("<code>page</code>");
 });
 
 test("openHelp selects contextual topics, infers active view, and filterHelp searches across topics with auto-expanding details", () => {

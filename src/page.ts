@@ -403,9 +403,9 @@ const help = `<dialog id="help" aria-labelledby="guide">
         </div>
         <div class="help-details-group">
           <details class="help-details" data-help-item>
-            <summary><span>Detalles técnicos: workflow stitch-ci, reintentos y respaldo en PC</span>${icon("next")}</summary>
+            <summary><span>Detalles técnicos: CI, reintentos y respaldo en PC</span>${icon("next")}</summary>
             <div class="help-details-body">
-              <p>En un lote de un solo PR con CI habilitado para <code>stitch-ci</code>, el worker usa el PR original y agrega un commit solo si hay ajustes; los demás lotes usan un PR de integración y luego cierran los originales revisados.</p>
+              <p>En un lote de un solo PR con el workflow <code>stitch-ci</code> habilitado, el worker usa el PR original y agrega un commit solo si hay ajustes; los demás lotes usan un PR de integración y luego cierran los originales revisados.</p>
               <p>Si GitHub interrumpe la ejecución sin fallos en los jobs, el worker puede volver a pedir CI una vez para el mismo PR aprobado con <code>stitch-ci</code> conservando la revisión. Si vuelve a interrumpirse, revisá Actions y usá <strong>Reintentar CI</strong> en el detalle del lote.</p>
               <p>El CI de respaldo en la PC libera el turno global y espera resultados hasta 2 horas sin contar pausas. En proyectos privados compatibles buscá <strong>Stitch post-merge</strong> en el commit; en PRs de Loops con <strong>Stitch verify</strong>, la PC comprueba ambos jobs y exige confirmar la tarea antes del merge. Tras corregir un defecto de Loop, el PR necesita un control de regresión nuevo o reforzado validado en la revisión.</p>
               <p>En el respaldo nocturno de Asaichi en la PC, un fallo de un job obligatorio marca la release como <strong>Falló</strong> sin frenar <code>develop</code>; si GitHub confirma una desconexión del runner, Stitch puede repetir una vez los cuatro jobs juntos dentro del plazo.</p>
