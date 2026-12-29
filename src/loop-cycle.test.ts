@@ -1497,7 +1497,7 @@ test("a queued CI retry can regain exact admission on restart without repeating 
   expect(s.events).toHaveLength(1);
 });
 
-test("queued recovery renews only exact Loop admission on current develop without taking over writes", async () => {
+test("queued recovery requests one verified repair on the original task without taking over integration", async () => {
   for (const verdict of ["approve", "repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
     s.cycle.batches = [repo];
@@ -1513,14 +1513,19 @@ test("queued recovery renews only exact Loop admission on current develop withou
     await restarted.tick();
     expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
     expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
-    expect(s.messages).toEqual([]);
+    await s.boot().tick();
+    expect(s.messages).toHaveLength(verdict === "repair" ? 1 : 0);
+    if (verdict === "repair") {
+      expect(s.messages[0]).toContain("misma rama");
+      expect(s.messages[0]).toContain("Dictamen confirmado");
+    }
     expect(s.pr.state).toBe("open");
-    expect(s.events).toHaveLength(1);
+    expect(s.events).toHaveLength(verdict === "repair" ? 2 : 1);
     expect(b.recovery[0].status).toBe("queued");
     s.pr.head.sha = "c".repeat(40);
     s.sync();
     await s.boot().tick();
-    expect(s.events).toHaveLength(1);
+    expect(s.events).toHaveLength(verdict === "repair" ? 2 : 1);
   }
 });
 
@@ -5181,4 +5186,63 @@ test("a confirmed same-head reminder can only reach fresh review with a new rest
     expect(s.pr.merged).toBeFalse();
     expect(s.effects.latest(project, "merge", "w/pr/8")).toBeNull();
   }
+});
+
+test("a full Stitch queue defers a recovery repair until capacity returns", async () => {
+  const s = reviewFixture("repair");
+  s.cycle.batches = [repo];
+  s.cycle.currentHold = () => true;
+  const b = reviewBatch("recovering");
+  b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
+  s.history.push(b);
+  await s.loops.tick();
+  s.sign("verified");
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "busy",
+    state: "ACTIVE",
+    pr: undefined,
+    insights: [],
+  });
+  s.loops.saveLimit(1, 1, 0);
+  await s.boot().tick();
+  expect(s.messages).toEqual([]);
+  s.board.tasks.pop();
+  await s.boot().tick();
+  expect(s.messages).toHaveLength(1);
+});
+
+test("automatic selection waits for room in the project's next batch", async () => {
+  const s = fixture();
+  s.add();
+  s.cycle.batches = [repo];
+  s.cycle.batchSize = () => 1;
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "busy",
+    state: "ACTIVE",
+    pr: undefined,
+    insights: [],
+    goals: [],
+  });
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  s.board.tasks.pop();
+  await s.boot().tick();
+  expect(s.events).toContain("start");
+});
+
+test("a completed task still occupies batch space while its PR is open", async () => {
+  const s = fixture();
+  s.add();
+  s.cycle.batches = [repo];
+  s.cycle.batchSize = () => 1;
+  s.board.tasks.push({ ...s.task, id: "other", assessment: "busy", insights: [], goals: [] });
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  s.board.tasks.pop();
+  await s.boot().tick();
+  expect(s.events).toContain("start");
 });

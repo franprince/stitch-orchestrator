@@ -157,7 +157,7 @@ export class LoopReview {
       priorRegression?: Regression;
       group?: BookmarkGroup;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
-      admissionOnly?: { base?: string; checkSiblingRepair?: boolean };
+      admissionOnly?: { base?: string; checkSiblingRepair?: boolean; queuedRecovery?: boolean };
       signal?: AbortSignal;
     },
   ): Promise<ReviewResult> {
@@ -633,6 +633,24 @@ export class LoopReview {
         ...hold("Se necesita una corrección antes del reintento. " + vote.reason),
         repairBase: base,
       };
+    // The worker owns replacement. A verified finding must reach the
+    // original task before a changed head can earn fresh admission.
+    if (
+      admissionOnly?.queuedRecovery &&
+      vote.verdict === "repair" &&
+      !inactive &&
+      !blocked &&
+      !repairOnly &&
+      !row.rejected &&
+      !feedback.requested &&
+      !t.remoteArchived &&
+      !row.conflict &&
+      row.scope?.status === "ok" &&
+      vote.path &&
+      item.paths.includes(vote.path) &&
+      !sensitivePatch(vote.path)
+    )
+      return repair(vote.reason, await defect(vote.reason, vote.path), { path: vote.path });
     if (admissionOnly && disapproved)
       return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
