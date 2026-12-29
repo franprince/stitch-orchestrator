@@ -5314,6 +5314,7 @@ function projectControls(initialRepo) {
   const mutation = createModalMutation({ actions, submitButton: save });
   form._modalMutation = mutation;
   const clearFieldError = (input) => {
+    if (input.getAttribute?.("aria-invalid") !== "true") return;
     input.removeAttribute?.("aria-invalid");
     if (!mutation.isLocked()) mutation.setIdle("");
   };
