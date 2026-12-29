@@ -15,6 +15,7 @@ import {
   WrongProject,
 } from "./loop-api";
 import { type LoopAutomation, LoopDecisions } from "./loop-automation";
+import { LoopCycle } from "./loop-cycle";
 import { LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
@@ -3109,6 +3110,51 @@ test("automatic pickup rotates across busy projects in a cycle and after restart
   await boot().tick();
   await boot().tick();
   expect(starts).toEqual(["first1", "second1", "third1", "first2"]);
+});
+
+test("Loop reviews rotate across restarts when a direct claim follows a full subscription queue", async () => {
+  const { db } = new Queue();
+  const repos = ["one", "two", "three", "four", "five", "direct"];
+  const metrics = new Metrics(db);
+  for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  google.read = async (workspace) => ({ workspace, tasks: [], goals: [], solutions: [] });
+  let paused = "";
+  const boot = () =>
+    new Loops(db, repos, google, (r) => r === paused, metrics, 4, undefined, {
+      repos,
+      cycle: { google, batches: [] },
+    });
+  const starts: string[] = [];
+  const claimed: string[] = [];
+  const advance = spyOn(LoopCycle.prototype, "advance").mockImplementation(
+    async ({ repo, claimReview }) => {
+      starts.push(repo);
+      const subscription = repo !== "direct";
+      for (let i = 0; i < (subscription ? 4 : 1); i++)
+        if (claimReview(subscription)) claimed.push(repo);
+    },
+  );
+  try {
+    for (const first of repos) {
+      starts.length = 0;
+      claimed.length = 0;
+      await boot().tick();
+      expect(starts[0]).toBe(first);
+      expect(claimed).toHaveLength(13);
+      expect(claimed).toContain("direct");
+      expect(claimed).toContain(first);
+      expect(starts).not.toContain(paused);
+      // Pausing the previous starting project must not reset the rotation.
+      if (first === "two") paused = first;
+    }
+  } finally {
+    advance.mockRestore();
+  }
 });
 
 test("an explicit Astra 429 can use a configured independent provider on the next authorized selection", async () => {

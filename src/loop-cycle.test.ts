@@ -1502,6 +1502,7 @@ test("queued recovery renews only exact Loop admission on current develop withou
     const s = reviewFixture(verdict);
     s.cycle.batches = [repo];
     const b = reviewBatch("recovering");
+    b.reviewVerdict = "blocked";
     b.base_sha = "f".repeat(40);
     b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
     s.history.push(b);
@@ -1521,6 +1522,44 @@ test("queued recovery renews only exact Loop admission on current develop withou
     await s.boot().tick();
     expect(s.events).toHaveLength(1);
   }
+});
+
+test("Codex can reconsider a queued sibling without treating a past batch block as live feedback", async () => {
+  const s = overflowFixture();
+  setPolicy(new ReviewControls(s.db), "codex");
+  s.cycle.batches = [repo];
+  const b = reviewBatch("recovering");
+  b.reviewVerdict = "blocked";
+  b.items.push({ ...b.items[0], pr: 9 });
+  b.recovery = [
+    { pr: 8, sha: head, status: "queued", reason: "Nueva revisión" },
+    { pr: 9, sha: head, status: "waiting", reason: "Bloqueado" },
+  ];
+  s.history.push(b);
+  s.cycle.currentHold = (batch, num) => batch.id === b.id && num === 8;
+  s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','FINDINGS')");
+  await s.loops.tick();
+  const blocked = await s.take();
+  expect(blocked?.context?.blocked).toBeTrue();
+  expect(
+    completeCodex(s.db, { ...blocked!, review: approval.replace("approve", "wait") }),
+  ).toBeTrue();
+  await s.boot().tick();
+  expect(await s.take()).toBeNull();
+  s.sync();
+  await s.boot().tick();
+  const current = await s.take();
+  expect(current?.context?.blocked).toBeFalse();
+  expect(completeCodex(s.db, { ...current!, review: approval })).toBeTrue();
+  const restarted = s.boot();
+  await restarted.tick();
+  expect(restarted.allowsReview(repo, 8, head, base)).toBeTrue();
+  expect(restarted.allowsReview(repo, 8, head, "f".repeat(40))).toBeFalse();
+  expect(await s.take()).toBeNull();
+  expect(b.reviewVerdict).toBe("blocked");
+  expect(b.recovery.map((r) => r.status)).toEqual(["queued", "waiting"]);
+  expect(s.events).toEqual([]);
+  expect(s.messages).toEqual([]);
 });
 
 test("a retry reservation never authorizes independent Loop repairs or closure", async () => {
@@ -5013,11 +5052,12 @@ test("LoopCycle.finish runs multi-insight resolves concurrently, stops on failur
 });
 
 test("a confirmed timeout renews only Loop admission against current develop", async () => {
-  for (const verdict of ["approve", "repair", "obsolete"] as const) {
+  for (const verdict of ["approve", "repair", "obsolete", "wait"] as const) {
     const s = reviewFixture(verdict);
     s.cycle.batches = [repo];
     const b = reviewBatch("waiting");
     b.base_sha = "f".repeat(40);
+    b.items.push({ ...b.items[0], pr: 9 });
     b.session = "cse_previous";
     b.reason = { code: "result_timeout" };
     b.recovery = [{ pr: 8, status: "waiting", reason: "Sin resultado" }];
@@ -5029,6 +5069,12 @@ test("a confirmed timeout renews only Loop admission against current develop", a
     await restarted.tick();
     expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
     expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
+    expect(restarted.timeoutRepair(b, 8, head, base)).toBe(verdict === "repair");
+    expect(restarted.timeoutRepair(b, 8, head, b.base_sha)).toBeFalse();
+    expect(restarted.timeoutRepair({ ...b, id: "another" }, 8, head, base)).toBeFalse();
+    expect(restarted.timeoutRepair({ ...b, session: "cse_other" }, 8, head, base)).toBeFalse();
+    expect(restarted.timeoutRepair(b, 8, "d".repeat(40), base)).toBeFalse();
+    expect(s.boot().timeoutRepair(b, 8, head, base)).toBeFalse();
     expect(s.messages).toEqual([]);
     expect(s.pr.state).toBe("open");
     expect(s.events).toHaveLength(1);

@@ -41,12 +41,15 @@ function setProcessing(status) {
 
 function turnExplanation(turns) {
   const counts = new Map();
-  for (const { status, eligible } of turns)
-    counts.set(status, (counts.get(status) || 0) + eligible);
+  for (const { status, eligible, loopWaiting = 0 } of turns) {
+    counts.set(status, (counts.get(status) || 0) + eligible - loopWaiting);
+    counts.set("loop", (counts.get("loop") || 0) + loopWaiting);
+  }
   const reasons = [];
   for (const [status, wait] of [
     ["active", "que termine otro lote"],
     ["pc", "el CI en la PC"],
+    ["loop", "la revisión de Loop"],
     ["full", "un turno libre"],
   ]) {
     const n = counts.get(status);
@@ -135,8 +138,8 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
 
 function hasTurnWaits(turns) {
   if (!turns?.length) return false;
-  for (const { status, eligible } of turns) {
-    if (status === "pc") return true;
+  for (const { status, eligible, loopWaiting } of turns) {
+    if (status === "pc" || loopWaiting) return true;
     if (eligible > 0 && ["active", "full", "waiting", "planning", "pending"].includes(status))
       return true;
   }
