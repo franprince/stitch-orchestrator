@@ -264,13 +264,13 @@ export class LoopReview {
           "SELECT data FROM loop_regressions WHERE subject=? AND sha=?",
         )
         .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), sha);
-    // Old reminders could miss an inline lint rule. Never reinterpret a
+    // Old reminders could miss a lint rule or a new interaction. Never reinterpret a
     // finding on this commit as a reminder for an earlier diagnosis.
     const reminder =
       requirement &&
       group &&
       priorRegression &&
-      !priorRegression.inlineEvidence &&
+      (!priorRegression.inlineEvidence || !priorRegression.interactionEvidence) &&
       priorRegression.head !== sha &&
       oid.test(priorRegression.head) &&
       priorRegression.path &&
@@ -513,11 +513,11 @@ export class LoopReview {
     const {
       context: regression,
       defect,
-      newRestriction,
+      missedEvidence,
     } = await regressionReview(proposal.files, sha, priorRegression, (rejected, kind) =>
       rejectedCheckFiles(api, base, rejected, kind),
     );
-    if (recheck && !newRestriction) return hold("Falta un control nuevo para el defecto original.");
+    if (recheck && !missedEvidence) return hold("Falta un control nuevo para el defecto original.");
     const finding =
       feedback.verdict === "block" ||
       row.codexReview === "FINDINGS" ||
