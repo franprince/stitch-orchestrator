@@ -23,3 +23,7 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 - [x] Verify an independent group can finish during an individual billing wait and that the original task resumes separately.
 
 - [x] Verify that PC queue time does not consume the combined job budget.
+
+## Pending direct runs
+
+- [x] Reproduce pending workflow with queued job in both components and check that an assigned job cannot extend the pending wait.

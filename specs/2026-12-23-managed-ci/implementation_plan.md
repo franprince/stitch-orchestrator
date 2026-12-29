@@ -14,3 +14,7 @@
 14. Prioritize up to two approved current heads for regrouping, retain pending individual work, and keep other review slots available.
 
 Persist the latest observed PC queue time with the active group. Use the current CI gate and matching run metadata. Exercise recovery after restart, changed inputs, real failures and both timeout bounds.
+
+## Pending direct runs
+
+Verify the direct job independently of the workflow status in the worker and PC dispatcher. Renew the group wait only on fresh evidence for a pending run.
