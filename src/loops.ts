@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { hasIndividualTurn } from "./bookmark-group";
 import { mapWithConcurrency } from "./concurrency";
 import { githubRetryAt } from "./github";
 import { advisorFor, recentSync, titleKey } from "./loop-advisor";
@@ -124,8 +125,7 @@ export class Loops {
     const tasks = this.boards.get(repo)?.board.tasks ?? [];
     return (
       tasks.some(occupiesTurn) ||
-      (!this.boards.get(repo)?.at &&
-        !!this.db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo)) ||
+      !!this.db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo) ||
       this.activeOrdersStmt
         .all()
         .some(
@@ -141,6 +141,7 @@ export class Loops {
   private canStart(repo: string) {
     return (
       !this.occupied(repo) &&
+      !hasIndividualTurn(this.db, this.boards.get(repo)?.board.workspace) &&
       !this.batches?.([repo]).some(
         (b) =>
           b.repo === repo &&
@@ -1379,6 +1380,10 @@ export class Loops {
             };
             let recovering = false;
             await this.cycle!.advance({
+              onFeedback: () => {
+                // The task can turn active before we see it in the board.
+                this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+              },
               onAdmission: () => {
                 batchReady = true;
               },
