@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { hasIndividualTurn } from "./bookmark-group";
 import { mapWithConcurrency } from "./concurrency";
 import { githubRetryAt } from "./github";
 import { advisorFor, recentSync, titleKey } from "./loop-advisor";
@@ -124,8 +125,7 @@ export class Loops {
     const tasks = this.boards.get(repo)?.board.tasks ?? [];
     return (
       tasks.some(occupiesTurn) ||
-      (!this.boards.get(repo)?.at &&
-        !!this.db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo)) ||
+      !!this.db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo) ||
       this.activeOrdersStmt
         .all()
         .some(
@@ -141,6 +141,7 @@ export class Loops {
   private canStart(repo: string) {
     return (
       !this.occupied(repo) &&
+      !hasIndividualTurn(this.db, this.boards.get(repo)?.board.workspace) &&
       !this.batches?.([repo]).some(
         (b) =>
           b.repo === repo &&
@@ -180,6 +181,8 @@ export class Loops {
   private totalChangesStmt;
   private cachedView?: { key: string; value: ReturnType<Loops["withAdvice"]> };
   refreshGitHub?: () => Promise<void>;
+  parallelProjects?: () => number;
+  onBatchReady?: () => void;
   private githubSyncing?: Promise<void>;
   syncRevision = 0;
   wake = () => {};
@@ -1334,7 +1337,8 @@ export class Loops {
         const repos = projects.map((p) => p.repo);
         const rows = Map.groupBy(this.metrics.rowsForRepos(repos), (r) => r.repo);
         const history = Map.groupBy(this.batches?.(repos) ?? [], (b) => b.repo);
-        await mapWithConcurrency(projects, 2, async (p) => {
+        const parallel = this.parallelProjects?.() ?? cap;
+        await mapWithConcurrency(projects, parallel, async (p) => {
           const repo = p.repo;
           const snapshot = this.boards.get(repo);
           if (!snapshot) return;
@@ -1366,6 +1370,7 @@ export class Loops {
           }
           const done = this.turns.claim(repo, "loop");
           if (!done) return;
+          let batchReady = false;
           try {
             const claimReview = (subscription: boolean) => {
               if (subscription) {
@@ -1379,6 +1384,13 @@ export class Loops {
             };
             let recovering = false;
             await this.cycle!.advance({
+              onFeedback: () => {
+                // The task can turn active before we see it in the board.
+                this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+              },
+              onAdmission: () => {
+                batchReady = true;
+              },
               claimRecovery: () => {
                 if (recovering || inventory.active + recoveries >= inventory.limit) return false;
                 recovering = true;
@@ -1399,6 +1411,7 @@ export class Loops {
               snapshot.error = "Error de verificación. Se volverá a intentar.";
           } finally {
             done();
+            if (batchReady) this.onBatchReady?.();
           }
         });
       }

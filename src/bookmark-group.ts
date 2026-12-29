@@ -10,6 +10,7 @@ import { createVerifiedCommit, testMerge } from "./original-pr";
 import { fullName } from "./queue";
 import { batchExclusion, inspectionOnly, largeChange } from "./review-model";
 import { oid } from "./review-patch";
+import { hasTable } from "./schema";
 
 const repo = "bookmark-save";
 export const collectMs = 5 * 60000;
@@ -39,6 +40,20 @@ type State = {
 };
 const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
 const member = ({ item }: Approved) => ({ pr: item.pr, sha: item.head_sha });
+
+// A new Stitch task would occupy the project before the selected PR's
+// next poll. Keep existing reviews and CI eligible during the reservation.
+export function hasIndividualTurn(db: Database, workspace?: string, now = Date.now()) {
+  if (!workspace || !hasTable(db, "bookmark_groups")) return false;
+  const row = db
+    .query<{ data: string }, [string]>("SELECT data FROM bookmark_groups WHERE workspace=?")
+    .get(workspace);
+  if (!row) return false;
+  const state: State = JSON.parse(row.data);
+  const selected = state.separate?.[0];
+  if (!selected) return false;
+  return selected.reviewUntil ? now < selected.reviewUntil : now - (state.since ?? 0) <= separateMs;
+}
 
 // Check up to four already reviewed sources independently of session capacity. Try each
 // subset so one large or overlapping change cannot strand a compatible set.
@@ -263,6 +278,21 @@ export class BookmarkGroup {
   get canFormBatch() {
     return !this.integrating && this.offers.length >= 2 && this.candidates(() => true).length >= 2;
   }
+  private reviewed(selected: Individual) {
+    return (
+      this.offers.some((o) => matches(selected, o.item)) ||
+      this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
+    );
+  }
+  get renewedIndividual() {
+    const first = this.state.separate?.[0];
+    return (
+      !this.integrating &&
+      first?.reviewUntil &&
+      this.now < first.reviewUntil &&
+      this.reviewed(first)
+    );
+  }
   private done(split = false) {
     const group = this.state.active!;
     // A failed combination must not jump ahead of the individual already in flight.
@@ -312,10 +342,7 @@ export class BookmarkGroup {
       const selected = state.separate[0];
       if (selected.reviewUntil) {
         if (this.now >= selected.reviewUntil) state.separate.shift();
-        else if (
-          this.offers.some((o) => matches(selected, o.item)) ||
-          this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
-        )
+        else if (this.reviewed(selected))
           state.separate[0] = { pr: selected.pr, sha: selected.sha };
       } else if (this.now - (state.since ?? 0) > separateMs) state.separate.shift();
       // A reply to a completion request can temporarily put the selected

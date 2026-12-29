@@ -2,7 +2,7 @@
 
 | Date       | Slug                                                                | Status | Summary                                                                                       |
 | ---------- | ------------------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------- |
-| 2026-12-22 | [loops-to-great](2026-12-22-loops-to-great/spec.md)                 | Done   | Share one turn per repository while preserving grouped integration and queued recovery.       |
+| 2026-12-22 | [loops-to-great](2026-12-22-loops-to-great/spec.md)                 | Done   | Verify projects in parallel and wake the worker on fresh batch admission.                     |
 | 2026-12-23 | [resilient-releases](2026-12-23-resilient-releases/spec.md)         | Done   | Configure publishing per project and recover verified release work without duplicating it.    |
 | 2026-12-23 | [deployment-status](2026-12-23-deployment-status/spec.md)           | Done   | Show production deployment modes and results alongside releases.                              |
 | 2026-12-23 | [Release PC CI](2026-12-23-release-pc-ci/spec.md)                   | Done   | Verify private Asaichi release PRs and post-merge checks after billing refusals.              |
@@ -10,7 +10,7 @@
 | 2026-12-23 | [Dependabot maintenance](2026-12-23-dependabot-maintenance/spec.md) | Done   | Review dependency changes and merge verified updates on develop.                              |
 | 2026-12-23 | [Managed CI](2026-12-23-managed-ci/spec.md)                         | Done   | Group compatible Bookmark Save PRs and choose the runner for direct CI per project.           |
 | 2026-12-24 | [Custom CI](2026-12-24-custom-ci/spec.md)                           | Done   | Measure job timings, size CI guests and retry confirmed thermal test timeouts.                |
-| 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Show up to four distinct projects with a current batch or a queue of active and eligible PRs. |
+| 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Show up to four distinct working projects and keep queued PRs out of the current map.         |
 | 2026-12-24 | [Independent dashboard](2026-12-24-independent-dashboard/spec.md)   | Done   | Automate verified dashboard-only releases with rollback and keep the worker manual.           |
 | 2026-12-24 | [Bounded repo sync](2026-12-24-bounded-concurrent-sync/spec.md)     | Done   | Bound CLI repository sync concurrency with failure isolation and in-memory write ordering.    |
-| 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Inspect PRs in order and let unrelated work advance during confirmed PR-only waits.           |
+| 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Run as many different projects as possible in parallel, subject to capacity and quota limits. |

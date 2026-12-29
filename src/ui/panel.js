@@ -1263,7 +1263,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
   } else if (groups) {
     if (currentMap()) {
       box.append(
-        el("h3", "", "No hay lotes en curso ni PRs activos o elegibles."),
+        el("h3", "", "No hay lotes en curso."),
         button(
           "text-link",
           "Ver historial",
@@ -2026,75 +2026,6 @@ function currentMap() {
     data.projectMap && !mapHistory && !page && !mapFilters.some((el) => el.value.trim()),
   );
 }
-// Counts and turns cover the full inventory, even when no PR has a batch yet.
-// Keep these links outside the batch query and its actions.
-function mapQueues(batches) {
-  const room = 4 - batches.length;
-  if (room <= 0) return [];
-  const represented = new Set(batches.map((b) => b.repo));
-  const turns = new Map(data.turns?.map((t) => [t.repo, t]));
-  const progress = new Map(data.batchProgress?.map((p) => [p.repo, p]));
-  const queues = [];
-  for (const repo of visibleRepos()) {
-    if (represented.has(repo) || stopped(repo)) continue;
-    const counts = data.processingCounts?.[repo];
-    const turn = turns.get(repo);
-    const active = counts?.active;
-    const eligible = turn?.eligible ?? counts?.eligible;
-    if (!active && !eligible) continue;
-    const waiting = turn?.loopWaiting || 0;
-    const rank = active ? 0 : turn?.status === "planning" ? 1 : waiting === eligible ? 3 : 2;
-    queues.push({ repo, active, eligible, waiting, turn, progress: progress.get(repo), rank });
-  }
-  return queues
-    .sort((a, b) => a.rank - b.rank)
-    .slice(0, room)
-    .map(mapQueueRow);
-}
-function mapQueueRow({ repo, active, eligible, waiting, turn, progress }) {
-  const status = active ? "active" : "eligible";
-  const count = active || eligible;
-  const label =
-    count +
-    plural(count, " PR", " PRs") +
-    (active ? " en curso" : plural(count, " elegible", " elegibles"));
-  const state = active
-    ? ["En curso", "blue"]
-    : turn?.status === "planning"
-      ? ["Evaluando", "blue"]
-      : turn?.status === "blocked" || progress?.blocked
-        ? ["Bloqueado", "orange"]
-        : waiting === eligible
-          ? ["Espera Loop", "orange"]
-          : turn?.status === "waiting" || turn?.status === "full"
-            ? ["En espera", "orange"]
-            : ["Pendiente", "muted"];
-  const detail = active
-    ? "Ver actividad de los PRs"
-    : progress?.reason
-      ? (progress.blockerPR ? "#" + progress.blockerPR + " · " : "") + progress.reason
-      : turn?.reason ||
-        (waiting
-          ? waiting + plural(waiting, " espera", " esperan") + " la revisión de Loop."
-          : "Pendiente de evaluación.");
-  const open = button(
-    "quiet more",
-    "Ver " + label + " de " + repo,
-    () => openQueue(repo, status),
-    icon("next"),
-  );
-  open.dataset.focusKey = "map-queue:" + repo;
-  return bindRowClick(
-    div(
-      "batch-row map-queue",
-      project(repo, span("", label)),
-      span("map-queue-reason", detail),
-      div("outcome", badge(state)),
-      open,
-    ),
-    open,
-  );
-}
 function canUseSnapshotList(groups) {
   return (
     !$("repo").value &&
@@ -2267,23 +2198,22 @@ function renderListPage(groups, result, filtered, unassigned) {
     );
   else labelsRow[2].className = "processing-heading";
   const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
-  const current = groups && currentMap();
   const rows = result.items.map(groups ? batchRow : prRow);
-  if (current) rows.push(...mapQueues(result.items));
   const otherCount =
     overview() || processingFilter
       ? 0
       : integrated
         ? (result.unmergedTotal ?? 0)
         : (result.integratedTotal ?? 0);
-  if (rows.length) $("list").replaceChildren(...(total ? [head, ...rows] : rows));
-  else
-    $("list").replaceChildren(
-      emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo),
-    );
+  $("list").replaceChildren(
+    ...(total
+      ? [head, ...rows]
+      : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo)]),
+  );
+  const current = groups && currentMap();
   listPaging.hidden = current;
   $("count").textContent = current
-    ? rows.length + plural(rows.length, " proyecto", " proyectos")
+    ? total + " " + plural(total, "proyecto con lote vigente", "proyectos con lote vigente")
     : total
       ? start +
         1 +

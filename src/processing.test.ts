@@ -274,7 +274,7 @@ test("current map selects four working projects before pagination, even under a 
   save(4, "done", { repo: video });
   expect(map().map((b) => b.repo)).toContain(app);
   save(3, "requeued", { repo: coffee });
-  expect(map().at(-1)?.repo).toBe(coffee);
+  expect(map().map((b) => b.repo)).not.toContain(coffee);
   worker.controls.change(
     new URLSearchParams("action=stop&scope=" + coffee + "&revision=0"),
     panel.batchRepos,

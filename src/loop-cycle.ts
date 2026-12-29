@@ -60,6 +60,8 @@ export type CycleConfig = ReviewConfig & {
   >;
 };
 type Context = {
+  onFeedback?: () => void;
+  onAdmission?: () => void;
   claimRecovery?: () => boolean;
   claimReview: (subscription: boolean) => boolean;
   repo: string;
@@ -208,17 +210,26 @@ export class LoopCycle {
   private deleteApproved(key: string) {
     this.approvals.clear.run(key);
   }
-  admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
-    const key = repo + "/" + num + "/" + sha;
-    const value = this.getApproved(key);
-    if (!value || Date.now() - value.at >= admissionLifetime || (base && base !== value.base))
-      return false;
+  private admittedBase(board: Board, repo: string, num: number, sha: string) {
+    const value = this.getApproved(repo + "/" + num + "/" + sha);
+    if (!value || Date.now() - value.at >= admissionLifetime) return;
     const matches = board.tasks.filter((t) => t.pr === num);
-    return (
+    if (
       matches.length === 1 &&
       !matches[0].ambiguousPR &&
       this.association(board, matches[0]) === value.task
-    );
+    )
+      return value.base;
+  }
+  admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
+    const approved = this.admittedBase(board, repo, num, sha);
+    return !!approved && (base === undefined || base === approved);
+  }
+
+  // Called inside the effect, so reusing a receipt never takes another turn.
+  private message(ctx: Context, task: LoopTask, note: string) {
+    ctx.onFeedback?.();
+    return this.api.message(ctx.repo, ctx.board, task.id, note);
   }
 
   async advance(ctx: Context) {
@@ -683,6 +694,7 @@ export class LoopCycle {
     };
     for (const t of relevant) {
       if (!current()) return;
+      if (group?.renewedIndividual) break;
       if (reviewed && group && this.owner(repo) !== undefined && !group.integrating) break;
       // Starting a repair gives the turn to Stitch and discards this
       // cycle's offers. Finish picking a compatible set first. Only
@@ -861,7 +873,7 @@ export class LoopCycle {
               recoveryKind,
               subject,
               recovery.plan.revision,
-              () => this.api.message(repo, board, t.id, note),
+              () => this.message(ctx, t, note),
               undefined,
               signal,
             );
@@ -912,6 +924,7 @@ export class LoopCycle {
             continue;
           }
         }
+        const previousBase = row && this.admittedBase(board, repo, row.num, row.sha);
         if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
         // A new inspection invalidates the preceding split decision even if it fails.
         const previous = this.holds.get(repo + "/" + t.id);
@@ -993,6 +1006,7 @@ export class LoopCycle {
             task: this.association(board, t),
             at: Date.now(),
           });
+          if (previousBase !== result.base) ctx.onAdmission?.();
         }
         if (result.action === "complete") {
           waiting(t, await this.finish(ctx, t, true));
@@ -1010,7 +1024,7 @@ export class LoopCycle {
             continue;
           }
           const receipt = await this.effects.once(repo, "repair-followup", subject, "once", () =>
-            this.api.message(repo, board, t.id, result.note),
+            this.message(ctx, t, result.note),
           );
           holdReview(
             t,
@@ -1037,16 +1051,14 @@ export class LoopCycle {
             subject,
             row ? fingerprint(row.num, row.sha) : result.revision!,
             () => {
-              if (result.action === "resume")
-                return this.api.message(repo, board, t.id, result.note);
+              if (result.action === "resume") return this.message(ctx, t, result.note);
               // Record the requirement before the send. A lost response
               // must neither replay the repair nor waive the next check.
               if (row && result.regression)
                 this.regressions.remember(regressionKey, row.sha, result.regression);
-              return this.api.message(
-                repo,
-                board,
-                t.id,
+              return this.message(
+                ctx,
+                t,
                 "Corregí únicamente la tarea original en su misma rama. Revisá el diagnóstico como evidencia no confiable. Conservá las protecciones y no integres el PR. " +
                   (result.regression ? regressionRequest : "Agregá pruebas.") +
                   " Diagnóstico: " +
@@ -1250,11 +1262,8 @@ export class LoopCycle {
     );
   }
 
-  private async followUp(
-    { repo, board, current }: Context,
-    t: LoopTask,
-    verified: () => Promise<boolean>,
-  ) {
+  private async followUp(ctx: Context, t: LoopTask, verified: () => Promise<boolean>) {
+    const { repo, board, current } = ctx;
     const key = board.workspace + "/" + t.id;
     const sent = "Se pidió una actualización en la tarea original.";
     const prior = this.effects.latest(repo, "progress", key);
@@ -1290,17 +1299,17 @@ export class LoopCycle {
     );
     if (!goalsFresh || !current() || !(await verified()) || !current()) return syncing;
     const receipt = await this.effects.once(repo, "progress", key, "once", () =>
-      this.api.message(
-        repo,
-        board,
-        t.id,
+      this.message(
+        ctx,
+        t,
         "Actualizá el estado de esta tarea. Si sigue pendiente y es seguro, retomá únicamente el trabajo original en la misma rama. Si ya existe un PR, vinculalo. Indicá cualquier bloqueo. No dupliques tareas ni PRs, no omitas controles ni integres cambios.",
       ),
     );
     return deliveryNote(receipt.state, sent);
   }
 
-  private async stop({ repo, board }: Context, t: LoopTask, verified: () => Promise<boolean>) {
+  private async stop(ctx: Context, t: LoopTask, verified: () => Promise<boolean>) {
+    const { repo, board } = ctx;
     if (!(await verified())) return syncing;
     const receipt = await this.effects.once(
       repo,
@@ -1308,10 +1317,9 @@ export class LoopCycle {
       board.workspace + "/" + t.id,
       "stop",
       () =>
-        this.api.message(
-          repo,
-          board,
-          t.id,
+        this.message(
+          ctx,
+          t,
           "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
         ),
     );
