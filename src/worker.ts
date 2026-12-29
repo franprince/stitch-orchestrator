@@ -3560,7 +3560,7 @@ export class Worker {
           b,
           "retryQueued",
           "Falló el CI. La corrección con Opus espera el turno del proyecto.",
-          { code: "ci_retry_queued" },
+          { code: "ci_retry_queued", ...(ciDetail ? { params: { detail: ciDetail } } : {}) },
         );
       if (!allowRetry || !this.budget(participants).order.includes(b.repo) || !this.hasSlot(b.repo))
         return;

@@ -13,6 +13,7 @@ import {
   dashboardAssets,
   dashboardCssFiles,
   dashboardJsFiles,
+  uiText,
 } from "./ui/frame";
 import { Worker } from "./worker";
 
@@ -502,4 +503,35 @@ test("live activity shows only the current project reservation and separates act
   const current = panel.activitySnapshot();
   expect(current.reservations).toEqual([]);
   expect(current.batches.map((b) => b.prs)).toEqual([[4]]);
+});
+
+test("map explanations distinguish the first failed check, review findings and missing evidence", () => {
+  const panel = uiText("panel.js");
+  const reason = new Function(
+    uiText("reasons.js") +
+      "\n" +
+      panel.slice(
+        panel.indexOf("function verdictReason("),
+        panel.indexOf("function verdictLabel("),
+      ) +
+      "\nreturn verdictReason;",
+  )();
+  expect(
+    reason({ reason: { code: "ci_retry_queued", params: { detail: "Typecheck" } } }, "failed"),
+  ).toContain("Typecheck");
+  expect(
+    reason(
+      { items: [{ pr: 41, primary: { verdict: "blocked", validation: "confirm" } }, { pr: 43 }] },
+      "blocked",
+    ),
+  ).toContain("#41");
+  expect(reason({ items: [{ pr: 42, conflict: true }] }, "blocked")).toContain(
+    "conflictos con develop en #42",
+  );
+  expect(reason({ items: [], reason: { code: "review_blocked" } }, "blocked")).toContain(
+    "Solo se registró el veredicto",
+  );
+  expect(reason({ loop: { detail: "Pendiente de confirmación" } }, "blocked")).toBe(
+    "Pendiente de confirmación",
+  );
 });

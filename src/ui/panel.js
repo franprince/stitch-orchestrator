@@ -449,6 +449,31 @@ function modelLabel(batch, item) {
 function verdictKey(batch, item) {
   return classifyVerdict(batch, item, data.repos, verdicts);
 }
+function verdictReason(batch, key) {
+  if (batch?.loop) return batch.loop.detail;
+  if (key === "failed")
+    return formatBatchReason(batch) || "Falló el CI. Abrí el lote para ver los checks.";
+  if (key !== "blocked") return "";
+  const sources = batch.items.filter((i) => i.primary?.verdict === "blocked");
+  if (sources.length)
+    return (
+      "La revisión pidió corregir " +
+      sources.map((i) => "#" + i.pr).join(", ") +
+      ". " +
+      (sources.every((i) => i.primary.validation === "confirm")
+        ? "Opus confirmó el hallazgo."
+        : "Revisá el detalle del lote.")
+    );
+  const conflicts = batch.items.filter((i) => i.conflict);
+  if (conflicts.length)
+    return "Hay conflictos con develop en " + conflicts.map((i) => "#" + i.pr).join(", ") + ".";
+  if (batch.reason?.code === "review_blocked" || !formatBatchReason(batch))
+    return (
+      "La revisión bloqueó la integración. Solo se registró el veredicto." +
+      (batch.inspected ? " Podés consultar el commit revisado." : "")
+    );
+  return formatBatchReason(batch);
+}
 function verdictLabel(batch, item) {
   if (!batch && item && outsideWorker(item.repo)) {
     if (item.codexReview) {
@@ -534,11 +559,11 @@ function verdictLabel(batch, item) {
   const key = verdictKey(batch, item);
   const [label, color, symbol] = Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown;
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = batch?.loop
-    ? batch.loop.detail
-    : item?.primary
+  result.title =
+    verdictReason(batch, key) ||
+    (item?.primary
       ? cliDescription(item.primary)
-      : "Revisión de código. El CI se valida por separado.";
+      : "Revisión de código. El CI se valida por separado.");
   return result;
 }
 const codexStates = {
@@ -905,14 +930,25 @@ function batchRow(b) {
   more.setAttribute("aria-haspopup", "dialog");
   more.dataset.focusKey = "batch:" + b.id;
   const outcome = div("outcome", badge(state));
+  const key = verdictKey(b);
+  const diagnosis =
+    !b.scopeRepair &&
+    (key === "blocked" || key === "failed") &&
+    !["done", "discarded", "superseded"].includes(b.state)
+      ? verdictReason(b, key)
+      : "";
   const holdSummary =
-    b.loop && ["waiting", "hold"].includes(b.state)
+    diagnosis ||
+    (b.loop && ["waiting", "hold"].includes(b.state)
       ? b.loop.detail
       : b.state === "hold" || (b.scopeRepair && b.state === "waiting")
         ? formatBatchReason(b)
-        : "";
+        : "");
   if (holdSummary) {
-    const holdReason = span("hold-reason truncate", holdSummary);
+    const holdReason = span(
+      "hold-reason truncate",
+      (key === "failed" && b.reason?.params?.detail) || holdSummary,
+    );
     holdReason.title = holdSummary;
     outcome.append(holdReason);
   }
@@ -2778,7 +2814,7 @@ function renderBatchDetail(detail, options = {}) {
         targets.length,
       ),
     );
-  const cause = formatBatchReason(b);
+  const cause = (!b.scopeRepair && verdictReason(b, verdictKey(b))) || formatBatchReason(b);
   if (cause && !(b.scopeRepair && b.state === "superseded" && b.scopeRepair.published)) {
     content.push(
       (b.state === "hold" && !b.recovery) || (b.scopeRepair && b.state === "waiting")
