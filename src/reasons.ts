@@ -168,8 +168,7 @@ type FormatReleaseReasonInput = {
   message?: string;
   pr?: number;
   merge?: string;
-  write?: unknown;
-  resumeCreation?: unknown;
+  recoverable?: boolean;
 };
 
 type SharedReasonsModule = {

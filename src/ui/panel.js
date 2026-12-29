@@ -6518,8 +6518,7 @@ function isUnretryableCreationInterrupted(release) {
     release &&
       !release.merge &&
       !release.pr &&
-      !release.write &&
-      !release.resumeCreation &&
+      !release.recoverable &&
       (release.reason?.code === "creation_interrupted" ||
         release.message === LEGACY_CREATION_INTERRUPTED),
   );
@@ -6560,8 +6559,7 @@ function setReleaseRetry(release) {
           merge: Boolean(release.merge),
           onlyPR: Boolean(release.onlyPR),
           ...(release.pr ? { pr: release.pr } : {}),
-          ...(release.write ? { write: release.write } : {}),
-          ...(release.resumeCreation ? { resumeCreation: release.resumeCreation } : {}),
+          ...(release.recoverable ? { recoverable: true } : {}),
           ...(release.reason ? { reason: release.reason } : {}),
           ...(release.message ? { message: release.message } : {}),
         }

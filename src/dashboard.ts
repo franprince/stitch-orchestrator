@@ -76,7 +76,9 @@ type DashboardRelease = Pick<
   | "failures"
   | "retryAt"
   | "lastError"
->;
+> & {
+  recoverable?: true;
+};
 
 export function dashboardRelease(x: Release): DashboardRelease {
   return {
@@ -98,6 +100,7 @@ export function dashboardRelease(x: Release): DashboardRelease {
     ...(x.failures !== undefined ? { failures: x.failures } : {}),
     ...(x.retryAt !== undefined ? { retryAt: x.retryAt } : {}),
     ...(x.lastError !== undefined ? { lastError: x.lastError } : {}),
+    ...(!x.merge && !x.pr && (x.write || x.resumeCreation) ? { recoverable: true } : {}),
   };
 }
 

@@ -272,7 +272,7 @@ const legacyReleaseMessages = {
 };
 
 function isRecoverableRelease(x) {
-  return Boolean(x && (x.merge || x.pr || x.write || x.resumeCreation));
+  return Boolean(x && (x.merge || x.pr || x.recoverable));
 }
 
 function formatReleaseReason(x) {
