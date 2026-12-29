@@ -35,6 +35,14 @@ Fingerprint new error-level import restrictions at the beginning of a test file.
 
 Lower repeat scheduling priority for unselected review receipts checked within the previous three minutes. Continue to verify the exact session and revision on every result. Preserve a selected individual only while the task responds to a confirmed recent completion message for that head. Confirm with saturated rotation, stale input and restart tests.
 
+## Per-project runner override
+
+Extend the existing project policy and editor. Reconcile the saved preference through the billing timer and the pinned private workflow. Distinguish a manual marker from an expiring billing refusal. Validate active membership and current selection before writing. Test switching, expiry, stale forms, pauses, unsupported projects and unrecognized variables. Verify the merged images and update the timer script without disturbing active VMs.
+
+## Rebuild selections with stale test merges
+
+Distinguish an outdated merge base from a missing or incorrect merge. Discard outdated trees before constructing a candidate. Use the individual eligibility checks, task and branch verification and durable update receipt to request eligible updates in order. Rebuild the selection from fresh approvals. Keep unrelated active turns, conflicts, ambiguous updates and real CI failures separate.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Read `STITCH_PC_BILLING` through a least-privilege read-only GitHub client (`billingVariableAPI`) cached by `BillingRouteCache` on scheduled `Metrics.poll` ticks, query `loop_pc` (tracking `firstSeen` wait duration) and `bookmark_groups` (including `reviewUntil`) in `src/pc-status.ts`, distinguish `BookmarkGroup.description(pr)` states in `src/bookmark-group.ts`, expose `pcStatus` in `Dashboard.snapshot()` and ETag, and render live-updating **Respaldo en PC y lotes** and inline **CI de pull requests** billing status in `src/ui/panel.js` with updated operator docs and help.

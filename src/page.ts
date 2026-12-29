@@ -175,7 +175,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               <select id="model">
                 <option value="">Todos</option><option value="sonnet">Sonnet</option>
                 <option value="codex">Codex</option><option value="astra">Astra</option><option value="haiku">Haiku</option>
-                <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
+                <option value="opus">Opus</option><option value="claude">Claude (Loop)</option><option value="unknown">Modelo sin registrar</option>
               </select>
             </label>
             <label>Veredicto
@@ -293,7 +293,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
-            <p>Desde <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong> elegís quién selecciona y revisa tareas y PRs, o aplicás cambios a varios proyectos con <strong>Todos los proyectos de Loops</strong>. <strong>Global</strong> abre los límites compartidos; <strong>Todo con Codex</strong> espera a la PC sin usar Claude y <strong>Todo con Claude</strong> vuelve al esquema anterior. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI en la PC. En <strong>Estado del servicio → Respaldo en PC y lotes</strong> ves la ventana activa de facturación, la cola en la PC y el estado de lotes o respaldo individual de Bookmark Save.</p>
+            <p>Desde <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong> elegís quién selecciona y revisa tareas y PRs, o aplicás cambios a varios proyectos con <strong>Todos los proyectos de Loops</strong>. <strong>Global</strong> abre los límites compartidos; <strong>Todo con Codex</strong> espera a la PC sin usar Claude y <strong>Todo con Claude</strong> vuelve al esquema anterior. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI en la PC. En Bookmark Save, <strong>Siempre PC</strong> envía los nuevos checks de PRs y lotes de Stitch a la PC desde el primer intento. Volvé a <strong>Automático</strong> para usar GitHub con respaldo por facturación. En <strong>Estado del servicio → Respaldo en PC y lotes</strong> ves la ventana activa de facturación, la cola en la PC y el estado de lotes o respaldo individual de Bookmark Save.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Post-merge, revisión y publicaciones</h4>
@@ -307,13 +307,15 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-details-group">
           <details class="help-details" data-help-item>
             <summary><span>Detalles técnicos: recursos de PC, VM y respaldo de CI</span>${icon("next")}</summary>
+            <p>En la PC, <code>python3 ~/.local/share/stitch-ci/timings.py --actions</code> muestra los tiempos por job y las pausas del monitor.</p>
             <div class="help-details-body">
               <p>Con el monitor activo, la PC ajusta la VM entre 2 y 6 GiB según la memoria libre, espera para iniciarla si hay menos de 4 GiB disponibles y pausa el trabajo a los 80 °C. En PRs y lotes de Loop con CI administrado, si solo fallan pruebas de Vitest por timeout durante una pausa térmica comprobada, Stitch puede repetir el CI una vez. Espera un minuto por debajo de 76 °C y exige que el nuevo intento pase.</p>
               <p>En Bookmark Save, el worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
               <p>Si un PR de Bookmark Save supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
               <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
-              <p><strong>Estado del servicio → Respaldo en PC y lotes</strong> muestra <strong>Ruta por facturación</strong> (consulta de solo lectura con caché ETag sobre <code>STITCH_PC_BILLING</code> durante los ciclos programados de sincronización cuando <code>bookmark-save</code> está activo, sin pausa, en modo <code>GitHub con respaldo en la PC</code> y fuera de límite REST), <strong>Cola en PC</strong> (pedidos activos en <code>loop_pc</code> y antigüedad desde la primera observación, con aviso naranja a partir de 5 minutos para revisar temperatura o memoria en la PC; el equipo no reporta temperatura ni memoria al panel), <strong>Lote de bookmark-save</strong> y <strong>Respaldo individual</strong> (ventana de 45 min, reserva de 15 min de revisión pendiente o cola). Mientras el diálogo está abierto, los contadores de espera, vencimiento y ventanas se actualizan automáticamente en vivo; en <strong>Configuración → Proyectos → CI de pull requests</strong>, el aviso de ruta directa se oculta al vencer.</p>
+              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta ese resultado. Cuando termina el turno individual, puede actualizar las ramas aprobadas que cumplan los requisitos y pedir una revisión nueva antes del CI del lote.</p>
+              <p><strong>Estado del servicio → Respaldo en PC y lotes</strong> muestra <strong>Ruta por facturación</strong> (consulta de solo lectura con caché ETag sobre <code>STITCH_PC_BILLING</code> durante los ciclos programados de sincronización cuando <code>bookmark-save</code> está activo, sin pausa, en modo <code>Automático · GitHub con respaldo en la PC</code> y fuera de límite REST), <strong>Cola en PC</strong> (pedidos activos en <code>loop_pc</code> y antigüedad desde la primera observación, con aviso naranja a partir de 5 minutos para revisar temperatura o memoria en la PC; el equipo no reporta temperatura ni memoria al panel), <strong>Lote de bookmark-save</strong> y <strong>Respaldo individual</strong> (ventana de 45 min, reserva de 15 min de revisión pendiente o cola). Mientras el diálogo está abierto, los contadores de espera, vencimiento y ventanas se actualizan automáticamente en vivo; en <strong>Configuración → Proyectos → CI de pull requests</strong>, el aviso de ruta directa se oculta al vencer.</p>
               <p>El tope de Claude cuenta los envíos de rutinas de Loops y opiniones de Dependabot en 5 horas (vacío conserva límites horarios; cero frena nuevos envíos). En <strong>Configuración</strong>, los enteros no negativos normalizan ceros a la izquierda; si otra pestaña guardó cambios, el formulario pide <strong>Actualizar panel</strong> antes de volver a guardar.</p>
             </div>
           </details>
@@ -368,6 +370,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
+            <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
           </article>
         </div>
@@ -503,6 +506,7 @@ export function dashboardPage(
   <section class="hero" id="hero">
     <div class="intro">
       <h1 id="title">Resumen</h1>
+      <a class="btn" href="/dashboard/ci">Logs de CI</a>
       <button class="flex" id="refresh" title="Actualizar datos del panel">${icon("refresh")}<span id="stamp"></span></button>
     </div>
     <div class="actions flex">

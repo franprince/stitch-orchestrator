@@ -1,0 +1,11 @@
+[Unit]
+Description=Stitch local CI dashboard logs
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/stitch-ci
+EnvironmentFile=%h/.local/share/stitch-ci/host.env
+ExecStart=/usr/bin/python3 -B %h/.local/share/stitch-ci/ci_logs.py
+UMask=0077
+NoNewPrivileges=true
+Nice=15

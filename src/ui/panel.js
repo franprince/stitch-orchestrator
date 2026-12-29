@@ -184,7 +184,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Si el PR original espera aprobación de Loop, el worker puede procesar otros PRs aprobados mientras tanto.",
+    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -194,6 +194,7 @@ const stages = {
   ],
 };
 const reviewModels = {
+  claude: "Claude",
   sonnet: "Sonnet",
   opus: "Opus",
   haiku: "Haiku",
@@ -217,6 +218,14 @@ function declinedFirstScopeRepair(batch) {
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.loop) {
+    if (batch.waitingOnPC) return ["CI en la PC", "blue", batch.loop.detail];
+    if (batch.state === "awaiting") return ["En proceso", "purple", batch.loop.detail];
+    if (batch.state === "waiting" && batch.verdict === "blocked")
+      return ["Cambios pedidos", "orange", batch.loop.detail];
+    const [label, color] = stages[batch.state] || ["En espera", "muted"];
+    return [label, color, batch.loop.detail];
+  }
   if (batch.scopeRepair) {
     if (batch.state === "awaiting") {
       if (batch.scopeRepair.publishing)
@@ -371,6 +380,7 @@ function classification(item) {
   return chip;
 }
 function modelName(batch, item) {
+  if (batch?.loop) return reviewModels[batch.loop.reviewer] || "Loop";
   if (batch?.scopeRepair) return reviewModels[batch.review?.model] || reviewModels.opus;
   if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
@@ -383,6 +393,7 @@ function modelName(batch, item) {
     : reviewModels[[...models][0]] || (batch.cloud ? "Cloud" : "CLI");
 }
 function modelIcon(name) {
+  if (name === reviewModels.claude) return "claude";
   if (name === reviewModels.codex) return "codex";
   if ([reviewModels.astra, reviewModels.luna, reviewModels.terra].includes(name)) return "openai";
   if (
@@ -416,6 +427,10 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", icon(modelIcon(name)), name);
+  if (batch?.loop) {
+    label.title = mapReason(batch);
+    return label;
+  }
   label.title = batch?.scopeRepair
     ? batch.review
       ? "Corrección de alcance con " + name + " · " + selection(batch.review)
@@ -519,9 +534,11 @@ function verdictLabel(batch, item) {
   const key = verdictKey(batch, item);
   const [label, color, symbol] = Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown;
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = item?.primary
-    ? cliDescription(item.primary)
-    : "Revisión de código. El CI se valida por separado.";
+  result.title = batch?.loop
+    ? batch.loop.detail
+    : item?.primary
+      ? cliDescription(item.primary)
+      : "Revisión de código. El CI se valida por separado.";
   return result;
 }
 const codexStates = {
@@ -774,6 +791,7 @@ function nodeStatus(status) {
 }
 function progress(batch) {
   const { state, pr } = batch;
+  if (batch.loop && state === "awaiting") return { ci: "waiting", merge: "waiting" };
   const validated = ["merging", "closing", "done"].includes(state);
   const merged = ["closing", "done"].includes(state);
   const ci = !pr
@@ -844,7 +862,9 @@ function pipeline(batch) {
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
   if (pr)
     integration.title =
-      (batch.originalBranch ? "Abrir PR original #" : "Abrir PR de integración #") + pr;
+      (batch.originalBranch || batch.loop?.kind === "individual"
+        ? "Abrir PR original #"
+        : "Abrir PR de integración #") + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
   const destination = div("node branch " + merge, icon("branch"), "develop");
   return div(
@@ -861,7 +881,7 @@ function pipeline(batch) {
 }
 function batchRow(b) {
   const state = batchStage(b);
-  const number = "Lote " + b.id.slice(0, 7);
+  const number = "Lote " + b.id.slice(0, 7) + (b.loop ? " · Loop" : "");
   const totalItems = b.totalItems ?? b.items.length;
   const suffix =
     totalItems !== b.items.length
@@ -886,7 +906,11 @@ function batchRow(b) {
   more.dataset.focusKey = "batch:" + b.id;
   const outcome = div("outcome", badge(state));
   const holdSummary =
-    b.state === "hold" || (b.scopeRepair && b.state === "waiting") ? formatBatchReason(b) : "";
+    b.loop && ["waiting", "hold"].includes(b.state)
+      ? b.loop.detail
+      : b.state === "hold" || (b.scopeRepair && b.state === "waiting")
+        ? formatBatchReason(b)
+        : "";
   if (holdSummary) {
     const holdReason = span("hold-reason truncate", holdSummary);
     holdReason.title = holdSummary;
@@ -1122,7 +1146,7 @@ function prRow(r) {
         "",
         r.integration
           ? "Integración del worker"
-          : b.originalBranch
+          : b.originalBranch || b.loop?.kind === "individual"
             ? "Individual · PR original"
             : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : ""),
       ),
@@ -1216,7 +1240,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
         el(
           "p",
           "",
-          "Los PRs vinculados a una tarea de Stitch se revisan e integran por separado en develop.",
+          "Cuando Loop tome un PR vinculado a Stitch, lo vas a ver en el mapa, solo o junto a otros PRs.",
         ),
         viewUnassigned || viewPRs(),
       );
@@ -2712,6 +2736,35 @@ function renderBatchDetail(detail, options = {}) {
     el("p", "", batchStage(b)[2] || ""),
   ];
   const originals = div("originals", el("h3", "", "PRs de origen"));
+  if (b.loop) {
+    const links = div("detail-links flex");
+    if (b.loop.merge)
+      links.append(
+        externalLink(
+          githubBase(b.repo) + "/commit/" + b.loop.merge,
+          "Commit en develop · " + b.loop.merge.slice(0, 7),
+          icon("external"),
+        ),
+      );
+    const ci =
+      safeGitHubUrl(b.repo, b.ciUrl) ||
+      (b.pr ? githubBase(b.repo) + "/pull/" + b.pr + "/checks" : "");
+    if (ci) links.append(externalLink(ci, "Ver checks", icon("external")));
+    for (const item of b.items) originals.append(source(b, item));
+    showDetail(
+      "Lote " + b.id.slice(0, 7) + " · Loop",
+      ...content,
+      links,
+      fields(
+        ["Proyecto", b.repo],
+        ["Estado", badge(batchStage(b))],
+        [b.loop.merge ? "Integrado" : "Actividad", date(b.started)],
+        ["Destino", "develop"],
+      ),
+      originals,
+    );
+    return;
+  }
   const repairBranch = b.scopeRepair ? b.scopeRepair.branch || b.originalBranch || "" : "";
   const branchName = b.scopeRepair ? repairBranch : b.originalBranch || "claude/stitch-" + b.id;
   const targets = batchSources([b]).filter(canUnblock);
@@ -5720,8 +5773,9 @@ function projectControls(initialRepo) {
       );
     const policy = track(
       select("ci", ci, [
-        ["auto", "GitHub con respaldo en la PC"],
+        ["auto", "Automático · GitHub con respaldo en la PC"],
         ["github", "Solo GitHub"],
+        ...(entry.directPC ? [["pc", "Siempre PC"]] : []),
       ]),
       ci,
     );
@@ -5730,10 +5784,14 @@ function projectControls(initialRepo) {
     const billingCallout = activeBilling ? billingRouteCallout(activeBilling) : null;
     const billingBox = billingCallout ? billingCallout.node : null;
     const describe = () => {
-      hint.textContent =
-        policy.value === "auto"
-          ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
-          : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
+      hint.textContent = {
+        auto: entry.directPC
+          ? "GitHub primero. Si la facturación bloquea el CI, la PC ejecuta los checks de Stitch durante una hora."
+          : "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar.",
+        github:
+          "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.",
+        pc: "Los nuevos PRs y lotes de Stitch esperan a la PC desde el primer intento. Se aplica tras la próxima sincronización con GitHub. No cambia Dependabot ni las publicaciones.",
+      }[policy.value];
       if (billingBox && billingCallout) {
         const now = Date.now();
         const alive = Boolean(activeBilling && activeBilling.until > now);

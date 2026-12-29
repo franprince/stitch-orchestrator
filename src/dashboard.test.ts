@@ -20136,6 +20136,12 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     ).length,
   ).toBeGreaterThanOrEqual(1);
 
+  const loop = { kind: "individual", merge: publishedSha, detail: "Loop integró el PR." };
+  const batch = { ...standardBatch, loop, state: "done", pr: baseItem.pr };
+  expect(textOf(api.batchRow(batch))).toContain("· Loop");
+  api.renderBatchDetail({ batch });
+  expect(textOf(elements.get("detail-content")!)).toContain("Commit en develop · a4c91e2");
+
   // 7. Paused project (repo stopped or global "*" pause) keeps stage, map, and row coherent
   for (const stoppedList of [[repo], ["*"]]) {
     snapshot.stopped = stoppedList;
@@ -24678,6 +24684,7 @@ test("project settings validate scope and revision, preserve global settings and
     { repo: "other" },
     { repo: "spoty-stats" },
     { ci: "skip" },
+    { ci: "pc" },
     { reviewer: "other" },
     { selection: "keep" },
     { opinion: "other" },
@@ -24712,6 +24719,25 @@ test("project settings validate scope and revision, preserve global settings and
       new URLSearchParams({ ...params, revision: String(updated.quota.revision) }),
     ),
   ).toBe("invalid");
+});
+
+test("Always PC is selectable on compatible projects", () => {
+  const bookmark = "bookmark-save";
+  const { panel } = setupWithLoops([bookmark]);
+  const params = { action: "project", repo: bookmark, revision: "0", ci: "pc" };
+  expect(panel.changeWorker(new URLSearchParams(params))).toBe("project");
+  const { quota, projectSettings } = panel.snapshot("test");
+  const h = createPanelHarness(sampleSnapshot({ quota, projectSettings }));
+  h.elements.get("loop-settings").click();
+  const field = (name: string) =>
+    collectNodes(h.elements.get("detail-content"), (n) => n.name === name)[0];
+  field("repo").value = bookmark;
+  field("repo").onchange();
+  expect(field("ci").value).toBe("pc");
+  expect(collectText(field("ci"))).toContain("Siempre PC");
+  field("repo").value = repo;
+  field("repo").onchange();
+  expect(collectText(field("ci"))).not.toContain("Siempre PC");
 });
 
 test("Configurar opens the selected project with its own CI, reviewer, usage and allowance", () => {
@@ -28569,9 +28595,6 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
   expect(collapsedDetailsBodies).toContain("stitch-ci");
   expect(collapsedDetailsBodies).toContain("<code>repo</code>");
   expect(collapsedDetailsBodies).toContain("<code>page</code>");
-  expect(collapsedDetailsBodies).toContain("STITCH_PC_BILLING");
-  expect(collapsedDetailsBodies).toContain("Cola en PC");
-  expect(defaultVisibleHtml).toContain("Respaldo en PC y lotes");
 });
 
 test("openHelp selects contextual topics, infers active view, and filterHelp searches across topics with auto-expanding details", () => {

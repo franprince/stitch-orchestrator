@@ -5,6 +5,7 @@ import { billingVariableAPI, GitHubError } from "./github";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { GitHubLogin } from "./oauth";
+import { dashboardPage } from "./page";
 import {
   BillingRouteCache,
   bookmarkGroupStatus,
@@ -1936,4 +1937,31 @@ test("healthDetail refreshes PC status queue wait, 5-minute warning, billing exp
   expect(pendingBeforeClose).toBeGreaterThan(0);
   detailDialog?.close();
   expect(h.timers.size).toBe(0);
+});
+
+test("#help documents Respaldo en PC y lotes in default view and STITCH_PC_BILLING / Cola en PC in collapsed details", () => {
+  const queue = new Queue(":memory:");
+  const dashboard = new Dashboard(
+    new Worker(queue),
+    new Releases(queue.db),
+    ["bookmark-save"],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+  );
+  const html = dashboardPage(dashboard.snapshot("csrf-token"), "test-nonce");
+  const helpMatch = html.match(/<dialog id="help"[\s\S]*?<\/dialog>/);
+  expect(helpMatch).toBeTruthy();
+  const helpHtml = helpMatch![0];
+  const detailsBlocks = helpHtml.match(/<details\b[^>]*>[\s\S]*?<\/details>/g) ?? [];
+  const defaultVisibleHtml = helpHtml.replace(
+    /<details\b[^>]*>[\s\S]*?<\/details>/g,
+    (block) => block.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? "",
+  );
+  const collapsedDetailsBodies = detailsBlocks
+    .map((block) => block.replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/, ""))
+    .join("\n");
+
+  expect(defaultVisibleHtml).toContain("Respaldo en PC y lotes");
+  expect(collapsedDetailsBodies).toContain("STITCH_PC_BILLING");
+  expect(collapsedDetailsBodies).toContain("Cola en PC");
 });

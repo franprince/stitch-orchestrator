@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
+import { DEFAULT_GITHUB_OWNER, GITHUB_OWNER } from "./config";
 import type { API } from "./github";
 import type { Repo } from "./queue";
 import { hasTable } from "./schema";
@@ -65,9 +66,14 @@ function providers(form: URLSearchParams, bulk: boolean) {
   }
   return patch;
 }
+// Keep this in sync with the reviewed direct route in billing.py and agent.direct_run.
+// Other workflows require proof of a billing failure before PC dispatch.
+export function supportsDirectPC(repo: string) {
+  return GITHUB_OWNER === DEFAULT_GITHUB_OWNER && repo === "bookmark-save";
+}
 type ProjectPolicy = Providers & {
   claudeLimit?: number;
-  ci: "auto" | "github";
+  ci: "auto" | "github" | "pc";
 };
 type Controls = typeof scheduleDefaults & {
   projects?: Record<string, ProjectPolicy>;
@@ -184,7 +190,12 @@ export class ReviewControls {
     return this.update(form, (current) => {
       const repo = form.get("repo");
       const ci = form.get("ci");
-      if (!repo || !scopes.includes(repo) || (ci !== "auto" && ci !== "github")) return "invalid";
+      if (
+        !repo ||
+        !scopes.includes(repo) ||
+        (ci !== "auto" && ci !== "github" && !(ci === "pc" && supportsDirectPC(repo)))
+      )
+        return "invalid";
       const required = ["action", "revision", "repo", "ci"];
       if (batches.includes(repo)) required.push("batchLimit");
       if (ready(repo)) {
