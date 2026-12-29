@@ -709,6 +709,20 @@ export class LoopCycle {
     for (const t of relevant) {
       if (!current()) return;
       if (reviewed && group && this.owner(repo) !== undefined && !group.integrating) break;
+      // Starting a repair gives the turn to Stitch and discards this
+      // cycle's offers. Finish picking a compatible set first. Only
+      // recheck more approved heads that could join it.
+      if (group?.canFormBatch) {
+        const job = t.pr ? prior.get(t.pr) : undefined;
+        if (
+          !t.pr ||
+          t.state !== "COMPLETED" ||
+          !job?.approved ||
+          job.sha !== rows.get(t.pr)?.sha ||
+          recovery?.t === t
+        )
+          continue;
+      }
       const eligibility = checkEligibility(t);
       if ("wait" in eligibility) {
         waiting(t, eligibility.wait);
@@ -969,6 +983,12 @@ export class LoopCycle {
           waiting(t, await this.finish(ctx, t, true));
           continue;
         }
+        // A previously approved source can lose approval on revalidation.
+        if (
+          group?.canFormBatch &&
+          (result.action === "clarify" || result.action === "repair" || result.action === "resume")
+        )
+          break;
         if (result.action === "clarify" && row) {
           if (stopped(t) || !eligible()) {
             waiting(t, syncing);

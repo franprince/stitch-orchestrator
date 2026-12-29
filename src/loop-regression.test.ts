@@ -203,3 +203,104 @@ test("legacy reminders require a verified comparison to the original rule even w
   const saved = await expanded.defect("a new finding");
   expect((await regressionReview([more], "c", saved)).context?.checks).toEqual([]);
 });
+
+test("withdrawn test edits are review context, never new regression checks", async () => {
+  const issue = change("src/slow.test.tsx", "}, 15000);", "});");
+  const related = change("src/view.test.tsx", "}, 9000);", "});");
+  const newCheck = change("tests/test_search.py", "    assert search(term) == [post]");
+  const before = [issue, related, change("src/view.ts", "render();")];
+  const prior = await (await regressionReview(before, "a")).defect(
+    "Remove unrelated test edits.",
+    issue.filename,
+  );
+  const read = async (sha: string, kind: string) => {
+    expect(sha).toBe(prior.head);
+    expect(kind).toBe("inline");
+    return before;
+  };
+  const restored = await regressionReview([newCheck], "b", prior, read);
+  expect(restored.context).toEqual({
+    head: "a",
+    reason: prior.reason,
+    path: issue.filename,
+    checks: [newCheck.filename],
+    withdrawnTests: [issue.filename, related.filename],
+  });
+  expect((await restored.defect("still not covered")).baseline).toEqual(
+    (await (await regressionReview([newCheck], "b", prior)).defect("still not covered")).baseline,
+  );
+  expect((await regressionReview([], "b", prior, read)).context).toEqual({
+    head: "a",
+    reason: prior.reason,
+    path: issue.filename,
+    checks: [],
+  });
+  for (const result of [
+    await regressionReview([newCheck], "b", prior),
+    await regressionReview([newCheck], "a", prior, read),
+    await regressionReview([newCheck, issue], "b", prior, read),
+    await regressionReview(
+      [newCheck, { ...related, previous_filename: issue.filename }],
+      "b",
+      prior,
+      read,
+    ),
+    await regressionReview([newCheck], "b", prior, async () => [related]),
+    await regressionReview([newCheck], "b", prior, async () => [{ ...issue, status: "added" }]),
+    await regressionReview([newCheck], "b", { ...prior, path: "src/view.ts" }, read),
+  ])
+    expect(result.context?.withdrawnTests).toBeUndefined();
+  await expect(
+    regressionReview([newCheck], "b", prior, async () => {
+      throw Error("Historical comparison unavailable");
+    }),
+  ).rejects.toThrow("Historical comparison unavailable");
+});
+
+test("a new input applied to the asserted object needs a complete test and a verified original case", async () => {
+  const table = (values: string, action = "tap(panel, 1, device);", param = "device") =>
+    `it.each([${values}] as const)("input %s", async (${param}) => {
+      ${action}
+      click(panel);
+      expect(panel).toHaveAttribute("expanded", "false");
+    });`;
+  const file = (test: string) => change("src/Panel.test.tsx", test);
+  const original = table('"mouse", "touch"');
+  const old = file(original);
+  const prior = {
+    head: "a",
+    reason: "input handling",
+    path: "src/Panel.ts",
+    baseline: (await regressionChecks([old])).filter((c) => !c.interaction).map((c) => c.hash),
+    inlineEvidence: true as const,
+  };
+  const historical = async (sha: string, kind: string) => {
+    expect([sha, kind]).toEqual(["a", "inline"]);
+    return [old];
+  };
+  const expanded = file(table('"touch","pen"'));
+  expect((await regressionReview([expanded], "b", prior)).context?.checks).toEqual([]);
+  const result = await regressionReview([expanded], "b", prior, historical);
+  expect(result.context?.checks).toEqual([expanded.filename]);
+  const rejected = await result.defect("another finding");
+  expect((await regressionReview([expanded], "c", rejected)).context?.checks).toEqual([]);
+  expect((await regressionReview([old], "c", rejected)).context?.checks).toEqual([]);
+  for (const text of [
+    original,
+    original + "\n" + original.replace("input", "copy"),
+    table('"touch", "mouse", "touch"'),
+    table('"touch"', "tap(panel, 1, kind);", "kind"),
+    table('"pen"', 'tap(panel, 1, "mouse");'),
+    table('"pen"', "tap(other, 1, device);"),
+    table('"pen"').replace("it.each", "it.skip.each"),
+    table('"pen"').replace("it.each", "it.only.each"),
+    table('"pen"').replace('"input %s"', "getLabel()"),
+    table('"pen"').replace("tap(", "if (enabled) tap("),
+    table('"pen"').replace("tap(", "return; tap("),
+    table('"pen"').slice(0, -3),
+    table("getInput()"),
+  ])
+    expect((await regressionReview([file(text)], "b", prior, historical)).context?.checks).toEqual(
+      [],
+    );
+});
