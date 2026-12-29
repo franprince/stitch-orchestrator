@@ -886,6 +886,17 @@ test("Bookmark Save direct jobs need the approved pair, job identity and real ch
   const inspect = () => loopCI(api, repo, 17, sha, base, branch, saved());
   const pc = { run: 87, attempt: 1, checkIds: [97], direct: true as const };
   expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc });
+  run.status = "pending";
+  expect(await dependencyCI(api, subject)).toMatchObject({ state: "waiting", pc });
+  let waits = 0;
+  const pending = () =>
+    loopCI(api, repo, 17, sha, base, branch, { ...saved(), onPCWait: () => waits++ });
+  expect(await pending()).toBe("blocked");
+  expect(waits).toBe(1);
+  job.status = "in_progress";
+  expect(await pending()).toBe("blocked");
+  expect(waits).toBe(1);
+  job.status = run.status = "queued";
   expect(await dependencyCI(api, { ...subject, pr: 18 })).toEqual({ state: "blocked" });
   expect(await dependencyCI(api, { ...subject, base: sha })).toEqual({ state: "blocked" });
   run.actor.id = 1;
