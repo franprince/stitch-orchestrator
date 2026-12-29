@@ -50,3 +50,7 @@ After worker scheduling and status calculations, project linked PRs and confirme
 ## Live worker activity
 
 Track concurrent operations on the worker and combine them with current job state at authenticated GET `/dashboard/activity`. Use the worker’s reservation order and exclude projects already shown in active batches or PC waits. Poll every five seconds in visible tabs. Render text only and retain 100 in-memory events without exception payloads.
+
+## CI and review diagnostics
+
+Keep the first CI failure detail alongside the queued retry. Use the structured check and per-PR review metadata for compact and expanded explanations. Match Loop PC and confirmation requests to the reviewed head and base within their three-minute lifetime, independently of the worker's admission decisions.

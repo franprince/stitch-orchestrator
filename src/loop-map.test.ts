@@ -40,7 +40,7 @@ function source(num: number, state = "OPEN"): ClassifiedRow {
 function store() {
   const db = new Database();
   db.run(
-    "CREATE TABLE loop_effects(id TEXT,repo TEXT,kind TEXT,subject TEXT,created INTEGER,state TEXT,result TEXT); CREATE TABLE loop_checks(repo TEXT,pr INTEGER,data TEXT);",
+    "CREATE TABLE loop_effects(id TEXT,repo TEXT,kind TEXT,subject TEXT,created INTEGER,state TEXT,result TEXT); CREATE TABLE loop_checks(repo TEXT,pr INTEGER,data TEXT,requested INTEGER);",
   );
   function add(kind: string, subject: string, result: string, revision = "v", state = "sent") {
     db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?)", [
@@ -130,7 +130,7 @@ test("only assigned live Loop work leaves Sin lote and previous revisions cannot
     repo + "/16",
     JSON.stringify({ pr: 16, sha: wait.sha, vote: { verdict: "repair" } }),
   );
-  db.run("INSERT INTO loop_checks VALUES(?,?,?)", [
+  db.run("INSERT INTO loop_checks VALUES(?,?,?,0)", [
     repo,
     15,
     JSON.stringify({ repo: fullName(repo), pr: 15, head: base, run: 123 }),
@@ -177,7 +177,7 @@ test("active and merged Loop groups share one identity and require exact members
     source(8, "MERGED"),
     { ...source(19, "MERGED"), title: "Stitch · #8, #7" },
   ];
-  db.run("INSERT INTO loop_checks VALUES(?,?,?)", [
+  db.run("INSERT INTO loop_checks VALUES(?,?,?,0)", [
     repo,
     19,
     JSON.stringify({
@@ -200,5 +200,53 @@ test("active and merged Loop groups share one identity and require exact members
   expect(merged[0].ciUrl).toEndWith("/actions/runs/111");
   expect(queryBatches(merged, done, new URLSearchParams("q=7")).items[0].id).toBe(id);
   expect(queryBatches(merged, done, new URLSearchParams("q=19")).items[0].id).toBe(id);
+  db.close();
+});
+
+test("live PC requests outrank the generic CI hold only for the reviewed revision and expire without crediting a pass", () => {
+  const { db, add } = store();
+  const pr = 24,
+    head = source(pr).sha;
+  const project = () =>
+    loopBatches(
+      db,
+      [{ ...source(pr), loopPR: true, processing: { status: "blocked", reason: "CI pendiente" } }],
+      [],
+    )[0];
+  add(
+    "routine-review",
+    repo + "/" + pr,
+    JSON.stringify({ pr, sha: head, base, vote: { verdict: "approve" } }),
+  );
+  db.run(
+    "CREATE TABLE loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER)",
+  );
+  const start = Date.now();
+  db.run("INSERT INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
+    repo,
+    pr,
+    "stitch/topic",
+    head,
+    base,
+    JSON.stringify({ direct: true, run: 415 }),
+    start,
+  ]);
+  const live = project();
+  expect(live).toMatchObject({ state: "checking", waitingOnPC: true, started: start });
+  expect(live.loop?.detail).toContain("CI en la PC");
+  expect(live.ciUrl).toEndWith("/actions/runs/415");
+  expect(live.loop?.merge).toBeUndefined();
+  db.run("UPDATE loop_pc SET base=?", [merge]);
+  expect(project().state).toBe("hold");
+  db.run("UPDATE loop_pc SET base=?,updated=?", [base, start - 181000]);
+  expect(project().waitingOnPC).toBeUndefined();
+  db.run("INSERT INTO loop_checks VALUES(?,?,?,?)", [
+    repo,
+    pr,
+    JSON.stringify({ repo: fullName(repo), pr, head, base, run: 415 }),
+    Date.now(),
+  ]);
+  expect(project().state).toBe("checking");
+  expect(project().waitingOnPC).toBeUndefined();
   db.close();
 });

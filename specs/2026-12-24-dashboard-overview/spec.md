@@ -87,3 +87,7 @@ Support an explicit, confirmed retry in the detail for a timed-out integration s
 ## Live worker activity
 
 Keep live worker activity pinned across views and filters, independent of batch capacity. Show all tracked operations, project work and waits with current stage, timing and a bounded event log. Distinguish an idle snapshot from failed polling. Report the current project reservation separately from occupied slots and omit older holds that no longer control dispatch.
+
+## CI and review diagnostics
+
+24. Show available failed check names on the first CI retry, affected PRs on review blocks and a clear fallback for verdict-only records. Reserve active Loop CI status for current requests. Do not treat an approval as running checks or a generic CI wait as a pause while the PC is validating that revision.

@@ -119,3 +119,7 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files
 ## Live worker activity
 
 - [x] Verify session protection, six concurrent operations, project reservation priority, log bounds and safe errors. Check sticky layout at 1280 and 390 px and retained jobs after a failed poll in the local preview. Production rollout remains manual.
+
+## CI and review diagnostics
+
+- [x] Verify failed check names, review-only verdicts, conflicting sources and fresh versus stale PC and confirmation requests in focused tests. Update the panel help and operator guide.

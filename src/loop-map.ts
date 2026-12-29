@@ -23,30 +23,53 @@ type Check = {
   branch: string;
   run?: number;
   updated?: number;
+  requested?: number;
 };
-type Vote = { sha: string; pr: number; provider?: string; vote?: { verdict?: string } };
+type Vote = {
+  base?: string;
+  sha: string;
+  pr: number;
+  provider?: string;
+  vote?: { verdict?: string };
+};
+
+function fresh(stamp?: number) {
+  const now = Date.now();
+  return !!stamp && stamp <= now && stamp > now - 180_000;
+}
 
 function checks(db: Database, repo: string) {
   const entries = new Map<number, Check>();
   if (hasTable(db, "loop_checks")) {
-    for (const { pr, data } of db
-      .query<{ pr: number; data: string }, [string]>(
-        "SELECT pr,data FROM loop_checks WHERE repo=? AND json_valid(data)",
+    for (const { pr, data, requested } of db
+      .query<{ pr: number; data: string; requested: number }, [string]>(
+        "SELECT pr,data,requested FROM loop_checks WHERE repo=? AND json_valid(data)",
       )
       .all(repo)) {
       const check = JSON.parse(data);
-      if (check?.repo === fullName(repo) && check.pr === pr) entries.set(pr, check);
+      if (check?.repo === fullName(repo) && check.pr === pr)
+        entries.set(pr, {
+          pr,
+          head: check.head,
+          base: check.base,
+          branch: check.branch,
+          run: check.run,
+          requested,
+        });
     }
   }
   if (hasTable(db, "loop_pc")) {
     for (const pc of db
-      .query<Check, [string]>("SELECT pr,head,base,branch,updated FROM loop_pc WHERE repo=?")
+      .query<Check, [string]>(
+        `SELECT pr,head,base,branch,updated,CASE WHEN json_extract(pc,'$.direct') THEN json_extract(pc,'$.run') END run FROM loop_pc WHERE repo=? AND json_valid(pc) AND NOT coalesce(json_extract(pc,'$.inactive'),0)`,
+      )
       .all(repo)) {
       const check = entries.get(pc.pr);
-      if (!check || pc.updated)
+      if (!check || fresh(pc.updated))
         entries.set(pc.pr, {
           ...pc,
-          run: check?.head === pc.head && check.base === pc.base ? check.run : undefined,
+          run:
+            pc.run ?? (check?.head === pc.head && check.base === pc.base ? check.run : undefined),
         });
     }
   }
@@ -57,7 +80,7 @@ function checks(db: Database, repo: string) {
 function reviews(db: Database, repo: string, project: Map<number, ClassifiedRow>) {
   const votes = new Map<
     number,
-    { reviewer: "codex" | "claude"; verdict: string; created: number }
+    { reviewer: "codex" | "claude"; verdict: string; created: number; base?: string }
   >();
   const latest = db
     .query<{ pr: number; result: string; created: number }, [string, string]>(
@@ -73,6 +96,7 @@ function reviews(db: Database, repo: string, project: Map<number, ClassifiedRow>
     votes.set(v.pr, {
       reviewer: v.provider === "codex" ? "codex" : "claude",
       verdict: v.vote.verdict,
+      base: v.base,
       created: result.created,
     });
   }
@@ -102,9 +126,7 @@ function snapshot(
     state,
     verdict,
     loop,
-    waitingOnPC:
-      (state === "checking" && !!check?.updated && check.updated > Date.now() - 180_000) ||
-      undefined,
+    waitingOnPC: (state === "checking" && fresh(check?.updated)) || undefined,
     ciUrl:
       check?.run && Number.isSafeInteger(check.run) && check.run > 0
         ? "https://github.com/" + fullName(repo) + "/actions/runs/" + check.run
@@ -174,7 +196,8 @@ function groups(
       target.integration = true;
       target.originBatchId = g.id;
     }
-    const check = g.pr ? checks.get(g.pr) : undefined;
+    const stored = g.pr ? checks.get(g.pr) : undefined;
+    const check = stored?.head === g.head && stored?.base === g.base ? stored : undefined;
     batches.push(
       snapshot(
         sources,
@@ -188,11 +211,13 @@ function groups(
           merge: merged?.result,
           detail: merged
             ? "Loop integró los PRs juntos en develop."
-            : g.pr
-              ? "Loop verifica el CI del cambio combinado."
-              : "Loop prepara el PR de integración.",
+            : fresh(check?.updated)
+              ? "Loop espera el resultado del CI en la PC para el cambio combinado."
+              : g.pr
+                ? "Loop verifica el CI del cambio combinado."
+                : "Loop prepara el PR de integración.",
         },
-        check?.head === g.head ? check : undefined,
+        check,
       ),
     );
   };
@@ -287,30 +312,48 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
       if (merge ? row.state !== "MERGED" : row.state !== "OPEN" || !row.loopPR) continue;
       const vote = votes.get(row.num);
       const stored = ci.get(row.num);
-      const check = stored?.head === row.sha ? stored : undefined;
+      const check =
+        stored?.head === row.sha && (!vote?.base || stored.base === vote.base) ? stored : undefined;
+      // A live request for this exact revision distinguishes a CI wait from
+      // a generic Loop hold. An approval alone never implies running checks.
+      const verifying =
+        !row.loopBlock &&
+        !row.conflict &&
+        !row.rejected &&
+        vote?.verdict === "approve" &&
+        (fresh(check?.updated) || fresh(check?.requested));
       const blocked = row.processing?.status === "blocked" || row.processing?.status === "manual";
       const repair = vote?.verdict === "repair";
       const waiting = row.processing?.waitingForLoop || repair || vote?.verdict === "wait";
       const state = merge
         ? "done"
-        : blocked
-          ? "hold"
-          : waiting
-            ? "waiting"
-            : vote?.verdict === "approve"
-              ? "checking"
+        : verifying
+          ? "checking"
+          : blocked
+            ? "hold"
+            : waiting || vote?.verdict === "approve"
+              ? "waiting"
               : "awaiting";
       const detail = merge
         ? "Loop integró este PR en develop."
-        : (row.processing?.reason ??
-          row.loopBlock ??
-          "Loop verifica el cambio antes de integrarlo en develop.");
+        : verifying
+          ? fresh(check?.updated)
+            ? "Loop espera el resultado del CI en la PC para este commit."
+            : "Loop verifica que los checks correspondan a este commit y a la base de develop."
+          : (row.processing?.reason ??
+            row.loopBlock ??
+            "Loop verifica el cambio antes de integrarlo en develop.");
       batches.push(
         snapshot(
           [row],
           fingerprint("loop-map", repo, row.num, row.sha).slice(0, 32),
           row.num,
-          merge?.created ?? Math.max(Date.parse(row.updated) || 0, vote?.created ?? 0),
+          merge?.created ??
+            Math.max(
+              Date.parse(row.updated) || 0,
+              vote?.created ?? 0,
+              verifying ? (check?.updated ?? check?.requested ?? 0) : 0,
+            ),
           state,
           vote?.verdict === "approve"
             ? "ok"
