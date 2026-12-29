@@ -164,6 +164,10 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 
 - [x] Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
 
+## Independent task selection
+
+- [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.

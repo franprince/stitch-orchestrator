@@ -143,20 +143,26 @@ export class Loops {
     return (
       !this.occupied(repo) &&
       !hasIndividualTurn(this.db, this.boards.get(repo)?.board.workspace) &&
-      !this.batches?.([repo]).some(
-        (b) =>
-          b.repo === repo &&
-          [
-            "awaiting",
-            "checking",
-            "merging",
-            "closing",
-            "waiting",
-            "recovering",
-            "retryQueued",
-            "requeued",
-          ].includes(b.state),
-      )
+      !this.batches?.([repo]).some((batch) => {
+        if (batch.repo !== repo) return false;
+        if (batch.state !== "waiting" && batch.state !== "recovering")
+          return ["awaiting", "checking", "merging", "closing", "retryQueued", "requeued"].includes(
+            batch.state,
+          );
+        // A parked recovery owns the original PR, not every future task.
+        // Keep real CI and dispatch fences even when a recovery row exists.
+        return (
+          !this.turns.planner ||
+          !batch.recovery?.length ||
+          !!batch.localDispatchPending ||
+          (batch.publishingSince !== undefined &&
+            (this.turns.planner.elapsed?.(repo, batch.publishingSince) ??
+              Date.now() - batch.publishingSince) < 120000) ||
+          !!batch.scopeRepair?.publishing ||
+          !!batch.direct?.ci?.pending ||
+          waitingOnPC(batch)
+        );
+      })
     );
   }
   activity?: import("./activity").Activity;
@@ -1479,8 +1485,8 @@ export class Loops {
     const manualRevision = this.manualRevision;
     const now = Date.now();
     this.withAdvice(snap, this.githubFreshness(now), now, actions);
-    // Honor explicit requests and cached decisions first. Rotate the single
-    // new selection per poll across the live registry, including after restart.
+    // Honor explicit requests and cached decisions first. Rotate selection
+    // across the live registry, including after restart.
     const priority = (plan: Plan) =>
       plan.action === "ask" && plan.question.routine?.poll
         ? 2

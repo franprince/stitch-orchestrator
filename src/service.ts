@@ -199,7 +199,11 @@ if (cmd === "refresh-release") {
   const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
   coordinateWork(worker, releases, dependencies, panel.loops, () => panel.reviewOwner());
   if (panel.loopApps?.unified)
-    worker.turns.planner = { db: worker.q.db, limit: () => worker.controls.read().parallelBatches };
+    worker.turns.planner = {
+      db: worker.q.db,
+      limit: () => worker.controls.read().parallelBatches,
+      elapsed: (r, since) => worker.controls.elapsed(r, since),
+    };
   panel.loops?.poll();
   const dependenciesTask = lifecycle.schedule({
     name: "dependencies",

@@ -202,6 +202,10 @@ Revisit a confirmed same-head reminder only when all existing ownership, respons
 
 When a pytest exception assertion checks a new literal message for a call, consider the message and call as evidence for human or automated review. Omission of the message, quoting changes, duplicate cases, nonliteral patterns and missing historical comparisons must not create coverage.
 
+## Independent task selection
+
+A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
+
 ## Read-only inspection and base-branch advice
 
 50. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links. Keep the API advice verdict backward-compatible by emitting only pre-existing verdicts (`suggest`, `review`, `reject`, `stale`), returning `suggest` with the read-only base-branch reason when no conflict or high risk applies, and derive the neutral `Solo lectura` display, ordering, search label, and filter in `src/ui/loops.js` from `project.readOnly`.

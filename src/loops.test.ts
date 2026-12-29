@@ -15,6 +15,7 @@ import {
   StitchLoops,
   WrongProject,
 } from "./loop-api";
+import { LoopApps } from "./loop-apps";
 import { type LoopAutomation, LoopDecisions } from "./loop-automation";
 import { LoopCycle } from "./loop-cycle";
 import { LoopEffects } from "./loop-effects";
@@ -1085,6 +1086,7 @@ const discardVote = {
 };
 function automaticExample(
   answer: unknown = { action: "start", choice: 1, reason: "Alcance acotado." },
+  history: Batch[] = [],
 ) {
   const requests: RequestInit[] = [];
   const config: LoopAutomation = {
@@ -1107,7 +1109,7 @@ function automaticExample(
       });
     }) as typeof fetch,
   };
-  const app = example([], config);
+  const app = example(history, config);
   app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
   app.source.solutions = [solution("a")];
   const discarded: { id: string; reason: string }[] = [];
@@ -1116,6 +1118,65 @@ function automaticExample(
   };
   return { ...app, requests, discarded, config };
 }
+
+test("parked PR recoveries allow unrelated task selection while active and unconfirmed work still blocks it", async () => {
+  const make = (pr: number, state: string): Batch => ({
+    id: "batch-" + pr,
+    repo,
+    base_sha: "b".repeat(40),
+    items: [{ pr, head_sha: "a".repeat(40), paths: ["src/a.ts"], lines: 5 }],
+    attempt: 1,
+    started: Date.now() - 3600000,
+    state,
+    recovery: [
+      {
+        pr,
+        sha: "a".repeat(40),
+        status: state === "waiting" ? "waiting" : "queued",
+        reason: "Requires fresh evidence",
+      },
+    ],
+  });
+  const history: Batch[] = [
+    make(451, "recovering"),
+    { ...make(424, "waiting"), publishingSince: Date.now() - 24 * 3600000 },
+  ];
+  const { db, loops, started, requests } = automaticExample(undefined, history);
+  const membership = new LoopApps(
+    db,
+    [repo],
+    () => "w",
+    () => false,
+    "test",
+  );
+  membership.api.workspaces = async () => [
+    {
+      name: "workspaces/w",
+      repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+    },
+  ];
+  membership.api.workspaceBranch = async () => "develop";
+  await membership.migrate([repo]);
+  loops.turns.planner = { db, limit: () => 4 };
+  for (const lock of [
+    make(23, "checking"),
+    make(24, "retryQueued"),
+    { ...make(25, "recovering"), localDispatchPending: true },
+    { ...make(26, "waiting"), publishingSince: Date.now() },
+  ]) {
+    history.push(lock);
+    await loops.tick();
+    expect(requests).toHaveLength(0);
+    history.pop();
+  }
+  await loops.tick();
+  expect(requests).toHaveLength(1);
+  expect(started).toEqual(["a"]);
+  expect(history.map((b) => b.state)).toEqual(["recovering", "waiting"]);
+  expect(db.query("SELECT tasks FROM project_registry WHERE repo=?").get(repo)).toEqual({
+    tasks: 1,
+  });
+});
 
 test("automatic starts use the best suggested alternative, share capacity and avoid repeating an uncertain POST", async () => {
   const { loops, db, source, api, restart, requests } = automaticExample();

@@ -1166,6 +1166,7 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
     expect(doc).not.toMatch(/^(<<<<<<<|=======|>>>>>>>)/m);
     for (const heading of [
       "## Recovery from stalled reviews",
+      "## Independent task selection",
       "## Read-only inspection and base-branch advice",
     ]) {
       const headingMatches = doc.match(new RegExp(`^${heading}$`, "gm")) ?? [];
