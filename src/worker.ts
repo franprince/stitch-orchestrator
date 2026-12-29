@@ -418,6 +418,18 @@ export class Worker {
   isPlanning(repo: Repo) {
     return this.planNotes.isPlanning(repo);
   }
+  private noteLoopWait(repo: Repo, source: { num: number; sha: string }, independent: boolean) {
+    this.note(
+      repo,
+      {
+        status: "eligible",
+        ...(independent && { waitingForLoop: true }),
+        reason: "Falta la aprobación de Loop para el commit y la base actuales.",
+      },
+      source,
+    );
+  }
+
   private routineCoolingDown(repo: Repo, id: string) {
     const until = loopBudget(this.q.db).routineRetryAt(id);
     if (!until) return false;
@@ -1173,15 +1185,7 @@ export class Worker {
         if (!result) return "continue";
         const { j, rejected } = result;
         if (result.loopWait) {
-          this.note(
-            r,
-            {
-              status: "eligible",
-              waitingForLoop: true,
-              reason: "Falta la aprobación de Loop para el commit y la base actuales.",
-            },
-            j,
-          );
+          this.noteLoopWait(r, j, true);
           return "continue";
         }
         if (rejected) {
@@ -1564,149 +1568,193 @@ export class Worker {
     };
     const ctx = { api: limitedApi, pullCache, getBase, checkPriorReady };
 
-    await runOrderedWithConcurrency(
-      candidates,
-      inspectConcurrency,
-      (candidate, _index, signal) =>
-        this.inspectIndividualCandidate(
-          candidate.request,
-          candidate.parent,
-          candidate.manual,
-          open,
-          ctx,
-          signal,
-        ),
-      async (res, candidate) => {
-        if (first && (items.length >= batchSize || inspected >= maxBatchSize)) return "stop";
-        const { request, parent, manual, isAutomatic, isolated } = candidate;
-        if (first && isolated) return "continue";
-        inspected++;
-        if (res.kind === "aborted" || res.kind === "skip") return "continue";
-        if (res.kind === "loopWait") {
-          // An individually queued replacement has passed priorReady and
-          // still needs Loop admission. Keep first refusal next tick, but
-          // let independent admitted PRs use this idle turn in the meantime.
-          waitingForLoop =
-            candidates.length === 1 &&
-            parent === owner &&
-            parent?.items.length === 1 &&
-            !parent.previous_pr &&
-            !parent.scopeRepair &&
-            (!parent.pr || (!!parent.direct && parent.pr === request.num)) &&
-            ((parent.astra?.interrupted === true &&
-              !parent.session &&
-              !parent.cloud?.jobs.length &&
-              !includesRevision(parent, request.num, request.sha)) ||
-              canRefreshBase(parent, request.sha, res.base));
-          this.note(
-            r,
-            {
-              status: "eligible",
-              ...(waitingForLoop && { waitingForLoop: true }),
-              reason: "Falta la aprobación de Loop para el commit y la base actuales.",
-            },
-            request,
-          );
-          return "continue";
-        }
-        if (res.kind === "integrating") {
-          open.integrating(parent?.pr);
-          return "continue";
-        }
-        const reject = (message: string) => {
-          this.note(r, { status: "blocked", reason: message }, request);
-          if (manual && !isAutomatic) this.rejectRequest(request, message);
-          return undefined;
-        };
-        if (res.kind === "reject") {
-          reject(res.reason);
-          return "continue";
-        }
-        if (res.kind === "blockedRecovery") {
-          if (parent) this.recordRecovery(parent, [res.blocked]);
-          return "continue";
-        }
-        let plan: Plan | undefined;
-        if (!this.admitted(api, r, res.item, res.base_sha, reject)) {
-          if (parent && !manual && !parent.pr && !parent.previous_pr) {
-            plan = await this.repairPlan(r, res.item, res.base_sha, parent.id, {
-              pull: res.latest,
-              changesRequested: false,
-              sourceCI: res.previousPC ? undefined : Boolean(res.failure),
-            });
+    const evaluate = (entries: typeof candidates) =>
+      runOrderedWithConcurrency(
+        entries,
+        inspectConcurrency,
+        (candidate, _index, signal) =>
+          this.inspectIndividualCandidate(
+            candidate.request,
+            candidate.parent,
+            candidate.manual,
+            open,
+            ctx,
+            signal,
+          ),
+        async (res, candidate) => {
+          if (first && (items.length >= batchSize || inspected >= maxBatchSize)) return "stop";
+          const { request, parent, manual, isAutomatic, isolated } = candidate;
+          if (first && isolated) return "continue";
+          inspected++;
+          if (res.kind === "aborted" || res.kind === "skip") return "continue";
+          if (res.kind === "loopWait") {
+            // An individually queued replacement has passed priorReady and
+            // still needs Loop admission. Keep first refusal next tick, but
+            // let independent admitted PRs use this idle turn in the meantime.
+            const yieldProject =
+              candidates.length === 1 &&
+              parent === owner &&
+              parent?.items.length === 1 &&
+              !parent.previous_pr &&
+              !parent.scopeRepair &&
+              (!parent.pr || (!!parent.direct && parent.pr === request.num)) &&
+              ((parent.astra?.interrupted === true &&
+                !parent.session &&
+                !parent.cloud?.jobs.length &&
+                !includesRevision(parent, request.num, request.sha)) ||
+                (parent.direct &&
+                  !parent.direct.ci?.pending &&
+                  parent.reviewVerdict === "ok" &&
+                  !includesRevision(parent, request.num, request.sha)) ||
+                canRefreshBase(parent, request.sha, res.base));
+            if (yieldProject) waitingForLoop = true;
+            this.noteLoopWait(r, request, yieldProject);
+            return "continue";
           }
-        } else if (res.failure === "waiting") {
-          this.note(r, { status: "blocked", reason: sourceCIWaiting }, request);
-        } else if (isAutomatic && (res.item.conflict || inspectionOnly(res.item) || res.failure)) {
-          reject("Se espera un PR sin conflictos, sin inspección obligatoria y con CI válido.");
-        } else {
-          plan = {
-            repo: r,
-            base_sha: res.base_sha,
-            items: [res.item],
-            isolatedFrom: parent?.id,
-            resumeRepair:
-              parent?.message === mismatchedSession && parent.items[0]?.head_sha === request.sha
-                ? parent.previous_pr
-                : undefined,
-            manual,
-            previousPC: res.previousPC,
-            sourceFailures: res.failure ? [res.failure] : undefined,
+          if (res.kind === "integrating") {
+            open.integrating(parent?.pr);
+            return "continue";
+          }
+          const reject = (message: string) => {
+            this.note(r, { status: "blocked", reason: message }, request);
+            if (manual && !isAutomatic) this.rejectRequest(request, message);
+            return undefined;
           };
-        }
-        if (!plan) {
-          if (first && inspected >= maxBatchSize) return "stop";
-          return "continue";
-        }
-        const item = plan.items[0];
-        if (
-          isolated ||
-          plan.scopeRepair ||
-          plan.sourceFailures ||
-          item.conflict ||
-          largeChange(item) ||
-          inspectionOnly(item)
-        ) {
-          if (!first) {
-            winner = {
-              ...plan,
-              astraBatch: request.astraBatch,
-              automaticReview: isAutomatic,
-            };
-            const verified = this.verifiedScopeRepairs.get(plan);
-            if (verified) {
-              this.verifiedScopeRepairs.delete(plan);
-              this.verifiedScopeRepairs.set(winner, verified);
-            }
-            return "stop";
+          if (res.kind === "reject") {
+            reject(res.reason);
+            return "continue";
           }
-          if (inspected >= maxBatchSize) return "stop";
+          if (res.kind === "blockedRecovery") {
+            if (parent) this.recordRecovery(parent, [res.blocked]);
+            return "continue";
+          }
+          let plan: Plan | undefined;
+          if (!this.admitted(api, r, res.item, res.base_sha, reject)) {
+            if (parent && !manual && !parent.pr && !parent.previous_pr) {
+              plan = await this.repairPlan(r, res.item, res.base_sha, parent.id, {
+                pull: res.latest,
+                changesRequested: false,
+                sourceCI: res.previousPC ? undefined : Boolean(res.failure),
+              });
+            }
+          } else if (res.failure === "waiting") {
+            this.note(r, { status: "blocked", reason: sourceCIWaiting }, request);
+          } else if (
+            isAutomatic &&
+            (res.item.conflict || inspectionOnly(res.item) || res.failure)
+          ) {
+            reject("Se espera un PR sin conflictos, sin inspección obligatoria y con CI válido.");
+          } else {
+            plan = {
+              repo: r,
+              base_sha: res.base_sha,
+              items: [res.item],
+              isolatedFrom: parent?.id,
+              resumeRepair:
+                parent?.message === mismatchedSession && parent.items[0]?.head_sha === request.sha
+                  ? parent.previous_pr
+                  : undefined,
+              manual,
+              previousPC: res.previousPC,
+              sourceFailures: res.failure ? [res.failure] : undefined,
+            };
+          }
+          if (!plan) {
+            if (first && inspected >= maxBatchSize) return "stop";
+            return "continue";
+          }
+          const item = plan.items[0];
+          if (
+            isolated ||
+            plan.scopeRepair ||
+            plan.sourceFailures ||
+            item.conflict ||
+            largeChange(item) ||
+            inspectionOnly(item)
+          ) {
+            if (!first) {
+              winner = {
+                ...plan,
+                astraBatch: request.astraBatch,
+                automaticReview: isAutomatic,
+              };
+              const verified = this.verifiedScopeRepairs.get(plan);
+              if (verified) {
+                this.verifiedScopeRepairs.delete(plan);
+                this.verifiedScopeRepairs.set(winner, verified);
+              }
+              return "stop";
+            }
+            if (inspected >= maxBatchSize) return "stop";
+            return "continue";
+          }
+          const skip = batchExclusion(items, item);
+          if (skip) {
+            this.note(r, { status: "eligible", reason: skip.reason }, request);
+            if (first && inspected >= maxBatchSize) return "stop";
+            return "continue";
+          }
+          first ??= plan;
+          items.push({
+            ...item,
+            queuedReview: {
+              manual,
+              parent: parent?.id,
+              previousPC: plan.previousPC,
+            },
+          });
+          if (items.length >= batchSize || inspected >= maxBatchSize) return "stop";
           return "continue";
+        },
+        {
+          shouldStop: () => this.controls.stopped(r),
+          shouldSkip: (candidate) => Boolean(first && candidate.isolated),
+          maxAhead: () => Math.max(inspectConcurrency, batchSize - items.length),
+        },
+      );
+    await evaluate(candidates);
+    if (waitingForLoop && !requests.length && !open.hasIntegrating()) {
+      // fillPlan excludes every claimed source. Check older, independently
+      // admitted original-PR recoveries through their own parent first.
+      const base = await getBase();
+      const alternatives: typeof candidates = [];
+      for (const [num, parent] of reserved) {
+        if (
+          parent === owner ||
+          parent.state !== "recovering" ||
+          parent.items.length !== 1 ||
+          parent.manual ||
+          parent.previous_pr ||
+          parent.scopeRepair ||
+          parent.pr !== num ||
+          !parent.direct ||
+          parent.direct.ci?.pending ||
+          parent.reviewVerdict !== "ok"
+        )
+          continue;
+        const row = parent.recovery?.find((r) => r.pr === num && r.status === "queued" && !r.next);
+        if (
+          !row?.sha ||
+          !open.rows.some((p) => p.number === num && p.head.sha === row.sha && !p.draft) ||
+          !this.currentLoopHold(parent, num)
+        )
+          continue;
+        const request = { repo: r, num, sha: row.sha };
+        if (!this.loopAdmission?.(r, num, row.sha, base)) {
+          this.noteLoopWait(r, request, true);
+          continue;
         }
-        const skip = batchExclusion(items, item);
-        if (skip) {
-          this.note(r, { status: "eligible", reason: skip.reason }, request);
-          if (first && inspected >= maxBatchSize) return "stop";
-          return "continue";
-        }
-        first ??= plan;
-        items.push({
-          ...item,
-          queuedReview: {
-            manual,
-            parent: parent?.id,
-            previousPC: plan.previousPC,
-          },
+        alternatives.push({
+          request,
+          parent,
+          manual: false,
+          isAutomatic: false,
+          isolated: true,
         });
-        if (items.length >= batchSize || inspected >= maxBatchSize) return "stop";
-        return "continue";
-      },
-      {
-        shouldStop: () => this.controls.stopped(r),
-        shouldSkip: (candidate) => Boolean(first && candidate.isolated),
-        maxAhead: () => Math.max(inspectConcurrency, batchSize - items.length),
-      },
-    );
+        if (alternatives.length + inspected >= maxBatchSize) break;
+      }
+      await evaluate(alternatives);
+    }
     if (winner) return winner;
     const excluded = new Set<number>();
     for (const request of requests) excluded.add(request.num);
@@ -1734,8 +1782,12 @@ export class Worker {
       return group;
     }
     // Preserve any per-PR waits discovered during individual recovery.
-    if ((!owner || waitingForLoop) && !requests.length && !open.integrating())
-      return this.fillPlan(r, api, open.rows, undefined, excluded, maxBatchSize, pullCache);
+    if ((!owner || waitingForLoop) && !requests.length && !open.integrating()) {
+      const capacity = waitingForLoop ? maxBatchSize - inspected : maxBatchSize;
+      if (capacity > 0)
+        return this.fillPlan(r, api, open.rows, undefined, excluded, capacity, pullCache);
+      return;
+    }
     if (!this.planNotes.hasProjectNote(r))
       this.note(r, {
         status: "eligible",

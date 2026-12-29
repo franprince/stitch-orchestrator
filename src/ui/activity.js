@@ -254,7 +254,7 @@
       } else {
         if (p?.blocked || turn.status === "blocked") label = "Bloqueado";
         else if (turn.status === "planning") label = "Evaluando";
-        else if (p?.waitingForLoop === n && n) label = "Espera Loop";
+        else if (n ? turn.loopWaiting === n : p?.waitingForLoop) label = "Espera Loop";
         if (p?.blockerPR) reason = "#" + p.blockerPR + " · " + reason;
       }
       projects.push(

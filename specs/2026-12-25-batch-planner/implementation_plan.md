@@ -13,3 +13,5 @@ Use persisted batch and recovery states to restrict planning and dashboard avail
 ## Isolated waits and recovery admission
 
 Use the newest actionable project reservation while retaining all per-source exclusions. Record Loop waits only during ordered consumption. Attempt a verified recovery before considering fresh work. For a split timeout, bind the repair to the original task, exact revision and review evidence. Recheck current ownership and use the durable delivery receipt. Preserve all other timeout and approval guards.
+
+Reuse ordered candidate evaluation for a bounded second pass over current direct recoveries. Require fresh admission and the existing claim checks before dispatch. Keep the preferred recovery first on each tick.

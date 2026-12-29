@@ -156,30 +156,55 @@ function batchProgress(
     (r) => r.repo,
   );
   return turns.flatMap<BatchProgress>((turn) => {
-    const { repo, eligible, loopWaiting = 0 } = turn;
+    const { repo, eligible } = turn;
     const batches = projects.get(repo) ?? [];
     const pending = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
     const reserved = reservations(batches, repo);
-    const owner = pending ?? displayReservation(reserved, worker).owner;
-    if (!eligible && !owner && turn.status !== "pc") return [];
-    const base = { repo, eligible, waitingForLoop: loopWaiting };
+    const { owner: project, loopWait } = displayReservation(reserved, worker);
+    const owner = pending ?? project;
+    if (!eligible && !owner && !loopWait && turn.status !== "pc") return [];
+    const current = pulls.get(repo) ?? [];
+    const candidates = current.filter((r) => r.processing?.status === "eligible");
+    // A recovery can be ahead of the GitHub inventory. Count the planner's
+    // current wait once, even when its PR also appears in the eligible rows.
+    const waiting = new Set(
+      candidates.filter((r) => r.processing?.waitingForLoop).map((r) => r.num),
+    );
+    if (loopWait) waiting.add(loopWait.pr);
+    const base = { repo, eligible, waitingForLoop: waiting.size };
     if (turn.status === "blocked" && turn.reason)
       return [{ ...base, reason: turn.reason, blocked: true }];
     if (turn.status === "active")
       return [{ ...base, reason: turn.reason || "El proyecto ya tiene un lote activo." }];
     if (turn.status === "pc" || turn.status === "full") return [{ ...base, reason: turn.reason! }];
-    const current = pulls.get(repo) ?? [];
+    if (!owner && waiting.size) {
+      const others = candidates.filter((r) => !waiting.has(r.num));
+      if (others.length || waiting.size > 1) {
+        const approvals =
+          waiting.size +
+          (waiting.size === 1 ? " PR espera" : " PRs esperan") +
+          " la aprobación de Loop (" +
+          [...waiting].map((n) => "#" + n).join(", ") +
+          ").";
+        const evaluation =
+          turn.status === "waiting" && others.length && turn.reason
+            ? turn.reason
+            : others.length
+              ? "El worker evalúa por separado " +
+                (others.length === 1
+                  ? "el PR #" + others[0].num
+                  : "los otros " + others.length + " PRs") +
+                "."
+              : "";
+        return [{ ...base, reason: [approvals, evaluation].filter(Boolean).join(" ") }];
+      }
+      if (loopWait) return [{ ...base, blockerPR: loopWait.pr, reason: loopWait.reason }];
+    }
     const owns = (pr: number) =>
       pending
         ? pending.items.some((i) => i.pr === pr)
         : owner && reserved.get(pr) === owner && !passiveReservation(owner, pr);
-    const sources = owner
-      ? current.filter((r) => owns(r.num))
-      : current.filter(
-          (r) =>
-            r.processing?.status === "eligible" &&
-            (loopWaiting === eligible || !r.processing.waitingForLoop),
-        );
+    const sources = owner ? current.filter((r) => owns(r.num)) : candidates;
     const source =
       sources.find((r) => r.processing?.waitingForLoop) ??
       sources.find((r) => r.processing?.until || worker.planningNote(r)) ??
@@ -236,7 +261,10 @@ function batchProgress(
     const reason =
       turn.status === "planning"
         ? "El worker evalúa el próximo lote."
-        : turn.reason || "Sin motivo de espera registrado en la última evaluación.";
+        : turn.reason ||
+          (candidates.length === 1
+            ? "El PR #" + candidates[0].num + " espera la próxima evaluación del worker."
+            : "Los PRs elegibles esperan la próxima evaluación del worker.");
     return [{ ...base, reason }];
   });
 }

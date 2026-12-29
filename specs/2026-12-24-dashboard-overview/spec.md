@@ -95,3 +95,5 @@ Keep live worker activity pinned across views and filters, independent of batch 
 ## Activity and available batch slots
 
 Give running work, waits, native batch slots and worker events separate views in the sticky panel. Count all current tasks, excluding queued, paused and stale work from the running count. Explain each project's capacity and blocking PR from the complete inventory. Differentiate waits that reserve only a PR. Keep the last reading visible on failed polls.
+
+Explain a mixed queue with the specific PRs waiting for Loop and the remaining candidate count, including when a deferred recovery is newer than the project inventory.
