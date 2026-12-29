@@ -28273,6 +28273,9 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
   expect(helpHtml).not.toContain("EXPECTED_");
   expect(helpHtml).not.toContain("pytest.raises");
   expect(helpHtml).toContain("Reintentar consulta");
+  expect(helpHtml).toContain("Errores de carga y reintentos");
+  expect(helpHtml).toContain("vuelve a aplicar y consultar el cambio que falló");
+  expect(helpHtml).toContain("refresca el alcance visible");
 
   // Technical disclosures are native <details> collapsed by default
   const detailsBlocks = helpHtml.match(/<details\b[^>]*>[\s\S]*?<\/details>/g) ?? [];
