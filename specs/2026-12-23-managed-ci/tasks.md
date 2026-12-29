@@ -53,3 +53,8 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Tested per-project choices, rejected unsupported modes, pauses, stale writes, manual routing and automatic expiry.
 - [x] Verified Biome, typecheck, 1,389 Bun tests and 105 dispatcher tests. Documented timer installation and rollback. Production verification follows the merged release.
+
+## Rebuild selections with stale test merges
+
+- [x] Reproduced the stale first parent on compatible approved branches. No stale tree can be published, even when just one source is stale.
+- [x] Exercised divergent ancestry, update gating, interruption, missing responses and fresh selection. Checked guides, Biome, TypeScript, 1,391 Bun tests and 105 PC tests locally. Production verification is separate.

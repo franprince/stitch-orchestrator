@@ -6,14 +6,19 @@ import { githubFeedback } from "./github-review";
 import { loopCI } from "./loop-ci";
 import { fingerprint, type LoopEffects, reviewSlots } from "./loop-effects";
 import { loopFallback, trustedCI } from "./managed-ci";
-import { createVerifiedCommit, mergeTree } from "./original-pr";
+import { createVerifiedCommit, testMerge } from "./original-pr";
 import { fullName } from "./queue";
 import { batchExclusion, inspectionOnly, largeChange } from "./review-model";
 import { oid } from "./review-patch";
 
 const repo = "bookmark-save";
 const collectMs = 5 * 60000;
-export type Approved = { item: Item; base: string; check: () => Promise<unknown> };
+export type Approved = {
+  item: Item;
+  base: string;
+  check: () => Promise<unknown>;
+  refresh?: (previous: string) => Promise<boolean>;
+};
 type Member = { pr: number; sha: string };
 type Individual = Member & { reviewUntil?: number };
 type Group = {
@@ -100,19 +105,23 @@ async function combinedTree(api: API, offers: Approved[]) {
     if (commit.sha !== base || !oid.test(commit.tree?.sha)) throw Error("Missing base");
     return { sha: commit.tree.sha as string, files: await tree(api, commit.tree.sha) };
   };
-  const offerTree = async ({ check }: Approved) => {
-    const pull = await check();
+  const offerTree = async (offer: Approved) => {
+    const pull = await offer.check();
     if (!pull) return;
-    const merged = await mergeTree(api, pull, base);
-    if (!oid.test(merged)) return;
-    return tree(api, merged);
+    const merged = await testMerge(api, pull);
+    if (typeof merged === "string") return;
+    if (merged.base !== base) return { offer, previous: merged.base };
+    return tree(api, merged.tree);
   };
   const [origin, ...incomingTrees] = await Promise.all([baseTree(), ...offers.map(offerTree)]);
+  if (incomingTrees.some((t) => !t)) return;
+  const stale = incomingTrees.flatMap((t) => (t && "offer" in t ? [t] : []));
+  if (stale.length) return stale;
   const original = origin.files;
   const changes = new Map<string, Blob>();
   for (let i = 0; i < offers.length; i++) {
     const incoming = incomingTrees[i];
-    if (!incoming) return;
+    if (!(incoming instanceof Map)) return;
     const paths = new Set(offers[i].item.paths);
     for (const [path, next] of incoming) {
       const old = original.get(path);
@@ -358,6 +367,31 @@ export class BookmarkGroup {
       const tree = await combinedTree(api, offered);
       if (!tree) {
         this.done(true);
+        return;
+      }
+      if (Array.isArray(tree)) {
+        // Never combine stale trees. A different individual already in CI
+        // can change develop again, so let that turn finish first.
+        if (!(await current())) return;
+        if (tree.some(({ offer }) => !offer.refresh)) {
+          this.done(true);
+          return;
+        }
+        if (state.separate?.length) {
+          this.done();
+          return;
+        }
+        for (const { offer, previous } of tree) {
+          if (!(await current())) return;
+          const refreshed = await offer.refresh?.(previous);
+          if (!this.current()) return;
+          if (!refreshed) {
+            this.done(true);
+            return;
+          }
+        }
+        // Only a fresh selection can use the updated heads.
+        this.done();
         return;
       }
       if (!(await current())) return;
