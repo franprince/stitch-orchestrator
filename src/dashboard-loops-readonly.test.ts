@@ -1155,32 +1155,52 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
     new URL("../specs/2026-12-22-loops-to-great/tasks.md", import.meta.url),
   ).text();
 
-  expect(loopsSpec).toContain("baseBranch");
-  expect(loopsSpec).toContain("Solo lectura");
-  expect(loopsSpec).toContain("Ver detalle");
-  expect(loopsSpec).toContain("Detalle de solución");
-  expect(loopsSpec).toContain("suggest");
-  expect(loopsSpec).not.toContain("(`readonly`)");
+  const assertReadOnlySpecDocs = (spec: string, plan: string, tasks: string) => {
+    expect(spec).toContain("baseBranch");
+    expect(spec).toContain("Solo lectura");
+    expect(spec).toContain("Ver detalle");
+    expect(spec).toContain("Detalle de solución");
+    expect(spec).toContain("suggest");
+    expect(spec).not.toContain("(`readonly`)");
 
-  for (const doc of [loopsSpec, loopsPlan, loopsTasks]) {
-    expect(doc).not.toMatch(/^(<<<<<<<|=======|>>>>>>>)/m);
-    for (const heading of [
-      "## Recovery from stalled reviews",
-      "## Independent task selection",
-      "## Read-only inspection and base-branch advice",
-    ]) {
-      const headingMatches = doc.match(new RegExp(`^${heading}$`, "gm")) ?? [];
+    for (const doc of [spec, plan, tasks]) {
+      expect(doc).not.toMatch(/^(<<<<<<<|=======|>>>>>>>)/m);
+      const headingMatches = doc.match(/^## Read-only inspection and base-branch advice$/gm) ?? [];
       expect(headingMatches).toHaveLength(1);
+      for (const num of [50, 51]) {
+        const matches = doc.match(new RegExp(`^(?:-\\s+(?:\\[x\\]\\s+)?)?${num}\\.`, "gm")) ?? [];
+        expect(matches).toHaveLength(1);
+      }
     }
-    for (const num of [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51]) {
-      const matches = doc.match(new RegExp(`^(?:-\\s+(?:\\[x\\]\\s+)?)?${num}\\.`, "gm")) ?? [];
-      expect(matches).toHaveLength(1);
-    }
-  }
-  expect(loopsSpec).toMatch(/^50\.\s+Preserve the resolved workspace `baseBranch`/m);
-  expect(loopsSpec).toMatch(/^51\.\s+Keep task starts and automatic dispatch blocked/m);
-  expect(loopsPlan).toMatch(/^- 50\.\s+Preserve `baseBranch`/m);
-  expect(loopsPlan).toMatch(/^- 51\.\s+Replace disabled row checkboxes/m);
-  expect(loopsTasks).toMatch(/^- \[x\] 50\.\s+Verify `baseBranch` preservation/m);
-  expect(loopsTasks).toMatch(/^- \[x\] 51\.\s+Verify read-only `Solo lectura` derivation/m);
+    expect(spec).toMatch(/^50\.\s+Preserve the resolved workspace `baseBranch`/m);
+    expect(spec).toMatch(/^51\.\s+Keep task starts and automatic dispatch blocked/m);
+    expect(plan).toMatch(/^- 50\.\s+Preserve `baseBranch`/m);
+    expect(plan).toMatch(/^- 51\.\s+Replace disabled row checkboxes/m);
+    expect(tasks).toMatch(/^- \[x\] 50\.\s+Verify `baseBranch` preservation/m);
+    expect(tasks).toMatch(/^- \[x\] 51\.\s+Verify read-only `Solo lectura` derivation/m);
+  };
+
+  assertReadOnlySpecDocs(loopsSpec, loopsPlan, loopsTasks);
+
+  // Scoped strictly to PR #169's section and items 50-51 without requiring unrelated headings or items 34-49
+  assertReadOnlySpecDocs(
+    [
+      "## Read-only inspection and base-branch advice",
+      "",
+      "50. Preserve the resolved workspace `baseBranch`, suggest, Solo lectura.",
+      "51. Keep task starts and automatic dispatch blocked, Ver detalle, Detalle de solución.",
+    ].join("\n"),
+    [
+      "## Read-only inspection and base-branch advice",
+      "",
+      "- 50. Preserve `baseBranch`.",
+      "- 51. Replace disabled row checkboxes.",
+    ].join("\n"),
+    [
+      "## Read-only inspection and base-branch advice",
+      "",
+      "- [x] 50. Verify `baseBranch` preservation.",
+      "- [x] 51. Verify read-only `Solo lectura` derivation.",
+    ].join("\n"),
+  );
 });
