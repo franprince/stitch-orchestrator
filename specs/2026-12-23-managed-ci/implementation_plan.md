@@ -22,3 +22,7 @@ Verify the direct job independently of the workflow status in the worker and PC 
 ## Keep an individual turn after a branch update
 
 Use the exact previous head and the workspace's sent update receipt to bind a short review window to the new head in bookmark_groups. Reuse Loop review and fresh offers before selecting the new revision for individual verification. Give unvisited synchronized heads a chance ahead of ordinary unvisited tasks. Check restart, expiry and competing selections in the scheduler tests and verify the deployed queue against GitHub.
+
+## Recover stalled Bookmark Save tasks
+
+Select at most one stalled task per cycle alongside ordinary reviews. Recheck the current private PR and its complete file metadata, active insights, branch ownership, task, feedback and live base. Ask only the original task for a narrower patch or missing evidence using a durable receipt. Cover stale heads, shared tasks, paused controls, incomplete evidence and restarts. Observe subsequent fresh review and real CI against develop after the worker rollout.

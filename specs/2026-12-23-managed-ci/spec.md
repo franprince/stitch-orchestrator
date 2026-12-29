@@ -35,3 +35,7 @@ Recognize a pending direct Bookmark Save run only when its unique matching job i
 ## Keep an individual turn after a branch update
 
 A confirmed worker update of the first individual Bookmark Save PR keeps its place for up to 15 minutes from the request while the new head is reviewed. Only a fresh offer for that head can restore individual CI selection. Expiry, an ambiguous update, a different source or another push must release the reservation. Preserve the order of existing individual work when splitting unrelated groups. All existing review, task, base and CI checks still apply.
+
+## Recover stalled Bookmark Save tasks
+
+A verified open, private Bookmark Save PR may require new evidence before it can be reviewed. Detect a confirmed excess over the line limit, an unaddressed request for regression coverage and a confirmed wait on a failed task. Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
