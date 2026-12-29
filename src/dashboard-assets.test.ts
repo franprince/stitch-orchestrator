@@ -364,7 +364,7 @@ test("standalone stitch-ui CSS and JS load with 200 under deploy/dokploy-ui.yml 
 });
 
 test("editing any UI CSS or JS file rotates the versioned asset URL on rebuild/restart", () => {
-  expect(dashboardCssFiles.length + dashboardJsFiles.length).toBe(15);
+  expect(dashboardCssFiles.length + dashboardJsFiles.length).toBe(16);
 
   const dir = mkdtempSync(join(tmpdir(), "stitch-ui-assets-"));
   try {
@@ -453,4 +453,32 @@ test("preview server enforces per-response CSP script nonce matching the externa
     proc.kill();
     await proc.exited;
   }
+});
+
+test("live activity requires login and retains short tasks without exposing errors", async () => {
+  const { panel, cookie } = createTestPanel();
+  const send = (value = "") =>
+    panel.handle(
+      new Request("https://stitch.example/dashboard/activity", { headers: { cookie: value } }),
+    );
+  expect((await send()).status).toBe(401);
+  const activity = panel.worker.activity;
+  const gate = Promise.withResolvers<void>();
+  const jobs = Array.from({ length: 6 }, (_, i) => activity.run("Job " + i, () => gate.promise));
+  const live = await (await send(cookie)).json();
+  expect(live.running).toHaveLength(6);
+  expect(live.limit).toBe(4);
+  gate.resolve();
+  await Promise.all(jobs);
+  await expect(
+    activity.run("Job", async () => {
+      throw Error("private-token");
+    }),
+  ).rejects.toThrow();
+  const done = await (await send(cookie)).json();
+  expect(done.running).toEqual([]);
+  expect(done.events[0].description).toBe("Error · Job");
+  expect(JSON.stringify(done)).not.toContain("private-token");
+  for (let i = 0; i < 110; i++) activity.record(String(i));
+  expect(activity.snapshot().events).toHaveLength(100);
 });

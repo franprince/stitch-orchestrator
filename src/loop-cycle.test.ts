@@ -1147,10 +1147,21 @@ test("an approved Loop review supplies scope once across restarts, never across 
   await s.loops.tick();
   expect(s.events[0]).toEndWith("/trig_shared/fire");
   expect(s.loops.pendingReview(repo, 8, head)).toBe("running");
+  expect(s.loops.activeTasks()).toEqual([
+    {
+      repo,
+      title: "#8 · Calculate",
+      state: "CLAUDE_REVIEW",
+      stale: false,
+      updated: 0,
+      paused: false,
+    },
+  ]);
   s.sign("verified");
   const restarted = s.boot();
   await restarted.tick();
   expect(restarted.allowsReview(repo, 8, head, base)).toBeTrue();
+  expect(restarted.activeTasks()).toHaveLength(0);
   const { item } = await inspectSource(s.api, repo, 8, head);
   const scope = new AstraScope(
     s.db,
@@ -2248,6 +2259,7 @@ test("a Claude 429 transfers exactly once across PCs and restarts, pins the verd
   const s = overflowFixture();
   await s.loops.tick();
   expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  expect(s.loops.activeTasks().map((t) => t.state)).toEqual(["CODEX_QUEUED"]);
   const jobs = (await Promise.all([s.take(), s.take()])).filter((x) => x !== null);
   expect(jobs).toHaveLength(1);
   const job = jobs[0];
@@ -2255,6 +2267,7 @@ test("a Claude 429 transfers exactly once across PCs and restarts, pins the verd
   expect(job.context?.title).toBe(s.task.title);
   expect(JSON.stringify(job)).not.toContain("token");
   expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-running");
+  expect(s.loops.activeTasks().map((t) => t.state)).toEqual(["CODEX_REVIEW"]);
   expect(new LoopEffects(s.db).recentReviews(repo)).toEqual([]);
   await s.boot().tick();
   expect(s.events).toHaveLength(1);

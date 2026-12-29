@@ -578,3 +578,59 @@ dialog .processing-info {
     justify-content: flex-start;
   }
 }
+
+#live-work {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  max-height: 34dvh;
+  overflow: auto;
+  background: var(--inset);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.live-head {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 10px var(--pad);
+  gap: 6px;
+}
+#live-heading {
+  font-size: 16px;
+}
+#live-status,
+.live-detail {
+  color: var(--muted);
+}
+#live-jobs {
+  max-height: max(88px, 16dvh);
+  overflow: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.live-job {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  border-top: 1px solid var(--border);
+  padding: 10px var(--pad);
+  overflow-wrap: anywhere;
+}
+.live-job strong {
+  color: var(--blue);
+}
+#live-work summary {
+  border-top: 1px solid var(--border);
+  padding: 7px var(--pad);
+  color: var(--purple);
+}
+#live-log {
+  max-height: 5.4em;
+  line-height: 1.7;
+  overflow: auto;
+  padding: 0 var(--pad);
+  overflow-wrap: anywhere;
+}
+#live-log span {
+  margin-right: 12px;
+}
