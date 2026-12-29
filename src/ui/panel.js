@@ -5484,6 +5484,13 @@ function projectControls(initialRepo) {
           "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
         ),
       );
+    let billingExpiryTimer = 0;
+    const clearBillingTimer = () => {
+      if (billingExpiryTimer) {
+        clearTimeout(billingExpiryTimer);
+        billingExpiryTimer = 0;
+      }
+    };
     const policy = track(
       select("ci", ci, [
         ["auto", "GitHub con respaldo en la PC"],
@@ -5492,22 +5499,39 @@ function projectControls(initialRepo) {
       ci,
     );
     const hint = note("");
+    const activeBilling = activeBillingRoute(repo);
+    const billingBox = activeBilling ? billingRouteCallout(activeBilling) : null;
     const describe = () => {
       hint.textContent =
         policy.value === "auto"
           ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
           : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
+      if (billingBox) {
+        const alive = activeBilling && activeBilling.until > Date.now();
+        billingBox.hidden = policy.value !== "auto" || !alive;
+      }
     };
     policy.onchange = () => {
       describe();
       syncDirty();
     };
     describe();
+    if (billingBox && activeBilling) {
+      const remainingMs = activeBilling.until - Date.now();
+      if (remainingMs > 0) {
+        billingExpiryTimer = setTimeout(() => {
+          billingExpiryTimer = 0;
+          billingBox.remove();
+        }, remainingMs + 250);
+        $("detail").addEventListener("close", clearBillingTimer, { once: true });
+      }
+    }
     section(
       "workflow",
       "CI de pull requests",
       field("Ejecución de checks", policy),
       hint,
+      ...(billingBox ? [billingBox] : []),
       ...(workflows.length
         ? workflows.map(({ file, jobs }) =>
             div("project-workflow", el("code", "", file), span("muted", jobs.join(" · "))),
@@ -5587,6 +5611,123 @@ function projectControls(initialRepo) {
   };
 }
 
+function activeBillingRoute(repo) {
+  const billing = data.pcStatus?.billing;
+  if (!billing || billing.until <= Date.now()) return null;
+  if (repo && billing.repo !== repo) return null;
+  return billing;
+}
+function billingRouteCallout(billing) {
+  const remaining = Math.max(1, Math.ceil((billing.until - Date.now()) / 60000));
+  const box = div(
+    "github-limit-callout",
+    el(
+      "p",
+      "github-limit-title",
+      "Ruta directa a la PC por facturación activa hasta las " + timeOfDay(billing.until) + " ART",
+    ),
+    el(
+      "p",
+      "github-limit-body",
+      "GitHub rechazó la ejecución por facturación. Los PRs de Loop se verifican directo en la PC durante esta ventana (quedan " +
+        remaining +
+        " min); al vencer se reintenta en GitHub.",
+    ),
+  );
+  box.setAttribute("role", "status");
+  box.title = date(billing.until) + " · Buenos Aires";
+  return box;
+}
+function pcStatusSection() {
+  const billing = activeBillingRoute();
+  let billingValue;
+  if (billing) {
+    billingValue = span(
+      "orange",
+      billing.repo + " · Directo en PC hasta " + timeOfDay(billing.until) + " ART",
+    );
+    billingValue.title = date(billing.until) + " · Buenos Aires";
+  } else {
+    billingValue = span("muted", "Sin ventana activa");
+  }
+  const queue = data.pcStatus?.queue;
+  let queueValue;
+  let longWaitMinutes = 0;
+  if (queue && queue.count > 0 && queue.oldestSince) {
+    const waitMin = Math.max(0, Math.floor((Date.now() - queue.oldestSince) / 60000));
+    const longWait = waitMin >= 5;
+    if (longWait) longWaitMinutes = waitMin;
+    const waitText =
+      queue.count === 1
+        ? waitMin < 1
+          ? "Esperando runner de PC (< 1 min)"
+          : "Esperando runner de PC hace " + waitMin + " min"
+        : queue.count +
+          " " +
+          plural(queue.count, "PR esperando", "PRs esperando") +
+          " " +
+          (waitMin < 1 ? "(< 1 min)" : "hace " + waitMin + " min");
+    queueValue = span(longWait ? "orange" : "", waitText + " · sin telemetría directa de la PC");
+  } else {
+    queueValue = span("muted", "Sin pedidos pendientes");
+  }
+  const group = data.pcStatus?.bookmarkGroup;
+  let batchValue;
+  if (group?.active) {
+    const members = group.active.members.map((n) => "#" + n).join(", ");
+    batchValue = group.active.pr
+      ? "Integrando " + members + " en PR #" + group.active.pr
+      : "Preparando integración de " + members;
+  } else if (group?.waiting) {
+    const remaining = Math.max(0, Math.ceil((group.waiting.until - Date.now()) / 60000));
+    batchValue =
+      remaining > 0
+        ? "Reuniendo PR #" + group.waiting.pr + " · faltan " + remaining + " min para integrar"
+        : "Reuniendo PR #" + group.waiting.pr + " · esperando turno";
+  } else {
+    batchValue = span("muted", "Sin lote activo");
+  }
+  let separateValue;
+  if (group?.separate?.members?.length) {
+    const members = group.separate.members.map((n) => "#" + n).join(", ");
+    if (!group.active && group.separate.until) {
+      const remaining = Math.max(0, Math.ceil((group.separate.until - Date.now()) / 60000));
+      separateValue =
+        remaining > 0
+          ? members + " · quedan " + remaining + " min de ventana"
+          : members + " · en curso";
+    } else {
+      separateValue = members + " en cola";
+    }
+  } else {
+    separateValue = span("muted", "Sin PRs separados");
+  }
+  return [
+    el("h3", "", "Respaldo en PC y lotes"),
+    fields(
+      ["Ruta por facturación", billingValue],
+      ["Cola en PC", queueValue],
+      ["Lote de bookmark-save", batchValue],
+      ["Respaldo individual", separateValue],
+    ),
+    ...(longWaitMinutes > 0
+      ? [
+          el(
+            "p",
+            "orange",
+            "La espera del runner de PC supera los " +
+              longWaitMinutes +
+              " min. Si persiste, revisá temperatura o memoria en la PC.",
+          ),
+        ]
+      : []),
+    el(
+      "p",
+      "muted",
+      "Datos del servidor y GitHub. La temperatura y la memoria de la PC no se reportan desde el equipo.",
+    ),
+  ];
+}
 function healthDetail(options = {}) {
   const {
     feedback = null,
@@ -5637,6 +5778,7 @@ function healthDetail(options = {}) {
           ),
         ]
       : []),
+    ...pcStatusSection(),
     dependabotSection(expandDependabot),
     el("h3", "", "Sincronización con GitHub"),
     ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),

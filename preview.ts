@@ -69,6 +69,43 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   now - 35 * minute,
   null,
 ]);
+queue.db.run(
+  "CREATE TABLE IF NOT EXISTS bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)",
+);
+queue.db.run("INSERT OR REPLACE INTO bookmark_groups VALUES(?,?)", [
+  "ws-bookmark-save",
+  JSON.stringify({
+    waiting: {
+      member: { pr: 318, sha: "a".repeat(40) },
+      since: now - 2 * minute,
+      base: "b".repeat(40),
+    },
+  }),
+]);
+queue.db.run(
+  "CREATE TABLE IF NOT EXISTS loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
+);
+queue.db.run("INSERT OR REPLACE INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
+  "bookmark-save",
+  315,
+  "stitch/pc-queue-1",
+  "c".repeat(40),
+  "b".repeat(40),
+  JSON.stringify({ run: 501, attempt: 1, checkIds: [901], direct: true }),
+  now - minute,
+]);
+queue.db.run("INSERT OR REPLACE INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
+  "bookmark-save",
+  316,
+  "stitch/pc-queue-2",
+  "d".repeat(40),
+  "b".repeat(40),
+  JSON.stringify({ run: 502, attempt: 1, checkIds: [902], direct: true }),
+  now - minute,
+]);
+panel.pcQueueSeen.set(`bookmark-save:315:${"c".repeat(40)}:${"b".repeat(40)}`, now - 8 * minute);
+panel.pcQueueSeen.set(`bookmark-save:316:${"d".repeat(40)}:${"b".repeat(40)}`, now - 4 * minute);
+panel.billingRoute.set({ repo: "bookmark-save", runId: 501, until: now + 45 * minute });
 panel.deploymentSource = () =>
   JSON.stringify({
     observedAt: Date.now(),

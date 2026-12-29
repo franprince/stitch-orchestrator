@@ -755,10 +755,22 @@ export class Metrics {
     stopped: (r: Repo) => boolean = () => false,
     request: typeof fetch = fetch,
     interval = 300000,
+    onTick?: () => Promise<void> | void,
   ) {
     if (this.stopping) return;
     await this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
     if (this.stopping) return;
-    this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, interval), interval);
+    if (onTick) {
+      try {
+        await onTick();
+      } catch (error) {
+        console.warn("Scheduled sync hook deferred", sanitizeSyncError(error));
+      }
+    }
+    if (this.stopping) return;
+    this.pollTimer = setTimeout(
+      () => void this.poll(repos, stopped, request, interval, onTick),
+      interval,
+    );
   }
 }

@@ -631,3 +631,13 @@ export function bookmarkPublisher(id: string, request = fetch): API {
     throw Error("Invalid integration operation");
   };
 }
+
+// Read-only Actions variable lookup for Bookmark Save's 1-hour direct PC billing window.
+export function billingVariableAPI(request = fetch): API {
+  const api = repository("bookmark-save", request, true);
+  return (path, method = "GET", body) => {
+    if (method !== "GET" || body || path !== "actions/variables/STITCH_PC_BILLING")
+      throw Error("Invalid billing variable read");
+    return api(path);
+  };
+}

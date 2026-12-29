@@ -12,7 +12,8 @@ import { batchExclusion, inspectionOnly, largeChange } from "./review-model";
 import { oid } from "./review-patch";
 
 const repo = "bookmark-save";
-const collectMs = 5 * 60000;
+export const collectMs = 5 * 60000;
+export const separateMs = 45 * 60000;
 export type Approved = { item: Item; base: string; check: () => Promise<unknown> };
 type Member = { pr: number; sha: string };
 type Group = {
@@ -190,6 +191,28 @@ export class BookmarkGroup {
         " PRs. " +
         (g.pr ? "Verificando CI del PR #" + g.pr + "." : "Preparando integración.")
       );
+    const w = this.state.waiting;
+    if (w?.member.pr === pr) {
+      const remaining = Math.max(0, Math.ceil((w.since + collectMs - this.now) / 60000));
+      return remaining > 0
+        ? "Reuniendo lote · faltan " + remaining + " min para integrar o verificar por separado."
+        : "Reuniendo lote · esperando turno de integración.";
+    }
+    const separateIdx = this.state.separate?.findIndex((m) => m.pr === pr) ?? -1;
+    if (separateIdx >= 0) {
+      const remaining =
+        this.state.since !== undefined
+          ? Math.max(0, Math.ceil((this.state.since + separateMs - this.now) / 60000))
+          : 0;
+      if (separateIdx === 0 && !g) {
+        return remaining > 0
+          ? "Respaldo individual en curso · quedan " + remaining + " min de ventana."
+          : "Respaldo individual en curso.";
+      }
+      return separateIdx === 0
+        ? "En cola de respaldo individual · esperando fin del lote activo."
+        : "En cola de respaldo individual (puesto " + (separateIdx + 1) + ").";
+    }
   }
   offer(value: Approved) {
     if (value.item.incomplete) this.individual(value.item.pr, value.item.head_sha);
@@ -219,7 +242,7 @@ export class BookmarkGroup {
     const state = this.state;
     if (!state.active && state.separate?.length) {
       const first = state.separate[0];
-      if (this.now - (state.since ?? 0) > 45 * 60000) state.separate.shift();
+      if (this.now - (state.since ?? 0) > separateMs) state.separate.shift();
       state.separate = state.separate.filter(valid);
       if (first !== state.separate[0]) state.since = this.now;
       this.save();

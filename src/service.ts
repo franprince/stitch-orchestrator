@@ -282,7 +282,13 @@ if (cmd === "refresh-release") {
     void feedbackTask.start();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
-    void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
+    void panel.metrics.poll(
+      () => panel.scopes,
+      stopped,
+      fetch,
+      panel.loops ? 60_000 : 300_000,
+      () => panel.refreshBillingRoute(),
+    );
     void lifecycle.track(releases.loadHistory(releaseRepos));
   }
   const server = Bun.serve({

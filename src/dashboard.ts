@@ -35,6 +35,13 @@ import type { GitHubLogin } from "./oauth";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
+import {
+  BillingRouteCache,
+  billingRepo,
+  bookmarkGroupStatus,
+  type PCStatusSnapshot,
+  pcQueueStatus,
+} from "./pc-status";
 import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
@@ -170,6 +177,8 @@ export class Dashboard {
   wake = () => {};
   deploymentSource?: () => string;
   postMerge = new PostMergeChecks();
+  billingRoute = new BillingRouteCache();
+  pcQueueSeen = new Map<string, number>();
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   loopApps?: LoopApps;
@@ -1028,6 +1037,24 @@ export class Dashboard {
       releases,
     };
   }
+  refreshBillingRoute(now = Date.now()) {
+    const controls = this.worker.controls.read();
+    return this.billingRoute.refresh({
+      repos: this.scopes,
+      policy: controls.projects?.[billingRepo]?.ci ?? "auto",
+      stopped: this.worker.controls.stopped(billingRepo),
+      now,
+    });
+  }
+  private pcStatusSnapshot(now = Date.now()): PCStatusSnapshot {
+    const controls = this.worker.controls.read();
+    const policy = controls.projects?.[billingRepo]?.ci ?? "auto";
+    return {
+      billing: this.billingRoute.snapshot(policy, now),
+      queue: pcQueueStatus(this.worker.q.db, this.pcQueueSeen, now),
+      bookmarkGroup: bookmarkGroupStatus(this.worker.q.db),
+    };
+  }
   private snapshotState() {
     // Deployments and post-merge checks are independent of the SQLite snapshot and its query cache.
     return {
@@ -1035,6 +1062,7 @@ export class Dashboard {
       deployments: directDeployments(this.scopes, this.deploymentSource),
       postMerge: this.postMerge.snapshot(this.scopes),
       dependabot: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos),
+      pcStatus: this.pcStatusSnapshot(),
     };
   }
   snapshot(csrf: string, state = this.snapshotState()) {
@@ -1053,6 +1081,7 @@ export class Dashboard {
       deployments: state.deployments,
       postMerge: Object.keys(state.postMerge).length ? state.postMerge : undefined,
       dependabot: state.dependabot,
+      pcStatus: state.pcStatus,
       apiQuotas: apiQuotas.snapshot(),
       githubRetryAt: githubRetryAt(),
       csrf,
@@ -1171,6 +1200,7 @@ export class Dashboard {
           JSON.stringify(state.deployments ?? null),
           JSON.stringify(state.postMerge),
           JSON.stringify(state.dependabot),
+          JSON.stringify(state.pcStatus),
           String(apiQuotas.revision),
           String(githubRetryAt()),
           session.csrf,

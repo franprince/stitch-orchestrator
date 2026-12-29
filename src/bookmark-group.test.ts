@@ -308,3 +308,27 @@ test("an unstarted hosted attempt can wait for the PC but cannot authorize merge
   await s.tick(2, 70 * 60000);
   expect(s.calls.slice(4)).toEqual(["PATCH pulls/20"]);
 });
+
+test("description reports distinct Argentine Spanish messages for waiting, active, and separate states", async () => {
+  const s = fixture();
+  // 1. waiting state (5-minute collection window)
+  await s.tick(1, 60_000);
+  expect(s.boot(180_000).description(8)).toBe(
+    "Reuniendo lote · faltan 3 min para integrar o verificar por separado.",
+  );
+  expect(s.boot(180_000).description(9)).toBeUndefined();
+
+  // 2. active state (integration PR open)
+  await s.tick(2, 180_000);
+  expect(s.boot(180_000).description(8)).toBe("Lote de 2 PRs. Verificando CI del PR #20.");
+  expect(s.boot(180_000).description(9)).toBe("Lote de 2 PRs. Verificando CI del PR #20.");
+  await s.tick(2, 180_000);
+
+  // 3. separate state after failure split (45-minute solo fallback)
+  s.config.job = "failure";
+  await s.tick(2, 240_000);
+  expect(s.boot(540_000).description(8)).toBe(
+    "Respaldo individual en curso · quedan 40 min de ventana.",
+  );
+  expect(s.boot(540_000).description(9)).toBe("En cola de respaldo individual (puesto 2).");
+});

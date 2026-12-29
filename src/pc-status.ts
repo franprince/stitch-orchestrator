@@ -1,0 +1,219 @@
+import type { Database } from "bun:sqlite";
+import { collectMs, separateMs } from "./bookmark-group";
+import { type API, billingVariableAPI, GitHubError, githubRetryAt } from "./github";
+import { hasTable } from "./schema";
+
+export const billingRepo = "bookmark-save";
+const activeLoopPCWindowMs = 180_000;
+
+export type BillingRoute = {
+  repo: typeof billingRepo;
+  runId: number;
+  until: number;
+};
+
+export type PCQueueItem = {
+  repo: string;
+  pr: number;
+  since: number;
+  updated: number;
+  direct?: true;
+};
+
+export type PCQueueSnapshot = {
+  count: number;
+  oldestSince: number | null;
+  items: PCQueueItem[];
+};
+
+export type BookmarkGroupSnapshot = {
+  active?: {
+    members: number[];
+    pr?: number;
+    created: number;
+    lastPCWait?: number;
+  };
+  waiting?: {
+    pr: number;
+    since: number;
+    until: number;
+  };
+  separate?: {
+    members: number[];
+    since?: number;
+    until?: number;
+  };
+};
+
+export type PCStatusSnapshot = {
+  billing: BillingRoute | null;
+  queue: PCQueueSnapshot;
+  bookmarkGroup: BookmarkGroupSnapshot | null;
+};
+
+export function parseBillingVariable(value: unknown, now = Date.now()): BillingRoute | null {
+  if (typeof value !== "string") return null;
+  const match = /^pc:([1-9]\d*):([1-9]\d*)$/.exec(value.trim());
+  if (!match) return null;
+  const runId = Number(match[1]);
+  const untilSec = Number(match[2]);
+  if (!Number.isSafeInteger(runId) || !Number.isSafeInteger(untilSec)) return null;
+  const until = untilSec * 1000;
+  if (until <= now) return null;
+  return { repo: billingRepo, runId, until };
+}
+
+export class BillingRouteCache {
+  private cached: BillingRoute | null = null;
+  constructor(
+    private client: () => API = () => billingVariableAPI(),
+    private retryAt: () => number = githubRetryAt,
+  ) {}
+  set(route: BillingRoute | null) {
+    this.cached = route;
+  }
+  async refresh({
+    repos,
+    policy,
+    stopped,
+    now = Date.now(),
+  }: {
+    repos: readonly string[];
+    policy: string;
+    stopped: boolean;
+    now?: number;
+  }) {
+    if (!repos.includes(billingRepo) || policy !== "auto") {
+      this.cached = null;
+      return;
+    }
+    if (stopped || this.retryAt() > 0) return;
+    try {
+      const data = await this.client()("actions/variables/STITCH_PC_BILLING");
+      this.cached = parseBillingVariable(data?.value, now);
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 404) {
+        this.cached = null;
+      }
+      // Preserve any unexpired cached value on transient errors or rate limits.
+    }
+  }
+  snapshot(policy: string, now = Date.now()): BillingRoute | null {
+    if (policy !== "auto" || !this.cached || this.cached.until <= now) return null;
+    return this.cached;
+  }
+}
+
+export function pcQueueStatus(
+  db: Database,
+  firstSeen: Map<string, number>,
+  now = Date.now(),
+): PCQueueSnapshot {
+  if (!hasTable(db, "loop_pc")) {
+    firstSeen.clear();
+    return { count: 0, oldestSince: null, items: [] };
+  }
+  const cutoff = now - activeLoopPCWindowMs;
+  const rows = db
+    .query<
+      { repo: string; pr: number; head: string; base: string; pc: string; updated: number },
+      [number]
+    >(
+      "SELECT repo,pr,head,base,pc,updated FROM loop_pc WHERE pc IS NOT NULL AND updated>? ORDER BY updated ASC",
+    )
+    .all(cutoff);
+  const liveKeys = new Set<string>();
+  const items: PCQueueItem[] = [];
+  for (const row of rows) {
+    let parsed: { inactive?: boolean; direct?: boolean } | null = null;
+    try {
+      parsed = JSON.parse(row.pc);
+    } catch {
+      continue;
+    }
+    if (!parsed || parsed.inactive) continue;
+    const key = `${row.repo}:${row.pr}:${row.head}:${row.base}`;
+    liveKeys.add(key);
+    const prev = firstSeen.get(key);
+    const observed = Math.min(row.updated, now);
+    const since = prev !== undefined ? Math.min(prev, observed) : observed;
+    firstSeen.set(key, since);
+    items.push({
+      repo: row.repo,
+      pr: row.pr,
+      since,
+      updated: row.updated,
+      ...(parsed.direct === true ? { direct: true } : {}),
+    });
+  }
+  for (const key of firstSeen.keys()) {
+    if (!liveKeys.has(key)) firstSeen.delete(key);
+  }
+  items.sort((a, b) => a.since - b.since);
+  return {
+    count: items.length,
+    oldestSince: items.length ? items[0].since : null,
+    items,
+  };
+}
+
+type StoredGroupMember = { pr: number; sha: string };
+type StoredGroupState = {
+  active?: {
+    members?: StoredGroupMember[];
+    pr?: number;
+    created?: number;
+    lastPCWait?: number;
+  };
+  waiting?: {
+    member?: StoredGroupMember;
+    since?: number;
+  };
+  separate?: StoredGroupMember[];
+  since?: number;
+};
+
+export function bookmarkGroupStatus(db: Database): BookmarkGroupSnapshot | null {
+  if (!hasTable(db, "bookmark_groups")) return null;
+  const rows = db.query<{ data: string }, []>("SELECT data FROM bookmark_groups").all();
+  for (const row of rows) {
+    let state: StoredGroupState;
+    try {
+      state = JSON.parse(row.data);
+    } catch {
+      continue;
+    }
+    const result: BookmarkGroupSnapshot = {};
+    if (state.active?.members?.length && typeof state.active.created === "number") {
+      result.active = {
+        members: state.active.members.map((m) => m.pr),
+        created: state.active.created,
+        ...(typeof state.active.pr === "number" ? { pr: state.active.pr } : {}),
+        ...(typeof state.active.lastPCWait === "number"
+          ? { lastPCWait: state.active.lastPCWait }
+          : {}),
+      };
+    }
+    if (
+      state.waiting?.member &&
+      typeof state.waiting.member.pr === "number" &&
+      typeof state.waiting.since === "number"
+    ) {
+      result.waiting = {
+        pr: state.waiting.member.pr,
+        since: state.waiting.since,
+        until: state.waiting.since + collectMs,
+      };
+    }
+    if (state.separate?.length) {
+      result.separate = {
+        members: state.separate.map((m) => m.pr),
+        ...(typeof state.since === "number"
+          ? { since: state.since, until: state.since + separateMs }
+          : {}),
+      };
+    }
+    if (result.active || result.waiting || result.separate) return result;
+  }
+  return null;
+}
