@@ -52,6 +52,7 @@ export type CycleConfig = ReviewConfig & {
   >;
 };
 type Context = {
+  claimRecovery?: () => boolean;
   claimReview: (subscription: boolean) => boolean;
   repo: string;
   board: Board;
@@ -859,7 +860,7 @@ export class LoopCycle {
               : expired
                 ? { checkSiblingRepair: expired.items.length > 1 }
                 : queuedRecovery || stranded
-                  ? {}
+                  ? { queuedRecovery: !!queuedRecovery }
                   : undefined,
             signal,
           },
@@ -936,6 +937,10 @@ export class LoopCycle {
           // Stitch does not require a second direct model request.
           if ((!result.verified && !(await verified())) || !eligible()) {
             waiting(t, syncing);
+            continue;
+          }
+          if (queuedRecovery && result.action === "repair" && !ctx.claimRecovery?.()) {
+            waiting(t, "Esperando un turno de Stitch para corregir la rama original.");
             continue;
           }
           const subject = board.workspace + "/" + t.id;
