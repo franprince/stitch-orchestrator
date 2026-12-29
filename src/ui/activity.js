@@ -92,6 +92,12 @@
           (t.stale ? " · Sin sincronizar" : "") +
           (t.updated ? " · Actualizada hace " + age(t.updated) : ""),
       );
+    for (const b of data.loopIntegrations ?? [])
+      add(
+        "Loop · " + b.repo + " · " + b.prs.map((n) => "#" + n).join(", "),
+        b.detail,
+        b.pc ? "CI en la PC" : "Mapa de lotes",
+      );
     for (const r of releases)
       add(
         "Release · " + r.repo,
