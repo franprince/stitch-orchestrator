@@ -1406,9 +1406,14 @@ test("a two-review cloud batch processes an available sibling without resending 
 
     s.answer("ok");
     await s.poll();
-    expect(s.current().primaryReviews?.map((r) => r.pr)).toEqual([code.pr, css.pr]);
+    const integration = s.current();
+    expect(integration.primaryReviews?.map((r) => r.pr)).toEqual([code.pr, css.pr]);
     expect(s.calls.map((c) => c.mode)).toEqual(["haiku-review", "batch"]);
-    expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "integration" } });
+    expect(integration).toMatchObject({ state: "awaiting", cloud: { phase: "integration" } });
+    expect(integration.session).toBe("session_r1");
+    expect(integration.dispatchRejected).toBeUndefined();
+    expect(integration.dispatchRetryAt).toBeUndefined();
+    expect(integration.dispatchFailures).toBeUndefined();
   } finally {
     clock.mockRestore();
   }
