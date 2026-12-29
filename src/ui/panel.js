@@ -184,7 +184,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Si el PR original espera aprobación de Loop, el worker puede procesar otros PRs aprobados mientras tanto.",
+    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -5710,17 +5710,22 @@ function projectControls(initialRepo) {
       );
     const policy = track(
       select("ci", ci, [
-        ["auto", "GitHub con respaldo en la PC"],
+        ["auto", "Automático · GitHub con respaldo en la PC"],
         ["github", "Solo GitHub"],
+        ...(entry.directPC ? [["pc", "Siempre PC"]] : []),
       ]),
       ci,
     );
     const hint = note("");
     const describe = () => {
-      hint.textContent =
-        policy.value === "auto"
-          ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
-          : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
+      hint.textContent = {
+        auto: entry.directPC
+          ? "GitHub primero. Si la facturación bloquea el CI, la PC ejecuta los checks de Stitch durante una hora."
+          : "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar.",
+        github:
+          "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.",
+        pc: "Los nuevos PRs y lotes de Stitch esperan a la PC desde el primer intento. Se aplica tras la próxima sincronización con GitHub. No cambia Dependabot ni las publicaciones.",
+      }[policy.value];
     };
     policy.onchange = () => {
       describe();

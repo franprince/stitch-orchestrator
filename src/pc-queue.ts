@@ -11,6 +11,7 @@ import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName, openDatabase } from "./queue";
+import { projectPolicies, supportsDirectPC } from "./quota";
 import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
 import { hasTable } from "./schema";
@@ -38,6 +39,15 @@ function activeProjects(db: Database, enabled: string[], forPRs = false) {
       !paused.get(repo) &&
       (!forPRs || controls.projects?.[repo]?.ci !== "github"),
   );
+}
+
+export function runnerRouting(db: Database, enabled: string[]) {
+  const eligible = activeProjects(db, enabled, true).filter(supportsDirectPC);
+  const policies = projectPolicies(db);
+  return {
+    billingRouting: eligible.map(fullName),
+    pcOnly: eligible.filter((repo) => policies[repo]?.ci === "pc").map(fullName),
+  };
 }
 
 // Expand each relevant batch once, starting at the oldest pending request per repo.
@@ -331,9 +341,7 @@ if (import.meta.main) {
       JSON.stringify(
         process.argv[2] === "managed"
           ? {
-              billingRouting: activeProjects(db, enabled, true)
-                .filter((repo) => repo === "bookmark-save")
-                .map(fullName),
+              ...runnerRouting(db, enabled),
               loopChecks: pendingChecks(db, managedProjects(db, enabled)),
               projects: managedProjects(db, enabled).map(fullName),
               production: productionRequest(db, enabled, releases),

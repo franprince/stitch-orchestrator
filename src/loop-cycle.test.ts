@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { AstraScope } from "./astra-scope";
+import { BookmarkGroup } from "./bookmark-group";
 import { inspectSource } from "./candidate";
 import { claimCodex, completeCodex } from "./codex-queue";
 import { sensitivePatch } from "./eligibility";
@@ -5245,4 +5246,238 @@ test("a completed task still occupies batch space while its PR is open", async (
   s.board.tasks.pop();
   await s.boot().tick();
   expect(s.events).toContain("start");
+});
+
+test("Bookmark Save rotates pending and approved visits behind selected members when the queue is saturated", async () => {
+  const s = parallelFixture(7);
+  const project = "bookmark-save",
+    effects = new LoopEffects(s.db);
+  const now = Date.now();
+  const group = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  s.db.run("UPDATE bookmark_groups SET data=?", [
+    JSON.stringify({
+      since: now,
+      separate: [{ pr: 8, sha: head }],
+      waiting: { member: { pr: 9, sha: head }, since: now, base },
+    }),
+  ]);
+  for (const pr of [9, 10, 11]) {
+    const body = {
+      pr,
+      sha: head,
+      id: "session-" + pr,
+      ...(pr !== 11 && { vote: { verdict: "approve" } }),
+    };
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      "a" + pr,
+      project,
+      "routine-review",
+      project + "/" + pr,
+      now - 30000,
+      JSON.stringify(body),
+    ]);
+  }
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    batches: [],
+    env: {
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+    },
+    client: () => async (path) => {
+      if (path === "git/matching-refs/heads/claude/review-session-11")
+        return [{ ref: "refs/heads/claude/review-session-11" }];
+      throw Error("unexpected read " + path);
+    },
+  });
+  const seen: number[] = [];
+  const review = (cycle as unknown as { review: LoopReview }).review;
+  review.inspect = async (_repo, _board, task) => {
+    seen.push(task.pr!);
+    if (task.pr === 11) throw Error("unconfirmed");
+    return { action: "hold", note: "waiting" };
+  };
+  const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
+  const next = async () => {
+    seen.length = 0;
+    let claims = 0;
+    await cycle.advance({
+      repo: project,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      claimReview: () => ++claims <= 4,
+      current: () => true,
+    });
+    expect(claims).toBe(4);
+    return [...seen];
+  };
+  expect(await next()).toEqual([8, 9, 10, 11]);
+  expect(await next()).toEqual([8, 9, 12, 13]);
+  expect(s.fired).toEqual([]);
+  expect(s.messages).toEqual([]);
+});
+
+test("a review ref with no commit message cannot authenticate a session or consume another trigger", async () => {
+  const s = reviewFixture();
+  await s.loops.tick();
+  const original = s.cycle.client!(repo, 8, head);
+  let valid = false;
+  s.cycle.client = () => async (path, method, data) => {
+    const response = await original(path, method, data);
+    if (!valid && path.startsWith("commits/") && response?.commit) response.commit.message = "";
+    return response;
+  };
+  s.sign("verified");
+  const loop = s.boot();
+  await loop.tick();
+  expect(loop.pendingReview(repo, 8, head)).toMatchObject({
+    reason: expect.stringContaining("sin mensaje"),
+  });
+  expect(s.pr.merged).toBeFalse();
+  expect(s.events).toHaveLength(1);
+  expect(s.messages).toEqual([]);
+  valid = true;
+  await loop.tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.events.filter((v) => v.includes("routines/"))).toHaveLength(1);
+});
+
+test("only a recent confirmed completion may keep an individual Bookmark turn while Stitch responds", async () => {
+  for (const mode of ["live", "expired", "unknown", "changed", "other", "shared", "missing"]) {
+    const s = stalledBookmark("response");
+    const group = new BookmarkGroup(s.db, s.effects, "w", 4, () => true);
+    group.individual(8, head);
+    await group.advance(new Map([[8, head]]));
+    s.task.state = "ACTIVE";
+    s.task.updated = Date.now();
+    if (mode === "shared") s.board.tasks.push({ ...s.task, id: "other", pr: 12 });
+    if (mode === "changed") s.rows[0].sha = "1".repeat(40);
+    if (mode !== "missing") {
+      s.record(
+        "ci-completion",
+        mode === "other" ? "w/different" : "w/t",
+        fingerprint(8, head),
+        "received",
+      );
+      s.db.run("UPDATE loop_effects SET state=?,created=? WHERE kind='ci-completion'", [
+        mode === "unknown" ? "unknown" : "sent",
+        Date.now() - (mode === "expired" ? 16 : 1) * 60000,
+      ]);
+    }
+    await s.next();
+    await s.next();
+    const restarted = new BookmarkGroup(s.db, s.effects, "w", 4, () => true);
+    expect(restarted.solo(8, head)).toBe(mode === "live");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.messages).toEqual([]);
+    expect(s.body()).toBeUndefined();
+  }
+});
+
+test("a selected stale Bookmark merge can only request a pinned update on verified ancestry and a current approval", async () => {
+  const workflow = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  for (const mode of [
+    "ok",
+    "unknown",
+    "diverged",
+    "workflow",
+    "changed",
+    "task",
+    "paused",
+    "feedback",
+  ]) {
+    const s = reviewFixture();
+    const project = "bookmark-save",
+      old = "1".repeat(40),
+      previous = "2".repeat(40);
+    const effects = new LoopEffects(s.db);
+    const group = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    let refresh: ((previous: string) => Promise<boolean>) | undefined;
+    group.offer = (o) => {
+      refresh = o.refresh;
+    };
+    loopFallback(s.db, project, 8, "stitch/test", head, old).save({
+      run: 21,
+      attempt: 1,
+      checkIds: [7],
+    });
+    const writes: unknown[] = [];
+    let selected = false;
+    const owner = { private: true, full_name: "franprince/" + project };
+    const mock = s.cycle.client!(project, 8, head);
+    const client: API = async (path, method, body) => {
+      if (method === "PUT") {
+        writes.push([path, body]);
+        if (mode === "unknown") throw Error("lost");
+        return {};
+      }
+      if (path === "pulls/8" && !method)
+        return {
+          ...s.pr,
+          requested_reviewers: mode === "feedback" && selected ? [{}] : [],
+          requested_teams: [],
+          base: { ref: "develop", sha: old, repo: owner },
+          head: { ...s.pr.head, sha: mode === "changed" && selected ? old : head, repo: owner },
+        };
+      for (const sha of [old, previous]) {
+        if (path === "compare/" + sha + "..." + base + "?per_page=1")
+          return {
+            base_commit: { sha },
+            merge_base_commit: { sha },
+            files: [],
+            status: mode === "diverged" && sha === previous ? "diverged" : "ahead",
+            behind_by: 0,
+            ahead_by: 1,
+          };
+      }
+      if (path.startsWith("contents/.github/workflows/"))
+        return {
+          type: "file",
+          encoding: "base64",
+          sha: mode === "workflow" && path.endsWith(head) ? old : head,
+          content: Buffer.from(workflow).toString("base64"),
+        };
+      return mock(path, method, body);
+    };
+    const review = new LoopReview(s.db, effects, {
+      ...s.cycle,
+      batches: [],
+      client: () => client,
+      env: {
+        BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+        BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+      },
+    });
+    const row = { ...new Metrics(s.db).rowsForRepos([repo])[0], repo: project };
+    const inspect = () =>
+      review.inspect(
+        project,
+        s.board,
+        s.task,
+        row,
+        false,
+        () => !(selected && mode === "paused"),
+        async () => !(selected && mode === "task"),
+        { group, claimRefresh: () => true },
+      );
+    await inspect();
+    expect(refresh).toBeUndefined();
+    s.sign("verified");
+    await inspect();
+    expect(refresh).toBeDefined();
+    expect(writes).toEqual([]);
+    selected = true;
+    for (let n = 0; n < 2; n++) expect(await refresh!(previous), mode).toBe(mode === "ok");
+    expect(writes, mode).toEqual(
+      ["ok", "unknown"].includes(mode)
+        ? [["pulls/8/update-branch", { expected_head_sha: head }]]
+        : [],
+    );
+    expect(s.pr.merged).toBeFalse();
+    expect(pendingChecks(s.db, [project])).toEqual([]);
+  }
 });

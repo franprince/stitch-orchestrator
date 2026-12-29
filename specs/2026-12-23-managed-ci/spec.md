@@ -43,3 +43,15 @@ A verified open, private Bookmark Save PR may require new evidence before it can
 ## Inline lint evidence after a reminder
 
 A previously unrecognized file-level ESLint import restriction in a test may provide regression evidence. Compare each newly forbidden import with the exact rejected proposal. A same-commit reminder in Bookmark Save can return to review only for a confirmed response on an approved revision, the identical outstanding requirement and newly recognized evidence. Preserve the requirement, active task, review and CI gates. Mere explanation, old rules and weaker settings cannot supply evidence.
+
+## Keep independent reviews moving during CI
+
+Allow ordinary work to rotate when repeat visits to unselected approvals and incomplete reviews fill all four project slots. Preserve requested reviews, current PC confirmations, selected members and branch reservations. Empty commits without an authenticated message supply no verdict and cannot trigger a duplicate session or a provider transfer. A confirmed request for task completion may retain its individual turn for 15 minutes during the active response. It cannot authorize CI, batching or a merge.
+
+## Per-project runner override
+
+Keep Automatic as the default and preserve GitHub-only behavior. Allow persistent PC selection per project with a verified direct route. Bookmark Save's internal Stitch PRs and integration groups have that route. No selection can authorize a runner, bypass approval, change another project or affect release checks.
+
+## Rebuild selections with stale test merges
+
+A potential merge from a previous develop cannot be used for a combined check. For selected, approved and completed sources only, allow the existing pinned branch synchronization when the old test merge has the exact second parent and a verified earlier develop as its first parent. Respect the individual CI turn, current controls, branch and workflow checks. Never combine a stale tree or authorize integration from the previous review. Require fresh review and CI.

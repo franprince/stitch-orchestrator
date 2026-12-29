@@ -377,6 +377,47 @@ class Managed(unittest.TestCase):
             with self.subTest(key=key), patch.dict(obj, {key: value}):
                 self.assertIsNone(agent.loop_check(request, self.get))
 
+    def test_always_pc_is_scoped_durable_and_reversible(self):
+        import billing
+        self.repo = self.info["full_name"] = billing.REPO
+        directory = dict(billingRouting=[self.repo], pcOnly=[self.repo])
+        self.assertEqual(billing.route(directory), (True, True))
+        self.assertEqual(billing.route(dict(pcOnly=[self.repo])), (False, False))
+        self.assertEqual(billing.route(dict(billingRouting=[self.repo])), (True, False))
+        variables = []
+        writes = []
+
+        def api(repo, path, data=None, method="GET"):
+            self.assertEqual(repo, self.repo)
+            if path.startswith("/actions/variables?"):
+                return dict(total_count=len(variables), variables=variables)
+            if method == "GET":
+                return self.get(path)
+            self.assertEqual(path, "/actions/variables" + ("/" + billing.NAME if variables else ""))
+            writes.append(method)
+            variables[:] = [] if method == "DELETE" else [data]
+
+        self.info["private"] = False
+        self.assertIsNone(billing.reconcile(True, api, 1, True))
+        self.info["private"] = True
+        self.assertIsNone(billing.reconcile(True, api, 2, True, lambda: (True, False)))
+        with patch.object(billing, "TEMPLATE", b"other"):
+            self.assertIsNone(billing.reconcile(True, api, 3, True))
+        self.assertFalse(writes)
+        self.assertEqual(billing.reconcile(True, api, 4, True), "pc")
+        self.assertEqual(variables, [dict(name=billing.NAME, value="pc:manual")])
+        self.assertIn(b"startsWith(vars.STITCH_PC_BILLING, 'pc:')", billing.TEMPLATE)
+        self.assertIsNone(billing.reconcile(True, api, 8000, True))
+        self.assertEqual(billing.reconcile(True, api, 8001), "github")
+        variables.append(dict(name=billing.NAME, value="pc:12:8600"))
+        self.assertEqual(billing.reconcile(True, api, 8002, True), "pc")
+        self.assertEqual(billing.reconcile(False, api, 8003), "github")
+        self.assertEqual(writes, ["POST", "DELETE", "PATCH", "DELETE"])
+        variables.append(dict(name=billing.NAME, value="unexpected"))
+        with self.assertRaises(ValueError):
+            billing.reconcile(True, api, 8004, True)
+        self.assertEqual(variables[0]["value"], "unexpected")
+
     def test_billing_route_expires_and_probes_hosted_without_replaying_old_refusal(self):
         import billing
         self.repo = self.info["full_name"] = billing.REPO

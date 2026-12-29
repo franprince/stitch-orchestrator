@@ -30,3 +30,15 @@ Select at most one stalled task per cycle alongside ordinary reviews. Recheck th
 ## Inline lint evidence after a reminder
 
 Fingerprint new error-level import restrictions at the beginning of a test file. Rebuild missing historical fingerprints before admitting candidates. Limit same-revision reevaluation to verified reminders with the new rule in the diagnosed file and require a fresh review including that evidence. Exercise restarts, missing history, stale tasks and unrelated edits.
+
+## Keep independent reviews moving during CI
+
+Lower repeat scheduling priority for unselected review receipts checked within the previous three minutes. Continue to verify the exact session and revision on every result. Preserve a selected individual only while the task responds to a confirmed recent completion message for that head. Confirm with saturated rotation, stale input and restart tests.
+
+## Per-project runner override
+
+Extend the existing project policy and editor. Reconcile the saved preference through the billing timer and the pinned private workflow. Distinguish a manual marker from an expiring billing refusal. Validate active membership and current selection before writing. Test switching, expiry, stale forms, pauses, unsupported projects and unrecognized variables. Verify the merged images and update the timer script without disturbing active VMs.
+
+## Rebuild selections with stale test merges
+
+Distinguish an outdated merge base from a missing or incorrect merge. Discard outdated trees before constructing a candidate. Use the individual eligibility checks, task and branch verification and durable update receipt to request eligible updates in order. Rebuild the selection from fresh approvals. Keep unrelated active turns, conflicts, ambiguous updates and real CI failures separate.
