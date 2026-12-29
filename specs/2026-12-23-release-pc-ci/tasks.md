@@ -14,3 +14,5 @@ Local verification passed with Bun 1.4.5, including the worker gate and PC tests
 - [x] Verify runner-loss evidence, durable reservation, isolated full rerun, fresh jobs and safe rejection paths.
 
 Local verification passed with 1,332 Bun tests, 85 PC CI tests, Biome and TypeScript. Production recovery is verified separately against GitHub and the running service.
+
+- [x] Reproduce the mixed interruption and reject a standalone timeout, changed duration, withdrawn evidence and failed steps.
