@@ -74,7 +74,9 @@ Para actualizar, instalá `postmerge.py` junto a `agent.py` con el servicio entr
 
 Para `asaichi-coffee` habilitado en `RELEASE_REPOS`, el worker puede ofrecer a la PC el último candidato verificado de `release/*` a `main`. La PC comprueba la rama, el PR abierto, los tres commits y el workflow de la punta contra el de `develop`. Antes de agregar la etiqueta comprueba la anotación de facturación de cada job fallido. Una respuesta perdida conserva la reserva por ejecución e intento.
 
-La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit, un fallo de pruebas o un intento ambiguo impiden usar ese resultado. Si la PC está desconectada, rige el plazo configurado para la release. El backup y el despliegue quedan fuera del respaldo.
+La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit o un intento ambiguo impiden usar ese resultado. El backup y el despliegue quedan fuera del respaldo.
+
+Si un job obligatorio de ese intento se ejecutó y terminó con error, el worker marca la release como **Falló** al verificarlo, aunque queden jobs en cola. Los lotes de `develop` pueden continuar. Revisá en Actions el job fallido del intento de la PC. Stitch no cancela los demás jobs, no pide otro intento ni hace merge. Sin un fallo confirmado, los jobs pendientes siguen sujetos al plazo de la release, incluso si la PC está desconectada.
 
 Primero integrá el workflow de Asaichi en `develop`. Actualizá `agent.py` con el servicio local inactivo entre jobs, reiniciá el servicio y desplegá el worker. Para verificar sin publicar, usá `bun --no-env-file src/service.ts refresh-release asaichi-coffee 353` dentro del worker. Compará la ejecución inicial, sus anotaciones y los cuatro resultados de la nueva ejecución con los commits del PR. La verificación solo puede actualizar el PR de release existente.
 
