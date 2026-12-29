@@ -156,3 +156,5 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 
 - [x] Verify rejected cases, new inputs, repeated and reordered values, missing historical evidence, disabled tests and incomplete callbacks.
 - [x] Verify a confirmed reminder can reach fresh review only for previously missed evidence on the matching component.
+
+- [x] Verify pytest literal messages, old baselines, a change of quoting, duplicate checks, missing comparisons, incomplete guards and removal of message validation.

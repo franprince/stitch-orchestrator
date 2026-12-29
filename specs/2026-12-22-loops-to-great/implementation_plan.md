@@ -125,3 +125,5 @@ Compare the test paths of a pinned rejected change and the reviewed proposal. In
 Use the existing syntax tree to pair literal action arguments with subsequent assertions in the same test. Compare concrete values rather than table order, case labels or the parameter's name. Keep this evidence separate from the assertion-only hashes. Reconstruct historical keys before crediting a new input, then require fresh review and CI.
 
 Persist the detector version with each diagnosis. Exercise the same-head recheck with a sibling test, unrelated files, known inputs and missing acknowledgements.
+
+Version the Python check baseline and rebuild older keys from the screened rejected patch before crediting a message assertion. Preserve the exception and call key even when a message is present. Accept a conservative literal subset of match without executing Python or constructing a regex from the proposal.
