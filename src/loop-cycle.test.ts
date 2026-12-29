@@ -5254,9 +5254,14 @@ test("Bookmark Save cannot contact a stale, shared, protected or ambiguous task"
   }
 });
 
-test("a confirmed same-head reminder can only reach fresh review with a new restriction on the diagnosed test", async () => {
+test("a confirmed same-head reminder needs newly recognized evidence for the diagnosed file before fresh review", async () => {
   for (const mode of [
     "new",
+    "interaction",
+    "interaction-other",
+    "interaction-existing",
+    "interaction-known",
+    "interaction-no-reply",
     "existing",
     "unavailable",
     "truncated",
@@ -5272,13 +5277,21 @@ test("a confirmed same-head reminder can only reach fresh review with a new rest
     const key = fingerprint(project, "w", "t", "a", 8);
     s.addCheck();
     const file = s.files[1];
-    file.patch =
-      '@@ -0,0 +1 @@\n+/* eslint no-restricted-imports: ["error", { "paths": ["fs", "node:fs"] }] */';
+    const interaction = mode.startsWith("interaction");
+    file.patch = interaction
+      ? '@@ -0,0 +1 @@\n+it.each(["pen"])("use %s", (input) => { tap(panel, input); expect(panel).toBeVisible(); });'
+      : '@@ -0,0 +1 @@\n+/* eslint no-restricted-imports: ["error", { "paths": ["fs", "node:fs"] }] */';
     s.pull.additions = s.pr.additions;
     s.pull.changed_files = s.pr.changed_files;
     const prior = {
       head: first,
-      path: mode === "other" ? "src/other.test.ts" : file.filename,
+      path: mode.endsWith("other")
+        ? "src/other.test.ts"
+        : interaction
+          ? s.files[0].filename
+          : file.filename,
+      ...(interaction && { inlineEvidence: true }),
+      ...(mode === "interaction-known" && { interactionEvidence: true }),
       baseline: [],
       reason: "prohibir importaciones",
       pythonEvidence: true,
@@ -5300,7 +5313,8 @@ test("a confirmed same-head reminder can only reach fresh review with a new rest
       vote: { verdict: mode === "repair" ? "repair" : "approve", reason: "anterior", path: "" },
     });
     s.record("fix", "w/t", fingerprint(8, head), "request");
-    s.record("bookmark-evidence", "w/t", fingerprint(8, head), "evidence");
+    if (mode !== "interaction-no-reply")
+      s.record("bookmark-evidence", "w/t", fingerprint(8, head), "evidence");
     s.record("repair-followup", "w/t", "once", "clarification");
     if (mode === "stale") s.task.updated -= 2000;
     if (mode === "lost") s.db.run("UPDATE loop_effects SET state='unknown' WHERE kind='fix'");
@@ -5313,7 +5327,7 @@ test("a confirmed same-head reminder can only reach fresh review with a new rest
           merge_base_commit: { sha: base },
           files: [
             s.files[0],
-            ...(mode === "existing"
+            ...(mode.endsWith("existing")
               ? [file]
               : mode === "truncated"
                 ? [{ ...file, patch: "@@ -0,0 +1,2 @@\n+text" }]
@@ -5324,7 +5338,7 @@ test("a confirmed same-head reminder can only reach fresh review with a new rest
       return original(path, method, data);
     };
     await s.next();
-    if (mode === "new") {
+    if (mode === "new" || mode === "interaction") {
       expect(s.body()).toMatchObject({
         context: { regression: { head: first, checks: [file.filename] } },
       });
@@ -5332,7 +5346,7 @@ test("a confirmed same-head reminder can only reach fresh review with a new rest
       await s.next();
       expect(s.body()?.id).toBe(id);
     } else expect(s.body()).toBeUndefined();
-    expect(s.messages).toEqual([]);
+    expect(s.messages).toHaveLength(mode === "interaction-no-reply" ? 1 : 0);
     expect(s.pr.merged).toBeFalse();
     expect(s.effects.latest(project, "merge", "w/pr/8")).toBeNull();
   }

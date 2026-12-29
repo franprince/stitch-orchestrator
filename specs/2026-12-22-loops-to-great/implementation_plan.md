@@ -119,3 +119,9 @@ Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix 
 ## Shared repository turn
 
 Share repository claims across service timers and dashboard actions. Consult persisted sessions and PC checks before admission. Keep compatible PR grouping in the batch planner. Verify concurrent claims, restart, recovery and cross-project progress.
+
+Compare the test paths of a pinned rejected change and the reviewed proposal. Include only verified, withdrawn modifications in the review evidence, separate from new assertions. Keep the diagnosis and hashes intact. Teach the static reviewers how to evaluate a withdrawn test edit while rejecting weakened controls. Run unit, integration and PC verification, then check production receipts separately.
+
+Use the existing syntax tree to pair literal action arguments with subsequent assertions in the same test. Compare concrete values rather than table order, case labels or the parameter's name. Keep this evidence separate from the assertion-only hashes. Reconstruct historical keys before crediting a new input, then require fresh review and CI.
+
+Persist the detector version with each diagnosis. Exercise the same-head recheck with a sibling test, unrelated files, known inputs and missing acknowledgements.
