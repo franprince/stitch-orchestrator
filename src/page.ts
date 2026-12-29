@@ -87,7 +87,8 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span id="dependabot-active-label">Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="groups">Lotes</button>
+      <button id="map-current" title="Hasta cuatro proyectos con trabajo en curso o reservado">Actuales</button>
+      <button id="groups">Historial</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
     <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
@@ -103,7 +104,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
         <kbd>/</kbd>
         <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
       </div>
-      <label class="sort-picker btn" title="Ordenar">
+      <label id="list-sort" class="sort-picker btn" title="Ordenar">
         <span class="sort-prefix">Orden:</span>
         <span id="order-label">Más recientes</span>
         ${icon("down")}
@@ -221,7 +222,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
-    <div class="flex">
+    <div class="flex" id="list-paging">
       <button id="prev" aria-label="Anterior" class="btn">${icon("prev")}</button>
       <span id="page"></span>
       <button id="next" aria-label="Siguiente" class="btn">${icon("next")}</button>
@@ -347,7 +348,8 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <div class="help-details-body">
               <p><strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, <strong>Reintentar consulta</strong> o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes. La consulta interrumpida puede volver a intentarse en un ciclo posterior, pero sigue contando en el cupo de <strong>Consultas por API en 24 h</strong>; un disparo de rutina de Claude ya enviado se deja terminar para conservar su sesión y evitar duplicados.</p>
               <p>Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora) y pausa sondeos, inicios, políticas y feedback; si se limita el descarte de una sugerencia, solo espera esa sugerencia y el plazo sobrevive a reinicios. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos.</p>
-              <p>Si persiste un problema de regresión o de archivos protegidos sin un nuevo commit, el worker puede pedir una sola aclaración tras 15 minutos; tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización.</p>
+              <p>En una prueba parametrizada, Loop distingue entradas nuevas aunque se repita el resultado esperado. El revisor comprueba que la prueba detecte el defecto y el CI sigue siendo obligatorio.</p>
+              <p>Cuando se retira una edición ajena en pruebas, Loop comprueba la reversión y exige cobertura nueva de la tarea original. Si persiste un problema de regresión o de archivos protegidos sin un nuevo commit, el worker puede pedir una sola aclaración tras 15 minutos; tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización.</p>
             </div>
           </details>
           <details class="help-details" data-help-item>
@@ -373,6 +375,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
+            <p><strong>Actuales</strong> muestra hasta cuatro proyectos, con un lote por proyecto. Primero aparecen los lotes activos y el CI, después las integraciones y revisiones de Loop en curso y por último las reservas en cola. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
             <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
             <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
