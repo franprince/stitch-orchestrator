@@ -4380,7 +4380,8 @@ dialog .selector-consent:has(input:disabled) {
   width: 100%;
   min-width: 0;
 }
-.policy-field input[aria-invalid="true"] {
+.policy-field input[aria-invalid="true"],
+.project-field input[aria-invalid="true"] {
   border-color: color-mix(in srgb, var(--pink) 70%, var(--border));
 }
 .policy-days-group {
