@@ -27286,21 +27286,31 @@ test("openHelp selects contextual topics, infers active view, and filterHelp sea
   const panels = [
     Object.assign(
       makeMockNode("section", {
+        role: "tabpanel",
         "data-help-panel": "resumen",
         "data-help-label": "Resumen y configuración",
       }),
       { children: [resumenCard] },
     ),
     Object.assign(
-      makeMockNode("section", { "data-help-panel": "loops", "data-help-label": "Loops" }),
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "loops",
+        "data-help-label": "Loops",
+      }),
       { children: [loopsCard, loopsDetails], hidden: true },
     ),
     Object.assign(
-      makeMockNode("section", { "data-help-panel": "lotes", "data-help-label": "Lotes y PRs" }),
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "lotes",
+        "data-help-label": "Lotes y PRs",
+      }),
       { children: [lotesGlossary], hidden: true },
     ),
     Object.assign(
       makeMockNode("section", {
+        role: "tabpanel",
         "data-help-panel": "metricas",
         "data-help-label": "Métricas y conteos",
       }),
@@ -27364,27 +27374,65 @@ test("openHelp selects contextual topics, infers active view, and filterHelp sea
   expect(clearBtn.hidden).toBeFalse();
   expect(panels[3].hidden).toBeFalse();
   expect(panels[0].hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(panels[3].getAttribute("role")).toBe("tabpanel");
   expect(statusEl.textContent).toContain("1 resultado");
 
-  // 4. Searching technical detail auto-expands <details> and collapses it when cleared
+  // 4. Cross-topic search (active topic is "metricas", match is only in "loops")
+  // syncs tab selection to the visible topic and auto-expands <details>
   expect(loopsDetails.open).toBeFalse();
   const techHits = api.filterHelp("HTTP 429");
   expect(techHits).toBe(1);
   expect(panels[1].hidden).toBeFalse();
+  expect(panels[3].hidden).toBeTrue();
+  expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[1].tabIndex).toBe(0);
+  expect(tabs[3].getAttribute("aria-selected")).toBe("false");
+  expect(tabs[3].tabIndex).toBe(-1);
+  expect(panels[1].getAttribute("role")).toBe("tabpanel");
   expect(loopsDetails.hidden).toBeFalse();
   expect(loopsDetails.open).toBeTrue();
   expect(loopsDetails.dataset.searchOpened).toBe("1");
 
+  // 5. Multi-topic search clears single-tab selection and exposes result panels as regions
+  const multiHits = api.filterHelp("revis");
+  expect(multiHits).toBe(2);
+  expect(panels[0].hidden).toBeFalse();
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels[1].hidden).toBeTrue();
+  expect(panels[2].hidden).toBeTrue();
+  expect(tabs.every((t) => t.getAttribute("aria-selected") === "false")).toBeTrue();
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(tabs[0].tabIndex).toBe(-1);
+  expect(panels.every((p) => p.getAttribute("role") === "region")).toBeTrue();
+
+  // 6. Clearing search restores previously active topic ("metricas"), tabpanel roles, and collapses details
   api.filterHelp("");
   expect(loopsDetails.open).toBeFalse();
   expect(classes.has("help-searching")).toBeFalse();
   expect(clearBtn.hidden).toBeTrue();
   expect(statusEl.hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+  expect(tabs[1].tabIndex).toBe(-1);
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels[1].hidden).toBeTrue();
+  expect(panels.every((p) => p.getAttribute("role") === "tabpanel")).toBeTrue();
 
-  // 5. Empty state when no topic matches
+  // 7. Empty state when no topic matches deselects all tabs and restores on clear
   const zeroHits = api.filterHelp("termino-inexistente-xyz");
   expect(zeroHits).toBe(0);
   expect(emptyEl.hidden).toBeFalse();
   expect(statusEl.textContent).toContain("Sin resultados");
   expect(panels.every((p) => p.hidden)).toBeTrue();
+  expect(tabs.every((t) => t.getAttribute("aria-selected") === "false")).toBeTrue();
+  expect(tabs[3].tabIndex).toBe(0);
+
+  api.filterHelp("");
+  expect(emptyEl.hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels.every((p) => p.getAttribute("role") === "tabpanel")).toBeTrue();
 });

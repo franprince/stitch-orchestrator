@@ -2490,6 +2490,18 @@ function resetHelpScroll(help) {
   const body = help.querySelector?.(".dialog-body");
   if (body) body.scrollTop = 0;
 }
+function syncHelpTabs(help, selectedTopic, focusTopic = selectedTopic || activeHelpTopic) {
+  const panelRole = selectedTopic ? "tabpanel" : "region";
+  for (const tab of helpNodes(help, "[data-topic]")) {
+    const tabTopic = tab.dataset?.topic || tab.getAttribute?.("data-topic");
+    const selected = Boolean(selectedTopic) && tabTopic === selectedTopic;
+    tab.setAttribute("aria-selected", selected ? "true" : "false");
+    tab.tabIndex = tabTopic === focusTopic ? 0 : -1;
+  }
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    panel.setAttribute?.("role", panelRole);
+  }
+}
 function selectHelpTopic(topic, { resetScroll = true, clearSearch = true } = {}) {
   const help = $("help");
   activeHelpTopic = resolveHelpTopic(topic);
@@ -2500,12 +2512,7 @@ function selectHelpTopic(topic, { resetScroll = true, clearSearch = true } = {})
   }
   help.classList?.remove("help-searching");
   collapseSearchOpenedDetails(help);
-  for (const tab of helpNodes(help, "[data-topic]")) {
-    const tabTopic = tab.dataset?.topic || tab.getAttribute?.("data-topic");
-    const selected = tabTopic === activeHelpTopic;
-    tab.setAttribute("aria-selected", selected ? "true" : "false");
-    tab.tabIndex = selected ? 0 : -1;
-  }
+  syncHelpTabs(help, activeHelpTopic, activeHelpTopic);
   for (const panel of helpNodes(help, "[data-help-panel]")) {
     const panelTopic = panel.dataset?.helpPanel || panel.getAttribute?.("data-help-panel");
     panel.hidden = panelTopic !== activeHelpTopic;
@@ -2536,7 +2543,9 @@ function filterHelp(rawQuery) {
   const terms = normalizeHelpText(trimmed).split(/\s+/).filter(Boolean);
   help.classList?.add("help-searching");
   let matches = 0;
+  const matchingTopics = [];
   for (const panel of helpNodes(help, "[data-help-panel]")) {
+    const panelTopic = panel.dataset?.helpPanel || panel.getAttribute?.("data-help-panel") || "";
     const label = normalizeHelpText(
       panel.dataset?.helpLabel || panel.getAttribute?.("data-help-label") || "",
     );
@@ -2567,7 +2576,10 @@ function filterHelp(rawQuery) {
       }
     }
     panel.hidden = panelMatches === 0;
+    if (panelMatches > 0 && panelTopic) matchingTopics.push(panelTopic);
   }
+  const selectedTopic = matchingTopics.length === 1 ? matchingTopics[0] : "";
+  syncHelpTabs(help, selectedTopic, selectedTopic || activeHelpTopic);
   const status = $("help-status");
   if (status) {
     status.textContent =
