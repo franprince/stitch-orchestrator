@@ -326,7 +326,9 @@ export class LoopCycle {
           continue;
         if (!job || job.sha !== row.sha) continue;
         if (t.state === "COMPLETED" && job.approved) {
-          if (readyMembers.size < 2) readyMembers.add(t.id);
+          // Active members already have priority. Other approvals cannot
+          // join a fixed group, so leave spare turns for repairs and rotation.
+          if (group.canCollect() && readyMembers.size < 2) readyMembers.add(t.id);
         } else if (
           !returned &&
           job.pcResult &&
