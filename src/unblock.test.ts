@@ -2143,94 +2143,201 @@ test("in-place retry after per-PR server error retries failed PR without closing
   expect(h.getRefreshed()).toBe(0);
 });
 
-test("rate-limited discard PRs show githubRestCallout, block retry while cooldown is active, and allow immediate retry for non-discard failures", async () => {
-  const { panel } = fixture();
-  const sid = [...panel.sessions.keys()][0]!;
-  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
-  const retryAt = Date.now() + 10 * 60_000;
-  const calls: string[] = [];
-  let fail14 = true;
+test("rate-limited discard PRs show githubRestCallout, block retry while cooldown is active, and keep summary aligned with retry button before and after expiration", async () => {
+  // Case 1: 2 rate-limited discards + 1 failed non-discard PR; retry non-discard immediately, then wait for cooldown expiry
+  {
+    const { panel } = fixture();
+    const sid = [...panel.sessions.keys()][0]!;
+    const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+    const clock = createFakeClock(1_700_000_000_000);
+    const retryAt = clock.now() + 10 * 60_000;
+    const calls: string[] = [];
+    let fail14 = true;
+    let rateLimit12 = true;
 
-  const send = async (path: string, { body }: { body: URLSearchParams }) => {
-    const key = body.get("action") + "/" + body.get("pr");
-    calls.push(key);
-    if (key === "discard/12" && data.githubRetryAt !== 1) {
-      return Response.json({ csrf: data.csrf, result: "rate_limited", retryAt });
+    const send = async (path: string, { body }: { body: URLSearchParams }) => {
+      const key = body.get("action") + "/" + body.get("pr");
+      calls.push(key);
+      if (key === "discard/12" && rateLimit12) {
+        rateLimit12 = false;
+        return Response.json({ csrf: data.csrf, result: "rate_limited", retryAt });
+      }
+      if (key === "astra/14" && fail14) {
+        fail14 = false;
+        return new Response("stale", { status: 409 });
+      }
+      return panel.handle(
+        new Request(origin + path, {
+          method: "POST",
+          body,
+          headers: { cookie: "__Host-stitch=" + sid, origin },
+        }),
+      );
+    };
+
+    const h = dialogHarness(send, data, clock);
+    const rows = [12, 13, 14].map((n) => data.rows.find((r) => r.num === n)!);
+    h.client.unblockDialog(rows);
+    const root = h.getPanel();
+
+    const reviewSelect = h.findAll(root, (n) => n.tag === "select")[0]!;
+    reviewSelect.value = "discard";
+    reviewSelect.onchange?.();
+    for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+      const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+      for (const input of rowInputs) {
+        input.checked = true;
+        input.onchange?.();
+      }
     }
-    if (key === "astra/14" && fail14) {
-      fail14 = false;
-      return new Response("stale", { status: 409 });
+    h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+
+    // Keep #12 and #13 as discard, switch #14 to astra
+    const perPrSelects = h.findAll(root, (n) => n.tag === "select");
+    perPrSelects[2]!.value = "astra";
+    perPrSelects[2]!.onchange?.();
+
+    for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+      consent.checked = true;
+      consent.onchange?.();
     }
-    return panel.handle(
-      new Request(origin + path, {
-        method: "POST",
-        body,
-        headers: { cookie: "__Host-stitch=" + sid, origin },
-      }),
+    await (h
+      .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    // #12 and #13 are rate-limited discards, #14 failed with 409 (non-discard -> immediately retryable)
+    expect(calls).toEqual(["discard/12", "astra/14"]);
+    const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+    const callouts = h.findAll(root, (n) => n.className === "github-limit-callout");
+    expect(callouts).toHaveLength(1);
+    const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+    const [, retryNonDiscardBtn] = h.findAll(footer, (n) => n.tag === "button");
+    expect(retryNonDiscardBtn.textContent).toBe("Reintentar pendientes (1)");
+    expect(retryNonDiscardBtn.disabled).toBeFalse();
+    expect(progress.textContent).toBe(
+      "0 de 3 · 1 con error · 2 postergados · Podés reintentar 1 PR pendiente ahora; 2 cierres quedan en pausa por la cuota de GitHub.",
     );
-  };
 
-  const h = dialogHarness(send, data);
-  const rows = [12, 13, 14].map((n) => data.rows.find((r) => r.num === n)!);
-  h.client.unblockDialog(rows);
-  const root = h.getPanel();
+    // Clicking retry runs ONLY astra/14 and does NOT resubmit rate-limited discards
+    await (retryNonDiscardBtn.onclick?.() as unknown as Promise<void>);
+    expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
 
-  const reviewSelect = h.findAll(root, (n) => n.tag === "select")[0]!;
-  reviewSelect.value = "discard";
-  reviewSelect.onchange?.();
-  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
-    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
-    for (const input of rowInputs) {
-      input.checked = true;
-      input.onchange?.();
+    // Now only the 2 rate-limited discards remain; callout stays visible, retry is disabled, and summary does not offer immediate retry
+    expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(1);
+    const [, retryDiscardsBtn] = h.findAll(footer, (n) => n.tag === "button");
+    expect(retryDiscardsBtn.textContent).toBe("Reintentar pendientes (2)");
+    expect(retryDiscardsBtn.disabled).toBeTrue();
+    expect(progress.textContent).toBe(
+      "1 de 3 · 2 postergados · Podrás reintentar 2 cierres pendientes cuando finalice el límite de GitHub.",
+    );
+
+    // Defensive guard: invoking onclick while cooldown is still active does not send requests
+    retryDiscardsBtn.onclick?.();
+    expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
+
+    // Advance fake clock past cooldown expiration: button enables and summary updates to match
+    clock.advanceBy(10 * 60_000 + 50);
+    expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
+    expect(retryDiscardsBtn.textContent).toBe("Reintentar pendientes (2)");
+    expect(retryDiscardsBtn.disabled).toBeFalse();
+    expect(progress.textContent).toBe(
+      "1 de 3 · 2 postergados · Podés reintentar 2 PRs pendientes desde acá.",
+    );
+
+    await (retryDiscardsBtn.onclick?.() as unknown as Promise<void>);
+    expect(calls).toEqual(["discard/12", "astra/14", "astra/14", "discard/12", "discard/13"]);
+    expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+    ]);
+  }
+
+  // Case 2: 2 rate-limited discards + 1 failed non-discard PR; wait for cooldown expiry without retrying first
+  {
+    const { panel } = fixture();
+    const sid = [...panel.sessions.keys()][0]!;
+    const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+    const clock = createFakeClock(1_700_000_000_000);
+    const retryAt = clock.now() + 5 * 60_000;
+    const calls: string[] = [];
+    let fail14 = true;
+    let rateLimit12 = true;
+
+    const send = async (path: string, { body }: { body: URLSearchParams }) => {
+      const key = body.get("action") + "/" + body.get("pr");
+      calls.push(key);
+      if (key === "discard/12" && rateLimit12) {
+        rateLimit12 = false;
+        return Response.json({ csrf: data.csrf, result: "rate_limited", retryAt });
+      }
+      if (key === "astra/14" && fail14) {
+        fail14 = false;
+        return new Response("stale", { status: 409 });
+      }
+      return panel.handle(
+        new Request(origin + path, {
+          method: "POST",
+          body,
+          headers: { cookie: "__Host-stitch=" + sid, origin },
+        }),
+      );
+    };
+
+    const h = dialogHarness(send, data, clock);
+    const rows = [12, 13, 14].map((n) => data.rows.find((r) => r.num === n)!);
+    h.client.unblockDialog(rows);
+    const root = h.getPanel();
+
+    const reviewSelect = h.findAll(root, (n) => n.tag === "select")[0]!;
+    reviewSelect.value = "discard";
+    reviewSelect.onchange?.();
+    for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+      const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+      for (const input of rowInputs) {
+        input.checked = true;
+        input.onchange?.();
+      }
     }
+    h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+
+    const perPrSelects = h.findAll(root, (n) => n.tag === "select");
+    perPrSelects[2]!.value = "astra";
+    perPrSelects[2]!.onchange?.();
+
+    for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+      consent.checked = true;
+      consent.onchange?.();
+    }
+    await (h
+      .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+    const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+    const [, retryBtn] = h.findAll(footer, (n) => n.tag === "button");
+
+    // Before cooldown expiry: button offers 1 available PR and summary matches (1 now, 2 paused)
+    expect(retryBtn.textContent).toBe("Reintentar pendientes (1)");
+    expect(retryBtn.disabled).toBeFalse();
+    expect(progress.textContent).toBe(
+      "0 de 3 · 1 con error · 2 postergados · Podés reintentar 1 PR pendiente ahora; 2 cierres quedan en pausa por la cuota de GitHub.",
+    );
+
+    // After cooldown expiry: button expands to 3 PRs and summary updates to offer all 3 PRs
+    clock.advanceBy(5 * 60_000 + 50);
+    expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
+    expect(retryBtn.textContent).toBe("Reintentar pendientes (3)");
+    expect(retryBtn.disabled).toBeFalse();
+    expect(progress.textContent).toBe(
+      "0 de 3 · 1 con error · 2 postergados · Podés reintentar 3 PRs pendientes desde acá.",
+    );
+
+    await (retryBtn.onclick?.() as unknown as Promise<void>);
+    expect(calls).toEqual(["discard/12", "astra/14", "discard/12", "discard/13", "astra/14"]);
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+    ]);
   }
-  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
-
-  // Keep #12 and #13 as discard, switch #14 to astra
-  const perPrSelects = h.findAll(root, (n) => n.tag === "select");
-  perPrSelects[2]!.value = "astra";
-  perPrSelects[2]!.onchange?.();
-
-  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
-    consent.checked = true;
-    consent.onchange?.();
-  }
-  await (h
-    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
-    .onclick?.() as unknown as Promise<void>);
-
-  // #12 and #13 are rate-limited discards, #14 failed with 409 (non-discard -> immediately retryable)
-  expect(calls).toEqual(["discard/12", "astra/14"]);
-  const callouts = h.findAll(root, (n) => n.className === "github-limit-callout");
-  expect(callouts).toHaveLength(1);
-  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
-  const [, retryNonDiscardBtn] = h.findAll(footer, (n) => n.tag === "button");
-  expect(retryNonDiscardBtn.textContent).toBe("Reintentar pendientes (1)");
-  expect(retryNonDiscardBtn.disabled).toBeFalse();
-
-  // Clicking retry runs ONLY astra/14 and does NOT resubmit rate-limited discards
-  await (retryNonDiscardBtn.onclick?.() as unknown as Promise<void>);
-  expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
-
-  // Now only the 2 rate-limited discards remain; callout stays visible and retry is disabled
-  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(1);
-  const [, retryDiscardsBtn] = h.findAll(footer, (n) => n.tag === "button");
-  expect(retryDiscardsBtn.textContent).toBe("Reintentar pendientes (2)");
-  expect(retryDiscardsBtn.disabled).toBeTrue();
-
-  // Defensive guard: invoking onclick while cooldown is still active does not send requests
-  retryDiscardsBtn.onclick?.();
-  expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
-
-  // Simulate cooldown expiration and retry again
-  data.githubRetryAt = 1;
-  await (retryDiscardsBtn.onclick?.() as unknown as Promise<void>);
-  expect(calls).toEqual(["discard/12", "astra/14", "astra/14", "discard/12", "discard/13"]);
-  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
-  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
-    "Cerrar",
-  ]);
 });
 
 test("mixed pass with conflict proposals and failed PRs preserves remainingProposals before and after retry", async () => {
