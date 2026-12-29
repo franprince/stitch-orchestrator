@@ -5,7 +5,7 @@ import { type LoopPullAPI, loopPullAPI } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
-import { nativeRequest } from "./native-ci";
+import { nativeRequest, pushOnly } from "./native-ci";
 
 const token = process.env.GITHUB_TOKEN;
 afterEach(() => {
@@ -686,6 +686,18 @@ test("CI gate control modules stay free of memoization and speculative concurren
     "dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous)",
   );
 
+  const trustedCISection = gateSources["managed-ci.ts"].match(
+    /export async function trustedCI[\s\S]*?\n\}/,
+  )?.[0];
+  expect(trustedCISection).toBeDefined();
+  expect(trustedCISection).not.toMatch(/\bPromise\.all\b/);
+
+  const definitionSection = gateSources["native-ci.ts"].match(
+    /async function definition[\s\S]*?\n\}/,
+  )?.[0];
+  expect(definitionSection).toBeDefined();
+  expect(definitionSection).not.toMatch(/\bPromise\.all\b/);
+
   // 2. trustedCI must not speculatively read head when base fails trust validation.
   const trustedCalls: string[] = [];
   const untrustedBaseApi: LoopPullAPI = async (path: string) => {
@@ -799,6 +811,27 @@ test("CI gate control modules stay free of memoization and speculative concurren
     await dependencyCI(missingWorkflowShortCircuitApi, { repo, pr, head: sha, base, branch }),
   ).toEqual({ state: "blocked" });
   expect(missingReads).toEqual([`contents/.github/workflows/missing-a.yml?ref=${base}`]);
+
+  // 5. pushOnly / definition must not speculatively read head when base fails validation.
+  const pushOnlyCalls: string[] = [];
+  const invalidBaseWorkflowApi: LoopPullAPI = async (path: string) => {
+    pushOnlyCalls.push(path);
+    if (path === `contents/.github/workflows/ci.yml?ref=${base}`) {
+      return {
+        type: "dir",
+      };
+    }
+    throw Error(`Unexpected speculative read: ${path}`);
+  };
+  expect(
+    await pushOnly(
+      invalidBaseWorkflowApi,
+      { repo, pr, head: sha, base, branch },
+      ".github/workflows/ci.yml",
+      "Publish",
+    ),
+  ).toBe(false);
+  expect(pushOnlyCalls).toEqual([`contents/.github/workflows/ci.yml?ref=${base}`]);
 });
 
 test("Bookmark Save direct jobs need the approved pair, job identity and real checks", async () => {
