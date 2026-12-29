@@ -423,6 +423,10 @@ El worker identifica los PRs por el enlace inequívoco de una tarea completada d
 
 En apps privadas con **Stitch verify**, si el PR de Loop aprobado se abrió antes de instalar el workflow, el worker puede actualizar la rama con `develop` sin forzar. El commit nuevo requiere revisión y CI propios. Si Stitch informa un fallo de facturación de GitHub Actions, el worker puede pedir la [verificación de la PC](tools/pc-ci/#proyectos-importados) tras la aprobación de la rutina. Solo después de confirmar el reintento exitoso puede pedirle a Stitch que finalice la tarea sin cambiar el código. Mientras la tarea siga fallida, el merge sigue bloqueado.
 
+En Bookmark Save, si las cuatro plazas están ocupadas, las aprobaciones sin seleccionar y las revisiones pendientes que el worker ya consultó vuelven al orden normal durante tres minutos. Los turnos seleccionados y las confirmaciones vigentes de la PC conservan prioridad. Un commit de revisión sin mensaje carece de sesión verificable. El worker sigue consultando la misma rama y mantiene el bloqueo de ese PR.
+
+Cuando Stitch vuelve a poner en curso una tarea para confirmar su finalización tras el CI, el worker conserva el turno individual hasta 15 minutos desde el pedido confirmado para ese commit. La tarea activa queda fuera de los lotes. La reserva no prolonga la validez de la revisión ni del CI.
+
 #### Prevención de regresiones en las reparaciones
 
 Cuando la revisión de un PR de Loop detecta un defecto o el CI individual confirma un job fallido, Stitch recibe el pedido de corregirlo en la misma rama y dejar un control automático que falle con el defecto y pase con la solución. Los pedidos que solo reducen el alcance o resuelven un conflicto quedan fuera de este paso.

@@ -43,3 +43,7 @@ A verified open, private Bookmark Save PR may require new evidence before it can
 ## Inline lint evidence after a reminder
 
 A previously unrecognized file-level ESLint import restriction in a test may provide regression evidence. Compare each newly forbidden import with the exact rejected proposal. A same-commit reminder in Bookmark Save can return to review only for a confirmed response on an approved revision, the identical outstanding requirement and newly recognized evidence. Preserve the requirement, active task, review and CI gates. Mere explanation, old rules and weaker settings cannot supply evidence.
+
+## Keep independent reviews moving during CI
+
+Allow ordinary work to rotate when repeat visits to unselected approvals and incomplete reviews fill all four project slots. Preserve requested reviews, current PC confirmations, selected members and branch reservations. Empty commits without an authenticated message supply no verdict and cannot trigger a duplicate session or a provider transfer. A confirmed request for task completion may retain its individual turn for 15 minutes during the active response. It cannot authorize CI, batching or a merge.

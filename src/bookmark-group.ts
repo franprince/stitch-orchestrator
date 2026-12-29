@@ -242,7 +242,7 @@ export class BookmarkGroup {
     const reviewUntil = update.created + 15 * 60000;
     if (this.now < reviewUntil) return { pr: first.pr, sha, reviewUntil };
   }
-  async advance(heads: Map<number, string>) {
+  async advance(heads: Map<number, string>, completing?: Member) {
     const valid = (m: Member) => heads.get(m.pr) === m.sha;
     const state = this.state;
     if (!state.active && state.separate?.length) {
@@ -261,7 +261,17 @@ export class BookmarkGroup {
         )
           state.separate[0] = { pr: selected.pr, sha: selected.sha };
       } else if (this.now - (state.since ?? 0) > 45 * 60000) state.separate.shift();
-      state.separate = state.separate.filter(valid);
+      // A reply to a completion request can temporarily put the selected
+      // task back in ACTIVE. Keep its place only, never add it to heads.
+      state.separate = state.separate.filter(
+        (m) =>
+          valid(m) ||
+          (m === first &&
+            !first.reviewUntil &&
+            !heads.has(m.pr) &&
+            completing?.pr === m.pr &&
+            completing.sha === m.sha),
+      );
       if (first !== state.separate[0]) state.since = this.now;
       this.save();
     }
