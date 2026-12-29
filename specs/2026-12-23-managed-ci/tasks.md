@@ -63,3 +63,9 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Reproduce a saturated queue missing completed Codex decisions, then exercise head mismatches, incomplete and failed claims, two cycles of rotation and no automatic approval from ordering alone.
 - [x] Keep the existing admission and CI checks intact. Update operator and PC documentation and panel help.
+
+- [x] Verify exclusive group progress across polls, queued repairs and resumed selection.
+
+- [x] Replay inherited tasks, restart, and PC offer admission after the last task completes.
+
+- [x] Verify the scheduler hands fresh compatible offers to selection before unrelated work, still admits up to four members and lets repairs proceed when no group can form.

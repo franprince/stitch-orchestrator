@@ -28,6 +28,7 @@ import { reviewSlots } from "./loop-effects";
 import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
+import { activeBookmarkGroup, RepoTurns } from "./repo-turns";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
   recordStitchLimit,
@@ -99,6 +100,8 @@ const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) =>
   /^\d+$/.test(raw) && /^([1-9]|1[0-9]|20)$/.test(raw.replace(/^0+(?=\d)/, ""));
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
+const occupiesTurn = (t: LoopTask) =>
+  !terminal.has(t.state) && !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state);
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -116,6 +119,44 @@ const local = (o: Order): LoopTask => ({
 });
 
 export class Loops {
+  turns = new RepoTurns();
+  occupied(repo: string) {
+    const tasks = this.boards.get(repo)?.board.tasks ?? [];
+    return (
+      tasks.some(occupiesTurn) ||
+      (!this.boards.get(repo)?.at &&
+        !!this.db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo)) ||
+      this.activeOrdersStmt
+        .all()
+        .some(
+          (o) =>
+            o.repo === repo &&
+            o.state !== "PENDING" &&
+            !tasks.some((t) => t.assessment === o.assessment),
+        ) ||
+      !!activeBookmarkGroup(this.db, repo) ||
+      !!this.cycle?.owner(repo)
+    );
+  }
+  private canStart(repo: string) {
+    return (
+      !this.occupied(repo) &&
+      !this.batches?.([repo]).some(
+        (b) =>
+          b.repo === repo &&
+          [
+            "awaiting",
+            "checking",
+            "merging",
+            "closing",
+            "waiting",
+            "recovering",
+            "retryQueued",
+            "requeued",
+          ].includes(b.state),
+      )
+    );
+  }
   activity?: import("./activity").Activity;
   readonly budget;
   private cycle?: LoopCycle;
@@ -161,6 +202,7 @@ export class Loops {
       CREATE TABLE IF NOT EXISTS loop_backoff(id INTEGER PRIMARY KEY,until INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_cursor(id INTEGER PRIMARY KEY,repo TEXT NOT NULL);
       UPDATE loop_settings SET data=json_remove(data,'$.manualRepos') WHERE json_type(data,'$.manualRepos') IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS loop_busy(repo TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS loop_archive (key TEXT PRIMARY KEY, archived INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_orders (
         repo TEXT NOT NULL, workspace TEXT NOT NULL, assessment TEXT NOT NULL,
@@ -1076,6 +1118,7 @@ export class Loops {
   forgetRepo(repo: string) {
     this.repoGeneration.set(repo, (this.repoGeneration.get(repo) ?? 0) + 1);
     this.boards.delete(repo);
+    this.db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
     this.dismissalErrors.delete(repo);
     this.decisions?.clearDismissalRetries(repo);
     this.db.run("UPDATE loop_orders SET state='CANCELLED' WHERE repo=? AND state='PENDING'", [
@@ -1107,6 +1150,11 @@ export class Loops {
         solutionKeys.add(s.key);
       }
       this.db.transaction(() => {
+        // The PC claims offers from another process. Keep the last successful
+        // observation through restarts and failed polls.
+        if (board.tasks.some(occupiesTurn))
+          this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+        else this.db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
         for (const order of this.unseenOrders(repo, board.workspace)) {
           const found = tasksByAssessment.get(order.item.id);
           if (found) {
@@ -1202,39 +1250,46 @@ export class Loops {
     let first = true;
     for (const order of snap.pending) {
       const { repo, item } = order;
-      const snapshot = this.boards.get(repo);
-      if (!snapshot || this.shouldSkipRepo(repo, snapshot)) continue;
-      const { board } = snapshot;
-      const limitBefore = first ? snap.limit : this.settings().limit;
-      first = false;
-      if (active >= limitBefore || this.retryAt()) break;
-      let valid: boolean;
+      if (!this.canStart(repo)) continue;
+      const done = this.turns.claim(repo, "loop");
+      if (!done) continue;
       try {
-        valid = await this.api.check(repo, board, item);
-      } catch (err) {
-        if (recordStitchLimit(this.db, err)) return;
-        // No POST was attempted. Leave manual work queued for the next poll.
-        if (this.boards.get(repo) === snapshot)
-          snapshot.error = "No se pudo verificar la solución.";
-        continue;
+        const snapshot = this.boards.get(repo);
+        if (!snapshot || this.shouldSkipRepo(repo, snapshot)) continue;
+        const { board } = snapshot;
+        const limitBefore = first ? snap.limit : this.settings().limit;
+        first = false;
+        if (active >= limitBefore || this.retryAt()) break;
+        let valid: boolean;
+        try {
+          valid = await this.api.check(repo, board, item);
+        } catch (err) {
+          if (recordStitchLimit(this.db, err)) return;
+          // No POST was attempted. Leave manual work queued for the next poll.
+          if (this.boards.get(repo) === snapshot)
+            snapshot.error = "No se pudo verificar la solución.";
+          continue;
+        }
+        if (this.retryAt()) return;
+        if (this.shouldSkipRepo(repo, snapshot)) continue;
+        if (!valid) {
+          this.move(order, "SKIPPED");
+          board.solutions = board.solutions.filter((s) => !overlaps(s, item));
+          continue;
+        }
+        if (active >= this.settings().limit) break;
+        // Commit before the network call. A crash or an ambiguous response must
+        // never result in a second POST, even after the process restarts.
+        const claimed = this.db.run(
+          "UPDATE loop_orders SET state='UNKNOWN' WHERE workspace=? AND assessment=? AND state='PENDING'",
+          [board.workspace, item.id],
+        ).changes;
+        if (!claimed) continue;
+        if (await this.submit(repo, snapshot, item)) active++;
+        if (this.boards.get(repo)?.error) break;
+      } finally {
+        done();
       }
-      if (this.retryAt()) return;
-      if (this.shouldSkipRepo(repo, snapshot)) continue;
-      if (!valid) {
-        this.move(order, "SKIPPED");
-        board.solutions = board.solutions.filter((s) => !overlaps(s, item));
-        continue;
-      }
-      if (active >= this.settings().limit) break;
-      // Commit before the network call. A crash or an ambiguous response must
-      // never result in a second POST, even after the process restarts.
-      const claimed = this.db.run(
-        "UPDATE loop_orders SET state='UNKNOWN' WHERE workspace=? AND assessment=? AND state='PENDING'",
-        [board.workspace, item.id],
-      ).changes;
-      if (!claimed) continue;
-      if (await this.submit(repo, snapshot, item)) active++;
-      if (this.boards.get(repo)?.error) break;
     }
     let inventory = snap.pending.length ? this.snapshot() : snap;
     const revision = this.manualRevision;
@@ -1305,6 +1360,8 @@ export class Loops {
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
             started = true;
           }
+          const done = this.turns.claim(repo, "loop");
+          if (!done) return;
           try {
             const claimReview = (subscription: boolean) => {
               if (subscription) {
@@ -1336,6 +1393,8 @@ export class Loops {
           } catch {
             if (!abort.signal.aborted && this.boards.get(repo) === snapshot)
               snapshot.error = "Error de verificación. Se volverá a intentar.";
+          } finally {
+            done();
           }
         });
       }
@@ -1357,6 +1416,7 @@ export class Loops {
     try {
       const task = await this.api.start(repo, board, item);
       board.tasks.unshift(task);
+      if (occupiesTurn(task)) this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
       const active = busy(task);
       this.move(order, active ? "ACCEPTED" : "SEEN");
       return active;
@@ -1456,128 +1516,136 @@ export class Loops {
       const snapshot = this.boards.get(repo);
       if (!snapshot || !this.repos.includes(repo)) continue;
       const { board } = snapshot;
-      const first = initial.options[0];
-      const started = startsByRepo.get(repo) ?? [];
-
-      if (
-        (initial.action === "start" || (initial.action === "ask" && !poll)) &&
-        started.length >= (room.get(repo) ?? Infinity)
-      )
-        continue;
-
-      // Never reuse a choice evaluated before related work started.
-      if (
-        started.some(
-          (s) =>
-            overlaps(s, first) ||
-            s.goals.some((g) => first.goals.includes(g)) ||
-            initial.options.some((o) => titleKey(o.title) === titleKey(s.title)),
-        )
-      )
-        continue;
-      // A selection may spend the last model credit. Its verdict still
-      // authorizes this one action, subject to all live policy checks.
-      let evaluated = false;
-      const current = () => {
-        const at = Date.now();
-        const github = this.githubFreshness(at);
-        return (
-          !signal?.aborted &&
-          this.repos.includes(repo) &&
-          this.boards.get(repo) === snapshot &&
-          !snapshot.error &&
-          !this.retryAt() &&
-          (evaluated || this.decisions!.subscription(repo) || this.budget.canSelect()) &&
-          !this.stopped(repo) &&
-          this.canAutomate(repo) &&
-          this.automation?.ready?.(repo) !== false &&
-          this.settings().revision === snap.revision &&
-          recentSync(snapshot.at, at) &&
-          github.fresh.has(repo) &&
-          !github.errors.has(repo) &&
-          github.stamps.get(repo) === githubAt &&
-          this.manualRevision === manualRevision &&
-          !snap.pending.some((o) => o.repo === repo)
-        );
-      };
-      if (!current()) continue;
-      const verifyGoals = async () => {
-        const google = this.automation?.cycle?.google;
-        if (!google) return current();
-        const goalIds = [...new Set(initial.options.flatMap((o) => o.goals))];
-        return this.verifyEach(goalIds, current, async (id) => {
-          const g = await google.readGoal(repo, board, id);
-          return accepting(g) && board.goals.find((i) => i.id === id)?.updated === g.updated;
-        });
-      };
-      let plan = initial;
-      if (plan.action === "ask") {
-        if (!poll) {
-          try {
-            if (
-              !(await this.verifyParallel([
-                this.verifyOptions(repo, board, plan.options, current),
-                verifyGoals(),
-              ]))
-            )
-              continue;
-          } catch (err) {
-            if (recordStitchLimit(this.db, err)) return;
-            if (this.boards.get(repo) === snapshot)
-              snapshot.error = "No se pudo verificar la solución.";
-            continue;
-          }
-          this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
-          asked = true;
-        }
-        await this.decisions!.ask(repo, plan.question, current, signal);
-        evaluated = true;
-        if (!current()) continue;
-        plan = this.decisions!.plan(repo, board, tasks, plan.options);
-      }
+      if (!poll && !this.canStart(repo)) continue;
+      const done = this.turns.claim(repo, "loop");
+      if (!done) continue;
       try {
-        if (plan.action === "wait" || plan.action === "ask") continue;
-        if (plan.action === "discard") {
-          await this.dismiss(repo, board, plan, current, verifyGoals);
-          continue;
-        }
+        const first = initial.options[0];
+        const started = startsByRepo.get(repo) ?? [];
+
         if (
-          plan.action !== "start" ||
-          active >= snap.limit ||
+          (initial.action === "start" || (initial.action === "ask" && !poll)) &&
           started.length >= (room.get(repo) ?? Infinity)
         )
           continue;
-        // Recheck all alternatives for a delayed decision. A rejected or
-        // superseded alternative changes the question Claude answered.
-        const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
+
+        // Never reuse a choice evaluated before related work started.
         if (
-          !(await this.verifyParallel([
-            verifyGoals(),
-            this.verifyOptions(repo, board, options, current),
-          ])) ||
-          !current()
+          started.some(
+            (s) =>
+              overlaps(s, first) ||
+              s.goals.some((g) => first.goals.includes(g)) ||
+              initial.options.some((o) => titleKey(o.title) === titleKey(s.title)),
+          )
         )
           continue;
-        const { advice: _, ...item } = plan.item;
-        // Automatic work never becomes a pending manual order. Reserve only
-        // after rechecking the policy, capacity and current solution.
-        if (
-          !this.db.run("INSERT OR IGNORE INTO loop_orders VALUES(?,?,?,?,?,'UNKNOWN')", [
-            repo,
-            board.workspace,
-            item.id,
-            JSON.stringify({ ...item, automatic: plan.reason }),
-            Date.now(),
-          ]).changes
-        )
-          continue;
-        started.push(item);
-        startsByRepo.set(repo, started);
-        if (await this.submit(repo, snapshot, item, true)) active++;
-      } catch (err) {
-        if (recordStitchLimit(this.db, err)) return;
-        if (this.boards.get(repo) === snapshot)
-          snapshot.error = "No se pudo verificar la solución.";
+        // A selection may spend the last model credit. Its verdict still
+        // authorizes this one action, subject to all live policy checks.
+        let evaluated = false;
+        const current = () => {
+          const at = Date.now();
+          const github = this.githubFreshness(at);
+          return (
+            !signal?.aborted &&
+            this.repos.includes(repo) &&
+            this.boards.get(repo) === snapshot &&
+            !snapshot.error &&
+            !this.retryAt() &&
+            (evaluated || this.decisions!.subscription(repo) || this.budget.canSelect()) &&
+            !this.stopped(repo) &&
+            this.canAutomate(repo) &&
+            this.automation?.ready?.(repo) !== false &&
+            this.settings().revision === snap.revision &&
+            recentSync(snapshot.at, at) &&
+            github.fresh.has(repo) &&
+            !github.errors.has(repo) &&
+            github.stamps.get(repo) === githubAt &&
+            this.manualRevision === manualRevision &&
+            !snap.pending.some((o) => o.repo === repo)
+          );
+        };
+        if (!current()) continue;
+        const verifyGoals = async () => {
+          const google = this.automation?.cycle?.google;
+          if (!google) return current();
+          const goalIds = [...new Set(initial.options.flatMap((o) => o.goals))];
+          return this.verifyEach(goalIds, current, async (id) => {
+            const g = await google.readGoal(repo, board, id);
+            return accepting(g) && board.goals.find((i) => i.id === id)?.updated === g.updated;
+          });
+        };
+        let plan = initial;
+        if (plan.action === "ask") {
+          if (!poll) {
+            try {
+              if (
+                !(await this.verifyParallel([
+                  this.verifyOptions(repo, board, plan.options, current),
+                  verifyGoals(),
+                ]))
+              )
+                continue;
+            } catch (err) {
+              if (recordStitchLimit(this.db, err)) return;
+              if (this.boards.get(repo) === snapshot)
+                snapshot.error = "No se pudo verificar la solución.";
+              continue;
+            }
+            this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
+            asked = true;
+          }
+          await this.decisions!.ask(repo, plan.question, current, signal);
+          evaluated = true;
+          if (!current()) continue;
+          plan = this.decisions!.plan(repo, board, tasks, plan.options);
+        }
+        try {
+          if (plan.action === "wait" || plan.action === "ask") continue;
+          if (plan.action === "discard") {
+            await this.dismiss(repo, board, plan, current, verifyGoals);
+            continue;
+          }
+          if (
+            plan.action !== "start" ||
+            !this.canStart(repo) ||
+            active >= snap.limit ||
+            started.length >= (room.get(repo) ?? Infinity)
+          )
+            continue;
+          // Recheck all alternatives for a delayed decision. A rejected or
+          // superseded alternative changes the question Claude answered.
+          const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
+          if (
+            !(await this.verifyParallel([
+              verifyGoals(),
+              this.verifyOptions(repo, board, options, current),
+            ])) ||
+            !current()
+          )
+            continue;
+          const { advice: _, ...item } = plan.item;
+          // Automatic work never becomes a pending manual order. Reserve only
+          // after rechecking the policy, capacity and current solution.
+          if (
+            !this.db.run("INSERT OR IGNORE INTO loop_orders VALUES(?,?,?,?,?,'UNKNOWN')", [
+              repo,
+              board.workspace,
+              item.id,
+              JSON.stringify({ ...item, automatic: plan.reason }),
+              Date.now(),
+            ]).changes
+          )
+            continue;
+          started.push(item);
+          startsByRepo.set(repo, started);
+          if (await this.submit(repo, snapshot, item, true)) active++;
+        } catch (err) {
+          if (recordStitchLimit(this.db, err)) return;
+          if (this.boards.get(repo) === snapshot)
+            snapshot.error = "No se pudo verificar la solución.";
+        }
+      } finally {
+        done();
       }
     }
   }

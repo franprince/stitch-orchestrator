@@ -21,3 +21,4 @@
 - [x] Verify project ownership across waits, retries, restarts and completion with other projects progressing. Worker deployment remains manual.
 
 - [x] Reproduce the empty-turn failure. Test automatic observation, changed revisions, base refresh, provider cooldown, split repair, restarts and negative cases for manual holds, unresolved sessions and integration attempts.
+- [x] Reproduce the three queued recoveries in production. Test an approved older revision, an unapproved peer, branch drift, pending CI, an uncertain owner and the preferred owner's restored admission.

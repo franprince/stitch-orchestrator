@@ -4,7 +4,7 @@ import { GITHUB_OWNER } from "./config";
 import { type API, bookmarkPublisher, loopPullAPI } from "./github";
 import { githubFeedback } from "./github-review";
 import { loopCI } from "./loop-ci";
-import { fingerprint, type LoopEffects, reviewSlots } from "./loop-effects";
+import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopFallback, trustedCI } from "./managed-ci";
 import { createVerifiedCommit, testMerge } from "./original-pr";
 import { fullName } from "./queue";
@@ -39,10 +39,10 @@ type State = {
 const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
 const member = ({ item }: Approved) => ({ pr: item.pr, sha: item.head_sha });
 
-// At most four reviews reach this point per project and cycle. Try each
+// Check up to four already reviewed sources independently of session capacity. Try each
 // subset so one large or overlapping change cannot strand a compatible set.
 export function compatible(offers: Approved[], size: number) {
-  const candidates = offers.slice(0, reviewSlots.project);
+  const candidates = offers.slice(0, 4);
   let best: Approved[] = [];
   for (let mask = 1; mask < 1 << candidates.length; mask++) {
     const subset = candidates.filter((_, i) => mask & (1 << i));
@@ -181,6 +181,9 @@ export class BookmarkGroup {
       JSON.stringify(this.state),
     ]);
   }
+  get integrating() {
+    return !!this.state.active;
+  }
   priority(pr: number, sha: string) {
     const { active, waiting, separate } = this.state;
     const match = (m: Member) => m.pr === pr && m.sha === sha;
@@ -214,6 +217,19 @@ export class BookmarkGroup {
   offer(value: Approved) {
     if (value.item.incomplete) this.individual(value.item.pr, value.item.head_sha);
     else this.offers.push(value);
+  }
+  private candidates(valid: (m: Member) => boolean) {
+    return compatible(
+      this.offers.filter(
+        (o) => valid(member(o)) && !this.state.separate?.some((m) => matches(m, o.item)),
+      ),
+      this.size,
+    );
+  }
+  // Only offers verified in this cycle can reserve the selection step.
+  // advance still validates the live heads and the combined tree.
+  get canFormBatch() {
+    return !this.integrating && this.offers.length >= 2 && this.candidates(() => true).length >= 2;
   }
   private done(split = false) {
     const group = this.state.active!;
@@ -292,12 +308,7 @@ export class BookmarkGroup {
     if (!state.active) {
       // A billing-only task is waiting on its own proof. It cannot join
       // a batch or reserve the entire project while the PC is unavailable.
-      const chosen = compatible(
-        this.offers.filter(
-          (o) => valid(member(o)) && !state.separate?.some((m) => matches(m, o.item)),
-        ),
-        this.size,
-      );
+      const chosen = this.candidates(valid);
       if (state.separate?.length && chosen.length < 2) {
         if (chosen.length && !state.waiting)
           state.waiting = { member: member(chosen[0]), since: this.now, base: chosen[0].base };

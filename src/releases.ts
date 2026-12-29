@@ -19,7 +19,6 @@ import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
 import { formatReleaseReason, type ReleaseReason } from "./reasons";
 import { buildNotes, comparison, type Notes, renderNotes } from "./release-notes";
-
 import { defaultPolicy, nightly, ReleasePolicies } from "./release-policy";
 import {
   applyRefresh,
@@ -36,6 +35,7 @@ import {
   releaseTitle,
   validSha,
 } from "./release-recovery";
+import { RepoTurns } from "./repo-turns";
 
 export { nightly };
 
@@ -233,6 +233,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     : { state: "monitoring", runUrl };
 }
 export class Releases {
+  turns = new RepoTurns();
   readonly controls: ReviewControls;
   readonly policies: ReleasePolicies;
   private expected = new WeakMap<Release, string>();
@@ -1067,13 +1068,19 @@ export class Releases {
     }
     const limit = createLimiter(concurrency);
     await mapWithConcurrency([...byRepo.values()], concurrency, async (items) => {
-      for (const x of items) {
-        try {
-          this.expected.set(x, JSON.stringify(x));
-          await this.step(x, now.getTime(), concurrency, limit);
-        } catch (e) {
-          console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
+      const done = this.turns.claim(items[0].repo, "release");
+      if (!done) return;
+      try {
+        for (const x of items) {
+          try {
+            this.expected.set(x, JSON.stringify(x));
+            await this.step(x, now.getTime(), concurrency, limit);
+          } catch (e) {
+            console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
+          }
         }
+      } finally {
+        done();
       }
     });
   }

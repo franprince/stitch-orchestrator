@@ -58,3 +58,13 @@ Keep the first CI failure detail alongside the queued retry. Use the structured 
 ## Project progress in live activity
 
 Compute project reasons alongside the cached global map. Match current ownership and exact planning notes before applying filters or pagination. Combine the result with the five-second activity feed. Use a single scrolling list per view, an expansion control and text-only event descriptions. Check mobile and desktop layouts, stale polling, full inventory and release compatibility.
+
+Deduplicate worker admission notes and the global PR list by project and PR. Show admission waits alongside candidates still being evaluated, even when no batch owns the project.
+
+Drive the live list and worker activity attribution from the same project inventory as Resumen. Index turns, processing counts and integrations as activity details. Retain the five-second worker feed, existing map refresh, server-side controls and real shared capacity. Exercise mixed projects, duplicate appearances, a newly registered project, pauses and narrow screens.
+
+## Current projects on the batch map
+
+For 25–26, use the complete dashboard inventory before pagination. Match native turn IDs, actual Loop integrations and running reviews to their latest rows. Select one batch per project, then limit the default map to four. Reuse the dashboard query for the snapshot, project selection and bulk actions. Add **Actuales** and **Historial** in the existing mode switch. Offset map navigation by the live panel height. Keep the previous list for older workers and for explicit history queries. Test a crowded Loop history, priority, pauses, empty results, filters, navigation and refresh.
+
+For 27, keep batch actions tied to the existing query. In the panel, combine its results with the complete processing counts, turns and wait reasons for visible projects. Prioritize active PRs over eligible PRs, exclude paused projects, and route queue rows to the matching PR filter. Check the empty map with six Loop waits and two other candidates, scope, refresh and the four-project limit.

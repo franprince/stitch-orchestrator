@@ -95,3 +95,13 @@ Keep live worker activity pinned across views and filters, independent of batch 
 ## Activity and available batch slots
 
 Give running work, waits, native batch slots and worker events separate views in the sticky panel. Count all current tasks, excluding queued, paused and stale work from the running count. Explain each project's capacity and blocking PR from the complete inventory. Differentiate waits that reserve only a PR. Keep the last reading visible on failed polls.
+
+Explain a mixed queue with the specific PRs waiting for Loop and the remaining candidate count, including when a deferred recovery is newer than the project inventory.
+
+The live Lotes view must list every dashboard project once, in the same order as the overview, including projects with no shared worker turn or current PR. Use the complete inventory for project attribution and counts, independent of filters and pagination. Show current integrations and checks alongside review, pause and idle states. Identify the worker's shared capacity separately from the number of projects. Never grant a project dispatch permissions or consume a slot for displaying it.
+
+## Current projects on the batch map
+
+25. Fran wants the default map to show up to four different projects with work underway. Use actual batch ownership, current CI, confirmed Loop work and queued project reservations. Prefer running work over reservations. Never fill gaps with idle projects, paused work, historical results or unrelated Loop PRs. Filter by project before limiting the view. Keep the live activity tabs, scheduling and quotas independent.
+26. Preserve the full paginated map under **Historial**. Searches and batch filters reach all matching work. Restrict **Con turno activo** to worker batches. Keep PR details, **Sin lote**, URL restoration, scoped bulk actions and an accurate empty state.
+27. When fewer than four projects have a current batch, fill the remaining rows with distinct projects that have active or eligible PRs. Show their processing state and open the corresponding project queue. A wait for Loop stays visible even with all slots free. These rows must never claim a slot, present a fictitious batch or change bulk actions.

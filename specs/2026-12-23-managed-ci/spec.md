@@ -59,3 +59,9 @@ A potential merge from a previous develop cannot be used for a combined check. F
 ## Completed PC review results in the Bookmark Save queue
 
 The Bookmark Save scheduler must consider completed Codex approvals on the current PR head for group selection. Give a returned repair or failed task a bounded opportunity while the backlog rotates. Do not treat partial, failed, superseded or waiting Codex claims as pending Claude refs. Preserve selected members, live confirmations and all revalidation before effects.
+
+An active group owns the repository until its CI and integration finish. Only its members may advance. Other repositories remain independent.
+
+A queued PC review must wait while the last successful Stitch sync reports an active task for that repository, including after restart. Other repositories remain eligible.
+
+A set of compatible PRs revalidated together in this cycle must reach batch selection before a different task can take the project for a repair. Keep the one-project turn, all current-source checks and the limit of four reviewed sources. An old approval or an overlapping pair cannot defer a repair on its own.

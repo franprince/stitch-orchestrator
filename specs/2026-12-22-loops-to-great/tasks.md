@@ -143,3 +143,18 @@ Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript 
 Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 Bun tests and 73 offline PC CI tests. The tests simulated provider responses. Production rollout and verification remain separate.
 
 - [x] Reproduce a suppressed repair, test same-head deduplication across restarts, saturated capacity and automatic start resumption.
+
+## Shared repository turn
+
+- [x] Serialize project work across timers, including PC pickup and scope evaluation. Verify batch grouping, sequential Loop approvals and independent projects locally. Worker deployment remains separate.
+
+## Review of withdrawn test edits
+
+- [x] Exercise distinct assertions, missing historical evidence, current edits, renames and unchanged tests. Verify evidence remains advisory, with no change to review, repair or CI authorization.
+
+## Parameterized interaction tests
+
+- [x] Verify rejected cases, new inputs, repeated and reordered values, missing historical evidence, disabled tests and incomplete callbacks.
+- [x] Verify a confirmed reminder can reach fresh review only for previously missed evidence on the matching component.
+
+- [x] Verify pytest literal messages, old baselines, a change of quoting, duplicate checks, missing comparisons, incomplete guards and removal of message validation.

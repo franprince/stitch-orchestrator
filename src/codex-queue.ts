@@ -13,6 +13,7 @@ import { safeSelection, selectionAnswer } from "./loop-selection";
 import { decision, prepareReview } from "./primary-review";
 import { openDatabase } from "./queue";
 import { ReviewControls } from "./quota";
+import { pcReviewBlocked } from "./repo-turns";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
 
@@ -79,6 +80,7 @@ export async function claimCodex(
           const role = loopRole(row.kind);
           const settings = controls.read();
           if (
+            pcReviewBlocked(db, repo, JSON.parse(row.result).pr) ||
             !ready(repo, settings) ||
             !role ||
             (row.kind !== "routine-review" &&

@@ -72,7 +72,7 @@ Fran requested unattended decisions, fixes and closure for the configured routin
 
 Fran asked to use more subscription concurrency without duplicate assessments. Production selected one review per project and three per poll. An empty result on Bookmark Save #46 monopolized the project. Existing authorization covers the worker, tested PR, merge and checked deployment.
 
-20. Allow up to four simultaneous full subscription reviews per repository and twelve across the worker. Count recent reservations across restarts. Respect the provider's hourly trigger limits, preserve existing direct API limits and keep integration and writes serialized within a repository.
+20. One active task per repository across Loops, reviews, repairs, CI, dependency updates and releases. Keep the global subscription review limit of twelve. Recover existing sessions without duplicating them. Other projects may run concurrently.
 21. Resume all matching sessions, including out-of-order completion. Maintain a separate dashboard status for each PR. A missing or invalid reply must never authorize action or cause a repeated fire. Preserve exact evidence, head, base, task and role checks. A changed target or material finding still requires a fresh decision.
 22. Test saturated and partially stalled queues, restarts, independent completions and spending. Check live distinct sessions, receipts, merges and key usage after deployment.
 
@@ -94,7 +94,7 @@ Fran authorized Codex overflow for PR reviews, preserving subscriptions, avoidin
 
 ## Repeat reviews and timeouts
 
-29. When only `develop` advances, refresh at most one approval per project per poll. Wait for the current batch and give the first pending review up to five minutes before starting another for that base. Changes to code, requirements or findings still allow parallel review. Revalidate both commits before merging.
+29. Refresh one approval per project at a time, including changed requirements. Revalidate both commits before merging.
 30. After an inconclusive retry, wait for new evidence. A timeout alone cannot justify a repair request. Preserve operator pauses, uncertain closes and active integrations. Keep a failed CI attempt queued until its replacement is reserved atomically.
 
 See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how the panel reports this work.
@@ -118,13 +118,13 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 36. After a multi-source review times out before integration, let each eligible unchanged source obtain its own Loop decision and return to normal planning once. Never release a sibling, repeat a timed-out head, override an operator or reuse a stale decision.
 37. When the submission itself trips the credential screen or touches a protected template, request a safe reduction from the exact linked Stitch task once. No screened content, path or value may enter a request. A concurrent change on develop alone cannot justify a repair. Keep incomplete evidence, stale tasks, operator holds and uncertain deliveries blocked.
 38. An open source stranded by a superseded integration can rejoin planning after fresh Loop approval if the old integration is still owned, untouched, conflicting and has no successor for that source. Never close or edit the integration through this path.
-39. For projects with grouped integration, renew up to one compatible group of stale approvals on the same live base per poll. This refines criterion 29 for grouped projects. Keep one refresh for individual work and preserve active batch, pending session and quota limits.
+39. Keep grouped integration. Serial approvals on the same live base may feed one compatible batch. A batch owns one turn through review, repair and CI.
 40. For a single live suggestion owner without a PR, allow a single progress request to the original task after a day without updates or after a failure with no available review. Keep capacity reserved for active tasks. No duplicate task, repeated message, implied completion, automatic cancellation or extra model spend.
 
 ## Agent decisions for pending suggestions
 
 41. Give the selection agent the linked open PR and active work ahead of older history, even on goals with more than ten prior tasks. A shared goal alone calls for comparison. Keep duplicate, risk and freshness checks. Show the distinction between related work, queued selection, a live consultation and an approved start waiting for Stitch capacity.
-42. Keep subscription selection moving when Stitch task slots are occupied. Within a project, give untouched groups a turn before revisiting changed evidence. Keep one new selection per poll, project rotation, hourly limits and direct API spending controls. Recheck current evidence and available slots before starting any task.
+42. Wait for the current project task before starting a selection. Preserve rotation across projects and prioritize untouched groups when a turn opens.
 
 ## Repair responses without a commit
 
@@ -176,3 +176,15 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 - Rotate the first eligible project on each verification pass, including across restarts and pauses, independently of which provider takes the last slot. Preserve the separate global and project limits.
 - For an automatic queued recovery, evaluate the exact source on current develop. A historical blocked verdict on the originating batch must not itself veto this admission. Recheck task, SHA, reservation, feedback and all current gates. Only relay a checked repair on the original branch. No direct merge or closure during admission. The worker owns replacement, independent review and CI.
 - Distinguish known Loop waits from eligible PRs without a recorded wait in the dashboard, including mixed queues.
+
+## Review of withdrawn test edits
+
+When the original finding concerned a modified test file and a later proposal withdraws that edit, the reviewer needs to distinguish the withdrawal from a fix to application behavior. Require the exact, screened rejected comparison and a complete current proposal with real new regression candidates. Withdrawal alone supplies no coverage or approval. Preserve all existing gates and require a functional check of the original objective. Do not require a test that enforces an unrelated timeout change.
+
+## Parameterized interaction tests
+
+A new input to an interaction can expose a defect even when the expected result is already asserted. Recognize a concrete input to an action on the asserted object in a complete, enabled JavaScript or TypeScript test. Ignore title-only edits, reordering or duplicating cases, unused parameters and incomplete evidence. Existing diagnoses require the screened original rejected comparison. Only review can establish relevance.
+
+Revisit a confirmed same-head reminder only when all existing ownership, response and prior approval checks pass and the formerly unrecognized case is in the diagnosed test or the test of its sibling component. Never reinterpret a new finding as a reminder.
+
+When a pytest exception assertion checks a new literal message for a call, consider the message and call as evidence for human or automated review. Omission of the message, quoting changes, duplicate cases, nonliteral patterns and missing historical comparisons must not create coverage.

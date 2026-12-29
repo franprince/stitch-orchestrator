@@ -82,12 +82,18 @@
     $("live-work").setAttribute("data-state", worker.state);
     $("live-status").textContent = state;
     $("live-status").title = "Actualizado a las " + last;
-    $("live-slots").textContent = used + "/" + limit;
+    $("live-slots").textContent = used + "/" + limit + " turnos";
     const jobs = [],
       waits = [],
       projects = [];
     const rows = new Map((data.batchProgress ?? []).map((p) => [p.repo, p]));
-    const numbers = (b) => b.prs.map((n) => "#" + n).join(", ");
+    const turns = new Map((data.turns ?? []).map((t) => [t.repo, t]));
+    // Use the unfiltered overview inventory. A turn describes shared
+    // capacity and is optional, just like a reservation or a CI run.
+    const inventory = new Set(data.prRepos ?? data.repos ?? turns.keys());
+    const integrations = data.loopIntegrations ?? [];
+    const numbers = (b) =>
+      b.prs.map((n) => "#" + n).join(", ") + (b.pr && !b.prs.includes(b.pr) ? " → #" + b.pr : "");
     const status = (t) =>
       t.paused
         ? "En pausa"
@@ -127,7 +133,7 @@
         "purple",
       );
     }
-    for (const b of data.loopIntegrations ?? [])
+    for (const b of integrations)
       add(
         b,
         b.pc,
@@ -169,10 +175,7 @@
       );
     for (const t of running) {
       const parts = t.description.split(" · ");
-      const repo =
-        parts.length > 1 && data.turns?.some((p) => p.repo === parts[0])
-          ? parts.shift()
-          : "General";
+      const repo = parts.length > 1 && inventory.has(parts[0]) ? parts.shift() : "General";
       jobs.push(row("Worker", repo, parts.join(" · "), "Hace " + age(t.at), "muted"));
     }
     for (const b of reservations) {
@@ -216,24 +219,28 @@
       );
     let eligible = 0,
       waiting = 0;
-    for (const turn of data.turns ?? []) {
-      const p = rows.get(turn.repo);
-      const batch = batches.find((b) => b.repo === turn.repo);
-      const reservation = reservations.find((b) => b.repo === turn.repo);
-      const ci = pc.find((c) => c.repo === turn.repo);
-      const n = p?.eligible ?? turn.eligible;
+    for (const repo of inventory) {
+      const turn = turns.get(repo);
+      const p = rows.get(repo);
+      const counts = data.processingCounts?.[repo];
+      const batch = batches.find((b) => b.repo === repo);
+      const reservation = reservations.find((b) => b.repo === repo);
+      const ci = pc.find((c) => c.repo === repo);
+      const currentIntegrations = integrations.filter((b) => b.repo === repo);
+      const n = p?.eligible ?? turn?.eligible ?? counts?.eligible ?? 0;
       eligible += n;
-      waiting += p?.waitingForLoop ?? turn.loopWaiting ?? 0;
+      waiting += p?.waitingForLoop ?? turn?.loopWaiting ?? 0;
       let label = n ? "En cola" : "Sin elegibles";
-      let reason =
-        p?.reason || turn.reason || (n ? "Pendiente de evaluación." : "No hay PRs elegibles.");
+      let reason = p?.blockerPR
+        ? "#" + p.blockerPR + " · " + p.reason
+        : p?.reason || turn?.reason || (n ? "Pendiente de evaluación." : "No hay PRs elegibles.");
       if (batch) {
         label = batch.paused ? "En pausa" : "Activo";
         reason = numbers(batch) + " · " + status(batch);
       } else if (ci) {
         label = ci.paused ? "En pausa" : "CI en PC";
         reason =
-          turn.status === "blocked"
+          turn?.status === "blocked"
             ? turn.reason
             : "Esperando checks" +
               (ci.pr ? " de #" + ci.pr : "") +
@@ -248,22 +255,47 @@
           (p && (!p.blockerPR || reservation.prs.includes(p.blockerPR))
             ? p.reason
             : status(reservation));
-      } else if (turn.status === "active" || turn.status === "pc" || turn.batchId) {
+      } else if (data.stopped?.includes("*") || data.stopped?.includes(repo)) {
+        label = "En pausa";
+        reason = "La automatización está en pausa.";
+      } else if (currentIntegrations.length) {
+        label = currentIntegrations.every((b) => b.pc) ? "CI en PC" : "Activo";
+        reason = currentIntegrations.map((b) => numbers(b) + " · " + b.detail).join(" · ");
+      } else if (turn?.status === "active" || turn?.status === "pc" || turn?.batchId) {
         label = "Actualizando";
         reason = "El lote cambió desde la última lectura del mapa.";
-      } else {
-        if (p?.blocked || turn.status === "blocked") label = "Bloqueado";
-        else if (turn.status === "planning") label = "Evaluando";
-        else if (p?.waitingForLoop === n && n) label = "Espera Loop";
-        if (p?.blockerPR) reason = "#" + p.blockerPR + " · " + reason;
+      } else if (p?.blocked || turn?.status === "blocked") {
+        label = "Bloqueado";
+      } else if (turn?.status === "planning") {
+        label = "Evaluando";
+      } else if (n ? turn?.loopWaiting === n : p?.waitingForLoop) {
+        label = "Espera Loop";
+      } else if (!p && !turn?.reason && counts?.active) {
+        label = "Activo";
+        reason = counts.active + (counts.active === 1 ? " PR en curso." : " PRs en curso.");
+      } else if (!n && !p && !turn?.reason && (counts?.blocked || counts?.manual)) {
+        label = counts.blocked ? "Bloqueado" : "Manual";
+        reason = [
+          counts.blocked &&
+            counts.blocked + (counts.blocked === 1 ? " PR bloqueado" : " PRs bloqueados"),
+          counts.manual &&
+            counts.manual +
+              (counts.manual === 1 ? " PR requiere intervención" : " PRs requieren intervención"),
+        ]
+          .filter(Boolean)
+          .join(" · ");
       }
       projects.push(
         row(
           label,
-          turn.repo,
+          repo,
           reason,
           n + (n === 1 ? " elegible" : " elegibles"),
-          batch && !batch.paused ? "green" : reservation || ci || p?.blocked ? "orange" : "muted",
+          label === "Activo"
+            ? "green"
+            : ["CI en PC", "Reservado", "Bloqueado", "Manual"].includes(label)
+              ? "orange"
+              : "muted",
         ),
       );
     }
@@ -303,7 +335,9 @@
     $("live-projects").replaceChildren(
       ...projects,
       empty(
-        "Un lote por proyecto a la vez. Un PR elegible todavía puede necesitar revisión o CI. Datos del mapa actualizados cada minuto.",
+        projects.length +
+          (projects.length === 1 ? " proyecto" : " proyectos") +
+          " · El contador muestra los turnos compartidos del worker. El mapa se actualiza cada minuto.",
       ),
     );
     const log = $("live-log");
