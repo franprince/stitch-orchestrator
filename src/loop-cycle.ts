@@ -241,13 +241,20 @@ export class LoopCycle {
     // Claude sessions run concurrently. Keep all GitHub writes ordered
     // within each repo and recheck the live target for each decision.
     const subscription = usesReviewRoutine(repo, this.config.env ?? {});
-    const prior = new Map(this.effects.recentReviews(repo).map((job) => [job.pr, job]));
+    const grouped = repo === "bookmark-save" && subscription && !this.config.batches.includes(repo);
+    const prior = new Map(this.effects.recentReviews(repo, grouped).map((job) => [job.pr, job]));
     const pending = new Map<string, string>();
     if (subscription)
       for (const t of relevant) {
         const job = t.pr ? prior.get(t.pr) : undefined;
         const row = t.pr ? rows.get(t.pr) : undefined;
-        if (job?.pending && row?.state === "OPEN" && row.sha === job.sha && !t.ambiguousPR)
+        if (
+          job?.pending &&
+          job.id &&
+          row?.state === "OPEN" &&
+          row.sha === job.sha &&
+          !t.ambiguousPR
+        )
           pending.set(t.id, job.sha);
       }
     this.pending.set(repo, pending);
@@ -266,16 +273,15 @@ export class LoopCycle {
     // Give a verified PC response a chance before it expires. inspect()
     // still checks the live base, approval and jobs before any merge.
     const ready = freshChecks(this.db, repo);
-    const group =
-      repo === "bookmark-save" && subscription && !this.config.batches.includes(repo)
-        ? new BookmarkGroup(
-            this.db,
-            this.effects,
-            board.workspace,
-            this.config.batchSize?.() ?? 1,
-            () => current() && !board.readOnly && !signal?.aborted,
-          )
-        : undefined;
+    const group = grouped
+      ? new BookmarkGroup(
+          this.db,
+          this.effects,
+          board.workspace,
+          this.config.batchSize?.() ?? 1,
+          () => current() && !board.readOnly && !signal?.aborted,
+        )
+      : undefined;
     // Resume work synchronized since its last visit or restart. This affects
     // scheduling only. The new commit still needs an independent review.
     const synchronized = new Set<number>();
@@ -300,9 +306,10 @@ export class LoopCycle {
     // A receipt ranks a task, never authorizes it. inspect rechecks the
     // current patch, task, feedback and base before offering it to a group.
     const readyMembers = new Set<string>();
+    let returned: string | undefined;
     if (group) {
       for (const t of relevant
-        .filter((t) => t.state === "COMPLETED" && t.pr)
+        .filter((t) => (t.state === "COMPLETED" || t.state === "FAILED") && t.pr)
         .sort((a, b) => seen(a) - seen(b))) {
         const n = t.pr!;
         const row = rows.get(n);
@@ -316,8 +323,20 @@ export class LoopCycle {
           t.remoteArchived
         )
           continue;
-        if (job?.sha === row.sha && job.approved) readyMembers.add(t.id);
-        if (readyMembers.size === 2) break;
+        if (!job || job.sha !== row.sha) continue;
+        if (t.state === "COMPLETED" && job.approved) {
+          if (readyMembers.size < 2) readyMembers.add(t.id);
+        } else if (
+          !returned &&
+          job.pcResult &&
+          !group.priority(n, row.sha) &&
+          (this.recent.get(board.workspace + "/" + t.id) ?? 0) <= job.created
+        ) {
+          // Reserve at most one visit for a returned repair or a failed
+          // task awaiting individual checks. A new base still needs a vote.
+          returned = t.id;
+        }
+        if (readyMembers.size === 2 && returned) break;
       }
     }
     // Give at most one stuck task an evidence request per cycle. Never
@@ -358,6 +377,7 @@ export class LoopCycle {
         if (visited && visited > revisitAfter && visited > prior.get(t.pr)!.created) return 0;
       }
       if (readyMembers.has(t.id)) return 1.5;
+      if (t.id === returned) return 1.25;
       if (pending.has(t.id)) return 1;
       if (t.pr && synchronized.has(t.pr)) return 0.9;
       if (
@@ -605,7 +625,7 @@ export class LoopCycle {
         if (row?.state !== "OPEN" || row.integrated || !pending.has(t.id)) continue;
         if (!terminal.has(t.state) && !isLive(t) && t.insights.length) continue;
         const job = prior.get(row.num);
-        if (!job) continue;
+        if (!job?.id) continue;
         const state = reviewContext(t, row);
         if (state.inProgress || state.blockedStranded || state.blockedIdleRetry) continue;
         if (!state.eligible()) continue;

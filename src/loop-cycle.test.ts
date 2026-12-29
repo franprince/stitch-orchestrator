@@ -5494,3 +5494,85 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
     expect(pendingChecks(s.db, [project])).toEqual([]);
   }
 });
+
+test("Bookmark Save collects delivered Codex decisions before losing their base and rotates the remaining slots", async () => {
+  const s = parallelFixture(10);
+  const project = "bookmark-save";
+  const effects = new LoopEffects(s.db);
+  const start = Date.now() - 20000;
+  const insert = (pr: number, verdict?: string, sha = head, extra = {}) => {
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      "receipt" + pr,
+      project,
+      "routine-review",
+      project + "/" + pr,
+      start + pr,
+      JSON.stringify({
+        provider: "codex",
+        purpose: "review",
+        autonomous: true,
+        pr,
+        base,
+        sha,
+        claim: "d".repeat(32),
+        ...(verdict && {
+          vote: { verdict, path: verdict === "repair" ? "src/file.ts" : "", reason: "test" },
+        }),
+        ...extra,
+      }),
+    ]);
+  };
+  insert(8, undefined);
+  insert(9, "approve", "f".repeat(40));
+  insert(10, "approve", head, { failed: true });
+  insert(11, "wait");
+  insert(12, "repair");
+  insert(13, "approve");
+  insert(14, "approve");
+  insert(15, "approve");
+  insert(16, "repair");
+  insert(17, "approve");
+  expect(effects.recentReviews(project)).toEqual([]);
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    batches: [],
+    env: {
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+    },
+    client: () => async (path) => {
+      throw Error("unexpected pending ref lookup " + path);
+    },
+  });
+  const visited: number[] = [];
+  const review = (cycle as unknown as { review: LoopReview }).review;
+  review.inspect = async (_repo, _board, task) => {
+    visited.push(task.pr!);
+    return { action: "hold", note: "Need current base and checks" };
+  };
+  const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
+  const tick = async () => {
+    visited.length = 0;
+    let claims = 0;
+    await cycle.advance({
+      repo: project,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      claimReview: () => ++claims <= 4,
+      current: () => true,
+    });
+    expect(claims).toBe(4);
+    return [...visited];
+  };
+  const first = await tick();
+  expect(first.slice(0, 3)).toEqual([13, 14, 12]);
+  expect(first).toContain(8);
+  const second = await tick();
+  expect(second.slice(0, 3)).toEqual([15, 17, 16]);
+  expect(second).toContain(9);
+  expect(s.fired).toEqual([]);
+  expect(s.messages).toEqual([]);
+  expect(s.pr.merged).toBeFalse();
+});
