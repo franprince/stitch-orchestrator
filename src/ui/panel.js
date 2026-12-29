@@ -5422,6 +5422,8 @@ function projectControls(initialRepo) {
   let eligible = [];
   let choices = [];
   const form = workerForm("review-controls project-controls");
+  form.noValidate = true;
+  const intPattern = /^(0|[1-9]\d*)$/;
   const body = div("dialog-body");
   const editor = div("project-editor");
   const jumps = div("project-jumps flex");
@@ -5446,6 +5448,10 @@ function projectControls(initialRepo) {
       value: value ?? "",
     });
     input.onblur = () => normalizeNumericInput(input);
+    input.oninput = () => {
+      clearFieldError(input);
+      syncDirty();
+    };
     return input;
   }
   const repoSelect = select("repo", "", []);
@@ -5516,7 +5522,13 @@ function projectControls(initialRepo) {
   const actions = div("dialog-actions flex", save);
   const mutation = createModalMutation({ actions, submitButton: save });
   form._modalMutation = mutation;
+  const clearFieldError = (input) => {
+    if (input.getAttribute?.("aria-invalid") !== "true") return;
+    input.removeAttribute?.("aria-invalid");
+    if (!mutation.isLocked()) mutation.setIdle("");
+  };
   let active;
+  let limitFields = [];
   let isDirty = () => false;
   const confirmMessage = () =>
     active === "*"
@@ -5563,6 +5575,7 @@ function projectControls(initialRepo) {
   function render(repo) {
     if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
+    limitFields = [];
     isDirty = () => false;
     syncDirty();
     mutation.setIdle();
@@ -5652,14 +5665,16 @@ function projectControls(initialRepo) {
         providerInputs = inputs;
       });
       for (const input of providerInputs) track(input, routine[input.name] ?? "claude");
+      const claudeLimitInput = track(limit("claudeLimit", routine.limit), routine.limit, trimValue);
+      limitFields.push([
+        claudeLimitInput,
+        "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+      ]);
       section(
         "loops",
         "Proveedores de Loops",
         ...fields,
-        field(
-          "Tope de Claude en 5 h",
-          track(limit("claudeLimit", routine.limit), routine.limit, trimValue),
-        ),
+        field("Tope de Claude en 5 h", claudeLimitInput),
         div(
           "routine-usage",
           el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
@@ -5741,15 +5756,21 @@ function projectControls(initialRepo) {
         models.type = "button";
         links.push(models);
       }
+      const batchLimitInput = track(
+        limit("batchLimit", data.quota.caps[repo]),
+        data.quota.caps[repo],
+        trimValue,
+      );
+      limitFields.push([
+        batchLimitInput,
+        "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+      ]);
       section(
         "layers",
         "Lotes",
         div(
           "project-fields",
-          field(
-            "Máximo de intentos en 24 h",
-            track(limit("batchLimit", data.quota.caps[repo]), data.quota.caps[repo], trimValue),
-          ),
+          field("Máximo de intentos en 24 h", batchLimitInput),
           div(
             "project-usage",
             el("strong", "", data.quota.counts[repo] + " usados en 24 h"),
@@ -5776,6 +5797,22 @@ function projectControls(initialRepo) {
     event.preventDefault();
     if (mutation.isLocked()) return;
     normalizeNumericInputs(form);
+    for (const [input] of limitFields) {
+      normalizeNumericInput(input);
+      input.removeAttribute?.("aria-invalid");
+    }
+    for (const [input, message] of limitFields) {
+      const raw = String(input.value ?? "").trim();
+      const badInput = !!input.validity?.badInput;
+      if (!badInput && raw === "") continue;
+      const value = Number(raw);
+      if (badInput || !intPattern.test(raw) || value < 0 || value > 9999) {
+        input.setAttribute("aria-invalid", "true");
+        mutation.setIdle(message);
+        input.focus?.();
+        return;
+      }
+    }
     void submitMutation(form, save, "worker");
   };
   body.append(div("project-nav", field("Proyecto", repoSelect), jumps), editor);
