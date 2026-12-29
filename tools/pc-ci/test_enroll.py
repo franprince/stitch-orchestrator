@@ -349,6 +349,10 @@ class Managed(unittest.TestCase):
         target = dict(repo=self.repo, branch=branch, pr=13, base=self.base, head=self.head)
         q = dict(target, **pc, workflow=enroll.WORKFLOW, jobs=enroll.VERIFY, loop=True)
         self.assertEqual(agent.decide(q, self.get), "stitch-direct-76")
+        self.run["status"] = "pending"
+        self.assertEqual(agent.decide(q, self.get), "stitch-direct-76")
+        with patch.dict(self.job, status="pending"):
+            self.assertIsNone(agent.decide(q, self.get))
         for obj, key, value in [
             (self.job, "id", 89), (self.job, "status", "in_progress"),
             (self.job, "labels", ["stitch-direct-77"]), (self.job, "runner_id", 5),

@@ -27,3 +27,7 @@ Select compatible, approved and completed Loop changes before updating branches.
 An individual billing confirmation may stay pending while two or more independent completed changes form a group. Keep the waiting PR out of the group and revalidate it when the group finishes.
 
 An integration with a live PC request may wait for capacity for up to 24 hours from creation. Give it one hour from the last observed queue or unstarted request to finish. A running check, stale database row or unrelated run cannot refresh the clock. Withdraw invalidated inputs immediately. Keep the GitHub job timeout and require fresh positive evidence before merging.
+
+## Pending direct runs
+
+Recognize a pending direct Bookmark Save run only when its unique matching job is queued and unassigned. Keep existing approval, base refresh and merge requirements.
