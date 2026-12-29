@@ -27342,3 +27342,127 @@ test("healthDetail pcStatusSection attributes solo fallback window only to the f
   expect(singleText).toBe("#142 · quedan 15 min de ventana");
   expect(singleText).not.toContain("en cola");
 });
+
+test("healthDetail pcStatusSection attributes PC queue wait age to the oldest request when multiple PRs are queued", () => {
+  const now = Date.now();
+  const realQuota = new Worker(new Queue()).budget([repo]);
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    const own = typeof node.textContent === "string" ? node.textContent : "";
+    const kids = Array.isArray(node.children) ? node.children.map(textOf).join(" ") : "";
+    return (own + " " + kids).trim();
+  };
+  const findAll = (node: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!node || typeof node === "string") return out;
+    if (pred(node)) out.push(node);
+    for (const child of node.children || []) findAll(child, pred, out);
+    return out;
+  };
+  const fieldValue = (root: any, label: string): string => {
+    for (const dl of findAll(root, (n) => n.tagName === "DL")) {
+      const kids = dl.children ?? [];
+      for (let i = 0; i < kids.length - 1; i++) {
+        if (kids[i].tagName === "DT" && textOf(kids[i]) === label) {
+          return textOf(kids[i + 1]);
+        }
+      }
+    }
+    return "";
+  };
+
+  // 1. Two queued requests with different wait ages (8 min vs 2 min):
+  //    wait age must be attributed specifically to the oldest request, not all PRs.
+  const olderSince = now - (8 * 60_000 + 5_000);
+  const newerSince = now - (2 * 60_000 + 5_000);
+  const twoQueued = createPanelHarness(
+    sampleSnapshot({
+      quota: realQuota,
+      pcStatus: {
+        billing: null,
+        queue: {
+          count: 2,
+          oldestSince: olderSince,
+          items: [
+            {
+              repo: "bookmark-save",
+              pr: 315,
+              since: olderSince,
+              updated: now - 10_000,
+              direct: true,
+            },
+            {
+              repo: "bookmark-save",
+              pr: 316,
+              since: newerSince,
+              updated: now - 10_000,
+              direct: true,
+            },
+          ],
+        },
+        bookmarkGroup: null,
+      },
+    }),
+  );
+  twoQueued.api.healthDetail();
+  const twoQueuedText = fieldValue(twoQueued.elements.get("detail-content"), "Cola en PC");
+  expect(twoQueuedText).toBe(
+    "2 PRs esperando (el más antiguo hace 8 min) · sin telemetría directa de la PC",
+  );
+  expect(twoQueuedText).not.toContain("2 PRs esperando hace 8 min");
+
+  // 2. Two queued requests with different sub-minute ages (40s vs 10s):
+  //    still attributes the wait time to the oldest request.
+  const twoRecent = createPanelHarness(
+    sampleSnapshot({
+      quota: realQuota,
+      pcStatus: {
+        billing: null,
+        queue: {
+          count: 2,
+          oldestSince: now - 40_000,
+          items: [
+            { repo: "bookmark-save", pr: 315, since: now - 40_000, updated: now - 5_000 },
+            { repo: "bookmark-save", pr: 316, since: now - 10_000, updated: now - 5_000 },
+          ],
+        },
+        bookmarkGroup: null,
+      },
+    }),
+  );
+  twoRecent.api.healthDetail();
+  const twoRecentText = fieldValue(twoRecent.elements.get("detail-content"), "Cola en PC");
+  expect(twoRecentText).toBe(
+    "2 PRs esperando (el más antiguo < 1 min) · sin telemetría directa de la PC",
+  );
+  expect(twoRecentText).not.toContain("2 PRs esperando (< 1 min)");
+
+  // 3. Single queued request: keeps singular copy without "el más antiguo".
+  const singleQueued = createPanelHarness(
+    sampleSnapshot({
+      quota: realQuota,
+      pcStatus: {
+        billing: null,
+        queue: {
+          count: 1,
+          oldestSince: now - (6 * 60_000 + 5_000),
+          items: [
+            {
+              repo: "bookmark-save",
+              pr: 315,
+              since: now - (6 * 60_000 + 5_000),
+              updated: now - 10_000,
+            },
+          ],
+        },
+        bookmarkGroup: null,
+      },
+    }),
+  );
+  singleQueued.api.healthDetail();
+  const singleQueuedText = fieldValue(singleQueued.elements.get("detail-content"), "Cola en PC");
+  expect(singleQueuedText).toBe(
+    "Esperando runner de PC hace 6 min · sin telemetría directa de la PC",
+  );
+  expect(singleQueuedText).not.toContain("el más antiguo");
+});

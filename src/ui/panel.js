@@ -5666,7 +5666,7 @@ function pcStatusSection() {
           " " +
           plural(queue.count, "PR esperando", "PRs esperando") +
           " " +
-          (waitMin < 1 ? "(< 1 min)" : "hace " + waitMin + " min");
+          (waitMin < 1 ? "(el más antiguo < 1 min)" : "(el más antiguo hace " + waitMin + " min)");
     queueValue = span(longWait ? "orange" : "", waitText + " · sin telemetría directa de la PC");
   } else {
     queueValue = span("muted", "Sin pedidos pendientes");
