@@ -17,3 +17,7 @@
 - Local verification is distinct from production worker rollout, which remains manual after merge to `develop`.
 
 - [x] Reproduced a speculative scope check for PR 101 ahead of PR 100 in a one-item batch. Moved admission and repair selection to ordered consumption. The regression verifies both read-only inspections can run but only the selected PR reaches scope review.
+
+- [x] Verify project ownership across waits, retries, restarts and completion with other projects progressing. Worker deployment remains manual.
+
+- [x] Reproduce the empty-turn failure. Test automatic observation, changed revisions, base refresh, provider cooldown, split repair, restarts and negative cases for manual holds, unresolved sessions and integration attempts.

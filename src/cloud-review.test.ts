@@ -1442,7 +1442,7 @@ test("a failed refresh after a 429 can recover only when there was no uncertain 
   }
 });
 
-test("a queued recovery without fresh Loop admission cannot stall another source", async () => {
+test("a queued recovery keeps its project until Loop admission", async () => {
   const s = sandbox([css, code]);
   const id = "9".repeat(32);
   s.worker.save(
@@ -1463,8 +1463,8 @@ test("a queued recovery without fresh Loop admission cannot stall another source
   s.worker.loopAdmission = (_repo, num) => num === code.pr;
   s.submit("APPROVED", code);
   await s.worker.tick([repo]);
-  expect(s.current().items.map((i) => i.pr)).toEqual([code.pr]);
-  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+  expect(s.current().id).toBe(id);
+  expect(s.calls).toEqual([]);
   expect(s.worker.findById(id)?.recovery?.[0].status).toBe("queued");
 });
 

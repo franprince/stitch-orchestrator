@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
-import { resultTimedOut } from "./auto-recovery";
+import { passiveReservation, reservations, resultTimedOut } from "./auto-recovery";
 import { BlockResolutions } from "./block-resolution";
 import { checks, inferredCI, workflows } from "./ci-config";
+import { ciDashboard } from "./ci-log";
 import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
 import { ConflictFixes } from "./conflict-fixes";
 import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
@@ -28,6 +29,7 @@ import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
 import { routineActivity } from "./loop-effects";
+import { loopBatches } from "./loop-map";
 import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
@@ -37,10 +39,10 @@ import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
-import { processingFor } from "./processing";
+import { displayReservation, processingFor } from "./processing";
 import type { Repo } from "./queue";
-import { parseNonNegativeInt } from "./quota";
-import type { OnboardingStatus } from "./reasons";
+import { parseNonNegativeInt, supportsDirectPC } from "./quota";
+import { formatKnownBatchReason, type OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
 import { oid } from "./review-patch";
@@ -129,6 +131,114 @@ function isActiveDevelopRow(row: ReturnType<typeof classify>[number]): boolean {
   return (
     row.state === "OPEN" && !row.integrated && !row.draft && !row.rejected && row.base === "develop"
   );
+}
+
+type BatchProgress = {
+  repo: string;
+  eligible: number;
+  waitingForLoop: number;
+  reason: string;
+  blockerPR?: number;
+  blocked?: boolean;
+};
+
+// Use the full current PR inventory. A reservation follows a PR number even
+// after its head changes, whereas a planning note belongs to one exact SHA.
+function batchProgress(
+  turns: ReturnType<ReturnType<typeof processingFor>["turns"]>,
+  history: Batch[],
+  rows: ClassifiedRow[],
+  worker: Worker,
+) {
+  const projects = Map.groupBy(history, (b) => b.repo);
+  const pulls = Map.groupBy(
+    rows.filter((r) => r.state === "OPEN" && !r.integrated),
+    (r) => r.repo,
+  );
+  return turns.flatMap<BatchProgress>((turn) => {
+    const { repo, eligible, loopWaiting = 0 } = turn;
+    const batches = projects.get(repo) ?? [];
+    const pending = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
+    const reserved = reservations(batches, repo);
+    const owner = pending ?? displayReservation(reserved, worker).owner;
+    if (!eligible && !owner && turn.status !== "pc") return [];
+    const base = { repo, eligible, waitingForLoop: loopWaiting };
+    if (turn.status === "blocked" && turn.reason)
+      return [{ ...base, reason: turn.reason, blocked: true }];
+    if (turn.status === "active")
+      return [{ ...base, reason: turn.reason || "El proyecto ya tiene un lote activo." }];
+    if (turn.status === "pc" || turn.status === "full") return [{ ...base, reason: turn.reason! }];
+    const current = pulls.get(repo) ?? [];
+    const owns = (pr: number) =>
+      pending
+        ? pending.items.some((i) => i.pr === pr)
+        : owner && reserved.get(pr) === owner && !passiveReservation(owner, pr);
+    const sources = owner
+      ? current.filter((r) => owns(r.num))
+      : current.filter(
+          (r) =>
+            r.processing?.status === "eligible" &&
+            (loopWaiting === eligible || !r.processing.waitingForLoop),
+        );
+    const source =
+      sources.find((r) => r.processing?.waitingForLoop) ??
+      sources.find((r) => r.processing?.until || worker.planningNote(r)) ??
+      sources[0];
+    if (source?.processing) {
+      const { status, reason, until, waitingForLoop } = source.processing;
+      const note = worker.planningNote(source);
+      if (owner || waitingForLoop || until || note) {
+        const blocked = status === "blocked" || status === "manual";
+        // Never copy an arbitrary legacy worker message to the live header.
+        const legacy =
+          owner &&
+          (reason === owner.message ||
+            owner.recovery?.some((r) => r.pr === source.num && r.reason === reason));
+        const detail = legacy
+          ? formatKnownBatchReason(owner) ||
+            (status === "manual"
+              ? "Se requiere una decisión manual."
+              : "El intento anterior sigue en espera.")
+          : reason;
+        return [
+          {
+            ...base,
+            blockerPR: source.num,
+            reason:
+              !blocked && !until && !waitingForLoop && note && !note.waitingForLoop
+                ? note.reason
+                : detail,
+            ...(blocked && { blocked: true }),
+          },
+        ];
+      }
+    }
+    if (owner) {
+      const blockerPR = owner.items.find((i) => owns(i.pr))?.pr;
+      const fallback =
+        owner.state === "retryQueued"
+          ? "Falló el CI. La corrección está en cola."
+          : owner.state === "requeued"
+            ? "Otra revisión del lote está en cola."
+            : owner.state === "observing"
+              ? "En observación. Falta una decisión manual."
+              : formatKnownBatchReason(owner) ||
+                "El lote anterior reserva el proyecto. Falta confirmar el estado actual del PR.";
+      return [
+        {
+          ...base,
+          blockerPR,
+          reason: fallback,
+          ...(owner.state === "observing" && { blocked: true }),
+        },
+      ];
+    }
+    const reason =
+      turn.status === "planning"
+        ? "El worker evalúa el próximo lote."
+        : turn.reason || "Sin motivo de espera registrado en la última evaluación.";
+    return [{ ...base, reason }];
+  });
 }
 
 function parsePrTarget(form: URLSearchParams) {
@@ -610,10 +720,9 @@ export class Dashboard {
         this.loopChecked.set(key, now);
         blocks.delete(key);
         try {
-          const result = await this.codex.advance(
-            row,
-            current,
-            this.worker.loopScope.bind(this.worker),
+          const result = await this.worker.activity.run(
+            ownRepo + " #" + row.num + " · Revisar PR de Loop",
+            () => this.codex.advance(row, current, this.worker.loopScope.bind(this.worker)),
           );
           console.log("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), result);
           if (result === "merged") {
@@ -877,7 +986,7 @@ export class Dashboard {
         preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
       };
     });
-    const batches = batchSummaries(history).map((batch, i) => {
+    const batches: BaseBatchSummary[] = batchSummaries(history).map((batch, i) => {
       const raw = history[i];
       const enabled = this.batchRepos.includes(batch.repo);
       return {
@@ -897,10 +1006,17 @@ export class Dashboard {
       };
     });
     const turnList = turns(rows);
+    const progress = batchProgress(turnList, history, rows, this.worker);
     const integrations = integrationRows(this.worker, this.batchRepos);
     if (integrations.length) {
       rows.push(...integrations);
       rows.sort((a, b) => b.updated.localeCompare(a.updated));
+    }
+    // Attach display-only links after the worker's turn and processing calculations.
+    const loop = loopBatches(this.worker.q.db, rows, this.batchRepos);
+    if (loop.length) {
+      batches.push(...loop);
+      batches.sort((a, b) => b.started - a.started);
     }
     const byPR = indexRows(rows);
     const latest = latestBatches(batches);
@@ -916,6 +1032,7 @@ export class Dashboard {
       stamps,
       sync,
       turns: turnList,
+      batchProgress: progress.length ? progress : undefined,
       batches,
       byPR,
       latest,
@@ -938,6 +1055,7 @@ export class Dashboard {
       selectors,
       rows,
       turns,
+      batchProgress,
       batches,
       stamps,
       sync,
@@ -970,6 +1088,7 @@ export class Dashboard {
     const projectSettings = prRepos.map((repo) => ({
       repo,
       ci: policies?.[repo]?.ci ?? "auto",
+      ...(supportsDirectPC(repo) && { directPC: true }),
       workflows:
         repo === ownRepo
           ? orchestratorJobs.map(([file, job]) => ({ file, jobs: [job] }))
@@ -994,6 +1113,19 @@ export class Dashboard {
         if (b) turnBatches[turn.batchId] = b;
       }
     }
+    // Reuse the global Loop map on its normal refresh, before list filters or pagination.
+    const loopIntegrations = batches.flatMap((b) =>
+      b.loop && (b.state === "checking" || (b.loop.kind === "group" && b.state === "awaiting"))
+        ? [
+            {
+              repo: b.repo,
+              prs: b.items.map((i) => i.pr),
+              detail: b.loop.detail,
+              pc: b.waitingOnPC,
+            },
+          ]
+        : [],
+    );
     return {
       prRepos,
       projectSettings,
@@ -1004,6 +1136,8 @@ export class Dashboard {
       prBatches: initialPRs.batches,
       turns,
       turnBatches,
+      batchProgress,
+      loopIntegrations: loopIntegrations.length ? loopIntegrations : undefined,
       currentBatches: currentBatches.items,
       currentBatchesTotal: currentBatches.total,
       unblockTargets: currentBatches.unblockTargets,
@@ -1051,6 +1185,18 @@ export class Dashboard {
     }
     return {
       ...base,
+      // Dependabot deferrals expire independently of the cached PR inventory.
+      batchProgress: base.batchProgress?.map((project) =>
+        !project.blocked &&
+        !base.quota.activeRepos.includes(project.repo) &&
+        state.dependabot.deferredRepos.includes(project.repo)
+          ? {
+              ...project,
+              reason: "Dependabot está trabajando en el proyecto.",
+              blockerPR: undefined,
+            }
+          : project,
+      ),
       githubOwner: GITHUB_OWNER,
       repoSlugs: REPO_SLUGS,
       deployments: state.deployments,
@@ -1081,6 +1227,88 @@ export class Dashboard {
     const decision = this.worker.scopeDecision(repo, num, detail.pr.sha);
     return { ...detail, ...(decision ? { scopeDecision: decision } : {}) };
   }
+  activitySnapshot() {
+    const stopped = this.worker.controls.stops();
+    const paused = (repo: Repo) => stopped.includes("*") || stopped.includes(repo);
+    const held = this.worker.findHeld(this.batchRepos);
+    const active = this.worker.findActive();
+    const reservedByRepo = this.batchRepos.map((repo) => {
+      const reserved = reservations(held, repo);
+      return { repo, reserved, ...displayReservation(reserved, this.worker) };
+    });
+    const pc = this.batchRepos.flatMap((repo) => {
+      const wait = this.worker.projectCIWait(repo, held);
+      return wait ? [{ repo, pr: wait.pr, until: wait.until, paused: paused(repo) }] : [];
+    });
+    return {
+      ...this.worker.activity.snapshot(),
+      now: Date.now(),
+      worker: publicStatus(this.lastTick, {
+        configured: this.configured,
+        paused: stopped.includes("*"),
+      }),
+      limit: this.worker.controls.read().parallelBatches,
+      batches: active.map((b) => ({
+        repo: b.repo,
+        prs: b.items.map((i) => i.pr),
+        state: b.state,
+        started: b.started,
+        paused: paused(b.repo),
+      })),
+      pc,
+      releases: this.releases.listActive(this.publish).map((r) => ({
+        repo: r.repo,
+        version: r.version,
+        state: r.state,
+        started: r.start,
+        paused: paused(r.repo),
+      })),
+      // Mirror dispatch and nextPlan. Historical holds do not all own a turn.
+      held: reservedByRepo.flatMap(({ repo, reserved, loopWait }) =>
+        [...reserved].flatMap(([pr, b]) => {
+          if (loopWait?.pr === pr)
+            return [{ repo, pr, state: b.state, paused: paused(repo), reason: loopWait.reason }];
+          if (!passiveReservation(b, pr)) return [];
+          const reason =
+            b.state === "observing"
+              ? "En observación tras la evaluación de Astra."
+              : b.recovery?.some((r) => r.pr === pr && r.timeoutRepair)
+                ? "Loop debe corregir el PR antes de reintentar la revisión."
+                : "Se espera una revisión o un cambio en este PR.";
+          return [{ repo, pr, state: b.state, paused: paused(repo), reason }];
+        }),
+      ),
+      reservations: reservedByRepo.flatMap(({ repo, reserved, owner: currentOwner }) => {
+        if (active.some((b) => b.repo === repo) || pc.some((p) => p.repo === repo)) return [];
+        const pending = this.worker.findPending(repo);
+        const owner = pending ?? currentOwner;
+        if (!owner) return [];
+        const prs = owner.items
+          .filter(
+            (i) => pending || (reserved.get(i.pr) === owner && !passiveReservation(owner, i.pr)),
+          )
+          .map((i) => i.pr);
+        return [{ repo, prs, state: owner.state, paused: paused(repo) }];
+      }),
+      dependencies: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos).active.map(
+        ({ repo, pr, status, updated }) => ({ repo, pr, status, updated, paused: paused(repo) }),
+      ),
+      checks: Object.entries(this.postMerge.snapshot(this.scopes)).flatMap(([repo, entry]) =>
+        entry.runs
+          .filter((run) => run.state === "running" || run.state === "pending")
+          .map((run) => ({
+            repo,
+            branch: entry.branch,
+            at: entry.at,
+            stale: entry.stale,
+            name: run.name,
+            state: run.state,
+            jobs: run.jobs.filter((job) => job.state === "running" || job.state === "pending"),
+          })),
+      ),
+      loops: this.loops?.activeTasks() ?? [],
+    };
+  }
   async handle(req: Request) {
     const u = new URL(req.url),
       path = u.pathname;
@@ -1109,6 +1337,20 @@ export class Dashboard {
     for (const [k, v] of this.sessions) if (v.expires <= now) this.sessions.delete(k);
     const sid = dashboardSession(req);
     const session = this.sessions.get(sid);
+    if (req.method === "GET" && path === "/dashboard/activity") {
+      if (!session) return respond("", 401);
+      return json(this.activitySnapshot());
+    }
+    if (req.method === "GET" && path === "/dashboard/ci") {
+      if (!session) return respond("", 401);
+      headers.set(
+        "Content-Security-Policy",
+        headers
+          .get("Content-Security-Policy")!
+          .replace("style-src 'self'", `style-src 'nonce-${nonce}'`),
+      );
+      return respond(await ciDashboard(nonce));
+    }
     if (req.method === "GET" && path === "/dashboard/loops/apps") {
       if (!session) return respond("", 401);
       if (!this.loopApps || !this.loops) return respond("", 503);
@@ -1260,7 +1502,10 @@ export class Dashboard {
       const picks = form.getAll("pick");
       if (form.get("confirm") !== "import:" + picks.length) return respond("", 400);
       try {
-        const result = await this.loopApps.importSelected(picks, authorized);
+        const apps = this.loopApps;
+        const result = await this.worker.activity.run("Importar proyectos de Loop", () =>
+          apps.importSelected(picks, authorized),
+        );
         return actionResponse(session, headers, result, {
           rotate: true,
           onSuccess: () => this.loops!.syncProjects(true),
@@ -1302,11 +1547,13 @@ export class Dashboard {
       const batch = form.get("batch") ?? "";
       const head = form.get("head") ?? "";
       if (!batch || !oid.test(head)) return respond("", 400);
-      const result = await this.worker.retryCI(
-        batch,
-        head,
-        this.batchRepos.filter((r) => this.repos.includes(r)),
-        authorized,
+      const result = await this.worker.activity.run("Reintentar CI", () =>
+        this.worker.retryCI(
+          batch,
+          head,
+          this.batchRepos.filter((r) => this.repos.includes(r)),
+          authorized,
+        ),
       );
       return actionResponse(session, headers, result, {
         rotate: true,
@@ -1325,10 +1572,16 @@ export class Dashboard {
       });
     }
     if (path === "/dashboard/codex-review" || path === "/dashboard/orchestrator-merge") {
-      const response = await this.orchestratorAction(
-        path === "/dashboard/orchestrator-merge" ? "merge" : "review",
-        form,
-        authorized,
+      const response = await this.worker.activity.run(
+        path === "/dashboard/orchestrator-merge"
+          ? "Integrar PR del orquestador"
+          : "Solicitar revisión de Codex",
+        () =>
+          this.orchestratorAction(
+            path === "/dashboard/orchestrator-merge" ? "merge" : "review",
+            form,
+            authorized,
+          ),
       );
       return actionResponse(session, headers, response.result, {
         rotate: ["sent", "merged", "unknown"].includes(response.result),
@@ -1339,7 +1592,9 @@ export class Dashboard {
       const outcome =
         path === "/dashboard/review"
           ? this.requestReview(form)
-          : await this.resolveBlock(form, authorized);
+          : await this.worker.activity.run("Resolver bloqueo de PR", () =>
+              this.resolveBlock(form, authorized),
+            );
       const response = typeof outcome === "string" ? { result: outcome } : outcome;
       return actionResponse(session, headers, response.result, {
         rotate: response.result !== "rate_limited",
@@ -1451,14 +1706,21 @@ export class Dashboard {
       try {
         const res =
           form.get("retry") === "timeout" && !proof
-            ? await this.worker.retryTimeout(
-                id,
+            ? await this.worker.activity.run(
+                batch.repo + " · Reintentar lote " + batch.id.slice(0, 7),
                 () =>
-                  authorized() &&
-                  this.batchRepos.includes(batch.repo) &&
-                  this.repos.includes(batch.repo),
+                  this.worker.retryTimeout(
+                    id,
+                    () =>
+                      authorized() &&
+                      this.batchRepos.includes(batch.repo) &&
+                      this.repos.includes(batch.repo),
+                  ),
               )
-            : await this.worker.recover(batch, proof, authorized);
+            : await this.worker.activity.run(
+                batch.repo + " · Recuperar lote " + batch.id.slice(0, 7),
+                () => this.worker.recover(batch, proof, authorized),
+              );
         code = res.code;
         ok = res.ok;
         reason = res.reason;

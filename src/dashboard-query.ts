@@ -48,6 +48,12 @@ type ProcessingCounts = {
   closed: number;
 };
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
+  loop?: {
+    kind: "individual" | "group";
+    reviewer?: "codex" | "claude";
+    detail: string;
+    merge?: string;
+  };
   retryHead?: string;
   recoveryEligibility?: RecoveryEligibility;
 };
@@ -169,15 +175,17 @@ function matchesReview(
   filters: { model: string; verdict: string; level: string },
   enabledRepos?: ReadonlySet<string>,
 ): boolean {
-  const reviewer = b?.astra
-    ? "astra"
-    : fixingCI(b)
-      ? "opus"
-      : !b && hasCodex(item)
-        ? "codex"
-        : b?.cli || b?.cloud
-          ? item?.primary?.model
-          : b?.review?.model;
+  const reviewer = b?.loop
+    ? b.loop.reviewer
+    : b?.astra
+      ? "astra"
+      : fixingCI(b)
+        ? "opus"
+        : !b && hasCodex(item)
+          ? "codex"
+          : b?.cli || b?.cloud
+            ? item?.primary?.model
+            : b?.review?.model;
   if (filters.model && (reviewer || "unknown") !== filters.model) return false;
   if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict) return false;
   return (
@@ -220,7 +228,9 @@ function enrichBatch(
         ...(sameSha && r?.conflict ? { conflict: true } : {}),
         ...(r?.sha ? { currentSha: r.sha } : {}),
         ...(includeDetail && sameSha && r?.batchId ? { latestBatchId: r.batchId } : {}),
-        ...(r && ((includeDetail && r.batchId === batch.id) || r.resolution?.batch === batch.id)
+        ...(!batch.loop &&
+        r &&
+        ((includeDetail && r.batchId === batch.id) || r.resolution?.batch === batch.id)
           ? { prRow: r }
           : {}),
       };
@@ -401,6 +411,10 @@ export function queryBatches(
     const terms: (string | number | undefined)[] = [
       b.repo,
       b.id,
+      b.loop && "loop",
+      b.loop?.reviewer,
+      b.loop?.merge,
+      b.loop?.detail,
       b.review?.model,
       b.astra ? "astra" : "",
       b.pr ? "#" + b.pr : "",
@@ -427,6 +441,7 @@ export function queryBatches(
   const unblockTargets: ClassifiedRow[] = [];
   if (filterBatches) {
     for (const b of filtered) {
+      if (b.loop) continue;
       for (const item of b.items) {
         if (!matchesBatch({ ...b, items: [item] })) continue;
         const r = byPR.get(prKey(b.repo, item.pr));

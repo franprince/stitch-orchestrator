@@ -175,7 +175,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               <select id="model">
                 <option value="">Todos</option><option value="sonnet">Sonnet</option>
                 <option value="codex">Codex</option><option value="astra">Astra</option><option value="haiku">Haiku</option>
-                <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
+                <option value="opus">Opus</option><option value="claude">Claude (Loop)</option><option value="unknown">Modelo sin registrar</option>
               </select>
             </label>
             <label>Veredicto
@@ -289,11 +289,11 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad por proyecto y panel</h4>
-            <p>Elegí un proyecto en <strong>Resumen</strong> para ver sus PRs abiertos o tocá un contador para ir a esa cola. <strong>con acciones de lote</strong> reúne PRs de varias colas que admiten acción. <strong>Actualizar panel</strong> renueva los datos; recargá la pestaña para ver cambios visuales de la interfaz.</p>
+            <p>Elegí un proyecto en <strong>Resumen</strong> para ver sus PRs abiertos o tocá un contador para ir a esa cola. <strong>con acciones de lote</strong> reúne PRs de varias colas que admiten acción. <strong>Actualizar panel</strong> renueva el alcance visible; recargá la pestaña para ver cambios visuales de la interfaz.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
-            <p>Desde <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong> elegís quién selecciona y revisa tareas y PRs, o aplicás cambios a varios proyectos con <strong>Todos los proyectos de Loops</strong>. <strong>Global</strong> abre los límites compartidos; <strong>Todo con Codex</strong> espera a la PC sin usar Claude y <strong>Todo con Claude</strong> vuelve al esquema anterior. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI en la PC.</p>
+            <p>Desde <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong> elegís quién selecciona y revisa tareas y PRs, o aplicás cambios a varios proyectos con <strong>Todos los proyectos de Loops</strong>. <strong>Global</strong> abre los límites compartidos; <strong>Todo con Codex</strong> espera a la PC sin usar Claude y <strong>Todo con Claude</strong> vuelve al esquema anterior. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI en la PC. En Bookmark Save, <strong>Siempre PC</strong> envía los nuevos checks de PRs y lotes de Stitch a la PC desde el primer intento. Volvé a <strong>Automático</strong> para usar GitHub con respaldo por facturación.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Post-merge, revisión y publicaciones</h4>
@@ -307,9 +307,14 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-details-group">
           <details class="help-details" data-help-item>
             <summary><span>Detalles técnicos: recursos de PC, VM y respaldo de CI</span>${icon("next")}</summary>
+            <p>En la PC, <code>python3 ~/.local/share/stitch-ci/timings.py --actions</code> muestra los tiempos por job y las pausas del monitor.</p>
             <div class="help-details-body">
               <p>Con el monitor activo, la PC ajusta la VM entre 2 y 6 GiB según la memoria libre, espera para iniciarla si hay menos de 4 GiB disponibles y pausa el trabajo a los 80 °C. En PRs y lotes de Loop con CI administrado, si solo fallan pruebas de Vitest por timeout durante una pausa térmica comprobada, Stitch puede repetir el CI una vez. Espera un minuto por debajo de 76 °C y exige que el nuevo intento pase.</p>
-              <p>En Bookmark Save, el worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
+              <p>En Bookmark Save, Loop también prioriza las revisiones que Codex ya terminó en la PC. Antes de integrar vuelve a comprobar la tarea, el commit, la base y el CI. El worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
+              <p>Si un PR de Bookmark Save supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
+              <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
+              <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
+              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta ese resultado. Cuando termina el turno individual, puede actualizar las ramas aprobadas que cumplan los requisitos y pedir una revisión nueva antes del CI del lote.</p>
               <p>El tope de Claude cuenta los envíos de rutinas de Loops y opiniones de Dependabot en 5 horas (vacío conserva límites horarios; cero frena nuevos envíos). En <strong>Configuración</strong>, los enteros no negativos normalizan ceros a la izquierda; si otra pestaña guardó cambios, el formulario pide <strong>Actualizar panel</strong> antes de volver a guardar.</p>
             </div>
           </details>
@@ -363,7 +368,13 @@ const help = `<dialog id="help" aria-labelledby="guide">
         </header>
         <div class="help-cards">
           <article class="help-card" data-help-item>
+            <h4>Actividad en vivo</h4>
+            <p><strong>En curso</strong> muestra tareas y operaciones del worker. <strong>En espera</strong> reúne colas, pausas y PRs que requieren atención. <strong>Lotes</strong> explica el uso de turnos por proyecto. Solo un lote activo ocupa un turno. Un PR elegible todavía puede necesitar la aprobación de Loop. <strong>Registro</strong> conserva los últimos 100 eventos desde el reinicio del worker. Usá Ampliar para leer listas largas. La actividad se consulta cada 5 segundos. Los datos del mapa se actualizan cada minuto. Si falla la conexión, se conserva la última lectura.</p>
+          </article>
+          <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
+            <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
+            <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
           </article>
         </div>
@@ -389,6 +400,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
           <article class="help-card" data-help-item>
             <h4>Conflictos y acciones manuales</h4>
             <p>En un PR con conflictos, usá <strong>Resolver conflictos</strong> para revisar una propuesta antes de <strong>Aplicar al PR</strong>. También podés usar <strong>Nueva revisión</strong>, <strong>Reintentar lote</strong>, <strong>Resolver</strong> (pedir propuesta a Astra, pasar a observación o descartar), <strong>Desbloquear en lote</strong> en todas las páginas o <strong>Pedir a Codex</strong> y luego confirmar <strong>Mergear</strong> en PRs del orquestador.</p>
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Errores de carga y reintentos</h4>
+            <p>Si falla una consulta de lista cuando ya había filas cargadas, el panel conserva esas filas y vuelve los filtros, el proyecto, los botones y la URL al último alcance cargado. En ese aviso, <strong>Reintentar</strong> vuelve a aplicar y consultar el cambio que falló, mientras que <strong>Actualizar panel</strong> refresca el alcance visible. En el detalle de un lote o PR, si falla la carga en vivo, un aviso indica qué datos faltan sobre el resumen guardado y ofrece <strong>Reintentar</strong>.</p>
           </article>
         </div>
         <div class="help-glossary" data-help-item>
@@ -492,9 +507,30 @@ export function dashboardPage(
     <div id="notice-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
   </div>
   <div id="notice" class="flex" hidden><span></span>${close}</div>
+  <section class="card" id="live-work" aria-labelledby="live-heading">
+    <div class="live-head">
+      <h2 id="live-heading"><span class="dot" aria-hidden="true"></span>Actividad en vivo</h2>
+      <div id="live-views" role="group" aria-label="Vista de actividad">
+        <button type="button" aria-controls="live-jobs" aria-pressed="true">En curso <span id="live-count">–</span></button>
+        <button type="button" aria-controls="live-waits" aria-pressed="false">En espera <span id="live-wait-count">–</span></button>
+        <button type="button" aria-controls="live-projects" aria-pressed="false">Lotes <span id="live-slots">–</span></button>
+        <button type="button" aria-controls="live-log" aria-pressed="false">Registro</button>
+      </div>
+      <span id="live-status" role="status">Conectando…</span>
+      <button type="button" id="live-expand" aria-expanded="false" aria-controls="live-content">Ampliar</button>
+    </div>
+    <div id="live-content">
+      <div class="live-list" id="live-jobs" tabindex="0" role="region" aria-label="Trabajo en curso"></div>
+      <div class="live-list" id="live-waits" tabindex="0" role="region" aria-label="Esperas y pausas" hidden></div>
+      <div class="live-list" id="live-projects" tabindex="0" role="region" aria-label="Lotes por proyecto" hidden></div>
+      <div class="live-list" id="live-log" tabindex="0" role="region" aria-label="Últimos 100 eventos del worker" hidden></div>
+    </div>
+    <button type="button" id="live-summary" aria-controls="live-projects" hidden><span></span><strong>Ver por proyecto →</strong></button>
+  </section>
   <section class="hero" id="hero">
     <div class="intro">
       <h1 id="title">Resumen</h1>
+      <a class="btn" href="/dashboard/ci">Logs de CI</a>
       <button class="flex" id="refresh" title="Actualizar datos del panel">${icon("refresh")}<span id="stamp"></span></button>
     </div>
     <div class="actions flex">
