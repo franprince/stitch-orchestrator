@@ -84,6 +84,16 @@ export async function loopCI(
       return "blocked";
     }
     const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
+    if (
+      gate.state === "failed" &&
+      gate.thermal &&
+      fallback.previous &&
+      last?.id === gate.thermal.run &&
+      last.run_attempt === 1
+    ) {
+      fallback.save({ ...fallback.previous, thermal: gate.thermal });
+      return "blocked";
+    }
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
     if (
       gate.state === "waiting" &&
@@ -97,7 +107,10 @@ export async function loopCI(
       fallback.onPCWait?.();
     if (gate.state === "failed") return "failed";
     if (gate.state !== "passed") return "blocked";
-    if (!requireReplacement && (await api.confirmGreen?.(base, branch))) return "passed";
+    // A green rollup alone cannot authorize a thermal replacement.
+    const thermal = gate.replacement && fallback.previous?.thermal?.run === gate.replacement.run;
+    if (!thermal && !requireReplacement && (await api.confirmGreen?.(base, branch)))
+      return "passed";
     if (
       gate.replacement &&
       fallback.previous &&
