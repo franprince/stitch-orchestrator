@@ -126,6 +126,7 @@ function createLoopPanel() {
       return;
     }
     board = r.data.board;
+    saving = false;
     onSuccess?.(r.data);
     if (location.hash === "#loops") display();
   }

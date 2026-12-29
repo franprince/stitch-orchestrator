@@ -27273,10 +27273,25 @@ test("Loops #loop-alerts renders inline Reintentar descarte and Ocultar aviso ac
   expect(h.elements.get("notice-status").textContent).toContain(`Descarte reencolado para ${repo}`);
   expect(text(alertsEl)).not.toContain("Limpiar caché obsoleta");
 
-  // Trigger clear_dismissal
+  // Trigger clear_dismissal — both remaining recovery controls must be re-enabled after the first success
+  const retryUnknownAfter = nodes(alertsEl).find(
+    (n) => n.dataset?.focusKey === `loop-dismissal-retry:${repo}:ins-unknown`,
+  );
   const clearUnknownAfter = nodes(alertsEl).find(
     (n) => n.dataset?.focusKey === `loop-dismissal-clear:${repo}:ins-unknown`,
   );
+  const retryReadOnlyAfter = nodes(alertsEl).find(
+    (n) => n.dataset?.focusKey === "loop-dismissal-retry:asaichi-coffee:ins-ro",
+  );
+  const clearReadOnlyAfter = nodes(alertsEl).find(
+    (n) => n.dataset?.focusKey === "loop-dismissal-clear:asaichi-coffee:ins-ro",
+  );
+  expect(retryUnknownAfter).toBeTruthy();
+  expect(retryUnknownAfter.disabled).toBeFalse();
+  expect(clearUnknownAfter).toBeTruthy();
+  expect(clearUnknownAfter.disabled).toBeFalse();
+  expect(retryReadOnlyAfter.disabled).toBeTrue();
+  expect(clearReadOnlyAfter.disabled).toBeTrue();
   await clearUnknownAfter.onclick();
   const clearReq = requests.find((r) => r.body?.includes("action=clear_dismissal"));
   expect(clearReq?.body).toContain("insight=ins-unknown");
@@ -27404,14 +27419,18 @@ test("Loops dismissalDetail renders recovery buttons for REFUSED/UNKNOWN, labels
   expect(clearBtn).toBeTruthy();
   expect(retryBtn).toBeTruthy();
 
-  // 1. Stale 409 shows standard refresh notice
+  // 1. Stale 409 shows standard refresh notice and restores both recovery controls
   await clearBtn.onclick();
   expect(h.elements.get("notice-alert").textContent).toContain("Cambió el estado del panel");
+  expect(clearBtn.disabled).toBeFalse();
+  expect(retryBtn.disabled).toBeFalse();
 
-  // 2. Network error shows unconfirmed notice
+  // 2. Network error shows unconfirmed notice and restores both recovery controls
   mode = "error";
   await retryBtn.onclick();
   expect(h.elements.get("notice-alert").textContent).toContain("Sin confirmación");
+  expect(clearBtn.disabled).toBeFalse();
+  expect(retryBtn.disabled).toBeFalse();
 
   // 3. Success closes modal and updates row to Aviso oculto
   mode = "ok";
