@@ -58,3 +58,10 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Reproduced the stale first parent on compatible approved branches. No stale tree can be published, even when just one source is stale.
 - [x] Exercised divergent ancestry, update gating, interruption, missing responses and fresh selection. Checked guides, Biome, TypeScript, 1,391 Bun tests and 105 PC tests locally. Production verification is separate.
+
+## Completed PC review results in the Bookmark Save queue
+
+- [x] Reproduce a saturated queue missing completed Codex decisions, then exercise head mismatches, incomplete and failed claims, two cycles of rotation and no automatic approval from ordering alone.
+- [x] Keep the existing admission and CI checks intact. Update operator and PC documentation and panel help.
+
+- [x] Reproduce the loss of spare review slots during combined CI. Verify repair collection, regular rotation and normal selection once the group finishes.

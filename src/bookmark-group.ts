@@ -181,6 +181,9 @@ export class BookmarkGroup {
       JSON.stringify(this.state),
     ]);
   }
+  canCollect() {
+    return !this.state.active;
+  }
   priority(pr: number, sha: string) {
     const { active, waiting, separate } = this.state;
     const match = (m: Member) => m.pr === pr && m.sha === sha;

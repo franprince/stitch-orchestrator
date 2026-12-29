@@ -109,3 +109,21 @@ Verified locally with strict Biome checks (`bun run check`, 0 errors/warnings), 
 - [x] Run local CI parity gates (`bun run check`, `bun run typecheck`, `bun test`, `bun run test:pc-ci`) and record final verification results (production rollout remains separate).
 
 Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files, 0 errors/warnings), TypeScript (`bun run typecheck`, 0 errors), 1,351 Bun tests across 70 files (`bun test`, 0 failures, covering list rollback, repository-change rollback, `Reintentar` recovery across `#resumen` and `#prs`, `batchDetail` / `prDetail` warning banners, and `#help` copy), and 93 offline PC CI Python tests (`bun run test:pc-ci`). Headless Chromium against `preview.ts` also verified the list rollback notice and cached batch/PR detail warning banners. Production rollout remains a separate step after CI and merge to `develop`.
+
+## Loop batches in the map
+
+- [x] Connect individual and grouped Loop work to dashboard rows without changing the worker queue or its checks.
+- [x] Verify the compact row and read-only detail, current revisions, filters, membership, totals, absence of duplicate work and bounded queries locally.
+- [x] Update the operator guide and panel help. Verify the deployed API and panel independently of the local fixtures.
+
+## Live worker activity
+
+- [x] Verify session protection, six concurrent operations, project reservation priority, log bounds and safe errors. Check sticky layout at 1280 and 390 px and retained jobs after a failed poll in the local preview. Production rollout remains manual.
+
+## CI and review diagnostics
+
+- [x] Verify failed check names, review-only verdicts, conflicting sources and fresh versus stale PC and confirmation requests in focused tests. Update the panel help and operator guide.
+
+- [x] Check running and waiting counts, more than four tasks, project blockers, slot usage, current head notes, logs, expansion and retained data on disconnect. Exercise local preview at phone and desktop widths. Verify production separately after the manual rollout.
+
+- [x] Check partial Loop waits, all pending, and a recovery ahead of the inventory in the project view.
