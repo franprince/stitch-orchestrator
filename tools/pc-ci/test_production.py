@@ -1,9 +1,10 @@
 import ast
+import base64
 import pathlib
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import agent
 import production as p
@@ -95,6 +96,71 @@ class Production(unittest.TestCase):
             agent.queue(completion=("a"*40, "x;bad", 1))
         with self.assertRaises(ValueError):
             p.pending(dict(id=1, head_sha="a"*40), Mock(return_value=dict(total_count=2, jobs=[])))
+
+    def test_resume_existing_production_receipt_and_retry_lost_completion(self):
+        branch, head = self.check(), "d"*40
+        run = dict(self.runs[0], id=3, run_attempt=1, head_sha=head, head_branch=branch,
+                   status="in_progress", conclusion=None)
+        self.data["/git/commits/" + head] = dict(parents=[dict(sha=self.q["merge"])])
+        self.data["/git/ref/heads/" + branch] = {"object": {"sha": head}}
+        self.data["/contents/" + p.STORE + "?ref=" + head] = dict(content=base64.b64encode(b"workflow"))
+        self.data["/actions/runs?event=push&head_sha=" + head + "&per_page=100"] = dict(
+            total_count=1, workflow_runs=[run])
+
+        def queued(name):
+            return dict(name=name, run_id=3, run_attempt=1, head_sha=head, labels=["stitch-pc-3"],
+                        status="queued", conclusion=None, steps=[], runner_id=0, runner_name="")
+
+        def passed(job, runner):
+            job.update(status="completed", conclusion="success", steps=[dict(conclusion="success")],
+                       runner_id=runner, runner_name="stitch-%016x" % runner)
+
+        rows = [queued(name) for name in sorted(p.JOBS[p.STORE])]
+        passed(rows[0], 1)
+        pending = dict(total_count=4, jobs=rows)
+        self.data["/actions/runs/3/jobs?per_page=100"] = pending
+        vm = Mock()
+        finish = Mock(side_effect=[TimeoutError("lost SSH response"), None])
+
+        def api(repo, path, data=None, method="GET"):
+            self.assertEqual((repo, method, data), (p.REPO, "GET", None))
+            return self.data[path]
+
+        with tempfile.TemporaryDirectory() as home, patch.object(p, "definition", return_value="workflow"):
+            receipt = pathlib.Path(home) / "production" / branch.split("/")[1]
+            receipt.parent.mkdir()
+            receipt.write_text(head)
+
+            def poll(live=True):
+                return p.process(self.q, pathlib.Path(home), api, agent.BILLING,
+                                 lambda: self.q if live else None, vm, finish)
+
+            with self.assertRaises(ValueError):
+                poll(live=False)
+            with patch.dict(rows[1], status="in_progress"):
+                self.assertEqual(poll(), "waiting")
+            vm.assert_not_called()
+            for runner, job in enumerate(rows[1:], 2):
+                self.assertEqual(poll(), "vm")
+                passed(job, runner)
+            self.assertEqual(poll(), "waiting")
+            rows.append(queued(p.SMOKE_JOB))
+            pending["total_count"] = 5
+            self.assertEqual(poll(), "vm")
+            finish.assert_not_called()
+            passed(rows[-1], 5)
+            run.update(status="completed", conclusion="success")
+            self.data["/actions/runs/3/attempts/1/jobs?per_page=100"] = pending
+            with self.assertRaises(TimeoutError):
+                poll()
+            with self.assertRaises(ValueError):
+                poll(live=False)
+            with patch.dict(rows[-1], conclusion="skipped"), self.assertRaises(ValueError):
+                poll()
+            self.assertEqual(poll(), "done")
+            self.assertEqual(finish.call_args_list, [call(self.q, head, 3)] * 2)
+            self.assertEqual(vm.call_args_list, [call(p.REPO, "stitch-pc-3")] * 4)
+            self.assertEqual(receipt.read_text(), head)
 
     def test_production_module_imports_only_stdlib(self):
         path = pathlib.Path(p.__file__)

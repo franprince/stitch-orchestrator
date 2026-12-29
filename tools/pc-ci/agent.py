@@ -805,6 +805,9 @@ def process_loop(request):
 
 
 def main():
+    previous_production = None
+    production_due = 0
+    follow_up = False
     next_check = {}
     merged = {}
     while True:
@@ -828,16 +831,27 @@ def main():
                     next_check["releaseRecovery"] = time.monotonic() + 60
                     print("Release recovery deferred", type(exc).__name__, flush=True)
             release = directory.get("production")
-            if release and next_check.get("production", 0) <= time.monotonic():
-                # Bound repeated checks for a real failure. Keep other queues moving.
-                next_check["production"] = time.monotonic() + 900
+            if release != previous_production:
+                # Paused requests disappear from the live directory.
+                previous_production = release
+                production_due = 0
+                follow_up = False
+            if release and production_due <= time.monotonic():
                 try:
                     result = production_step(release)
                     print("Asaichi production", release["pr"], result, flush=True)
-                    next_check["production"] = time.monotonic() + 5
+                    production_due = time.monotonic() + 5
                     delay = 8
+                    # Re-read controls once after progress, then give other queues a turn.
+                    if result in ("submitted", "vm") and not follow_up:
+                        follow_up = True
+                        time.sleep(delay)
+                        continue
                 except Exception as exc:
+                    transient = isinstance(exc, (RuntimeError, OSError, subprocess.SubprocessError))
+                    production_due = time.monotonic() + (60 if transient else 900)
                     print("Production verification deferred", type(exc).__name__, flush=True)
+                follow_up = False
             for check in directory.get("loopChecks", []):
                 try:
                     if process_loop(check):

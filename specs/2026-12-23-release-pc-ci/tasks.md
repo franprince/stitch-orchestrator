@@ -16,3 +16,7 @@ Local verification passed with Bun 1.4.5, including the worker gate and PC tests
 Local verification passed with 1,332 Bun tests, 85 PC CI tests, Biome and TypeScript. Production recovery is verified separately against GitHub and the running service.
 
 - [x] Reproduce the mixed interruption and reject a standalone timeout, changed duration, withdrawn evidence and failed steps.
+
+- [x] Verify automatic resumption of a partially completed production run and bounded scheduling after transient errors.
+
+Local verification passed with 1,335 Bun tests, 97 PC CI tests, Biome and TypeScript. The offline replay used an existing receipt with one passing job, a pause, delayed smoke registration and a lost completion response. Verify the five live job results and the release record separately after the operator resumes Stitch.
