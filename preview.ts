@@ -949,6 +949,7 @@ const server = Bun.serve({
         ? Response.json({ result, snapshot: panel.snapshot(csrf) })
         : Response.redirect(origin + "/dashboard?release=" + result, 303);
     }
+    if (pathname === "/dashboard/activity") return Response.json(panel.activitySnapshot());
     if (pathname === "/dashboard/loops") return Response.json(loops.view());
     if (pathname === "/dashboard/release-notes") {
       const q = new URL(req.url).searchParams;

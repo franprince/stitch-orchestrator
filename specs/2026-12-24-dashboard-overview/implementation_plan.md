@@ -47,6 +47,20 @@ Reuse the protected recovery route and the worker queue, serializing with poller
 
 After worker scheduling and status calculations, project linked PRs and confirmed Loop receipts into read-only summaries. Verify group membership against the ordered revisions, base and authenticated integration records. Match reviews and PC checks by current commit. Join the existing list, search and detail indexes before pagination. Reuse the map with a Loop label, links to the sources, checks and verified merge commit. Test missing data, stale revisions, grouped and individual flows, UI rendering, correct totals and query counts. Verify production separately after the signed worker and UI releases.
 
+## Live worker activity
+
+Track concurrent operations on the worker and combine them with current job state at authenticated GET `/dashboard/activity`. Use the worker’s reservation order and exclude projects already shown in active batches or PC waits. Poll every five seconds in visible tabs. Render text only and retain 100 in-memory events without exception payloads.
+
+## CI and review diagnostics
+
+Keep the first CI failure detail alongside the queued retry. Use the structured check and per-PR review metadata for compact and expanded explanations. Match Loop PC and confirmation requests to the reviewed head and base within their three-minute lifetime, independently of the worker's admission decisions.
+
+## Project progress in live activity
+
+Compute project reasons alongside the cached global map. Match current ownership and exact planning notes before applying filters or pagination. Combine the result with the five-second activity feed. Use a single scrolling list per view, an expansion control and text-only event descriptions. Check mobile and desktop layouts, stale polling, full inventory and release compatibility.
+
+Deduplicate worker admission notes and the global PR list by project and PR. Show admission waits alongside candidates still being evaluated, even when no batch owns the project.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
-16. For criteria 24–25, add `billingVariableAPI` in `src/github.ts`, `parseBillingVariable` / `BillingRouteCache` / `pcQueueStatus` / `bookmarkGroupStatus` in `src/pc-status.ts`, scheduled `onTick` polling in `src/metrics.ts` and `src/service.ts`, distinct `BookmarkGroup.description(pr)` copy in `src/bookmark-group.ts`, and `pcStatus` snapshot + ETag integration in `src/dashboard.ts`. Render **Respaldo en PC y lotes** in `healthDetail` and the inline billing callout in `projectControls` in `src/ui/panel.js`, adding an in-dialog `pcStatusTimer` (`nextPcStatusTickMs` / `schedulePcStatusRefresh` / `clearPcStatusTimer`) that updates queue age, the 5-minute warning transition, billing expiry, and batching/solo countdowns while the dialog stays open and cleans up on close or `showDetail` replacement. Cover unit, snapshot, and live-timer regression tests in `src/bookmark-group.test.ts`, `src/pc-status.test.ts`, and `src/dashboard.test.ts`, and update `README.md`, `tools/pc-ci/README.md`, `src/page.ts` dashboard help, and Chōwa specs.
+16. For criteria 25–26, add `billingVariableAPI` in `src/github.ts`, `parseBillingVariable` / `BillingRouteCache` / `pcQueueStatus` / `bookmarkGroupStatus` in `src/pc-status.ts`, scheduled `onTick` polling in `src/metrics.ts` and `src/service.ts`, distinct `BookmarkGroup.description(pr)` copy in `src/bookmark-group.ts`, and `pcStatus` snapshot + ETag integration in `src/dashboard.ts`. Render **Respaldo en PC y lotes** in `healthDetail` and the inline billing callout in `projectControls` in `src/ui/panel.js`, adding an in-dialog `pcStatusTimer` (`nextPcStatusTickMs` / `schedulePcStatusRefresh` / `clearPcStatusTimer`) that updates queue age, the 5-minute warning transition, billing expiry, and batching/solo countdowns while the dialog stays open and cleans up on close or `showDetail` replacement. Cover unit, snapshot, and live-timer regression tests in `src/bookmark-group.test.ts`, `src/pc-status.test.ts`, and `src/dashboard.test.ts`, and update `README.md`, `tools/pc-ci/README.md`, `src/page.ts` dashboard help, and Chōwa specs.

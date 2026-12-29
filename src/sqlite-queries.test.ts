@@ -532,6 +532,15 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     prBatches: baselineInitialPRs.batches,
     turns: baselineTurns,
     turnBatches: baselineTurnBatches,
+    batchProgress: [
+      {
+        repo: "spoty-stats",
+        eligible: 0,
+        waitingForLoop: 0,
+        reason: "El proyecto está preparando una release.",
+        blocked: true,
+      },
+    ],
     currentBatches: baselineCurrentBatches.items,
     currentBatchesTotal: baselineCurrentBatches.total,
     unblockTargets: baselineCurrentBatches.unblockTargets,

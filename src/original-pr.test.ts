@@ -869,6 +869,21 @@ function fallback(local: boolean) {
   return { ...s, worker, waiting, oldRun: run };
 }
 
+test("a reviewed original PR on an outdated base retains its claim while awaiting Loop", async () => {
+  const s = fallback(true);
+  s.config.base = sha("7");
+  s.worker.loopAdmission = () => false;
+  await s.worker.tick([repo]);
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(0);
+  expect(s.worker.planningNote({ repo, num: 23, sha: source })?.waitingForLoop).toBeTrue();
+  expect(s.worker.findById("isolated")?.state).toBe("recovering");
+  s.worker.loopAdmission = () => true;
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].base_sha).toBe(s.config.base);
+});
+
 test("an approved recovery stranded by develop gets one fresh review, never credit for old CI", async () => {
   for (const local of [true, false]) {
     const s = fallback(local);

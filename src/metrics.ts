@@ -312,6 +312,7 @@ const moreFilesConcurrency = 4;
 const loopPRChunkSize = 500;
 
 export class Metrics {
+  activity?: import("./activity").Activity;
   constructor(public db: Database) {
     db.run(`
       CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
@@ -758,7 +759,9 @@ export class Metrics {
     onTick?: () => Promise<void> | void,
   ) {
     if (this.stopping) return;
-    await this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
+    const work = () =>
+      this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
+    await (this.activity ? this.activity.run("Actualizar PRs y checks de GitHub", work) : work());
     if (this.stopping) return;
     if (onTick) {
       try {

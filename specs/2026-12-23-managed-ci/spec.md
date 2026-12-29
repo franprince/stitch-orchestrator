@@ -56,6 +56,10 @@ Keep Automatic as the default and preserve GitHub-only behavior. Allow persisten
 
 A potential merge from a previous develop cannot be used for a combined check. For selected, approved and completed sources only, allow the existing pinned branch synchronization when the old test merge has the exact second parent and a verified earlier develop as its first parent. Respect the individual CI turn, current controls, branch and workflow checks. Never combine a stale tree or authorize integration from the previous review. Require fresh review and CI.
 
+## Completed PC review results in the Bookmark Save queue
+
+The Bookmark Save scheduler must consider completed Codex approvals on the current PR head for group selection. Give a returned repair or failed task a bounded opportunity while the backlog rotates. Do not treat partial, failed, superseded or waiting Codex claims as pending Claude refs. Preserve selected members, live confirmations and all revalidation before effects.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Surface `bookmark_groups` batching/solo/pending-review states, active `loop_pc` queue wait age, and the active `STITCH_PC_BILLING` direct PC window in the private dashboard without changing `tools/pc-ci/` scripts or systemd units. Poll `STITCH_PC_BILLING` read-only with ETag revalidation only during scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` mode, and outside REST rate limits, clearing on HTTP 404 or expiry. Warn operators in orange when a PC queue wait reaches 5 minutes while explicitly stating that host temperature and memory are not reported directly, and refresh time-derived values live while **Estado del servicio** stays open.

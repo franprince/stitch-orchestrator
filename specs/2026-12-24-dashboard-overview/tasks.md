@@ -116,6 +116,18 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files
 - [x] Verify the compact row and read-only detail, current revisions, filters, membership, totals, absence of duplicate work and bounded queries locally.
 - [x] Update the operator guide and panel help. Verify the deployed API and panel independently of the local fixtures.
 
+## Live worker activity
+
+- [x] Verify session protection, six concurrent operations, project reservation priority, log bounds and safe errors. Check sticky layout at 1280 and 390 px and retained jobs after a failed poll in the local preview. Production rollout remains manual.
+
+## CI and review diagnostics
+
+- [x] Verify failed check names, review-only verdicts, conflicting sources and fresh versus stale PC and confirmation requests in focused tests. Update the panel help and operator guide.
+
+- [x] Check running and waiting counts, more than four tasks, project blockers, slot usage, current head notes, logs, expansion and retained data on disconnect. Exercise local preview at phone and desktop widths. Verify production separately after the manual rollout.
+
+- [x] Check partial Loop waits, all pending, and a recovery ahead of the inventory in the project view.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
 - [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `BookmarkGroup.description(pr)` (`src/bookmark-group.ts`).

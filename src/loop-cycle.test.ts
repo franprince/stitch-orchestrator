@@ -31,7 +31,7 @@ import { ReviewControls } from "./quota";
 import { fromGitHub } from "./review-patch";
 import { remoteReviewTimeout } from "./review-report";
 import { stitchBackoffUntil } from "./stitch";
-import type { Batch } from "./worker";
+import { type Batch, Worker } from "./worker";
 
 const repo = "sample-app",
   base = "b".repeat(40),
@@ -1147,10 +1147,21 @@ test("an approved Loop review supplies scope once across restarts, never across 
   await s.loops.tick();
   expect(s.events[0]).toEndWith("/trig_shared/fire");
   expect(s.loops.pendingReview(repo, 8, head)).toBe("running");
+  expect(s.loops.activeTasks()).toEqual([
+    {
+      repo,
+      title: "#8 · Calculate",
+      state: "CLAUDE_REVIEW",
+      stale: false,
+      updated: 0,
+      paused: false,
+    },
+  ]);
   s.sign("verified");
   const restarted = s.boot();
   await restarted.tick();
   expect(restarted.allowsReview(repo, 8, head, base)).toBeTrue();
+  expect(restarted.activeTasks()).toHaveLength(0);
   const { item } = await inspectSource(s.api, repo, 8, head);
   const scope = new AstraScope(
     s.db,
@@ -1498,6 +1509,47 @@ test("a queued CI retry can regain exact admission on restart without repeating 
   expect(s.events).toHaveLength(1);
 });
 
+test("a new head queued after manual review may earn admission without giving Loop write access", async () => {
+  for (const mode of [
+    "approve",
+    "repair",
+    "obsolete",
+    "wait",
+    "same",
+    "stale",
+    "manual request",
+    "changed",
+  ] as const) {
+    const s = reviewFixture(
+      mode === "repair" || mode === "obsolete" || mode === "wait" ? mode : "approve",
+    );
+    s.cycle.batches = [repo];
+    const prior = mode === "same" ? head : "4".repeat(40);
+    const b = reviewBatch("recovering");
+    b.manual = true;
+    b.cloud = { phase: "review", jobs: [] };
+    b.astra = { interrupted: true };
+    b.items[0].head_sha = prior;
+    b.recovery = [
+      { pr: 8, sha: mode === "stale" ? prior : head, status: "queued", reason: "Nueva revisión" },
+    ];
+    s.history.push(b);
+    let current = mode !== "manual request";
+    s.cycle.currentHold = (batch, num) => current && batch.id === b.id && num === 8;
+    await s.loops.tick();
+    if (mode === "changed") current = false;
+    s.sign("verified");
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(restarted.allowsReview(repo, 8, head, base)).toBe(mode === "approve");
+    expect(restarted.allowsReview(repo, 8, head, "d".repeat(40))).toBeFalse();
+    expect(s.events).toHaveLength(["same", "stale", "manual request"].includes(mode) ? 0 : 1);
+    expect(s.messages).toEqual([]);
+    expect(s.pr.state).toBe("open");
+    expect(b.recovery[0].status).toBe("queued");
+  }
+});
+
 test("queued recovery requests one verified repair on the original task without taking over integration", async () => {
   for (const verdict of ["approve", "repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
@@ -1527,6 +1579,116 @@ test("queued recovery requests one verified repair on the original task without 
     s.sync();
     await s.boot().tick();
     expect(s.events).toHaveLength(verdict === "repair" ? 2 : 1);
+  }
+});
+
+function splitRepairFixture(verdict: "repair" | "approve" | "obsolete" | "wait") {
+  const s = reviewFixture(verdict);
+  const worker = new Worker(new Queue());
+  const b = reviewBatch("waiting");
+  b.items.push({ ...b.items[0], pr: 9 });
+  b.session = "cse_previous";
+  b.recovery = [
+    { pr: 8, sha: head, status: "waiting", timeoutRepair: true, reason: "Defecto" },
+    { pr: 9, sha: head, status: "sent", next: "other", reason: "Reintento automático" },
+  ];
+  worker.save(b, "waiting", "Sin resultado", { code: "result_timeout" });
+  const sibling = { ...reviewBatch("done"), id: "other", items: [b.items[1]] };
+  worker.save(sibling, "done");
+  s.history.push(sibling, b);
+  s.cycle.batches = [repo];
+  s.cycle.currentHold = (batch, num) => worker.currentLoopHold(batch, num);
+  return { ...s, worker, b };
+}
+
+test("a split timeout reuses the verified defect only after the sibling has been sent", async () => {
+  const s = splitRepairFixture("repair");
+  const expired = structuredClone(s.b);
+  expired.recovery = expired.items.map(({ pr }) => ({
+    pr,
+    sha: head,
+    status: "waiting",
+    reason: "Sin resultado",
+  }));
+  s.history.splice(0, s.history.length, expired);
+  s.cycle.canRetryTimeout = (batch) => batch === expired;
+  await s.loops.tick();
+  s.sign("verified");
+  const before = s.boot();
+  await before.tick();
+  expect(before.timeoutRepair(expired, 8, head, base)).toBeTrue();
+  expect(s.messages).toEqual([]);
+  s.history[0] = s.b;
+  await s.boot().tick();
+  expect(s.messages).toHaveLength(1);
+  expect(s.messages[0]).toContain("Dictamen confirmado.");
+  expect(s.events).toHaveLength(2);
+});
+
+test("a split timeout can request one exact-head fix, never admission or another integration retry", async () => {
+  for (const verdict of ["repair", "approve", "wait", "obsolete"] as const) {
+    const s = splitRepairFixture(verdict);
+    expect(s.worker.currentLoopHold(s.b, 8)).toBeTrue();
+    expect(s.worker.currentLoopHold(s.b, 9)).toBeFalse();
+    expect(s.worker.currentLoopHold(s.b)).toBeFalse();
+    await s.loops.tick();
+    s.sign("verified");
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(restarted.allowsReview(repo, 8, head, base)).toBeFalse();
+    expect(restarted.timeoutRepair(s.b, 8, head, base)).toBeFalse();
+    expect(new LoopEffects(s.db).latest(repo, "routine-proof", repo + "/8")).toBeNull();
+    await s.boot().tick();
+    s.pr.base.sha = "e".repeat(40);
+    await s.boot().tick();
+    expect(s.messages).toHaveLength(verdict === "repair" ? 1 : 0);
+    if (verdict === "repair") {
+      expect(s.messages[0]).toContain("misma rama");
+      expect(s.messages[0]).toContain("Dictamen confirmado.");
+    }
+    expect(s.events).toHaveLength(verdict === "repair" ? 2 : 1);
+    expect(s.pr.state).toBe("open");
+    expect(s.b.recovery?.[0].status).toBe("waiting");
+  }
+});
+
+test("a split timeout respects the reservation, task, capacity and ambiguous repair delivery", async () => {
+  for (const mode of ["new head", "manual", "new batch", "stale", "capacity", "lost"] as const) {
+    const s = splitRepairFixture("repair");
+    await s.loops.tick();
+    s.sign("verified");
+    if (mode === "new head") {
+      s.pr.head.sha = "c".repeat(40);
+      s.sync();
+    }
+    if (mode === "manual") s.worker.requests.enqueue({ repo, num: 8, sha: head });
+    if (mode === "new batch")
+      s.worker.save({ ...reviewBatch("awaiting"), id: "later" }, "awaiting");
+    if (mode === "stale") s.google.readTask = async () => ({ ...s.task, pr: 9 });
+    if (mode === "capacity") {
+      s.loops.saveLimit(1, 1, 0);
+      s.board.tasks.push({
+        ...s.task,
+        id: "busy",
+        assessment: "busy",
+        state: "ACTIVE",
+        pr: undefined,
+        insights: [],
+      });
+    }
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.messages.push("lost");
+        throw Error("lost");
+      };
+    await s.boot().tick();
+    expect(s.messages).toHaveLength(mode === "lost" ? 1 : 0);
+    if (mode === "capacity") s.board.tasks.pop();
+    await s.boot().tick();
+    await s.boot().tick();
+    expect(s.messages).toHaveLength(mode === "lost" || mode === "capacity" ? 1 : 0);
+    expect(s.events).toHaveLength(mode === "capacity" ? 2 : 1);
+    expect(s.pr.state).toBe("open");
   }
 });
 
@@ -2248,6 +2410,7 @@ test("a Claude 429 transfers exactly once across PCs and restarts, pins the verd
   const s = overflowFixture();
   await s.loops.tick();
   expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  expect(s.loops.activeTasks().map((t) => t.state)).toEqual(["CODEX_QUEUED"]);
   const jobs = (await Promise.all([s.take(), s.take()])).filter((x) => x !== null);
   expect(jobs).toHaveLength(1);
   const job = jobs[0];
@@ -2255,6 +2418,7 @@ test("a Claude 429 transfers exactly once across PCs and restarts, pins the verd
   expect(job.context?.title).toBe(s.task.title);
   expect(JSON.stringify(job)).not.toContain("token");
   expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-running");
+  expect(s.loops.activeTasks().map((t) => t.state)).toEqual(["CODEX_REVIEW"]);
   expect(new LoopEffects(s.db).recentReviews(repo)).toEqual([]);
   await s.boot().tick();
   expect(s.events).toHaveLength(1);
@@ -5480,4 +5644,86 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
     expect(s.pr.merged).toBeFalse();
     expect(pendingChecks(s.db, [project])).toEqual([]);
   }
+});
+
+test("Bookmark Save collects delivered Codex decisions before losing their base and rotates the remaining slots", async () => {
+  const s = parallelFixture(10);
+  const project = "bookmark-save";
+  const effects = new LoopEffects(s.db);
+  const start = Date.now() - 20000;
+  const insert = (pr: number, verdict?: string, sha = head, extra = {}) => {
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      "receipt" + pr,
+      project,
+      "routine-review",
+      project + "/" + pr,
+      start + pr,
+      JSON.stringify({
+        provider: "codex",
+        purpose: "review",
+        autonomous: true,
+        pr,
+        base,
+        sha,
+        claim: "d".repeat(32),
+        ...(verdict && {
+          vote: { verdict, path: verdict === "repair" ? "src/file.ts" : "", reason: "test" },
+        }),
+        ...extra,
+      }),
+    ]);
+  };
+  insert(8, undefined);
+  insert(9, "approve", "f".repeat(40));
+  insert(10, "approve", head, { failed: true });
+  insert(11, "wait");
+  insert(12, "repair");
+  insert(13, "approve");
+  insert(14, "approve");
+  insert(15, "approve");
+  insert(16, "repair");
+  insert(17, "approve");
+  expect(effects.recentReviews(project)).toEqual([]);
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    batches: [],
+    env: {
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+      BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+    },
+    client: () => async (path) => {
+      throw Error("unexpected pending ref lookup " + path);
+    },
+  });
+  const visited: number[] = [];
+  const review = (cycle as unknown as { review: LoopReview }).review;
+  review.inspect = async (_repo, _board, task) => {
+    visited.push(task.pr!);
+    return { action: "hold", note: "Need current base and checks" };
+  };
+  const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
+  const tick = async () => {
+    visited.length = 0;
+    let claims = 0;
+    await cycle.advance({
+      repo: project,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      claimReview: () => ++claims <= 4,
+      current: () => true,
+    });
+    expect(claims).toBe(4);
+    return [...visited];
+  };
+  const first = await tick();
+  expect(first.slice(0, 3)).toEqual([13, 14, 12]);
+  expect(first).toContain(8);
+  const second = await tick();
+  expect(second.slice(0, 3)).toEqual([15, 17, 16]);
+  expect(second).toContain(9);
+  expect(s.fired).toEqual([]);
+  expect(s.messages).toEqual([]);
+  expect(s.pr.merged).toBeFalse();
 });

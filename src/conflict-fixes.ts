@@ -83,7 +83,14 @@ export class ConflictFixes {
       job.result = "applying";
       this._revision++;
     } else return { result: "invalid" };
-    const pending = this.run(target, job, () => this.jobs.get(k) === job && authorized());
+    const pending = this.worker.activity.run(
+      target.repo +
+        " #" +
+        target.num +
+        " · " +
+        (action === "apply" ? "Aplicar corrección" : "Preparar resolución de conflictos"),
+      () => this.run(target, job, () => this.jobs.get(k) === job && authorized()),
+    );
     this.worker.onBackground?.(pending);
     return this.status(target);
   }
