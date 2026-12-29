@@ -2674,6 +2674,8 @@ function createPanelHarness(
           const idx = this._parent.children.indexOf(this);
           if (idx >= 0) this._parent.children.splice(idx, 1);
         }
+        this._parent = null;
+        setConnected(this, false);
       },
       replaceChildren(...nodes: any[]) {
         for (const prev of this.children) {
@@ -2957,6 +2959,8 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      releaseRetryBlockReason,
+      releaseForm,
       editReleasePolicy,
       showReleases,
       submitMutation,
@@ -4957,7 +4961,7 @@ test("a failed tab and project change keeps the selected tab and filters with an
   expect(h.listRebuilds).toBe(renders + 2);
 });
 
-test("displayList preserves search, repo, order, and filters on error and provides a working Reintentar action", async () => {
+test("displayList rolls back search, repo, order, filters, chips, and URL on error and provides a working Reintentar action", async () => {
   const initial = sampleSnapshot();
   const example = initial._allRows[0];
   const rows = Array.from({ length: 15 }, (_, i) => ({
@@ -5007,13 +5011,14 @@ test("displayList preserves search, repo, order, and filters on error and provid
   h.api.setPage(1);
   await h.api.displayList();
 
-  // Toolbar inputs and active filter chips remain intact while pagination reflects the kept rows.
-  expect(h.elements.get("search").value).toBe("205");
-  expect(h.elements.get("repo").value).toBe(repo);
-  expect(h.elements.get("order").value).toBe("old");
-  expect(h.elements.get("state").value).toBe("open");
-  expect(h.elements.get("filter-bar").hidden).toBeFalse();
-  expect(h.elements.get("filter-chips").children).toHaveLength(1);
+  // Toolbar inputs, filter chips, and URL roll back to committedListState while pagination reflects the kept rows.
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("repo").value).toBe("");
+  expect(h.elements.get("order").value).toBe("");
+  expect(h.elements.get("state").value).toBe("");
+  expect(h.elements.get("filter-bar").hidden).toBeTrue();
+  expect(h.elements.get("filter-chips").children).toHaveLength(0);
+  expect(h.location.search).toBe("");
   expect(h.listRebuilds).toBe(renders);
   expect(h.api.getPage()).toBe(0);
   expect(h.elements.get("prev").disabled).toBeTrue();
@@ -6040,11 +6045,37 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   reopenedBack.onclick!();
   const reopenedConfirm = reopenedRoot.querySelector(".selector-confirm")!;
   expect(reopenedConfirm.hidden).toBeFalse();
+  expect(textOfNode(reopenedConfirm)).toContain(
+    `Hay cambios sin guardar en ${repo}. Si volvés a Estado del servicio, se van a descartar.`,
+  );
   const discardBackBtn = reopenedForm.elements.find(
     (e) => e.tag === "button" && e.textContent === "Descartar y salir",
   )!;
   discardBackBtn.onclick!();
   expect(healthCalls.length).toBe(2);
+  expect(healthCalls[1]).toEqual({ tab: "status" });
+
+  // 11. Scoped selectorDetail(repo) opened from Configuración shows "Configuración" in the back discard confirmation and returns to Projects.
+  selectorDetail(secondRepo);
+  const scopedRoot = shownSection!;
+  const scopedBack = scopedRoot.children[0] as FakeNode;
+  expect(scopedBack.textContent).toBe("← Configuración");
+  const scopedForm = (scopedRoot.children[2] as FakeNode).children[0] as FakeNode;
+  const scopedFiles = scopedForm.elements.find((e) => e.name === "files")!;
+  scopedFiles.value = "25";
+  scopedForm.oninput!();
+  scopedBack.onclick!();
+  const scopedConfirm = scopedRoot.querySelector(".selector-confirm")!;
+  expect(scopedConfirm.hidden).toBeFalse();
+  expect(textOfNode(scopedConfirm)).toContain(
+    `Hay cambios sin guardar en ${secondRepo}. Si volvés a Configuración, se van a descartar.`,
+  );
+  const scopedDiscardBackBtn = scopedForm.elements.find(
+    (e) => e.tag === "button" && e.textContent === "Descartar y salir",
+  )!;
+  scopedDiscardBackBtn.onclick!();
+  expect(healthCalls.length).toBe(3);
+  expect(healthCalls[2]).toEqual({ tab: "projects", repo: secondRepo });
 });
 
 test("panel #detail before-close hook guards dirty selector dismiss/cancel and keeps other dialogs and views immediate", async () => {
@@ -20105,6 +20136,12 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     ).length,
   ).toBeGreaterThanOrEqual(1);
 
+  const loop = { kind: "individual", merge: publishedSha, detail: "Loop integró el PR." };
+  const batch = { ...standardBatch, loop, state: "done", pr: baseItem.pr };
+  expect(textOf(api.batchRow(batch))).toContain("· Loop");
+  api.renderBatchDetail({ batch });
+  expect(textOf(elements.get("detail-content")!)).toContain("Commit en develop · a4c91e2");
+
   // 7. Paused project (repo stopped or global "*" pause) keeps stage, map, and row coherent
   for (const stoppedList of [[repo], ["*"]]) {
     snapshot.stopped = stoppedList;
@@ -24647,6 +24684,7 @@ test("project settings validate scope and revision, preserve global settings and
     { repo: "other" },
     { repo: "spoty-stats" },
     { ci: "skip" },
+    { ci: "pc" },
     { reviewer: "other" },
     { selection: "keep" },
     { opinion: "other" },
@@ -24681,6 +24719,25 @@ test("project settings validate scope and revision, preserve global settings and
       new URLSearchParams({ ...params, revision: String(updated.quota.revision) }),
     ),
   ).toBe("invalid");
+});
+
+test("Always PC is selectable on compatible projects", () => {
+  const bookmark = "bookmark-save";
+  const { panel } = setupWithLoops([bookmark]);
+  const params = { action: "project", repo: bookmark, revision: "0", ci: "pc" };
+  expect(panel.changeWorker(new URLSearchParams(params))).toBe("project");
+  const { quota, projectSettings } = panel.snapshot("test");
+  const h = createPanelHarness(sampleSnapshot({ quota, projectSettings }));
+  h.elements.get("loop-settings").click();
+  const field = (name: string) =>
+    collectNodes(h.elements.get("detail-content"), (n) => n.name === name)[0];
+  field("repo").value = bookmark;
+  field("repo").onchange();
+  expect(field("ci").value).toBe("pc");
+  expect(collectText(field("ci"))).toContain("Siempre PC");
+  field("repo").value = repo;
+  field("repo").onchange();
+  expect(collectText(field("ci"))).not.toContain("Siempre PC");
 });
 
 test("Configurar opens the selected project with its own CI, reviewer, usage and allowance", () => {
@@ -25133,6 +25190,241 @@ test("projectControls derives dirtiness from form values, clears stale confirm o
   }
 });
 
+test("projectControls validates claudeLimit and batchLimit inline in es-AR with noValidate, leading-zero normalization, and badInput handling", async () => {
+  const { panel, send, login } = setup("42", {
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_one",
+    NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  await login();
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  panel.loops.wake = () => {};
+  const initialData = await (await send("/data")).json();
+  const snapshot = panel.snapshot(initialData.csrf);
+
+  class ProjectFormData {
+    entries: Array<[string, string]> = [];
+    constructor(form: any) {
+      const walkInputs = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          node.name &&
+          !node.disabled
+        ) {
+          this.entries.push([node.name, String(node.value ?? "")]);
+        }
+        for (const child of node.children ?? []) walkInputs(child);
+      };
+      walkInputs(form);
+    }
+    append(k: string, v: string) {
+      this.entries.push([k, String(v)]);
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  let fetchCalls = 0;
+  let lastBody: Record<string, string> = {};
+  const h = createPanelHarness(
+    sampleSnapshot({
+      csrf: initialData.csrf,
+      quota: snapshot.quota,
+      projectSettings: snapshot.projectSettings,
+      loopRepos: snapshot.loopRepos,
+    }),
+    {
+      manualTimers: true,
+      formData: ProjectFormData,
+      fetchImpl: async (url, init) => {
+        fetchCalls++;
+        const params = new URLSearchParams(init?.body ?? "");
+        lastBody = Object.fromEntries(params.entries());
+        const path = String(url).replace("/dashboard", "");
+        return send(path, lastBody, origin, { accept: "application/json" });
+      },
+    },
+  );
+
+  h.elements.get("loop-settings").click();
+  const content = h.elements.get("detail-content");
+  const projectsPanel = collectNodes(content, (n) => n.id === "service-panel-projects")[0];
+  const form = collectNodes(projectsPanel, (n) => n.tagName === "FORM")[0];
+  expect(form).toBeDefined();
+  expect(form.noValidate).toBeTrue();
+
+  const field = (name: string) => collectNodes(form, (n) => n.name === name)[0];
+  const modalAlert = collectNodes(
+    form,
+    (n) => typeof n.className === "string" && n.className.includes("modal-alert"),
+  )[0];
+
+  // Switch from bulk "*" to single project repo
+  field("repo").value = repo;
+  field("repo").onchange();
+
+  const claudeLimit = field("claudeLimit");
+  const batchLimit = field("batchLimit");
+  expect(claudeLimit).toBeDefined();
+  expect(batchLimit).toBeDefined();
+
+  // Invalid values on claudeLimit: negative, decimal, over-max, and browser badInput with empty value
+  for (const [value, badInput] of [
+    ["-1", false],
+    ["1.5", false],
+    ["10000", false],
+    ["", true],
+  ] as const) {
+    claudeLimit.value = value;
+    claudeLimit.validity = { badInput };
+    form.onsubmit({ preventDefault() {} });
+    expect(fetchCalls).toBe(0);
+    expect(claudeLimit.getAttribute("aria-invalid")).toBe("true");
+    expect(batchLimit.getAttribute("aria-invalid")).toBeNull();
+    expect(h.document.activeElement).toBe(claudeLimit);
+    expect(collectText(modalAlert)).toContain(
+      "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+    );
+
+    claudeLimit.validity = { badInput: false };
+    claudeLimit.value = "5";
+    claudeLimit.oninput?.({ type: "input" });
+    expect(claudeLimit.getAttribute("aria-invalid")).toBeNull();
+    expect(collectText(modalAlert)).toBe("");
+  }
+
+  // Invalid values on batchLimit: negative, decimal, over-max, and browser badInput with empty value
+  for (const [value, badInput] of [
+    ["-2", false],
+    ["2.5", false],
+    ["10000", false],
+    ["", true],
+  ] as const) {
+    batchLimit.value = value;
+    batchLimit.validity = { badInput };
+    form.onsubmit({ preventDefault() {} });
+    expect(fetchCalls).toBe(0);
+    expect(batchLimit.getAttribute("aria-invalid")).toBe("true");
+    expect(claudeLimit.getAttribute("aria-invalid")).toBeNull();
+    expect(h.document.activeElement).toBe(batchLimit);
+    expect(collectText(modalAlert)).toContain(
+      "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+    );
+
+    batchLimit.validity = { badInput: false };
+    batchLimit.value = "2";
+    batchLimit.oninput?.({ type: "input" });
+    expect(batchLimit.getAttribute("aria-invalid")).toBeNull();
+    expect(collectText(modalAlert)).toBe("");
+  }
+
+  // Editing the other valid limit field preserves the active validation alert and aria-invalid state
+  claudeLimit.value = "10000";
+  claudeLimit.validity = { badInput: false };
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(claudeLimit.getAttribute("aria-invalid")).toBe("true");
+  expect(collectText(modalAlert)).toContain(
+    "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+  );
+  batchLimit.value = "3";
+  batchLimit.oninput?.({ type: "input" });
+  expect(claudeLimit.getAttribute("aria-invalid")).toBe("true");
+  expect(batchLimit.getAttribute("aria-invalid")).toBeNull();
+  expect(collectText(modalAlert)).toBe(
+    "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+  );
+  claudeLimit.value = "5";
+  claudeLimit.oninput?.({ type: "input" });
+  expect(claudeLimit.getAttribute("aria-invalid")).toBeNull();
+  expect(collectText(modalAlert)).toBe("");
+
+  batchLimit.value = "10000";
+  batchLimit.validity = { badInput: false };
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(batchLimit.getAttribute("aria-invalid")).toBe("true");
+  expect(collectText(modalAlert)).toContain(
+    "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+  );
+  claudeLimit.value = "4";
+  claudeLimit.oninput?.({ type: "input" });
+  expect(batchLimit.getAttribute("aria-invalid")).toBe("true");
+  expect(claudeLimit.getAttribute("aria-invalid")).toBeNull();
+  expect(collectText(modalAlert)).toBe(
+    "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+  );
+  batchLimit.value = "2";
+  batchLimit.oninput?.({ type: "input" });
+  expect(batchLimit.getAttribute("aria-invalid")).toBeNull();
+  expect(collectText(modalAlert)).toBe("");
+
+  // Leading-zero normalization succeeds and sends normalized integers
+  claudeLimit.value = "05";
+  batchLimit.value = "00";
+  form.onsubmit({ preventDefault() {} });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(fetchCalls).toBe(1);
+  expect(claudeLimit.value).toBe("5");
+  expect(batchLimit.value).toBe("0");
+  expect(lastBody?.claudeLimit).toBe("5");
+  expect(lastBody?.batchLimit).toBe("0");
+
+  // Empty values without badInput remain valid and clear per-project caps
+  const freshData = await (await send("/data")).json();
+  const freshSnapshot = panel.snapshot(freshData.csrf);
+  const h2 = createPanelHarness(
+    sampleSnapshot({
+      csrf: freshData.csrf,
+      quota: freshSnapshot.quota,
+      projectSettings: freshSnapshot.projectSettings,
+      loopRepos: freshSnapshot.loopRepos,
+    }),
+    {
+      manualTimers: true,
+      formData: ProjectFormData,
+      fetchImpl: async (url, init) => {
+        fetchCalls++;
+        const params = new URLSearchParams(init?.body ?? "");
+        lastBody = Object.fromEntries(params.entries());
+        const path = String(url).replace("/dashboard", "");
+        return send(path, lastBody, origin, { accept: "application/json" });
+      },
+    },
+  );
+  h2.elements.get("loop-settings").click();
+  const projectsPanel2 = collectNodes(
+    h2.elements.get("detail-content"),
+    (n) => n.id === "service-panel-projects",
+  )[0];
+  const form2 = collectNodes(projectsPanel2, (n) => n.tagName === "FORM")[0];
+  const field2 = (name: string) => collectNodes(form2, (n) => n.name === name)[0];
+  field2("repo").value = repo;
+  field2("repo").onchange();
+  field2("claudeLimit").value = "";
+  field2("claudeLimit").validity = { badInput: false };
+  field2("batchLimit").value = "";
+  field2("batchLimit").validity = { badInput: false };
+  form2.onsubmit({ preventDefault() {} });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(fetchCalls).toBe(2);
+  expect(lastBody?.claudeLimit).toBe("");
+  expect(lastBody?.batchLimit).toBe("");
+
+  // CSS highlights invalid .project-field inputs consistently with .policy-field
+  expect(uiText("panel.css")).toContain('.project-field input[aria-invalid="true"]');
+});
+
 test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, scopes notices to loops, and preserves refresh icon", async () => {
   const snap = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-retry-1" });
   const makeBoard = (
@@ -25350,6 +25642,1003 @@ test("retryConsultation reloads unconditionally on stale 409/400, resets ETag, s
   h.window.onhashchange();
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("failed list fetch with keepRows rolls back filters, mode, chips, and URL, and Reintentar reapplies attempted query", async () => {
+  const initial = sampleSnapshot();
+  const extraRepo = "other-repo";
+  initial.repos = [repo, extraRepo];
+  initial.prRepos = [repo, extraRepo];
+  initial.batchRepos = [repo, extraRepo];
+
+  let failFetch = false;
+  const seenUrls: string[] = [];
+  const h = createPanelHarness(initial, {
+    hash: "#resumen",
+    fetchImpl: async (url) => {
+      seenUrls.push(String(url));
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs" || u.pathname === "/dashboard/batches") {
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(
+          u.pathname === "/dashboard/batches"
+            ? queryBatches(initial._allBatches, initial._allRows, u.searchParams)
+            : queryPRs(initial._allRows, initial._allBatches, u.searchParams),
+        );
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Initial committed state on #resumen is groups mode (loose=false) with empty filters and URL.
+  expect(h.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(h.elements.get("loose").getAttribute("aria-pressed")).toBe("false");
+  expect(h.location.search).toBe("");
+
+  // Switch to loose mode + apply repo, search, and order while backend fails.
+  failFetch = true;
+  h.elements.get("repo").value = repo;
+  h.elements.get("search").value = "kanji";
+  h.elements.get("order").value = "old";
+  h.elements.get("loose").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Controls, mode buttons, and URL must roll back to committedListState.
+  expect(h.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(h.elements.get("loose").getAttribute("aria-pressed")).toBe("false");
+  expect(h.elements.get("repo").value).toBe("");
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("order").value).toBe("");
+  expect(h.elements.get("filter-chips").children).toHaveLength(0);
+  expect(h.elements.get("filter-bar").hidden).toBeTrue();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  expect(h.location.search).toBe("");
+
+  const noticeEl = h.elements.get("notice");
+  expect(noticeEl.hidden).toBeFalse();
+  expect(noticeEl.firstElementChild.textContent).toBe(
+    "No se pudo actualizar la lista. Se muestran los últimos datos disponibles.",
+  );
+  const retryBtn = noticeEl.querySelector(".notice-action");
+  expect(retryBtn).not.toBeNull();
+
+  // Clicking Reintentar reapplies attemptedState and commits it once the backend recovers.
+  failFetch = false;
+  retryBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const retriedUrl = new URL(seenUrls.at(-1) ?? "", origin);
+  expect(retriedUrl.pathname).toBe("/dashboard/prs");
+  expect(retriedUrl.searchParams.get("loose")).toBe("1");
+  expect(retriedUrl.searchParams.get("repo")).toBe(repo);
+  expect(retriedUrl.searchParams.get("q")).toBe("kanji");
+  expect(retriedUrl.searchParams.get("order")).toBe("old");
+
+  expect(h.elements.get("groups").getAttribute("aria-pressed")).toBe("false");
+  expect(h.elements.get("loose").getAttribute("aria-pressed")).toBe("true");
+  expect(h.elements.get("repo").value).toBe(repo);
+  expect(h.elements.get("search").value).toBe("kanji");
+  expect(h.elements.get("order").value).toBe("old");
+  const committedSearch = new URLSearchParams(h.location.search);
+  expect(committedSearch.get("loose")).toBe("1");
+  expect(committedSearch.get("repo")).toBe(repo);
+  expect(committedSearch.get("q")).toBe("kanji");
+  expect(committedSearch.get("order")).toBe("old");
+  expect(noticeEl.hidden).toBeTrue();
+
+  // Applying filterKeys selects on top of committed loose mode rolls back on error and retries cleanly.
+  failFetch = true;
+  h.elements.get("state").value = "open";
+  h.elements.get("level").value = "complex";
+  await h.api.displayList();
+
+  expect(h.elements.get("state").value).toBe("");
+  expect(h.elements.get("level").value).toBe("");
+  expect(h.elements.get("filter-chips").children).toHaveLength(0);
+  expect(h.elements.get("filter-bar").hidden).toBeTrue();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  const rolledBackLooseSearch = new URLSearchParams(h.location.search);
+  expect(rolledBackLooseSearch.get("loose")).toBe("1");
+  expect(rolledBackLooseSearch.has("state")).toBeFalse();
+  expect(rolledBackLooseSearch.has("level")).toBeFalse();
+
+  failFetch = false;
+  noticeEl.querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+  const retriedFilterUrl = new URL(seenUrls.at(-1) ?? "", origin);
+  expect(retriedFilterUrl.searchParams.get("state")).toBe("open");
+  expect(retriedFilterUrl.searchParams.get("level")).toBe("complex");
+  expect(h.elements.get("state").value).toBe("open");
+  expect(h.elements.get("level").value).toBe("complex");
+  expect(h.elements.get("filter-bar").hidden).toBeFalse();
+  expect(h.elements.get("filter-chips").children.length).toBeGreaterThanOrEqual(2);
+  const committedFilterSearch = new URLSearchParams(h.location.search);
+  expect(committedFilterSearch.get("state")).toBe("open");
+  expect(committedFilterSearch.get("level")).toBe("complex");
+  expect(noticeEl.hidden).toBeTrue();
+
+  // Category rollback on #prs restores pressed metric card, chips, and URL.
+  const prsHarness = createPanelHarness(initial, {
+    hash: "#prs",
+    search: "?category=open",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(queryPRs(initial._allRows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const metricButtons = prsHarness.elements.get("metrics").children;
+  const openBtn = metricButtons.find((b: any) => b.dataset?.filter === "open");
+  const reviewedBtn = metricButtons.find((b: any) => b.dataset?.filter === "reviewed");
+  expect(openBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(new URLSearchParams(prsHarness.location.search).get("category")).toBe("open");
+
+  failFetch = true;
+  reviewedBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(openBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(reviewedBtn.getAttribute("aria-pressed")).toBe("false");
+  expect(collectText(prsHarness.elements.get("filter-chips"))).toContain("Categoría: Abiertos");
+  expect(collectText(prsHarness.elements.get("filter-chips"))).not.toContain("Revisados");
+  const rolledBackParams = new URLSearchParams(prsHarness.location.search);
+  expect(rolledBackParams.get("category")).toBe("open");
+
+  failFetch = false;
+  prsHarness.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(reviewedBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(openBtn.getAttribute("aria-pressed")).toBe("false");
+  const retriedParams = new URLSearchParams(prsHarness.location.search);
+  expect(retriedParams.get("category")).toBe("reviewed");
+});
+
+test("rolling back a failed repo dropdown change restores repo-dependent UI without an extra list fetch and Reintentar reapplies it", async () => {
+  const initial = sampleSnapshot();
+  const extraRepo = "other-repo";
+  initial.repos = [repo, extraRepo];
+  initial.prRepos = [repo, extraRepo];
+  initial.batchRepos = [repo, extraRepo];
+  initial.publish = [repo];
+  initial.summary = {
+    "": {
+      ...initial.summary[""],
+      open: 12,
+      unassigned: 2,
+    },
+    [repo]: {
+      ...initial.summary[""],
+      open: 9,
+      unassigned: 1,
+    },
+    [extraRepo]: {
+      ...initial.summary[""],
+      open: 3,
+      unassigned: 1,
+    },
+  };
+  const baseCharts = initial.charts[""];
+  initial.charts = {
+    "": {
+      ...baseCharts,
+      open: { total: 12, counts: Array(14).fill(0) },
+    },
+    [repo]: {
+      ...baseCharts,
+      open: { total: 9, counts: Array(14).fill(0) },
+    },
+    [extraRepo]: {
+      ...baseCharts,
+      open: { total: 3, counts: Array(14).fill(0) },
+    },
+  };
+
+  // 1. On #resumen: changing repo dropdown to extraRepo fails -> restores #repo-label, #new, overview board, and does not issue an extra list fetch.
+  let failFetch = false;
+  let overviewListFetches = 0;
+  const overviewHarness = createPanelHarness(initial, {
+    hash: "#resumen",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/batches" || u.pathname === "/dashboard/prs") {
+        overviewListFetches++;
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(
+          u.pathname === "/dashboard/batches"
+            ? queryBatches(initial._allBatches, initial._allRows, u.searchParams)
+            : queryPRs(initial._allRows, initial._allBatches, u.searchParams),
+        );
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(overviewHarness.elements.get("repo").value).toBe("");
+  expect(overviewHarness.elements.get("repo-label").textContent).toBe("Todos los proyectos");
+  expect(overviewHarness.elements.get("new").disabled).toBeFalse();
+  const initialBoardText = collectText(overviewHarness.elements.get("project-board"));
+  expect(initialBoardText).toContain(repo);
+  expect(initialBoardText).toContain(extraRepo);
+
+  const fetchesBefore = overviewListFetches;
+  failFetch = true;
+  overviewHarness.elements.get("repo").value = extraRepo;
+  overviewHarness.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Only the single failed request was issued — rollback must not trigger another list fetch.
+  expect(overviewListFetches).toBe(fetchesBefore + 1);
+  expect(overviewHarness.elements.get("repo").value).toBe("");
+  expect(overviewHarness.elements.get("repo-label").textContent).toBe("Todos los proyectos");
+  expect(overviewHarness.elements.get("new").disabled).toBeFalse();
+  expect(overviewHarness.location.search).toBe("");
+  const rolledBackBoardText = collectText(overviewHarness.elements.get("project-board"));
+  expect(rolledBackBoardText).toContain(repo);
+  expect(rolledBackBoardText).toContain(extraRepo);
+
+  // Clicking Reintentar reapplies extraRepo and updates repo-dependent UI once the backend recovers.
+  failFetch = false;
+  overviewHarness.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(overviewListFetches).toBe(fetchesBefore + 2);
+  expect(overviewHarness.elements.get("repo").value).toBe(extraRepo);
+  expect(overviewHarness.elements.get("repo-label").textContent).toBe(extraRepo);
+  expect(overviewHarness.elements.get("new").disabled).toBeTrue();
+  const retriedBoardText = collectText(overviewHarness.elements.get("project-board"));
+  expect(retriedBoardText).toContain(extraRepo);
+  expect(retriedBoardText).not.toContain(repo);
+
+  // 2. On #prs: changing repo dropdown to extraRepo fails -> restores #repo-label and #metrics counts without issuing an extra list fetch.
+  let prsListFetches = 0;
+  failFetch = false;
+  const prsHarness = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        prsListFetches++;
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(queryPRs(initial._allRows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const openMetricLabel = () =>
+    prsHarness.elements
+      .get("metrics")
+      .children.find((b: any) => b.dataset?.filter === "open")
+      ?.getAttribute("aria-label");
+  expect(prsHarness.elements.get("repo-label").textContent).toBe("Todos los proyectos");
+  expect(openMetricLabel()).toBe("Abiertos · 12");
+
+  const prsFetchesBefore = prsListFetches;
+  failFetch = true;
+  prsHarness.elements.get("repo").value = extraRepo;
+  prsHarness.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(prsListFetches).toBe(prsFetchesBefore + 1);
+  expect(prsHarness.elements.get("repo").value).toBe("");
+  expect(prsHarness.elements.get("repo-label").textContent).toBe("Todos los proyectos");
+  expect(openMetricLabel()).toBe("Abiertos · 12");
+  expect(prsHarness.location.search).toBe("");
+
+  failFetch = false;
+  prsHarness.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  expect(prsListFetches).toBe(prsFetchesBefore + 2);
+  expect(prsHarness.elements.get("repo").value).toBe(extraRepo);
+  expect(prsHarness.elements.get("repo-label").textContent).toBe(extraRepo);
+  expect(openMetricLabel()).toBe("Abiertos · 3");
+  expect(new URLSearchParams(prsHarness.location.search).get("repo")).toBe(extraRepo);
+});
+
+test("batchDetail renders warning callout with role=alert and working Reintentar button on fetch failure for cached and non-cached modals", async () => {
+  const snapshot = sampleSnapshot();
+  let failFetch = true;
+  const batchUrls: string[] = [];
+  const h = createPanelHarness(snapshot, {
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/batch") {
+        batchUrls.push(String(url));
+        if (failFetch) return new Response("Internal Server Error", { status: 500 });
+        return Response.json(batchDetailData("batch-1", snapshot._allBatches, snapshot._allRows));
+      }
+      return Response.json(snapshot);
+    },
+  });
+
+  // 1. Cached batch object failure prepends warning callout with role="alert" and Reintentar
+  await h.api.batchDetail(snapshot.batches[0]);
+  expect(batchUrls).toEqual(["/dashboard/batch?id=batch-1"]);
+  const cachedCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) =>
+      typeof n.className === "string" &&
+      n.className.includes("callout") &&
+      n.className.includes("orange") &&
+      n.getAttribute?.("role") === "alert",
+  );
+  expect(cachedCallouts).toHaveLength(1);
+  expect(collectText(cachedCallouts[0])).toContain("enlaces de recuperación");
+  const cachedRetry = collectNodes(
+    cachedCallouts[0],
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Reintentar",
+  );
+  expect(cachedRetry).toHaveLength(1);
+  expect(cachedRetry[0].type).toBe("button");
+
+  // Cached summary content is still rendered below the warning callout
+  const cachedMapPrs = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(cachedMapPrs).toHaveLength(1);
+
+  // Clicking Reintentar re-fetches /dashboard/batch and clears the warning banner on success
+  failFetch = false;
+  cachedRetry[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(batchUrls).toEqual(["/dashboard/batch?id=batch-1", "/dashboard/batch?id=batch-1"]);
+  const afterCachedRetryCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+  );
+  expect(afterCachedRetryCallouts).toHaveLength(0);
+
+  // 2. Non-cached batch ID failure renders warning callout with role="alert" and working Reintentar
+  failFetch = true;
+  await h.api.batchDetail("batch-1");
+  const nonCachedCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) =>
+      typeof n.className === "string" &&
+      n.className.includes("callout") &&
+      n.className.includes("orange") &&
+      n.getAttribute?.("role") === "alert",
+  );
+  expect(nonCachedCallouts).toHaveLength(1);
+  expect(collectText(nonCachedCallouts[0])).toContain("No se pudo cargar el detalle del lote.");
+  const nonCachedRetry = collectNodes(
+    nonCachedCallouts[0],
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Reintentar",
+  );
+  expect(nonCachedRetry).toHaveLength(1);
+
+  failFetch = false;
+  nonCachedRetry[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(batchUrls).toHaveLength(4);
+  expect(
+    collectNodes(
+      h.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+    ),
+  ).toHaveLength(0);
+  expect(
+    collectNodes(
+      h.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+    ),
+  ).toHaveLength(1);
+});
+
+test("prDetail renders warning callout with role=alert and working Reintentar button on fetch failure for cached and non-cached modals", async () => {
+  const snapshot = sampleSnapshot();
+  const row = snapshot._allRows[0];
+  let failFetch = true;
+  const prUrls: string[] = [];
+  const h = createPanelHarness(snapshot, {
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/pr") {
+        prUrls.push(String(url));
+        if (failFetch) return new Response("Internal Server Error", { status: 500 });
+        return Response.json({
+          pr: row,
+          batch: snapshot._allBatches[0],
+          history: [snapshot._allBatches[0]],
+        });
+      }
+      return Response.json(snapshot);
+    },
+  });
+
+  // 1. Cached PR row failure prepends warning callout with role="alert" and Reintentar
+  await h.api.prDetail(row);
+  expect(prUrls).toEqual(["/dashboard/pr?repo=" + row.repo + "&num=" + row.num]);
+  const cachedCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) =>
+      typeof n.className === "string" &&
+      n.className.includes("callout") &&
+      n.className.includes("orange") &&
+      n.getAttribute?.("role") === "alert",
+  );
+  expect(cachedCallouts).toHaveLength(1);
+  expect(collectText(cachedCallouts[0])).toContain("decisiones de alcance");
+  expect(collectText(cachedCallouts[0])).toContain("historial de lotes");
+  const cachedRetry = collectNodes(
+    cachedCallouts[0],
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Reintentar",
+  );
+  expect(cachedRetry).toHaveLength(1);
+  expect(cachedRetry[0].type).toBe("button");
+  expect(collectText(h.elements.get("detail-content"))).toContain(row.title);
+
+  // Clicking Reintentar re-fetches /dashboard/pr and clears warning banner on recovery
+  failFetch = false;
+  cachedRetry[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(prUrls).toHaveLength(2);
+  expect(
+    collectNodes(
+      h.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+    ),
+  ).toHaveLength(0);
+  expect(collectText(h.elements.get("detail-content"))).toContain("Lote · batch-1");
+
+  // 2. Non-cached PR reference failure (no r.sha) renders warning callout with role="alert" and Reintentar
+  failFetch = true;
+  await h.api.prDetail({ repo: row.repo, num: row.num });
+  const nonCachedCallouts = collectNodes(
+    h.elements.get("detail-content"),
+    (n) =>
+      typeof n.className === "string" &&
+      n.className.includes("callout") &&
+      n.className.includes("orange") &&
+      n.getAttribute?.("role") === "alert",
+  );
+  expect(nonCachedCallouts).toHaveLength(1);
+  expect(collectText(nonCachedCallouts[0])).toContain("No se pudo cargar el detalle del PR.");
+  expect(collectText(h.elements.get("detail-content"))).toContain("Ver #" + row.num + " en GitHub");
+  const nonCachedRetry = collectNodes(
+    nonCachedCallouts[0],
+    (n) => n.tagName === "BUTTON" && collectText(n) === "Reintentar",
+  );
+  expect(nonCachedRetry).toHaveLength(1);
+
+  failFetch = false;
+  nonCachedRetry[0].click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(prUrls).toHaveLength(4);
+  expect(
+    collectNodes(
+      h.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+    ),
+  ).toHaveLength(0);
+  expect(collectText(h.elements.get("detail-content"))).toContain(row.title);
+
+  // 3. Aborted/superseded prDetail request stays silent
+  let resolveFirst!: (res: Response) => void;
+  let calls = 0;
+  const abortHarness = createPanelHarness(snapshot, {
+    fetchImpl: async (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          resolveFirst = resolve;
+          init?.signal?.addEventListener?.("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return Response.json({
+        pr: row,
+        batch: snapshot._allBatches[0],
+        history: [snapshot._allBatches[0]],
+      });
+    },
+  });
+  const first = abortHarness.api.prDetail({ repo: row.repo, num: 999 });
+  const second = abortHarness.api.prDetail(row);
+  await second;
+  resolveFirst(new Response("error", { status: 500 }));
+  await first;
+  expect(
+    collectNodes(
+      abortHarness.elements.get("detail-content"),
+      (n) => typeof n.className === "string" && n.className.includes("detail-warning"),
+    ),
+  ).toHaveLength(0);
+  expect(collectText(abortHarness.elements.get("detail-content"))).toContain(row.title);
+});
+
+test("creation_interrupted releases render Nueva release… CTA, block open retry modals, and handle legacy message fallback", async () => {
+  const now = Date.UTC(2026, 11, 25, 18, 0, 0);
+  const legacyMessage = "Creation interrupted. Inspect branch before retrying.";
+  const interruptedByCode = {
+    repo,
+    version: "manual-20261225180000",
+    state: "blocked",
+    start: now,
+    sha: "a".repeat(40),
+    message: legacyMessage,
+    reason: { code: "creation_interrupted" },
+  };
+  const interruptedLegacyOnly = {
+    repo,
+    version: "manual-20261225180500",
+    state: "blocked",
+    start: now + 5 * 60_000,
+    sha: "b".repeat(40),
+    message: legacyMessage,
+  };
+  const retryableFailed = {
+    repo,
+    version: "manual-20261225175000",
+    state: "failed",
+    start: now - 10 * 60_000,
+    pr: 88,
+    message: "Release CI",
+  };
+
+  const requests: Array<{ url: string; body: URLSearchParams }> = [];
+  let nextFetch: (url: string, init?: any) => Promise<Response> = async (url, init) => {
+    const body = new URLSearchParams(String(init?.body ?? ""));
+    requests.push({ url, body });
+    return Response.json({
+      result: "queued",
+      snapshot: sampleSnapshot({
+        publish: [repo],
+        releases: [
+          {
+            repo,
+            version: "manual-20261225181000",
+            state: "queued",
+            start: now + 10 * 60_000,
+          },
+          interruptedByCode,
+        ],
+      }),
+    });
+  };
+
+  const h = createPanelHarness(
+    sampleSnapshot({
+      publish: [repo],
+      stopped: [],
+      releases: [interruptedByCode],
+    }),
+    {
+      manualTimers: true,
+      fetchImpl: (url: string, init?: any) => nextFetch(url, init),
+    },
+  );
+  const detailDialog = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  const modalDialog = h.document.getElementById("modal");
+  const modalForm = h.api.releaseForm;
+  modalForm.setAttribute("action", "/dashboard/release");
+  modalDialog.contains = (node: any) => node === modalForm;
+  const modalTarget = h.document.getElementById("target");
+  const modalConfirm = h.document.getElementById("confirmRepo");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  modalForm.append(modalTarget, modalConfirm);
+  const modalTitle = h.document.getElementById("create-title");
+  const modalSubmit = h.document.getElementById("submit");
+  const modalWarning = h.document.getElementById("warning");
+  const modalCancel = h.document.getElementById("cancel");
+
+  const walk = (node: any, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) walk(child, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  // 1. Both reason.code and legacy-only creation_interrupted render Nueva release… and updated copy
+  for (const rel of [interruptedByCode, interruptedLegacyOnly]) {
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    expect(detailDialog.open).toBeTrue();
+    const detailText = textOf(detailContent);
+    expect(detailText).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+    expect(detailText).not.toContain("antes de reintentar");
+    expect(
+      walk(detailContent).find(
+        (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+      ),
+    ).toBeUndefined();
+    const newBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+    );
+    expect(newBtn).toBeDefined();
+    expect(newBtn.disabled).toBeFalse();
+
+    // Clicking Nueva release… opens #modal without a retry input and submits without retry
+    newBtn.onclick();
+    expect(detailDialog.open).toBeFalse();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalTitle.textContent).toBe("Crear release manual");
+    expect(modalSubmit.textContent).toBe("Encolar release");
+    expect(modalSubmit.disabled).toBeFalse();
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput).toBeUndefined();
+
+    const countBefore = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(countBefore + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("repo")).toBe(repo);
+    expect(requests[requests.length - 1].body.get("retry")).toBeNull();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 2. Existing publishEnabled and paused guards remain enforced for Nueva release…
+  h.api.getData().publish = [];
+  h.api.getData().stopped = [];
+  h.api.getData().releases = [interruptedByCode];
+  h.api.releaseDetail(interruptedByCode);
+  const disabledPublishBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+  );
+  expect(disabledPublishBtn?.disabled).toBeTrue();
+  expect(disabledPublishBtn?.title).toBe("Releases no habilitadas");
+
+  h.api.getData().publish = [repo];
+  h.api.getData().stopped = [repo];
+  h.api.releaseDetail(interruptedByCode);
+  const pausedBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…",
+  );
+  expect(pausedBtn?.disabled).toBeTrue();
+  expect(pausedBtn?.title).toBe("Proyecto en pausa");
+  expect(textOf(detailContent)).toContain(
+    "El proyecto está en pausa. Reanudalo para crear una nueva release.",
+  );
+
+  // 3. releaseRetryBlockReason blocks interrupted releases (both reason.code and legacy)
+  expect(h.api.releaseRetryBlockReason(interruptedByCode, interruptedByCode)).toContain(
+    "no se puede reintentar",
+  );
+  expect(h.api.releaseRetryBlockReason(interruptedLegacyOnly, interruptedLegacyOnly)).toContain(
+    "no se puede reintentar",
+  );
+  expect(h.api.releaseRetryBlockReason(interruptedByCode, null)).toContain(
+    "no se puede reintentar",
+  );
+  expect(
+    h.api.releaseRetryBlockReason(interruptedByCode, {
+      repo,
+      version: "v2.0.0",
+      state: "done",
+      start: now + 60_000,
+    }),
+  ).toContain("Ya existe una release posterior (v2.0.0 · Desplegada).");
+
+  const retryablePrePr = {
+    repo,
+    version: "manual-20261225174500",
+    state: "blocked",
+    start: now - 15 * 60_000,
+    message: "Existing branch",
+    reason: { code: "existing_branch" },
+  };
+
+  // 4. Open retry modal becomes blocked when poll updates latest to unretryable creation_interrupted (no pr/merge)
+  for (const transitioned of [
+    { ...retryablePrePr, state: "blocked", reason: { code: "creation_interrupted" } },
+    { ...retryablePrePr, state: "blocked", message: legacyMessage, reason: undefined },
+  ]) {
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [retryablePrePr];
+    h.api.releaseDetail(retryablePrePr);
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+    );
+    expect(retryBtn).toBeDefined();
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+
+    // Poll updates latest to unretryable creation_interrupted while modal is open
+    h.api.getData().releases = [transitioned];
+    h.api.display();
+    expect(modalSubmit.disabled).toBeTrue();
+    expect(modalWarning.textContent).toContain("no se puede reintentar");
+    const reqsBeforeBlocked = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeBlocked);
+    modalCancel.onclick();
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 4b. Recoverable creation_interrupted releases (with pr, merge, or projected recoverable flag) keep retry enabled in detail and modal
+  for (const recoverable of [
+    {
+      ...retryableFailed,
+      state: "blocked",
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      message: legacyMessage,
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      ...retryableFailed,
+      state: "blocked",
+      merge: "c".repeat(40),
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Verificar producción…",
+    },
+    {
+      repo,
+      version: "manual-20261225180700",
+      state: "blocked",
+      start: now + 7 * 60_000,
+      recoverable: true,
+      message: legacyMessage,
+      reason: { code: "creation_interrupted" },
+      expectedLabel: "Reintentar release…",
+    },
+    {
+      repo,
+      version: "manual-20261225180800",
+      state: "blocked",
+      start: now + 8 * 60_000,
+      recoverable: true,
+      message: legacyMessage,
+      expectedLabel: "Reintentar release…",
+    },
+  ]) {
+    const { expectedLabel, ...rel } = recoverable;
+    h.api.getData().publish = [repo];
+    h.api.getData().stopped = [];
+    h.api.getData().releases = [rel];
+    h.api.releaseDetail(rel);
+    const recoverableDetailText = textOf(detailContent);
+    expect(recoverableDetailText).toContain("La creación de la release se interrumpió");
+    expect(recoverableDetailText).not.toContain("nueva release");
+    expect(
+      walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Nueva release…"),
+    ).toBeUndefined();
+    const retryBtn = walk(detailContent).find(
+      (n) => n.tagName === "BUTTON" && textOf(n) === expectedLabel,
+    );
+    expect(retryBtn).toBeDefined();
+    expect(retryBtn.disabled).toBeFalse();
+    expect(h.api.releaseRetryBlockReason(rel, rel)).toBe("");
+
+    retryBtn.onclick();
+    expect(modalDialog.open).toBeTrue();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).toContain(rel.version);
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const retryInput = walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry");
+    expect(retryInput?.value).toBe(rel.version);
+
+    // Poll keeps retry enabled when latest still has pr/merge
+    h.api.display();
+    expect(modalSubmit.disabled).toBeFalse();
+    expect(modalWarning.textContent).not.toContain("no se puede reintentar");
+    const reqsBeforeRetry = requests.length;
+    await h.api.submitMutation(modalForm, modalSubmit, "release");
+    expect(requests.length).toBe(reqsBeforeRetry + 1);
+    expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+    expect(requests[requests.length - 1].body.get("retry")).toBe(rel.version);
+    expect(modalDialog.open).toBeFalse();
+  }
+
+  // 5. submitMutation displays payload.error verbatim for HTTP 409 result: "unretryable"
+  const serverError =
+    "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.";
+  h.api.getData().publish = [repo];
+  h.api.getData().stopped = [];
+  h.api.getData().releases = [retryableFailed];
+  h.api.releaseDetail(retryableFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  nextFetch = async (url, init) => {
+    requests.push({ url, body: new URLSearchParams(String(init?.body ?? "")) });
+    return Response.json(
+      {
+        result: "unretryable",
+        error: serverError,
+        snapshot: sampleSnapshot({ publish: [repo], releases: [interruptedByCode] }),
+      },
+      { status: 409 },
+    );
+  };
+  await h.api.submitMutation(modalForm, modalSubmit, "release");
+  expect(modalDialog.open).toBeTrue();
+  expect(textOf(modalForm)).toContain(serverError);
+  modalCancel.onclick();
+});
+
+test("POST /dashboard/release returns 409 unretryable for creation_interrupted (code and legacy) vs 409 stale for genuine conflicts", async () => {
+  const { panel, send, login } = setup();
+  await login();
+
+  const postRetry = async (version: string) => {
+    const snap = await (await send("/data")).json();
+    return send("/release", { csrf: snap.csrf, repo, confirm: repo, retry: version }, origin, {
+      accept: "application/json",
+    });
+  };
+
+  // 1. Modern creation_interrupted record -> 409 unretryable
+  const interruptedVersion = "manual-20261225180000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    interruptedVersion,
+    JSON.stringify({
+      repo,
+      version: interruptedVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 0, 0),
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapCode = await (await send("/data")).json();
+  const projectedCode = snapCode.releases.find((r: any) => r.version === interruptedVersion);
+  expect(projectedCode?.recoverable).toBeUndefined();
+  const resCode = await postRetry(interruptedVersion);
+  expect(resCode.status).toBe(409);
+  const bodyCode = await resCode.json();
+  expect(bodyCode.result).toBe("unretryable");
+  expect(bodyCode.error).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("blocked");
+
+  // 2. Legacy creation_interrupted record (no reason.code, only legacy message) -> 409 unretryable
+  const legacyVersion = "manual-20261225180500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    legacyVersion,
+    JSON.stringify({
+      repo,
+      version: legacyVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 5, 0),
+      message: "Creation interrupted. Inspect branch before retrying.",
+    }),
+  ]);
+  const resLegacy = await postRetry(legacyVersion);
+  expect(resLegacy.status).toBe(409);
+  const bodyLegacy = await resLegacy.json();
+  expect(bodyLegacy.result).toBe("unretryable");
+  expect(bodyLegacy.error).toContain("Inspeccioná la rama en GitHub y creá una nueva release.");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("blocked");
+
+  // 3. Genuine stale conflict (retrying an older version when a newer release exists) -> 409 stale
+  const resStaleVersion = await postRetry(interruptedVersion);
+  expect(resStaleVersion.status).toBe(409);
+  const bodyStaleVersion = await resStaleVersion.json();
+  expect(bodyStaleVersion.result).toBe("stale");
+  expect(bodyStaleVersion.error).toBe(
+    "La release cambió o ya hay otra en curso. Actualizá el panel.",
+  );
+
+  // 4. Genuine stale conflict (target release already done) -> 409 stale
+  const doneVersion = "manual-20261225181000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    doneVersion,
+    JSON.stringify({
+      repo,
+      version: doneVersion,
+      state: "done",
+      start: Date.UTC(2026, 11, 25, 18, 10, 0),
+      message: "Production deployment done",
+    }),
+  ]);
+  const resStaleState = await postRetry(doneVersion);
+  expect(resStaleState.status).toBe(409);
+  const bodyStaleState = await resStaleState.json();
+  expect(bodyStaleState.result).toBe("stale");
+  expect(bodyStaleState.error).toBe(
+    "La release cambió o ya hay otra en curso. Actualizá el panel.",
+  );
+
+  // 5. Recoverable creation_interrupted with an existing PR is allowed to retry (transitions to checking)
+  const recoverableVersion = "manual-20261225181500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    recoverableVersion,
+    JSON.stringify({
+      repo,
+      version: recoverableVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 15, 0),
+      pr: 88,
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const resRecoverable = await postRetry(recoverableVersion);
+  expect(resRecoverable.status).toBe(200);
+  const bodyRecoverable = await resRecoverable.json();
+  expect(bodyRecoverable.result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("checking");
+
+  // 6. Recoverable creation_interrupted with a pending write (no pr/merge) projects recoverable: true and retries to creating
+  panel.worker.q.db.run("UPDATE releases SET data=? WHERE repo=? AND version=?", [
+    JSON.stringify({ ...panel.releases.listRecentPerRepo([repo], 1)[0], state: "done" }),
+    repo,
+    recoverableVersion,
+  ]);
+  const writeVersion = "manual-20261225182000";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    writeVersion,
+    JSON.stringify({
+      repo,
+      version: writeVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 20, 0),
+      write: { op: "ref", at: Date.UTC(2026, 11, 25, 18, 20, 0), sync: false },
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapWrite = await (await send("/data")).json();
+  const projectedWrite = snapWrite.releases.find((r: any) => r.version === writeVersion);
+  expect(projectedWrite?.recoverable).toBeTrue();
+  expect(Object.hasOwn(projectedWrite, "write")).toBeFalse();
+  const resWrite = await postRetry(writeVersion);
+  expect(resWrite.status).toBe(200);
+  expect((await resWrite.json()).result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("creating");
+
+  // 7. Recoverable creation_interrupted with resumeCreation (no pr/merge) projects recoverable: true and retries to creating
+  panel.worker.q.db.run("UPDATE releases SET data=? WHERE repo=? AND version=?", [
+    JSON.stringify({ ...panel.releases.listRecentPerRepo([repo], 1)[0], state: "done" }),
+    repo,
+    writeVersion,
+  ]);
+  const resumeVersion = "manual-20261225182500";
+  panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    resumeVersion,
+    JSON.stringify({
+      repo,
+      version: resumeVersion,
+      state: "blocked",
+      start: Date.UTC(2026, 11, 25, 18, 25, 0),
+      resumeCreation: "pull",
+      message: "Creation interrupted. Inspect branch before retrying.",
+      reason: { code: "creation_interrupted" },
+    }),
+  ]);
+  const snapResume = await (await send("/data")).json();
+  const projectedResume = snapResume.releases.find((r: any) => r.version === resumeVersion);
+  expect(projectedResume?.recoverable).toBeTrue();
+  expect(Object.hasOwn(projectedResume, "resumeCreation")).toBeFalse();
+  const resResume = await postRetry(resumeVersion);
+  expect(resResume.status).toBe(200);
+  expect((await resResume.json()).result).toBe("queued");
+  expect(panel.releases.listRecentPerRepo([repo], 1)[0].state).toBe("creating");
 });
 
 test("leading-zero integers normalize cleanly on /dashboard/worker while bounds and negatives remain rejected", async () => {
@@ -27236,543 +28525,6 @@ test("manual release 409 without snapshot or with zero publishable projects keep
   expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
 });
 
-test("Loops #loop-alerts renders inline Reintentar descarte and Ocultar aviso actions with focus keys, read-only guards, and es-AR notices", async () => {
-  const snapshot = sampleSnapshot({ loopRepos: [repo, "asaichi-coffee"] });
-  const now = Date.now();
-  const requests: { url: string; body?: string }[] = [];
-  let board = {
-    active: 0,
-    limit: 5,
-    revision: 3,
-    automation: {
-      [repo]: { enabled: true, astra: true },
-      "asaichi-coffee": { enabled: true, astra: true },
-    },
-    projects: [
-      {
-        repo,
-        paused: false,
-        ready: true,
-        readOnly: false,
-        at: now,
-        githubAt: now,
-        githubStale: false,
-        goals: [{ id: "g1", title: "Loop Alfa" }],
-        solutions: [],
-        tasks: [],
-        dismissals: [],
-        dismissalErrors: [
-          {
-            insight: "ins-refused",
-            title: "Limpiar caché obsoleta",
-            goals: ["g1"],
-            error: "Stitch rechazó el descarte.",
-            state: "REFUSED",
-            at: now,
-          },
-          {
-            insight: "ins-unknown",
-            title: "Reintentos de descarga",
-            goals: ["g1"],
-            error: "Descarte sin confirmar. Revisá la sugerencia en Stitch.",
-            state: "UNKNOWN",
-            at: now - 1000,
-          },
-        ],
-      },
-      {
-        repo: "asaichi-coffee",
-        paused: false,
-        ready: true,
-        readOnly: true,
-        at: now,
-        githubAt: now,
-        githubStale: false,
-        goals: [{ id: "g2", title: "Loop Beta" }],
-        solutions: [],
-        tasks: [],
-        dismissals: [],
-        dismissalErrors: [
-          {
-            insight: "ins-ro",
-            title: "Alerta en solo lectura",
-            goals: ["g2"],
-            error: "Stitch rechazó el descarte.",
-            state: "REFUSED",
-            at: now - 2000,
-          },
-        ],
-      },
-    ],
-  };
-
-  const h = createPanelHarness(snapshot, {
-    hash: "#loops",
-    manualTimers: true,
-    fetchImpl: async (url, init) => {
-      const body = init?.body ? String(init.body) : undefined;
-      requests.push({ url: String(url), body });
-      if (url === "/dashboard/loops" && init?.method === "POST") {
-        const form = new URLSearchParams(body);
-        const insight = form.get("insight");
-        board = {
-          ...board,
-          projects: board.projects.map((p) =>
-            p.repo === form.get("repo")
-              ? {
-                  ...p,
-                  dismissalErrors: p.dismissalErrors.filter((d) => d.insight !== insight),
-                }
-              : p,
-          ),
-        };
-        return Response.json({
-          result: form.get("action") === "retry_dismissal" ? "retried" : "cleared",
-          csrf: snapshot.csrf,
-          board,
-        });
-      }
-      return url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot);
-    },
-  });
-  await h.api.refresh();
-
-  const nodes = (el: any): any[] => [
-    el,
-    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
-  ];
-  const text = (el: any) =>
-    nodes(el)
-      .flatMap((n) => n.children)
-      .filter((c) => typeof c === "string" || typeof c === "number")
-      .join(" ");
-
-  const alertsEl = h.elements.get("loop-alerts");
-  const retryRefused = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === `loop-dismissal-retry:${repo}:ins-refused`,
-  );
-  const clearUnknown = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === `loop-dismissal-clear:${repo}:ins-unknown`,
-  );
-  const retryReadOnly = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === "loop-dismissal-retry:asaichi-coffee:ins-ro",
-  );
-  const clearReadOnly = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === "loop-dismissal-clear:asaichi-coffee:ins-ro",
-  );
-  const readOnlyLink = nodes(alertsEl).find(
-    (n) =>
-      n.tagName === "A" &&
-      n.href ===
-        "https://stitch.google.com/loop/franprince/asaichi-coffee/loops/g2/insights/ins-ro",
-  );
-
-  expect(retryRefused).toBeTruthy();
-  expect(retryRefused.disabled).toBeFalse();
-  expect(retryRefused.dataset.focusFallback).toContain(`loop-dismissal-clear:${repo}:ins-refused`);
-  expect(clearUnknown).toBeTruthy();
-  expect(clearUnknown.disabled).toBeFalse();
-  expect(retryReadOnly.disabled).toBeTrue();
-  expect(clearReadOnly.disabled).toBeTrue();
-  expect(readOnlyLink).toBeTruthy();
-
-  // Trigger retry_dismissal
-  await retryRefused.onclick();
-  const retryReq = requests.find((r) => r.body?.includes("action=retry_dismissal"));
-  expect(retryReq?.body).toContain("revision=3");
-  expect(retryReq?.body).toContain(`repo=${repo}`);
-  expect(retryReq?.body).toContain("insight=ins-refused");
-  expect(h.elements.get("notice-status").textContent).toContain(`Descarte reencolado para ${repo}`);
-  expect(text(alertsEl)).not.toContain("Limpiar caché obsoleta");
-
-  // Trigger clear_dismissal — both remaining recovery controls must be re-enabled after the first success
-  const retryUnknownAfter = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === `loop-dismissal-retry:${repo}:ins-unknown`,
-  );
-  const clearUnknownAfter = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === `loop-dismissal-clear:${repo}:ins-unknown`,
-  );
-  const retryReadOnlyAfter = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === "loop-dismissal-retry:asaichi-coffee:ins-ro",
-  );
-  const clearReadOnlyAfter = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === "loop-dismissal-clear:asaichi-coffee:ins-ro",
-  );
-  expect(retryUnknownAfter).toBeTruthy();
-  expect(retryUnknownAfter.disabled).toBeFalse();
-  expect(clearUnknownAfter).toBeTruthy();
-  expect(clearUnknownAfter.disabled).toBeFalse();
-  expect(retryReadOnlyAfter.disabled).toBeTrue();
-  expect(clearReadOnlyAfter.disabled).toBeTrue();
-  await clearUnknownAfter.onclick();
-  const clearReq = requests.find((r) => r.body?.includes("action=clear_dismissal"));
-  expect(clearReq?.body).toContain("insight=ins-unknown");
-  expect(h.elements.get("notice-status").textContent).toContain(
-    `Aviso de descarte ocultado para ${repo}.`,
-  );
-  expect(text(alertsEl)).not.toContain("Reintentos de descarga");
-});
-
-test("Loops dismissal recovery re-renders #loop-alerts and filtered view when URL filters are active", async () => {
-  const snapshot = sampleSnapshot({ loopRepos: [repo, "asaichi-coffee"] });
-  const now = Date.now();
-  const requests: { url: string; body?: string }[] = [];
-  let board = {
-    active: 0,
-    limit: 5,
-    revision: 7,
-    automation: {
-      [repo]: { enabled: true, astra: true },
-      "asaichi-coffee": { enabled: true, astra: true },
-    },
-    projects: [
-      {
-        repo,
-        paused: false,
-        ready: true,
-        readOnly: false,
-        at: now,
-        githubAt: now,
-        githubStale: false,
-        goals: [{ id: "g1", title: "Loop Alfa" }],
-        solutions: [],
-        tasks: [],
-        dismissals: [
-          {
-            insight: "ins-refused",
-            title: "Alerta filtrada rechazada",
-            goals: ["g1"],
-            reason: "Duplicada",
-            created: now,
-            state: "REFUSED",
-          },
-          {
-            insight: "ins-unknown",
-            title: "Alerta filtrada sin confirmar",
-            goals: ["g1"],
-            reason: "Timeout",
-            created: now - 1000,
-            state: "UNKNOWN",
-          },
-        ],
-        dismissalErrors: [
-          {
-            insight: "ins-refused",
-            title: "Alerta filtrada rechazada",
-            goals: ["g1"],
-            error: "Stitch rechazó el descarte.",
-            state: "REFUSED",
-            at: now,
-          },
-          {
-            insight: "ins-unknown",
-            title: "Alerta filtrada sin confirmar",
-            goals: ["g1"],
-            error: "Descarte sin confirmar. Revisá la sugerencia en Stitch.",
-            state: "UNKNOWN",
-            at: now - 1000,
-          },
-        ],
-      },
-      {
-        repo: "asaichi-coffee",
-        paused: false,
-        ready: true,
-        readOnly: false,
-        at: now,
-        githubAt: now,
-        githubStale: false,
-        goals: [{ id: "g2", title: "Loop Beta" }],
-        solutions: [],
-        tasks: [],
-        dismissals: [],
-        dismissalErrors: [
-          {
-            insight: "ins-other",
-            title: "Alerta de otro repo",
-            goals: ["g2"],
-            error: "Stitch rechazó el descarte.",
-            state: "REFUSED",
-            at: now - 2000,
-          },
-        ],
-      },
-    ],
-  };
-
-  const initialSearch =
-    "?" +
-    new URLSearchParams({
-      repo,
-      loop: `${repo}/g1`,
-      tab: "history",
-      history: "dismissed",
-      q: "Alerta filtrada",
-    }).toString();
-
-  const h = createPanelHarness(snapshot, {
-    search: initialSearch,
-    hash: "#loops",
-    manualTimers: true,
-    fetchImpl: async (url, init) => {
-      const body = init?.body ? String(init.body) : undefined;
-      requests.push({ url: String(url), body });
-      if (url === "/dashboard/loops" && init?.method === "POST") {
-        const form = new URLSearchParams(body);
-        const action = form.get("action");
-        const insight = form.get("insight");
-        board = {
-          ...board,
-          revision: board.revision + 1,
-          projects: board.projects.map((p) =>
-            p.repo === form.get("repo")
-              ? {
-                  ...p,
-                  dismissalErrors: p.dismissalErrors.filter((d) => d.insight !== insight),
-                  dismissals:
-                    action === "retry_dismissal"
-                      ? p.dismissals.filter((d) => d.insight !== insight)
-                      : p.dismissals.map((d) =>
-                          d.insight === insight ? { ...d, state: "ACKNOWLEDGED" } : d,
-                        ),
-                }
-              : p,
-          ),
-        };
-        return Response.json({
-          result: action === "retry_dismissal" ? "retried" : "cleared",
-          csrf: snapshot.csrf,
-          board,
-        });
-      }
-      return url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot);
-    },
-  });
-  await h.api.refresh();
-
-  const nodes = (el: any): any[] => [
-    el,
-    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
-  ];
-  const text = (el: any) =>
-    nodes(el)
-      .flatMap((n) => n.children)
-      .filter((c) => typeof c === "string" || typeof c === "number")
-      .join(" ");
-  const currentUrl = () => new URL("/dashboard" + h.location.search + h.location.hash, origin);
-
-  const alertsEl = h.elements.get("loop-alerts");
-  const listEl = h.elements.get("loop-list");
-
-  expect(currentUrl().hash).toBe("#loops");
-  expect(currentUrl().searchParams.get("repo")).toBe(repo);
-  expect(currentUrl().searchParams.get("loop")).toBe(`${repo}/g1`);
-  expect(currentUrl().searchParams.get("tab")).toBe("history");
-  expect(currentUrl().searchParams.get("history")).toBe("dismissed");
-  expect(currentUrl().searchParams.get("q")).toBe("Alerta filtrada");
-  expect(text(alertsEl)).toContain("Alerta filtrada rechazada");
-  expect(text(alertsEl)).toContain("Alerta filtrada sin confirmar");
-  expect(text(alertsEl)).not.toContain("Alerta de otro repo");
-
-  const retryRefused = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === `loop-dismissal-retry:${repo}:ins-refused`,
-  );
-  expect(retryRefused).toBeTruthy();
-  expect(retryRefused.disabled).toBeFalse();
-
-  await retryRefused.onclick();
-
-  expect(text(alertsEl)).not.toContain("Alerta filtrada rechazada");
-  expect(text(alertsEl)).toContain("Alerta filtrada sin confirmar");
-  expect(text(listEl)).not.toContain("Alerta filtrada rechazada");
-  expect(text(listEl)).toContain("Alerta filtrada sin confirmar");
-
-  const retryUnknownAfter = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === `loop-dismissal-retry:${repo}:ins-unknown`,
-  );
-  const clearUnknownAfter = nodes(alertsEl).find(
-    (n) => n.dataset?.focusKey === `loop-dismissal-clear:${repo}:ins-unknown`,
-  );
-  expect(retryUnknownAfter).toBeTruthy();
-  expect(retryUnknownAfter.disabled).toBeFalse();
-  expect(clearUnknownAfter).toBeTruthy();
-  expect(clearUnknownAfter.disabled).toBeFalse();
-  expect(currentUrl().hash).toBe("#loops");
-  expect(currentUrl().searchParams.get("repo")).toBe(repo);
-  expect(currentUrl().searchParams.get("loop")).toBe(`${repo}/g1`);
-  expect(currentUrl().searchParams.get("tab")).toBe("history");
-  expect(currentUrl().searchParams.get("history")).toBe("dismissed");
-  expect(currentUrl().searchParams.get("q")).toBe("Alerta filtrada");
-
-  await clearUnknownAfter.onclick();
-
-  expect(text(alertsEl)).not.toContain("Alerta filtrada sin confirmar");
-  expect(nodes(alertsEl).filter((n) => n.className?.includes("loop-alert-dismissal"))).toHaveLength(
-    0,
-  );
-  expect(text(listEl)).toContain("Aviso oculto");
-  expect(currentUrl().hash).toBe("#loops");
-  expect(currentUrl().searchParams.get("repo")).toBe(repo);
-  expect(currentUrl().searchParams.get("loop")).toBe(`${repo}/g1`);
-  expect(currentUrl().searchParams.get("tab")).toBe("history");
-  expect(currentUrl().searchParams.get("history")).toBe("dismissed");
-  expect(currentUrl().searchParams.get("q")).toBe("Alerta filtrada");
-});
-
-test("Loops dismissalDetail renders recovery buttons for REFUSED/UNKNOWN, labels ACKNOWLEDGED rows, and handles stale/network errors", async () => {
-  const snapshot = sampleSnapshot({ loopRepos: [repo] });
-  const now = Date.now();
-  let mode: "ok" | "stale" | "error" = "stale";
-  let board = {
-    active: 0,
-    limit: 5,
-    revision: 5,
-    automation: { [repo]: { enabled: true, astra: true } },
-    projects: [
-      {
-        repo,
-        paused: false,
-        ready: true,
-        readOnly: false,
-        at: now,
-        githubAt: now,
-        githubStale: false,
-        goals: [{ id: "g1", title: "Loop Alfa" }],
-        solutions: [],
-        tasks: [],
-        dismissals: [
-          {
-            insight: "ins-refused",
-            title: "Sugerencia rechazada",
-            goals: ["g1"],
-            reason: "Duplicada",
-            created: now,
-            state: "REFUSED",
-          },
-          {
-            insight: "ins-ack",
-            title: "Sugerencia ocultada",
-            goals: ["g1"],
-            reason: "Revisada",
-            created: now - 5000,
-            state: "ACKNOWLEDGED",
-          },
-        ],
-        dismissalErrors: [],
-      },
-    ],
-  };
-
-  const h = createPanelHarness(snapshot, {
-    hash: "#loops",
-    manualTimers: true,
-    fetchImpl: async (url, init) => {
-      if (url === "/dashboard/loops" && init?.method === "POST") {
-        if (mode === "stale") return new Response("", { status: 409 });
-        if (mode === "error") throw new Error("offline");
-        board = {
-          ...board,
-          projects: [
-            {
-              ...board.projects[0],
-              dismissals: board.projects[0].dismissals.map((d) =>
-                d.insight === "ins-refused" ? { ...d, state: "ACKNOWLEDGED" } : d,
-              ),
-            },
-          ],
-        };
-        return Response.json({ result: "cleared", csrf: snapshot.csrf, board });
-      }
-      return url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot);
-    },
-  });
-  await h.api.refresh();
-
-  const nodes = (el: any): any[] => [
-    el,
-    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
-  ];
-  const text = (el: any) =>
-    nodes(el)
-      .flatMap((n) => n.children)
-      .filter((c) => typeof c === "string" || typeof c === "number")
-      .join(" ");
-
-  // Switch to Historial -> Descartadas
-  const historyTab = nodes(h.elements.get("loop-tabs")).find(
-    (n) => n.tagName === "BUTTON" && text(n).includes("Historial"),
-  );
-  historyTab.onclick();
-  const dismissedToggle = nodes(h.elements.get("loop-history")).find(
-    (n) => n.tagName === "BUTTON" && text(n).includes("Descartadas"),
-  );
-  dismissedToggle.onclick();
-
-  const listText = text(h.elements.get("loop-list"));
-  expect(listText).toContain("Rechazada");
-  expect(listText).toContain("Aviso oculto");
-
-  // Open ACKNOWLEDGED row: no recovery buttons
-  const ackRowBtn = nodes(h.elements.get("loop-list")).find(
-    (n) => n.tagName === "BUTTON" && text(n).includes("Sugerencia ocultada"),
-  );
-  ackRowBtn.onclick();
-  const detailBody = h.elements.get("detail-content");
-  expect(text(detailBody)).toContain("Aviso oculto");
-  expect(
-    nodes(detailBody).find((n) => n.dataset?.focusKey?.startsWith("loop-detail-dismissal-")),
-  ).toBeUndefined();
-
-  // Open REFUSED row: recovery buttons present
-  const refusedRowBtn = nodes(h.elements.get("loop-list")).find(
-    (n) => n.tagName === "BUTTON" && text(n).includes("Sugerencia rechazada"),
-  );
-  refusedRowBtn.onclick();
-  const clearBtn = nodes(detailBody).find(
-    (n) => n.dataset?.focusKey === `loop-detail-dismissal-clear:${repo}:ins-refused`,
-  );
-  const retryBtn = nodes(detailBody).find(
-    (n) => n.dataset?.focusKey === `loop-detail-dismissal-retry:${repo}:ins-refused`,
-  );
-  expect(clearBtn).toBeTruthy();
-  expect(retryBtn).toBeTruthy();
-
-  // 1. Stale 409 shows standard refresh notice and restores both recovery controls
-  await clearBtn.onclick();
-  expect(h.elements.get("notice-alert").textContent).toContain("Cambió el estado del panel");
-  expect(clearBtn.disabled).toBeFalse();
-  expect(retryBtn.disabled).toBeFalse();
-
-  // 2. Network error shows unconfirmed notice and restores both recovery controls
-  mode = "error";
-  await retryBtn.onclick();
-  expect(h.elements.get("notice-alert").textContent).toContain("Sin confirmación");
-  expect(clearBtn.disabled).toBeFalse();
-  expect(retryBtn.disabled).toBeFalse();
-
-  // 3. Success closes modal and updates row to Aviso oculto
-  mode = "ok";
-  let closed = false;
-  h.elements.get("detail").close = () => {
-    closed = true;
-  };
-  await clearBtn.onclick();
-  expect(closed).toBeTrue();
-  expect(h.elements.get("notice-status").textContent).toContain(
-    `Aviso de descarte ocultado para ${repo}.`,
-  );
-  expect(text(h.elements.get("loop-list"))).not.toContain("Rechazada");
-});
-
-test("Help modal copy mentions retrying and hiding failed dismissal alerts", async () => {
-  const { send, login } = setup();
-  await login();
-  const html = await (await send("")).text();
-  expect(html).toContain(
-    "Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos; desde los avisos o el historial de descartes podés reintentar el descarte u ocultar el aviso.",
-  );
-});
-
 test("#help renders search, four topic tabs, plain-language default copy, and collapsed Detalles técnicos disclosures", async () => {
   const { send, login } = setup();
   await login();
@@ -27808,6 +28560,9 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
   expect(helpHtml).not.toContain("EXPECTED_");
   expect(helpHtml).not.toContain("pytest.raises");
   expect(helpHtml).toContain("Reintentar consulta");
+  expect(helpHtml).toContain("Errores de carga y reintentos");
+  expect(helpHtml).toContain("vuelve a aplicar y consultar el cambio que falló");
+  expect(helpHtml).toContain("refresca el alcance visible");
 
   // Technical disclosures are native <details> collapsed by default
   const detailsBlocks = helpHtml.match(/<details\b[^>]*>[\s\S]*?<\/details>/g) ?? [];
@@ -28101,4 +28856,59 @@ test("panel.css stacks full-width .picker above #loop-settings at max-width: 600
     /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s+\.picker\s*\{[^}]*flex-basis:\s*100%;[^}]*max-width:\s*none;[^}]*min-width:\s*0;/s,
   );
   expect(block).not.toContain(":has(#new:not([hidden]))");
+});
+
+test("README list query rollback documents the actual panel list routes (/dashboard/batches and /dashboard/prs)", async () => {
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  expect(readme).not.toContain("/dashboard/list");
+
+  const listRollbackLine = readme
+    .split("\n")
+    .find((line) => line.includes("No se pudo actualizar la lista."));
+  expect(listRollbackLine).toBeDefined();
+
+  const documentedRoutes = [
+    ...new Set((listRollbackLine ?? "").match(/GET\s+\/dashboard\/[a-z-]+/g) ?? []),
+  ].sort();
+
+  const initial = sampleSnapshot();
+  const seenPaths: string[] = [];
+  const h = createPanelHarness(initial, {
+    hash: "#resumen",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      seenPaths.push(u.pathname);
+      if (u.pathname === "/dashboard/batches") {
+        return Response.json(queryBatches(initial._allBatches, initial._allRows, u.searchParams));
+      }
+      if (u.pathname === "/dashboard/prs") {
+        return Response.json(queryPRs(initial._allRows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Trigger a live batches list query on #resumen
+  h.elements.get("search").value = "kanji";
+  h.elements.get("search").oninput?.();
+  await new Promise((r) => setTimeout(r, 250));
+
+  // Trigger a live PRs list query on #resumen (Sin lote) and #prs
+  h.elements.get("loose").click();
+  await new Promise((r) => setTimeout(r, 0));
+  h.location.hash = "#prs";
+  h.api.display();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const requestedRoutes = [
+    ...new Set(
+      seenPaths
+        .filter((p) => p === "/dashboard/batches" || p === "/dashboard/prs")
+        .map((p) => `GET ${p}`),
+    ),
+  ].sort();
+
+  expect(requestedRoutes).toEqual(["GET /dashboard/batches", "GET /dashboard/prs"]);
+  expect(documentedRoutes).toEqual(requestedRoutes);
 });

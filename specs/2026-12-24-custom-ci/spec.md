@@ -55,3 +55,11 @@ the failed test step for at least the reported timeout. Require timeout-only Vit
 errors, current commits, a trusted workflow, active policy and a cool PC. Do not
 retry mixed failures, throttling alone, missing evidence or an unrelated run.
 Keep the 80 °C cutoff. Attempt two must pass all gates independently.
+
+## Per-job timings, December 29
+
+Measure JIT, guest lifetime, cleanup and overlapping throttle and pause windows per runner. Resolve Actions queue and steps on demand by exact runner. Preserve credentials, retry evidence, thermal limits and dispatch outcomes, including failures. Missing metadata stays unknown.
+
+## Dashboard logs
+
+Fran requested visible CI logs on the dashboard. Provide time-ordered supervisor and job events, outcomes, step durations and links to full Actions logs. Restrict the hosted report to signed-in sessions and allow only structured timing fields and known event formats. Show stale or missing data explicitly.

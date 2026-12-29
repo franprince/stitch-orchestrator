@@ -30,9 +30,11 @@ function fixture() {
     merge: true,
     base,
     job: "queued",
+    step: "Run project checks",
     review: false,
     ready: true,
     badCommit: false,
+    stale: new Set<number>(),
     onPull: undefined as ((n: number, pull: any) => void) | undefined,
   };
   let pullReads = 0;
@@ -62,7 +64,10 @@ function fixture() {
       if (path === "git/commits/" + sha(n + 10))
         return {
           sha: sha(n + 10),
-          parents: [{ sha: config.changed ? head : base }, { sha: sha(n) }],
+          parents: [
+            { sha: config.stale.has(n) ? sha(22) : config.changed ? head : base },
+            { sha: sha(n) },
+          ],
           tree: { sha: sha(n + 20) },
         };
       if (path === "git/trees/" + sha(n + 20) + "?recursive=1") {
@@ -158,7 +163,7 @@ function fixture() {
               run.conclusion && !config.refused
                 ? [
                     {
-                      name: "Run project checks",
+                      name: config.step,
                       conclusion: run.conclusion,
                       started_at: "2026-12-01T00:00:00Z",
                       completed_at: "2026-12-01T00:05:00Z",
@@ -239,6 +244,16 @@ test("stale members and failed jobs close only the owned integration, and a real
     expect(!!s.boot().solo(8, sha(8))).toBe(mode === "failure");
     expect(!!s.boot().solo(9, sha(9))).toBeFalse();
   }
+});
+test("a failed dependency installation releases the group without crediting tests", async () => {
+  const s = fixture();
+  await s.tick();
+  await s.tick();
+  s.config.step = "Install media test dependencies";
+  s.config.job = "failure";
+  await s.tick();
+  expect(s.calls.slice(4)).toEqual(["PATCH pulls/20"]);
+  expect(s.boot().solo(8, sha(8))).toBeTrue();
 });
 test("a mismatch in the merge parents, extra files, pauses and missing approval prevent publication", async () => {
   for (const mode of ["changed", "more", "ready", "live"] as const) {
@@ -685,5 +700,116 @@ test("combinedTree rejects deletions, mode/type switches, overlapping paths, ext
       1,
     );
     expect(next.solo(8, sha(8))).toBeTrue();
+  }
+});
+
+test("a worker update keeps the first individual turn for review, not approval, across restarts", async () => {
+  const s = fixture();
+  const now = Date.now();
+  s.config.changed = true;
+  await s.tick(2, now);
+  expect(s.boot(now).solo(8, sha(8))).toBeTrue();
+  await new LoopEffects(s.db).once(repo, "loop-update-branch", "w/pr/8", "update", async () =>
+    sha(8),
+  );
+  s.heads.set(8, sha(38));
+  await s.tick(0, now + 60000);
+  const review = s.boot(now + 120000);
+  expect(review.priority(8, sha(38))).toBeTrue();
+  expect(review.solo(8, sha(38))).toBeFalse();
+  expect(review.solo(9, sha(9))).toBeFalse();
+  review.offer(s.offers[0]);
+  await review.advance(s.heads);
+  const ready = s.boot(now + 180000);
+  expect(ready.solo(8, sha(38))).toBeFalse();
+  ready.offer({ ...s.offers[0], item: { ...s.offers[0].item, head_sha: sha(38) } });
+  await ready.advance(s.heads);
+  expect(s.boot(now + 240000).solo(8, sha(38))).toBeTrue();
+  expect(s.calls).toEqual([]);
+});
+
+test("a missing, uncertain, unrelated or expired update cannot reserve the next turn", async () => {
+  for (const mode of ["missing", "unknown", "other", "expired", "pushed", "closed"]) {
+    const s = fixture();
+    const now = Date.now();
+    s.config.changed = true;
+    await s.tick(2, now);
+    if (mode !== "missing") {
+      await new LoopEffects(s.db).once(repo, "loop-update-branch", "w/pr/8", "update", async () => {
+        if (mode === "unknown") throw Error("lost");
+        return sha(mode === "other" ? 42 : 8);
+      });
+    }
+    s.heads.set(8, sha(38));
+    await s.tick(0, now + 60000);
+    if (mode === "pushed") s.heads.set(8, sha(39));
+    if (mode === "closed") s.heads.delete(8);
+    const end = now + (mode === "expired" ? 16 : 2) * 60000;
+    await s.tick(0, end);
+    expect(s.boot(end).solo(9, sha(9)), mode).toBeTrue();
+    expect(s.calls).toEqual([]);
+  }
+});
+
+test("an unrelated failed combination cannot push an existing individual PR behind the split", async () => {
+  const s = fixture();
+  s.heads.set(10, sha(10));
+  const waiting = s.boot();
+  waiting.individual(10, sha(10));
+  await waiting.advance(s.heads);
+  s.config.changed = true;
+  await s.tick();
+  expect(s.boot().solo(10, sha(10))).toBeTrue();
+  s.heads.delete(10);
+  await s.tick(0);
+  expect(s.boot().solo(8, sha(8))).toBeTrue();
+});
+
+test("an outdated GitHub test merge refreshes only selected stale sources and cannot create an integration", async () => {
+  for (const mode of ["one", "both", "failed", "paused", "wrong-parent", "individual", "invalid"]) {
+    const s = fixture();
+    const updates: number[] = [];
+    for (const o of s.offers) {
+      if (mode !== "one" || o.item.pr === 9) s.config.stale.add(o.item.pr);
+      o.refresh = async (previous) => {
+        expect(previous).toBe(sha(22));
+        updates.push(o.item.pr);
+        if (mode === "paused") s.config.live = false;
+        return mode !== "failed";
+      };
+    }
+    if (mode === "invalid") s.offers[1].check = async () => undefined;
+    if (mode === "wrong-parent")
+      s.offers[1].check = async () => ({
+        mergeable: true,
+        head: { sha: sha(81) },
+        merge_commit_sha: sha(19),
+      });
+    if (mode === "individual") {
+      s.heads.set(11, sha(11));
+      const first = s.boot();
+      first.individual(11, sha(11));
+      await first.advance(s.heads);
+    }
+    await s.tick();
+    expect(updates, mode).toEqual(
+      mode === "one"
+        ? [9]
+        : mode === "both"
+          ? [8, 9]
+          : ["paused", "failed"].includes(mode)
+            ? [8]
+            : [],
+    );
+    expect(s.calls).toEqual([]);
+    if (mode === "individual") expect(s.boot().solo(11, sha(11))).toBeTrue();
+    if (mode === "both") {
+      s.heads.set(8, sha(41));
+      s.heads.set(9, sha(42));
+      await s.tick(0);
+      expect(s.calls).toEqual([]);
+      expect(s.boot().solo(8, sha(8))).toBeFalse();
+      expect(s.boot().solo(8, sha(41))).toBeFalse();
+    }
   }
 });

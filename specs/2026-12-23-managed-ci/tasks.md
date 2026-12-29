@@ -27,3 +27,43 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 ## Pending direct runs
 
 - [x] Reproduce pending workflow with queued job in both components and check that an assigned job cannot extend the pending wait.
+
+## Keep an individual turn after a branch update
+
+- [x] Verify review priority across branch synchronization, restart, rejected updates, expiry and a second push.
+- [x] Check the order of existing individual work after a split and run the repository gates.
+
+## Recover stalled Bookmark Save tasks
+
+- [x] Compare the 23 outstanding PRs with task states, review decisions and actual job failures.
+- [x] Reproduce and correct oversized, unchanged and missing evidence holds.
+- [x] Verify offline checks, restart safety and the operator documentation. Biome and TypeScript passed with 1,373 Bun tests and 100 PC agent tests. Production rollout is tracked separately.
+
+## Inline lint evidence after a reminder
+
+- [x] Verify the eligibility of inline import restrictions against historical patches and reject false positives. Compared the original and current test in a read-only check on Bookmark Save.
+- [x] Exercise fresh review, no replay and fail-closed recovery after a reminder. Updated operator docs and help. Biome, TypeScript, 1,376 Bun tests and 101 PC tests passed locally. Production verification remains separate.
+
+## Keep independent reviews moving during CI
+
+- [x] Verified a saturated review queue, invalid empty replies, eventual authenticated results and fair rotation. A malformed commit never grants approval.
+- [x] Reproduced the active task transition after successful CI, expiry and revision changes. Operator guides and help updated. Biome, TypeScript, 1,385 Bun tests and 101 PC tests passed locally. The deployment is verified separately.
+
+## Per-project runner override
+
+- [x] Tested per-project choices, rejected unsupported modes, pauses, stale writes, manual routing and automatic expiry.
+- [x] Verified Biome, typecheck, 1,389 Bun tests and 105 dispatcher tests. Documented timer installation and rollback. Production verification follows the merged release.
+
+## Rebuild selections with stale test merges
+
+- [x] Reproduced the stale first parent on compatible approved branches. No stale tree can be published, even when just one source is stale.
+- [x] Exercised divergent ancestry, update gating, interruption, missing responses and fresh selection. Checked guides, Biome, TypeScript, 1,391 Bun tests and 105 PC tests locally. Production verification is separate.
+
+## Completed PC review results in the Bookmark Save queue
+
+- [x] Reproduce a saturated queue missing completed Codex decisions, then exercise head mismatches, incomplete and failed claims, two cycles of rotation and no automatic approval from ordering alone.
+- [x] Keep the existing admission and CI checks intact. Update operator and PC documentation and panel help.
+
+- [x] Verify exclusive group progress across polls, queued repairs and resumed selection.
+
+- [x] Replay inherited tasks, restart, and PC offer admission after the last task completes.

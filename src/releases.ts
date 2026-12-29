@@ -19,7 +19,6 @@ import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
 import { formatReleaseReason, type ReleaseReason } from "./reasons";
 import { buildNotes, comparison, type Notes, renderNotes } from "./release-notes";
-
 import { defaultPolicy, nightly, ReleasePolicies } from "./release-policy";
 import {
   applyRefresh,
@@ -36,8 +35,21 @@ import {
   releaseTitle,
   validSha,
 } from "./release-recovery";
+import { RepoTurns } from "./repo-turns";
 
 export { nightly };
+
+const LEGACY_CREATION_INTERRUPTED_MESSAGE = "Creation interrupted. Inspect branch before retrying.";
+
+export function isCreationInterruptedRelease(
+  x: Pick<Release, "reason" | "message"> | null | undefined,
+): boolean {
+  return Boolean(
+    x &&
+      (x.reason?.code === "creation_interrupted" ||
+        x.message === LEGACY_CREATION_INTERRUPTED_MESSAGE),
+  );
+}
 
 class ConcurrentRelease extends Error {}
 type MonitorResult = {
@@ -221,6 +233,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     : { state: "monitoring", runUrl };
 }
 export class Releases {
+  turns = new RepoTurns();
   readonly controls: ReviewControls;
   readonly policies: ReleasePolicies;
   private expected = new WeakMap<Release, string>();
@@ -515,7 +528,7 @@ export class Releases {
               : x.write || x.resumeCreation
                 ? "creating"
                 : "queued";
-        if (next === "queued" && x.reason?.code === "creation_interrupted") return false;
+        if (next === "queued" && isCreationInterruptedRelease(x)) return false;
         this.save(x, next);
         return true;
       })
@@ -1055,13 +1068,19 @@ export class Releases {
     }
     const limit = createLimiter(concurrency);
     await mapWithConcurrency([...byRepo.values()], concurrency, async (items) => {
-      for (const x of items) {
-        try {
-          this.expected.set(x, JSON.stringify(x));
-          await this.step(x, now.getTime(), concurrency, limit);
-        } catch (e) {
-          console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
+      const done = this.turns.claim(items[0].repo, "release");
+      if (!done) return;
+      try {
+        for (const x of items) {
+          try {
+            this.expected.set(x, JSON.stringify(x));
+            await this.step(x, now.getTime(), concurrency, limit);
+          } catch (e) {
+            console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
+          }
         }
+      } finally {
+        done();
       }
     });
   }

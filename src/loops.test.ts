@@ -22,6 +22,7 @@ import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
+import { pcReviewBlocked } from "./repo-turns";
 import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
 
@@ -509,8 +510,11 @@ test("active Stitch tasks above the saved limit drain before the next local subm
   expect(started).toEqual([]);
   source.tasks[4].state = "COMPLETED";
   await loops.tick();
+  expect(started).toEqual([]);
+  for (const t of source.tasks) t.state = "COMPLETED";
+  await loops.tick();
   expect(started).toEqual(["a"]);
-  expect(loops.capacity()).toMatchObject({ active: 5, pending: 1 });
+  expect(loops.capacity()).toMatchObject({ active: 1, pending: 1 });
 });
 
 test("a changed or externally assigned solution and a pause during preflight prevent submission", async () => {
@@ -908,7 +912,7 @@ test("Loops.run() dispatches in a single snapshot pass and enforces live limit c
   // run() uses single-pass snapshot without repeated view(false) calls.
   expect(viewCalls).toBeLessThanOrEqual(1);
   // 2 orders started before the live limit drop to 2 took effect during the 3rd order's check().
-  expect(started).toEqual(["r1-s1", "r1-s2"]);
+  expect(started).toEqual(["r1-s1", "r2-s1"]);
   expect(origView(false).active).toBe(2);
   expect(loops.capacity()).toMatchObject({ active: 2, pending: 3, limit: 2 });
 });
@@ -1218,7 +1222,7 @@ test("Astra chooses only among Revisar alternatives and does not change PR revie
     reason: "Independiente.",
   });
   source.solutions = [solution("a"), solution("b", "a"), solution("c", "a")];
-  source.tasks = [{ ...task("old"), title: "Proposal a" }];
+  source.tasks = [{ ...task("old", "BLOCKED"), title: "Proposal a" }];
   await loops.tick();
   expect(requests).toHaveLength(1);
   const request = JSON.parse(String(requests[0].body));
@@ -1289,6 +1293,7 @@ test("a useful stronger opinion teaches only that workspace, goal, risk and scop
   }) as typeof fetch;
   await s.restart().tick();
   expect(s.started).toEqual(["a"]);
+  s.source.tasks = [task("a", "COMPLETED")];
   s.source.solutions = [{ ...solution("b"), risk: "HIGH" }];
   const next = s.restart();
   await next.tick();
@@ -1297,6 +1302,7 @@ test("a useful stronger opinion teaches only that workspace, goal, risk and scop
     "Según el historial",
   );
   expect(fable).toBe(2);
+  s.source.tasks.push(task("b", "COMPLETED"));
   for (const other of [{ risk: "CRITICAL" }, { size: "LARGE" }, { goals: ["different"] }]) {
     s.source.solutions = [{ ...solution("c" + s.requests.length), risk: "HIGH", ...other }];
     await s.restart().tick();
@@ -1344,7 +1350,7 @@ test("a lost receipt cannot trigger a dismissal or teach a preference after a ch
     s.source.solutions[0].risk = "HIGH";
     await s.loops.tick();
     s.db.run("UPDATE loop_decisions SET result=?", [result]);
-    s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
     await s.restart().tick();
     s.source.tasks = [task("different")];
     await s.restart().tick();
@@ -1363,7 +1369,7 @@ test("Stitch receives one discard reason per insight, including Astra decisions 
   });
   source.solutions = [solution("a"), solution("b", "a"), { ...solution("c"), risk: "HIGH" }];
   source.tasks = ["a", "b"].map((id) => ({
-    ...task("other-" + id),
+    ...task("other-" + id, "COMPLETED"),
     goals: ["other"],
     title: "Proposal " + id,
   }));
@@ -1378,7 +1384,7 @@ test("Stitch receives one discard reason per insight, including Astra decisions 
   expect(discarded).toHaveLength(2);
   const mixed = automaticExample();
   mixed.source.solutions.push(solution("b", "a"));
-  mixed.source.tasks = [source.tasks[0]];
+  mixed.source.tasks = [{ ...source.tasks[0], state: "BLOCKED" }];
   await mixed.loops.tick();
   expect(mixed.started).toEqual(["b"]);
   expect(mixed.discarded).toEqual([]);
@@ -1461,7 +1467,7 @@ test("an unconfirmed dismissal cannot turn into an automatic start after restart
     choice: 0,
     reason: "Trabajo duplicado.",
   });
-  source.tasks = [task("other")];
+  source.tasks = [task("other", "COMPLETED")];
   let sent = 0;
   api.dismiss = async () => {
     sent++;
@@ -1479,7 +1485,7 @@ test("an unconfirmed dismissal cannot turn into an automatic start after restart
 
 test("a rate-limited dismissal rechecks all alternatives before retrying", async () => {
   const { db, loops, source, api, restart } = automaticExample(discardVote);
-  source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   let sends = 0,
     checks = 0;
   api.check = async () => ++checks !== 3;
@@ -1502,7 +1508,7 @@ test("a rate-limited dismissal rechecks all alternatives before retrying", async
 test("a rejected option cannot discard a shared insight from a wider proposal", async () => {
   const { loops, source, discarded } = automaticExample(discardVote);
   source.solutions.push({ ...solution("b"), insights: ["a", "b"], risk: "HIGH" });
-  source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   await loops.tick();
   expect(discarded).toEqual([]);
   expect(loops.view().projects[0].solutions[0].automatic).toContain("comparte");
@@ -1514,7 +1520,7 @@ test("a second doubt waits for a new solution and does not rebill as tasks chang
     choice: 0,
     reason: "Requiere decisión.",
   });
-  source.tasks = [task("other")];
+  source.tasks = [task("other", "COMPLETED")];
   await loops.tick();
   source.tasks[0].state = "BLOCKED";
   await loops.tick();
@@ -1528,14 +1534,14 @@ test("a second doubt waits for a new solution and does not rebill as tasks chang
   expect(started).toEqual([]);
 });
 
-test("nine same-goal suggestions fill five slots through model decisions without starting a duplicate title", async () => {
+test("nine same-goal suggestions only occupy one repository slot", async () => {
   const { loops, source, requests, started } = automaticExample();
   source.solutions = Array.from({ length: 9 }, (_, index) => solution(String(index)));
   source.solutions[1].title = "  proposal  0   ";
   for (let i = 0; i < 7; i++) await loops.tick();
-  expect(started).toEqual(["0", "2", "3", "4", "5"]);
-  expect(requests).toHaveLength(6);
-  expect(loops.capacity()).toMatchObject({ active: 5, pending: 0 });
+  expect(started).toEqual(["0"]);
+  expect(requests).toHaveLength(1);
+  expect(loops.capacity()).toMatchObject({ active: 1, pending: 0 });
 });
 
 test("a manual alternative picked during automatic preflight wins the reservation", async () => {
@@ -1584,7 +1590,7 @@ test("the orchestrator automates alongside configured batch projects", async () 
 test("a review pause disables new starts, paid decisions and discards together", async () => {
   const { loops, source, started, requests, discarded, config } = automaticExample();
   source.solutions.push(solution("b"), { ...solution("c"), risk: "HIGH" });
-  source.tasks = [{ ...task("other"), goals: ["other"], title: "Proposal b" }];
+  source.tasks = [{ ...task("other", "BLOCKED"), goals: ["other"], title: "Proposal b" }];
   config.ready = () => false;
   await loops.tick();
   expect(loops.view().projects[0].solutions.map((s) => s.advice.verdict)).toEqual([
@@ -1600,7 +1606,7 @@ test("a review pause disables new starts, paid decisions and discards together",
 test("a GitHub sync that fails during preflight prevents both automatic starts and dismissals", async () => {
   for (const rejecting of [true, false]) {
     const { loops, db, api, source, started, discarded } = automaticExample();
-    if (rejecting) source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    if (rejecting) source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
     api.check = async () => {
       new Metrics(db).recordSync(repo, "error");
       return true;
@@ -1784,7 +1790,7 @@ test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board
     ];
     s.source.solutions = [failing, healthy];
     s.source.tasks = [
-      { ...task("dup", "ACTIVE"), title: "Proposal a", goals: ["goal"] },
+      { ...task("dup", "COMPLETED"), title: "Proposal a", goals: ["goal"] },
       { ...task("done", "COMPLETED"), pr: 42, title: "Completed work", goals: ["goal3"] },
     ];
     s.api.dismiss = async () => {
@@ -1828,7 +1834,7 @@ test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board
 test("successful dismissal removes suggestion only after SENT and exposes title, goals, reason, and state in Loops.view()", async () => {
   const s = automaticExample(discardVote);
   s.source.solutions = [{ ...solution("a"), problem: "Redundant card fix", goals: ["goal"] }];
-  s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   let presentDuringDismiss = false;
   s.api.dismiss = async (_repo, board, insight) => {
     presentDuringDismiss = board.solutions.some((item) => item.insights.includes(insight));
@@ -2280,6 +2286,20 @@ test("Loops.capacity() uses idx_loop_orders_state_repo_workspace and matches sna
         pending: 1,
       },
     },
+  });
+  const jobs = loops.activeTasks();
+  expect(jobs).toHaveLength(cap.active);
+  expect(jobs.map((j) => j.state).sort()).toEqual(["ACCEPTED", "ACTIVE", "BLOCKED", "UNKNOWN"]);
+  expect(jobs.find((j) => j.repo === "spoty-stats")?.stale).toBeTrue();
+  expect(jobs.find((j) => j.state === "ACCEPTED")?.title).toBe("Proposal unmatched-accepted");
+  insertOrder("asaichi-coffee", "w2", "unseen", "ACCEPTED");
+  insertOrder(repo, "other-workspace", "foreign", "UNKNOWN");
+  const after = loops.activeTasks();
+  expect(after).toHaveLength(cap.active + 1);
+  expect(after.find((j) => j.repo === "asaichi-coffee")).toMatchObject({
+    title: "Proposal unseen",
+    paused: true,
+    stale: true,
   });
   expect(cap.active).toBe(4); // active-board + unmatched-accepted + unknown-order + err-active
   expect(cap.pending).toBe(4); // pending-board + pending-order-1 + pending-order-2 + err-pending
@@ -5059,7 +5079,7 @@ test("Loops.dismiss runs api.dismiss concurrently with bounded concurrency and s
       },
     ];
     s.source.etags = new Map(insightIds.map((id) => [id, `etag-${id}`]));
-    s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
 
     let inFlight = 0;
     let maxInFlight = 0;
@@ -5123,7 +5143,7 @@ test("Loops.dismiss runs api.dismiss concurrently with bounded concurrency and s
     },
   ];
   sRefused.source.etags = new Map(insightIds.map((id) => [id, `etag-${id}`]));
-  sRefused.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  sRefused.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   const refusedAttempted: string[] = [];
   sRefused.api.dismiss = async (_repo, _board, insight) => {
     refusedAttempted.push(insight);
@@ -5448,7 +5468,7 @@ test("retry_dismissal resets REFUSED and UNKNOWN dismissals to RETRY, clears dis
   ] as const) {
     const s = automaticExample(discardVote);
     s.source.solutions = [{ ...solution("a"), problem: "Redundant " + tc.name, goals: ["goal"] }];
-    s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
     s.api.dismiss = async () => {
       throw tc.error;
     };
@@ -5501,7 +5521,7 @@ test("retry_dismissal resets REFUSED and UNKNOWN dismissals to RETRY, clears dis
 test("clear_dismissal marks REFUSED and UNKNOWN dismissals ACKNOWLEDGED, removes alert, preserves history, and keeps LoopDecisions.plan from auto-retrying", async () => {
   const s = automaticExample(discardVote);
   s.source.solutions = [{ ...solution("a"), problem: "Permanently refused", goals: ["goal"] }];
-  s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   s.api.dismiss = async () => {
     throw new Refused("Stitch 400", 400);
   };
@@ -5547,7 +5567,7 @@ test("clear_dismissal marks REFUSED and UNKNOWN dismissals ACKNOWLEDGED, removes
 test("retry_dismissal and clear_dismissal enforce optimistic revision, confirm token, read-only guard, and state checks", async () => {
   const s = automaticExample(discardVote);
   s.source.solutions = [{ ...solution("a"), problem: "Refused insight", goals: ["goal"] }];
-  s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   s.api.dismiss = async () => {
     throw new Refused("Stitch 400", 400);
   };
@@ -5634,4 +5654,20 @@ test("retry_dismissal and clear_dismissal enforce optimistic revision, confirm t
       }),
     ).result,
   ).toBe("stale");
+});
+
+test("PC offers wait across restarts for every inherited Stitch task in their repo", async () => {
+  const { loops, db, source, restart } = example();
+  source.tasks = [task("a"), task("b")];
+  await loops[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeTrue();
+  expect(pcReviewBlocked(db, "other", 172)).toBeFalse();
+  const next = restart();
+  expect(next.occupied(repo)).toBeTrue();
+  source.tasks[0].state = "COMPLETED";
+  await next[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeTrue();
+  source.tasks[1].state = "COMPLETED";
+  await next[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeFalse();
 });

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { maxAutoMergeLines } from "./batch-limits";
 import type { BookmarkGroup } from "./bookmark-group";
+import { projectFailure, recoveryKind, soleBookmarkTask } from "./bookmark-recovery";
 import { inspectSource, writablePR } from "./candidate";
 import { dependencyCI } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
@@ -18,7 +19,7 @@ import type { Row } from "./metrics";
 import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
-import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
+import { fromGitHub, oid, rejectedCheckFiles } from "./review-patch";
 
 export type ReviewConfig = {
   env?: Record<string, string | undefined>;
@@ -156,7 +157,12 @@ export class LoopReview {
       priorRegression?: Regression;
       group?: BookmarkGroup;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
-      admissionOnly?: { base?: string; checkSiblingRepair?: boolean };
+      admissionOnly?: {
+        base?: string;
+        checkSiblingRepair?: boolean;
+        queuedRecovery?: boolean;
+        splitRepair?: boolean;
+      };
       signal?: AbortSignal;
     },
   ): Promise<ReviewResult> {
@@ -245,11 +251,46 @@ export class LoopReview {
               : "Pedido de finalización sin confirmar.",
         ),
       };
+    const splitWait = "Se espera otro commit en la rama original tras el reintento del lote.";
+    if (
+      admissionOnly?.splitRepair &&
+      (!routine || inactive || t.remoteArchived || requested?.state === "retry")
+    )
+      return hold(splitWait);
     const requirement =
       requested &&
       this.db
-        .query("SELECT 1 FROM loop_regressions WHERE subject=? AND sha=?")
+        .query<{ data: string }, [string, string]>(
+          "SELECT data FROM loop_regressions WHERE subject=? AND sha=?",
+        )
         .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), sha);
+    // Old reminders could miss an inline lint rule. Never reinterpret a
+    // finding on this commit as a reminder for an earlier diagnosis.
+    const reminder =
+      requirement &&
+      group &&
+      priorRegression &&
+      !priorRegression.inlineEvidence &&
+      priorRegression.head !== sha &&
+      oid.test(priorRegression.head) &&
+      priorRegression.path &&
+      requirement.data === JSON.stringify({ ...priorRegression, reminded: true }) &&
+      !resume &&
+      !priorBlock &&
+      !admissionOnly &&
+      !recovery &&
+      !row.rejected &&
+      row.scope?.status === "ok" &&
+      soleBookmarkTask(board, t) &&
+      this.effects.receipt(repo, recoveryKind, subject, requestKey);
+    const recheck =
+      !!reminder &&
+      reminder.state === "sent" &&
+      t.updated > reminder.created &&
+      !!requested &&
+      reminder.created >= requested.created &&
+      t.state === "COMPLETED" &&
+      !!t.outcome?.trim();
     // Stitch can finish a blocked task on the same head after reporting
     // a billing refusal. Revisit an approval, never a repair or lost send.
     const revisit =
@@ -260,12 +301,13 @@ export class LoopReview {
       !this.config.batches.includes(repo) &&
       (t.state === "COMPLETED" || billing) &&
       t.updated > requested.created &&
-      !requirement &&
+      (!requirement || recheck) &&
       this.approvedBeforeRequest(repo, num, sha, requested.created);
     // A response alone cannot clear a finding. Give the original task
     // one chance to publish the requested change after the push window.
     const clarify =
       !inactive &&
+      !revisit &&
       routine &&
       !admissionOnly &&
       !resume &&
@@ -387,6 +429,17 @@ export class LoopReview {
     // snapshot for the base used by the diff, routine, CI or final check.
     let addedWorkflow: string | undefined;
     let changedWorkflow: string | undefined;
+    const earlierBase = (ancestry: Awaited<ReturnType<API>>, parent: string) => {
+      return (
+        ancestry?.base_commit?.sha === parent &&
+        ancestry.merge_base_commit?.sha === parent &&
+        ancestry.status === "ahead" &&
+        ancestry.behind_by === 0 &&
+        Number.isSafeInteger(ancestry.ahead_by) &&
+        ancestry.ahead_by >= 1 &&
+        current()
+      );
+    };
     const verifyBase = async () => {
       const ancestry = await api("compare/" + target + "..." + base + "?per_page=1");
       const additions = Array.isArray(ancestry?.files)
@@ -400,15 +453,7 @@ export class LoopReview {
         oid.test(additions[0].sha)
       )
         changedWorkflow = additions[0].sha;
-      return (
-        ancestry?.base_commit?.sha === target &&
-        ancestry.merge_base_commit?.sha === target &&
-        ancestry.status === "ahead" &&
-        ancestry.behind_by === 0 &&
-        Number.isSafeInteger(ancestry.ahead_by) &&
-        ancestry.ahead_by >= 1 &&
-        current()
-      );
+      return earlierBase(ancestry, target);
     };
     if (
       feedback.summary?.state === "RUNNING" ||
@@ -465,12 +510,14 @@ export class LoopReview {
     const { evidence, sha256 } = prepareReview(proposal);
     if (admissionOnly?.base !== undefined && base !== admissionOnly.base)
       return hold("Cambió la base del reintento de CI.");
-    const { context: regression, defect } = await regressionReview(
-      proposal.files,
-      sha,
-      priorRegression,
-      (rejected) => rejectedPythonFiles(api, base, rejected),
+    const {
+      context: regression,
+      defect,
+      newRestriction,
+    } = await regressionReview(proposal.files, sha, priorRegression, (rejected, kind) =>
+      rejectedCheckFiles(api, base, rejected, kind),
     );
+    if (recheck && !newRestriction) return hold("Falta un control nuevo para el defecto original.");
     const finding =
       feedback.verdict === "block" ||
       row.codexReview === "FINDINGS" ||
@@ -504,13 +551,29 @@ export class LoopReview {
       // never receives that prose. Retain the task identity, requirements,
       // findings and both revisions, including the full concurrent diff.
       const stable = { ...assessment, task: { ...task, summary: undefined } };
+      const reviewEvidence = fingerprint(board.workspace, JSON.stringify(stable), t.assessment);
+      if (admissionOnly?.splitRepair) {
+        // A sibling consumed the only integration retry. Reuse the exact
+        // review or seek one fresh verdict, never chase a moving base.
+        if (blocked || repairOnly) return hold(splitWait);
+        const target = fingerprint(base, reviewEvidence);
+        const pinned = await this.effects.once(
+          repo,
+          "split-repair",
+          repo + "/" + num,
+          sha,
+          async () => target,
+        );
+        if (pinned.state !== "sent" || pinned.result !== target || !current())
+          return hold(splitWait);
+      }
       const result = await routineReview(this.effects, api, env, this.config.request ?? fetch, {
         repo,
         item,
         base,
         purpose: "review",
         claimRefresh: () => claimRefresh(base, item, !!admissionOnly || !!recovery || !!blocked),
-        evidence: fingerprint(board.workspace, JSON.stringify(stable), t.assessment),
+        evidence: reviewEvidence,
         legacyEvidence:
           task.summary === undefined
             ? undefined
@@ -600,6 +663,26 @@ export class LoopReview {
         ...hold("Se necesita una corrección antes del reintento. " + vote.reason),
         repairBase: base,
       };
+    // The worker owns replacement. A verified finding must reach the
+    // original task before a changed head can earn fresh admission.
+    if (
+      admissionOnly?.queuedRecovery &&
+      vote.verdict === "repair" &&
+      !inactive &&
+      !blocked &&
+      !repairOnly &&
+      !row.rejected &&
+      !feedback.requested &&
+      !t.remoteArchived &&
+      !row.conflict &&
+      row.scope?.status === "ok" &&
+      vote.path &&
+      item.paths.includes(vote.path) &&
+      !sensitivePatch(vote.path)
+    )
+      return repair(vote.reason, await defect(vote.reason, vote.path), { path: vote.path });
+    // The old head can receive a fix request, never a new approval or scope proof.
+    if (admissionOnly?.splitRepair) return hold(splitWait);
     if (admissionOnly && disapproved)
       return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
@@ -622,6 +705,26 @@ export class LoopReview {
     // An approval alone cannot clear a defect. Apply this before saving
     // reusable routine proofs, handing off to batches or merging directly.
     if (priorRegression && !regression?.checks.length && !repairOnly && !row.conflict) {
+      // A base sync can change the head without adding a single test. A
+      // verified new revision can receive one request under its own fix key.
+      if (
+        priorRegression.reminded &&
+        group &&
+        !admissionOnly &&
+        !revisit &&
+        !requested &&
+        !row.rejected &&
+        !feedback.requested &&
+        soleBookmarkTask(board, t)
+      )
+        return repair(
+          vote.verdict === "repair"
+            ? vote.reason
+            : "El commit nuevo sigue sin una aserción de regresión nueva o reforzada frente al defecto original. Sincronizá develop sin modificar sus controles y cubrí un caso concreto del comportamiento original. " +
+                priorRegression.reason,
+          priorRegression,
+          { path: vote.verdict === "repair" ? vote.path : priorRegression.path },
+        );
       if (priorRegression.reminded)
         return hold("Falta un control de regresión nuevo o reforzado para el defecto original.");
       return repair(
@@ -681,6 +784,62 @@ export class LoopReview {
         pull.base.repo.full_name !== fullName(repo))
     )
       return hold("Falta verificar el proyecto privado.");
+    const synchronize = async (): Promise<ReviewResult | "updated" | undefined> => {
+      // A labeled retry on a stale PR can still target the old merge ref.
+      // Only synchronize approved managed PRs with an unstarted check or
+      // a verified workflow addition. The new head needs fresh review and CI.
+      if (
+        target !== base &&
+        routine &&
+        !Object.hasOwn(builtins, repo) &&
+        item.branch!.startsWith("stitch/")
+      ) {
+        const old = { repo, pr: num, head: sha, branch: item.branch!, base: target };
+        const privatePR = pull.head.repo?.private === true && pull.base.repo?.private === true;
+        let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
+        let adopt = false;
+        if (privatePR && changedWorkflow && repo === "bookmark-save") {
+          adopt = await canUpgradeCI(api, old, base, changedWorkflow);
+          if (!adopt) return hold("Falta verificar el cambio del workflow de CI.");
+        } else if (privatePR && !previous) {
+          if (addedWorkflow) {
+            adopt = await canAdoptCI(api, old, base, addedWorkflow);
+            if (!adopt) return hold("Falta verificar la incorporación del workflow de CI.");
+          } else {
+            // A repair may have run on the old base. Never dispatch that pair.
+            const prior = await dependencyCI(api, old);
+            if (prior.state === "waiting") previous = prior.pc;
+          }
+        }
+        if (adopt || (previous && !previous.custom)) {
+          if (!adopt && !(await trustedCI(api, base, sha)))
+            return hold("Falta verificar el workflow de CI.");
+          const latest = await check();
+          if (
+            latest?.mergeable !== true ||
+            latest.requested_reviewers?.length !== 0 ||
+            latest.requested_teams?.length !== 0 ||
+            latest.base.repo?.full_name !== fullName(repo) ||
+            latest.base.repo.private !== true ||
+            latest.head.repo?.private !== true ||
+            !current()
+          )
+            return stale();
+          const refresh = await this.effects.once(
+            repo,
+            "loop-update-branch",
+            key,
+            revision,
+            async () => {
+              await api(path + "/update-branch", "PUT", { expected_head_sha: sha });
+              return sha;
+            },
+          );
+          if (refresh.state === "sent") return "updated";
+          return hold("Actualización de la rama sin confirmar.");
+        }
+      }
+    };
     if (group && !group.solo(num, sha)) {
       if (billing || revisit) {
         group.individual(num, sha);
@@ -710,67 +869,30 @@ export class LoopReview {
           return p;
       };
       if (!(await sourceCheck())) return stale();
-      group.offer({ item, base, check: sourceCheck });
+      group.offer({
+        item,
+        base,
+        check: sourceCheck,
+        refresh: async (previous) => {
+          // The PR metadata and GitHub's test merge may name different
+          // ancestors. Only the live approved develop can be the new base.
+          if (!oid.test(previous) || previous === base || target === base || !current())
+            return false;
+          if (
+            previous !== target &&
+            !earlierBase(await api("compare/" + previous + "..." + base + "?per_page=1"), previous)
+          )
+            return false;
+          return (await synchronize()) === "updated";
+        },
+      });
       return hold("Aprobado para integrar en lote. Esperando selección y CI.");
     }
     const fallback = loopFallback(this.db, repo, num, item.branch!, sha, base);
-    // A labeled retry on a stale PR can still target the old merge ref.
-    // Only synchronize approved managed PRs with an unstarted check or
-    // a verified workflow addition. The new head needs fresh review and CI.
-    if (
-      target !== base &&
-      routine &&
-      !Object.hasOwn(builtins, repo) &&
-      item.branch!.startsWith("stitch/")
-    ) {
-      const old = { repo, pr: num, head: sha, branch: item.branch!, base: target };
-      const privatePR = pull.head.repo?.private === true && pull.base.repo?.private === true;
-      let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
-      let adopt = false;
-      if (privatePR && changedWorkflow && repo === "bookmark-save") {
-        adopt = await canUpgradeCI(api, old, base, changedWorkflow);
-        if (!adopt) return hold("Falta verificar el cambio del workflow de CI.");
-      } else if (privatePR && !previous) {
-        if (addedWorkflow) {
-          adopt = await canAdoptCI(api, old, base, addedWorkflow);
-          if (!adopt) return hold("Falta verificar la incorporación del workflow de CI.");
-        } else {
-          // A repair may have run on the old base. Never dispatch that pair.
-          const prior = await dependencyCI(api, old);
-          if (prior.state === "waiting") previous = prior.pc;
-        }
-      }
-      if (adopt || (previous && !previous.custom)) {
-        if (!adopt && !(await trustedCI(api, base, sha)))
-          return hold("Falta verificar el workflow de CI.");
-        const latest = await check();
-        if (
-          latest?.mergeable !== true ||
-          latest.requested_reviewers?.length !== 0 ||
-          latest.requested_teams?.length !== 0 ||
-          latest.base.repo?.full_name !== fullName(repo) ||
-          latest.base.repo.private !== true ||
-          latest.head.repo?.private !== true ||
-          !current()
-        )
-          return stale();
-        const refresh = await this.effects.once(
-          repo,
-          "loop-update-branch",
-          key,
-          revision,
-          async () => {
-            await api(path + "/update-branch", "PUT", { expected_head_sha: sha });
-            return sha;
-          },
-        );
-        return hold(
-          refresh.state === "sent"
-            ? "Actualizando la rama con develop. Se requiere nueva revisión y CI."
-            : "Actualización de la rama sin confirmar.",
-        );
-      }
-    }
+    const update = await synchronize();
+    if (update === "updated")
+      return hold("Actualizando la rama con develop. Se requiere nueva revisión y CI.");
+    if (update) return update;
     if (billing && (target !== base || !(await trustedCI(api, base, sha))))
       return hold("Falta verificar el workflow de CI.");
     // A completion message alone cannot replace fresh proof of the PC job.
@@ -789,9 +911,12 @@ export class LoopReview {
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
     if (revisit && (ci !== "passed" || !fallback.previous || fallback.previous.custom))
       return hold("Esperando confirmación del respaldo de CI.");
+    if (ci === "installation")
+      return repair(
+        "Falló la instalación de dependencias multimedia antes de ejecutar las pruebas. Verificá la tarea con develop actualizado. No cambies el workflow, la infraestructura ni las protecciones.",
+      );
     if (ci === "failed") {
-      const note =
-        "Corregí el fallo de las pruebas de CI de este commit. Conservá las pruebas y los controles existentes.";
+      const note = projectFailure;
       const requirement = await defect(note);
       return repair(note, requirement);
     }
