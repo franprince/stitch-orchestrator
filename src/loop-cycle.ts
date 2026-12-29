@@ -27,6 +27,7 @@ import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { selectionReady, usesReviewRoutine } from "./loop-routine";
 import { classify, type Row } from "./metrics";
+import { integration } from "./project-registry";
 import { runningRoutine } from "./repo-turns";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
@@ -283,7 +284,11 @@ export class LoopCycle {
     );
     const selected = working ?? relevant.find((t) => owner !== undefined && t.pr === owner);
     const subscription = usesReviewRoutine(repo, this.config.env ?? {});
-    const grouped = repo === "bookmark-save" && subscription && !this.config.batches.includes(repo);
+    const mode = integration(this.db, repo);
+    const grouped =
+      (mode ? mode === "group" : repo === "bookmark-save") &&
+      subscription &&
+      !this.config.batches.includes(repo);
     const prior = new Map(this.effects.recentReviews(repo, grouped).map((job) => [job.pr, job]));
     const pending = new Map<string, string>();
     if (subscription)
@@ -319,6 +324,10 @@ export class LoopCycle {
           board.workspace,
           this.config.batchSize?.() ?? 1,
           () => current() && !board.readOnly && !signal?.aborted,
+          undefined,
+          undefined,
+          Date.now(),
+          repo,
         )
       : undefined;
     // A group owns its integration PR and every original. Its PC request
@@ -398,7 +407,7 @@ export class LoopCycle {
           ready.get(row.num) === row.sha
         )
           continue;
-        const plan = bookmarkRecovery(this.db, this.effects, board, t, row);
+        const plan = bookmarkRecovery(this.db, this.effects, board, t, row, Date.now(), repo);
         if (plan) return { t, plan };
       }
     })();
@@ -437,6 +446,7 @@ export class LoopCycle {
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;
     let reviewed = 0;
+    let offered = false;
     // Renew at most one approval per repository turn.
     const refreshAvailable = !history.some((b) => {
       if (b.repo !== repo || b.timeoutRetry) return false;
@@ -695,7 +705,8 @@ export class LoopCycle {
     for (const t of relevant) {
       if (!current()) return;
       if (group?.renewedIndividual) break;
-      if (reviewed && group && this.owner(repo) !== undefined && !group.integrating) break;
+      if (reviewed && (group || mode) && this.owner(repo) !== undefined && !group?.integrating)
+        break;
       // Starting a repair gives the turn to Stitch and discards this
       // cycle's offers. Finish picking a compatible set first. Only
       // recheck more approved heads that could join it.
@@ -750,13 +761,14 @@ export class LoopCycle {
         continue;
       }
       if (
+        !mode &&
         checked++ >=
-        3 +
-          (group
-            ? Math.max(4, this.config.batchSize?.() ?? 1)
-            : subscription
-              ? reviewSlots.project
-              : 0)
+          3 +
+            (group
+              ? Math.max(4, this.config.batchSize?.() ?? 1)
+              : subscription
+                ? reviewSlots.project
+                : 0)
       ) {
         waiting(t, "En cola de verificación.");
         continue;
@@ -890,7 +902,9 @@ export class LoopCycle {
         }
         const remote = subscription && row?.state === "OPEN";
         if (
-          reviewed >= (group ? Math.max(4, this.config.batchSize?.() ?? 1) : 1) ||
+          (mode && offered && !group) ||
+          ((!mode || !subscription || group) &&
+            reviewed >= (group ? Math.max(4, this.config.batchSize?.() ?? 1) : 1)) ||
           !ctx.claimReview(remote)
         ) {
           // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
@@ -968,6 +982,7 @@ export class LoopCycle {
           return;
         }
 
+        if (result.pending || result.queued || result.action !== "hold") offered = true;
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
         pending.delete(t.id);

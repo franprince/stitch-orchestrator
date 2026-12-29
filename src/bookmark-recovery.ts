@@ -14,7 +14,6 @@ import type { Row } from "./metrics";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
-const repo = "bookmark-save";
 export const recoveryKind = "bookmark-evidence";
 type Recovery = { kind: "size" | "wait" | "regression"; reason?: string; revision: string };
 export const projectFailure =
@@ -46,6 +45,7 @@ export function bookmarkRecovery(
   t: LoopTask,
   row: Row,
   now = Date.now(),
+  repo = "bookmark-save",
 ): Recovery | undefined {
   if (
     board.readOnly ||
@@ -144,7 +144,7 @@ export async function recoveryMessage(
   verified: () => Promise<boolean>,
   current: () => boolean,
 ) {
-  const { num: pr, sha: head } = row;
+  const { repo, num: pr, sha: head } = row;
   const path = "pulls/" + pr;
   if (!current() || plan.revision !== fingerprint(pr, head)) return;
   const p = await api(path);

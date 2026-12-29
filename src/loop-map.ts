@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { BaseBatchSummary, ClassifiedRow } from "./dashboard-query";
 import { ownRepo } from "./loop-api";
 import { fingerprint } from "./loop-effects";
+import { integration } from "./project-registry";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 import { hasTable } from "./schema";
@@ -164,6 +165,7 @@ function snapshot(
 // alone cannot identify an integration, even when it looks like Stitch's.
 function groups(
   db: Database,
+  repo: string,
   rows: Map<number, ClassifiedRow>,
   receipts: Receipt[],
   checks: Map<number, Check>,
@@ -222,11 +224,17 @@ function groups(
     );
   };
   if (hasTable(db, "bookmark_groups")) {
+    const bound = hasTable(db, "project_registry")
+      ? db
+          .query<{ workspace: string }, [string]>("SELECT workspace FROM loop_imports WHERE repo=?")
+          .get(repo)?.workspace
+      : undefined;
     for (const { workspace, data } of db
       .query<{ workspace: string; data: string }, []>(
         "SELECT workspace,data FROM bookmark_groups WHERE json_valid(data)",
       )
       .all()) {
+      if (bound && workspace !== bound) continue;
       const active = JSON.parse(data)?.active;
       if (active) add(workspace, active);
     }
@@ -299,7 +307,8 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
       .all(repo);
     const votes = reviews(db, repo, project);
     const ci = checks(db, repo);
-    if (repo === "bookmark-save") batches.push(...groups(db, project, receipts, ci));
+    if ((integration(db, repo) ?? (repo === "bookmark-save" ? "group" : "individual")) === "group")
+      batches.push(...groups(db, repo, project, receipts, ci));
     const merges = new Map<number, Receipt>();
     for (const receipt of receipts) {
       const num = receipt.subject.match(/^.+\/pr\/(\d+)$/)?.[1];

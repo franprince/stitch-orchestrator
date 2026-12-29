@@ -67,3 +67,7 @@ Drive the live list and worker activity attribution from the same project invent
 
 For 25–26, use the complete dashboard inventory before pagination. Match native turn IDs, actual Loop integrations and running reviews to their latest rows. Select one batch per project, then limit the default map to four. Reuse the dashboard query for the snapshot, project selection and bulk actions. Add **Actuales** and **Historial** in the existing mode switch. Offset map navigation by the live panel height. Keep the previous list for older workers and for explicit history queries. Test a crowded Loop history, priority, pauses, empty results, filters, navigation and refresh.
 For 27, remove project queue rows and queued reservations from the current map. Keep the aggregate wait explanation and separate history. Verify zero through four distinct working projects, including eight pending PRs with four free slots.
+
+## Shared project turns
+
+Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.

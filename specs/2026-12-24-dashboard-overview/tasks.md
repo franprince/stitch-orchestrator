@@ -143,3 +143,7 @@ Local verification used 12 newer Bookmark Save PRs alongside four active project
 - [x] Verify the eight-candidate empty case, mixed work, reservations and four distinct projects. Update the operator guide and dashboard help.
 
 Chromium confirmed zero current rows with six Loop waits and two other candidates at 320, 360, 390, 1024, 1101 and 1396 px. The waiting summary still reports four free worker slots.
+
+## Shared project turns
+
+- [x] Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.
