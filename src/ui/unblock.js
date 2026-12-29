@@ -545,16 +545,35 @@ function unblockDialog(rows) {
     };
     let remainingProposals = [];
 
-    function scheduleRetryRefresh(retryAt) {
+    function renderCooldownCallout(retryAt, blocksAll) {
+      resultsCooldown.replaceChildren();
+      if (retryAt > 0 && typeof githubRestCallout === "function") {
+        resultsCooldown.append(
+          githubRestCallout(
+            retryAt,
+            blocksAll
+              ? "Los cierres de PR en GitHub están en pausa hasta el reinicio de la cuota. Podrás reintentar los pendientes cuando finalice el límite."
+              : "Los cierres de PR en GitHub están en pausa hasta el reinicio de la cuota. Podés reintentar ahora los demás PRs pendientes.",
+          ),
+        );
+      }
+    }
+
+    function scheduleRetryRefresh(retryAt, blocksAll) {
       clearRetryTimer();
-      const delay = Math.max(0, retryAt - Date.now());
-      if (delay > 2147483647) return;
+      const timeoutMs = Math.max(0, retryAt - Date.now()) + 50;
+      if (timeoutMs > 2147483647) return;
       retryTimer = setTimeout(() => {
         retryTimer = 0;
         if (!current() || running) return;
-        if (activeGithubRetryAt() > 0) return;
+        const nextRetryAt = activeGithubRetryAt();
+        if (nextRetryAt > 0) {
+          if (nextRetryAt !== retryAt) renderCooldownCallout(nextRetryAt, blocksAll);
+          scheduleRetryRefresh(nextRetryAt, blocksAll);
+          return;
+        }
         renderProposals();
-      }, delay + 50);
+      }, timeoutMs);
     }
 
     function renderProposals() {
@@ -567,16 +586,9 @@ function unblockDialog(rows) {
       const immediateRetry = allRetry.filter((t) => t.action !== "discard");
       const cooldownBlocksDiscard = retryAt > 0 && discardRetry.length > 0;
       const cooldownBlocksAll = cooldownBlocksDiscard && immediateRetry.length === 0;
-      if (cooldownBlocksDiscard && typeof githubRestCallout === "function") {
-        resultsCooldown.append(
-          githubRestCallout(
-            retryAt,
-            cooldownBlocksAll
-              ? "Los cierres de PR en GitHub están en pausa hasta el reinicio de la cuota. Podrás reintentar los pendientes cuando finalice el límite."
-              : "Los cierres de PR en GitHub están en pausa hasta el reinicio de la cuota. Podés reintentar ahora los demás PRs pendientes.",
-          ),
-        );
-        scheduleRetryRefresh(retryAt);
+      if (cooldownBlocksDiscard) {
+        renderCooldownCallout(retryAt, cooldownBlocksAll);
+        scheduleRetryRefresh(retryAt, cooldownBlocksAll);
       }
       const runnableRetry = cooldownBlocksDiscard ? immediateRetry : allRetry;
       const controls = [close];

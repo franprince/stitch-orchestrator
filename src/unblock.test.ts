@@ -460,9 +460,53 @@ test("mid-run 401 session_expired stops queued items, preserves completed receip
   expect(results.get(14)?.error).toContain("sesión venció");
 });
 
+type FakeClock = {
+  now: () => number;
+  setTimeout: (fn: () => void, ms?: number) => number;
+  clearTimeout: (id: number) => void;
+  advanceBy: (ms: number) => void;
+  pendingCount: () => number;
+};
+
+function createFakeClock(startMs = 1_700_000_000_000): FakeClock {
+  let currentMs = startMs;
+  let nextId = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  return {
+    now: () => currentMs,
+    setTimeout(fn: () => void, ms = 0) {
+      const id = nextId++;
+      timers.set(id, { at: currentMs + Math.max(0, ms), fn });
+      return id;
+    },
+    clearTimeout(id: number) {
+      timers.delete(id);
+    },
+    advanceBy(ms: number) {
+      const target = currentMs + Math.max(0, ms);
+      while (true) {
+        let nextEntry: [number, { at: number; fn: () => void }] | null = null;
+        for (const entry of timers.entries()) {
+          if (entry[1].at <= target && (!nextEntry || entry[1].at < nextEntry[1].at)) {
+            nextEntry = entry;
+          }
+        }
+        if (!nextEntry) break;
+        const [id, timer] = nextEntry;
+        timers.delete(id);
+        currentMs = timer.at;
+        timer.fn();
+      }
+      currentMs = target;
+    },
+    pendingCount: () => timers.size,
+  };
+}
+
 function dialogHarness(
   send: (path: string, init: { body: URLSearchParams }) => Promise<Response>,
   data: { csrf: string; githubRetryAt?: number },
+  clock?: Pick<FakeClock, "now" | "setTimeout" | "clearTimeout">,
 ) {
   type MockNode = {
     tag: string;
@@ -600,8 +644,32 @@ function dialogHarness(
   ) => {
     detailBeforeClose = typeof fn === "function" ? fn : null;
   };
+  const now = () => (clock ? clock.now() : Date.now());
+  const defaultPendingTimers = new Map<number, () => void>();
+  let defaultTimerId = 1;
+  const setTimer = clock
+    ? clock.setTimeout
+    : (fn: () => void, ms = 0) => {
+        if (ms <= 1500) {
+          queueMicrotask(fn);
+          return 0;
+        }
+        const id = defaultTimerId++;
+        defaultPendingTimers.set(id, fn);
+        return id;
+      };
+  const clearTimer = clock
+    ? clock.clearTimeout
+    : (id: number) => {
+        defaultPendingTimers.delete(id);
+      };
+  class ClockDate extends Date {
+    static override now() {
+      return now();
+    }
+  }
   const githubRestRetryAt = () =>
-    data.githubRetryAt && data.githubRetryAt > Date.now() ? data.githubRetryAt : 0;
+    data.githubRetryAt && data.githubRetryAt > now() ? data.githubRetryAt : 0;
   const syncGithubRetryAt = (retryAt: number) => {
     if (typeof retryAt === "number" && retryAt > (data.githubRetryAt || 0)) {
       data.githubRetryAt = retryAt;
@@ -641,7 +709,9 @@ function dialogHarness(
   const client = new Function(
     "data",
     "fetch",
+    "Date",
     "setTimeout",
+    "clearTimeout",
     "Option",
     "$",
     "el",
@@ -671,7 +741,9 @@ function dialogHarness(
   )(
     data,
     send,
-    queueMicrotask,
+    clock ? ClockDate : Date,
+    setTimer,
+    clearTimer,
     MockOption,
     (id: string) => (id === "detail" ? detail : null),
     el,
@@ -2294,6 +2366,94 @@ test("unknown and unconfirmed outcomes are excluded from one-click retry and not
   const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
   const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
   expect(progress.textContent).toContain("Revisá los 2 PRs sin confirmación en GitHub");
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
+});
+
+test("extended GitHub REST cooldown reschedules refresh timer and automatically re-enables retry after extension", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const clock = createFakeClock(1_700_000_000_000);
+  const initialRetryAt = clock.now() + 60_000;
+  const extendedRetryAt = clock.now() + 180_000;
+  const calls: string[] = [];
+  let rateLimitFirst = true;
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "discard/12" && rateLimitFirst) {
+      rateLimitFirst = false;
+      return Response.json({ csrf: data.csrf, result: "rate_limited", retryAt: initialRetryAt });
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data, clock);
+  const rows = [12, 13].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  const reviewSelect = h.findAll(root, (n) => n.tag === "select")[0]!;
+  reviewSelect.value = "discard";
+  reviewSelect.onchange?.();
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("discard"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+  expect(calls).toEqual(["discard/12"]);
+  expect(clock.pendingCount()).toBe(1);
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")[0]!.textContent).toContain(
+    String(initialRetryAt),
+  );
+  let [, retryBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryBtn.textContent).toBe("Reintentar pendientes (2)");
+  expect(retryBtn.disabled).toBeTrue();
+
+  // GitHub extends the rate-limit cooldown before the initial timer fires
+  data.githubRetryAt = extendedRetryAt;
+  clock.advanceBy(60_050);
+
+  // Still paused until the extended expiration, callout updated, and a new timer is scheduled
+  expect(clock.pendingCount()).toBe(1);
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")[0]!.textContent).toContain(
+    String(extendedRetryAt),
+  );
+  [, retryBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryBtn.disabled).toBeTrue();
+
+  // Advancing past the extended expiration automatically clears the callout and re-enables retry
+  clock.advanceBy(120_000);
+
+  expect(clock.pendingCount()).toBe(0);
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
+  [, retryBtn] = h.findAll(footer, (n) => n.tag === "button");
+  expect(retryBtn.textContent).toBe("Reintentar pendientes (2)");
+  expect(retryBtn.disabled).toBeFalse();
+
+  await (retryBtn.onclick?.() as unknown as Promise<void>);
+  expect(calls).toEqual(["discard/12", "discard/12", "discard/13"]);
   expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
     "Cerrar",
   ]);
