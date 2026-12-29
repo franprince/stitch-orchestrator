@@ -13,7 +13,10 @@ export type Regression = {
   reminded?: boolean;
 };
 
-export type RegressionContext = Pick<Regression, "head" | "reason" | "path"> & { checks: string[] };
+export type RegressionContext = Pick<Regression, "head" | "reason" | "path"> & {
+  checks: string[];
+  withdrawnTests?: string[];
+};
 
 // The repair survives restarts and changes of base. Keep the prior snapshot
 // available for a refused send on the same head, without storing source code.
@@ -38,7 +41,7 @@ export class LoopRegressions {
 }
 
 export const regressionRequest =
-  "Agregá o reforzá una prueba de regresión con una aserción, una regla de lint o una validación estática automatizada en las rutas permitidas. Comprobá que detecte el fallo original y pase con la corrección. Usá los controles habituales del proyecto, sin debilitarlos. Una explicación en texto no alcanza.";
+  "Agregá o reforzá una prueba de regresión con una aserción, una regla de lint o una validación estática automatizada en las rutas permitidas. Comprobá que detecte el fallo original y pase con la corrección. Usá los controles habituales del proyecto, sin debilitarlos. Si tenés que retirar cambios ajenos en pruebas, restaurá los controles de develop y cubrí el comportamiento de la tarea original. Evitá pruebas que solo inspeccionan tiempos límite. Una explicación en texto no alcanza.";
 
 const tests =
   /(?:^|\/)(?:__tests__|tests?|specs?)\/|\.(?:test|spec)\.|(?:^|\/)test_[^/]+\.py$|_test\.py$/;
@@ -263,6 +266,36 @@ export async function regressionReview(
     path: prior.path,
     checks: [...new Set(paths)],
   };
+  // The reviewer cannot see a test edit that disappeared from the proposal.
+  // Only report screened modifications from the diagnosed revision. They
+  // never count towards checks, the baseline or an inline-rule recheck.
+  if (
+    context?.path &&
+    context.checks.length &&
+    context.head !== head &&
+    tests.test(context.path) &&
+    /\.(?:py|[cm]?[jt]sx?)$/.test(context.path) &&
+    rejectedFiles
+  ) {
+    const touched = new Set(files.flatMap((f) => [f.filename, f.previous_filename]));
+    if (!touched.has(context.path)) {
+      const old = await rejectedFiles(
+        context.head,
+        context.path.endsWith(".py") ? "python" : "inline",
+      );
+      const withdrawn = old
+        .filter(
+          (f) =>
+            f.status === "modified" &&
+            !f.previous_filename &&
+            tests.test(f.filename) &&
+            !touched.has(f.filename) &&
+            f.additions + f.deletions > 0,
+        )
+        .map((f) => f.filename);
+      if (withdrawn.includes(context.path)) context.withdrawnTests = withdrawn;
+    }
+  }
   const defect = async (reason: string, path?: string): Promise<Regression> => {
     for (const check of candidates ?? (await regressionChecks(files))) baseline.add(check.hash);
     return {
