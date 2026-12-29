@@ -26,3 +26,7 @@ Use the exact previous head and the workspace's sent update receipt to bind a sh
 ## Recover stalled Bookmark Save tasks
 
 Select at most one stalled task per cycle alongside ordinary reviews. Recheck the current private PR and its complete file metadata, active insights, branch ownership, task, feedback and live base. Ask only the original task for a narrower patch or missing evidence using a durable receipt. Cover stale heads, shared tasks, paused controls, incomplete evidence and restarts. Observe subsequent fresh review and real CI against develop after the worker rollout.
+
+## Inline lint evidence after a reminder
+
+Fingerprint new error-level import restrictions at the beginning of a test file. Rebuild missing historical fingerprints before admitting candidates. Limit same-revision reevaluation to verified reminders with the new rule in the diagnosed file and require a fresh review including that evidence. Exercise restarts, missing history, stale tasks and unrelated edits.

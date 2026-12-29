@@ -39,3 +39,7 @@ A confirmed worker update of the first individual Bookmark Save PR keeps its pla
 ## Recover stalled Bookmark Save tasks
 
 A verified open, private Bookmark Save PR may require new evidence before it can be reviewed. Detect a confirmed excess over the line limit, an unaddressed request for regression coverage and a confirmed wait on a failed task. Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
+
+## Inline lint evidence after a reminder
+
+A previously unrecognized file-level ESLint import restriction in a test may provide regression evidence. Compare each newly forbidden import with the exact rejected proposal. A same-commit reminder in Bookmark Save can return to review only for a confirmed response on an approved revision, the identical outstanding requirement and newly recognized evidence. Preserve the requirement, active task, review and CI gates. Mere explanation, old rules and weaker settings cannot supply evidence.

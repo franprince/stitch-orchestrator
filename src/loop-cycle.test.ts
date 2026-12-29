@@ -4995,8 +4995,8 @@ function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder") {
       vote: { verdict: "wait", path: "", reason: "Falta evidencia del control." },
     });
   }
-  const original = s.cycle.client!(project, 8, head);
   const next = async () => {
+    const original = s.cycle.client!(project, 8, head);
     const cycle = new LoopCycle(s.db, {
       ...s.cycle,
       batches: [],
@@ -5017,7 +5017,7 @@ function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder") {
       claimReview: () => true,
     });
   };
-  return { ...s, next, rows, pull, effects };
+  return { ...s, next, rows, pull, effects, record };
 }
 
 test("a new Bookmark head with an approval but no added regression receives a pinned repair request", async () => {
@@ -5096,5 +5096,89 @@ test("Bookmark Save cannot contact a stale, shared, protected or ambiguous task"
     await s.next();
     expect(s.messages).toEqual(mode === "lost" ? ["lost"] : []);
     expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a confirmed same-head reminder can only reach fresh review with a new restriction on the diagnosed test", async () => {
+  for (const mode of [
+    "new",
+    "existing",
+    "unavailable",
+    "truncated",
+    "other",
+    "lost",
+    "changed",
+    "stale",
+    "repair",
+  ]) {
+    const s = stalledBookmark("reminder");
+    const project = "bookmark-save";
+    const first = "7".repeat(40);
+    const key = fingerprint(project, "w", "t", "a", 8);
+    s.addCheck();
+    const file = s.files[1];
+    file.patch =
+      '@@ -0,0 +1 @@\n+/* eslint no-restricted-imports: ["error", { "paths": ["fs", "node:fs"] }] */';
+    s.pull.additions = s.pr.additions;
+    s.pull.changed_files = s.pr.changed_files;
+    const prior = {
+      head: first,
+      path: mode === "other" ? "src/other.test.ts" : file.filename,
+      baseline: [],
+      reason: "prohibir importaciones",
+      pythonEvidence: true,
+    };
+    s.db.run("UPDATE loop_regressions SET data=? WHERE subject=?", [JSON.stringify(prior), key]);
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      key,
+      head,
+      JSON.stringify({
+        ...prior,
+        reminded: true,
+        ...(mode === "changed" && { reason: "a different defect" }),
+      }),
+    ]);
+    s.record("routine-review", project + "/8", "old", {
+      sha: head,
+      pr: 8,
+      autonomous: true,
+      vote: { verdict: mode === "repair" ? "repair" : "approve", reason: "anterior", path: "" },
+    });
+    s.record("fix", "w/t", fingerprint(8, head), "request");
+    s.record("bookmark-evidence", "w/t", fingerprint(8, head), "evidence");
+    s.record("repair-followup", "w/t", "once", "clarification");
+    if (mode === "stale") s.task.updated -= 2000;
+    if (mode === "lost") s.db.run("UPDATE loop_effects SET state='unknown' WHERE kind='fix'");
+    const original = s.cycle.client!(project, 8, head);
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "compare/" + base + "..." + first + "?per_page=1") {
+        if (mode === "unavailable") throw Error("missing");
+        return {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          files: [
+            s.files[0],
+            ...(mode === "existing"
+              ? [file]
+              : mode === "truncated"
+                ? [{ ...file, patch: "@@ -0,0 +1,2 @@\n+text" }]
+                : []),
+          ],
+        };
+      }
+      return original(path, method, data);
+    };
+    await s.next();
+    if (mode === "new") {
+      expect(s.body()).toMatchObject({
+        context: { regression: { head: first, checks: [file.filename] } },
+      });
+      const id = s.body()?.id;
+      await s.next();
+      expect(s.body()?.id).toBe(id);
+    } else expect(s.body()).toBeUndefined();
+    expect(s.messages).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+    expect(s.effects.latest(project, "merge", "w/pr/8")).toBeNull();
   }
 });

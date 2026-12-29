@@ -430,7 +430,9 @@ El worker compara las aserciones y reglas del parche con las que ya tenía el co
 
 En pruebas de Python también reconoce nuevos miembros literales de un conjunto `EXPECTED_*` comparado por igualdad y bloques `with pytest.raises(...)` que comprueban una llamada dentro de un test. La definición y su uso deben verse en el mismo fragmento del diff. Reordenar o repetir miembros no suma cobertura. En diagnósticos anteriores, el worker recupera el parche del commit rechazado antes de contar estos controles. Si falla la consulta, vuelve a intentarlo sin autorizar la integración.
 
-Si solo cambia la documentación o falta un control reconocible, el worker pide la prueba o regla una vez más. Después espera otro commit sin autorizar el merge ni la integración por lote. El requisito se conserva en SQLite para la misma tarea, solución y PR aunque cambie la base o se reinicie el worker. Al actualizar las rutinas de Claude, usá las [instrucciones de revisión](tools/loop-review-routine.md) que incluyen `context.regression`.
+En la primera línea de una prueba de JavaScript o TypeScript también reconoce la directiva de ESLint `no-restricted-imports` con nivel `error` y una lista literal de módulos en `paths`. Solo cuentan las prohibiciones nuevas frente al commit rechazado. Reordenar la lista, quitar módulos o cambiar a una advertencia no suma cobertura.
+
+Si falta un control reconocible, el worker pide la prueba o regla y espera otro commit. En Bookmark Save, si una versión anterior omitió esta directiva en una revisión aprobada y Stitch ya respondió al pedido de evidencia, el worker puede volver a revisar el mismo commit. Debe comprobar la regla nueva en el archivo diagnosticado y conservar el mismo requisito. Siguen siendo obligatorios una revisión con la nueva evidencia y el CI vigente. El requisito se conserva en SQLite para la misma tarea, solución y PR aunque cambie la base o se reinicie el worker. Al actualizar las rutinas de Claude, usá las [instrucciones de revisión](tools/loop-review-routine.md) que incluyen `context.regression`.
 
 ### Importar y gestionar apps de Loops
 

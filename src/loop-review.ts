@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { maxAutoMergeLines } from "./batch-limits";
 import type { BookmarkGroup } from "./bookmark-group";
-import { projectFailure, soleBookmarkTask } from "./bookmark-recovery";
+import { projectFailure, recoveryKind, soleBookmarkTask } from "./bookmark-recovery";
 import { inspectSource, writablePR } from "./candidate";
 import { dependencyCI } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
@@ -19,7 +19,7 @@ import type { Row } from "./metrics";
 import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
-import { fromGitHub, oid, rejectedPythonFiles } from "./review-patch";
+import { fromGitHub, oid, rejectedCheckFiles } from "./review-patch";
 
 export type ReviewConfig = {
   env?: Record<string, string | undefined>;
@@ -249,8 +249,37 @@ export class LoopReview {
     const requirement =
       requested &&
       this.db
-        .query("SELECT 1 FROM loop_regressions WHERE subject=? AND sha=?")
+        .query<{ data: string }, [string, string]>(
+          "SELECT data FROM loop_regressions WHERE subject=? AND sha=?",
+        )
         .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), sha);
+    // Old reminders could miss an inline lint rule. Never reinterpret a
+    // finding on this commit as a reminder for an earlier diagnosis.
+    const reminder =
+      requirement &&
+      group &&
+      priorRegression &&
+      !priorRegression.inlineEvidence &&
+      priorRegression.head !== sha &&
+      oid.test(priorRegression.head) &&
+      priorRegression.path &&
+      requirement.data === JSON.stringify({ ...priorRegression, reminded: true }) &&
+      !resume &&
+      !priorBlock &&
+      !admissionOnly &&
+      !recovery &&
+      !row.rejected &&
+      row.scope?.status === "ok" &&
+      soleBookmarkTask(board, t) &&
+      this.effects.receipt(repo, recoveryKind, subject, requestKey);
+    const recheck =
+      !!reminder &&
+      reminder.state === "sent" &&
+      t.updated > reminder.created &&
+      !!requested &&
+      reminder.created >= requested.created &&
+      t.state === "COMPLETED" &&
+      !!t.outcome?.trim();
     // Stitch can finish a blocked task on the same head after reporting
     // a billing refusal. Revisit an approval, never a repair or lost send.
     const revisit =
@@ -261,12 +290,13 @@ export class LoopReview {
       !this.config.batches.includes(repo) &&
       (t.state === "COMPLETED" || billing) &&
       t.updated > requested.created &&
-      !requirement &&
+      (!requirement || recheck) &&
       this.approvedBeforeRequest(repo, num, sha, requested.created);
     // A response alone cannot clear a finding. Give the original task
     // one chance to publish the requested change after the push window.
     const clarify =
       !inactive &&
+      !revisit &&
       routine &&
       !admissionOnly &&
       !resume &&
@@ -466,12 +496,14 @@ export class LoopReview {
     const { evidence, sha256 } = prepareReview(proposal);
     if (admissionOnly?.base !== undefined && base !== admissionOnly.base)
       return hold("Cambió la base del reintento de CI.");
-    const { context: regression, defect } = await regressionReview(
-      proposal.files,
-      sha,
-      priorRegression,
-      (rejected) => rejectedPythonFiles(api, base, rejected),
+    const {
+      context: regression,
+      defect,
+      newRestriction,
+    } = await regressionReview(proposal.files, sha, priorRegression, (rejected, kind) =>
+      rejectedCheckFiles(api, base, rejected, kind),
     );
+    if (recheck && !newRestriction) return hold("Falta un control nuevo para el defecto original.");
     const finding =
       feedback.verdict === "block" ||
       row.codexReview === "FINDINGS" ||
