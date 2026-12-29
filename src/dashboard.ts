@@ -142,6 +142,49 @@ type BatchProgress = {
   blocked?: boolean;
 };
 
+function loopIntegration(b: BaseBatchSummary) {
+  return b.loop && (b.state === "checking" || (b.loop.kind === "group" && b.state === "awaiting"));
+}
+
+// A linked Loop PR can be "awaiting" for days without a reviewer. Use the
+// actual review or integration, never the timestamp alone, to give it a row.
+function projectBatches(
+  latest: ReturnType<typeof latestBatches>,
+  turns: ReturnType<ReturnType<typeof processingFor>["turns"]>,
+  reviewing: ClassifiedRow[],
+  stopped: string[],
+) {
+  if (stopped.includes("*")) return [];
+  const owners = new Map(turns.map((t) => [t.repo, t]));
+  const reviews = new Set(reviewing.map((r) => r.batchId));
+  const active = [],
+    checks = [],
+    integrations = [],
+    running = [],
+    reserved = [];
+  for (const b of latest) {
+    if (stopped.includes(b.repo)) continue;
+    if (b.loop) {
+      if (loopIntegration(b)) integrations.push(b);
+      else if (reviews.has(b.id)) running.push(b);
+      continue;
+    }
+    const turn = owners.get(b.repo);
+    if (turn?.batchId !== b.id) continue;
+    if (turn.status === "active") active.push(b);
+    else if (turn.status === "pc") checks.push(b);
+    else if (
+      turn.status === "waiting" &&
+      ["recovering", "retryQueued", "requeued"].includes(b.state)
+    )
+      reserved.push(b);
+  }
+  const projects = new Map<string, (typeof latest)[number]>();
+  for (const b of [...active, ...checks, ...integrations, ...running, ...reserved])
+    if (!projects.has(b.repo)) projects.set(b.repo, b);
+  return [...projects.values()];
+}
+
 // Use the full current PR inventory. A reservation follows a PR number even
 // after its head changes, whereas a planning note belongs to one exact SHA.
 function batchProgress(
@@ -1017,6 +1060,7 @@ export class Dashboard {
         .filter(publishing)
         .map((r) => r.repo),
     });
+    const reviewing: ClassifiedRow[] = [];
     const rows: ClassifiedRow[] = this.reviewRows(
       history,
       this.metrics.rowsForRepos(prRepos),
@@ -1033,11 +1077,17 @@ export class Dashboard {
       },
     ).map((row) => {
       const { scope, pendingReview, ...view } = row;
-      return {
+      const classified = {
         ...view,
         processing: processing(row),
         preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
       };
+      if (
+        classified.processing?.status === "active" &&
+        (pendingReview === "running" || pendingReview === "codex-running")
+      )
+        reviewing.push(classified);
+      return classified;
     });
     const batches: BaseBatchSummary[] = batchSummaries(history).map((batch, i) => {
       const raw = history[i];
@@ -1089,6 +1139,7 @@ export class Dashboard {
       batches,
       byPR,
       latest,
+      projectMap: projectBatches(latest, turnList, reviewing, stopped),
       byBatch,
     };
   }
@@ -1114,6 +1165,7 @@ export class Dashboard {
       sync,
       byPR,
       latest,
+      projectMap,
       byBatch,
     } = this.loadState(version);
     // A busy project should not hide another project's most recent release.
@@ -1168,7 +1220,7 @@ export class Dashboard {
     }
     // Reuse the global Loop map on its normal refresh, before list filters or pagination.
     const loopIntegrations = batches.flatMap((b) =>
-      b.loop && (b.state === "checking" || (b.loop.kind === "group" && b.state === "awaiting"))
+      b.loop && loopIntegration(b)
         ? [
             {
               repo: b.repo,
@@ -1194,6 +1246,10 @@ export class Dashboard {
       loopIntegrations: loopIntegrations.length ? loopIntegrations : undefined,
       currentBatches: currentBatches.items,
       currentBatchesTotal: currentBatches.total,
+      projectMap: queryBatches(batches, rows, new URLSearchParams("map=current"), stopped, {
+        byPR,
+        projectMap,
+      }),
       unblockTargets: currentBatches.unblockTargets,
       unblockCount: currentBatches.unblockCount,
       summary: computeSummary(prRepos, rows, batches, latest),
@@ -1262,8 +1318,8 @@ export class Dashboard {
     };
   }
   listBatches(params: URLSearchParams) {
-    const { rows, batches, stopped, byPR, latest } = this.loadState();
-    return queryBatches(batches, rows, params, stopped, { byPR, latest });
+    const { rows, batches, stopped, byPR, latest, projectMap } = this.loadState();
+    return queryBatches(batches, rows, params, stopped, { byPR, latest, projectMap });
   }
   listPRs(params: URLSearchParams) {
     const { enabled, rows, batches, byPR, byBatch } = this.loadState();

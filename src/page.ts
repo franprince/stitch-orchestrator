@@ -87,7 +87,8 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="groups">Lotes</button>
+      <button id="map-current" title="Hasta cuatro proyectos con trabajo en curso o reservado">Actuales</button>
+      <button id="groups">Historial</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
     <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
@@ -103,7 +104,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
         <kbd>/</kbd>
         <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
       </div>
-      <label class="sort-picker btn" title="Ordenar">
+      <label id="list-sort" class="sort-picker btn" title="Ordenar">
         <span class="sort-prefix">Orden:</span>
         <span id="order-label">Más recientes</span>
         ${icon("down")}
@@ -221,7 +222,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
-    <div class="flex">
+    <div class="flex" id="list-paging">
       <button id="prev" aria-label="Anterior" class="btn">${icon("prev")}</button>
       <span id="page"></span>
       <button id="next" aria-label="Siguiente" class="btn">${icon("next")}</button>
@@ -374,6 +375,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
+            <p><strong>Actuales</strong> muestra hasta cuatro proyectos, con un lote por proyecto. Primero aparecen los lotes activos y el CI, después las integraciones y revisiones de Loop en curso y por último las reservas en cola. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
             <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
             <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
