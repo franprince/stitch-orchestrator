@@ -106,7 +106,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 ## Batch progress with a waiting Loop review
 
 32. A confirmed CI failure on a single original PR that lacks current Loop admission keeps its retry reserved. Other PRs in that project may refresh stale approvals at the existing rate and proceed once approved. Preserve the one-active-batch limit, explicit requests, review and CI gates and integration PR locks.
-33. An automatic recovery queued for an exact PR head may obtain Loop admission on current develop. Only the worker may replace that attempt. No independent Loop repair, close or merge is allowed. Operator holds stay reserved.
+33. An automatic recovery queued for an exact PR head may obtain Loop admission on current develop. Only the worker may replace that attempt. A verified file-specific repair can return to the original task once per head, without closure or merge. Reserve one Stitch slot per request, at most one per project per poll. Bound automatic starts to one batch including open linked develop PRs and unfinished tasks. Operator holds stay reserved.
 34. A newer attempt for one sibling in a split recovery must not invalidate a different queued PR. Recheck the full parent snapshot and reject newer attempts or manual requests on the PR under review.
 
 ## Python regression evidence
@@ -174,7 +174,7 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 ## Automatic progress across projects
 
 - Rotate the first eligible project on each verification pass, including across restarts and pauses, independently of which provider takes the last slot. Preserve the separate global and project limits.
-- For an automatic queued recovery, evaluate the exact source on current develop. A historical blocked verdict on the originating batch must not itself veto this admission. Recheck task, SHA, reservation, feedback and all current gates. No direct merge, closure or repair by Loop during admission. The worker owns replacement, independent review and CI.
+- For an automatic queued recovery, evaluate the exact source on current develop. A historical blocked verdict on the originating batch must not itself veto this admission. Recheck task, SHA, reservation, feedback and all current gates. Only relay a checked repair on the original branch. No direct merge or closure during admission. The worker owns replacement, independent review and CI.
 - Distinguish known Loop waits from eligible PRs without a recorded wait in the dashboard, including mixed queues.
 
 ## Read-only inspection and base-branch advice

@@ -114,6 +114,8 @@ Scope an automation-phase `AbortController` around `LoopCycle.advance()` and `Lo
 
 Persist the first current project before concurrent Loop visits. In LoopCycle use the existing per-source recovery guard to separate historical verdicts from live findings. Exercise both review providers, mixed budgets, missing approvals, siblings, pauses and restart. Check processing summaries against the individual PR reasons and run repository gates.
 
+Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix receipt and regression checks, and reserve capacity before sending. Limit automatic selection and starts by remaining batch space.
+
 ## Read-only inspection and base-branch advice
 
 - 50. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.

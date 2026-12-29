@@ -7,7 +7,7 @@ import {
   workflows,
 } from "./ci-config";
 import { mapWithConcurrency } from "./concurrency";
-import { dependencyCI } from "./dependency-ci";
+import { dependencyCI, installationFailure } from "./dependency-ci";
 import { GitHubError, type LoopPullAPI } from "./github";
 import { type loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import { fullName } from "./queue";
@@ -106,7 +106,8 @@ export async function loopCI(
         (last.status === "pending" && last.id === gate.pc.run && gate.pendingJobVerified))
     )
       fallback.onPCWait?.();
-    if (gate.state === "failed") return "failed";
+    if (gate.state === "failed")
+      return repo === "bookmark-save" && installationFailure(gate) ? "installation" : "failed";
     if (gate.state !== "passed") return "blocked";
     // A green rollup alone cannot authorize a thermal replacement.
     const thermal = gate.replacement && fallback.previous?.thermal?.run === gate.replacement.run;

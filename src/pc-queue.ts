@@ -1,6 +1,8 @@
 // Read-only command invoked over the owner's existing SSH connection.
 // Never send patches, tokens or routine details to the runner host.
 import type { Database } from "bun:sqlite";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { actionsRunUrl, checks, workflows } from "./ci";
 import { DEFAULT_GITHUB_OWNER, GITHUB_OWNER } from "./config";
 import { projects } from "./dependency-review";
@@ -251,8 +253,41 @@ export function disconnectRequest(
   return { ...request, disconnectRun };
 }
 
+// Approval is scoped to one immutable merge and one existing Actions run.
+// Read it again at completion so revocation also stops an outstanding retry.
+function productionRecheck(dir: string, merge: string) {
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      join(dir, `production-recheck-${merge}.txt`),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const stat = fstatSync(fd);
+    if (
+      !stat.isFile() ||
+      stat.size > 17 ||
+      (stat.mode & 0o077) !== 0 ||
+      stat.uid !== process.getuid?.()
+    )
+      return;
+    const value = readFileSync(fd, "utf8");
+    if (!/^[1-9]\d{0,15}\n?$/.test(value)) return;
+    const id = Number(value);
+    if (Number.isSafeInteger(id)) return id;
+  } catch {
+    // Missing or unreadable approval leaves ordinary production verification intact.
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 // Production retries have no open PR. Never route them through the label dispatcher.
-export function productionRequest(db: Database, enabled: string[], publish: string[]) {
+export function productionRequest(
+  db: Database,
+  enabled: string[],
+  publish: string[],
+  dir = process.env.DATA_DIR ?? "./data",
+) {
   const repo = "asaichi-coffee";
   const x = eligibleLatestRelease(db, enabled, publish, repo);
   if (!x) return;
@@ -271,6 +306,7 @@ export function productionRequest(db: Database, enabled: string[], publish: stri
     !validSha(x.sha)
   )
     return;
+  const recheckRun = productionRecheck(dir, x.merge);
   return {
     repo: fullName(repo),
     version: x.version,
@@ -279,6 +315,7 @@ export function productionRequest(db: Database, enabled: string[], publish: stri
     main: x.main,
     sha: x.sha,
     merge: x.merge,
+    ...(recheckRun ? { recheckRun } : {}),
   };
 }
 

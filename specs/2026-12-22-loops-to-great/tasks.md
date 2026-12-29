@@ -142,6 +142,8 @@ Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript 
 
 Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 Bun tests and 73 offline PC CI tests. The tests simulated provider responses. Production rollout and verification remain separate.
 
+- [x] Reproduce a suppressed repair, test same-head deduplication across restarts, saturated capacity and automatic start resumption.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.

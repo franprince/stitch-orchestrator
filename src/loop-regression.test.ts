@@ -154,3 +154,52 @@ test("an older diagnosis cannot claim newly supported checks without comparing t
   expect((await regressionReview([first], "d", rejected)).context?.checks).toEqual([]);
   expect((await regressionReview([more], "e", rejected)).context?.checks).toEqual([]);
 });
+
+const inlineFile = "src/calc.test.tsx";
+const imports = (modules: string[], severity = "error") =>
+  "/* eslint no-restricted-imports: " + JSON.stringify([severity, { paths: modules }]) + " */";
+
+test("only new error-level imports in a test's leading ESLint directive are regression candidates", async () => {
+  const rule = imports(["fs", "node:fs"]);
+  const previous = imports(["fs"]);
+  expect(await regressionChecks([change(inlineFile, rule, previous)])).toHaveLength(1);
+  for (const file of [
+    change(inlineFile, imports(["fs"], "warn")),
+    change(inlineFile, "const comment = " + JSON.stringify(rule)),
+    change(inlineFile, "// " + rule),
+    change(inlineFile, rule + "\n/* eslint-disable */"),
+    change(inlineFile, rule, "// moved\n" + rule),
+    change(inlineFile, "/* eslint no-restricted-imports: invalid */"),
+    change(inlineFile, imports([])),
+    change(inlineFile, imports(["fs", "fs"]), previous),
+    change(inlineFile, imports(["node:fs", "fs"]), rule),
+    change(inlineFile, previous, rule),
+    change("src/calc.ts", rule),
+    change("tests/notes.md", rule),
+    { ...change(inlineFile, rule), patch: "@@ -10 +10 @@\n+" + rule },
+  ])
+    expect(await regressionChecks([file])).toEqual([]);
+});
+
+test("legacy reminders require a verified comparison to the original rule even with a Python baseline", async () => {
+  const old = change(inlineFile, imports(["fs"]));
+  const more = change(inlineFile, imports(["node:fs", "fs"]));
+  const prior = {
+    head: "a",
+    reason: "lint",
+    path: inlineFile,
+    pythonEvidence: true as const,
+    reminded: true,
+    baseline: [],
+  };
+  const read = async (sha: string) => {
+    expect(sha).toBe("a");
+    return [old];
+  };
+  expect((await regressionReview([more], "b", prior)).context?.checks).toEqual([]);
+  expect((await regressionReview([old], "b", prior, read)).context?.checks).toEqual([]);
+  const expanded = await regressionReview([more], "b", prior, read);
+  expect(expanded.context?.checks).toEqual([inlineFile]);
+  const saved = await expanded.defect("a new finding");
+  expect((await regressionReview([more], "c", saved)).context?.checks).toEqual([]);
+});

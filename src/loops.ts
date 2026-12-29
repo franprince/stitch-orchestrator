@@ -1252,6 +1252,7 @@ export class Loops {
         .get();
     const abort = new AbortController();
     this.automationAbort = abort;
+    let recoveries = 0;
     try {
       if (selectFirst) {
         await this.automate(inventory, abort.signal);
@@ -1315,7 +1316,14 @@ export class Loops {
               }
               return true;
             };
+            let recovering = false;
             await this.cycle!.advance({
+              claimRecovery: () => {
+                if (recovering || inventory.active + recoveries >= inventory.limit) return false;
+                recovering = true;
+                recoveries++;
+                return true;
+              },
               repo,
               claimReview,
               board: snapshot.board,
@@ -1337,7 +1345,7 @@ export class Loops {
         revision === this.manualRevision &&
         Object.values(snap.automation).some((mode) => mode.enabled)
       )
-        await this.automate(inventory, abort.signal);
+        await this.automate({ ...inventory, active: inventory.active + recoveries }, abort.signal);
     } finally {
       if (this.automationAbort === abort) this.automationAbort = undefined;
     }
@@ -1412,6 +1420,28 @@ export class Loops {
     );
     let active = snap.active;
     let asked = false;
+    // Count a linked open branch once, including a completed task that
+    // still needs integration. Explicit orders and review collection continue.
+    const room = new Map<string, number>();
+    const cycle = this.automation?.cycle;
+    if (cycle?.batchSize && this.metrics) {
+      for (const { repo, tasks } of snap.projects) {
+        if (!cycle.batches.includes(repo)) continue;
+        const open = new Set(
+          this.metrics
+            .openPullRows(repo)
+            .filter((r) => r.base === "develop")
+            .map((r) => r.num),
+        );
+        const branches = new Set<number>();
+        let preparing = 0;
+        for (const task of tasks) {
+          if (task.pr && open.has(task.pr)) branches.add(task.pr);
+          else if (busy(task) || task.state === "PENDING") preparing++;
+        }
+        room.set(repo, cycle.batchSize() - branches.size - preparing);
+      }
+    }
     const startsByRepo = new Map<string, Solution[]>();
     for (const { repo, githubAt, plan: initial, tasks } of actions) {
       if (signal?.aborted) break;
@@ -1428,6 +1458,12 @@ export class Loops {
       const { board } = snapshot;
       const first = initial.options[0];
       const started = startsByRepo.get(repo) ?? [];
+
+      if (
+        (initial.action === "start" || (initial.action === "ask" && !poll)) &&
+        started.length >= (room.get(repo) ?? Infinity)
+      )
+        continue;
 
       // Never reuse a choice evaluated before related work started.
       if (
@@ -1505,7 +1541,12 @@ export class Loops {
           await this.dismiss(repo, board, plan, current, verifyGoals);
           continue;
         }
-        if (plan.action !== "start" || active >= snap.limit) continue;
+        if (
+          plan.action !== "start" ||
+          active >= snap.limit ||
+          started.length >= (room.get(repo) ?? Infinity)
+        )
+          continue;
         // Recheck all alternatives for a delayed decision. A rejected or
         // superseded alternative changes the question Claude answered.
         const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
