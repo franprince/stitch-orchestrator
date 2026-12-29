@@ -63,3 +63,5 @@ Measure JIT, guest lifetime, cleanup and overlapping throttle and pause windows 
 ## Dashboard logs
 
 Fran requested visible CI logs on the dashboard. Provide time-ordered supervisor and job events, outcomes, step durations and links to full Actions logs. Restrict the hosted report to signed-in sessions and allow only structured timing fields and known event formats. Show stale or missing data explicitly.
+
+A short cool interval can resume the monitored dispatcher and a running guest. Starting any new monitored CI guest requires a full minute of continuous thermal headroom in addition to all existing capacity checks. Check before JIT registration and again before starting the VM. Preserve full stops, limits, running jobs, actual CI results and one-shot retry proof.
