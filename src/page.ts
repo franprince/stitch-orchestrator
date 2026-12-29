@@ -293,7 +293,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
-            <p>Desde <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong> elegís quién selecciona y revisa tareas y PRs, o aplicás cambios a varios proyectos con <strong>Todos los proyectos de Loops</strong>. <strong>Global</strong> abre los límites compartidos; <strong>Todo con Codex</strong> espera a la PC sin usar Claude y <strong>Todo con Claude</strong> vuelve al esquema anterior. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI en la PC.</p>
+            <p>Desde <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong> elegís quién selecciona y revisa tareas y PRs, o aplicás cambios a varios proyectos con <strong>Todos los proyectos de Loops</strong>. <strong>Global</strong> abre los límites compartidos; <strong>Todo con Codex</strong> espera a la PC sin usar Claude y <strong>Todo con Claude</strong> vuelve al esquema anterior. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI en la PC. En Bookmark Save, <strong>Siempre PC</strong> envía los nuevos checks de PRs y lotes de Stitch a la PC desde el primer intento. Volvé a <strong>Automático</strong> para usar GitHub con respaldo por facturación.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Post-merge, revisión y publicaciones</h4>

@@ -40,7 +40,7 @@ import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
-import { parseNonNegativeInt } from "./quota";
+import { parseNonNegativeInt, supportsDirectPC } from "./quota";
 import type { OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
@@ -971,6 +971,7 @@ export class Dashboard {
     const projectSettings = prRepos.map((repo) => ({
       repo,
       ci: policies?.[repo]?.ci ?? "auto",
+      ...(supportsDirectPC(repo) && { directPC: true }),
       workflows:
         repo === ownRepo
           ? orchestratorJobs.map(([file, job]) => ({ file, jobs: [job] }))

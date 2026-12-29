@@ -47,3 +47,7 @@ A previously unrecognized file-level ESLint import restriction in a test may pro
 ## Keep independent reviews moving during CI
 
 Allow ordinary work to rotate when repeat visits to unselected approvals and incomplete reviews fill all four project slots. Preserve requested reviews, current PC confirmations, selected members and branch reservations. Empty commits without an authenticated message supply no verdict and cannot trigger a duplicate session or a provider transfer. A confirmed request for task completion may retain its individual turn for 15 minutes during the active response. It cannot authorize CI, batching or a merge.
+
+## Per-project runner override
+
+Keep Automatic as the default and preserve GitHub-only behavior. Allow persistent PC selection per project with a verified direct route. Bookmark Save's internal Stitch PRs and integration groups have that route. No selection can authorize a runner, bypass approval, change another project or affect release checks.
