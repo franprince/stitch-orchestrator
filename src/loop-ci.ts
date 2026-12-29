@@ -66,6 +66,15 @@ export async function loopCI(
       0,
     );
     const last = runs.workflow_runs.find((r: { id: number }) => r.id === latest);
+    fallback.observe(
+      last?.path === managedWorkflow &&
+        last.status === "in_progress" &&
+        last.event === "pull_request" &&
+        last.head_sha === head &&
+        last.head_branch === branch &&
+        last.head_repository?.full_name === fullName(repo) &&
+        matchesRunPR(last, num, base, head),
+    );
     if (
       last?.path === managedWorkflow &&
       last.event === "pull_request" &&

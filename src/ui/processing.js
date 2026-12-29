@@ -147,12 +147,14 @@ function hasTurnWaits(turns) {
 }
 
 function waitSummaryText(turns) {
-  if (!hasTurnWaits(turns)) return "";
+  if (!hasTurnWaits(turns) && !data.quota?.reservedRepos?.length) return "";
   const explanation = turnExplanation(turns);
   const parts = [explanation];
   if (data.quota) {
     const { parallelBatches = 0, activeRepos = [] } = data.quota;
-    const free = parallelBatches - activeRepos.length;
+    const reserved = data.quota.reservedRepos?.length ?? 0;
+    if (reserved) parts.push(reserved + plural(reserved, " turno reservado", " turnos reservados"));
+    const free = parallelBatches - activeRepos.length - reserved;
     parts.push(
       free < 0
         ? "Se espera que terminen los lotes en curso"
@@ -180,7 +182,7 @@ function renderWaitSummary(groups) {
 function renderTurns() {
   const { parallelBatches = 0, activeRepos = [] } = data.quota ?? {};
   const used = activeRepos.length;
-  const free = parallelBatches - used;
+  const free = parallelBatches - used - (data.quota?.reservedRepos?.length ?? 0);
   const pc = data.turns.filter((turn) => turn.status === "pc").length;
   $("turn-meter").replaceChildren(
     ...Array.from({ length: parallelBatches }, (_, i) => span(i < used ? "occupied" : "")),

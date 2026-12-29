@@ -4120,53 +4120,58 @@ export class Worker {
   }
 
   private async run(enabled: Repo[], participants: Repo[]) {
-    const release: (() => void)[] = [];
-    try {
-      const selected = [...new Set(enabled)].filter((repo) => {
-        const done = this.turns.claim(repo, "batch");
-        if (done) release.push(done);
-        return !!done;
-      });
-      if (selected.length) await this.runSelected(selected, participants);
-    } finally {
-      for (const done of release) done();
-    }
-  }
-  private async runSelected(enabled: Repo[], participants: Repo[]) {
-    const activeByRepo = new Map<string, Batch>();
-    for (const b of this.findActive()) {
-      if (!activeByRepo.has(b.repo)) activeByRepo.set(b.repo, b);
-    }
+    const active = new Map<string, Batch>();
+    for (const b of this.findActive()) if (!active.has(b.repo)) active.set(b.repo, b);
+    const checks = new Set<Promise<void>>();
     const free: Repo[] = [];
-    const running: Batch[] = [];
-    for (const repo of new Set(enabled)) {
-      if (this.controls.stopped(repo)) continue;
-      const current = activeByRepo.get(repo);
-      if (current) running.push(current);
-      else free.push(repo);
-    }
-
-    // Each project advances at most once per cycle. Even after a limit
-    // reduction all existing batches must still reach a terminal state.
-    const work = running.map(async (b) => {
-      try {
-        await this.activity.run(b.repo + " · Verificar lote " + b.id.slice(0, 7), () =>
-          this.step(b, false, participants),
-        );
-      } catch (error) {
-        if (!(error instanceof CIReadUnavailable)) throw error;
-        console.warn("CI check deferred", b.repo, b.id);
+    const errors: unknown[] = [];
+    try {
+      for (const repo of new Set(enabled)) {
+        if (this.controls.stopped(repo)) continue;
+        const current = active.get(repo);
+        if (!current) {
+          free.push(repo);
+          continue;
+        }
+        const release = this.turns.claim(repo, "batch");
+        if (!release) continue;
+        // Drain existing sessions even after the operator reduces capacity.
+        const check = this.advanceBatch(current, participants)
+          .finally(() => {
+            release();
+            // A project advances once per cycle. Request a coalesced follow-up
+            // even when every project started this cycle busy.
+            if (!this.findActive().some((b) => b.repo === repo)) this.onWake?.();
+          })
+          .catch((error) => {
+            errors.push(error);
+          })
+          .finally(() => {
+            checks.delete(check);
+          });
+        checks.add(check);
       }
-      await this.reconcileHolds([b.repo]);
-    });
-    if (free.length)
-      work.push(
-        this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
-          this.schedule(free, participants),
-        ),
+      if (free.length) {
+        await this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
+          this.schedule(free, participants, checks),
+        );
+      }
+    } finally {
+      await Promise.all(checks);
+    }
+    if (errors.length) throw errors[0];
+  }
+
+  private async advanceBatch(b: Batch, participants: Repo[]) {
+    try {
+      await this.activity.run(b.repo + " · Verificar lote " + b.id.slice(0, 7), () =>
+        this.step(b, false, participants),
       );
-    const outcomes = await Promise.allSettled(work);
-    for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+    } catch (error) {
+      if (!(error instanceof CIReadUnavailable)) throw error;
+      console.warn("CI check deferred", b.repo, b.id);
+    }
+    await this.reconcileHolds([b.repo]);
   }
 
   // Older workers put approved originals on hold when the PR snapshot
@@ -4281,7 +4286,7 @@ export class Worker {
     }
   }
 
-  private async schedule(enabled: Repo[], participants: Repo[]) {
+  private async prepareRecoveries(enabled: Repo[], participants: Repo[]) {
     const config = this.env.RECHECK_BATCH?.split(":");
     if (config?.length === 4) {
       const [id, path, source, base] = config;
@@ -4350,54 +4355,91 @@ export class Worker {
       if (b.state === "hold") await this.reconcileHolds([b.repo]);
     }
 
-    // Assign slots in quota order, including when the budget has only one
-    // turn left. If a project has no work the next one can use its slot.
-    let budget = this.budget(participants);
-    const queue = budget.order.filter(
-      (r) => enabled.includes(r) && Object.hasOwn(targets, r) && checks[r]?.length,
-    );
-    const errors: unknown[] = [];
-    while (queue.length) {
-      const slots = Math.min(
-        budget.remaining ?? budget.parallelBatches,
-        budget.parallelBatches - budget.activeRepos.length,
-      );
-      if (slots <= 0) break;
-      const group = queue
-        .splice(0, slots)
-        .filter((repo) => this.hasSlot(repo, budget) && budget.order.includes(repo));
-      const results = await Promise.allSettled(
-        group.map(async (repo) => {
-          this.planNotes.startPlanning(repo);
-          try {
-            await this.activity.run(repo + " · Evaluar PRs y preparar el próximo lote", () =>
-              this.dispatch(repo, participants, expired.get(repo)),
-            );
-          } finally {
-            this.planNotes.finishPlanning(repo);
-          }
-        }),
-      );
-      budget = this.budget(participants);
-      results.forEach((result, i) => {
-        if (result.status === "fulfilled") return;
-        // An ambiguous submission keeps its own reservation. It must not
-        // prevent other projects from finishing or dispatching.
-        if (budget.activeRepos.includes(group[i])) errors.push(result.reason);
-        else {
-          this.note(group[i], {
-            status: "blocked",
-            reason: "El worker no pudo preparar el lote. Volverá a intentarlo en el próximo ciclo.",
-          });
-          console.warn(
-            "Cannot prepare batch",
-            group[i],
-            result.reason instanceof Error ? result.reason.message : "unknown",
-          );
-        }
+    return expired;
+  }
+
+  private async schedule(
+    enabled: Repo[],
+    participants: Repo[],
+    inProgress = new Set<Promise<void>>(),
+  ) {
+    // Waiting for capacity must not hold a project that Loop could review.
+    const releases: (() => void)[] = [];
+    const queue = new Set<Repo>();
+    let expired: Map<Repo, Batch>;
+    try {
+      const available = enabled.filter((repo) => {
+        const release = this.turns.claim(repo, "batch");
+        if (!release) return false;
+        releases.push(release);
+        if (Object.hasOwn(targets, repo) && checks[repo]?.length) queue.add(repo);
+        return true;
       });
+      if (!available.length) return;
+      expired = await this.prepareRecoveries(available, participants);
+    } finally {
+      for (const release of releases) release();
+    }
+
+    const planning = new Map<Repo, Promise<void>>();
+    const errors: unknown[] = [];
+    try {
+      while (queue.size) {
+        const budget = this.budget(participants);
+        // Once launch persists its reservation it already counts in both limits,
+        // even if the remote acknowledgement is still in flight.
+        const pending = [...planning.keys()].filter((r) => !budget.activeRepos.includes(r)).length;
+        let slots =
+          Math.min(
+            budget.remaining ?? budget.parallelBatches,
+            budget.parallelBatches - budget.activeRepos.length,
+          ) - pending;
+        for (const repo of budget.order) {
+          if (slots <= 0) break;
+          if (!queue.delete(repo) || !this.hasSlot(repo, budget)) continue;
+          const release = this.turns.claim(repo, "batch");
+          if (!release) continue;
+          slots--;
+          const task = this.planProject(repo, participants, expired.get(repo))
+            .catch((error) => {
+              errors.push(error);
+            })
+            .finally(() => {
+              planning.delete(repo);
+              release();
+            });
+          planning.set(repo, task);
+        }
+        if (!planning.size && !inProgress.size) break;
+        await Promise.race([...planning.values(), ...inProgress]);
+      }
+    } finally {
+      await Promise.all(planning.values());
     }
     if (errors.length) throw errors[0];
+  }
+
+  private async planProject(repo: Repo, participants: Repo[], expired?: Batch) {
+    this.planNotes.startPlanning(repo);
+    try {
+      await this.activity.run(repo + " · Evaluar PRs y preparar el próximo lote", () =>
+        this.dispatch(repo, participants, expired),
+      );
+    } catch (error) {
+      // Preserve ambiguous submissions and let other projects finish.
+      if (this.budget(participants).activeRepos.includes(repo)) throw error;
+      this.note(repo, {
+        status: "blocked",
+        reason: "El worker no pudo preparar el lote. Volverá a intentarlo en el próximo ciclo.",
+      });
+      console.warn(
+        "Cannot prepare batch",
+        repo,
+        error instanceof Error ? error.message : "unknown",
+      );
+    } finally {
+      this.planNotes.finishPlanning(repo);
+    }
   }
 
   // A PC check frees the global slot but protects this project's develop

@@ -17,10 +17,10 @@ import { routineReview, usesReviewRoutine } from "./loop-routine";
 import { canAdoptCI, canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
 import { decision, decisionSchema, prepareReview } from "./primary-review";
+import { integration } from "./project-registry";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
 import { fromGitHub, oid, rejectedCheckFiles } from "./review-patch";
-
 export type ReviewConfig = {
   env?: Record<string, string | undefined>;
   request?: typeof fetch;
@@ -188,6 +188,7 @@ export class LoopReview {
       );
     const env = this.config.env ?? {};
     const pc = this.effects.prefersCodex(repo, "reviewer");
+    const protectedPR = repo === ownRepo || integration(this.db, repo) === "protected";
     const routine = row?.state === "OPEN" && (pc || usesReviewRoutine(repo, env));
     if (!routine && !pc) {
       if (!loopModelAvailable(repo, env)) return hold("Falta configurar Astra o Fable.");
@@ -232,7 +233,7 @@ export class LoopReview {
       routine &&
       !inactive &&
       !priorBlock &&
-      repo !== ownRepo &&
+      !protectedPR &&
       !Object.hasOwn(builtins, repo) &&
       !this.config.batches.includes(repo) &&
       /GitHub Actions/i.test(t.outcome ?? "") &&
@@ -297,7 +298,7 @@ export class LoopReview {
       !inactive &&
       requested?.state === "sent" &&
       routine &&
-      repo !== ownRepo &&
+      !protectedPR &&
       !this.config.batches.includes(repo) &&
       (t.state === "COMPLETED" || billing) &&
       t.updated > requested.created &&
@@ -463,7 +464,7 @@ export class LoopReview {
       return hold("Esperando la revisión de GitHub.");
     if (!taskValid) return hold("Cambió la tarea o el PR.");
     const [baseResult, proposalResult] = await Promise.allSettled([
-      target !== base && repo !== ownRepo ? verifyBase() : Promise.resolve(true),
+      target !== base && !protectedPR ? verifyBase() : Promise.resolve(true),
       fromGitHub(api, repo, base, item),
     ]);
     if (baseResult.status === "rejected") throw baseResult.reason;
@@ -544,6 +545,7 @@ export class LoopReview {
     const input = JSON.stringify(assessment);
     if (!current()) return hold("Cambió la tarea o el PR.");
     let vote: Verdict | undefined;
+    let storedWait: string | undefined;
     let codex = false;
     let routineProof: { patch: string; opinion?: string } | undefined;
     if (routine) {
@@ -599,13 +601,24 @@ export class LoopReview {
         },
         signal,
       });
-      if (!result.vote)
-        return { ...hold(result.note), pending: result.pending, queued: result.queued };
+      if (!result.vote) {
+        if (!result.verifiedWait || !priorRegression || !group)
+          return { ...hold(result.note), pending: result.pending, queued: result.queued };
+        // The earlier wait is still a hold. Independently check delivery
+        // of the original requirement and the current proposal below.
+        const original = this.effects.receipt(
+          repo,
+          "fix",
+          subject,
+          fingerprint(num, priorRegression.head),
+        );
+        if (original?.state !== "sent" || original.created >= t.updated) return hold(result.note);
+        storedWait = result.note;
+      }
       vote = result.vote;
       routineProof = result.proof;
       codex = !!result.codex;
     } else vote = await this.opinion(repo, subject, input, item.paths, current, signal);
-    if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");
     const check = async () => {
@@ -641,6 +654,39 @@ export class LoopReview {
       };
     };
     const key = board.workspace + "/pr/" + num;
+    // A wait is not a finding. An independently recorded defect can still
+    // need its existing one-shot reminder on the new, verified revision.
+    if (
+      (vote?.verdict === "wait" || storedWait !== undefined) &&
+      !revisit &&
+      priorRegression &&
+      !priorRegression.reminded &&
+      priorRegression.head !== sha &&
+      oid.test(priorRegression.head) &&
+      regression?.checks.length === 0 &&
+      routine &&
+      group &&
+      !protectedPR &&
+      !admissionOnly &&
+      !recovery &&
+      !inactive &&
+      !requested &&
+      !blocked &&
+      !repairOnly &&
+      row.scope?.status === "ok" &&
+      (!feedback.verdict || feedback.verdict === "ok") &&
+      t.state === "COMPLETED" &&
+      t.updated > 0 &&
+      Date.now() - t.updated >= 15 * 60000 &&
+      soleBookmarkTask(board, t)
+    )
+      return repair(
+        "Sigue pendiente una prueba funcional nueva del objetivo original respecto del commit rechazado. Conservá los controles existentes y cubrí un caso concreto de la funcionalidad solicitada. " +
+          priorRegression.reason,
+        { ...priorRegression, reminded: true },
+        { path: priorRegression.path },
+      );
+    if (!vote) return storedWait === undefined ? noVote() : hold(storedWait);
     const disapproved = !!(
       vote.verdict !== "approve" ||
       blocked ||
@@ -686,8 +732,7 @@ export class LoopReview {
     if (admissionOnly && disapproved)
       return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
-      if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
-        return stale();
+      if (target !== base && (!routine || (protectedPR && !(await verifyBase())))) return stale();
       if (feedback.verdict === "pending" || !(await check()) || !current()) return stale();
       const receipt = await this.effects.once(repo, "close", key, sha, async () => {
         const p = await api(path, "PATCH", { state: "closed" });
@@ -747,7 +792,7 @@ export class LoopReview {
       return repair(note, requirement, { path });
     }
     if (feedback.verdict === "pending") return hold("Revisión de GitHub pendiente.");
-    if (repo === ownRepo || this.config.batches.includes(repo)) {
+    if (protectedPR || this.config.batches.includes(repo)) {
       if (!(await check())) return stale();
       if (routineProof?.patch === sha256) {
         const save = (role: string, digest: string) =>
@@ -760,7 +805,7 @@ export class LoopReview {
           );
         await save("scope", sha256);
         if (
-          repo === ownRepo &&
+          protectedPR &&
           !codex &&
           !this.effects.prefersCodex(repo, "opinion") &&
           feedback.verdict === "uncertain" &&

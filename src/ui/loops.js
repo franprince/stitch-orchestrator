@@ -855,7 +855,7 @@ function createLoopPanel() {
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
     );
     status.textContent = available.length
-      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      ? "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
       : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
     submit.hidden = !available.length;
     if (!available.length) cancel.textContent = "Cerrar";
@@ -962,7 +962,7 @@ function createLoopPanel() {
           const note = el(
             "small",
             "loop-app-confirm-note",
-            "¿Quitar del panel? No modifica Stitch.",
+            "¿Quitar del planificador y del panel? Se conserva el historial y el workspace de Stitch.",
           );
           const closeConfirm = (focusBack, { force = false } = {}) => {
             if (saving && !force) return;

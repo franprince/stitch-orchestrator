@@ -4943,3 +4943,29 @@ dialog .selector-consent:has(input:disabled) {
   gap: 8px;
   margin-block: 12px;
 }
+
+.batch-row.project-work {
+  grid-template-columns: minmax(220px, 1fr) minmax(0, 1.4fr) auto;
+  min-height: auto;
+}
+.project-work > :last-child {
+  justify-self: end;
+}
+.project-work .work-link a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 680px) {
+  .batch-row.project-work {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 8px;
+  }
+  .project-work .work-link {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  .project-work .project-info strong {
+    overflow-wrap: anywhere;
+  }
+}

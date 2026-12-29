@@ -9,47 +9,43 @@ export class RepoTurns {
   private owners = new Set<string>();
   blocked = (_repo: string, _flow: Workflow) => false;
 
+  planner?: {
+    db: Database;
+    limit: () => number;
+    elapsed?: (repo: string, since: number) => number;
+  };
+  private waiting = new Set<() => void>();
+  async acquire(repo: string, flow: Workflow, current: () => boolean) {
+    while (current()) {
+      const done = this.claim(repo, flow);
+      if (done || !this.planner || !this.owners.size || this.blocked(repo, flow)) return done;
+      await new Promise<void>((wake) => this.waiting.add(wake));
+    }
+  }
   claim(repo: string, flow: Workflow) {
     if (this.owners.has(repo) || this.blocked(repo, flow)) return;
+    const release =
+      this.planner && reserveProject(this.planner.db, repo, flow, this.planner.limit());
+    if (this.planner && !release) return;
     this.owners.add(repo);
-    return () => this.owners.delete(repo);
+    return () => {
+      if (!this.owners.delete(repo)) return;
+      release?.();
+      for (const wake of this.waiting) wake();
+      this.waiting.clear();
+    };
   }
 }
 
-export function activeBookmarkGroup(db: Database, repo: string) {
-  if (repo !== "bookmark-save" || !hasTable(db, "bookmark_groups")) return;
-  const row = db
-    .query<{ active: string }, []>(
-      "SELECT json_extract(data,'$.active') active FROM bookmark_groups WHERE json_extract(data,'$.active') IS NOT NULL LIMIT 1",
-    )
-    .get();
-  if (row) return JSON.parse(row.active) as { pr?: number; members: { pr: number }[] };
-}
+import { activeBookmarkGroup, runningRoutine } from "./project-evidence";
+import { pcCapacity, reserveProject } from "./project-planner";
 
-// Both PC claimants and the worker consult the same receipts. Queued offers
-// are not running. An unconfirmed submission retains its existing hour lease.
-export function runningRoutine(db: Database, repo: string) {
-  if (!hasTable(db, "loop_effects")) return;
-  return db
-    .query<
-      { kind: string; subject: string; pr: number | null; sha: string | null },
-      [string, number]
-    >(`
-  SELECT kind,subject,json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha
-  FROM loop_effects e WHERE repo=? AND created>? AND state IN ('sent','unknown')
-  AND (kind IN ('routine-review','routine-opinion','routine-selection','routine-dependency','routine-scope')
-    OR (kind IN ('review','dependency-review','dependency-diagnosis') AND json_extract(result,'$.claim') IS NOT NULL))
-  AND (state='unknown' OR json_extract(result,'$.session') IS NOT NULL OR json_extract(result,'$.claim') IS NOT NULL)
-  AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.decision') IS NULL
-  AND json_extract(result,'$.empty') IS NULL AND json_extract(result,'$.failed') IS NULL
-  AND e.rowid=(SELECT rowid FROM loop_effects WHERE repo=e.repo AND kind=e.kind AND subject=e.subject ORDER BY created DESC,rowid DESC LIMIT 1)
-  ORDER BY created,rowid LIMIT 1`)
-    .get(repo, Date.now() - 3600000);
-}
+export { activeBookmarkGroup, runningRoutine } from "./project-evidence";
 
 // A PC offer can predate a batch. Check again inside the claim transaction,
 // since the worker may have advanced during the PC's GitHub preflight.
-export function pcReviewBlocked(db: Database, repo: string, pr?: number) {
+export function pcReviewBlocked(db: Database, repo: string, pr?: number, offered?: number) {
+  if (!pcCapacity(db, repo, offered)) return true;
   const group = activeBookmarkGroup(db, repo);
   if (group && !group.members.some((m) => m.pr === pr)) return true;
   if (hasTable(db, "loop_busy") && db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))
