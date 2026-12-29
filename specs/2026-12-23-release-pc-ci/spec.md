@@ -31,3 +31,9 @@ Allow one automatic full rerun of that exact PC workflow. Record the reservation
 ## Resume production verification
 
 On a user-controlled resume the PC must rediscover the current eligible release, reuse the saved verification run, finish missing jobs and report the five verified results. A pause or replacement clears the old poll timer. Temporary capacity or transport failures must be checked again on a normal poll. Keep the longer delay for invalid evidence. Never issue a resume command, manually move PRs or repeat a ref creation to recover a result.
+
+## One approved production recheck
+
+Fran authorized a single full recheck of the existing production run for Asaichi #536 after a failed frontend assertion during a thermal stop. Scope authorization to the released merge and run ID. Keep the default blocking behavior for other releases. The first attempt must show a failure only in the Verify command, three passing store jobs and unexecuted smoke. The dispatcher must reserve a single full rerun, respect live controls and recover its receipt across restarts. An ambiguous response cannot cause another write.
+
+Only five complete, fresh successes on attempt two, including smoke, can finish that retry. The worker must independently verify the first failure, pinned workflow, jobs, current merge, authorization and controls before saving success. Preserve the original evidence. Do not alter a PR, publish again, change a pause or combine jobs across attempts.

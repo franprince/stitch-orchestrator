@@ -20,3 +20,8 @@ Local verification passed with 1,332 Bun tests, 85 PC CI tests, Biome and TypeSc
 - [x] Verify automatic resumption of a partially completed production run and bounded scheduling after transient errors.
 
 Local verification passed with 1,335 Bun tests, 97 PC CI tests, Biome and TypeScript. The offline replay used an existing receipt with one passing job, a pause, delayed smoke registration and a lost completion response. Verify the five live job results and the release record separately after the operator resumes Stitch.
+
+- [x] Verify the merge-specific permit and preserve all existing pause and eligibility guards.
+- [x] Exercise one full automatic rerun, uncertain dispatch, replay prevention and independent five-job completion on attempt two.
+
+Local checks passed with 1,369 Bun tests, 100 PC tests, TypeScript and Biome. A read-only check matched the first attempt against both validators. The live rollout must separately confirm the second attempt and the saved release state.
