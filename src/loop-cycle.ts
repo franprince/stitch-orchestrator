@@ -276,7 +276,7 @@ export class LoopCycle {
             () => current() && !board.readOnly && !signal?.aborted,
           )
         : undefined;
-    // Resume work already synchronized by an older worker. This affects
+    // Resume work synchronized since its last visit or restart. This affects
     // scheduling only. The new commit still needs an independent review.
     const synchronized = new Set<number>();
     if (group)
@@ -292,7 +292,7 @@ export class LoopCycle {
           update?.state === "sent" &&
           update.created > Date.now() - 3600000 &&
           update.result !== row.sha &&
-          !this.recent.has(board.workspace + "/" + t.id)
+          seen(t) < update.created
         )
           synchronized.add(row.num);
       }
@@ -332,6 +332,7 @@ export class LoopCycle {
       }
       if (readyMembers.has(t.id)) return 1.5;
       if (pending.has(t.id)) return 1;
+      if (t.pr && synchronized.has(t.pr)) return 0.9;
       if (
         group &&
         t.state === "COMPLETED" &&
@@ -339,7 +340,7 @@ export class LoopCycle {
         !this.recent.has(board.workspace + "/" + t.id)
       )
         return 0.75;
-      return t.pr && synchronized.has(t.pr) ? 0.5 : 0;
+      return 0;
     };
     relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;

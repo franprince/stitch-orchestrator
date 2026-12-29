@@ -18,3 +18,7 @@ Persist the latest observed PC queue time with the active group. Use the current
 ## Pending direct runs
 
 Verify the direct job independently of the workflow status in the worker and PC dispatcher. Renew the group wait only on fresh evidence for a pending run.
+
+## Keep an individual turn after a branch update
+
+Use the exact previous head and the workspace's sent update receipt to bind a short review window to the new head in bookmark_groups. Reuse Loop review and fresh offers before selecting the new revision for individual verification. Give unvisited synchronized heads a chance ahead of ordinary unvisited tasks. Check restart, expiry and competing selections in the scheduler tests and verify the deployed queue against GitHub.
