@@ -4668,6 +4668,353 @@ test("LoopCycle.advance prefetches pending Claude ref checks concurrently, caps 
   expect(tasks[4].progress).toBe("En cola de revisión.");
 });
 
+test("LoopCycle.advance skips ineligible tasks before checkLimit and queues excess tasks without prefetching them", async () => {
+  const s = fixture();
+  s.cycle.env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_review",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
+  };
+  const effects = new LoopEffects(s.db);
+  const makeRow = (num: number, sha: string, baseBranch = "develop") => ({
+    repo,
+    num,
+    title: `PR ${num}`,
+    sha,
+    base: baseBranch,
+    state: "OPEN" as const,
+    draft: false,
+    merged: false,
+    conflict: false,
+    rejected: false,
+    reviewed: false,
+    checks: false,
+    modified: false,
+    scope: { status: "ok" as const },
+    updated: "2026-12-24T00:00:00Z",
+    head: `stitch/pr-${num}`,
+  });
+
+  // 4 ineligible tasks that must neither consume checkLimit slots nor trigger ref prefetches.
+  const missingTask: LoopTask = {
+    id: "missing-board",
+    title: "Missing from board",
+    assessment: "a-missing",
+    insights: ["i-missing"],
+    goals: ["g-missing"],
+    updated: 1,
+    state: "COMPLETED",
+    pr: 301,
+  };
+  const ambigTask: LoopTask = {
+    id: "ambig",
+    title: "Ambiguous PR",
+    assessment: "a-ambig",
+    insights: ["i-ambig"],
+    goals: ["g-ambig"],
+    updated: 1,
+    state: "COMPLETED",
+    pr: 302,
+    ambiguousPR: true,
+  };
+  const wrongBaseTask: LoopTask = {
+    id: "wrong-base",
+    title: "Wrong base PR",
+    assessment: "a-base",
+    insights: ["i-base"],
+    goals: ["g-base"],
+    updated: 1,
+    state: "COMPLETED",
+    pr: 303,
+  };
+  const activeTask: LoopTask = {
+    id: "active-working",
+    title: "Still working",
+    assessment: "a-active",
+    insights: ["i-active"],
+    goals: ["g-active"],
+    updated: Date.now(),
+    state: "ACTIVE",
+  };
+
+  // 8 eligible tasks: 5 in-progress (consume checkLimit slots 1..5), 2 pending within checkLimit (slots 6..7),
+  // and 1 pending beyond checkLimit (= 3 + reviewSlots.project = 7).
+  const eligibleTasks: LoopTask[] = [];
+  const rows = [
+    makeRow(301, "a".repeat(40)),
+    makeRow(302, "b".repeat(40)),
+    makeRow(303, "c".repeat(40), "main"),
+  ];
+  const history: Batch[] = [];
+  const goals: Goal[] = [
+    { id: "g-missing", title: "Goal missing", health: 2 },
+    { id: "g-ambig", title: "Goal ambig", health: 2 },
+    { id: "g-base", title: "Goal base", health: 2 },
+    { id: "g-active", title: "Goal active", health: 2 },
+  ];
+  const activeInsights = [
+    { id: "i-missing", title: "Insight missing", goals: ["g-missing"], updated: 1 },
+    { id: "i-ambig", title: "Insight ambig", goals: ["g-ambig"], updated: 1 },
+    { id: "i-base", title: "Insight base", goals: ["g-base"], updated: 1 },
+    { id: "i-active", title: "Insight active", goals: ["g-active"], updated: 1 },
+  ];
+
+  // Record a pending job even for missing/wrongBase so we verify guards prevent prefetching them.
+  await effects.once(repo, "routine-review", `${repo}/301`, "rev-301", async () =>
+    JSON.stringify({ pr: 301, sha: "a".repeat(40), id: "job-missing", provider: "claude" }),
+  );
+  await effects.once(repo, "routine-review", `${repo}/303`, "rev-303", async () =>
+    JSON.stringify({ pr: 303, sha: "c".repeat(40), id: "job-base", provider: "claude" }),
+  );
+
+  for (let n = 1; n <= 8; n++) {
+    const prNum = 310 + n;
+    const sha = String(n).repeat(40);
+    eligibleTasks.push({
+      id: `e${n}`,
+      title: `Eligible ${n}`,
+      assessment: `a-e${n}`,
+      insights: [`i-e${n}`],
+      goals: [`g-e${n}`],
+      updated: 1,
+      state: "COMPLETED",
+      pr: prNum,
+    });
+    goals.push({ id: `g-e${n}`, title: `Goal e${n}`, health: 2 });
+    activeInsights.push({ id: `i-e${n}`, title: `Insight e${n}`, goals: [`g-e${n}`], updated: 1 });
+    rows.push(makeRow(prNum, sha));
+    if (n <= 5) {
+      history.push({
+        repo,
+        id: `b-e${n}`,
+        state: "awaiting",
+        started: 1,
+        base_sha: base,
+        attempt: 1,
+        items: [{ pr: prNum, head_sha: sha, paths: ["src/calc.ts"], lines: 2 }],
+      });
+    }
+    await effects.once(repo, "routine-review", `${repo}/${prNum}`, `rev-e${n}`, async () =>
+      JSON.stringify({ pr: prNum, sha, id: `job-e${n}`, provider: "claude" }),
+    );
+  }
+
+  const allTasks = [missingTask, ambigTask, wrongBaseTask, activeTask, ...eligibleTasks];
+  s.board.tasks = [ambigTask, wrongBaseTask, activeTask, ...eligibleTasks];
+  s.board.goals = goals;
+  s.board.activeInsights = activeInsights;
+  s.board.etags = new Map(activeInsights.map((i) => [i.id, `etag-${i.id}`]));
+
+  const refPaths: string[] = [];
+  s.cycle.client = () => async (path, method, data) => {
+    if (path.startsWith("git/matching-refs/heads/claude/review-")) {
+      refPaths.push(path);
+      return [];
+    }
+    return s.api(path, method, data);
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: allTasks,
+    rows,
+    history,
+    current: () => true,
+  });
+
+  // Only e6 and e7 (slots 6 and 7 of checkLimit = 7) are prefetched; ineligible tasks and e8 are not.
+  expect(refPaths.sort()).toEqual([
+    "git/matching-refs/heads/claude/review-job-e6",
+    "git/matching-refs/heads/claude/review-job-e7",
+  ]);
+  expect(goals.find((g) => g.id === "g-missing")?.progress).toBe("Esperando la tarea en Stitch.");
+  expect(ambigTask.progress).toBe("La asociación del PR es ambigua.");
+  expect(wrongBaseTask.progress).toBe("Falta confirmar el PR a develop.");
+  expect(activeTask.progress).toBe("Stitch está trabajando.");
+  for (let n = 1; n <= 5; n++) {
+    expect(eligibleTasks[n - 1].progress).toBe("Integración o pausa de revisión en curso.");
+  }
+  expect(eligibleTasks[5].progress).toBe("Esperando el resultado de la rutina de Claude.");
+  expect(eligibleTasks[6].progress).toBe("Esperando el resultado de la rutina de Claude.");
+  expect(eligibleTasks[7].progress).toBe("En cola de verificación.");
+});
+
+test("LoopCycle.advance revalidates cached reviewContext on currentHold changes and uses fallback ref lookup when unprefetched", async () => {
+  const s = fixture();
+  s.cycle.env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_review",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
+  };
+  s.cycle.batches = [repo];
+  s.cycle.resume = () => true;
+  let holdDropValid = true;
+  let holdRiseValid = false;
+  s.cycle.currentHold = (batch) => {
+    if (batch.id === "hold-drop") return holdDropValid;
+    if (batch.id === "hold-rise-miss" || batch.id === "hold-rise-hit") return holdRiseValid;
+    return false;
+  };
+
+  const effects = new LoopEffects(s.db);
+  const reason = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
+  const specs = [
+    { id: "t1", pr: 321, sha: "1".repeat(40), jobId: "job-1" },
+    { id: "t2", pr: 322, sha: "2".repeat(40), jobId: "job-2", batchId: "hold-drop" },
+    { id: "t3", pr: 323, sha: "3".repeat(40), jobId: "job-3", batchId: "hold-rise-miss" },
+    { id: "t4", pr: 324, sha: "4".repeat(40), jobId: "job-4", batchId: "hold-rise-hit" },
+  ];
+  const tasks: LoopTask[] = [];
+  const rows = [];
+  const history: Batch[] = [];
+  const goals: Goal[] = [];
+  const activeInsights = [];
+
+  for (const spec of specs) {
+    tasks.push({
+      id: spec.id,
+      title: `Task ${spec.id}`,
+      assessment: `a-${spec.id}`,
+      insights: [`i-${spec.id}`],
+      goals: [`g-${spec.id}`],
+      updated: 1,
+      state: "COMPLETED",
+      pr: spec.pr,
+    });
+    goals.push({ id: `g-${spec.id}`, title: `Goal ${spec.id}`, health: 2 });
+    activeInsights.push({
+      id: `i-${spec.id}`,
+      title: `Insight ${spec.id}`,
+      goals: [`g-${spec.id}`],
+      updated: 1,
+    });
+    rows.push({
+      repo,
+      num: spec.pr,
+      title: `PR ${spec.pr}`,
+      sha: spec.sha,
+      base: "develop",
+      state: "OPEN" as const,
+      draft: false,
+      merged: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      checks: false,
+      modified: false,
+      scope: { status: "ok" as const },
+      updated: "2026-12-24T00:00:00Z",
+      head: `stitch/${spec.id}`,
+    });
+    if (spec.batchId) {
+      history.push({
+        repo,
+        id: spec.batchId,
+        state: "observing",
+        started: 1,
+        base_sha: base,
+        attempt: 1,
+        items: [{ pr: spec.pr, head_sha: spec.sha, paths: ["src/calc.ts"], lines: 2 }],
+        astra: { interrupted: true },
+        message: reason,
+        recovery: [{ pr: spec.pr, sha: spec.sha, status: "observing", reason }],
+      });
+    }
+    await effects.once(repo, "routine-review", `${repo}/${spec.pr}`, `rev-${spec.id}`, async () =>
+      JSON.stringify({ pr: spec.pr, sha: spec.sha, id: spec.jobId, provider: "claude" }),
+    );
+  }
+
+  s.board.tasks = tasks;
+  s.board.goals = goals;
+  s.board.activeInsights = activeInsights;
+  s.board.etags = new Map(activeInsights.map((i) => [i.id, `etag-${i.id}`]));
+  s.google.readTask = async (_r, _b, id) => structuredClone(tasks.find((t) => t.id === id)!);
+  s.google.insight = async (_r, _b, id) => ({ state: "ACTIVE", etag: `etag-${id}` });
+
+  const refEvents: string[] = [];
+  const rowByPr = new Map(rows.map((r) => [r.num, r]));
+  s.cycle.client = () => async (path, method, data) => {
+    if (path.startsWith("git/matching-refs/heads/claude/review-")) {
+      refEvents.push(path);
+      if (path.endsWith("job-1") || path.endsWith("job-2") || path.endsWith("job-4")) {
+        const branch = path.slice("git/matching-refs/".length);
+        return [{ ref: `refs/${branch}`, object: { type: "commit", sha: "d".repeat(40) } }];
+      }
+      // Return a prefix-only ref for job-3 to verify exact refs/ match in the fallback helper.
+      if (path.endsWith("job-3")) {
+        return [
+          {
+            ref: "refs/heads/claude/review-job-3-extra",
+            object: { type: "commit", sha: "d".repeat(40) },
+          },
+        ];
+      }
+      return [];
+    }
+    const pullMatch = /^pulls\/(\d+)$/.exec(path);
+    if (pullMatch) {
+      const prNum = Number(pullMatch[1]);
+      const row = rowByPr.get(prNum);
+      if (row) {
+        return {
+          ...s.pr,
+          number: prNum,
+          head: { sha: row.sha, ref: row.head, repo: { full_name: "franprince/" + repo } },
+          base: { sha: base, ref: "develop" },
+        };
+      }
+    }
+    if (/^pulls\/\d+\/files\?per_page=100$/.test(path)) return s.files;
+    return s.api(path, method, data);
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  const inspectedTasks: string[] = [];
+  const review = (cycle as unknown as { review: LoopReview }).review;
+  const origInspect = review.inspect.bind(review);
+  review.inspect = async (...args) => {
+    const taskId = args[2].id;
+    inspectedTasks.push(taskId);
+    refEvents.push(`inspect:${taskId}`);
+    if (taskId === "t1") {
+      // Simulate currentHold changing after prefetch completes and before t2..t4 run in the main loop.
+      holdDropValid = false;
+      holdRiseValid = true;
+    }
+    return await origInspect(...args);
+  };
+
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks,
+    rows,
+    history,
+    current: () => true,
+  });
+
+  // t1 and t2 were prefetched before inspect:t1; t3 and t4 were looked up via the main-loop fallback.
+  const inspectIndex = refEvents.indexOf("inspect:t1");
+  expect(inspectIndex).toBe(2);
+  expect(refEvents.slice(0, inspectIndex).sort()).toEqual([
+    "git/matching-refs/heads/claude/review-job-1",
+    "git/matching-refs/heads/claude/review-job-2",
+  ]);
+  expect(refEvents.slice(inspectIndex + 1)).toEqual([
+    "git/matching-refs/heads/claude/review-job-3",
+    "git/matching-refs/heads/claude/review-job-4",
+    "inspect:t4",
+  ]);
+  // t2 paused after currentHold flipped false; t3 waited on non-exact ref; t4 inspected on exact ref.
+  expect(inspectedTasks).toEqual(["t1", "t4"]);
+  expect(tasks[1].progress).toBe("Integración o pausa de revisión en curso.");
+  expect(tasks[2].progress).toBe("Esperando el resultado de la rutina de Claude.");
+});
+
 test("LoopCycle.followUp reads linked goals concurrently and stops early on stale goal or invalidation", async () => {
   const makeStalled = (staleGoalId?: string, invalidateOnGoal?: string) => {
     const s = fixture();

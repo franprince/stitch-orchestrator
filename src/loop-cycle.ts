@@ -534,6 +534,46 @@ export class LoopCycle {
         blockedIdleRetry,
       };
     };
+    const checkLimit = 3 + (subscription ? reviewSlots.project : 0);
+    const checkEligibility = (
+      t: LoopTask,
+    ): { wait: string } | { row: ClassifiedRow | undefined; stalled: boolean } => {
+      if (!board.tasks.some((v) => v.id === t.id))
+        return { wait: t.state === "UNKNOWN" ? unknown : "Esperando la tarea en Stitch." };
+      if (
+        t.ambiguousPR ||
+        (t.pr && board.tasks.some((o) => o !== t && o.id !== t.id && o.pr === t.pr))
+      )
+        return { wait: "La asociación del PR es ambigua." };
+      const row = t.pr ? rows.get(t.pr) : undefined;
+      if (t.pr && row?.base !== "develop") return { wait: "Falta confirmar el PR a develop." };
+      if (!terminal.has(t.state) && stopped(t)) {
+        const stopState = this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state;
+        if (stopState !== "retry")
+          return {
+            wait:
+              stopState === "refused"
+                ? refused
+                : "Detención solicitada sin confirmar. Se conserva el turno.",
+          };
+      }
+      const stalled = isStalled(t);
+      if (
+        !stalled &&
+        !terminal.has(t.state) &&
+        !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state) &&
+        (!t.insights.length || isLive(t))
+      )
+        return { wait: "Stitch está trabajando." };
+      return { row, stalled };
+    };
+    const hasClaudeReviewRef = async (row: Row, jobId: string) => {
+      const api = (this.config.client ?? loopPullAPI)(repo, row.num, row.sha);
+      const branch = "heads/claude/review-" + jobId;
+      const refs = await api("git/matching-refs/" + branch);
+      return Array.isArray(refs) && refs.some((r) => r.ref === "refs/" + branch);
+    };
+    const prefetchedContexts = new Map<string, ReturnType<typeof reviewContext>>();
     const prefetchedRefs = new Map<
       string,
       { ok: true; ready: boolean } | { ok: false; error: unknown }
@@ -547,26 +587,10 @@ export class LoopCycle {
       }> = [];
       let simChecked = 0;
       for (const t of relevant) {
-        if (!board.tasks.some((v) => v.id === t.id)) continue;
-        if (
-          t.ambiguousPR ||
-          (t.pr && board.tasks.some((o) => o !== t && o.id !== t.id && o.pr === t.pr))
-        )
-          continue;
-        const row = t.pr ? rows.get(t.pr) : undefined;
-        if (t.pr && row?.base !== "develop") continue;
-        if (!terminal.has(t.state) && stopped(t)) {
-          const stopState = this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state;
-          if (stopState !== "retry") continue;
-        }
-        if (
-          !isStalled(t) &&
-          !terminal.has(t.state) &&
-          !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state) &&
-          (!t.insights.length || isLive(t))
-        )
-          continue;
-        if (simChecked++ >= 3 + reviewSlots.project) break;
+        const eligibility = checkEligibility(t);
+        if ("wait" in eligibility) continue;
+        const { row } = eligibility;
+        if (simChecked++ >= checkLimit) break;
         if (row?.state !== "OPEN" || row.integrated || !pending.has(t.id)) continue;
         if (!terminal.has(t.state) && !isLive(t) && t.insights.length) continue;
         const job = prior.get(row.num);
@@ -574,6 +598,7 @@ export class LoopCycle {
         const state = reviewContext(t, row);
         if (state.inProgress || state.blockedStranded || state.blockedIdleRetry) continue;
         if (!state.eligible()) continue;
+        prefetchedContexts.set(t.id, state);
         prefetchTargets.push({ id: t.id, row, jobId: job.id, eligible: state.eligible });
         if (prefetchTargets.length >= reviewSlots.project) break;
       }
@@ -583,14 +608,8 @@ export class LoopCycle {
           reviewSlots.project,
           async ({ id, row, jobId, eligible }) => {
             if (githubRetryAt() || !eligible()) return;
-            const api = (this.config.client ?? loopPullAPI)(repo, row.num, row.sha);
-            const branch = "heads/claude/review-" + jobId;
             try {
-              const refs = await api("git/matching-refs/" + branch);
-              prefetchedRefs.set(id, {
-                ok: true,
-                ready: Array.isArray(refs) && refs.some((r) => r.ref === "refs/" + branch),
-              });
+              prefetchedRefs.set(id, { ok: true, ready: await hasClaudeReviewRef(row, jobId) });
             } catch (error) {
               prefetchedRefs.set(id, { ok: false, error });
             }
@@ -607,49 +626,17 @@ export class LoopCycle {
     };
     for (const t of relevant) {
       if (!current()) return;
-      if (!board.tasks.some((v) => v.id === t.id)) {
-        waiting(t, t.state === "UNKNOWN" ? unknown : "Esperando la tarea en Stitch.");
+      const eligibility = checkEligibility(t);
+      if ("wait" in eligibility) {
+        waiting(t, eligibility.wait);
         continue;
       }
-      if (
-        t.ambiguousPR ||
-        (t.pr && board.tasks.some((o) => o !== t && o.id !== t.id && o.pr === t.pr))
-      ) {
-        waiting(t, "La asociación del PR es ambigua.");
-        continue;
-      }
-      const row = t.pr ? rows.get(t.pr) : undefined;
-      if (t.pr && row?.base !== "develop") {
-        waiting(t, "Falta confirmar el PR a develop.");
-        continue;
-      }
-      if (!terminal.has(t.state) && stopped(t)) {
-        const stopState = this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state;
-        if (stopState !== "retry") {
-          waiting(
-            t,
-            stopState === "refused"
-              ? refused
-              : "Detención solicitada sin confirmar. Se conserva el turno.",
-          );
-          continue;
-        }
-      }
-      const subject = board.workspace + "/" + t.id;
-      const stalled = isStalled(t);
-      if (
-        !stalled &&
-        !terminal.has(t.state) &&
-        !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state) &&
-        (!t.insights.length || isLive(t))
-      ) {
-        waiting(t, "Stitch está trabajando.");
-        continue;
-      }
-      if (checked++ >= 3 + (subscription ? reviewSlots.project : 0)) {
+      const { row, stalled } = eligibility;
+      if (checked++ >= checkLimit) {
         waiting(t, "En cola de verificación.");
         continue;
       }
+      const subject = board.workspace + "/" + t.id;
       const visit = board.workspace + "/" + t.id;
       const lastVisit = this.recent.get(visit);
       this.recent.set(visit, Date.now());
@@ -658,6 +645,7 @@ export class LoopCycle {
           waiting(t, await this.finish(ctx, t, true));
           continue;
         }
+        const cached = prefetchedContexts.get(t.id);
         const {
           batch,
           closing,
@@ -671,7 +659,7 @@ export class LoopCycle {
           blockedStranded,
           mustRevise,
           blockedIdleRetry,
-        } = reviewContext(t, row);
+        } = cached?.eligible() ? cached : reviewContext(t, row);
         if (inProgress) {
           waiting(t, "Integración o pausa de revisión en curso.");
           continue;
@@ -765,10 +753,7 @@ export class LoopCycle {
             if (!prefetched.ok) throw prefetched.error;
             hasRef = prefetched.ready;
           } else {
-            const api = (this.config.client ?? loopPullAPI)(repo, row.num, row.sha);
-            const branch = "heads/claude/review-" + job.id;
-            const refs = await api("git/matching-refs/" + branch);
-            hasRef = Array.isArray(refs) && refs.some((r) => r.ref === "refs/" + branch);
+            hasRef = await hasClaudeReviewRef(row, job.id);
           }
           if (!eligible()) return;
           if (!hasRef) {
