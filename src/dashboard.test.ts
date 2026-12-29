@@ -2944,6 +2944,8 @@ function createPanelHarness(
       showStatus,
       healthDetail,
       openHelp,
+      selectHelpTopic,
+      filterHelp,
       showDetail,
       confirmMerge,
       confirmReview,
@@ -8486,8 +8488,9 @@ test("dashboard markup configures ARIA groups, Loops live region, persistent not
 
   // Requirement 6: #guide is programmatically focusable
   expect(page).toContain('<h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>');
+  expect(page).not.toContain("reintentar descartes");
   expect(page).toContain(
-    "<strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, reintentar descartes o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes.",
+    "<strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, <strong>Reintentar consulta</strong> o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes.",
   );
   expect(page).toContain(
     "sigue contando en el cupo de <strong>Consultas por API en 24 h</strong>; un disparo de rutina de Claude ya enviado se deja terminar para conservar su sesión y evitar duplicados.",
@@ -27492,4 +27495,334 @@ test("manual release 409 without snapshot or with zero publishable projects keep
   );
   expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
   expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
+});
+
+test("#help renders search, four topic tabs, plain-language default copy, and collapsed Detalles técnicos disclosures", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  const helpButtons = page.match(/<button[^>]*data-help[^>]*>/g) ?? [];
+  expect(helpButtons.length).toBeGreaterThanOrEqual(4);
+  for (const tag of helpButtons) {
+    expect(tag).toContain('aria-haspopup="dialog"');
+    expect(tag).toMatch(/data-help-topic="(resumen|loops|lotes|metricas|auto)"/);
+  }
+  expect(page).toContain('data-help data-help-topic="lotes"');
+  expect(page).toContain('data-help data-help-topic="resumen"');
+
+  const helpMatch = page.match(/<dialog id="help"[\s\S]*?<\/dialog>/);
+  expect(helpMatch).toBeTruthy();
+  const helpHtml = helpMatch![0];
+
+  expect(helpHtml).toContain('id="help-search"');
+  expect(helpHtml).toContain('id="help-clear"');
+  expect(helpHtml).toContain('id="help-empty"');
+  expect(helpHtml).toContain('id="batch-rule"');
+  expect(helpHtml).toContain('<ol class="steps">');
+  expect(helpHtml.match(/<dl class="guide">/g)?.length).toBe(2);
+
+  for (const topic of ["resumen", "loops", "lotes", "metricas"]) {
+    expect(helpHtml).toContain(`data-topic="${topic}"`);
+    expect(helpHtml).toContain(`data-help-panel="${topic}"`);
+  }
+
+  // Inaccurate UI claim and internal Python AST heuristics are completely removed
+  expect(helpHtml).not.toContain("reintentar descartes");
+  expect(helpHtml).not.toContain("EXPECTED_");
+  expect(helpHtml).not.toContain("pytest.raises");
+  expect(helpHtml).toContain("Reintentar consulta");
+
+  // Technical disclosures are native <details> collapsed by default
+  const detailsBlocks = helpHtml.match(/<details\b[^>]*>[\s\S]*?<\/details>/g) ?? [];
+  expect(detailsBlocks.length).toBeGreaterThanOrEqual(4);
+  for (const block of detailsBlocks) {
+    expect(block).not.toMatch(/<details\b[^>]*\bopen\b/);
+    expect(block).toContain("Detalles técnicos");
+  }
+
+  // Default visible HTML keeps closed <details> summaries and omits only collapsible bodies
+  const defaultVisibleHtml = helpHtml.replace(
+    /<details\b[^>]*>[\s\S]*?<\/details>/g,
+    (block) => block.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? "",
+  );
+  expect(defaultVisibleHtml).toContain("Detalles técnicos");
+  expect(defaultVisibleHtml).not.toContain("HTTP 429");
+  expect(defaultVisibleHtml).not.toContain("Retry-After");
+  expect(defaultVisibleHtml).not.toContain("80 °C");
+  expect(defaultVisibleHtml).not.toContain("stitch-ci");
+  expect(defaultVisibleHtml).not.toContain("<code>advice</code>");
+  expect(defaultVisibleHtml).not.toContain("<code>history</code>");
+
+  // Technical specs remain searchable inside collapsed Detalles técnicos bodies
+  const collapsedDetailsBodies = detailsBlocks
+    .map((block) => block.replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/, ""))
+    .join("\n");
+  expect(collapsedDetailsBodies).toContain("HTTP 429");
+  expect(collapsedDetailsBodies).toContain("Retry-After");
+  expect(collapsedDetailsBodies).toContain("80 °C");
+  expect(collapsedDetailsBodies).toContain("stitch-ci");
+  expect(collapsedDetailsBodies).toContain("<code>repo</code>");
+  expect(collapsedDetailsBodies).toContain("<code>page</code>");
+});
+
+test("openHelp selects contextual topics, infers active view, and filterHelp searches across topics with auto-expanding details", () => {
+  const { api, document, location } = createPanelHarness(sampleSnapshot(), { hash: "#resumen" });
+
+  const makeMockNode = (tagName: string, attrs: Record<string, string> = {}, text = "") => {
+    const attrMap = new Map<string, string>(Object.entries(attrs));
+    const dataset: Record<string, string> = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        dataset[camel] = v;
+      }
+    }
+    const node: any = {
+      tagName: tagName.toUpperCase(),
+      hidden: false,
+      open: false,
+      tabIndex: 0,
+      textContent: text,
+      dataset,
+      children: [] as any[],
+      setAttribute(name: string, value: string) {
+        attrMap.set(name, String(value));
+      },
+      getAttribute(name: string) {
+        return attrMap.get(name) ?? null;
+      },
+      removeAttribute(name: string) {
+        attrMap.delete(name);
+      },
+      querySelectorAll(sel: string) {
+        const out: any[] = [];
+        const walkNodes = (curr: any) => {
+          for (const child of curr.children ?? []) {
+            const match =
+              (sel === "[data-topic]" && child.getAttribute("data-topic") !== null) ||
+              (sel === "[data-help-panel]" && child.getAttribute("data-help-panel") !== null) ||
+              (sel === "[data-help-item]" && child.getAttribute("data-help-item") !== null) ||
+              (sel === "details[data-search-opened]" &&
+                child.tagName === "DETAILS" &&
+                (child.dataset.searchOpened === "1" ||
+                  child.getAttribute("data-search-opened") === "1"));
+            if (match) out.push(child);
+            walkNodes(child);
+          }
+        };
+        walkNodes(node);
+        return out;
+      },
+    };
+    return node;
+  };
+
+  const helpDialog = document.getElementById("help");
+  const helpBody = makeMockNode("div", { class: "dialog-body" });
+  helpBody.scrollTop = 180;
+  const searchInput = document.getElementById("help-search");
+  const clearBtn = document.getElementById("help-clear");
+  const statusEl = document.getElementById("help-status");
+  const emptyEl = document.getElementById("help-empty");
+
+  const tabs = [
+    makeMockNode("button", { "data-topic": "resumen", "aria-selected": "true" }),
+    makeMockNode("button", { "data-topic": "loops", "aria-selected": "false" }),
+    makeMockNode("button", { "data-topic": "lotes", "aria-selected": "false" }),
+    makeMockNode("button", { "data-topic": "metricas", "aria-selected": "false" }),
+  ];
+
+  const resumenCard = makeMockNode(
+    "article",
+    { "data-help-item": "" },
+    "Configuración de revisores y límites",
+  );
+  const loopsCard = makeMockNode(
+    "article",
+    { "data-help-item": "" },
+    "Acciones manuales: Usá Reintentar consulta o Actualizar loops.",
+  );
+  const loopsDetails = makeMockNode(
+    "details",
+    { "data-help-item": "" },
+    "Detalles técnicos: Ante HTTP 429 respeta Retry-After hasta 1 hora.",
+  );
+  const lotesGlossary = makeMockNode(
+    "div",
+    { "data-help-item": "" },
+    "Bloqueado: Hay una condición pendiente.",
+  );
+  const metricasCard = makeMockNode(
+    "article",
+    { "data-help-item": "" },
+    "Métricas y conteos: Abiertos, Revisados, Modificados, Rechazados.",
+  );
+
+  const panels = [
+    Object.assign(
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "resumen",
+        "data-help-label": "Resumen y configuración",
+      }),
+      { children: [resumenCard] },
+    ),
+    Object.assign(
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "loops",
+        "data-help-label": "Loops",
+      }),
+      { children: [loopsCard, loopsDetails], hidden: true },
+    ),
+    Object.assign(
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "lotes",
+        "data-help-label": "Lotes y PRs",
+      }),
+      { children: [lotesGlossary], hidden: true },
+    ),
+    Object.assign(
+      makeMockNode("section", {
+        role: "tabpanel",
+        "data-help-panel": "metricas",
+        "data-help-label": "Métricas y conteos",
+      }),
+      { children: [metricasCard], hidden: true },
+    ),
+  ];
+
+  const classes = new Set<string>();
+  helpDialog.classList = {
+    add: (c: string) => classes.add(c),
+    remove: (c: string) => classes.delete(c),
+    contains: (c: string) => classes.has(c),
+  };
+  helpDialog.children = [...tabs, ...panels];
+  helpDialog.querySelector = (sel: string) => (sel === ".dialog-body" ? helpBody : null);
+  helpDialog.querySelectorAll = (sel: string) => {
+    const out: any[] = [];
+    const walkNodes = (list: any[]) => {
+      for (const child of list) {
+        const match =
+          (sel === "[data-topic]" && child.getAttribute("data-topic") !== null) ||
+          (sel === "[data-help-panel]" && child.getAttribute("data-help-panel") !== null) ||
+          (sel === "[data-help-item]" && child.getAttribute("data-help-item") !== null) ||
+          (sel === "details[data-search-opened]" &&
+            child.tagName === "DETAILS" &&
+            (child.dataset.searchOpened === "1" ||
+              child.getAttribute("data-search-opened") === "1"));
+        if (match) out.push(child);
+        if (child.children?.length) walkNodes(child.children);
+      }
+    };
+    walkNodes(helpDialog.children);
+    return out;
+  };
+
+  // 1. Explicit contextual topic selection clears search and resets scroll
+  searchInput.value = "previo";
+  api.openHelp("lotes");
+  expect(helpDialog.open).toBeTrue();
+  expect(searchInput.value).toBe("");
+  expect(helpBody.scrollTop).toBe(0);
+  expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+  expect(panels[2].hidden).toBeFalse();
+  expect(panels[0].hidden).toBeTrue();
+
+  // 2. Auto topic inference from active dashboard hash
+  location.hash = "#loops";
+  api.openHelp("auto");
+  expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+  expect(panels[1].hidden).toBeFalse();
+
+  location.hash = "#prs";
+  api.openHelp();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(panels[3].hidden).toBeFalse();
+
+  // 3. Accent-insensitive search across all topics
+  const metricHits = api.filterHelp("metricas");
+  expect(metricHits).toBe(1);
+  expect(classes.has("help-searching")).toBeTrue();
+  expect(clearBtn.hidden).toBeFalse();
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels[0].hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(panels[3].getAttribute("role")).toBe("tabpanel");
+  expect(statusEl.textContent).toContain("1 resultado");
+
+  // 4. Cross-topic search (active topic is "metricas", match is only in "loops")
+  // syncs tab selection to the visible topic and auto-expands <details>
+  expect(loopsDetails.open).toBeFalse();
+  const techHits = api.filterHelp("HTTP 429");
+  expect(techHits).toBe(1);
+  expect(panels[1].hidden).toBeFalse();
+  expect(panels[3].hidden).toBeTrue();
+  expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[1].tabIndex).toBe(0);
+  expect(tabs[3].getAttribute("aria-selected")).toBe("false");
+  expect(tabs[3].tabIndex).toBe(-1);
+  expect(panels[1].getAttribute("role")).toBe("tabpanel");
+  expect(loopsDetails.hidden).toBeFalse();
+  expect(loopsDetails.open).toBeTrue();
+  expect(loopsDetails.dataset.searchOpened).toBe("1");
+
+  // 5. Multi-topic search clears single-tab selection and exposes result panels as regions
+  const multiHits = api.filterHelp("revis");
+  expect(multiHits).toBe(2);
+  expect(panels[0].hidden).toBeFalse();
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels[1].hidden).toBeTrue();
+  expect(panels[2].hidden).toBeTrue();
+  expect(tabs.every((t) => t.getAttribute("aria-selected") === "false")).toBeTrue();
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(tabs[0].tabIndex).toBe(-1);
+  expect(panels.every((p) => p.getAttribute("role") === "region")).toBeTrue();
+
+  // 6. Clearing search restores previously active topic ("metricas"), tabpanel roles, and collapses details
+  api.filterHelp("");
+  expect(loopsDetails.open).toBeFalse();
+  expect(classes.has("help-searching")).toBeFalse();
+  expect(clearBtn.hidden).toBeTrue();
+  expect(statusEl.hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(tabs[3].tabIndex).toBe(0);
+  expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+  expect(tabs[1].tabIndex).toBe(-1);
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels[1].hidden).toBeTrue();
+  expect(panels.every((p) => p.getAttribute("role") === "tabpanel")).toBeTrue();
+
+  // 7. Empty state when no topic matches deselects all tabs and restores on clear
+  const zeroHits = api.filterHelp("termino-inexistente-xyz");
+  expect(zeroHits).toBe(0);
+  expect(emptyEl.hidden).toBeFalse();
+  expect(statusEl.textContent).toContain("Sin resultados");
+  expect(panels.every((p) => p.hidden)).toBeTrue();
+  expect(tabs.every((t) => t.getAttribute("aria-selected") === "false")).toBeTrue();
+  expect(tabs[3].tabIndex).toBe(0);
+
+  api.filterHelp("");
+  expect(emptyEl.hidden).toBeTrue();
+  expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+  expect(panels[3].hidden).toBeFalse();
+  expect(panels.every((p) => p.getAttribute("role") === "tabpanel")).toBeTrue();
+});
+
+test("panel.css stacks full-width .picker above #loop-settings at max-width: 600px without requiring #new", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  const mobileBlock = css.match(/@media\s*\(max-width:\s*600px\)\s*\{[\s\S]*?\n\}/);
+  expect(mobileBlock).not.toBeNull();
+  const block = mobileBlock?.[0] ?? "";
+  expect(block).toMatch(
+    /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s*\{[^}]*flex-wrap:\s*wrap;[^}]*width:\s*100%;/s,
+  );
+  expect(block).toMatch(
+    /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s+\.picker\s*\{[^}]*flex-basis:\s*100%;[^}]*max-width:\s*none;[^}]*min-width:\s*0;/s,
+  );
+  expect(block).not.toContain(":has(#new:not([hidden]))");
 });
