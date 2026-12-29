@@ -416,7 +416,13 @@ async function disconnectedRelease() {
     runner_id: 500 + i,
     runner_name: "stitch-" + String(i).padStart(16, "0"),
     check_run_url: `https://api.github.com/repos/${fullName(store)}/check-runs/${40 + i}`,
-    steps: [{ name: "Run checks", status: "completed", conclusion: i ? "success" : "cancelled" }],
+    steps: [
+      {
+        name: "Run checks",
+        status: "completed",
+        conclusion: (i ? "success" : "cancelled") as string | null,
+      },
+    ],
   }));
   const api: API = async (path, ...args) => {
     if (path.startsWith("actions/runs?")) return { total_count: 2, workflow_runs: [run, s.run] };
@@ -486,6 +492,29 @@ test("a scheduled release reserves one runner recovery and waits for the exact s
   expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
   expect(s.writes).toEqual([...writes, "pulls/353/merge"]);
   expect(s.queue()).toEqual([]);
+});
+
+test("an interrupted sibling can accompany runner loss only on the reported first attempt", async () => {
+  for (const conclusion of ["failure", "cancelled"]) {
+    const s = await disconnectedRelease();
+    s.run.conclusion = conclusion;
+    const job = s.jobs[1];
+    job.conclusion = "cancelled";
+    job.steps.push({ name: "Run verify", status: "in_progress", conclusion: null });
+    job.steps.push({ name: "Cleanup", status: "pending", conclusion: null });
+    job.steps[0].conclusion = "failure";
+    expect(await s.recover()).toBeFalse();
+    job.steps[0].conclusion = "success";
+    s.jobs[0].conclusion = "success";
+    expect(await s.recover()).toBeFalse();
+    s.jobs[0].conclusion = "failure";
+    expect(await s.recover()).toBeTrue();
+    expect(s.latest().state).toBe("checking");
+    expect(s.writes).not.toContain("pulls/353/merge");
+  }
+  const s = await disconnectedRelease();
+  s.run.conclusion = "cancelled";
+  expect(await s.recover()).toBeFalse();
 });
 
 test("runner recovery rejects mismatches, invalidated reviews, pauses and expired releases", async () => {

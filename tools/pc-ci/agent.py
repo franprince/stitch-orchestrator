@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 import native
 import production
 import postmerge
+import thermal_retry
 from enroll import OWNER, PROJECT, SETUP, TEMPLATE, VERIFY, WORKFLOW, green, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
@@ -240,13 +241,69 @@ def rejected(q, run, jobs, get):
     return bool(ids) and sorted(ids) == sorted(q["checkIds"]) and sorted(seen) == sorted(q["jobs"])
 
 
-def direct_run(q, run):
+def direct_run(q, run, attempt=1):
     actor = run.get("actor") or {}
     return (q["repo"] == OWNER + "/bookmark-save" and q.get("loop") is True
             and q["branch"].startswith("stitch/") and same_run(q, run)
-            and len(run["pull_requests"]) == 1 and run["run_attempt"] == 1
+            and len(run["pull_requests"]) == 1 and run["run_attempt"] == attempt
             and (actor.get("login") == OWNER or
                  (actor.get("login") == "google-labs-stitch[bot]" and actor.get("id") == 315546542)))
+
+
+def thermal_receipt(q):
+    return HOME / "dispatched" / ("thermal-%d" % q["thermal"]["run"])
+
+
+def thermal_target(q, history, content, get):
+    """Reprove the first PC assignment before retry, pickup and confirmation."""
+    latest = history[0]
+    failed = q["thermal"]
+    attempt = latest["run_attempt"]
+    if (q.get("loop") is not True or q["repo"] not in MANAGED or q["repo"] in REPOS
+            or target_base(q) != "develop" or not same_run(q, latest)
+            or len(latest["pull_requests"]) != 1 or latest["id"] != failed["run"]
+            or any(type(failed[k]) is not int or failed[k] <= 0 for k in ("run", "job", "until"))
+            or attempt not in (1, 2) or (attempt == 2 and latest["triggering_actor"]["login"] != OWNER)):
+        return
+    if q.get("direct"):
+        if (content != TEMPLATE or not direct_run(q, latest, attempt)
+                or q["run"] != latest["id"] or q["checkIds"] != [failed["job"]] or q["attempt"] != 1):
+            return
+        target = "stitch-direct-%d" % latest["id"]
+    else:
+        if (len(history) < 2 or history[1]["id"] != q["run"] or latest["actor"]["login"] != OWNER
+                or latest["id"] <= q["run"] or len(q["checkIds"]) != 1):
+            return
+        jobs = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (q["run"], q["attempt"]))
+        if jobs["total_count"] != 1 or len(jobs["jobs"]) != 1 or not rejected(q, history[1], jobs["jobs"], get):
+            return
+        target = "stitch-pc-%d" % latest["id"]
+    if thermal_retry.proven(HOME, q, target, get):
+        return target
+
+
+def thermal_action(q, history, content, get):
+    latest = history[0]
+    target = thermal_target(q, history, content, get)
+    if not target:
+        return
+    receipt = thermal_receipt(q)
+    if latest["run_attempt"] == 1:
+        if (latest["status"] == "completed" and latest["conclusion"] == "failure"
+                and not receipt.exists() and time.time() * 1000 < q["thermal"]["until"]):
+            return "thermal-retry"
+        return
+    if latest["status"] != "queued" or not receipt.is_file():
+        return
+    data = get("/actions/runs/%d/attempts/2/jobs?per_page=100" % latest["id"])
+    if data["total_count"] != 1 or len(data["jobs"]) != 1:
+        return
+    job = data["jobs"][0]
+    if (job["status"] == "queued" and job["runner_id"] in (0, None) and not job.get("runner_name")
+            and job["run_id"] == latest["id"] and job["run_attempt"] == 2 and job["labels"] == [target]
+            and job["name"] == VERIFY[0] and job["head_sha"] == q["head"]
+            and job["id"] > 0 and job["id"] != q["thermal"]["job"]):
+        return target
 
 
 def decide(q, get):
@@ -277,7 +334,7 @@ def decide(q, get):
     if not matches or not same_run(q, matches[0]):
         return
     latest = matches[0]
-    if latest["id"] != q["run"] and latest["status"] not in ("queued", "in_progress", "waiting", "pending"):
+    if "thermal" not in q and latest["id"] != q["run"] and latest["status"] not in ("queued", "in_progress", "waiting", "pending"):
         return
     original = next((r for r in matches if r["id"] == q["run"]), None)
     if not original:
@@ -294,6 +351,8 @@ def decide(q, get):
                 return
         elif get(path + q["base"])["sha"] != candidate["sha"]:
             return
+        if "thermal" in q:
+            return thermal_action(q, matches, content, get)
         if q.get("direct"):
             # This job was queued by the pinned selector. Never relabel it or
             # start a different run on the authority of a stale queue entry.
@@ -358,12 +417,17 @@ def run_vm(repo, target):
                 cores, mib = thermal.capacity()
                 env.update(STITCH_CPUS=str(cores), STITCH_MIB=str(mib))
                 print("Stitch CI VM", repo, target, cores, "vCPU", mib, "MiB", flush=True)
+            trace = None
+            if monitored and repo in MANAGED and re.fullmatch(r"stitch-(?:direct|pc)-[0-9]+", target):
+                trace = thermal.trace_offset()
             # No host mounts, host sockets, SSH agent, gh token or forwarded ports.
             subprocess.run([str(HOME / "vm.sh"), "-drive",
                             "file=base.qcow2,if=virtio,format=qcow2,snapshot=on",
                             "-drive", "file=" + disk.name + ",format=raw,if=virtio,readonly=on",
                             "-serial", "null"], check=True, cwd=HOME,
                            env=env, timeout=3900)
+            if trace is not None:
+                thermal_retry.record(HOME, repo, target, runner_id, name, thermal.stops_since(trace))
     finally:
         # JIT runners normally disappear on completion. Clean up an unused registration.
         runners = api(repo, "/actions/runners?per_page=100")["runners"]
@@ -390,6 +454,20 @@ def process(q, eligible=None):
         return False
     if not current(q, api(repo, "/pulls/%d" % q["pr"])):
         return False
+    if action == "thermal-retry":
+        import thermal
+        if not thermal.retry_ready():
+            return False
+        thermal.capacity()
+        # The request may have expired or the branch advanced during proof.
+        if (decide(q, lambda path: api(repo, path)) != action or q not in queue()
+                or time.time() * 1000 >= q["thermal"]["until"] or not thermal.retry_ready()):
+            return False
+        receipt = thermal_receipt(q)
+        receipt.parent.mkdir(mode=0o700, exist_ok=True)
+        receipt.touch(exist_ok=False)
+        api(repo, "/actions/runs/%d/rerun" % q["thermal"]["run"], method="POST")
+        return True
     if action == "label":
         content = api(repo, "/contents/" + q["workflow"] + "?ref=" + (q["head"] if q.get("setup") else q.get("releaseDevelop", q["base"])))
         if b"format('stitch-pc-{0}', github.run_id)" not in base64.b64decode(content["content"]):
@@ -421,6 +499,16 @@ def process(q, eligible=None):
 
 
 DISCONNECT = "The self-hosted runner lost communication with the server."
+RELEASE_TIMEOUTS = {"Verify": 10, "Security audit": 5, "Integration tests": 15, "Container image": 15}
+
+
+def release_steps(job):
+    # GitHub can leave steps pending after a job timeout until the runner rejoins.
+    timeout = job["conclusion"] == "cancelled"
+    return (all(step["conclusion"] in ("success", "skipped", "cancelled")
+                or (timeout and step["conclusion"] is None and step["status"] in ("in_progress", "pending"))
+                for step in job["steps"])
+            and (not timeout or any(step["conclusion"] == "success" for step in job["steps"])))
 
 
 def release_jobs(run, get, attempt):
@@ -429,7 +517,7 @@ def release_jobs(run, get, attempt):
     if len({job["id"] for job in jobs}) != len(jobs):
         return
     target = "stitch-pc-%d" % run["id"]
-    failed = queued = False
+    disconnected = timed_out = queued = False
     for job in jobs:
         if job["labels"] != [target] or type(job["id"]) is not int or job["id"] <= 0:
             return
@@ -439,18 +527,26 @@ def release_jobs(run, get, attempt):
             continue
         if (job["status"] != "completed" or not job["steps"] or job["runner_id"] <= 0
                 or not re.fullmatch(r"stitch-[0-9a-f]{16}", job["runner_name"])
-                or any(s["conclusion"] not in ("success", "skipped", "cancelled") for s in job["steps"])):
+                or not release_steps(job)):
             return
         if job["conclusion"] == "success":
             continue
-        if attempt != 1 or job["conclusion"] != "failure":
+        if attempt != 1 or job["conclusion"] not in ("failure", "cancelled"):
             return
         notes = get("/check-runs/%d/annotations" % job["id"])
-        if (len(notes) != 1 or notes[0]["annotation_level"] != "failure"
-                or not notes[0]["message"].startswith(DISCONNECT)):
+        if len(notes) != 1 or notes[0]["annotation_level"] != "failure":
             return
-        failed = True
-    if attempt == 1 and not failed:
+        message = notes[0]["message"]
+        if job["conclusion"] == "failure" and message.startswith(DISCONNECT):
+            disconnected = True
+        elif (job["conclusion"] == "cancelled" and
+              message == "The job has exceeded the maximum execution time of %dm0s" % RELEASE_TIMEOUTS[job["name"]]):
+            timed_out = True
+        else:
+            return
+    if attempt == 1 and not disconnected:
+        return
+    if run["run_attempt"] == 1 and run["conclusion"] == "cancelled" and not timed_out:
         return
     return "queued" if queued else "complete"
 
@@ -500,7 +596,8 @@ def release_action(q, get, pc, recovery):
         return
     if first == "queued" and pending and not recovery:
         return "recover" if moved else "vm"
-    if first == "complete" and latest["status"] == "completed" and latest["conclusion"] == "failure":
+    if (first == "complete" and latest["status"] == "completed"
+            and latest["conclusion"] in ("failure", "cancelled")):
         if not recovery:
             return "recover"
         if not moved:
@@ -542,7 +639,8 @@ def process_release(q, recovery=False):
     latest, _ = pair
     if action == "rerun":
         if (latest["run_attempt"] != 1 or latest["status"] != "completed"
-                or latest["conclusion"] != "failure"):
+                or latest["conclusion"] not in ("failure", "cancelled")
+                or release_jobs(latest, get, 1) != "complete"):
             return False
         try:
             receipt.touch(exist_ok=False)
@@ -618,12 +716,18 @@ def loop_check(request, get):
             if base != q["base"] and same_run(dict(q, base=base), latest):
                 return "refresh"
         return
-    if (not same_run(q, latest) or latest["id"] != q["run"] or latest["run_attempt"] != 1
+    retry = q["original"].get("thermal")
+    if (not same_run(q, latest) or latest["id"] != q["run"] or latest["run_attempt"] != (2 if retry else 1)
             or latest["conclusion"] != "success" or pr["mergeable_state"] != "clean"):
         return
     original = q["original"]
     direct = original.get("direct") is True
-    if direct:
+    if retry:
+        previous = dict(q, **original)
+        if (not thermal_target(previous, history, base64.b64decode(candidate["content"]), get)
+                or not thermal_receipt(previous).is_file() or retry["job"] == q["job"]):
+            return
+    elif direct:
         if (not direct_run(q, latest) or original["run"] != latest["id"]
                 or original["checkIds"] != [q["job"]] or original["attempt"] != 1
                 or base64.b64decode(candidate["content"]) != TEMPLATE):
@@ -656,6 +760,9 @@ def loop_check(request, get):
     if any(c["conclusion"] not in ("success", "failure") for c in items):
         return
     failed = {c["id"] for c in items if c["conclusion"] == "failure"}
+    if retry:
+        # GitHub may omit superseded attempts. Only the proven timeout is exempt.
+        failed.discard(retry["job"])
     if not direct and not failed.issuperset(original["checkIds"]):
         return
     for run in history[1:]:

@@ -79,6 +79,68 @@ class ReleaseDisconnect(unittest.TestCase):
         self.queue.assert_called_once_with(managed=True)
         self.posts.assert_not_called()
 
+    def timeout_sibling(self):
+        self.jobs[3].update(conclusion="cancelled", steps=[
+            dict(status="completed", conclusion="success"),
+            dict(status="in_progress", conclusion=None),
+            dict(status="pending", conclusion=None)])
+        note = dict(annotation_level="failure",
+                    message="The job has exceeded the maximum execution time of 10m0s")
+        self.source.data["/check-runs/63/annotations"] = [note]
+        return note
+
+    def test_disconnect_with_confirmed_timeout_finishes_sibling_and_retries_full_workflow(self):
+        note = self.timeout_sibling()
+        with patch.dict(self.jobs[1]):
+            self.pending()
+            self.assertTrue(a.process_release(self.q))
+        self.jobs[3]["steps"][1].update(status="completed", conclusion="cancelled")
+        self.pc.update(status="completed", conclusion="cancelled")
+        self.assertTrue(a.process_release(self.q))
+        self.queue.assert_called_with(recover=(23, 24))
+        self.assertTrue(a.process(self.retry))
+        rows = self.pending(2)
+        self.assertTrue(a.process(self.retry))
+        rows[3].update(self.jobs[3], run_attempt=2, id=73)
+        self.source.data["/check-runs/73/annotations"] = [note]
+        self.assertFalse(a.process(self.retry))
+        self.assertEqual(self.vm.call_count, 2)
+        self.posts.assert_called_once_with("POST", "/actions/runs/24/rerun", None)
+
+    def test_only_explicit_timeout_with_a_separate_disconnect_is_recoverable(self):
+        self.pc["conclusion"] = "cancelled"
+        self.assertFalse(a.process_release(self.q))
+        self.assertFalse(a.process(self.retry))
+        note = self.timeout_sibling()
+        for row, key, value in [
+                (self.jobs[0], "conclusion", "success"),
+                (self.jobs[3], "runner_name", "other"),
+                (self.jobs[3], "runner_id", 0),
+                (self.jobs[3]["steps"][0], "conclusion", "skipped"),
+                (self.jobs[3]["steps"][1], "conclusion", "failure"),
+                (self.jobs[3]["steps"][1], "status", "completed"),
+                (note, "annotation_level", "warning"),
+                (note, "message", "The operation was canceled."),
+                (note, "message", note["message"].replace("10m0s", "15m0s")),
+                (note, "message", note["message"] + " and tests failed"),
+                (self.source.data, "/check-runs/63/annotations", [note, note])]:
+            with self.subTest(key=key, value=value), patch.dict(row, {key: value}):
+                self.assertFalse(a.process_release(self.q))
+                self.assertFalse(a.process(self.retry))
+        self.queue.assert_not_called()
+        self.vm.assert_not_called()
+        self.posts.assert_not_called()
+
+    def test_timeout_annotation_must_still_match_before_rerun(self):
+        note = self.timeout_sibling()
+        def revoke():
+            note["message"] = "Canceled by a user"
+            return [self.retry]
+        self.queue.side_effect = revoke
+        self.assertFalse(a.process(self.retry))
+        self.queue.assert_called_once_with()
+        self.posts.assert_not_called()
+
     def test_moved_develop_only_offers_guarded_refresh(self):
         self.source.data["/branches/develop"]["commit"]["sha"] = "d"*40
         self.assertFalse(a.process(self.retry))

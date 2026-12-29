@@ -404,13 +404,15 @@ export class Releases {
       return false;
     const dev = (await api("branches/develop")).commit.sha;
     if (!validSha(dev)) return false;
-    const finished = run.status === "completed" && run.conclusion === "failure";
+    const finished =
+      run.status === "completed" && ["failure", "cancelled"].includes(run.conclusion);
     if (!finished && (dev === q.releaseDevelop || !["queued", "in_progress"].includes(run.status)))
       return false;
     const { jobs, total_count } = await api(attemptJobsPath(pcRun, 1));
     if (!Array.isArray(jobs) || jobs.length !== total_count || jobs.length !== checks[repo].length)
       return false;
     let failed = false;
+    let interrupted = false;
     for (const name of checks[repo]) {
       const job = jobs.find((j) => j?.name === name);
       if (
@@ -423,6 +425,9 @@ export class Releases {
       )
         return false;
       if (!finished && job.status === "queued" && !job.runner_id && !job.conclusion) continue;
+      // GitHub can leave steps pending on a terminal timeout when the VM
+      // was offline. The PC verifies the timeout annotation separately.
+      const cancelled = job.conclusion === "cancelled";
       if (
         job.status !== "completed" ||
         !(job.runner_id > 0) ||
@@ -430,15 +435,24 @@ export class Releases {
         !Array.isArray(job.steps) ||
         !job.steps.length ||
         job.steps.some(
-          (s: { conclusion?: string }) =>
-            !["success", "skipped", "cancelled"].includes(s?.conclusion ?? ""),
+          (s: { status?: string; conclusion?: string | null }) =>
+            !(
+              cancelled &&
+              s?.conclusion === null &&
+              ["pending", "in_progress"].includes(s.status ?? "")
+            ) && !["success", "skipped", "cancelled"].includes(s?.conclusion ?? ""),
         )
       )
         return false;
       if (job.conclusion === "failure") failed = true;
+      else if (
+        cancelled &&
+        job.steps.some((s: { conclusion?: string }) => s.conclusion === "success")
+      )
+        interrupted = true;
       else if (job.conclusion !== "success") return false;
     }
-    if (!failed) return false;
+    if (!failed || (run.conclusion === "cancelled" && !interrupted)) return false;
     const open = await openReleases(api, repo);
     if (open.length !== 1 || open[0].number !== q.pr || (await changesRequested(api, q.pr)))
       return false;
