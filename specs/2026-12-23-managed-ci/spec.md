@@ -31,3 +31,7 @@ An integration with a live PC request may wait for capacity for up to 24 hours f
 ## Pending direct runs
 
 Recognize a pending direct Bookmark Save run only when its unique matching job is queued and unassigned. Keep existing approval, base refresh and merge requirements.
+
+## Keep an individual turn after a branch update
+
+A confirmed worker update of the first individual Bookmark Save PR keeps its place for up to 15 minutes from the request while the new head is reviewed. Only a fresh offer for that head can restore individual CI selection. Expiry, an ambiguous update, a different source or another push must release the reservation. Preserve the order of existing individual work when splitting unrelated groups. All existing review, task, base and CI checks still apply.

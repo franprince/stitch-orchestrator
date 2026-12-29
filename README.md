@@ -84,6 +84,8 @@ Si el diagnóstico sigue sin resolverse, pide una ejecución de confirmación de
 
 En **Bookmark Save**, el lote tiene una hora para terminar desde la última espera de la PC que el worker comprueba en Actions. Sin espera, el plazo empieza al crear el lote. El límite total es de 24 horas. Un cambio en los commits invalida el lote y un fallo real lo separa.
 
+Si Stitch actualiza con `develop` el PR de Bookmark Save que tiene el turno individual, reserva ese turno hasta 15 minutos desde el pedido confirmado para revisar el nuevo commit. Si vence el plazo o cambia otra vez el commit, sigue con la cola. La aprobación y el CI del commit anterior no se trasladan. Los lotes independientes que deban separarse se agregan al final de la cola individual.
+
 En Bookmark Save, Actions puede mostrar la ejecución como `pending` aunque el job `Stitch verify` esté en `queued`. Para la primera ejecución directa, el worker y la PC comprueban que sea el único job, que no tenga runner asignado y que coincidan la etiqueta, el PR, la base y el commit. Esto permite gestionar la espera. La integración sigue requiriendo pruebas exitosas.
 
 En **Bookmark Save**, un rechazo de facturación confirmado en un PR privado de Loop activa [la ruta directa](tools/pc-ci/README.md#ruta-directa-de-bookmark-save) por una hora desde el intento. GitHub Actions sigue mostrando el job, pero lo ejecuta la PC sin gastar un intento previo en Ubuntu alojado. La PC consulta cada minuto si venció el plazo. Al vencer, el próximo PR o cambio prueba GitHub. Un nuevo rechazo verificado vuelve a activar el respaldo. Un fallo de pruebas sigue bloqueando el PR. **Solo GitHub** desactiva esta ruta para los próximos pedidos.
