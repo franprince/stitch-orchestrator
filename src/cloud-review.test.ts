@@ -1408,6 +1408,7 @@ test("a two-review cloud batch processes an available sibling without resending 
     await s.poll();
     expect(s.current().primaryReviews?.map((r) => r.pr)).toEqual([code.pr, css.pr]);
     expect(s.calls.map((c) => c.mode)).toEqual(["haiku-review", "batch"]);
+    expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "integration" } });
   } finally {
     clock.mockRestore();
   }
