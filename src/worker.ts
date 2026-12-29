@@ -366,6 +366,16 @@ export function status(repo: Repo, runs: any[]) {
     ? "green"
     : "waiting";
 }
+function scopeRepairPullEligible(pull: Awaited<ReturnType<API>>, repo: Repo, item: Item): boolean {
+  return (
+    Boolean(pull) &&
+    eligible(pull, repo, item.head_sha) &&
+    repairSnapshot(item, pull) &&
+    pull.merged === false &&
+    !pull.auto_merge &&
+    !pull.labels?.some(rejectionLabel)
+  );
+}
 export class Worker {
   readonly controls: ReviewControls;
   readonly selectors: ReviewSelectors;
@@ -1991,6 +2001,25 @@ export class Worker {
     );
   }
 
+  private async scopeRepairReviewOrCIBlocked(
+    api: API,
+    repo: Repo,
+    item: Item,
+    cached?: RepairPlanCache,
+  ): Promise<boolean> {
+    const [requested, ciFailed] = await Promise.all([
+      cached?.changesRequested === false
+        ? Promise.resolve(false)
+        : changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID }),
+      cached?.sourceCI === false
+        ? Promise.resolve(false)
+        : !item.branch
+          ? Promise.resolve(true)
+          : sourceCI(api, repo, item, item.branch).then(Boolean),
+    ]);
+    return requested || ciFailed;
+  }
+
   // A rejected source never enters a normal review. A second session requires
   // an explicit correlated refusal and a new, independent repair proposal.
   private async repairPlan(
@@ -2033,26 +2062,17 @@ export class Worker {
     const api = this.client(repo);
     const p = cached?.pull ?? (await api("pulls/" + item.pr));
     if (
-      !eligible(p, repo, item.head_sha) ||
-      !repairSnapshot(item, p) ||
-      p.merged !== false ||
-      p.auto_merge ||
-      p.labels?.some(rejectionLabel) ||
+      !scopeRepairPullEligible(p, repo, item) ||
       cached?.changesRequested === true ||
       cached?.sourceCI === true
     )
       return;
-    const [requested, ciFailed, workflow, reviewSource] = await Promise.all([
-      cached?.changesRequested === false
-        ? Promise.resolve(false)
-        : changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID }),
-      cached?.sourceCI === false
-        ? Promise.resolve(false)
-        : sourceCI(api, repo, item, item.branch).then(Boolean),
+    const [blocked, workflow, reviewSource] = await Promise.all([
+      this.scopeRepairReviewOrCIBlocked(api, repo, item, cached),
       singlePRWorkflow(api, repo, base),
       item.conflict ? fromGitHub(api, repo, base, item) : Promise.resolve(undefined),
     ]);
-    if (requested || ciFailed || workflow !== "direct") return;
+    if (blocked || workflow !== "direct") return;
     if (reviewSource) {
       // A dirty flag alone says nothing about which files conflicted. Only
       // propose resolutions for overlapping edits in the pinned evidence.
@@ -2140,27 +2160,13 @@ export class Worker {
             return text;
           })()
         : Promise.resolve(undefined);
-    const [refusal, resolvedSource, freshPull, requested, ciFailed] = await Promise.all([
+    const [refusal, resolvedSource, freshPull, blocked] = await Promise.all([
       refusalCheck,
       reviewSource ? Promise.resolve(reviewSource) : fromGitHub(api, repo, base_sha, item),
       verified ? api("pulls/" + item.pr) : Promise.resolve(undefined),
-      verified
-        ? changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID })
-        : Promise.resolve(false),
-      verified ? sourceCI(api, repo, item, item.branch).then(Boolean) : Promise.resolve(false),
+      verified ? this.scopeRepairReviewOrCIBlocked(api, repo, item) : Promise.resolve(false),
     ]);
-    if (
-      verified &&
-      (!freshPull ||
-        !eligible(freshPull, repo, item.head_sha) ||
-        !repairSnapshot(item, freshPull) ||
-        freshPull.merged !== false ||
-        freshPull.auto_merge ||
-        freshPull.labels?.some(rejectionLabel) ||
-        requested ||
-        ciFailed)
-    )
-      return;
+    if (verified && (!scopeRepairPullEligible(freshPull, repo, item) || blocked)) return;
     if (alternative && !refusal) return;
     const prepared = prepareReview(resolvedSource);
     if (
