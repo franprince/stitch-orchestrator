@@ -67,3 +67,5 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 - [x] Verify exclusive group progress across polls, queued repairs and resumed selection.
 
 - [x] Replay inherited tasks, restart, and PC offer admission after the last task completes.
+
+- [x] Verify the scheduler hands fresh compatible offers to selection before unrelated work, still admits up to four members and lets repairs proceed when no group can form.
