@@ -206,6 +206,10 @@ When a pytest exception assertion checks a new literal message for a call, consi
 
 A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
 
+## Pending regression evidence on a completed task
+
+A wait verdict alone cannot prompt edits. If the worker has an independent regression requirement on an earlier revision and the current comparison still lacks new coverage, allow its first reminder after a 15-minute publication window on the same unambiguous completed task. Keep the existing approval, ownership, feedback, CI and delivery protections. A new commit requires fresh review.
+
 ## Read-only inspection and base-branch advice
 
 50. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links. Keep the API advice verdict backward-compatible by emitting only pre-existing verdicts (`suggest`, `review`, `reject`, `stale`), returning `suggest` with the read-only base-branch reason when no conflict or high risk applies, and derive the neutral `Solo lectura` display, ordering, search label, and filter in `src/ui/loops.js` from `project.readOnly`.
