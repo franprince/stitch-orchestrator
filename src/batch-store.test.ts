@@ -480,3 +480,66 @@ test("rolled-back outer transaction writes and reads do not poison warm PR index
   expect(store.hasNewerBatchForPRs(directAfterSave)).toBe(true);
   q.db.close();
 });
+
+test("listForPRs uses one read snapshot so concurrent cross-connection PR updates cannot return non-matching batches", () => {
+  const dir = mkdtempSync(join(tmpdir(), "batch-store-snap-"));
+  const dbPath = join(dir, "queue.sqlite");
+  const db1 = new Database(dbPath);
+  const db2 = new Database(dbPath);
+  try {
+    db1.run("PRAGMA journal_mode = WAL");
+    db1.run("PRAGMA busy_timeout = 5000");
+    db2.run("PRAGMA busy_timeout = 5000");
+    ensureWorkerSchema(db1);
+
+    const store1 = new BatchStore(db1);
+    const store2 = new BatchStore(db2);
+
+    const original = makeBatch("snap-b1", 301, "hold");
+    store1.save(original);
+
+    // Warm store1's PR index on PR 301.
+    expect(store1.listForPRs(repo, [301]).map((b) => b.id)).toEqual(["snap-b1"]);
+
+    // Interleave a cross-connection update changing snap-b1's PR from 301 to 302
+    // right between index validation and the rowid fetch inside listForPRs.
+    const moved: Batch = {
+      ...original,
+      items: [{ pr: 302, head_sha: sha2, paths: ["src/moved.ts"] }],
+    };
+    let interleaved = false;
+    const origQuery = db1.query.bind(db1);
+    db1.query = ((sql: string) => {
+      const stmt = origQuery(sql);
+      if (sql.includes("WHERE rowid IN")) {
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = ((...args: Parameters<typeof origAll>) => {
+          if (!interleaved) {
+            interleaved = true;
+            store2.save(moved);
+          }
+          return origAll(...args);
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db1.query;
+
+    const snapshotBatches = store1.listForPRs(repo, [301]);
+    db1.query = origQuery;
+
+    expect(interleaved).toBe(true);
+    // Because index validation and rowid fetch share one WAL read snapshot,
+    // listForPRs must return snap-b1 as of that snapshot (still matching PR 301),
+    // never the updated row whose items only contain PR 302.
+    expect(snapshotBatches.map((b) => b.id)).toEqual(["snap-b1"]);
+    expect(snapshotBatches.map((b) => b.items.map((item) => item.pr))).toEqual([[301]]);
+
+    // Subsequent reads outside that snapshot observe db2's committed update via PRAGMA data_version.
+    expect(store1.listForPRs(repo, [301])).toEqual([]);
+    expect(store1.listForPRs(repo, [302]).map((b) => b.id)).toEqual(["snap-b1"]);
+  } finally {
+    db1.close();
+    db2.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -220,9 +220,9 @@ export class BatchStore {
     return { prToRowids, prMaxRowid, byId };
   }
 
-  private ensureRepoIndex(repo: Repo): RepoPrIndex {
+  private ensureRepoIndex(repo: Repo, allowCache = !this.db.inTransaction): RepoPrIndex {
     const tracking = this.ensureTempTracking();
-    if (this.db.inTransaction || !this.tracking) {
+    if (!allowCache || !this.tracking) {
       return this.buildRepoIndex(repo, tracking);
     }
     const { dataVersion, gen } = this.readVersions(tracking);
@@ -336,37 +336,44 @@ export class BatchStore {
   listForPRs(repo: Repo, prs: Iterable<number>): Batch[] {
     const unique = [...new Set(prs)];
     if (!unique.length) return [];
-    const index = this.ensureRepoIndex(repo);
-    const matchingRowids = new Set<number>();
-    for (const pr of unique) {
-      const rowids = index.prToRowids.get(pr);
-      if (!rowids) continue;
-      for (const rowid of rowids) matchingRowids.add(rowid);
-    }
-    if (!matchingRowids.size) return [];
-    const sortedRowids = [...matchingRowids].sort((a, b) => b - a);
-    if (sortedRowids.length <= ROWID_CHUNK_SIZE) {
-      const qs = Array(sortedRowids.length).fill("?").join(",");
-      return parseBatches(
-        this.db
+    const read = (allowCache: boolean): Batch[] => {
+      const index = this.ensureRepoIndex(repo, allowCache);
+      const matchingRowids = new Set<number>();
+      for (const pr of unique) {
+        const rowids = index.prToRowids.get(pr);
+        if (!rowids) continue;
+        for (const rowid of rowids) matchingRowids.add(rowid);
+      }
+      if (!matchingRowids.size) return [];
+      const sortedRowids = [...matchingRowids].sort((a, b) => b - a);
+      if (sortedRowids.length <= ROWID_CHUNK_SIZE) {
+        const qs = Array(sortedRowids.length).fill("?").join(",");
+        return parseBatches(
+          this.db
+            .query<BatchRow, number[]>(
+              `SELECT data FROM batches WHERE rowid IN (${qs}) ORDER BY rowid DESC`,
+            )
+            .all(...sortedRowids),
+        );
+      }
+      const results: Batch[] = [];
+      for (let i = 0; i < sortedRowids.length; i += ROWID_CHUNK_SIZE) {
+        const chunk = sortedRowids.slice(i, i + ROWID_CHUNK_SIZE);
+        const qs = Array(chunk.length).fill("?").join(",");
+        const rows = this.db
           .query<BatchRow, number[]>(
             `SELECT data FROM batches WHERE rowid IN (${qs}) ORDER BY rowid DESC`,
           )
-          .all(...sortedRowids),
-      );
+          .all(...chunk);
+        for (const row of rows) results.push(parseBatch(row));
+      }
+      return results;
+    };
+    if (this.db.inTransaction) {
+      return read(false);
     }
-    const results: Batch[] = [];
-    for (let i = 0; i < sortedRowids.length; i += ROWID_CHUNK_SIZE) {
-      const chunk = sortedRowids.slice(i, i + ROWID_CHUNK_SIZE);
-      const qs = Array(chunk.length).fill("?").join(",");
-      const rows = this.db
-        .query<BatchRow, number[]>(
-          `SELECT data FROM batches WHERE rowid IN (${qs}) ORDER BY rowid DESC`,
-        )
-        .all(...chunk);
-      for (const row of rows) results.push(parseBatch(row));
-    }
-    return results;
+    this.ensureTempTracking();
+    return this.db.transaction(() => read(true))();
   }
 
   findActive() {
