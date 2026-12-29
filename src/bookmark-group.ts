@@ -16,6 +16,7 @@ export const collectMs = 5 * 60000;
 export const separateMs = 45 * 60000;
 export type Approved = { item: Item; base: string; check: () => Promise<unknown> };
 type Member = { pr: number; sha: string };
+type Individual = Member & { reviewUntil?: number };
 type Group = {
   base: string;
   members: Member[];
@@ -28,7 +29,7 @@ type Group = {
 type State = {
   active?: Group;
   waiting?: { member: Member; since: number; base: string };
-  separate?: Member[];
+  separate?: Individual[];
   since?: number;
 };
 const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
@@ -185,7 +186,8 @@ export class BookmarkGroup {
     return (
       !this.state.active &&
       this.state.separate?.[0]?.pr === pr &&
-      this.state.separate[0].sha === sha
+      this.state.separate[0].sha === sha &&
+      !this.state.separate[0].reviewUntil
     );
   }
   individual(pr: number, sha: string) {
@@ -209,11 +211,20 @@ export class BookmarkGroup {
     }
     const separateIdx = this.state.separate?.findIndex((m) => m.pr === pr) ?? -1;
     if (separateIdx >= 0) {
-      const remaining =
-        this.state.since !== undefined
-          ? Math.max(0, Math.ceil((this.state.since + separateMs - this.now) / 60000))
-          : 0;
+      const entry = this.state.separate![separateIdx];
       if (separateIdx === 0 && !g) {
+        if (entry.reviewUntil !== undefined) {
+          const remaining = Math.max(0, Math.ceil((entry.reviewUntil - this.now) / 60000));
+          return remaining > 0
+            ? "Revisión pendiente tras actualizar · quedan " +
+                remaining +
+                " min de turno individual."
+            : "Revisión pendiente tras actualizar · turno individual reservado.";
+        }
+        const remaining =
+          this.state.since !== undefined
+            ? Math.max(0, Math.ceil((this.state.since + separateMs - this.now) / 60000))
+            : 0;
         return remaining > 0
           ? "Respaldo individual en curso · quedan " + remaining + " min de ventana."
           : "Respaldo individual en curso.";
@@ -229,10 +240,9 @@ export class BookmarkGroup {
   }
   private done(split = false) {
     const group = this.state.active!;
-    if (split) {
-      this.state.separate = [...group.members, ...(this.state.separate ?? [])];
-      this.state.since = this.now;
-    }
+    // A failed combination must not jump ahead of the individual already in flight.
+    const hadTurn = this.state.separate?.length;
+    if (split) this.state.separate = [...(this.state.separate ?? []), ...group.members];
     if (group.pr && group.head)
       loopFallback(
         this.db,
@@ -242,16 +252,47 @@ export class BookmarkGroup {
         group.head,
         group.base,
       ).save();
-    if (this.state.separate?.length) this.state.since = this.now;
+    if (this.state.separate?.length && (group.pr || !hadTurn)) this.state.since = this.now;
     delete this.state.active;
     this.save();
+  }
+  // An update receipt identifies the previous head. It only reserves a
+  // review turn. The new revision must pass LoopReview before solo CI.
+  private resumeUpdate(first: Individual, sha: string): Individual | undefined {
+    const update = this.effects.latest(
+      repo,
+      "loop-update-branch",
+      this.workspace + "/pr/" + first.pr,
+    );
+    if (
+      update?.state !== "sent" ||
+      update.result !== first.sha ||
+      update.created < (this.state.since ?? 0) ||
+      update.created > this.now
+    )
+      return;
+    const reviewUntil = update.created + 15 * 60000;
+    if (this.now < reviewUntil) return { pr: first.pr, sha, reviewUntil };
   }
   async advance(heads: Map<number, string>) {
     const valid = (m: Member) => heads.get(m.pr) === m.sha;
     const state = this.state;
     if (!state.active && state.separate?.length) {
       const first = state.separate[0];
-      if (this.now - (state.since ?? 0) > separateMs) state.separate.shift();
+      const sha = heads.get(first.pr);
+      if (sha && sha !== first.sha && !first.reviewUntil) {
+        const next = this.resumeUpdate(first, sha);
+        if (next) state.separate[0] = next;
+      }
+      const selected = state.separate[0];
+      if (selected.reviewUntil) {
+        if (this.now >= selected.reviewUntil) state.separate.shift();
+        else if (
+          this.offers.some((o) => matches(selected, o.item)) ||
+          this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
+        )
+          state.separate[0] = { pr: selected.pr, sha: selected.sha };
+      } else if (this.now - (state.since ?? 0) > separateMs) state.separate.shift();
       state.separate = state.separate.filter(valid);
       if (first !== state.separate[0]) state.since = this.now;
       this.save();

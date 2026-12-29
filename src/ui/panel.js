@@ -5904,14 +5904,24 @@ function pcStatusSection() {
     const [first, ...queued] = group.separate.members;
     const queuedList = queued.map((n) => "#" + n).join(", ");
     if (!group.active) {
-      const remaining = group.separate.until
-        ? Math.max(0, Math.ceil((group.separate.until - Date.now()) / 60000))
-        : 0;
-      const activeText =
-        remaining > 0
-          ? "#" + first + " · quedan " + remaining + " min de ventana"
-          : "#" + first + " · en curso";
-      separateValue = queuedList ? activeText + " · en cola: " + queuedList : activeText;
+      const reviewUntil = group.separate.reviewUntil;
+      if (typeof reviewUntil === "number") {
+        const remaining = Math.max(0, Math.ceil((reviewUntil - Date.now()) / 60000));
+        const reviewText =
+          remaining > 0
+            ? "#" + first + " · revisión pendiente · quedan " + remaining + " min"
+            : "#" + first + " · revisión pendiente";
+        separateValue = queuedList ? reviewText + " · en cola: " + queuedList : reviewText;
+      } else {
+        const remaining = group.separate.until
+          ? Math.max(0, Math.ceil((group.separate.until - Date.now()) / 60000))
+          : 0;
+        const activeText =
+          remaining > 0
+            ? "#" + first + " · quedan " + remaining + " min de ventana"
+            : "#" + first + " · en curso";
+        separateValue = queuedList ? activeText + " · en cola: " + queuedList : activeText;
+      }
     } else {
       const members = group.separate.members.map((n) => "#" + n).join(", ");
       separateValue = members + " en cola";

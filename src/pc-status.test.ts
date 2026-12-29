@@ -282,6 +282,21 @@ test("bookmarkGroupStatus reads active, waiting, and separate states only for th
     active: { members: [41, 42], created: 1000, pr: 99 },
     separate: { members: [43], since: 2000, until: 2000 + 45 * 60000 },
   });
+
+  const reviewUntil = 2000 + 15 * 60000;
+  db.run("INSERT OR REPLACE INTO bookmark_groups VALUES(?,?)", [
+    "ws-1",
+    JSON.stringify({
+      separate: [
+        { pr: 43, sha: "3".repeat(40), reviewUntil },
+        { pr: 44, sha: "4".repeat(40) },
+      ],
+      since: 2000,
+    }),
+  ]);
+  expect(bookmarkGroupStatus(db, "ws-1")).toEqual({
+    separate: { members: [43, 44], since: 2000, reviewUntil, until: reviewUntil },
+  });
 });
 
 test("Dashboard.snapshot exposes pcStatus from bookmark_groups, loop_pc, and billingRoute", () => {

@@ -28091,6 +28091,33 @@ test("healthDetail pcStatusSection attributes solo fallback window only to the f
   );
   expect(singleText).toBe("#142 · quedan 15 min de ventana");
   expect(singleText).not.toContain("en cola");
+
+  // 4. First separate PR awaiting review after branch update: distinguishes pending review
+  //    with the 15-minute review deadline instead of the 45-minute solo fallback window.
+  const pendingReview = createPanelHarness(
+    sampleSnapshot({
+      quota: realQuota,
+      pcStatus: {
+        billing: null,
+        queue: { count: 0, oldestSince: null, items: [] },
+        bookmarkGroup: {
+          separate: {
+            members: [142, 145],
+            since: now - 3 * 60_000,
+            reviewUntil: now + 12 * 60_000,
+            until: now + 12 * 60_000,
+          },
+        },
+      },
+    }),
+  );
+  pendingReview.api.healthDetail();
+  const pendingReviewText = fieldValue(
+    pendingReview.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(pendingReviewText).toBe("#142 · revisión pendiente · quedan 12 min · en cola: #145");
+  expect(pendingReviewText).not.toContain("de ventana");
 });
 
 test("healthDetail pcStatusSection attributes PC queue wait age to the oldest request when multiple PRs are queued", () => {

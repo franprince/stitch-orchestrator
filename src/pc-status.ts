@@ -41,6 +41,7 @@ type BookmarkGroupSnapshot = {
     members: number[];
     since?: number;
     until?: number;
+    reviewUntil?: number;
   };
 };
 
@@ -182,7 +183,7 @@ export function pcQueueStatus(
   };
 }
 
-type StoredGroupMember = { pr: number; sha: string };
+type StoredGroupMember = { pr: number; sha: string; reviewUntil?: number };
 type StoredGroupState = {
   active?: {
     members?: StoredGroupMember[];
@@ -238,11 +239,18 @@ export function bookmarkGroupStatus(db: Database, workspace: string): BookmarkGr
     };
   }
   if (state.separate?.length) {
+    const reviewUntil =
+      typeof state.separate[0]?.reviewUntil === "number"
+        ? state.separate[0].reviewUntil
+        : undefined;
     result.separate = {
       members: state.separate.map((m) => m.pr),
-      ...(typeof state.since === "number"
-        ? { since: state.since, until: state.since + separateMs }
-        : {}),
+      ...(typeof state.since === "number" ? { since: state.since } : {}),
+      ...(reviewUntil !== undefined
+        ? { reviewUntil, until: reviewUntil }
+        : typeof state.since === "number"
+          ? { until: state.since + separateMs }
+          : {}),
     };
   }
   return result.active || result.waiting || result.separate ? result : null;
