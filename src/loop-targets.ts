@@ -86,7 +86,7 @@ export function createLoopTargets(deps: LoopTargetsDeps): NonNullable<Worker["lo
   };
 }
 
-export interface LoopCoordinationOptions {
+interface LoopCoordinationOptions {
   worker: Worker;
   dashboard: Pick<Dashboard, "loopTargetsDeps" | "metrics" | "scopes"> & {
     loops?: Loops;
@@ -105,6 +105,8 @@ export function wireLoopCoordination(options: LoopCoordinationOptions): void {
   worker.loopTargets = createLoopTargets(dashboard.loopTargetsDeps());
   if (loops) {
     worker.loopAdmission = (r, num, sha, base) => loops.allowsReview(r, num, sha, base);
+    worker.loopTimeoutRepair = (batch, num, sha, base) =>
+      loops.timeoutRepair(batch, num, sha, base);
     if (refreshGitHub) {
       loops.refreshGitHub = () => dashboard.metrics.refresh(dashboard.scopes, stopped);
     }

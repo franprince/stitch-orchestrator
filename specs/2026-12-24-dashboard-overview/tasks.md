@@ -70,3 +70,42 @@ Local checks covered 1,146 Bun tests and 56 PC CI tests. A Chromium preview veri
 - [x] Verified timeout consent, late results, restart safety, Codex handoff, CI expiry, linked PR actions and dashboard states. Local checks passed with 1,150 Bun tests, 56 PC CI tests, Biome and TypeScript.
 
 Production rollout is separate. Deploy worker and dashboard after CI and verify the existing batch without requesting a retry.
+
+## Loops URL filter persistence
+
+- [x] Add `serializeUrl` and `hydrateUrl` in `src/ui/loops.js` and wire `#loops` into `buildViewUrl` / `hydrateFromUrl` in `src/ui/panel.js` with `syncUrl` declared in `biome.json`.
+- [x] Preserve explicit `tab=pending` and post-start `tab=active` selections while omitting automatic default tab selection, enforce cross-tab rules, clamp out-of-range `page`, and clean stale `loop` params after showing the notice.
+- [x] Add automated regression tests in `src/dashboard.test.ts` and update `README.md`, `src/page.ts` dashboard help, and Chōwa specs.
+- [x] Run local CI parity gates (`bun run check`, `bun run typecheck`, `bun test`, `bun run test:pc-ci`) and record final results (production rollout remains separate).
+
+Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`), TypeScript (`bun run typecheck`), 1,216 Bun tests across 68 files (including explicit `tab=pending` and post-start `tab=active` reload persistence, cross-tab/invalid param cleanup, stale `loop` fallback notice, page clamping, and repo/section clearing), and 63 offline PC CI Python tests (`bun run test:pc-ci`). Production rollout remains a separate step after CI and merge to `develop`.
+
+## Settings validation recovery and modal navigation
+
+- [x] Classify HTTP 400 as `validation_error` in `sendMutation` (when `400` is not in `staleStatuses`), narrow `submitMutation` `staleStatuses` to `[409]`, and keep submit controls visible and enabled on recoverable validation errors across `Proyectos`, `Límites globales`, and `Pausa`.
+- [x] Unblock non-busy navigation away from stale `Proyectos` forms (`Estado`, `Límites globales`, `Pausa`, project selector, and `Selector de modelos`), preserving unsaved-changes confirmation (`Seguir editando` / `Descartar cambios`) when dirty and rebuilding the form's hidden `revision`, project options, and displayed settings from the returned snapshot before unlocking submission once navigation proceeds.
+- [x] Normalize leading-zero non-negative integers consistently on client inputs (`onblur` and pre-submit) and server validation (`parseNonNegativeInt` in `src/quota.ts`, `loopCredit` in `src/dashboard.ts`, and `validLoopLimit` in `src/loops.ts`) while preserving existing min/max/integer bounds and CSRF/revision checks.
+- [x] Add automated unit and UI regression tests in `src/dashboard.test.ts` and `src/dashboard-ui.test.ts`, and update `README.md`, `src/page.ts` dashboard help, and Chōwa records.
+- [x] Run local CI parity gates (`bun run check`, `bun run typecheck`, `bun test`, `bun run test:pc-ci`) and headless Chromium preview verification (production rollout remains separate).
+
+Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`), TypeScript (`bun run typecheck`), 1,235 Bun tests across 68 files (`bun test`, including HTTP 400 recovery across `Proyectos`, `Límites globales`, and `Pausa`, HTTP 409 stale-lock navigation escape and snapshot/revision rebuild, busy-state blocking, and leading-zero normalization), and 66 offline PC CI Python tests (`bun run test:pc-ci`). Headless Chromium against `preview.ts` confirmed leading-zero normalization (`05` -> `5`), inline HTTP 400 recovery keeping `Guardar proyecto` visible and enabled, and HTTP 409 stale lock showing `Actualizar panel` while tab navigation from `Proyectos` to `Límites globales` remained unblocked and reset cleanly. Production rollout remains a separate step after CI and merge to `develop`.
+
+## Searchable contextual help modal
+
+- [x] Restructure `#help` in `src/page.ts` into four workflow topic tabs (`Resumen y configuración`, `Loops`, `Lotes y PRs`, `Métricas y conteos`) with sticky live search (`#help-search`, `#help-clear`, `#help-status`, `#help-empty`), concise plain-language `es-AR` copy (`Reintentar consulta`), collapsed `Detalles técnicos` `<details>` disclosures, and `data-help-topic` attributes on all `[data-help]` triggers while preserving `<ol class="steps">`, `#batch-rule`, and both `<dl class="guide">` glossaries.
+- [x] Implement contextual topic routing, active-view inference (`openHelp(topic)`), accent-insensitive cross-topic search (`filterHelp`), auto-expansion/collapse of search-opened `<details>`, keyboard tablist navigation, and ARIA tab/panel role synchronization (`syncHelpTabs`) in `src/ui/panel.js`.
+- [x] Widen `#help` to `min(760px, 100% - 28px)` in `src/ui/panel.css` with a two-column desktop navigation rail (`>= 720px`) and horizontal wrap-safe pills on narrow screens (`< 720px`).
+- [x] Add automated unit tests in `src/dashboard.test.ts` covering static copy/disclosure guardrails, contextual topic routing, active-view inference, accent-insensitive cross-topic search, `<details>` auto-expand/collapse, empty state, and ARIA tab/panel role synchronization, and update the Chōwa records.
+- [x] Verify locally (`bun run check`, `bun run typecheck`, `bun test src/dashboard.test.ts`, and headless Chromium at `1280x800` and `390x844`) and confirm GitHub Actions CI (`Verify` and `Build and smoke test container`) passes (production rollout remains separate).
+
+Verified locally with strict Biome checks (`bun run check`, 0 errors/warnings), TypeScript (`bun run typecheck`, 0 errors), and `bun test src/dashboard.test.ts` (227 passing tests, 0 failed), plus headless Chromium preview checks at `1280x800` and `390x844` confirming desktop rail layout, live search auto-expanding `Detalles técnicos`, `#batch-rule` population, wrap-safe mobile pills, and zero console errors or horizontal overflow. Full-suite CI verification (`Verify` on Bun 1.4.5 with `test:pc-ci` and `Build and smoke test container`) ran on GitHub Actions; the local sandbox had Bun 1.2.14 (lacking `Bun.YAML.parse` needed by unrelated suites) and no `PyYAML` installed. Production rollout remains a separate step after CI and merge to `develop`.
+
+## List query rollback and detail modal warning banners
+
+- [x] Roll back list controls, mode buttons, filter chips, pagination, `location.search`, and repository-dependent UI (`display(undefined, true)`) to `committedListState` when `fetchListPage` fails with preserved rows (`keepRows`), while binding the error notice's **Reintentar** action to reapply `attemptedState` and retry the rejected query.
+- [x] Add `.callout.orange` warning banners (`role="alert"`) with inline **Reintentar** buttons to `batchDetail` and `prDetail` for both cached-fallback and non-cached error states, preserving `AbortError` and sequence guards (`listSeq` / `detailSeq`).
+- [x] Add unit tests in `src/dashboard.test.ts` covering list rollback, repository-change rollback, `Reintentar` recovery across `#resumen` and `#prs`, and `batchDetail` / `prDetail` warning banners and abort safety.
+- [x] Update `README.md`, `#help` in `src/page.ts`, and `specs/2026-12-24-dashboard-overview/` to document list rollback, the distinction between **Reintentar** and **Actualizar panel**, and detail modal cached-data warnings.
+- [x] Run local CI parity gates (`bun run check`, `bun run typecheck`, `bun test`, `bun run test:pc-ci`) and record final verification results (production rollout remains separate).
+
+Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files, 0 errors/warnings), TypeScript (`bun run typecheck`, 0 errors), 1,351 Bun tests across 70 files (`bun test`, 0 failures, covering list rollback, repository-change rollback, `Reintentar` recovery across `#resumen` and `#prs`, `batchDetail` / `prDetail` warning banners, and `#help` copy), and 93 offline PC CI Python tests (`bun run test:pc-ci`). Headless Chromium against `preview.ts` also verified the list rollback notice and cached batch/PR detail warning banners. Production rollout remains a separate step after CI and merge to `develop`.

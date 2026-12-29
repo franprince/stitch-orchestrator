@@ -1520,7 +1520,7 @@ test("a failed refresh after a 429 can recover only when there was no uncertain 
   }
 });
 
-test("a queued recovery without fresh Loop admission cannot stall another source", async () => {
+test("a queued recovery keeps its project until Loop admission", async () => {
   const s = sandbox([css, code]);
   const id = "9".repeat(32);
   s.worker.save(
@@ -1541,8 +1541,8 @@ test("a queued recovery without fresh Loop admission cannot stall another source
   s.worker.loopAdmission = (_repo, num) => num === code.pr;
   s.submit("APPROVED", code);
   await s.worker.tick([repo]);
-  expect(s.current().items.map((i) => i.pr)).toEqual([code.pr]);
-  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+  expect(s.current().id).toBe(id);
+  expect(s.calls).toEqual([]);
   expect(s.worker.findById(id)?.recovery?.[0].status).toBe("queued");
 });
 
@@ -1629,4 +1629,33 @@ test("a Claude review result survives an Actions outage and is consumed once", a
   await s.poll();
   expect(s.calls.map((call) => call.mode)).toEqual(["haiku-review", "batch"]);
   expect(s.current().primaryReviews![0].verdict).toBe("ok");
+});
+
+test("a confirmed timeout after GitHub reviews rechecks original feedback before a new session", async () => {
+  for (const changed of [false, true]) {
+    const s = sandbox();
+    s.submit();
+    await s.start();
+    const b = s.current();
+    expect(b.cloud?.phase).toBe("integration");
+    expect(s.calls).toHaveLength(1);
+    const clock = spyOn(Date, "now").mockReturnValue(b.started + 3600001);
+    try {
+      await s.poll();
+      expect(s.current().state).toBe("waiting");
+      clock.mockReturnValue(b.started + 4200000);
+      if (changed) s.submit("COMMENTED");
+      await s.poll();
+      expect(s.calls).toHaveLength(changed ? 1 : 2);
+      if (changed) expect(s.current().state).toBe("waiting");
+      else
+        expect(s.current()).toMatchObject({
+          attempt: 2,
+          recoveredFrom: b.id,
+          cloud: { phase: "integration" },
+        });
+    } finally {
+      clock.mockRestore();
+    }
+  }
 });

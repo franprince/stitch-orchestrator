@@ -3,6 +3,7 @@ import { apiQuotas } from "./api-quotas";
 import { resultTimedOut } from "./auto-recovery";
 import { BlockResolutions } from "./block-resolution";
 import { checks, inferredCI, workflows } from "./ci-config";
+import { ciDashboard } from "./ci-log";
 import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
 import { ConflictFixes } from "./conflict-fixes";
 import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
@@ -39,9 +40,10 @@ import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
+import { parseNonNegativeInt } from "./quota";
 import type { OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
-import { publishing, type Releases } from "./releases";
+import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
 import { oid } from "./review-patch";
 import { preliminaryWith } from "./review-report";
 import {
@@ -55,7 +57,7 @@ import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "
 const origin = DASHBOARD_ORIGIN;
 const random = () => randomBytes(32).toString("hex");
 
-export type DashboardRelease = Pick<
+type DashboardRelease = Pick<
   Release,
   | "repo"
   | "version"
@@ -75,7 +77,9 @@ export type DashboardRelease = Pick<
   | "failures"
   | "retryAt"
   | "lastError"
->;
+> & {
+  recoverable?: true;
+};
 
 export function dashboardRelease(x: Release): DashboardRelease {
   return {
@@ -97,6 +101,7 @@ export function dashboardRelease(x: Release): DashboardRelease {
     ...(x.failures !== undefined ? { failures: x.failures } : {}),
     ...(x.retryAt !== undefined ? { retryAt: x.retryAt } : {}),
     ...(x.lastError !== undefined ? { lastError: x.lastError } : {}),
+    ...(!x.merge && !x.pr && (x.write || x.resumeCreation) ? { recoverable: true } : {}),
   };
 }
 
@@ -158,7 +163,7 @@ function actionResponse(
   return Response.json({ ...body, csrf: session.csrf }, { headers });
 }
 
-export interface DashboardOptions {
+interface DashboardOptions {
   bindWorker?: boolean;
 }
 
@@ -342,9 +347,13 @@ export class Dashboard {
       const active = isActiveDevelopRow(row);
       const project = linked.get(row.repo);
       const automatic = !!project?.linked.has(row.num);
+      // An explicit request and automatic recovery both show "queued". Only
+      // the automatic path still needs Loop approval for this revision.
       const pendingReview =
-        active && automatic && !project?.wait
-          ? this.loops?.pendingReview(row.repo, row.num, row.sha)
+        active && automatic && requestMap?.get(reviewRequestKey(row))?.error !== null
+          ? project?.wait
+            ? { reason: project.wait }
+            : this.loops?.pendingReview(row.repo, row.num, row.sha)
           : undefined;
       const loopPR =
         automatic &&
@@ -714,11 +723,10 @@ export class Dashboard {
         const settings = loops?.settings();
         const credit = form.get("loopCredit");
         if ([...form.keys()].some((k) => k.startsWith("loopMode."))) return "invalid";
+        const parsedCredit = credit === null ? null : parseNonNegativeInt(credit, 0, 9999);
         if (
           credit !== null &&
-          (raw === null ||
-            !/^(0|[1-9]\d{0,3})$/.test(credit) ||
-            form.getAll("loopCredit").length !== 1)
+          (raw === null || parsedCredit === null || form.getAll("loopCredit").length !== 1)
         )
           return "invalid";
         if (raw !== null) {
@@ -732,12 +740,12 @@ export class Dashboard {
           settings &&
           raw !== null &&
           (Number(raw) !== settings.limit ||
-            (credit !== null && Number(credit) !== loops.budget.limit))
+            (parsedCredit !== null && parsedCredit !== loops.budget.limit))
         ) {
           loops.saveLimit(
             Number(raw),
             settings.revision,
-            credit === null ? undefined : Number(credit),
+            parsedCredit === null ? undefined : parsedCredit,
           );
           loopChanged = true;
         }
@@ -1102,6 +1110,16 @@ export class Dashboard {
     for (const [k, v] of this.sessions) if (v.expires <= now) this.sessions.delete(k);
     const sid = dashboardSession(req);
     const session = this.sessions.get(sid);
+    if (req.method === "GET" && path === "/dashboard/ci") {
+      if (!session) return respond("", 401);
+      headers.set(
+        "Content-Security-Policy",
+        headers
+          .get("Content-Security-Policy")!
+          .replace("style-src 'self'", `style-src 'nonce-${nonce}'`),
+      );
+      return respond(await ciDashboard(nonce));
+    }
     if (req.method === "GET" && path === "/dashboard/loops/apps") {
       if (!session) return respond("", 401);
       if (!this.loopApps || !this.loops) return respond("", 503);
@@ -1531,15 +1549,32 @@ export class Dashboard {
     const ok =
       retry === null ? this.releases.enqueue(repo, version) : this.releases.retry(repo, retry);
     if (ok) this.wake();
-    if (!ok && retry !== null)
+    if (!ok && retry !== null) {
+      const latest = this.releases.listRecentPerRepo([repo], 1)[0];
+      const unretryable =
+        !this.releases.listActive([repo]).length &&
+        latest?.version === retry &&
+        ["blocked", "failed"].includes(latest.state) &&
+        !latest.merge &&
+        !latest.pr &&
+        !latest.write &&
+        !latest.resumeCreation &&
+        isCreationInterruptedRelease(latest);
       return mutationResponse({
         status: 409,
-        payload: {
-          result: "stale",
-          error: "La release cambió o ya hay otra en curso. Actualizá el panel.",
-        },
+        payload: unretryable
+          ? {
+              result: "unretryable",
+              error:
+                "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.",
+            }
+          : {
+              result: "stale",
+              error: "La release cambió o ya hay otra en curso. Actualizá el panel.",
+            },
         fallback: { redirect: "/dashboard#releases" },
       });
+    }
     const result = ok ? "queued" : "busy";
     return mutationResponse({
       payload: { result },

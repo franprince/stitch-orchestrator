@@ -68,12 +68,15 @@ function selectorDetail(initialRepo) {
     currentConfirm = discardConfirm;
     requestDiscardConfirm = (next) => {
       if (next.type === "back") {
+        const destination = scoped ? "Configuración" : "Estado del servicio";
         discardConfirm.show({
           ...next,
           message:
             "Hay cambios sin guardar en " +
             repo +
-            ". Si volvés a Estado del servicio, se van a descartar.",
+            ". Si volvés a " +
+            destination +
+            ", se van a descartar.",
           proceedLabel: "Descartar y salir",
         });
       } else if (next.type === "close") {

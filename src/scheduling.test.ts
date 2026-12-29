@@ -831,3 +831,33 @@ test("delayMs returns idleSeconds when active batches only wait on future routin
   );
   expect(worker.delayMs(repos)).toBe(30_000);
 });
+
+test("an unfinished batch reserves only its project across restarts until completion", async () => {
+  const { worker, boot, dispatched } = projects();
+  const repo = repos[0];
+  const batch: Batch = {
+    repo,
+    id: "waiting-review",
+    state: "waiting",
+    started: Date.now(),
+    attempt: 1,
+    base_sha: "base",
+    items: [{ pr: 525, paths: ["src/other.ts"], lines: 2, head_sha: "old" }],
+    recoveryChecked: Date.now(),
+    recovery: [{ pr: 525, sha: "old", status: "waiting", reason: "Review pending" }],
+  };
+  worker.save(batch, "waiting", "Review pending");
+  const next = boot();
+  await next.tick([repo, repos[1]]);
+  expect(dispatched).toHaveLength(1);
+  expect(next.all().find((b) => b.state === "awaiting")?.repo).toBe(repos[1]);
+  const waiting = next.all().find((b) => b.id === batch.id)!;
+
+  waiting.started = Date.now() - 86400000;
+  next.save(waiting, "waiting");
+  await boot().tick([repo]);
+  expect(dispatched).toHaveLength(1);
+  next.save(waiting, "done");
+  await boot().tick([repo]);
+  expect(dispatched).toHaveLength(2);
+});

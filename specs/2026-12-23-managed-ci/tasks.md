@@ -11,3 +11,40 @@
 - [x] Verify failed-task recovery, mandatory PC confirmation, no repeated requests and completed-task admission.
 
 Local verification on 2026-12-25 against develop at 527a45b passed the frozen install, Biome checks, typecheck, 1,023 Bun tests and 55 PC dispatcher tests. The worker change requires a separate manual rollout. The live Bookmark Save branch refresh was an operator action.
+
+## Bookmark Save billing routing
+
+- [x] Test direct admission, refusal, recovery and migration with the worker and PC agent.
+- [x] Document installation and rollout checks separately from local verification.
+
+The local tests simulate GitHub billing annotations, a queued job without an assigned runner, exact job confirmation, test failure, policy changes and expiration. Production verification separately requires a signed worker build, the pinned workflow on develop, an active user timer and a live direct job in the same run as the original request.
+
+- [x] Simulate combined CI dispatch, restart, failed and stale checks, parent mismatches, source isolation, review holds and a successful merge. Verify live routing separately.
+- [x] Verify an independent group can finish during an individual billing wait and that the original task resumes separately.
+
+- [x] Verify that PC queue time does not consume the combined job budget.
+
+## Pending direct runs
+
+- [x] Reproduce pending workflow with queued job in both components and check that an assigned job cannot extend the pending wait.
+
+## Keep an individual turn after a branch update
+
+- [x] Verify review priority across branch synchronization, restart, rejected updates, expiry and a second push.
+- [x] Check the order of existing individual work after a split and run the repository gates.
+
+## Recover stalled Bookmark Save tasks
+
+- [x] Compare the 23 outstanding PRs with task states, review decisions and actual job failures.
+- [x] Reproduce and correct oversized, unchanged and missing evidence holds.
+- [x] Verify offline checks, restart safety and the operator documentation. Biome and TypeScript passed with 1,373 Bun tests and 100 PC agent tests. Production rollout is tracked separately.
+
+## Inline lint evidence after a reminder
+
+- [x] Verify the eligibility of inline import restrictions against historical patches and reject false positives. Compared the original and current test in a read-only check on Bookmark Save.
+- [x] Exercise fresh review, no replay and fail-closed recovery after a reminder. Updated operator docs and help. Biome, TypeScript, 1,376 Bun tests and 101 PC tests passed locally. Production verification remains separate.
+
+## Keep independent reviews moving during CI
+
+- [x] Verified a saturated review queue, invalid empty replies, eventual authenticated results and fair rotation. A malformed commit never grants approval.
+- [x] Reproduced the active task transition after successful CI, expiry and revision changes. Operator guides and help updated. Biome, TypeScript, 1,385 Bun tests and 101 PC tests passed locally. The deployment is verified separately.

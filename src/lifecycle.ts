@@ -1,10 +1,10 @@
-export interface PeriodicTaskOptions {
+interface PeriodicTaskOptions {
   name: string;
   run: () => Promise<number | undefined> | Promise<void> | number | void;
   intervalMs: number;
 }
 
-export interface PeriodicTaskHandle {
+interface PeriodicTaskHandle {
   start: () => Promise<void>;
   wake: () => void;
   isWakeRequested: () => boolean;

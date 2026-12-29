@@ -184,7 +184,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Si el PR original espera aprobación de Loop, el worker puede procesar otros PRs aprobados mientras tanto.",
+    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -1236,11 +1236,12 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       const help = button(
         "text-link",
         "Cómo funciona",
-        () => openHelp(),
+        () => openHelp("lotes"),
         "Cómo funciona",
         icon("help"),
       );
       help.setAttribute("aria-haspopup", "dialog");
+      help.setAttribute("data-help-topic", "lotes");
       box.append(
         el("h3", "", "Todavía no hay lotes"),
         div(
@@ -1354,7 +1355,8 @@ function buildViewUrl(activeFilters) {
   };
   set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
   const hash = location.hash || "";
-  const inWorkspace = hash !== "#releases" && hash !== "#loops";
+  const inLoops = hash === "#loops";
+  const inWorkspace = hash !== "#releases" && !inLoops;
   if (inWorkspace) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
@@ -1372,6 +1374,8 @@ function buildViewUrl(activeFilters) {
         set(id, $(id).value);
       }
     }
+  } else if (inLoops) {
+    loopPanel.serializeUrl(next);
   }
   const qs = next.toString();
   return "/dashboard" + (qs ? "?" + qs : "") + hash;
@@ -1392,7 +1396,11 @@ function hydrateFromUrl(urlParams) {
   const repoParam = urlParams.get("repo");
   if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
   const hash = location.hash || "";
-  if (hash === "#releases" || hash === "#loops") return;
+  if (hash === "#releases") return;
+  if (hash === "#loops") {
+    loopPanel.hydrateUrl(urlParams);
+    return;
+  }
   const integrated = hash === integratedHash;
   loose = overview() && urlParams.get("loose") === "1";
   const groups = overview() && !loose;
@@ -2267,6 +2275,16 @@ async function fetchDashboard(url, init) {
   }
   return res;
 }
+function applyListState(state) {
+  page = state.page;
+  loose = state.loose;
+  category = state.category;
+  processingFilter = state.processingFilter;
+  $("repo").value = state.repo;
+  $("search").value = state.search;
+  $("order").value = state.order;
+  for (const id of filterKeys) $(id).value = state.filters[id] || "";
+}
 async function displayList(prefetched) {
   const groups = overview() && !loose;
   const integrated = location.hash === integratedHash;
@@ -2325,17 +2343,28 @@ async function displayList(prefetched) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
     if (attemptedState.hash !== location.hash) return;
     const keepRows = committedListState?.hash === attemptedState.hash;
+    const repoChanged = keepRows && attemptedState.repo !== committedListState.repo;
     const retry = () => {
       if (seq !== listSeq || location.hash !== attemptedState.hash) return;
-      page = attemptedState.page;
-      void displayList();
+      applyListState(attemptedState);
+      updatePressed();
+      if (repoChanged) display();
+      else void displayList();
     };
     if (keepRows) {
-      page = committedListState.page;
+      applyListState(committedListState);
       listPages = committedListState.pages;
       unblockBtn.hidden = committedListState.unblockHidden;
       prevBtn.disabled = page === 0;
       nextBtn.disabled = page + 1 >= listPages;
+      pendingListState = committedListState;
+      if (repoChanged) display(undefined, true);
+      updatePressed();
+      syncListToolbar(
+        overview() && !loose,
+        location.hash === integratedHash,
+        currentSummary().unassigned,
+      );
     } else {
       listEl.replaceChildren(listErrorState(retry));
       $("count").textContent = "Sin datos";
@@ -2448,12 +2477,148 @@ function restoreDetailFocus() {
   if (document.querySelector("dialog[open]")) return;
   restoreFocusTarget(target, { force: true });
 }
-function openHelp() {
-  const help = $("help");
-  if (!help.open) help.showModal();
+const helpTopics = ["resumen", "loops", "lotes", "metricas"];
+let activeHelpTopic = "resumen";
+function normalizeHelpText(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+function inferHelpTopic() {
+  const current = typeof section === "function" ? section() : "";
+  if (current === "#loops") return "loops";
+  if (current === "#prs") return "metricas";
+  if (current === "#releases") return "lotes";
+  return "resumen";
+}
+function resolveHelpTopic(topic) {
+  return helpTopics.includes(topic) ? topic : inferHelpTopic();
+}
+function helpNodes(root, selector) {
+  return root?.querySelectorAll ? [...root.querySelectorAll(selector)] : [];
+}
+function collapseSearchOpenedDetails(help) {
+  for (const details of helpNodes(help, "details[data-search-opened]")) {
+    details.open = false;
+    if (details.dataset) delete details.dataset.searchOpened;
+    details.removeAttribute?.("data-search-opened");
+  }
+}
+function resetHelpScroll(help) {
+  if (!help) return;
   help.scrollTop = 0;
   const body = help.querySelector?.(".dialog-body");
   if (body) body.scrollTop = 0;
+}
+function syncHelpTabs(help, selectedTopic, focusTopic = selectedTopic || activeHelpTopic) {
+  const panelRole = selectedTopic ? "tabpanel" : "region";
+  for (const tab of helpNodes(help, "[data-topic]")) {
+    const tabTopic = tab.dataset?.topic || tab.getAttribute?.("data-topic");
+    const selected = Boolean(selectedTopic) && tabTopic === selectedTopic;
+    tab.setAttribute("aria-selected", selected ? "true" : "false");
+    tab.tabIndex = tabTopic === focusTopic ? 0 : -1;
+  }
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    panel.setAttribute?.("role", panelRole);
+  }
+}
+function selectHelpTopic(topic, { resetScroll = true, clearSearch = true } = {}) {
+  const help = $("help");
+  activeHelpTopic = resolveHelpTopic(topic);
+  if (!help) return activeHelpTopic;
+  if (clearSearch) {
+    const input = $("help-search");
+    if (input) input.value = "";
+  }
+  help.classList?.remove("help-searching");
+  collapseSearchOpenedDetails(help);
+  syncHelpTabs(help, activeHelpTopic, activeHelpTopic);
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    const panelTopic = panel.dataset?.helpPanel || panel.getAttribute?.("data-help-panel");
+    panel.hidden = panelTopic !== activeHelpTopic;
+    for (const item of helpNodes(panel, "[data-help-item]")) item.hidden = false;
+  }
+  const clearBtn = $("help-clear");
+  if (clearBtn) clearBtn.hidden = true;
+  const status = $("help-status");
+  if (status) {
+    status.textContent = "";
+    status.hidden = true;
+  }
+  const empty = $("help-empty");
+  if (empty) empty.hidden = true;
+  if (resetScroll) resetHelpScroll(help);
+  return activeHelpTopic;
+}
+function filterHelp(rawQuery) {
+  const help = $("help");
+  if (!help) return 0;
+  const trimmed = String(rawQuery || "").trim();
+  const clearBtn = $("help-clear");
+  if (clearBtn) clearBtn.hidden = !trimmed;
+  if (!trimmed) {
+    selectHelpTopic(activeHelpTopic, { resetScroll: true, clearSearch: false });
+    return -1;
+  }
+  const terms = normalizeHelpText(trimmed).split(/\s+/).filter(Boolean);
+  help.classList?.add("help-searching");
+  let matches = 0;
+  const matchingTopics = [];
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    const panelTopic = panel.dataset?.helpPanel || panel.getAttribute?.("data-help-panel") || "";
+    const label = normalizeHelpText(
+      panel.dataset?.helpLabel || panel.getAttribute?.("data-help-label") || "",
+    );
+    let panelMatches = 0;
+    for (const item of helpNodes(panel, "[data-help-item]")) {
+      const haystack = label + " " + normalizeHelpText(item.textContent || "");
+      const hit = terms.every((term) => haystack.includes(term));
+      item.hidden = !hit;
+      if (item.tagName === "DETAILS") {
+        if (hit) {
+          if (!item.open) {
+            item.open = true;
+            if (item.dataset) item.dataset.searchOpened = "1";
+            item.setAttribute?.("data-search-opened", "1");
+          }
+        } else if (
+          item.dataset?.searchOpened === "1" ||
+          item.getAttribute?.("data-search-opened") === "1"
+        ) {
+          item.open = false;
+          if (item.dataset) delete item.dataset.searchOpened;
+          item.removeAttribute?.("data-search-opened");
+        }
+      }
+      if (hit) {
+        panelMatches++;
+        matches++;
+      }
+    }
+    panel.hidden = panelMatches === 0;
+    if (panelMatches > 0 && panelTopic) matchingTopics.push(panelTopic);
+  }
+  const selectedTopic = matchingTopics.length === 1 ? matchingTopics[0] : "";
+  syncHelpTabs(help, selectedTopic, selectedTopic || activeHelpTopic);
+  const status = $("help-status");
+  if (status) {
+    status.textContent =
+      matches > 0
+        ? matches + (matches === 1 ? " resultado en la ayuda" : " resultados en la ayuda")
+        : 'Sin resultados para "' + trimmed + '"';
+    status.hidden = false;
+  }
+  const empty = $("help-empty");
+  if (empty) empty.hidden = matches > 0;
+  resetHelpScroll(help);
+  return matches;
+}
+function openHelp(topic) {
+  const help = $("help");
+  selectHelpTopic(topic, { resetScroll: false, clearSearch: true });
+  if (!help.open) help.showModal();
+  resetHelpScroll(help);
   const guide = $("guide");
   guide.tabIndex = -1;
   guide.focus({ preventScroll: true });
@@ -2527,9 +2692,24 @@ function fields(...entries) {
   for (const [label, val] of entries) list.append(el("dt", "", label), el("dd", "", val));
   return list;
 }
-function renderBatchDetail(detail) {
+function detailWarningCallout(message, onRetry) {
+  const retry = button("text-link detail-retry", "Reintentar", onRetry, "Reintentar");
+  retry.type = "button";
+  const box = div(
+    "callout orange detail-warning",
+    icon("warning"),
+    div("detail-warning-body", el("p", "", message), retry),
+  );
+  box.setAttribute("role", "alert");
+  return box;
+}
+function renderBatchDetail(detail, options = {}) {
   const b = detail.batch;
-  const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
+  const content = [
+    ...(options.warning ? [options.warning] : []),
+    batchMap(b),
+    el("p", "", batchStage(b)[2] || ""),
+  ];
   const originals = div("originals", el("h3", "", "PRs de origen"));
   const repairBranch = b.scopeRepair ? b.scopeRepair.branch || b.originalBranch || "" : "";
   const branchName = b.scopeRepair ? repairBranch : b.originalBranch || "claude/stitch-" + b.id;
@@ -2863,19 +3043,37 @@ async function batchDetail(batchOrId) {
     div("detail-loading flex", span("spinner"), span("", "Cargando detalle del lote…")),
   );
   $("detail-content").setAttribute("aria-busy", "true");
-  const render = (detail) => {
+  const render = (detail, options) => {
     try {
-      renderBatchDetail(detail);
+      renderBatchDetail(detail, options);
     } catch {
       showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo mostrar el detalle del lote."));
     }
   };
-  await fetchDetail("/dashboard/batch?" + new URLSearchParams({ id }), render, () => {
-    if (typeof batchOrId === "object" && batchOrId?.items)
-      render({ batch: batchOrId, recoveryNext: {} });
-    else
-      showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
-  });
+  await fetchDetail(
+    "/dashboard/batch?" + new URLSearchParams({ id }),
+    (detail) => render(detail),
+    () => {
+      if (typeof batchOrId === "object" && batchOrId?.items)
+        render(
+          { batch: batchOrId, recoveryNext: {} },
+          {
+            warning: detailWarningCallout(
+              "No se pudieron cargar los datos actualizados del lote ni los enlaces de recuperación. Se muestra el resumen guardado.",
+              () => void batchDetail(batchOrId),
+            ),
+          },
+        );
+      else
+        showDetail(
+          "Lote " + id.slice(0, 7),
+          detailWarningCallout(
+            "No se pudo cargar el detalle del lote.",
+            () => void batchDetail(batchOrId),
+          ),
+        );
+    },
+  );
 }
 function ciRetryButton(b) {
   const label = "Reintentar CI";
@@ -3027,6 +3225,9 @@ async function sendMutation(url, fields, options = {}) {
     if (staleStatuses.includes(res.status)) {
       return { outcome: "stale", status: res.status, data: payload };
     }
+    if (res.status === 400) {
+      return { outcome: "validation_error", status: res.status, data: payload };
+    }
     if (res.ok) {
       return { outcome: "ok", status: res.status, data: payload };
     }
@@ -3118,7 +3319,10 @@ function createModalMutation(options = {}) {
     status.replaceChildren();
     alert.textContent = error;
     restoreCloseLabel();
-    if (defaultSubmit) defaultSubmit.hidden = false;
+    if (defaultSubmit) {
+      defaultSubmit.hidden = false;
+      defaultSubmit.disabled = false;
+    }
   }
 
   function setStatus(message = "") {
@@ -3689,7 +3893,7 @@ function integrationPRFields(r, batch) {
     ["Actualizado", date(r.updated)],
   );
 }
-function renderPRDetail(detail) {
+function renderPRDetail(detail, options = {}) {
   const r = detail.pr;
   const batch = detail.batch;
   const item = itemFor(batch, r);
@@ -3700,6 +3904,7 @@ function renderPRDetail(detail) {
     r.eligibility.reasons.length === 1 &&
     r.eligibility.reasons[0] === "astra-error";
   const content = [
+    ...(options.warning ? [options.warning] : []),
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
     r.integration
@@ -3880,18 +4085,26 @@ async function prDetail(r) {
   $("detail-content").setAttribute("aria-busy", "true");
   await fetchDetail(
     "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
-    renderPRDetail,
+    (detail) => renderPRDetail(detail),
     () => {
       if (r.sha)
-        renderPRDetail({
-          pr: r,
-          batch: byBatch.get(r.batchId || r.originBatchId),
-          history: [],
-        });
+        renderPRDetail(
+          {
+            pr: r,
+            batch: byBatch.get(r.batchId || r.originBatchId),
+            history: [],
+          },
+          {
+            warning: detailWarningCallout(
+              "No se pudieron cargar los datos actualizados del PR, las decisiones de alcance ni el historial de lotes. Se muestra el resumen guardado.",
+              () => void prDetail(r),
+            ),
+          },
+        );
       else
         showDetail(
           r.repo + " #" + r.num,
-          el("p", "", "No se pudo cargar el detalle del PR."),
+          detailWarningCallout("No se pudo cargar el detalle del PR.", () => void prDetail(r)),
           link(r.repo, r.num, "Ver #" + r.num + " en GitHub", icon("external")),
         );
     },
@@ -4253,7 +4466,8 @@ function releaseDetail(x) {
       const publishEnabled = data.publish.includes(x.repo);
       const busy = isReleaseBusy(latest);
       const disabled = !publishEnabled || paused || busy;
-      const retryCopy = releaseRetryCopy(x, x.repo);
+      const interrupted = isUnretryableCreationInterrupted(latest);
+      const retryCopy = interrupted ? null : releaseRetryCopy(x, x.repo);
       const title = !publishEnabled
         ? "Releases no habilitadas"
         : paused
@@ -4264,24 +4478,32 @@ function releaseDetail(x) {
       const hint = !publishEnabled
         ? "Las releases no están habilitadas para este proyecto."
         : paused
-          ? "El proyecto está en pausa. Reanudalo para reintentar la release."
+          ? interrupted
+            ? "El proyecto está en pausa. Reanudalo para crear una nueva release."
+            : "El proyecto está en pausa. Reanudalo para reintentar la release."
           : busy
             ? releaseBusyMessage(x.repo, true)
-            : retryCopy.help;
-      const retryBtn = Object.assign(el("button", "btn primary", retryCopy.actionLabel + "…"), {
-        type: "button",
-        disabled,
-      });
-      if (title) retryBtn.title = title;
-      retryBtn.onclick = () => {
+            : interrupted
+              ? "Inspeccioná la rama en GitHub antes de iniciar una nueva release desde develop."
+              : retryCopy.help;
+      const actionBtn = Object.assign(
+        el("button", "btn primary", interrupted ? "Nueva release…" : retryCopy.actionLabel + "…"),
+        {
+          type: "button",
+          disabled,
+        },
+      );
+      if (title) actionBtn.title = title;
+      actionBtn.onclick = () => {
         detailReturnFocus = null;
         if ($("detail").open) $("detail").close();
-        openReleaseModal(x.repo, x);
+        if (interrupted) openReleaseModal(x.repo);
+        else openReleaseModal(x.repo, x);
       };
       content.push(
         div(
           "modal-footer",
-          div("dialog-actions flex", closeBtn, retryBtn),
+          div("dialog-actions flex", closeBtn, actionBtn),
           el("p", "footer-hint" + (disabled ? " orange" : ""), hint),
         ),
       );
@@ -4531,14 +4753,26 @@ function isReleaseBusy(release) {
 function releaseBusyMessage(repo, withPeriod = true) {
   return "Ya hay una release en curso para " + repo + (withPeriod ? "." : "");
 }
+function hasReleaseTargetOptions(target = $("target")) {
+  if (!target) return false;
+  if (target.options) return target.options.length > 0;
+  return Boolean(target.children?.length);
+}
 function confirmRepo() {
-  const repo = $("target").value;
-  const latest = latestReleaseFor(repo);
+  const target = $("target");
+  const repo = target.value;
+  const latest = repo ? latestReleaseFor(repo) : null;
   const busy = isReleaseBusy(latest);
   $("confirmRepo").value = repo;
-  $("warning").textContent = busy
-    ? releaseBusyMessage(repo, false)
-    : "Publicar en producción · " + repo;
+  if (!repo) {
+    $("warning").textContent = hasReleaseTargetOptions(target)
+      ? "Elegí un proyecto habilitado para crear una release."
+      : "No hay proyectos habilitados para crear una release.";
+  } else {
+    $("warning").textContent = busy
+      ? releaseBusyMessage(repo, false)
+      : "Publicar en producción · " + repo;
+  }
   $("submit").disabled = busy || !repo;
   if (typeof syncReleaseModal === "function") syncReleaseModal(repo, busy, latest);
 }
@@ -4567,6 +4801,13 @@ function onboardingEntries() {
   ]);
 }
 const hasOnboardingAlert = () => onboardingEntries().some(([, info]) => info.error);
+function syncFormRevision(form, revision) {
+  const value = String(revision ?? 0);
+  for (const input of form.querySelectorAll?.('input[name="revision"]') ?? []) input.value = value;
+  const named = form.elements?.revision;
+  if (named && "value" in named) named.value = value;
+  if (form._revisionInput && "value" in form._revisionInput) form._revisionInput.value = value;
+}
 function workerForm(className, action = "/dashboard/worker") {
   const form = el("form", className);
   form.method = "post";
@@ -4575,7 +4816,9 @@ function workerForm(className, action = "/dashboard/worker") {
     ["csrf", data.csrf],
     ["revision", data.quota?.revision ?? 0],
   ]) {
-    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+    const input = Object.assign(el("input"), { type: "hidden", name, value });
+    if (name === "revision") form._revisionInput = input;
+    form.append(input);
   }
   return form;
 }
@@ -4731,6 +4974,26 @@ function settingsGroup(label, summary, ...content) {
     ...content,
   );
 }
+function normalizeNonNegativeInt(value) {
+  const text = String(value ?? "");
+  return /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, "") : text;
+}
+function normalizeNumericInput(input) {
+  if (input?.type !== "number") return;
+  const raw = String(input.value ?? "");
+  const normalized = normalizeNonNegativeInt(raw);
+  if (normalized !== raw) input.value = normalized;
+}
+function normalizeNumericInputs(form) {
+  const fromQuery = form.querySelectorAll?.('input[type="number"]') ?? [];
+  const fromElements =
+    form.elements && typeof form.elements[Symbol.iterator] === "function"
+      ? [...form.elements]
+      : Object.values(form.elements || {});
+  for (const control of new Set([...fromQuery, ...fromElements])) {
+    normalizeNumericInput(control);
+  }
+}
 function firstInvalidControl(form) {
   const match = form.querySelector?.("input:invalid, select:invalid, textarea:invalid");
   if (match?.validity && !match.validity.valid) return match;
@@ -4788,6 +5051,7 @@ function reviewControls(...intro) {
     if (input.tagName === "SELECT")
       for (let i = min; i <= max; i++) input.add(new Option(String(i), String(i)));
     Object.assign(input, { name, value, required: true });
+    if (input.type === "number") input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", title);
     const description = el("small", "", detail);
     description.id = "hint-" + name;
@@ -4921,6 +5185,7 @@ function reviewControls(...intro) {
       inputMode: "numeric",
       placeholder: "Auto",
     });
+    input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", label);
     quota.append(el("label", "", span("", label), span("muted", String(count)), input));
     return input;
@@ -4987,6 +5252,7 @@ function reviewControls(...intro) {
   form.onsubmit = (event) => {
     event.preventDefault();
     if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
     if (typeof form.checkValidity === "function" && !form.checkValidity()) {
       const invalid = firstInvalidControl(form);
       if (invalid) {
@@ -5151,8 +5417,13 @@ function providerSummary(routine) {
   return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
 }
 function projectControls(initialRepo) {
-  const projects = data.projectSettings;
+  let projects = [];
+  let loops = [];
+  let eligible = [];
+  let choices = [];
   const form = workerForm("review-controls project-controls");
+  form.noValidate = true;
+  const intPattern = /^(0|[1-9]\d*)$/;
   const body = div("dialog-body");
   const editor = div("project-editor");
   const jumps = div("project-jumps flex");
@@ -5166,7 +5437,7 @@ function projectControls(initialRepo) {
     return input;
   }
   function limit(name, value) {
-    return Object.assign(el("input"), {
+    const input = Object.assign(el("input"), {
       name,
       type: "number",
       min: 0,
@@ -5176,16 +5447,29 @@ function projectControls(initialRepo) {
       placeholder: "Sin tope propio",
       value: value ?? "",
     });
+    input.onblur = () => normalizeNumericInput(input);
+    input.oninput = () => {
+      clearFieldError(input);
+      syncDirty();
+    };
+    return input;
   }
-  const loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
-  const eligible = loops.filter((p) => p.routine);
-  const choices = projects.map((p) => [p.repo, p.repo]);
-  if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
-  const repoSelect = select(
-    "repo",
-    choices.some(([key]) => key === initialRepo) ? initialRepo : choices[0][0],
-    choices,
-  );
+  const repoSelect = select("repo", "", []);
+  const syncFromSnapshot = (preferred) => {
+    projects = data.projectSettings ?? [];
+    loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
+    eligible = loops.filter((p) => p.routine);
+    choices = projects.map((p) => [p.repo, p.repo]);
+    if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
+    repoSelect.replaceChildren();
+    for (const [key, title] of choices)
+      repoSelect.append(Object.assign(el("option", "", title), { value: key }));
+    const target = choices.some(([key]) => key === preferred) ? preferred : (choices[0]?.[0] ?? "");
+    repoSelect.value = target;
+    syncFormRevision(form, data.quota?.revision ?? 0);
+    return target;
+  };
+  syncFromSnapshot(initialRepo);
   const providerFields = (routine, update) => {
     const inputs = loopRoles.map(([key]) => {
       const choices = [
@@ -5195,7 +5479,10 @@ function projectControls(initialRepo) {
       if (!routine) choices.unshift(["keep", "Sin cambios"]);
       const picker = select(key, routine ? (routine[key] ?? "claude") : "keep", choices);
       picker.disabled = !routine && !eligible.length;
-      picker.onchange = () => update(inputs);
+      picker.onchange = () => {
+        update(inputs);
+        syncDirty();
+      };
       return picker;
     });
     const shortcut = (value, label) => {
@@ -5204,8 +5491,8 @@ function projectControls(initialRepo) {
         label,
         () => {
           for (const input of inputs) input.value = value;
-          dirty = true;
           update(inputs);
+          syncDirty();
         },
         label,
       );
@@ -5235,22 +5522,62 @@ function projectControls(initialRepo) {
   const actions = div("dialog-actions flex", save);
   const mutation = createModalMutation({ actions, submitButton: save });
   form._modalMutation = mutation;
+  const clearFieldError = (input) => {
+    if (input.getAttribute?.("aria-invalid") !== "true") return;
+    input.removeAttribute?.("aria-invalid");
+    if (!mutation.isLocked()) mutation.setIdle("");
+  };
   let active;
-  let dirty = false;
+  let limitFields = [];
+  let isDirty = () => false;
+  const confirmMessage = () =>
+    active === "*"
+      ? "Hay cambios sin guardar en los proyectos de Loops."
+      : "Hay cambios sin guardar en este proyecto.";
   const confirm = createInlineConfirm({
     message: "Hay cambios sin guardar en este proyecto.",
     cancelLabel: "Seguir editando",
     proceedLabel: "Descartar cambios",
     onProceed: (next) => next.run?.(),
   });
+  const syncDirty = () => {
+    if (!isDirty()) confirm.clear();
+  };
+  const bulkChanged = (inputs) => {
+    const chosen = inputs.filter((input) => input.value !== "keep");
+    return eligible.filter((p) =>
+      chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
+    ).length;
+  };
+  const trimValue = (value) => String(value ?? "").trim();
+  function resetLock(preferred = active) {
+    if (!mutation.isLocked()) return;
+    syncFromSnapshot(preferred);
+    save.disabled = false;
+    mutation.setIdle();
+  }
   function leave(origin, run) {
-    if (form.dataset.busy === "1" || mutation.isLocked()) return;
-    if (dirty) confirm.show({ origin, run });
-    else run();
+    if (form.dataset.busy === "1") return;
+    if (isDirty()) {
+      confirm.show({
+        origin,
+        run: () => {
+          resetLock();
+          run();
+        },
+        message: confirmMessage(),
+      });
+      return;
+    }
+    resetLock();
+    run();
   }
   function render(repo) {
+    if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
-    dirty = false;
+    limitFields = [];
+    isDirty = () => false;
+    syncDirty();
     mutation.setIdle();
     editor.replaceChildren();
     jumps.replaceChildren();
@@ -5263,17 +5590,17 @@ function projectControls(initialRepo) {
         .map((p) => p.repo)
         .sort()
         .join(",");
+      let bulkInputs = [];
       const fields = providerFields(null, (inputs) => {
-        const chosen = inputs.filter((input) => input.value !== "keep");
-        const changed = eligible.filter((p) =>
-          chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
-        ).length;
+        bulkInputs = inputs;
+        const changed = bulkChanged(inputs);
         save.disabled = !changed;
-        save.textContent =
-          chosen.length && !changed
-            ? "Sin cambios"
-            : "Aplicar a " + eligible.length + plural(eligible.length, " proyecto", " proyectos");
+        save.textContent = !changed
+          ? "Sin cambios"
+          : "Aplicar a " + changed + plural(changed, " proyecto", " proyectos");
       });
+      isDirty = () => bulkChanged(bulkInputs) > 0;
+      syncDirty();
       editor.append(
         Object.assign(el("input"), { type: "hidden", name: "targets", value: targets }),
         div(
@@ -5297,7 +5624,15 @@ function projectControls(initialRepo) {
       body.scrollTop = 0;
       return;
     }
-    const { routine, ci, workflows } = projects.find((p) => p.repo === repo);
+    const entry = projects.find((p) => p.repo === repo);
+    if (!entry) return;
+    const { routine, ci, workflows } = entry;
+    const tracked = [];
+    const track = (input, initial, normalize = (value) => String(value ?? "")) => {
+      const expected = normalize(initial);
+      tracked.push(() => normalize(input.value) !== expected);
+      return input;
+    };
     const section = (symbol, title, ...content) => {
       const heading = el("h3", "settings-heading flex", icon(symbol), title);
       heading.tabIndex = -1;
@@ -5325,11 +5660,21 @@ function projectControls(initialRepo) {
         }),
         { recent: 0, total: 0 },
       );
+      let providerInputs = [];
+      const fields = providerFields(routine, (inputs) => {
+        providerInputs = inputs;
+      });
+      for (const input of providerInputs) track(input, routine[input.name] ?? "claude");
+      const claudeLimitInput = track(limit("claudeLimit", routine.limit), routine.limit, trimValue);
+      limitFields.push([
+        claudeLimitInput,
+        "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+      ]);
       section(
         "loops",
         "Proveedores de Loops",
-        ...providerFields(routine, () => {}),
-        field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
+        ...fields,
+        field("Tope de Claude en 5 h", claudeLimitInput),
         div(
           "routine-usage",
           el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
@@ -5363,10 +5708,13 @@ function projectControls(initialRepo) {
           "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
         ),
       );
-    const policy = select("ci", ci, [
-      ["auto", "GitHub con respaldo en la PC"],
-      ["github", "Solo GitHub"],
-    ]);
+    const policy = track(
+      select("ci", ci, [
+        ["auto", "GitHub con respaldo en la PC"],
+        ["github", "Solo GitHub"],
+      ]),
+      ci,
+    );
     const hint = note("");
     const describe = () => {
       hint.textContent =
@@ -5374,7 +5722,10 @@ function projectControls(initialRepo) {
           ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
           : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
     };
-    policy.onchange = describe;
+    policy.onchange = () => {
+      describe();
+      syncDirty();
+    };
     describe();
     section(
       "workflow",
@@ -5405,12 +5756,21 @@ function projectControls(initialRepo) {
         models.type = "button";
         links.push(models);
       }
+      const batchLimitInput = track(
+        limit("batchLimit", data.quota.caps[repo]),
+        data.quota.caps[repo],
+        trimValue,
+      );
+      limitFields.push([
+        batchLimitInput,
+        "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+      ]);
       section(
         "layers",
         "Lotes",
         div(
           "project-fields",
-          field("Máximo de intentos en 24 h", limit("batchLimit", data.quota.caps[repo])),
+          field("Máximo de intentos en 24 h", batchLimitInput),
           div(
             "project-usage",
             el("strong", "", data.quota.counts[repo] + " usados en 24 h"),
@@ -5422,6 +5782,8 @@ function projectControls(initialRepo) {
         ),
       );
     } else section("layers", "Lotes", note("Este proyecto no procesa lotes."));
+    isDirty = () => tracked.some((changed) => changed());
+    syncDirty();
     body.scrollTop = 0;
   }
   repoSelect.onchange = () => {
@@ -5429,12 +5791,29 @@ function projectControls(initialRepo) {
     repoSelect.value = active;
     leave(repoSelect, () => render(next));
   };
-  editor.oninput = () => {
-    dirty = true;
-  };
+  editor.oninput = syncDirty;
+  editor.onchange = syncDirty;
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!mutation.isLocked()) void submitMutation(form, save, "worker");
+    if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
+    for (const [input] of limitFields) {
+      normalizeNumericInput(input);
+      input.removeAttribute?.("aria-invalid");
+    }
+    for (const [input, message] of limitFields) {
+      const raw = String(input.value ?? "").trim();
+      const badInput = !!input.validity?.badInput;
+      if (!badInput && raw === "") continue;
+      const value = Number(raw);
+      if (badInput || !intPattern.test(raw) || value < 0 || value > 9999) {
+        input.setAttribute("aria-invalid", "true");
+        mutation.setIdle(message);
+        input.focus?.();
+        return;
+      }
+    }
+    void submitMutation(form, save, "worker");
   };
   body.append(div("project-nav", field("Proyecto", repoSelect), jumps), editor);
   form.append(body, div("modal-footer", confirm.node, mutation.feedback, actions));
@@ -5442,7 +5821,10 @@ function projectControls(initialRepo) {
   return {
     form,
     guard: () =>
-      confirm.guardClose(() => dirty && !mutation.isLocked() && !form.closest("[hidden]")),
+      confirm.guardClose(
+        () => isDirty() && !mutation.isLocked() && !form.closest("[hidden]"),
+        (origin) => confirm.show({ origin, closeOnProceed: true, message: confirmMessage() }),
+      ),
     beforeTab: (run) =>
       leave(repoSelect, () => {
         render(active);
@@ -5621,10 +6003,13 @@ function healthDetail(options = {}) {
   const buttons = [];
   const panels = new Map();
   let currentTab;
+  const titleForTab = (id) => (id === "projects" ? "Configuración" : "Estado del servicio");
   const selectTab = (id, moveFocus = false, confirmed = false) => {
     if (currentTab === "projects" && id !== currentTab && !confirmed)
       return projectPanel.beforeTab(() => selectTab(id, true, true));
     currentTab = id;
+    const title = $("detail-title");
+    if (title) title.textContent = titleForTab(id);
     for (const btn of buttons) {
       const activeTab = btn.dataset.tab === id;
       btn.setAttribute("aria-selected", String(activeTab));
@@ -5678,10 +6063,7 @@ function healthDetail(options = {}) {
     }
   };
   selectTab(initial);
-  showDetail(
-    initial === "projects" ? "Configuración" : "Estado del servicio",
-    div("service-status", ...status, tablist, ...panels.values()),
-  );
+  showDetail(titleForTab(initial), div("service-status", ...status, tablist, ...panels.values()));
   projectPanel?.guard();
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
@@ -5949,6 +6331,8 @@ async function submitMutation(form, submitter, kind) {
   if (form.dataset.busy === "1") return;
   const inModal = Boolean($("modal")?.contains?.(form));
   if (kind === "release" && inModal && !validateReleaseRetryBeforeSubmit()) return;
+  if (kind === "worker" && typeof normalizeNumericInputs === "function")
+    normalizeNumericInputs(form);
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
@@ -6003,7 +6387,7 @@ async function submitMutation(form, submitter, kind) {
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
       timeoutMs: kind === "recover" ? 45000 : 15000,
-      staleStatuses: [400, 409],
+      staleStatuses: kind === "worker" ? [409] : [400, 409],
       includeCsrf: false,
     });
     if (result.outcome === "session_expired") {
@@ -6123,6 +6507,13 @@ async function submitMutation(form, submitter, kind) {
       guard.release();
       restoreReleaseTarget(body.get("repo"));
       refreshedModal = true;
+    } else if (
+      currentRelease() &&
+      payload?.snapshot &&
+      modalMutation?.isLocked?.() &&
+      hasReleaseTargetOptions()
+    ) {
+      $("target").disabled = false;
     }
     if (currentRelease() && !modalMutation) $("warning").textContent = message;
   } catch {
@@ -6358,12 +6749,20 @@ function releaseRetryCopy(release, repo = release?.repo) {
     actionLabel: release?.merge ? "Verificar producción" : "Reintentar release",
   };
 }
+const LEGACY_CREATION_INTERRUPTED = "Creation interrupted. Inspect branch before retrying.";
+function isUnretryableCreationInterrupted(release) {
+  return Boolean(
+    release &&
+      !release.merge &&
+      !release.pr &&
+      !release.recoverable &&
+      (release.reason?.code === "creation_interrupted" ||
+        release.message === LEGACY_CREATION_INTERRUPTED),
+  );
+}
 function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) {
   if (!retry) return "";
-  if (!latest) {
-    return "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.";
-  }
-  if (!isLatestRelease(retry, latest)) {
+  if (latest && !isLatestRelease(retry, latest)) {
     return (
       "Ya existe una release posterior (" +
       latest.version +
@@ -6372,12 +6771,18 @@ function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) 
       ")."
     );
   }
-  if (!["failed", "blocked"].includes(latest.state)) {
+  if (latest && !["failed", "blocked"].includes(latest.state)) {
     return (
       "La release cambió de estado (" +
       releaseState(latest.state, latest.reason)[0] +
       "). Actualizá el panel."
     );
+  }
+  if (isUnretryableCreationInterrupted(latest ?? retry)) {
+    return "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.";
+  }
+  if (!latest) {
+    return "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.";
   }
   return "";
 }
@@ -6390,6 +6795,10 @@ function setReleaseRetry(release) {
           start: release.start,
           merge: Boolean(release.merge),
           onlyPR: Boolean(release.onlyPR),
+          ...(release.pr ? { pr: release.pr } : {}),
+          ...(release.recoverable ? { recoverable: true } : {}),
+          ...(release.reason ? { reason: release.reason } : {}),
+          ...(release.message ? { message: release.message } : {}),
         }
       : null;
   syncReleaseRetryInput();
@@ -6549,7 +6958,49 @@ for (const b of document.querySelectorAll("dialog .dismiss"))
     }
     dialog.close();
   };
-for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => openHelp();
+for (const b of document.querySelectorAll("[data-help]")) {
+  b.onclick = () => openHelp(b.getAttribute("data-help-topic") || b.dataset?.helpTopic);
+}
+const helpEl = $("help");
+const helpSearchInput = $("help-search");
+if (helpSearchInput) {
+  helpSearchInput.oninput = () => filterHelp(helpSearchInput.value);
+}
+const clearHelpSearch = () => {
+  if (helpSearchInput) helpSearchInput.value = "";
+  filterHelp("");
+  helpSearchInput?.focus?.({ preventScroll: true });
+};
+const helpClearBtn = $("help-clear");
+if (helpClearBtn) helpClearBtn.onclick = clearHelpSearch;
+const helpEmptyClearBtn = $("help-empty-clear");
+if (helpEmptyClearBtn) helpEmptyClearBtn.onclick = clearHelpSearch;
+const helpTabList = helpEl?.querySelector?.(".help-tabs");
+if (helpTabList) {
+  const helpTabButtons = helpNodes(helpTabList, "[data-topic]");
+  for (const tab of helpTabButtons) {
+    tab.onclick = () => selectHelpTopic(tab.dataset?.topic || tab.getAttribute?.("data-topic"));
+  }
+  helpTabList.onkeydown = (event) => {
+    const idx = helpTabButtons.indexOf(document.activeElement);
+    if (idx < 0) return;
+    let next = -1;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      next = (idx + 1) % helpTabButtons.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      next = (idx - 1 + helpTabButtons.length) % helpTabButtons.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = helpTabButtons.length - 1;
+    }
+    if (next < 0) return;
+    event.preventDefault();
+    const target = helpTabButtons[next];
+    selectHelpTopic(target.dataset?.topic || target.getAttribute?.("data-topic"));
+    target.focus({ preventScroll: true });
+  };
+}
 $("notice").querySelector(".dismiss").onclick = clearNotice;
 function mode(unassigned) {
   clearSearchTimer();

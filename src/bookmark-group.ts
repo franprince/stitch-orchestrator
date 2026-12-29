@@ -1,0 +1,476 @@
+import type { Database } from "bun:sqlite";
+import { type Item, reviewable, writablePR } from "./candidate";
+import { GITHUB_OWNER } from "./config";
+import { type API, bookmarkPublisher, loopPullAPI } from "./github";
+import { githubFeedback } from "./github-review";
+import { loopCI } from "./loop-ci";
+import { fingerprint, type LoopEffects, reviewSlots } from "./loop-effects";
+import { loopFallback, trustedCI } from "./managed-ci";
+import { createVerifiedCommit, mergeTree } from "./original-pr";
+import { fullName } from "./queue";
+import { batchExclusion, inspectionOnly, largeChange } from "./review-model";
+import { oid } from "./review-patch";
+
+const repo = "bookmark-save";
+const collectMs = 5 * 60000;
+export type Approved = { item: Item; base: string; check: () => Promise<unknown> };
+type Member = { pr: number; sha: string };
+type Individual = Member & { reviewUntil?: number };
+type Group = {
+  base: string;
+  members: Member[];
+  id: string;
+  created: number;
+  lastPCWait?: number;
+  head?: string;
+  pr?: number;
+};
+type State = {
+  active?: Group;
+  waiting?: { member: Member; since: number; base: string };
+  separate?: Individual[];
+  since?: number;
+};
+const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
+const member = ({ item }: Approved) => ({ pr: item.pr, sha: item.head_sha });
+
+// At most four reviews reach this point per project and cycle. Try each
+// subset so one large or overlapping change cannot strand a compatible set.
+export function compatible(offers: Approved[], size: number) {
+  const candidates = offers.slice(0, reviewSlots.project);
+  let best: Approved[] = [];
+  for (let mask = 1; mask < 1 << candidates.length; mask++) {
+    const subset = candidates.filter((_, i) => mask & (1 << i));
+    if (subset.length > best.length && subset.length <= size && fits(subset)) best = subset;
+  }
+  return best;
+}
+function fits(offers: Approved[]) {
+  const group: Approved[] = [];
+  for (const candidate of offers) {
+    const { item, base } = candidate;
+    if (
+      !item.paths.length ||
+      item.incomplete ||
+      item.conflict ||
+      item.exampleBlobs ||
+      inspectionOnly(item) ||
+      item.paths.some((p) => !reviewable(p)) ||
+      !Number.isSafeInteger(item.lines) ||
+      !item.branch?.startsWith("stitch/") ||
+      item.branch.startsWith("stitch/integration-")
+    )
+      return false;
+    if (
+      group.length &&
+      (group[0].base !== base ||
+        largeChange(group[0].item) ||
+        group.some((x) => x.item.pr === item.pr || x.item.head_sha === item.head_sha) ||
+        batchExclusion(
+          group.map((x) => x.item),
+          item,
+        ))
+    )
+      return false;
+    group.push(candidate);
+  }
+  return true;
+}
+
+type Blob = { path: string; mode: string; sha: string; type: string };
+async function tree(api: API, sha: string) {
+  const data = await api("git/trees/" + sha + "?recursive=1");
+  if (data.sha !== sha || data.truncated !== false || !Array.isArray(data.tree))
+    throw Error("Incomplete tree");
+  const files = new Map<string, Blob>();
+  for (const b of data.tree as Blob[]) {
+    if (b.type === "tree") continue;
+    if (!b.path || files.has(b.path) || !oid.test(b.sha)) throw Error("Invalid entry");
+    files.set(b.path, b);
+  }
+  return files;
+}
+
+// Use GitHub's test merge for each reviewed head against exactly the same
+// develop. Reject any additional change, mode switch or overlapping path.
+async function combinedTree(api: API, offers: Approved[]) {
+  const base = offers[0].base;
+  const baseTree = async () => {
+    const commit = await api("git/commits/" + base);
+    if (commit.sha !== base || !oid.test(commit.tree?.sha)) throw Error("Missing base");
+    return { sha: commit.tree.sha as string, files: await tree(api, commit.tree.sha) };
+  };
+  const offerTree = async ({ check }: Approved) => {
+    const pull = await check();
+    if (!pull) return;
+    const merged = await mergeTree(api, pull, base);
+    if (!oid.test(merged)) return;
+    return tree(api, merged);
+  };
+  const [origin, ...incomingTrees] = await Promise.all([baseTree(), ...offers.map(offerTree)]);
+  const original = origin.files;
+  const changes = new Map<string, Blob>();
+  for (let i = 0; i < offers.length; i++) {
+    const incoming = incomingTrees[i];
+    if (!incoming) return;
+    const paths = new Set(offers[i].item.paths);
+    for (const [path, next] of incoming) {
+      const old = original.get(path);
+      if (old?.sha === next.sha && old?.mode === next.mode && old?.type === next.type) continue;
+      if (
+        !paths.delete(path) ||
+        !reviewable(path) ||
+        changes.has(path) ||
+        next.mode !== "100644" ||
+        next.type !== "blob" ||
+        (old && (old.mode !== "100644" || old.type !== "blob"))
+      )
+        return;
+      changes.set(path, { path, sha: next.sha, mode: "100644", type: "blob" });
+    }
+    for (const path of original.keys()) {
+      if (!incoming.has(path)) return;
+    }
+    if (paths.size) return;
+  }
+  if (!changes.size) return;
+  const result = await api("git/trees", "POST", {
+    base_tree: origin.sha,
+    tree: [...changes.values()],
+  });
+  if (!oid.test(result.sha)) throw Error("Invalid combined tree");
+  return result.sha as string;
+}
+
+export class BookmarkGroup {
+  private state: State;
+  private offers: Approved[] = [];
+  private individualChecks: Member[] = [];
+  private now: number;
+  constructor(
+    private db: Database,
+    private effects: LoopEffects,
+    private workspace: string,
+    private size: number,
+    private current: () => boolean,
+    private publisher = bookmarkPublisher,
+    private pull = loopPullAPI,
+    now = Date.now(),
+  ) {
+    this.now = now;
+    db.run(
+      "CREATE TABLE IF NOT EXISTS bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)",
+    );
+    const row = db
+      .query<{ data: string }, [string]>("SELECT data FROM bookmark_groups WHERE workspace=?")
+      .get(workspace);
+    this.state = row ? JSON.parse(row.data) : {};
+  }
+  private save() {
+    this.db.run("INSERT OR REPLACE INTO bookmark_groups VALUES(?,?)", [
+      this.workspace,
+      JSON.stringify(this.state),
+    ]);
+  }
+  priority(pr: number, sha: string) {
+    const { active, waiting, separate } = this.state;
+    const match = (m: Member) => m.pr === pr && m.sha === sha;
+    return !!(
+      active?.members.some(match) ||
+      (!active && ((waiting && match(waiting.member)) || (separate?.[0] && match(separate[0]))))
+    );
+  }
+  // Only an individually selected fallback can use the original PR path.
+  solo(pr: number, sha: string) {
+    return (
+      !this.state.active &&
+      this.state.separate?.[0]?.pr === pr &&
+      this.state.separate[0].sha === sha &&
+      !this.state.separate[0].reviewUntil
+    );
+  }
+  individual(pr: number, sha: string) {
+    this.individualChecks.push({ pr, sha });
+  }
+  description(pr: number) {
+    const g = this.state.active;
+    if (g?.members.some((m) => m.pr === pr))
+      return (
+        "Lote de " +
+        g.members.length +
+        " PRs. " +
+        (g.pr ? "Verificando CI del PR #" + g.pr + "." : "Preparando integración.")
+      );
+  }
+  offer(value: Approved) {
+    if (value.item.incomplete) this.individual(value.item.pr, value.item.head_sha);
+    else this.offers.push(value);
+  }
+  private done(split = false) {
+    const group = this.state.active!;
+    // A failed combination must not jump ahead of the individual already in flight.
+    const hadTurn = this.state.separate?.length;
+    if (split) this.state.separate = [...(this.state.separate ?? []), ...group.members];
+    if (group.pr && group.head)
+      loopFallback(
+        this.db,
+        repo,
+        group.pr,
+        "stitch/integration-" + group.id,
+        group.head,
+        group.base,
+      ).save();
+    if (this.state.separate?.length && (group.pr || !hadTurn)) this.state.since = this.now;
+    delete this.state.active;
+    this.save();
+  }
+  // An update receipt identifies the previous head. It only reserves a
+  // review turn. The new revision must pass LoopReview before solo CI.
+  private resumeUpdate(first: Individual, sha: string): Individual | undefined {
+    const update = this.effects.latest(
+      repo,
+      "loop-update-branch",
+      this.workspace + "/pr/" + first.pr,
+    );
+    if (
+      update?.state !== "sent" ||
+      update.result !== first.sha ||
+      update.created < (this.state.since ?? 0) ||
+      update.created > this.now
+    )
+      return;
+    const reviewUntil = update.created + 15 * 60000;
+    if (this.now < reviewUntil) return { pr: first.pr, sha, reviewUntil };
+  }
+  async advance(heads: Map<number, string>, completing?: Member) {
+    const valid = (m: Member) => heads.get(m.pr) === m.sha;
+    const state = this.state;
+    if (!state.active && state.separate?.length) {
+      const first = state.separate[0];
+      const sha = heads.get(first.pr);
+      if (sha && sha !== first.sha && !first.reviewUntil) {
+        const next = this.resumeUpdate(first, sha);
+        if (next) state.separate[0] = next;
+      }
+      const selected = state.separate[0];
+      if (selected.reviewUntil) {
+        if (this.now >= selected.reviewUntil) state.separate.shift();
+        else if (
+          this.offers.some((o) => matches(selected, o.item)) ||
+          this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
+        )
+          state.separate[0] = { pr: selected.pr, sha: selected.sha };
+      } else if (this.now - (state.since ?? 0) > 45 * 60000) state.separate.shift();
+      // A reply to a completion request can temporarily put the selected
+      // task back in ACTIVE. Keep its place only, never add it to heads.
+      state.separate = state.separate.filter(
+        (m) =>
+          valid(m) ||
+          (m === first &&
+            !first.reviewUntil &&
+            !heads.has(m.pr) &&
+            completing?.pr === m.pr &&
+            completing.sha === m.sha),
+      );
+      if (first !== state.separate[0]) state.since = this.now;
+      this.save();
+    }
+    if (
+      state.waiting &&
+      (!valid(state.waiting.member) || this.now - state.waiting.since > 15 * 60000)
+    )
+      delete state.waiting;
+    if (!state.active) {
+      // A billing-only task is waiting on its own proof. It cannot join
+      // a batch or reserve the entire project while the PC is unavailable.
+      const chosen = compatible(
+        this.offers.filter(
+          (o) => valid(member(o)) && !state.separate?.some((m) => matches(m, o.item)),
+        ),
+        this.size,
+      );
+      if (state.separate?.length && chosen.length < 2) {
+        if (chosen.length && !state.waiting)
+          state.waiting = { member: member(chosen[0]), since: this.now, base: chosen[0].base };
+        this.save();
+        return;
+      }
+      if (!chosen.length) {
+        if (!state.waiting && this.individualChecks.length) {
+          state.separate = this.individualChecks.slice(0, 1);
+          state.since = this.now;
+        }
+        this.save();
+        return;
+      }
+      const first = chosen[0];
+      if (chosen.length === 1) {
+        if (
+          !state.waiting ||
+          !matches(state.waiting.member, first.item) ||
+          state.waiting.base !== first.base
+        )
+          state.waiting = { member: member(first), since: this.now, base: first.base };
+        if (this.size === 1 || this.now - state.waiting.since >= collectMs) {
+          state.separate = [member(first)];
+          state.since = this.now;
+          delete state.waiting;
+        }
+        this.save();
+        return;
+      }
+      const members = chosen.map(member);
+      const id = fingerprint(this.workspace, first.base, members).slice(0, 32);
+      state.active = { members, id, base: first.base, created: this.now };
+      delete state.waiting;
+      this.save();
+    }
+    const g = state.active;
+    const api = this.publisher(g.id);
+    const branch = "stitch/integration-" + g.id;
+    const current = async () =>
+      this.current() && (await api("branches/develop")).commit.sha === g.base && this.current();
+    const offered = g.members
+      .map((m) => this.offers.find((x) => matches(m, x.item) && x.base === g.base))
+      .filter((x): x is Approved => !!x);
+    const complete =
+      offered.length === g.members.length &&
+      compatible(offered, this.size).length === g.members.length;
+    if (!this.current()) return;
+    // While the PC has no capacity, keep the exact candidate. A saved request
+    // alone cannot extend this deadline. Never retain a group beyond one day.
+    const hour = 60 * 60000;
+    const expired =
+      this.now - (g.lastPCWait ?? g.created) > hour || this.now - g.created > 24 * hour;
+    const stale = !g.members.every(valid) || !(await current()) || expired;
+    if (!this.current()) return;
+    if (!g.pr && stale) {
+      this.done(expired);
+      return;
+    }
+    const once = async (kind: string, run: () => Promise<string>) => {
+      const result = await this.effects.once(repo, "group-" + kind, this.workspace, g.id, run);
+      if (result.state !== "sent" || !result.result) throw Error("Unconfirmed group " + kind);
+      return result.result;
+    };
+    if (!g.head) {
+      if (!complete) return;
+      const tree = await combinedTree(api, offered);
+      if (!tree) {
+        this.done(true);
+        return;
+      }
+      if (!(await current())) return;
+      const message = "Integrate Stitch " + g.members.map((m) => "#" + m.pr).join(", ");
+      const parents = [g.base, ...g.members.map((m) => m.sha)];
+      const sha = await createVerifiedCommit(api, message, tree, parents);
+      if (!sha) throw Error("Unexpected parents");
+      g.head = sha;
+      this.save();
+    }
+    const head = g.head!;
+    const checkSources = async () =>
+      complete &&
+      (await Promise.all(offered.map((o) => o.check()))).every(Boolean) &&
+      (await current());
+    if (!g.pr) {
+      if (!(await checkSources()) || !(await trustedCI(api, g.base, head)) || !this.current())
+        return;
+      const ref = "refs/heads/" + branch;
+      await once("ref", async () => {
+        const result = await api("git/refs", "POST", { ref, sha: head });
+        if (result.ref !== ref || result.object.sha !== head) throw Error("Unexpected ref");
+        return head;
+      });
+      const tip = await api("git/ref/heads/" + branch);
+      if (tip.object.sha !== head || !this.current()) return;
+      const list = g.members.map((m) => "#" + m.pr).join(", ");
+      g.pr = Number(
+        await once("open", async () => {
+          const p = await api("pulls", "POST", {
+            head: branch,
+            base: "develop",
+            title: "Stitch · " + list,
+            body: "Integración automática de " + list + ". CI sobre el resultado combinado.",
+          });
+          if (
+            !Number.isSafeInteger(p.number) ||
+            p.number < 1 ||
+            p.head.sha !== head ||
+            p.head.ref !== branch
+          )
+            throw Error("Unexpected PR");
+          return String(p.number);
+        }),
+      );
+      this.save();
+      return;
+    }
+    const pr = g.pr;
+    const client = this.pull(repo, pr, head);
+    const path = "pulls/" + pr;
+    const owned = (p: any) =>
+      p.number === pr &&
+      p.head?.ref === branch &&
+      p.head.sha === head &&
+      p.head.repo?.full_name === fullName(repo) &&
+      p.base?.ref === "develop" &&
+      p.base.repo?.full_name === fullName(repo) &&
+      p.user?.login === GITHUB_OWNER;
+    const readyBookmarkPR = (p: any, requireClean = false) =>
+      writablePR(p, repo, pr, head) &&
+      p.head?.repo?.private === true &&
+      p.base?.repo?.private === true &&
+      !p.requested_reviewers?.length &&
+      !p.requested_teams?.length &&
+      (!requireClean || (p.mergeable_state === "clean" && p.mergeable === true));
+    const p = await client(path);
+    if (!owned(p)) return;
+    if (p.state === "closed") {
+      this.done(!p.merged);
+      return;
+    }
+    if (!readyBookmarkPR(p) || !this.current()) return;
+    const fallback = {
+      ...loopFallback(this.db, repo, pr, branch, head, g.base),
+      onPCWait: () => {
+        if (!this.current()) return;
+        g.lastPCWait = this.now;
+        this.save();
+      },
+    };
+    const ci = stale ? "stale" : await loopCI(client, repo, pr, head, g.base, branch, fallback);
+    if (!this.current()) return;
+    if (ci === "stale" || ci === "failed" || ci === "installation") {
+      await once("close", async () => {
+        const closed = await client(path, "PATCH", { state: "closed" });
+        if (closed.state !== "closed") throw Error("Unconfirmed close");
+        return "closed";
+      });
+      this.done(ci === "failed" || ci === "installation" || expired);
+      return;
+    }
+    if (ci !== "passed" || !complete || !readyBookmarkPR(p, true)) return;
+    const feedback = await githubFeedback(client, { pr, head_sha: head });
+    if (
+      feedback.requested ||
+      (feedback.verdict && feedback.verdict !== "ok") ||
+      !(await checkSources())
+    )
+      return;
+    const latest = await client(path);
+    if (
+      !owned(latest) ||
+      !readyBookmarkPR(latest, true) ||
+      latest.base.sha !== g.base ||
+      !(await current())
+    )
+      return;
+    await once("merge", async () => {
+      const result = await client(path + "/merge", "PUT", { sha: head, merge_method: "merge" });
+      if (result.merged !== true || !oid.test(result.sha)) throw Error("Unconfirmed merge");
+      return result.sha;
+    });
+    this.done();
+  }
+}
