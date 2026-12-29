@@ -27123,3 +27123,113 @@ test("manual release 409 without snapshot or with zero publishable projects keep
   expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
   expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
 });
+
+test("healthDetail pcStatusSection attributes solo fallback window only to the first separate PR and marks queued PRs", () => {
+  const now = Date.now();
+  const realQuota = new Worker(new Queue()).budget([repo]);
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    const own = typeof node.textContent === "string" ? node.textContent : "";
+    const kids = Array.isArray(node.children) ? node.children.map(textOf).join(" ") : "";
+    return (own + " " + kids).trim();
+  };
+  const findAll = (node: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!node || typeof node === "string") return out;
+    if (pred(node)) out.push(node);
+    for (const child of node.children || []) findAll(child, pred, out);
+    return out;
+  };
+  const fieldValue = (root: any, label: string): string => {
+    for (const dl of findAll(root, (n) => n.tagName === "DL")) {
+      const kids = dl.children ?? [];
+      for (let i = 0; i < kids.length - 1; i++) {
+        if (kids[i].tagName === "DT" && textOf(kids[i]) === label) {
+          return textOf(kids[i + 1]);
+        }
+      }
+    }
+    return "";
+  };
+
+  // 1. Two separate PRs with no active batch: only the first gets the remaining window,
+  //    and the second is distinguished as queued.
+  const twoSeparate = createPanelHarness(
+    sampleSnapshot({
+      quota: realQuota,
+      pcStatus: {
+        billing: null,
+        queue: { count: 0, oldestSince: null, items: [] },
+        bookmarkGroup: {
+          separate: {
+            members: [142, 145],
+            since: now - 17 * 60_000,
+            until: now + 28 * 60_000,
+          },
+        },
+      },
+    }),
+  );
+  twoSeparate.api.healthDetail();
+  const separateText = fieldValue(
+    twoSeparate.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(separateText).toBe("#142 · quedan 28 min de ventana · en cola: #145");
+  expect(separateText).not.toContain("#142, #145 · quedan");
+
+  // 2. Two separate PRs while an active batch holds the slot: all separate PRs are queued.
+  const queuedBehindActive = createPanelHarness(
+    sampleSnapshot({
+      quota: realQuota,
+      pcStatus: {
+        billing: null,
+        queue: { count: 0, oldestSince: null, items: [] },
+        bookmarkGroup: {
+          active: {
+            members: [130, 131],
+            pr: 140,
+            created: now - 5 * 60_000,
+          },
+          separate: {
+            members: [142, 145],
+            since: now - 17 * 60_000,
+            until: now + 28 * 60_000,
+          },
+        },
+      },
+    }),
+  );
+  queuedBehindActive.api.healthDetail();
+  const queuedText = fieldValue(
+    queuedBehindActive.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(queuedText).toBe("#142, #145 en cola");
+  expect(queuedText).not.toContain("quedan");
+
+  // 3. Single separate PR with no active batch: shows remaining window without queued suffix.
+  const singleSeparate = createPanelHarness(
+    sampleSnapshot({
+      quota: realQuota,
+      pcStatus: {
+        billing: null,
+        queue: { count: 0, oldestSince: null, items: [] },
+        bookmarkGroup: {
+          separate: {
+            members: [142],
+            since: now - 30 * 60_000,
+            until: now + 15 * 60_000,
+          },
+        },
+      },
+    }),
+  );
+  singleSeparate.api.healthDetail();
+  const singleText = fieldValue(
+    singleSeparate.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(singleText).toBe("#142 · quedan 15 min de ventana");
+  expect(singleText).not.toContain("en cola");
+});

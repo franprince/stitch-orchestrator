@@ -5689,14 +5689,19 @@ function pcStatusSection() {
   }
   let separateValue;
   if (group?.separate?.members?.length) {
-    const members = group.separate.members.map((n) => "#" + n).join(", ");
-    if (!group.active && group.separate.until) {
-      const remaining = Math.max(0, Math.ceil((group.separate.until - Date.now()) / 60000));
-      separateValue =
+    const [first, ...queued] = group.separate.members;
+    const queuedList = queued.map((n) => "#" + n).join(", ");
+    if (!group.active) {
+      const remaining = group.separate.until
+        ? Math.max(0, Math.ceil((group.separate.until - Date.now()) / 60000))
+        : 0;
+      const activeText =
         remaining > 0
-          ? members + " · quedan " + remaining + " min de ventana"
-          : members + " · en curso";
+          ? "#" + first + " · quedan " + remaining + " min de ventana"
+          : "#" + first + " · en curso";
+      separateValue = queuedList ? activeText + " · en cola: " + queuedList : activeText;
     } else {
+      const members = group.separate.members.map((n) => "#" + n).join(", ");
       separateValue = members + " en cola";
     }
   } else {
