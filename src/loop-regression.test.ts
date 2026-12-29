@@ -203,3 +203,56 @@ test("legacy reminders require a verified comparison to the original rule even w
   const saved = await expanded.defect("a new finding");
   expect((await regressionReview([more], "c", saved)).context?.checks).toEqual([]);
 });
+
+test("withdrawn test edits are review context, never new regression checks", async () => {
+  const issue = change("src/slow.test.tsx", "}, 15000);", "});");
+  const related = change("src/view.test.tsx", "}, 9000);", "});");
+  const newCheck = change("tests/test_search.py", "    assert search(term) == [post]");
+  const before = [issue, related, change("src/view.ts", "render();")];
+  const prior = await (await regressionReview(before, "a")).defect(
+    "Remove unrelated test edits.",
+    issue.filename,
+  );
+  const read = async (sha: string, kind: string) => {
+    expect(sha).toBe(prior.head);
+    expect(kind).toBe("inline");
+    return before;
+  };
+  const restored = await regressionReview([newCheck], "b", prior, read);
+  expect(restored.context).toEqual({
+    head: "a",
+    reason: prior.reason,
+    path: issue.filename,
+    checks: [newCheck.filename],
+    withdrawnTests: [issue.filename, related.filename],
+  });
+  expect((await restored.defect("still not covered")).baseline).toEqual(
+    (await (await regressionReview([newCheck], "b", prior)).defect("still not covered")).baseline,
+  );
+  expect((await regressionReview([], "b", prior, read)).context).toEqual({
+    head: "a",
+    reason: prior.reason,
+    path: issue.filename,
+    checks: [],
+  });
+  for (const result of [
+    await regressionReview([newCheck], "b", prior),
+    await regressionReview([newCheck], "a", prior, read),
+    await regressionReview([newCheck, issue], "b", prior, read),
+    await regressionReview(
+      [newCheck, { ...related, previous_filename: issue.filename }],
+      "b",
+      prior,
+      read,
+    ),
+    await regressionReview([newCheck], "b", prior, async () => [related]),
+    await regressionReview([newCheck], "b", prior, async () => [{ ...issue, status: "added" }]),
+    await regressionReview([newCheck], "b", { ...prior, path: "src/view.ts" }, read),
+  ])
+    expect(result.context?.withdrawnTests).toBeUndefined();
+  await expect(
+    regressionReview([newCheck], "b", prior, async () => {
+      throw Error("Historical comparison unavailable");
+    }),
+  ).rejects.toThrow("Historical comparison unavailable");
+});

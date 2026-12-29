@@ -147,3 +147,7 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 ## Shared repository turn
 
 - [x] Serialize project work across timers, including PC pickup and scope evaluation. Verify batch grouping, sequential Loop approvals and independent projects locally. Worker deployment remains separate.
+
+## Review of withdrawn test edits
+
+- [x] Exercise distinct assertions, missing historical evidence, current edits, renames and unchanged tests. Verify evidence remains advisory, with no change to review, repair or CI authorization.
