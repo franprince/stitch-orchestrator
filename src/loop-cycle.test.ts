@@ -4929,3 +4929,172 @@ test("Bookmark Save visits a synchronized head before unseen completed tasks aft
   expect(s.inspected[0]).toBe(14);
   expect(s.pr.merged).toBeFalse();
 });
+
+function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder") {
+  const s = reviewFixture(scenario === "reminder" ? "approve" : "wait");
+  const project = "bookmark-save";
+  const old = Date.now() - 3600000;
+  const source = { private: true, full_name: "franprince/" + project };
+  const pull = {
+    ...s.pr,
+    base: { ...s.pr.base, repo: source },
+    head: { ...s.pr.head, repo: source },
+    requested_reviewers: [],
+    requested_teams: [],
+  };
+  const rows = new Metrics(s.db).rowsForRepos([repo]).map((row) => ({ ...row, repo: project }));
+  const effects = new LoopEffects(s.db);
+  const record = (kind: string, subject: string, key: string, data: unknown) => {
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      fingerprint(project, kind, subject, key),
+      project,
+      kind,
+      subject,
+      old,
+      JSON.stringify(data),
+    ]);
+  };
+  s.task.updated = old + 1000;
+  s.task.outcome = "private summary canary";
+  if (scenario === "size") {
+    rows[0].scope = { status: "waiting", reason: "size" };
+    rows[0].eligibility = {
+      status: "excluded",
+      source: "preliminary",
+      reasons: ["too-many-lines"],
+      lines: 2511,
+      files: 1,
+    };
+    pull.additions = s.files[0].additions = 2510;
+  } else if (scenario === "response") {
+    record("fix", "w/t", fingerprint(8, head), "fix");
+    record("repair-followup", "w/t", "once", "clarification");
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(project, "w", "t", "a", 8),
+      head,
+      JSON.stringify({ head, reason: "Falta validar el cálculo.", baseline: [] }),
+    ]);
+  } else if (scenario === "reminder") {
+    const oldHead = "7".repeat(40);
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(project, "w", "t", "a", 8),
+      oldHead,
+      JSON.stringify({
+        head: oldHead,
+        reason: "Falta validar el cálculo.",
+        reminded: true,
+        baseline: [],
+      }),
+    ]);
+  } else {
+    s.task.state = "FAILED";
+    record("routine-review", project + "/8", "proof", {
+      pr: 8,
+      sha: head,
+      autonomous: true,
+      vote: { verdict: "wait", path: "", reason: "Falta evidencia del control." },
+    });
+  }
+  const original = s.cycle.client!(project, 8, head);
+  const next = async () => {
+    const cycle = new LoopCycle(s.db, {
+      ...s.cycle,
+      batches: [],
+      env: {
+        BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+        BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+      },
+      client: () => async (path, method, body) =>
+        path === "pulls/8" && !method ? pull : original(path, method, body),
+    });
+    await cycle.advance({
+      repo: project,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      current: () => !s.control.paused,
+      claimReview: () => true,
+    });
+  };
+  return { ...s, next, rows, pull, effects };
+}
+
+test("a new Bookmark head with an approval but no added regression receives a pinned repair request", async () => {
+  const s = stalledBookmark("reminder");
+  await s.next();
+  s.sign("verified");
+  await s.next();
+  await s.next();
+  expect(s.messages).toHaveLength(1);
+  expect(s.messages[0]).toContain("cálculo");
+  expect(s.pr.merged).toBeFalse();
+  expect(s.effects.receipt("bookmark-save", "fix", "w/t", fingerprint(8, head))?.state).toBe(
+    "sent",
+  );
+});
+
+test("stalled Bookmark Save tasks receive one scoped request with no CI or approval across restart", async () => {
+  for (const kind of ["size", "response", "wait"] as const) {
+    const s = stalledBookmark(kind);
+    await s.next();
+    await s.next();
+    expect(s.messages).toHaveLength(1);
+    expect(s.messages[0]).toContain(head);
+    expect(s.messages[0]).toContain(
+      kind === "size" ? "2500" : kind === "response" ? "cálculo" : "evidencia",
+    );
+    expect(s.messages[0]).not.toContain("canary");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.effects.latest("bookmark-save", "merge", "w/pr/8")).toBeNull();
+    expect(pendingChecks(s.db, ["bookmark-save"])).toEqual([]);
+  }
+});
+
+test("Bookmark Save cannot contact a stale, shared, protected or ambiguous task", async () => {
+  for (const mode of [
+    "head",
+    "changed",
+    "shared",
+    "recent",
+    "paused",
+    "rejected",
+    "fork",
+    "file",
+    "size",
+    "lost",
+    "unknown",
+    "archive",
+    "feedback",
+    "other",
+  ]) {
+    const s = stalledBookmark(mode === "unknown" ? "response" : "size");
+    if (mode === "head")
+      s.google.readTask = async () => {
+        s.pull.head.sha = "d".repeat(40);
+        return s.task;
+      };
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, state: "ACTIVE" });
+    if (mode === "shared")
+      s.board.tasks.push({ ...s.task, id: "other", pr: undefined, state: "ACTIVE" });
+    if (mode === "recent") s.task.updated = Date.now();
+    if (mode === "paused") s.control.paused = true;
+    if (mode === "rejected") s.rows[0].rejected = true;
+    if (mode === "fork") s.pull.head.repo = { private: true, full_name: "other/bookmark-save" };
+    if (mode === "file") s.files[0].filename = ".github/workflows/release.yml";
+    if (mode === "size") s.pull.additions = 4;
+    if (mode === "unknown") s.db.run("UPDATE loop_effects SET state='unknown' WHERE kind='fix'");
+    if (mode === "archive") s.task.remoteArchived = true;
+    if (mode === "feedback") s.rows[0].reviewDecision = "CHANGES_REQUESTED";
+    if (mode === "other") s.rows[0].sha = "d".repeat(40);
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.messages.push("lost");
+        throw Error("lost");
+      };
+    await s.next();
+    await s.next();
+    expect(s.messages).toEqual(mode === "lost" ? ["lost"] : []);
+    expect(s.pr.merged).toBeFalse();
+  }
+});

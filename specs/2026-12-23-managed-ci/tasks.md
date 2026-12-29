@@ -32,3 +32,9 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Verify review priority across branch synchronization, restart, rejected updates, expiry and a second push.
 - [x] Check the order of existing individual work after a split and run the repository gates.
+
+## Recover stalled Bookmark Save tasks
+
+- [x] Compare the 23 outstanding PRs with task states, review decisions and actual job failures.
+- [x] Reproduce and correct oversized, unchanged and missing evidence holds.
+- [x] Verify offline checks, restart safety and the operator documentation. Biome and TypeScript passed with 1,373 Bun tests and 100 PC agent tests. Production rollout is tracked separately.

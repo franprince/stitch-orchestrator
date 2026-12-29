@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { autonomousHold, reservations } from "./auto-recovery";
 import { BookmarkGroup } from "./bookmark-group";
+import { bookmarkRecovery, recoveryKind, recoveryMessage } from "./bookmark-recovery";
 import { mapWithConcurrency } from "./concurrency";
 import { GitHubError, githubRetryAt, loopPullAPI } from "./github";
 import {
@@ -312,6 +313,24 @@ export class LoopCycle {
         if (readyMembers.size === 2) break;
       }
     }
+    // Give at most one stuck task an evidence request per cycle. Never
+    // displace a live PC confirmation or a selected group member.
+    const recovery = (() => {
+      if (!group || board.readOnly) return;
+      for (const t of relevant.slice().sort((a, b) => seen(a) - seen(b))) {
+        const row = t.pr ? rows.get(t.pr) : undefined;
+        if (
+          !row ||
+          reserved.has(row.num) ||
+          pending.has(t.id) ||
+          group.priority(row.num, row.sha) ||
+          ready.get(row.num) === row.sha
+        )
+          continue;
+        const plan = bookmarkRecovery(this.db, this.effects, board, t, row);
+        if (plan) return { t, plan };
+      }
+    })();
     const priority = (t: LoopTask) => {
       const sha = t.pr && rows.get(t.pr)?.sha;
       if (t.pr && sha) {
@@ -322,6 +341,7 @@ export class LoopCycle {
         // changed task once before the PC check expires.
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
       }
+      if (recovery?.t === t) return 1.75;
       if (readyMembers.has(t.id)) return 1.5;
       if (pending.has(t.id)) return 1;
       if (t.pr && synchronized.has(t.pr)) return 0.9;
@@ -741,6 +761,40 @@ export class LoopCycle {
             "Revisión sin veredicto tras el reintento. Se espera nueva evidencia.",
           );
           continue;
+        }
+        if (
+          row &&
+          recovery?.t === t &&
+          !idle &&
+          !retry &&
+          !stranded &&
+          !expired &&
+          !queuedRecovery &&
+          !githubRetryAt() &&
+          eligible()
+        ) {
+          const api = (this.config.client ?? loopPullAPI)(repo, row.num, row.sha);
+          const note = await recoveryMessage(this.db, api, row, recovery.plan, verified, eligible);
+          if (note && eligible() && !signal?.aborted) {
+            const receipt = await this.effects.once(
+              repo,
+              recoveryKind,
+              subject,
+              recovery.plan.revision,
+              () => this.api.message(repo, board, t.id, note),
+              undefined,
+              signal,
+            );
+            holdReview(
+              t,
+              row,
+              deliveryNote(
+                receipt.state,
+                "Se pidió a Stitch que resuelva la espera en la misma rama.",
+              ),
+            );
+            continue;
+          }
         }
         const remote = subscription && row?.state === "OPEN";
         if ((remote ? reviewed >= reviewSlots.project : direct) || !ctx.claimReview(remote)) {
