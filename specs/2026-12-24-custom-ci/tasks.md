@@ -19,3 +19,15 @@ Local verification passed with 1,221 Bun tests and 66 PC tests. The live rollout
 - [x] Verify service installation and preserve the local authentication guard.
 
 The service was installed between jobs. Live job assignment and automatic integration are checked separately in the rollout report.
+
+- [x] Exercise throttling, hard stops, admission and recovery with scripted readings and a real process group.
+
+Local verification passed with 1,332 Bun tests, 85 PC CI tests, Biome and TypeScript. Production recovery is verified separately against GitHub and the running service.
+
+- [x] Exercise pause timing, timeout annotations, authorization and one-shot retry.
+- [x] Verify both PC routes, confirmation, expiry and second failure handling.
+- [x] Run repository gates and report live rollout separately.
+
+Thermal retry verification passed with 1,335 Bun tests, 93 PC tests, Biome and
+TypeScript. A read-only replay of the recorded stops and Actions annotations for
+Bookmark Save #167 matched the five-second timeout. The closed PR was not retried.

@@ -366,6 +366,16 @@ export function status(repo: Repo, runs: any[]) {
     ? "green"
     : "waiting";
 }
+function scopeRepairPullEligible(pull: Awaited<ReturnType<API>>, repo: Repo, item: Item): boolean {
+  return (
+    Boolean(pull) &&
+    eligible(pull, repo, item.head_sha) &&
+    repairSnapshot(item, pull) &&
+    pull.merged === false &&
+    !pull.auto_merge &&
+    !pull.labels?.some(rejectionLabel)
+  );
+}
 export class Worker {
   readonly controls: ReviewControls;
   readonly selectors: ReviewSelectors;
@@ -375,6 +385,7 @@ export class Worker {
   private localReviews = new Map<string, Promise<void>>();
   onWake?: () => void;
   onBackground?: (job: Promise<unknown>) => void;
+  loopTimeoutRepair?: (batch: Batch, num: number, sha: string, base: string) => boolean;
   loopAdmission?: (repo: Repo, num: number, sha: string, base: string) => boolean;
   loopTargets?: (repo: Repo, conflictRepair?: { num: number; sha: string }) => ReviewRequest[];
 
@@ -1990,6 +2001,25 @@ export class Worker {
     );
   }
 
+  private async scopeRepairReviewOrCIBlocked(
+    api: API,
+    repo: Repo,
+    item: Item,
+    cached?: RepairPlanCache,
+  ): Promise<boolean> {
+    const [requested, ciFailed] = await Promise.all([
+      cached?.changesRequested === false
+        ? Promise.resolve(false)
+        : changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID }),
+      cached?.sourceCI === false
+        ? Promise.resolve(false)
+        : !item.branch
+          ? Promise.resolve(true)
+          : sourceCI(api, repo, item, item.branch).then(Boolean),
+    ]);
+    return requested || ciFailed;
+  }
+
   // A rejected source never enters a normal review. A second session requires
   // an explicit correlated refusal and a new, independent repair proposal.
   private async repairPlan(
@@ -2032,26 +2062,17 @@ export class Worker {
     const api = this.client(repo);
     const p = cached?.pull ?? (await api("pulls/" + item.pr));
     if (
-      !eligible(p, repo, item.head_sha) ||
-      !repairSnapshot(item, p) ||
-      p.merged !== false ||
-      p.auto_merge ||
-      p.labels?.some(rejectionLabel) ||
+      !scopeRepairPullEligible(p, repo, item) ||
       cached?.changesRequested === true ||
       cached?.sourceCI === true
     )
       return;
-    const [requested, ciFailed, workflow, reviewSource] = await Promise.all([
-      cached?.changesRequested === false
-        ? Promise.resolve(false)
-        : changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID }),
-      cached?.sourceCI === false
-        ? Promise.resolve(false)
-        : sourceCI(api, repo, item, item.branch).then(Boolean),
+    const [blocked, workflow, reviewSource] = await Promise.all([
+      this.scopeRepairReviewOrCIBlocked(api, repo, item, cached),
       singlePRWorkflow(api, repo, base),
       item.conflict ? fromGitHub(api, repo, base, item) : Promise.resolve(undefined),
     ]);
-    if (requested || ciFailed || workflow !== "direct") return;
+    if (blocked || workflow !== "direct") return;
     if (reviewSource) {
       // A dirty flag alone says nothing about which files conflicted. Only
       // propose resolutions for overlapping edits in the pinned evidence.
@@ -2139,27 +2160,13 @@ export class Worker {
             return text;
           })()
         : Promise.resolve(undefined);
-    const [refusal, resolvedSource, freshPull, requested, ciFailed] = await Promise.all([
+    const [refusal, resolvedSource, freshPull, blocked] = await Promise.all([
       refusalCheck,
       reviewSource ? Promise.resolve(reviewSource) : fromGitHub(api, repo, base_sha, item),
       verified ? api("pulls/" + item.pr) : Promise.resolve(undefined),
-      verified
-        ? changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID })
-        : Promise.resolve(false),
-      verified ? sourceCI(api, repo, item, item.branch).then(Boolean) : Promise.resolve(false),
+      verified ? this.scopeRepairReviewOrCIBlocked(api, repo, item) : Promise.resolve(false),
     ]);
-    if (
-      verified &&
-      (!freshPull ||
-        !eligible(freshPull, repo, item.head_sha) ||
-        !repairSnapshot(item, freshPull) ||
-        freshPull.merged !== false ||
-        freshPull.auto_merge ||
-        freshPull.labels?.some(rejectionLabel) ||
-        requested ||
-        ciFailed)
-    )
-      return;
+    if (verified && (!scopeRepairPullEligible(freshPull, repo, item) || blocked)) return;
     if (alternative && !refusal) return;
     const prepared = prepareReview(resolvedSource);
     if (
@@ -2545,6 +2552,7 @@ export class Worker {
           )
             throw Error("Recovery already claimed");
           if (expired || prior.timeoutRetry) {
+            const expected = expired ? this.timeoutItems(prior, b.base_sha) : prior.items;
             if (
               b.attempt !== 2 ||
               prior.repo !== b.repo ||
@@ -2555,21 +2563,46 @@ export class Worker {
               this.hasNewerBatchForPRs(prior) ||
               this.controls.stopped(prior.repo) ||
               this.controls.read().paused ||
-              prior.items.length !== b.items.length ||
-              prior.items.some(
+              !expected.length ||
+              expected.length !== b.items.length ||
+              expected.some(
                 (item, index) =>
                   item.pr !== b.items[index].pr || item.head_sha !== b.items[index].head_sha,
               )
             )
               throw Error("Timed out batch changed");
-            this.save(
-              prior,
-              "superseded",
-              (expired ? "Reintento automático" : "Reintento manual") +
-                " en el lote " +
-                b.id.slice(0, 7) +
-                ".",
-            );
+            if (expected.length < prior.items.length) {
+              // Leave the rejected sources on the original reservation. A
+              // sent sibling consumes the group's one retry, even on restart.
+              this.recordRecovery(
+                prior,
+                prior.items.map((item) =>
+                  expected.includes(item)
+                    ? {
+                        pr: item.pr,
+                        sha: item.head_sha,
+                        status: "sent",
+                        next: b.id,
+                        reason: "Reintento automático en otro lote.",
+                      }
+                    : {
+                        pr: item.pr,
+                        sha: item.head_sha,
+                        status: "waiting",
+                        timeoutRepair: true,
+                        reason: "Loop detectó un defecto. Se espera una corrección.",
+                      },
+                ),
+              );
+            } else
+              this.save(
+                prior,
+                "superseded",
+                (expired ? "Reintento automático" : "Reintento manual") +
+                  " en el lote " +
+                  b.id.slice(0, 7) +
+                  ".",
+              );
           } else
             this.save(
               prior,
@@ -4348,6 +4381,18 @@ export class Worker {
     }
   }
 
+  // An absent approval is not a rejection. Split only for a verified repair
+  // against this exact session, source and base. Repeat under the launch lock.
+  private timeoutItems(batch: Batch, base: string) {
+    const admitted: Item[] = [];
+    for (const item of batch.items) {
+      if (this.loopAdmission?.(batch.repo, item.pr, item.head_sha, base) !== false)
+        admitted.push(item);
+      else if (!this.loopTimeoutRepair?.(batch, item.pr, item.head_sha, base)) return [];
+    }
+    return admitted;
+  }
+
   private async dispatchRecovery(source: Batch, participants: Repo[]) {
     const expired = source.state === "waiting" ? source : undefined;
     const b = expired ? { ...expired, timeoutRetry: true as const } : source;
@@ -4366,11 +4411,10 @@ export class Worker {
     }
     const base_sha =
       b.state === "retryQueued" ? b.base_sha : (await api("branches/develop")).commit.sha;
-    if (
-      expired &&
-      b.items.some((i) => this.loopAdmission?.(r, i.pr, i.head_sha, base_sha) === false)
-    )
-      return;
+    if (expired) {
+      b.items = this.timeoutItems(expired, base_sha);
+      if (!b.items.length) return;
+    }
     const updated = { ...b, base_sha };
     if (b.timeoutRetry) {
       const fresh: Item[] = [];

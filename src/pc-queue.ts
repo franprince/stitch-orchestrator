@@ -1,7 +1,7 @@
 // Read-only command invoked over the owner's existing SSH connection.
 // Never send patches, tokens or routine details to the runner host.
 import type { Database } from "bun:sqlite";
-import { checks, workflows } from "./ci";
+import { actionsRunUrl, checks, workflows } from "./ci";
 import { DEFAULT_GITHUB_OWNER, GITHUB_OWNER } from "./config";
 import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
@@ -9,6 +9,7 @@ import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName, openDatabase } from "./queue";
+import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
@@ -123,7 +124,7 @@ export function requests(
         )
         .all(project, Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
-        const { run, attempt, checkIds, custom, inactive, direct } = JSON.parse(pc);
+        const { run, attempt, checkIds, custom, inactive, direct, thermal } = JSON.parse(pc);
         if (inactive) continue;
         if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
           continue;
@@ -144,21 +145,48 @@ export function requests(
           attempt,
           checkIds,
           ...(direct === true && { direct: true }),
+          ...(!dependency && thermal && { thermal }),
         });
       }
     }
   }
   if (!publish.includes(repo) || paused.has(repo)) return ready;
+  const x = latestRelease(db, repo);
+  if (!x) return ready;
+  const request = x.state === "checking" && releaseRequest(x);
+  return request ? [request, ...ready] : ready;
+}
+
+export function latestRelease(db: Database, repo: string): Release | undefined {
   const row = db
     .query<{ data: string }, [string]>(
       "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
     )
     .get(repo);
-  if (!row) return ready;
-  const x: Release = JSON.parse(row.data);
+  if (!row) return;
+  return JSON.parse(row.data);
+}
+
+function eligibleLatestRelease(
+  db: Database,
+  enabled: string[],
+  publish: string[],
+  repo = "asaichi-coffee",
+): Release | undefined {
+  if (
+    GITHUB_OWNER !== DEFAULT_GITHUB_OWNER ||
+    !enabled.includes(repo) ||
+    !publish.includes(repo) ||
+    !activeProjects(db, enabled).includes(repo)
+  )
+    return;
+  return latestRelease(db, repo);
+}
+
+function releaseRequest(x: Release) {
+  const repo = "asaichi-coffee";
   if (
     x.repo !== repo ||
-    x.state !== "checking" ||
     !x.pc ||
     !x.pr ||
     x.merge ||
@@ -170,40 +198,64 @@ export function requests(
     !validSha(x.dev) ||
     !validSha(x.sha)
   )
-    return ready;
-  return [
-    {
-      repo: fullName(repo),
-      pr: x.pr,
-      branch: releaseBranch(x),
-      base: x.main,
-      head: x.sha,
-      releaseDevelop: x.dev,
-      workflow: ".github/workflows/" + workflows[repo],
-      jobs: checks[repo],
-      ...x.pc,
-    },
-    ...ready,
-  ];
+    return;
+  return {
+    repo: fullName(repo),
+    pr: x.pr,
+    branch: releaseBranch(x),
+    base: x.main,
+    head: x.sha,
+    releaseDevelop: x.dev,
+    workflow: ".github/workflows/" + workflows[repo],
+    jobs: checks[repo],
+    ...x.pc,
+    ...(x.recoveryRun !== undefined && { recoveryRun: x.recoveryRun }),
+  };
+}
+
+// Diagnostic request only. The owner PC can inspect check annotations that
+// the worker cannot read. A failed release never enters the ordinary queue.
+export function disconnectRequest(
+  db: Database,
+  enabled: string[],
+  publish: string[],
+  now = Date.now(),
+) {
+  const repo = "asaichi-coffee";
+  const x = eligibleLatestRelease(db, enabled, publish, repo);
+  if (!x) return;
+  if (
+    x.state !== "failed" ||
+    x.reason?.code !== "release_ci" ||
+    x.onlyPR ||
+    x.recoveryRun !== undefined ||
+    !/^nightly-\d{4}-\d{2}-\d{2}$/.test(x.version) ||
+    !Number.isSafeInteger(x.start) ||
+    x.start > now ||
+    now - x.start > (x.policy ?? defaultPolicy).timeoutMinutes * 60_000
+  )
+    return;
+  const policy = db
+    .query<{ data: string }, [string]>("SELECT data FROM release_settings WHERE repo=?")
+    .get(repo);
+  if (policy && JSON.parse(policy.data).scheduled !== true) return;
+  const request = releaseRequest(x);
+  const disconnectRun = Number(x.ciUrl?.split("/").at(-1));
+  if (
+    !request ||
+    !Number.isSafeInteger(disconnectRun) ||
+    disconnectRun <= request.run ||
+    actionsRunUrl(repo, { id: disconnectRun }) !== x.ciUrl
+  )
+    return;
+  return { ...request, disconnectRun };
 }
 
 // Production retries have no open PR. Never route them through the label dispatcher.
 export function productionRequest(db: Database, enabled: string[], publish: string[]) {
-  if (GITHUB_OWNER !== DEFAULT_GITHUB_OWNER) return;
   const repo = "asaichi-coffee";
-  if (
-    !enabled.includes(repo) ||
-    !publish.includes(repo) ||
-    !activeProjects(db, enabled).includes(repo)
-  )
-    return;
-  const row = db
-    .query<{ data: string }, [string]>(
-      "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
-    )
-    .get(repo);
-  if (!row) return;
-  const x: Release = JSON.parse(row.data);
+  const x = eligibleLatestRelease(db, enabled, publish, repo);
+  if (!x) return;
   if (
     x.repo !== repo ||
     x.state !== "failed" ||
@@ -248,6 +300,7 @@ if (import.meta.main) {
               loopChecks: pendingChecks(db, managedProjects(db, enabled)),
               projects: managedProjects(db, enabled).map(fullName),
               production: productionRequest(db, enabled, releases),
+              releaseRecovery: disconnectRequest(db, enabled, releases),
               fallback: activeProjects(db, enabled).map(fullName),
             }
           : requests(

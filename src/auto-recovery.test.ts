@@ -2121,3 +2121,70 @@ test("a confirmed timeout never replaces a session changed during the final ref 
   expect(s.calls).toHaveLength(0);
   expect(s.worker.findById(s.b.id)).toMatchObject({ session: "cse_other", state: "waiting" });
 });
+
+test("a confirmed timeout can retry approved sources once when Loop verifies a sibling defect", async () => {
+  for (const mode of ["split", "stale", "late", "all rejected", "rollback"]) {
+    const s = sandbox();
+    s.source(3, "a");
+    s.source(4, "b", ["src/other.ts"]);
+    const b = s.original([3, 4], "expired");
+    b.started = Date.now() - 4 * 3600000;
+    s.worker.save(b, "waiting", "No result after 1h", { code: "result_timeout" });
+    s.worker.loopAdmission = (_repo, n) => n === 3 && mode !== "all rejected";
+    let current = true;
+    s.worker.loopTimeoutRepair = (prior, n, sha, base) =>
+      current &&
+      prior.id === b.id &&
+      base === s.base.sha &&
+      ((n === 4 && sha === hash("b")) || mode === "all rejected");
+    const api = s.worker.client(repo);
+    let refs = 0;
+    s.worker.client =
+      () =>
+      async (path, ...args) => {
+        if (path.startsWith("git/matching-refs/") && ++refs === 2) {
+          if (mode === "stale") current = false;
+          if (mode === "late") return [{ ref: "refs/heads/claude/stitch-expired" }];
+        }
+        return api(path, ...args);
+      };
+    if (mode === "rollback")
+      s.q.db.run(`CREATE TEMP TRIGGER fail_split BEFORE INSERT ON batches WHEN NEW.id != 'expired'
+        BEGIN SELECT RAISE(ABORT,'retry write failed'); END`);
+    await s.worker.tick([repo]);
+    expect(s.writes).toEqual([]);
+    const prior = s.worker.findById(b.id)!;
+    expect(prior.state).toBe("waiting");
+    if (mode !== "split") {
+      expect(s.calls).toHaveLength(0);
+      expect(prior.recovery?.some((r) => r.next)).toBeFalsy();
+      continue;
+    }
+    const next = s.worker.findActive()[0];
+    expect(next).toMatchObject({ attempt: 2, recoveredFrom: b.id });
+    expect(next.items.map((i) => i.pr)).toEqual([3]);
+    expect(prior.recovery).toMatchObject([
+      { pr: 3, sha: hash("a"), status: "sent", next: next.id },
+      { pr: 4, sha: hash("b"), status: "waiting" },
+    ]);
+    const restarted = s.boot();
+    expect(restarted.canRetryTimeout(prior)).toBeFalse();
+    restarted.save(next, "done");
+    const poll = async () => {
+      const snapshot = restarted.findById(b.id)!;
+      restarted.save(
+        { ...snapshot, recoveryChecked: 0 },
+        "waiting",
+        snapshot.message,
+        snapshot.reason,
+      );
+      await restarted.tick([repo]);
+      return restarted.findById(b.id)?.recovery?.[1];
+    };
+    expect(await poll()).toMatchObject({ status: "waiting", timeoutRepair: true });
+    s.source(4, "d", ["src/other.ts"]);
+    restarted.loopAdmission = () => false;
+    expect(await poll()).toMatchObject({ status: "queued", sha: hash("d") });
+    expect(s.calls).toHaveLength(1);
+  }
+});

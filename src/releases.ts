@@ -2,15 +2,19 @@ import type { Database } from "bun:sqlite";
 import {
   actionsGate,
   actionsRunUrl,
+  checks,
   failingJobs,
   type GateResult,
   latestRun,
   missingJobs,
   workflows,
 } from "./ci";
+import { attemptJobsPath } from "./ci-config";
 import { createLimiter, mapWithConcurrency, runWithConcurrency } from "./concurrency";
+import { GITHUB_OWNER } from "./config";
 import { type API, changesRequested, GitHubError, github, githubRetryAt } from "./github";
 import { pcWait } from "./pc-ci";
+import { disconnectRequest, latestRelease } from "./pc-queue";
 import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
 import { formatReleaseReason, type ReleaseReason } from "./reasons";
@@ -117,7 +121,13 @@ export async function gate(x: Release, api: API): Promise<GateResult> {
       base: "main",
       branch: releaseBranch(x),
       ...((x.refreshed || x.repo === "asaichi-coffee") && {
-        fresh: { base: x.main!, since: x.ciStart ?? x.start, after: x.ciAfter ?? 0, pc: x.pc },
+        fresh: {
+          base: x.main!,
+          since: x.ciStart ?? x.start,
+          after: x.ciAfter ?? 0,
+          pc: x.pc,
+          recoveryRun: x.recoveryRun,
+        },
       }),
     },
     api,
@@ -363,19 +373,127 @@ export class Releases {
     );
     return r.changes === 1;
   }
+  // The owner PC checks the billing and runner-loss annotations. Independently
+  // bind its report to the latest release and attempt before reserving a retry.
+  async recoverRunner(hostedRun: number, pcRun: number, now = Date.now()) {
+    const repo = "asaichi-coffee";
+    const current = () => disconnectRequest(this.db, [repo], [repo], now);
+    const q = current();
+    if (!q || q.run !== hostedRun || q.disconnectRun !== pcRun || this.listActive([repo]).length)
+      return false;
+    const [x] = this.listRecentPerRepo([repo], 1);
+    const original = JSON.stringify(x);
+    const api = this.client(repo);
+    const run = await latestRun(
+      { repo, sha: q.head, branch: q.branch, pr: q.pr, base: "main", start: x.ciStart ?? x.start },
+      api,
+    );
+    if (
+      !run ||
+      run.id !== pcRun ||
+      run.run_attempt !== 1 ||
+      run.actor?.login !== GITHUB_OWNER ||
+      run.triggering_actor?.login !== GITHUB_OWNER ||
+      run.head_repository?.private !== true ||
+      run.pull_requests?.length !== 1 ||
+      run.pull_requests[0].head.sha !== q.head ||
+      run.pull_requests[0].base.sha !== q.base ||
+      !(Date.parse(run.created_at) >= Math.floor((x.ciStart ?? x.start) / 1000) * 1000) ||
+      pcRun <= (x.ciAfter ?? 0)
+    )
+      return false;
+    const dev = (await api("branches/develop")).commit.sha;
+    if (!validSha(dev)) return false;
+    const finished =
+      run.status === "completed" && ["failure", "cancelled"].includes(run.conclusion);
+    if (!finished && (dev === q.releaseDevelop || !["queued", "in_progress"].includes(run.status)))
+      return false;
+    const { jobs, total_count } = await api(attemptJobsPath(pcRun, 1));
+    if (!Array.isArray(jobs) || jobs.length !== total_count || jobs.length !== checks[repo].length)
+      return false;
+    let failed = false;
+    let interrupted = false;
+    for (const name of checks[repo]) {
+      const job = jobs.find((j) => j?.name === name);
+      if (
+        !job ||
+        job.run_id !== pcRun ||
+        job.run_attempt !== 1 ||
+        job.head_sha !== q.head ||
+        job.labels?.length !== 1 ||
+        job.labels[0] !== "stitch-pc-" + pcRun
+      )
+        return false;
+      if (!finished && job.status === "queued" && !job.runner_id && !job.conclusion) continue;
+      // GitHub can leave steps pending on a terminal timeout when the VM
+      // was offline. The PC verifies the timeout annotation separately.
+      const cancelled = job.conclusion === "cancelled";
+      if (
+        job.status !== "completed" ||
+        !(job.runner_id > 0) ||
+        !/^stitch-[a-f0-9]{16}$/.test(job.runner_name) ||
+        !Array.isArray(job.steps) ||
+        !job.steps.length ||
+        job.steps.some(
+          (s: { status?: string; conclusion?: string | null }) =>
+            !(
+              cancelled &&
+              s?.conclusion === null &&
+              ["pending", "in_progress"].includes(s.status ?? "")
+            ) && !["success", "skipped", "cancelled"].includes(s?.conclusion ?? ""),
+        )
+      )
+        return false;
+      if (job.conclusion === "failure") failed = true;
+      else if (
+        cancelled &&
+        job.steps.some((s: { conclusion?: string }) => s.conclusion === "success")
+      )
+        interrupted = true;
+      else if (job.conclusion !== "success") return false;
+    }
+    if (!failed || (run.conclusion === "cancelled" && !interrupted)) return false;
+    const open = await openReleases(api, repo);
+    if (open.length !== 1 || open[0].number !== q.pr || (await changesRequested(api, q.pr)))
+      return false;
+    const p = await api("pulls/" + q.pr);
+    if (
+      !matchesCandidateTitle(x, p) ||
+      p.base.repo.private !== true ||
+      p.head.repo.private !== true ||
+      p.body !== (await this.renderReleaseNotes(x, api)) ||
+      (await api("branches/main")).commit.sha !== q.base ||
+      (await api("branches/" + q.branch)).commit.sha !== q.head
+    )
+      return false;
+    return this.db
+      .transaction(() => {
+        if (
+          JSON.stringify(current()) !== JSON.stringify(q) ||
+          this.listActive([repo]).length ||
+          JSON.stringify(this.listRecentPerRepo([repo], 1)[0]) !== original
+        )
+          return false;
+        // Preserve the release deadline. If develop moved, the ordinary refresh
+        // path requires a new candidate and discards the old attempt entirely.
+        x.recoveryRun = pcRun;
+        this.save(
+          x,
+          "checking",
+          "Se perdió la conexión con el runner. Recuperando los checks de la PC.",
+        );
+        return true;
+      })
+      .immediate();
+  }
   // A retry of a completed merge can only monitor that merge. For other
   // retries preserve the exact candidate and any unconfirmed write.
   retry(repo: string, version: string, now = Date.now()) {
     return this.db
       .transaction(() => {
         if (this.controls.stopped(repo) || this.listActive([repo]).length) return false;
-        const row = this.db
-          .query<{ data: string }, [string]>(
-            "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
-          )
-          .get(repo);
-        if (!row) return false;
-        const prior: Release = JSON.parse(row.data);
+        const prior = latestRelease(this.db, repo);
+        if (!prior) return false;
         if (prior.version !== version || !["blocked", "failed"].includes(prior.state)) return false;
         const { timeoutMinutes, retries, retryMinutes } = this.policies.get(repo);
         const x: Release = {
@@ -457,6 +575,7 @@ export class Releases {
     x.refreshed = prior.refreshed;
     x.ciAfter = prior.ciAfter;
     x.pc = prior.pc;
+    x.recoveryRun = prior.recoveryRun;
     x.notesFrom = prior.notesFrom;
     x.pr = prior.pr;
     x.main = prior.main;
