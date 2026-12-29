@@ -44,6 +44,7 @@ type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "resume" | "clarify" | "repair" | "obsolete" | "merged";
   note: string;
   path?: string;
+  repairBase?: string;
   pending?: boolean;
   queued?: boolean;
   progress?: boolean;
@@ -155,7 +156,7 @@ export class LoopReview {
       priorRegression?: Regression;
       group?: BookmarkGroup;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
-      admissionOnly?: { base?: string };
+      admissionOnly?: { base?: string; checkSiblingRepair?: boolean };
       signal?: AbortSignal;
     },
   ): Promise<ReviewResult> {
@@ -585,6 +586,20 @@ export class LoopReview {
     );
     if (revisit && disapproved) return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
+    if (
+      admissionOnly?.checkSiblingRepair &&
+      vote.verdict === "repair" &&
+      !blocked &&
+      !inactive &&
+      !repairOnly &&
+      vote.path &&
+      item.paths.includes(vote.path) &&
+      (await check())
+    )
+      return {
+        ...hold("Se necesita una corrección antes del reintento. " + vote.reason),
+        repairBase: base,
+      };
     if (admissionOnly && disapproved)
       return hold("El lote en cola requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {

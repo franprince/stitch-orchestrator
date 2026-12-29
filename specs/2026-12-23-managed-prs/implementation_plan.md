@@ -16,3 +16,7 @@
 1. Reproduce direct CI starvation, expired sessions and stale Loop approvals with the worker and Loop fixtures.
 2. Yield the project on direct admission waits. Reuse the waiting poll, Loop admission-only review, timeout preflight and atomic launch. Keep the automatic candidate in memory until all checks pass.
 3. Check restart, late results, blocked sources and independent progress, update the dashboard and guide, and run local gates. Production remains read-only.
+
+## Mixed verdicts after a confirmed timeout
+
+Bind an in-memory repair signal to the task, batch, source and base for at most the admission lifetime. Recheck the exact eligible subset at claim. Record the replacement per source and leave the rest waiting in the original batch. Verify restart, missing reviews, late responses and changed evidence.
