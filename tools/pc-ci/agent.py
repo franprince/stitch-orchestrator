@@ -343,7 +343,7 @@ def decide(q, get):
             # This job was queued by the pinned selector. Never relabel it or
             # start a different run on the authority of a stale queue entry.
             if (content != TEMPLATE or latest != original or not direct_run(q, latest)
-                    or latest["status"] != "queued" or q["attempt"] != 1):
+                    or latest["status"] not in ("queued", "pending") or q["attempt"] != 1):
                 return
             target = "stitch-direct-%d" % latest["id"]
             payload = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
