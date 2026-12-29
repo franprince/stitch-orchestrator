@@ -136,6 +136,7 @@ Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript 
 
 ## Automatic progress across projects
 
+- [x] Verify four independent project checks, a lower configured limit and one wake per fresh admission after release.
 - [x] Verify rotation under simultaneous direct and subscription budgets.
 - [x] Reproduce the blocked recovery cycle and test admission with current evidence.
 - [x] Check the displayed waits, operator documentation and repository gates.
@@ -156,3 +157,9 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 
 - [x] Verify rejected cases, new inputs, repeated and reordered values, missing historical evidence, disabled tests and incomplete callbacks.
 - [x] Verify a confirmed reminder can reach fresh review only for previously missed evidence on the matching component.
+
+- [x] Verify pytest literal messages, old baselines, a change of quoting, duplicate checks, missing comparisons, incomplete guards and removal of message validation.
+
+## Shared project turns
+
+- [x] Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.

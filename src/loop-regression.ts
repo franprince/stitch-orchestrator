@@ -8,7 +8,7 @@ export type Regression = {
   reason: string;
   path?: string;
   baseline: string[];
-  pythonEvidence?: true;
+  pythonEvidence?: true | 2;
   inlineEvidence?: true;
   interactionEvidence?: true;
   reminded?: boolean;
@@ -89,12 +89,19 @@ function pythonEvidence(text: string) {
       decorated = line.startsWith("@");
     }
     if (!testBody) continue;
-    const match = /^([ \t]+)with\s+pytest\.raises\(\s*([\w.]+)\s*\)\s*:\s*$/.exec(line);
+    // Never interpret a pattern from a PR. Only plain text and escaped
+    // periods can supply a literal message for the same exception and call.
+    const match =
+      /^([ \t]+)with\s+pytest\.raises\(\s*([\w.]+)\s*(?:,\s*match\s*=\s*r?(["'])([\w -]+(?:\\\.[\w -]+)*)\3\s*)?\)\s*:\s*$/.exec(
+        line,
+      );
     const next = lines[i + 1];
     if (!match || !next?.startsWith(match[1]) || next.search(/\S/) <= match[1].length) continue;
     const call = next.trim();
-    if (/^[a-zA-Z_]\w*(?:\.\w+)*\([\w., \t]*\)$/.test(call))
-      found.add("pytest-raises:" + match[2] + ":" + call);
+    if (!/^[a-zA-Z_]\w*(?:\.\w+)*\([\w., \t]*\)$/.test(call)) continue;
+    const key = "pytest-raises:" + match[2] + ":" + call;
+    found.add(key);
+    if (match[4]?.trim()) found.add(key + ":match:" + fingerprint(match[4]));
   }
   return found;
 }
@@ -333,9 +340,9 @@ export async function regressionReview(
 ) {
   const candidates = prior ? await regressionChecks(files) : undefined;
   const baseline = new Set(prior?.baseline);
-  // Older records only fingerprinted the assertion line. Reconstruct
+  // The first Python detector missed raises(..., match=...). Reconstruct
   // the missing fingerprints from the original diagnosis, never a reminder.
-  let upgraded = !prior || !!prior.pythonEvidence;
+  let upgraded = !prior || prior.pythonEvidence === 2;
   if (prior && !upgraded && rejectedFiles && candidates?.some((c) => c.expanded)) {
     const old = await regressionChecks(await rejectedFiles(prior.head, "python"));
     for (const c of old) if (c.expanded) baseline.add(c.hash);
@@ -419,7 +426,7 @@ export async function regressionReview(
       reason,
       path,
       baseline: [...baseline],
-      ...(upgraded && { pythonEvidence: true }),
+      ...(upgraded && { pythonEvidence: 2 as const }),
       ...(inlineReady && { inlineEvidence: true }),
       ...(interactionsReady && { interactionEvidence: true }),
     };

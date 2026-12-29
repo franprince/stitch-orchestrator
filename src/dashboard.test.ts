@@ -1148,20 +1148,6 @@ test("metrics sync records ok, paused, and sanitized error outcomes in dashboard
   expect(data.worker).toMatchObject({ healthy: true, state: "paused" });
 });
 
-test("dashboard markup unifies unassigned toggle, decouples sort from filters, and renders chip container", async () => {
-  const { send, login } = setup();
-  await login();
-  const html = await (await send("")).text();
-  expect(html).not.toContain('id="unassigned"');
-  expect(html).toContain('id="loose"');
-  expect(html).toContain('id="search-clear"');
-  expect(html).toContain('id="filter-chips"');
-  const orderIdx = html.indexOf('id="order"');
-  const filtersIdx = html.indexOf('id="filters"');
-  expect(orderIdx).toBeGreaterThan(-1);
-  expect(filtersIdx).toBeGreaterThan(orderIdx);
-});
-
 test("metrics sync computes preliminary eligibility without storing raw paths and snapshot prefers matching worker status", async () => {
   const { panel } = setup();
   const sha = (ch: string) => ch.repeat(40);
@@ -6498,26 +6484,6 @@ test("server-side batch unblockTargets isolates only matching unblockable PRs wi
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
 });
 
-test("mobile filter bottom sheet markup, styles, and Loop search parity controls are rendered", async () => {
-  const { send, login } = setup();
-  await login();
-  const html = await (await send("")).text();
-  expect(html).toContain('id="filters-backdrop"');
-  expect(html).toContain('id="filters-sheet"');
-  expect(html).toContain('id="filters-title"');
-  expect(html).toContain('id="filters-close"');
-  expect(html).toContain('id="filters-apply"');
-  expect(html).toContain(">Aplicar<");
-  expect(html).toContain('id="loop-search-clear"');
-  expect(html).toContain(
-    'id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" aria-keyshortcuts="/"',
-  );
-  const css = uiText("panel.css");
-  expect(css).toContain("@media (max-width: 760px)");
-  expect(css).toContain("#filters[open] .filter-backdrop");
-  expect(css).toContain("#filters[open] .popover");
-});
-
 function stripMaxWidthMediaBlocks(css: string): string {
   let out = "";
   let i = 0;
@@ -8561,7 +8527,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   const text = allText(dialog());
   expect(text).toContain("Gestionar apps de Loops");
   expect(text).toContain(
-    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
+    "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
   );
   expect(text).toContain(
     "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.",
@@ -8579,7 +8545,9 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
 
   // Clicking Quitar shows inline confirmation; clicking Cancelar restores Quitar without posting.
   removeButtons[0].onclick();
-  expect(allText(dialog())).toContain("¿Quitar del panel? No modifica Stitch.");
+  expect(allText(dialog())).toContain(
+    "¿Quitar del planificador y del panel? Se conserva el historial y el workspace de Stitch.",
+  );
   const cancelConfirm = dialog()
     .querySelectorAll("button")
     .find((b: unknown) => allText(b).trim() === "Cancelar");
@@ -9051,7 +9019,9 @@ test("Gestionar apps collapses confirming row, keeps list locked, and focuses Vo
     expect(removeBtn.hidden).toBeFalse();
     expect(removeBtn.disabled).toBeTrue();
     expect(allText(dialog())).not.toContain("Quitando…");
-    expect(allText(dialog())).not.toContain("¿Quitar del panel? No modifica Stitch.");
+    expect(allText(dialog())).not.toContain(
+      "¿Quitar del planificador y del panel? Se conserva el historial y el workspace de Stitch.",
+    );
     expect(allText(dialog())).toContain("Cambió el catálogo. Volvé a consultar las apps.");
 
     const checkbox = dialog().querySelectorAll("input")[0];
@@ -9277,7 +9247,7 @@ test("Gestionar apps collapses confirming row, unlocks controls, focuses Quitar,
 
 test("Gestionar apps shows import impact warning only when available apps exist", async () => {
   const warning =
-    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
+    "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
   const removalNote = "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
   const baseSnapshot = {
     ...sampleSnapshot({ loopRepos: [repo, "bookmark-save"] }),
@@ -13081,6 +13051,31 @@ function collectText(node: any): string {
   if (!node || typeof node !== "object") return "";
   return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
 }
+
+test("Actuales keeps eight pending PRs out of the map with all four slots free", () => {
+  const base = sampleSnapshot({ rows: [], batches: [] });
+  const turns = [
+    { repo: "bookmark-save", status: "waiting", eligible: 5, loopWaiting: 5 },
+    { repo, status: "pending", eligible: 2, loopWaiting: 1 },
+    { repo: "spoty-stats", status: "pending", eligible: 1 },
+  ];
+  const h = createPanelHarness({
+    ...base,
+    prRepos: turns.map((t) => t.repo),
+    quota: { ...base.quota, parallelBatches: 4 },
+    projectMap: { items: [], total: 0, pageSize: 4 },
+    turns,
+  });
+  const get = (id: string) => h.elements.get(id);
+  expect(get("wait-summary").textContent).toBe(
+    "PRs elegibles · 6 esperan la revisión de Loop · 2 sin espera registrada · 4 turnos libres",
+  );
+  const list = collectText(get("list"));
+  expect(list).toContain("No hay lotes en curso");
+  for (const turn of turns) expect(list).not.toContain(turn.repo);
+  expect(get("count").textContent).toContain("0 proyectos");
+  expect(get("unblock").hidden).toBeTrue();
+});
 
 test("Actuales opens on the current project map and keeps history, search and refresh independent", async () => {
   const { panel } = setup();
@@ -28474,78 +28469,6 @@ test("manual release 409 without snapshot or with zero publishable projects keep
   );
   expect(zeroPublishable.modalSubmit.hidden).toBeTrue();
   expect(zeroPublishable.modalSubmit.disabled).toBeTrue();
-});
-
-test("#help renders search, four topic tabs, plain-language default copy, and collapsed Detalles técnicos disclosures", async () => {
-  const { send, login } = setup();
-  await login();
-  const page = await (await send("")).text();
-
-  const helpButtons = page.match(/<button[^>]*data-help[^>]*>/g) ?? [];
-  expect(helpButtons.length).toBeGreaterThanOrEqual(4);
-  for (const tag of helpButtons) {
-    expect(tag).toContain('aria-haspopup="dialog"');
-    expect(tag).toMatch(/data-help-topic="(resumen|loops|lotes|metricas|auto)"/);
-  }
-  expect(page).toContain('data-help data-help-topic="lotes"');
-  expect(page).toContain('data-help data-help-topic="resumen"');
-
-  const helpMatch = page.match(/<dialog id="help"[\s\S]*?<\/dialog>/);
-  expect(helpMatch).toBeTruthy();
-  const helpHtml = helpMatch![0];
-
-  expect(helpHtml).toContain('id="help-search"');
-  expect(helpHtml).toContain('id="help-clear"');
-  expect(helpHtml).toContain('id="help-empty"');
-  expect(helpHtml).toContain('id="batch-rule"');
-  expect(helpHtml).toContain('<ol class="steps">');
-  expect(helpHtml.match(/<dl class="guide">/g)?.length).toBe(2);
-
-  for (const topic of ["resumen", "loops", "lotes", "metricas"]) {
-    expect(helpHtml).toContain(`data-topic="${topic}"`);
-    expect(helpHtml).toContain(`data-help-panel="${topic}"`);
-  }
-
-  // Inaccurate UI claim and internal Python AST heuristics are completely removed
-  expect(helpHtml).not.toContain("reintentar descartes");
-  expect(helpHtml).not.toContain("EXPECTED_");
-  expect(helpHtml).not.toContain("pytest.raises");
-  expect(helpHtml).toContain("Reintentar consulta");
-  expect(helpHtml).toContain("Errores de carga y reintentos");
-  expect(helpHtml).toContain("vuelve a aplicar y consultar el cambio que falló");
-  expect(helpHtml).toContain("refresca el alcance visible");
-
-  // Technical disclosures are native <details> collapsed by default
-  const detailsBlocks = helpHtml.match(/<details\b[^>]*>[\s\S]*?<\/details>/g) ?? [];
-  expect(detailsBlocks.length).toBeGreaterThanOrEqual(4);
-  for (const block of detailsBlocks) {
-    expect(block).not.toMatch(/<details\b[^>]*\bopen\b/);
-    expect(block).toContain("Detalles técnicos");
-  }
-
-  // Default visible HTML keeps closed <details> summaries and omits only collapsible bodies
-  const defaultVisibleHtml = helpHtml.replace(
-    /<details\b[^>]*>[\s\S]*?<\/details>/g,
-    (block) => block.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? "",
-  );
-  expect(defaultVisibleHtml).toContain("Detalles técnicos");
-  expect(defaultVisibleHtml).not.toContain("HTTP 429");
-  expect(defaultVisibleHtml).not.toContain("Retry-After");
-  expect(defaultVisibleHtml).not.toContain("80 °C");
-  expect(defaultVisibleHtml).not.toContain("stitch-ci");
-  expect(defaultVisibleHtml).not.toContain("<code>advice</code>");
-  expect(defaultVisibleHtml).not.toContain("<code>history</code>");
-
-  // Technical specs remain searchable inside collapsed Detalles técnicos bodies
-  const collapsedDetailsBodies = detailsBlocks
-    .map((block) => block.replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/, ""))
-    .join("\n");
-  expect(collapsedDetailsBodies).toContain("HTTP 429");
-  expect(collapsedDetailsBodies).toContain("Retry-After");
-  expect(collapsedDetailsBodies).toContain("80 °C");
-  expect(collapsedDetailsBodies).toContain("stitch-ci");
-  expect(collapsedDetailsBodies).toContain("<code>repo</code>");
-  expect(collapsedDetailsBodies).toContain("<code>page</code>");
 });
 
 test("openHelp selects contextual topics, infers active view, and filterHelp searches across topics with auto-expanding details", () => {

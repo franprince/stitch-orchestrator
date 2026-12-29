@@ -3132,6 +3132,40 @@ test("automatic pickup rotates across busy projects in a cycle and after restart
   expect(starts).toEqual(["first1", "second1", "third1", "first2"]);
 });
 
+test("independent Loop checks fill the configured project capacity", async () => {
+  for (const capacity of [4, 2]) {
+    const { db } = new Queue();
+    const repos = ["one", "two", "three", "four", "five"];
+    const metrics = new Metrics(db);
+    for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+    const google = new StitchLoops(
+      "test",
+      (r) => r,
+      () => false,
+    );
+    google.read = async (workspace) => ({ workspace, tasks: [], goals: [], solutions: [] });
+    const loops = new Loops(db, repos, google, () => false, metrics, 4, undefined, {
+      repos,
+      cycle: { google, batches: repos },
+    });
+    loops.parallelProjects = () => capacity;
+    let busy = 0;
+    let peak = 0;
+    const advance = spyOn(LoopCycle.prototype, "advance").mockImplementation(async () => {
+      peak = Math.max(peak, ++busy);
+      await Bun.sleep(0);
+      busy--;
+    });
+    try {
+      await loops.tick();
+      expect(peak).toBe(capacity);
+      expect(advance).toHaveBeenCalledTimes(repos.length);
+    } finally {
+      advance.mockRestore();
+    }
+  }
+});
+
 test("Loop reviews rotate across restarts when a direct claim follows a full subscription queue", async () => {
   const { db } = new Queue();
   const repos = ["one", "two", "three", "four", "five", "direct"];

@@ -11,6 +11,7 @@ import { ownRepo } from "./loop-api";
 import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
+import { verifiedProjects } from "./project-registry";
 import { builtins, fullName, openDatabase } from "./queue";
 import { projectPolicies, supportsDirectPC } from "./quota";
 import { defaultPolicy } from "./release-policy";
@@ -22,6 +23,11 @@ import type { Batch } from "./worker";
 // Only explicit registry entries can authorize additional PC targets.
 // Read controls without initializing a writer on this read-only connection.
 export function managedProjects(db: Database, enabled: string[]) {
+  const members = verifiedProjects(db);
+  if (members)
+    return activeProjects(db, enabled).filter((repo) =>
+      members.some((m) => m.repo === repo && (m.mode === "group" || m.mode === "individual")),
+    );
   return activeProjects(db, enabled).filter(
     (repo) => repo !== ownRepo && !Object.hasOwn(builtins, repo),
   );
@@ -84,10 +90,15 @@ export function requests(
   publish: string[] = [],
   registered = enabled,
 ) {
-  const group = activeBookmarkGroup(db, "bookmark-save");
+  const members = verifiedProjects(db);
   const seen = new Set<string>();
   return candidates(db, enabled, publish, registered).filter((item) => {
-    if (group && item.repo === fullName("bookmark-save") && item.pr !== group.pr) return false;
+    const project =
+      members?.find((m) => fullName(m.repo) === item.repo)?.repo ??
+      (!members && item.repo === fullName("bookmark-save") ? "bookmark-save" : undefined);
+    if (members && !project) return false;
+    const group = project ? activeBookmarkGroup(db, project) : undefined;
+    if (group && item.pr !== group.pr) return false;
     if (seen.has(item.repo)) return false;
     seen.add(item.repo);
     return true;
@@ -347,8 +358,11 @@ if (import.meta.main) {
     readonly: true,
   });
   try {
-    const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
-    const active = (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
+    const members = verifiedProjects(db);
+    const enabled = members?.map((m) => m.repo) ?? (process.env.ENABLED_REPOS ?? "").split(",");
+    const active =
+      members?.filter((m) => m.mode === "batch").map((m) => m.repo) ??
+      (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
     const releases = (process.env.RELEASE_REPOS ?? "").split(",");
     console.log(
       JSON.stringify(

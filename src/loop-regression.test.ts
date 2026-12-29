@@ -103,6 +103,40 @@ ${guard}`,
 const raises = `    with pytest.raises(AssertionError):
         _check(db)`;
 
+test("pytest message checks must be distinct from the rejected case and guard a call", async () => {
+  const guard = (value: string) => raises.replace("Error)", "Error, match=" + value + ")");
+  const file = (guard: string) => schema('    "posts",', guard);
+  const original = guard('r"Group\\.test_one"');
+  const next = guard('r"Group\\.testTwo"');
+  const prior = {
+    head: "old",
+    reason: "missing case",
+    pythonEvidence: true as const,
+    baseline: (await regressionChecks([file("")])).map((c) => c.hash),
+  };
+  const old = async (sha: string, kind: string) => {
+    expect([sha, kind]).toEqual(["old", "python"]);
+    return [file(original)];
+  };
+  const added = file(original + "\n" + next);
+  expect((await regressionReview([added], "b", prior)).context?.checks).toEqual([]);
+  const review = await regressionReview([added], "b", prior, old);
+  expect(review.context?.checks).toEqual([pythonPath]);
+  const updated = await review.defect("still failing");
+  expect((await regressionReview([added], "c", updated)).context?.checks).toEqual([]);
+  for (const after of [
+    raises,
+    original + "\n" + original,
+    original.replaceAll('"', "'"),
+    guard("expected"),
+    guard('".*"'),
+    guard('""'),
+    next.replace("_check(db)", "pass"),
+    next.replace("_check(db)", "# _check(db)"),
+  ])
+    expect((await regressionReview([file(after)], "b", prior, old)).context?.checks).toEqual([]);
+});
+
 test("new pytest exception checks and expanded expected sets independently strengthen the schema guard", async () => {
   const first = schema('    "posts",');
   const prior = await (await regressionReview([first], "a")).defect("schema");

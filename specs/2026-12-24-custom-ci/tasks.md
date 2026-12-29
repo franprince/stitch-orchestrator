@@ -41,3 +41,5 @@ Verified 103 dispatcher tests, 1,382 Bun tests, typecheck and Biome. Replayed Bo
 - [x] Check private dashboard logs and local refresh.
 
 Verified 1,383 Bun tests, 104 dispatcher tests, Biome and typecheck. Local timer and live Actions steps verified. Hosted worker and UI deployment and SSH delivery remain pending.
+
+- [x] Test that dispatcher resume and guest admission use distinct cooldowns. Verify admission after recovery and fail closed on gaps or heat.
