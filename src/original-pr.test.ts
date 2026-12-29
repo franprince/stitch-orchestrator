@@ -1753,6 +1753,31 @@ test("automatic dispatch revalidates mutable controls when changes are requested
   }
 });
 
+test("verified scope repair launch revalidates pull-object eligibility guards after planning", async () => {
+  for (const mutation of ["merged", "rejection_label", "draft", "conflict_snapshot"] as const) {
+    const s = await rejectedLoop();
+    const w = s.boot();
+    const originalLaunch = w.launch.bind(w);
+    let launched = false;
+    w.launch = async (plan, failed) => {
+      launched = true;
+      if (mutation === "merged") s.pr.merged = true;
+      if (mutation === "rejection_label") s.pr.labels = [{ name: "stitch:rejected" }];
+      if (mutation === "draft") s.pr.draft = true;
+      if (mutation === "conflict_snapshot") {
+        s.pr.mergeable = false;
+        s.pr.mergeable_state = "dirty";
+      }
+      return originalLaunch(plan, failed);
+    };
+    s.reads.length = 0;
+    await w.tick([repo]);
+    expect(launched).toBeTrue();
+    expect(s.calls).toEqual([]);
+    expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
+  }
+});
+
 test("scope repair launch checks develop after fetching evidence and aborts if develop advances", async () => {
   const s = await rejectedLoop();
   const evidencePath = `compare/${base}...${source}?per_page=1`;
