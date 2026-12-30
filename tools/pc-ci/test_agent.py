@@ -417,6 +417,29 @@ assert not agent.production_step({})
                     dict(managed=False, snapshot=True), dict(managed=True, snapshot=False),
                 ],
             )
+            self.assertNotIn(dict(managed=False, snapshot=False), ssh_calls)
+
+            # Without production/loop work, a legacy worker list is reused directly with zero separate queue() calls.
+            idle_ssh_calls = []
+            idle_proc_calls = []
+
+            def idle_legacy_queue(managed=False, completion=None, ack=None, snapshot=False):
+                idle_ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if managed:
+                    return {"projects": [managed_repo], "fallback": [managed_repo], "loopChecks": []}
+                return [queued_req]
+
+            with patch.object(a, "queue", idle_legacy_queue), patch.object(
+                a, "process", side_effect=lambda req: idle_proc_calls.append(req) or True
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(idle_proc_calls, [queued_req])
+            self.assertEqual(idle_ssh_calls, [dict(managed=False, snapshot=True), dict(managed=True, snapshot=False)])
+            self.assertNotIn(dict(managed=False, snapshot=False), idle_ssh_calls)
 
             # Non-dict managed response fails closed rather than silently emptying projects.
             with patch.object(a, "queue", lambda managed=False, snapshot=False: []):
@@ -929,21 +952,54 @@ assert not agent.production_step({})
             a.NATIVE.update(saved_native)
 
     def test_readme_documents_main_snapshot_query_and_fallbacks(self):
+        import json
         import os
         import pathlib
+        import re
+        import subprocess
         from unittest.mock import patch
 
         readme = (pathlib.Path(__file__).resolve().parent / "README.md").read_text(encoding="utf-8")
         commands = []
+        legacy_commands = []
+        failure_commands = []
+        legacy_processed = []
+        failure_processed = []
+        legacy_req = dict(self.q, repo="franprince/managed-demo", pr=71, run=701)
+        failure_req = dict(self.q, repo="franprince/managed-demo", pr=72, run=702)
 
-        def fake_check_output(cmd, timeout=None):
+        def extract_remote(cmd):
             remote = cmd[-1]
             marker = 'docker exec "$id" '
             self.assertIn(marker, remote)
-            commands.append(remote.split(marker, 1)[1])
-            if remote.endswith("pc-queue.ts"):
+            return remote.split(marker, 1)[1]
+
+        def fake_check_output(cmd, timeout=None):
+            remote_cmd = extract_remote(cmd)
+            commands.append(remote_cmd)
+            if remote_cmd == "bun src/pc-queue.ts":
                 return b"[]"
             return b'{"projects":[],"fallback":[],"requests":[],"loopChecks":[]}'
+
+        def fake_legacy_check_output(cmd, timeout=None):
+            remote_cmd = extract_remote(cmd)
+            legacy_commands.append(remote_cmd)
+            if remote_cmd == "bun src/pc-queue.ts snapshot":
+                return json.dumps([legacy_req]).encode()
+            if remote_cmd == "bun src/pc-queue.ts managed":
+                return b'{"projects":["franprince/managed-demo"],"fallback":["franprince/managed-demo"],"loopChecks":[]}'
+            raise AssertionError(f"Unexpected separate query on legacy list response: {remote_cmd}")
+
+        def fake_failure_check_output(cmd, timeout=None):
+            remote_cmd = extract_remote(cmd)
+            failure_commands.append(remote_cmd)
+            if remote_cmd == "bun src/pc-queue.ts snapshot":
+                raise subprocess.CalledProcessError(1, cmd)
+            if remote_cmd == "bun src/pc-queue.ts managed":
+                return b'{"projects":["franprince/managed-demo"],"fallback":["franprince/managed-demo"],"loopChecks":[]}'
+            if remote_cmd == "bun src/pc-queue.ts":
+                return json.dumps([failure_req]).encode()
+            raise AssertionError(f"Unexpected remote command: {remote_cmd}")
 
         class StopLoop(BaseException):
             pass
@@ -961,23 +1017,51 @@ assert not agent.production_step({})
                 main_query = commands[0]
                 a.queue(managed=True)
                 a.queue()
+
+            with patch.dict(os.environ, {"STITCH_SSH": "ops@example.test"}, clear=False), patch.object(
+                a.subprocess, "check_output", fake_legacy_check_output
+            ), patch.object(
+                a, "process", side_effect=lambda req: legacy_processed.append(req) or True
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            with patch.dict(os.environ, {"STITCH_SSH": "ops@example.test"}, clear=False), patch.object(
+                a.subprocess, "check_output", fake_failure_check_output
+            ), patch.object(
+                a, "process", side_effect=lambda req: failure_processed.append(req) or True
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
         finally:
             a.MANAGED.clear()
             a.MANAGED.update(saved_managed)
             a.NATIVE.clear()
             a.NATIVE.update(saved_native)
 
-        self.assertEqual(
-            commands,
-            [
-                "bun src/pc-queue.ts snapshot",
-                "bun src/pc-queue.ts managed",
-                "bun src/pc-queue.ts",
-            ],
-        )
+        self.assertEqual(commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts"])
+        self.assertEqual(legacy_commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed"])
+        self.assertEqual(legacy_processed, [legacy_req])
+        self.assertEqual(failure_commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts"])
+        self.assertEqual(failure_processed, [failure_req])
         self.assertIn(f"`{main_query}`", readme, f"tools/pc-ci/README.md must document `{main_query}`")
         self.assertIn("`bun src/pc-queue.ts managed`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts managed`")
         self.assertIn("`bun src/pc-queue.ts`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts`")
+
+        sentences = re.split(r"(?<=[.!?])\s+", readme)
+        legacy_sentences = [s for s in sentences if "worker anterior devuelve una lista" in s]
+        self.assertEqual(len(legacy_sentences), 1, "tools/pc-ci/README.md must describe the legacy worker list response")
+        self.assertIn("reutiliza esa lista", legacy_sentences[0], "legacy list sentence must state that the agent reuses that list")
+        self.assertNotIn("luego `bun src/pc-queue.ts` por separado", legacy_sentences[0], "legacy list sentence must not claim requests are queried separately")
+        failure_sentences = [s for s in sentences if "Si la instantánea falla" in s]
+        self.assertEqual(len(failure_sentences), 1, "tools/pc-ci/README.md must describe the snapshot failure fallback")
+        self.assertIn("`bun src/pc-queue.ts managed`", failure_sentences[0], "snapshot failure sentence must mention managed fallback")
+        self.assertIn("`bun src/pc-queue.ts` por separado", failure_sentences[0], "snapshot failure sentence must mention separate requests fallback")
+        self.assertNotIn("worker anterior devuelve una lista", failure_sentences[0], "snapshot failure sentence must not conflate legacy list responses with separate requests")
 
     def test_main_falls_back_to_separate_requests_when_stale_snapshot_refresh_fails(self):
         import subprocess
