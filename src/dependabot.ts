@@ -254,12 +254,13 @@ export class Dependencies {
           e instanceof GitHubError ? e.message : "unavailable",
         );
       }
-      if (p?.number === prior.pr && p.state === "closed" && p.merged === true) {
-        this.save(prior, "merged");
-        return;
-      }
-      if (p?.number === prior.pr && p.state === "closed" && p.merged === false) {
-        this.save(prior, "closed");
+      if (p?.number === prior.pr && p.state === "closed" && typeof p.merged === "boolean") {
+        const mergedSameHead =
+          p.merged &&
+          typeof p.head?.sha === "string" &&
+          oid.test(p.head.sha) &&
+          p.head.sha === prior.head;
+        this.save(prior, mergedSameHead ? "merged" : "closed");
         return;
       }
     }

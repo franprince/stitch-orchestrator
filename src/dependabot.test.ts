@@ -2121,6 +2121,68 @@ test("Dependencies reconciles externally closed or merged blocked/unresolved PRs
   }
 });
 
+test("Dependencies reconciliation does not attribute merged status to the stored commit when GitHub merged a different SHA", async () => {
+  const rowOf = (db: ReturnType<typeof fixture>["db"], pr = 12) => {
+    const row = db
+      .query<{ head: string; status: string }, [string, number]>(
+        "SELECT head, status FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, pr);
+    if (!row) return null;
+    const reasonRow = db
+      .query<{ reason: string }, [string, number]>(
+        "SELECT reason FROM dependency_pr_reasons WHERE repo=? AND pr=?",
+      )
+      .get(store, pr);
+    return { head: row.head, status: row.status, reason: reasonRow?.reason ?? null };
+  };
+
+  for (const mode of [
+    "blocked-other-sha",
+    "unresolved-other-sha",
+    "running-other-sha",
+    "missing-sha",
+  ] as const) {
+    const f = fixture();
+    if (mode === "blocked-other-sha" || mode === "missing-sha") {
+      f.pr.mergeable_state = "blocked";
+      await f.vote("approve");
+      await f.worker.tick();
+      expect(rowOf(f.db)).toEqual({ head, status: "blocked", reason: "merge_blocked" });
+    } else if (mode === "unresolved-other-sha") {
+      await f.vote("wait");
+      await f.worker.tick();
+      expect(rowOf(f.db)).toEqual({ head, status: "unresolved", reason: "review_unresolved" });
+    } else {
+      await f.worker.tick();
+      expect(rowOf(f.db)).toEqual({ head, status: "review", reason: null });
+    }
+
+    // Externally closed & merged on GitHub after a different commit was pushed (or without head SHA).
+    f.pr.state = "closed";
+    f.pr.merged = true;
+    if (mode === "missing-sha") {
+      (f.pr as { head?: unknown }).head = undefined;
+    } else {
+      f.pr.head.sha = other;
+    }
+    const worker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => (path.startsWith("pulls?") ? [] : f.api(path, method, body))
+        : async () => [],
+    );
+    await worker.tick();
+
+    expect(rowOf(f.db)).toEqual({ head, status: "closed", reason: null });
+    const snap = dependencyStatus(f.db, [store], [store]);
+    expect(
+      snap.recent.filter((r) => r.status === "blocked" || r.status === "unresolved"),
+    ).toHaveLength(0);
+    expect(snap.recent.find((r) => r.pr === 12)).toMatchObject({ status: "closed" });
+    expect(snap.recent.find((r) => r.pr === 12)?.reason).toBeUndefined();
+  }
+});
+
 test("retryDependency preserves its waiting/unresolved string contract and Dependencies surfaces real retry exhaustion alerts", async () => {
   // 1. Direct contract check: retryDependency must keep returning "waiting" | "unresolved" strings.
   {
