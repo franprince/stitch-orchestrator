@@ -149,3 +149,7 @@ With a batch size of four and the default threshold, nine open sources allow an 
 32. If the PC reconnects after the offer deadline, revisit expired unclaimed reviews in creation order even when develop has not moved or its optional hint is unavailable. Give a head one priority visit on expiry per observed tip. Repeated renewals alone must not monopolize the project. No change to the five-minute offer lease, claim transaction, CI or approval requirements.
 
 33. After a failed queue pickup, the PC reviewer must poll again after 15 seconds, including when a worker rollout briefly leaves zero or two workers. Require exactly one worker before claiming. Keep the five-minute pause for sign-in failures and held or unconfirmed results, even if another review finishes later in the same cycle. Preserve the offer deadline and never repeat a claimed inference.
+
+## Completed reviews without a verdict
+
+34. Across all projects, release the individual turn when the trusted GitHub bot reports a completed v1 review for the exact head with both finding flags explicitly null. Keep the PR blocked for merge. An active review, even in the cached snapshot, still owns its turn. Preserve handling of malformed, ambiguous and incomplete evidence.
