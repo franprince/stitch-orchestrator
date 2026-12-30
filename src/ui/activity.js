@@ -326,10 +326,11 @@
     for (const child of Array.from(container.childNodes ?? [])) {
       if (child.nodeType !== 1) child.remove?.();
     }
+    const nextKeys = new Set(entries.map((entry) => entry.key));
     const existing = new Map();
     for (const child of Array.from(container.children ?? [])) {
       const key = child.dataset?.liveKey;
-      if (key && !existing.has(key)) existing.set(key, child);
+      if (key && nextKeys.has(key) && !existing.has(key)) existing.set(key, child);
       else child.remove?.();
     }
     for (let i = 0; i < entries.length; i++) {
@@ -345,7 +346,6 @@
       const current = container.children[i] ?? null;
       if (current !== node) container.insertBefore(node, current);
     }
-    for (const stale of existing.values()) stale.remove?.();
   }
 
   const workerStateMessages = {

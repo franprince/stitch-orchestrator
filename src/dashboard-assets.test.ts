@@ -1074,6 +1074,13 @@ test("live activity uses keyed in-place updates, announces only state transition
   const script = uiText("activity.js");
   const now = Date.UTC(2026, 3, 18, 12, 0, 0);
 
+  let selectedNode: FakeNode | null = null;
+  const containsNode = (root: FakeNode, target: FakeNode | null): boolean => {
+    if (!target) return false;
+    if (root === target) return true;
+    return root.children.some((child) => containsNode(child, target));
+  };
+
   class FakeNode {
     nodeType = 1;
     tagName: string;
@@ -1151,6 +1158,7 @@ test("live activity uses keyed in-place updates, announces only state transition
 
     remove() {
       if (!this.parentNode) return;
+      if (containsNode(this, selectedNode)) selectedNode = null;
       this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
       this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
       this.parentNode = null;
@@ -1241,7 +1249,7 @@ test("live activity uses keyed in-place updates, announces only state transition
         started: new Date(now - 60_000).toISOString(),
       },
     ],
-    loops: [],
+    loops: [] as { repo: string; state: string; title: string; updated: string }[],
     pc: [],
     releases: [],
     reservations: [],
@@ -1307,6 +1315,43 @@ test("live activity uses keyed in-place updates, announces only state transition
   expect(primary.children[0]).toBe(firstLineNode);
   expect(firstLineNode.querySelector(".live-time")?.textContent).toBe("Hace 2 min");
   expect(get("notice-status").textContent).toBe("");
+
+  // 2b. When an earlier activity disappears, stale nodes are removed before reconciling so
+  // the retained row is not moved and its active text selection survives intact
+  snapshot = {
+    ...snapshot,
+    now: now + 70_000,
+    loops: [
+      {
+        repo: "alpha",
+        state: "ACTIVE",
+        title: "Revisar selección activa",
+        updated: new Date(now + 40_000).toISOString(),
+      },
+    ],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(more.children.length).toBe(2);
+  const retainedRow = more.children[1];
+  const selectedDescription = retainedRow.querySelector(".live-description");
+  expect(selectedDescription?.textContent).toBe("Revisar selección activa");
+  selectedNode = selectedDescription;
+
+  snapshot = {
+    ...snapshot,
+    now: now + 105_000,
+    worker: { state: "active", updated: new Date(now + 100_000).toISOString() },
+    usage: { active: [], reserved: [] },
+    batches: [],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(more.children.length).toBe(1);
+  expect(more.children[0]).toBe(retainedRow);
+  expect(selectedNode).toBe(selectedDescription);
+  expect(retainedRow.querySelector(".live-time")?.textContent).toBe("Hace 1 min");
+  selectedNode = null;
 
   // 3. Worker state transitions announce politely once via #notice-status
   response = new Response("", { status: 503 });
