@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { legacyBranch } from "../src/review/contract";
 
 export const DEFAULT_REPO = "franprince/stitch-orchestrator";
 export const TARGET_BRANCH = "develop";
-export const LEGACY_BRANCH = "codex/stitch-queue";
+export const LEGACY_BRANCH = legacyBranch;
 export const RULESET_NAME = "Protect develop";
 
 const WORKFLOW_FILES = [
@@ -182,7 +183,9 @@ function usageText(): string {
     "Options:",
     "  --check                    Read-only audit mode (default; exits 0 if converged, 1 on drift)",
     "  --apply                    Apply planned GitHub changes via local gh api",
-    "  --delete-legacy-branch     Delete codex/stitch-queue after verifying 0 open PRs and 0 commits ahead",
+    "  --delete-legacy-branch     Delete " +
+      LEGACY_BRANCH +
+      " after verifying 0 open PRs and 0 commits ahead",
     "  --required-approvals <N>   Override required_approving_review_count (default: 0)",
     `  --repo <owner/repo>        Target repository (default: ${DEFAULT_REPO})`,
     "  -h, --help                 Show this help message",

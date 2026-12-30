@@ -13,8 +13,8 @@ import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { declineThermal, managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
 import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
-import { completeCodex } from "./review/codex-queue";
 import { LoopEffects } from "./review/receipts";
+import { completeCodex } from "./review/workstation";
 import { Worker } from "./worker";
 
 const base = "a".repeat(40),
@@ -1055,9 +1055,7 @@ async function imported(repo: string) {
   f.db.run("CREATE TABLE loop_imports(repo TEXT)");
   f.db.run("INSERT INTO loop_imports VALUES(?)", [repo]);
   f.run.path = managedWorkflow;
-  f.hooks.workflow = await Bun.file(
-    new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url),
-  ).text();
+  f.hooks.workflow = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
   if (repo === "bookmark-save")
     // Reconstruct the exact pre-routing workflow from Bookmark Save #98.
     f.hooks.workflow = f.hooks.workflow

@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { held, recoverable } from "./auto-recovery";
-import { includesRevision } from "./candidate";
-import type { Repo } from "./queue";
-import { inspectionOnly } from "./review/review-model";
+import { held, recoverable } from "../auto-recovery";
+import { includesRevision } from "../candidate";
+import type { Repo } from "../queue";
+import type { Batch } from "../worker";
+import { inspectionOnly } from "./review-model";
 import { remoteReviewTimeout, reviewVerdict } from "./review-report";
-import type { Batch } from "./worker";
 
 export type ReviewRequest = {
   repo: Repo;

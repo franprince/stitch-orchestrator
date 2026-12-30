@@ -1,4 +1,13 @@
 import { maxBatchLines, maxSourceFiles } from "./batch-limits";
+import {
+  type scopeBackoff,
+  type scopeError,
+  type scopeManual,
+  scopeModel,
+  type scopePending,
+  scopeReason,
+  type scopeUnavailable,
+} from "./review/contract";
 
 const maxCandidateFiles = maxSourceFiles;
 
@@ -7,8 +16,8 @@ type EligibilityReason =
   | "too-many-lines"
   | "renamed-files"
   | "restricted-paths"
-  | "astra-manual"
-  | "astra-error";
+  | typeof scopeManual
+  | typeof scopeError;
 
 type WaitReason =
   | "integrating"
@@ -18,9 +27,9 @@ type WaitReason =
   | "reserved"
   | "scope-repair"
   | "incomplete-files"
-  | "astra-pending"
-  | "astra-backoff"
-  | "astra-unavailable";
+  | typeof scopePending
+  | typeof scopeBackoff
+  | typeof scopeUnavailable;
 
 type EligibilitySource = "preliminary" | "worker";
 
@@ -32,8 +41,8 @@ export type EligibilityStatus =
       lines?: number;
       restricted?: number;
       renamed?: number;
-      astraReason?: string;
-      astraModel?: string;
+      [scopeReason]?: string;
+      [scopeModel]?: string;
       source: EligibilitySource;
     }
   | {

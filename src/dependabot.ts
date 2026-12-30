@@ -3,7 +3,6 @@ import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI } from "./dependency-ci";
 import { failureKey } from "./dependency-diagnosis";
 import { commitDependency, lockRepair } from "./dependency-lock";
-import { dependencyDecision } from "./dependency-opinion";
 import { observeFailure, retryDependency, retryFloor } from "./dependency-retry";
 import {
   active,
@@ -21,6 +20,7 @@ import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
 import { DEPENDABOT_REASON_CODES, type DependabotReasonCode } from "./reasons";
 import { RepoTurns } from "./repo-turns";
+import { dependencyDecision } from "./review/dependency-opinion";
 import { fingerprint, LoopEffects } from "./review/receipts";
 import { oid } from "./review-patch";
 

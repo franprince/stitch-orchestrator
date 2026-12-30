@@ -1,4 +1,4 @@
-import { createOpenAIResponse } from "../openai-responses";
+import { createOpenAIResponse } from "./openai-responses";
 import { decision, decisionSchema, primaryInstructions } from "./primary-review";
 
 const model = "gpt-6.3-astra";

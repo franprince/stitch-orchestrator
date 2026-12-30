@@ -1,11 +1,11 @@
 import type { Database } from "bun:sqlite";
-import type { diagnosis } from "./dependency-diagnosis";
-import { type Dependency, type Failure, offer, subject } from "./dependency-review";
-import type { API } from "./github";
-import { routineCredentials, selectionReady } from "./review/claude";
-import { routineResult } from "./review/cloud-review";
-import { fingerprint, type LoopEffects } from "./review/receipts";
-import { confirmRoutine, routineVote, triggerRoutine } from "./review/sessions";
+import type { diagnosis } from "../dependency-diagnosis";
+import { type Dependency, type Failure, offer, subject } from "../dependency-review";
+import type { API } from "../github";
+import { routineCredentials, selectionReady } from "./claude";
+import { routineResult } from "./cloud-review";
+import { fingerprint, type LoopEffects } from "./receipts";
+import { confirmRoutine, routineVote, triggerRoutine } from "./sessions";
 
 type Context = Awaited<ReturnType<typeof diagnosis>>["context"];
 type Vote = ReturnType<typeof routineVote>;

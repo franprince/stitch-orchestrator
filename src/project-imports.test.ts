@@ -21,7 +21,7 @@ const original = "bookmark-save";
 const extra = "garden";
 const base = "a".repeat(40);
 const workflow = ".github/workflows/stitch-ci.yml";
-const template = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+const template = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
 
 function catalog() {
   const q = new Queue();

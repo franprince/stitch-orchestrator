@@ -2,8 +2,8 @@ import { changesRequested, eligible, type Item } from "./candidate";
 import { actionsGate, runCursor } from "./ci";
 import { type API, GitHubError, type ReviewCheckOptions } from "./github";
 import { singleLabel } from "./onboard";
+import { rejectionLabel } from "./review/review-report";
 import { oid } from "./review-patch";
-import { rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
 export type OriginalPR = {

@@ -43,3 +43,7 @@ Fran requested automatic recovery without manual PR or queue changes.
 ## Mixed verdicts after a confirmed timeout
 
 For an automatic first attempt without a late result, a current explicit repair verdict on one source may exclude that source from the single second attempt. Keep excluded sources reserved. Require current approval for every included source. Missing, stale, uncertain or waiting decisions never qualify as a repair. Preserve manual group semantics and recheck membership in the original transaction.
+
+## Manual review and recovery
+
+A manual reassessment keeps the original head, base and project scope. A timeout or lost acknowledgement cannot cause a second dispatch. Review credentials and responses stay inside the review adapter.

@@ -17,7 +17,7 @@ const managedHashes = new Set([
   routedHash,
   "202d396e8e7edef227e66b3fa0aa6b0d3975aef9876d38f234a9872ee4e42f19",
   "319b9e38ceb72d83d2ddf37ccd26eabe5ce76e17ce9294a09b03d506b7e0b0a0",
-  // Bookmark #98 predates native toolchain setup and uses single quotes.
+  // Legacy template before native toolchain setup, with single quotes.
   "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
 ]);
 const workflowPath = "contents/" + managedWorkflow + "?ref=";

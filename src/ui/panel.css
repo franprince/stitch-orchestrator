@@ -1356,7 +1356,7 @@ time {
 .pipeline:has(.source:is(:hover, :focus-visible)) :is(.join, .mobile-join) {
   color: #c5aeff;
 }
-.pipeline:has(.source:is(:hover, :focus-visible)) .claude {
+.pipeline:has(.source:is(:hover, :focus-visible)) .review-node {
   box-shadow: 0 0 0 2px #b49aff44;
 }
 .source .icon {
@@ -1429,7 +1429,7 @@ time {
 .node.complete > .icon {
   color: var(--green);
 }
-.node.claude {
+.node.review-node {
   height: 57px;
   flex-direction: column;
   gap: 4px;
@@ -1449,18 +1449,18 @@ time {
   width: 14px;
   height: 14px;
 }
-.claude .verdict {
+.review-node .verdict {
   font-size: 11px;
 }
-.claude .verdict .icon {
+.review-node .verdict .icon {
   width: 12px;
   height: 12px;
 }
-.claude:has(.pink) {
+.review-node:has(.pink) {
   border-color: #774357;
   background: #31202c;
 }
-.node.claude:has(.retry-label) {
+.node.review-node:has(.retry-label) {
   height: auto;
   padding: 7px 0 0;
   gap: 2px;
@@ -1599,7 +1599,7 @@ time {
 dialog .review-action + .review-action {
   margin-left: 14px;
 }
-.claude:has(.purple) {
+.review-node:has(.purple) {
   border-color: #6f58a7;
   background: #28203f;
 }
@@ -1651,12 +1651,6 @@ dialog .review-action + .review-action {
 .model-name .icon {
   width: 16px;
   height: 16px;
-}
-.model-name use[href="#i-claude"] {
-  stroke: #ff996e;
-}
-.model-name use[href="#i-codex"] {
-  stroke: var(--blue);
 }
 .node.stopped {
   color: var(--orange);
@@ -4036,15 +4030,15 @@ dialog .pink {
     gap: 5px;
     height: 34px;
   }
-  .node.claude {
+  .node.review-node {
     gap: 2px;
     height: 47px;
   }
-  .claude .verdict {
+  .review-node .verdict {
     font-size: 10px;
     gap: 3px;
   }
-  .claude .model-name {
+  .review-node .model-name {
     font-size: 11px;
   }
   .node .icon,
@@ -4347,7 +4341,7 @@ dialog .pink {
   .pr-row .pr-review {
     gap: 6px;
   }
-  .claude .verdict .icon {
+  .review-node .verdict .icon {
     display: none;
   }
   .branch .icon,

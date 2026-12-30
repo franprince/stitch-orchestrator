@@ -93,8 +93,8 @@ import { GitHubLogin } from "./oauth";
 import { recordTasks } from "./project-planner";
 import { Releases } from "./releases";
 import { RepoTurns } from "./repo-turns";
-import { claimCodex, completeCodex } from "./review/codex-queue";
 import { LoopEffects } from "./review/receipts";
+import { claimCodex, completeCodex } from "./review/workstation";
 import { Worker } from "./worker";
 
 test("PC pickup scans past twelve blocked offers, shares the last turn with timers and reports actual work", async () => {

@@ -64,3 +64,7 @@ Keep one writer per project. Allow one additional read-only Codex PR review besi
 ## Shared project and review workflow
 
 Every verified binding uses the same turn allocation, compatibility checks and collection window. A queued review alone stays out of the batch map. Existing publication permissions, branch protections and required CI still apply.
+
+## Independent integration checks
+
+Two unrelated imports with identical CI settings require the same jobs. A skipped required job never grants merge authority. An import alone grants no release rights.

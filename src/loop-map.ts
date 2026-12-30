@@ -3,6 +3,7 @@ import type { BaseBatchSummary, ClassifiedRow } from "./dashboard-query";
 import { batchState } from "./project-evidence";
 import { projectMap } from "./project-registry";
 import { fullName } from "./queue";
+import { assessmentField } from "./review/contract";
 import { type Provider, receiptProvider } from "./review/providers";
 import { fingerprint } from "./review/receipts";
 import { oid } from "./review-patch";
@@ -152,7 +153,7 @@ function snapshot(
     previous_pr: undefined,
     manual: undefined,
     reassess: undefined,
-    astra: undefined,
+    [assessmentField]: undefined,
     isolatedFrom: undefined,
     scopeRepair: undefined,
     recovery: undefined,

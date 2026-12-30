@@ -11,6 +11,7 @@ import tempfile
 import time
 from urllib.parse import urlencode
 
+from profiles import BRANCHES, CONTROL, PROJECTS, RELEASE, RUNNER
 import native
 import production
 import postmerge
@@ -19,14 +20,14 @@ from enroll import OWNER, PROJECT, SETUP, TEMPLATE, VERIFY, WORKFLOW, green, rec
 
 HOME = pathlib.Path(__file__).resolve().parent
 LABEL = "stitch-ci-pc"
-REPOS = {OWNER + "/" + repo for repo in (
-    "asaichi-coffee", "nihongo-renshuu", "spoty-stats", "video-downloader-plugin"
-)}
+REPOS = {OWNER + "/" + profile.get("slug", key) for key, profile in PROJECTS.items()}
+RELEASE_REPO = OWNER + "/" + RUNNER
+INTEGRATION = BRANCHES["integration"]
 MANAGED = set()
 NATIVE = set()
 BILLING = ("The job was not started because recent account payments have failed "
            "or your spending limit needs to be increased.")
-STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"}
+STORE_JOBS = set(RELEASE["jobs"])
 
 
 def target_base(q):
@@ -48,7 +49,7 @@ def target_base(q):
         if q.get("dependabot") is True and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"]):
             return "develop"
         if (q.get("loop") is True or q.get("batch") is True) and re.fullmatch(
-                r"(?:stitch/|claude/stitch-)[a-zA-Z0-9_./+-]+", q["branch"]):
+                r"(?:stitch/|" + re.escape(INTEGRATION) + r")[a-zA-Z0-9_./+-]+", q["branch"]):
             return "develop"
         return None
     if q["repo"] in MANAGED:
@@ -68,7 +69,7 @@ def target_base(q):
         return None
     if "dependabot" in q:
         if (q["dependabot"] is True and "releaseDevelop" not in q
-                and q["repo"] == OWNER + "/asaichi-coffee"
+                and q["repo"] == RELEASE_REPO
                 and q["workflow"] == ".github/workflows/checks.yml"
                 and len(q["jobs"]) == 4 and set(q["jobs"]) == STORE_JOBS
                 and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"])
@@ -78,7 +79,7 @@ def target_base(q):
         return None
     if "releaseDevelop" not in q:
         return "develop"
-    if (q["repo"] == OWNER + "/asaichi-coffee"
+    if (q["repo"] == RELEASE_REPO
             and q["workflow"] == ".github/workflows/checks.yml"
             and len(q["jobs"]) == 4 and set(q["jobs"]) == STORE_JOBS
             and re.fullmatch(r"release/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", q["branch"])
@@ -152,7 +153,7 @@ def projects(result=None, key="projects"):
         return set()
     return {name for name in result.get(key, [])
             if isinstance(name, str) and PROJECT.fullmatch(name)
-            and (key == "fallback" or (name not in REPOS and name != OWNER + "/stitch-orchestrator"))}
+            and (key == "fallback" or (name not in REPOS and name != OWNER + "/" + CONTROL))}
 
 
 def member(repo):
@@ -302,7 +303,7 @@ def thermal_action(q, history, content, get):
 def decide(q, get):
     repo = q["repo"]
     base = target_base(q)
-    if not base or (base == "develop" and not q.get("dependabot") and not q.get("setup") and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
+    if not base or (base == "develop" and not q.get("dependabot") and not q.get("setup") and not q["branch"].startswith(("stitch/", INTEGRATION))):
         return
     if (repo not in REPOS and repo not in MANAGED and not ("custom" in q and repo in NATIVE)) or get("")["private"] is not True:
         return
@@ -678,8 +679,8 @@ def process_release(q, recovery=False):
 
 
 def production_step(q):
-    # The pinned Asaichi workflows are specific to the original deployment.
-    if production.REPO != OWNER + "/asaichi-coffee":
+    # The pinned production workflows are specific to the original deployment.
+    if production.REPO != RELEASE_REPO:
         return False
     return production.process(q, HOME, api, BILLING,
                               lambda: queue(managed=True).get("production"), run_vm,
@@ -860,7 +861,7 @@ def main():
                 next_check["releaseRecovery"] = time.monotonic() + 120
                 try:
                     if process_release(failed):
-                        print("Asaichi release recovery", failed["pr"], failed["disconnectRun"], flush=True)
+                        print("Runner release recovery", failed["pr"], failed["disconnectRun"], flush=True)
                         next_check["releaseRecovery"] = time.monotonic() + 5
                         delay = 8
                 except Exception as exc:
@@ -875,7 +876,7 @@ def main():
             if release and production_due <= time.monotonic():
                 try:
                     result = production_step(release)
-                    print("Asaichi production", release["pr"], result, flush=True)
+                    print("Runner production", release["pr"], result, flush=True)
                     production_due = time.monotonic() + 5
                     delay = 8
                     # Re-read controls once after progress, then give other queues a turn.
@@ -905,8 +906,8 @@ def main():
                     print("Deferred request", type(exc).__name__, flush=True)
             else:
                 # Never starve real CI requests behind setup work.
-                # Asaichi already has a dedicated four-job release and dependency route.
-                candidates = names | (NATIVE - {OWNER + "/asaichi-coffee", OWNER + "/stitch-orchestrator"})
+                # The enrolled release runner already has a dedicated four-job release and dependency route.
+                candidates = names | (NATIVE - {RELEASE_REPO, OWNER + "/" + CONTROL})
                 due = [r for r in candidates if next_check.get(r, 0) <= time.monotonic()]
                 if due:
                     repo = min(due, key=lambda r: next_check.get(r, 0))
