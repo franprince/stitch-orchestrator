@@ -8442,27 +8442,31 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
   expect(get("loop-import").hidden).toBeFalse();
   await get("loop-import").onclick();
   for (const attempt of [1, 2]) {
-    const [pick, other] = dialog().querySelectorAll("input");
-    expect(dialog().querySelectorAll("input")).toHaveLength(2);
+    const d = dialog();
+    const inp = d.querySelectorAll("input");
+    const [pick, other] = inp;
+    expect(inp).toHaveLength(2);
     expect(other.disabled).toBeFalse();
-    expect(allText(dialog())).toContain("Configuradas en el servidor (1)");
-    expect(allText(dialog())).toContain("Configurada en el servidor");
-    const [, retry, submit] = dialog().querySelectorAll("button");
+    expect(allText(d)).toContain("Configuradas en el servidor (1)");
+    expect(allText(d)).toContain("Configurada en el servidor");
+    const [, retry, submit] = d.querySelectorAll("button");
     expect(submit.disabled).toBeTrue();
     pick.checked = true;
     pick.onchange();
     expect(submit.disabled).toBeFalse();
     await submit.onclick();
-    expect(submissions.at(-1)?.getAll("pick")).toEqual(["pick-" + attempt]);
-    expect(submissions.at(-1)?.get("confirm")).toBe("import:1");
-    expect(submissions.at(-1)?.get("csrf")).toBe(snapshot.csrf);
+    const s = submissions.at(-1);
+    expect(s?.getAll("pick")).toEqual(["pick-" + attempt]);
+    expect(s?.get("confirm")).toBe("import:1");
+    expect(s?.get("csrf")).toBe(snapshot.csrf);
     if (attempt === 1) {
       expect(retry.hidden).toBeFalse();
       await retry.onclick();
     }
   }
   expect(get("detail").open).toBeFalse();
-  expect(get("loop-list").querySelectorAll("input")[0].disabled).toBeTrue();
+  expect(get("loop-list").querySelectorAll("input")).toEqual([]);
+  expect(allText(get("loop-list"))).toContain("Ver detalle");
   expect(get("repo").children.some((o: { value: string }) => o.value === "new-app")).toBeTrue();
 });
 
