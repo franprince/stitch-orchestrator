@@ -5,9 +5,9 @@ import { isOpenDevelopPR } from "./ci";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { batchSummaries } from "./metrics";
 import { fullName, Queue } from "./queue";
-import { classifyReview } from "./review-model";
-import { blockedReview, mismatchedSession, remoteReviewTimeout } from "./review-report";
-import { reviewTarget } from "./review-requests";
+import { classifyReview } from "./review/review-model";
+import { blockedReview, mismatchedSession, remoteReviewTimeout } from "./review/review-report";
+import { reviewTarget } from "./review/review-requests";
 import type { Batch, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";

@@ -14,9 +14,7 @@
     queued: "En cola",
     creating: "Creando PR",
     monitoring: "Verificando despliegue",
-    CLAUDE_REVIEW: "Revisa Claude",
-    CODEX_REVIEW: "Revisa Codex",
-    CODEX_QUEUED: "Espera a Codex",
+    ...reviewStages,
     ACTIVE: "Tarea de Loop",
     ACCEPTED: "Aceptada",
     PENDING: "Pendiente",
@@ -120,7 +118,7 @@
       add(b, title, detail, "Hace " + age(b.started));
     }
     for (const t of loops) {
-      const waiting = !["ACTIVE", "CLAUDE_REVIEW", "CODEX_REVIEW"].includes(t.state);
+      const waiting = t.state !== "ACTIVE" && !reviewInProgress(t.state);
       const stale = t.stale || usage?.active.some((w) => w.repo === t.repo && w.tasks && w.stale);
       add(
         { ...t, stale },
@@ -154,8 +152,8 @@
         ["waiting", "blocked", "unresolved"].includes(d.status),
       );
     for (const work of usage?.active ?? []) {
-      // Codex can review a separate PR while a Stitch task owns the first turn.
-      if (work.reviewPR) add({ repo: work.repo }, "Revisión de Codex", "PR #" + work.reviewPR);
+      // A reviewer can review a separate PR while a Stitch task owns the first turn.
+      if (work.reviewPR) add({ repo: work.repo }, reviewActivityTitle, "PR #" + work.reviewPR);
       // A task or batch already reported above is the same turn, not extra work.
       if (
         batches.some((b) => b.repo === work.repo) ||
@@ -428,11 +426,11 @@
     announceWorkerState(state);
     if (offline) {
       const offlineText = "Sin conexión" + (reading ? " · Última lectura " + reading : "");
-      status.textContent = brief.textContent = offlineText;
+      status.title = status.textContent = brief.textContent = offlineText;
       if (summary) summary.textContent = offlineText;
       if (!last) {
-        for (const { primary } of activityBoard.rows.values())
-          primary.textContent = "Actividad no disponible";
+        for (const { primary, more } of activityBoard.rows.values())
+          primary.textContent = more.textContent = "Actividad no disponible";
         return;
       }
     }
@@ -477,12 +475,20 @@
           });
         }
         reconcileKeyed(primary, primaryEntries);
-        reconcileKeyed(more, activityEntries(others));
+        // Expanded rows show the full reading in their own scroll area.
+        reconcileKeyed(more, activityEntries([first, ...others]));
       }
       const general = operations.filter((op) => !projects.has(op.repo));
-      const worker = $("worker-operations");
-      worker.hidden = !general.length || !!$("repo").value;
-      reconcileKeyed(worker, activityEntries(general));
+      // Global operations already appear in Registro. An inline count keeps
+      // transient operations from inserting rows ahead of the project list.
+      const count = $("worker-operations");
+      count.textContent = general.length ? String(general.length) : "";
+      count.title = general.map((op) => op.title).join(" · ");
+      count.setAttribute(
+        "aria-label",
+        general.length + (general.length === 1 ? " operación general" : " operaciones generales"),
+      );
+      count.hidden = !general.length || !!$("repo").value;
     }
   };
   activityBoard.refresh = () => {

@@ -43,3 +43,13 @@ Fran requested automatic recovery without manual PR or queue changes.
 ## Mixed verdicts after a confirmed timeout
 
 For an automatic first attempt without a late result, a current explicit repair verdict on one source may exclude that source from the single second attempt. Keep excluded sources reserved. Require current approval for every included source. Missing, stale, uncertain or waiting decisions never qualify as a repair. Preserve manual group semantics and recheck membership in the original transaction.
+
+## Manual review and recovery
+
+A manual reassessment keeps the original head, base and project scope. A timeout or lost acknowledgement cannot cause a second dispatch. Review credentials and responses stay inside the review adapter.
+
+## Review adapters and receipts
+
+Resolve reviewer, task selection and second opinion from project settings inside [review](../../src/review/). The worker and dashboard request a role and consume its outcome. Keep provider credentials, API calls, identifiers, polling, wire formats, legacy field names and provider-specific presentation inside this module.
+
+A manual reassessment may override one attempt without altering saved settings. Pending or uncertain work retains the original adapter and evidence. A confirmed refusal may permit a bounded retry only after fresh checks. A changed head, base, task or scope invalidates the earlier authorization. A reviewer cannot grant CI or merge permission.

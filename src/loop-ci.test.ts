@@ -836,7 +836,7 @@ test("CI gate control modules stay free of memoization and speculative concurren
 
 test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", async (repo) => {
   const subject = { repo, head: sha, base, branch, pr: 17 };
-  const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  const yaml = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
   const run = {
     id: 87,
     head_sha: sha,

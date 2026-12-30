@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { hasIndividualTurn } from "./bookmark-group";
 import { mapWithConcurrency } from "./concurrency";
 import { githubRetryAt } from "./github";
 import { advisorFor, recentSync, titleKey } from "./loop-advisor";
@@ -24,19 +23,21 @@ import {
   type Plan,
   type SelectionTask,
 } from "./loop-automation";
-import { loopBudget } from "./loop-budget";
 import { LoopCycle } from "./loop-cycle";
-import { reviewSlots } from "./loop-effects";
-import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
+import { hasIndividualTurn } from "./project-batch";
 import {
   clearIndependentReviews,
   dispatched,
   recordTasks,
   rotateProjects,
 } from "./project-planner";
-import { activeBookmarkGroup, RepoTurns } from "./repo-turns";
+import { activeProjectBatch, RepoTurns } from "./repo-turns";
+import { isFinalReview, reviewActivity } from "./review";
+import { assessmentField, feedbackField, routineRetryField } from "./review/contract";
+import { loopBudget } from "./review/loop-budget";
+import { reviewSlots } from "./review/receipts";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
   recordStitchLimit,
@@ -60,7 +61,7 @@ type LoopPRStatus = {
   base?: string;
   batchStage?: string;
   waitingOnPC?: boolean;
-  codexReview?: string;
+  [feedbackField]?: string;
   stale?: boolean;
 };
 
@@ -139,14 +140,14 @@ export class Loops {
             o.state !== "PENDING" &&
             !tasks.some((t) => t.assessment === o.assessment),
         ) ||
-      !!activeBookmarkGroup(this.db, repo) ||
+      !!activeProjectBatch(this.db, repo) ||
       !!this.cycle?.owner(repo)
     );
   }
   private canStart(repo: string) {
     return (
       !this.occupied(repo) &&
-      !hasIndividualTurn(this.db, this.boards.get(repo)?.board.workspace) &&
+      !hasIndividualTurn(this.db, repo, this.boards.get(repo)?.board.workspace) &&
       !this.batches?.([repo]).some((batch) => {
         if (batch.repo !== repo) return false;
         if (batch.state !== "waiting" && batch.state !== "recovering")
@@ -389,6 +390,14 @@ export class Loops {
       this.cycle?.timeoutRepair(snapshot.board, batch, num, sha, base)
     );
   }
+  selected(repo: string, num: number, sha: string, base: string) {
+    const snapshot = this.boards.get(repo);
+    return (
+      !!snapshot &&
+      !!this.cycle?.admitted(snapshot.board, repo, num, sha, base) &&
+      this.allowsReview(repo, num, sha, base)
+    );
+  }
   allowsReview(repo: string, num: number, sha: string, base: string) {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
@@ -405,7 +414,7 @@ export class Loops {
   // For display on a freshly linked PR. A handoff may still proceed after
   // spending the last credit. Dispatch also checks the current base above.
   routineEnabled(repo: string) {
-    return !!this.cycle && usesReviewRoutine(repo, this.automation?.cycle?.env ?? {});
+    return !!this.cycle?.usesQueue(repo);
   }
   recheck(repo: string, num: number, sha: string) {
     const project = this.dashboardPRs(repo);
@@ -419,8 +428,8 @@ export class Loops {
     if (!this.routineEnabled(repo)) return "api" as const;
     const task = board.tasks.find((t) => t.pr === num);
     if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
-    const fallback = this.cycle.codexState(repo, num, sha);
-    if (fallback && fallback !== "codex-result") return fallback;
+    const fallback = this.cycle.reviewState(repo, num, sha);
+    if (fallback && !isFinalReview(fallback)) return fallback;
     if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
     const hold = task && this.cycle.held(repo, task.id, sha);
     if (hold?.progress && task?.state === "COMPLETED")
@@ -451,8 +460,8 @@ export class Loops {
           r,
           {
             enabled: true,
-            astra: this.decisions!.available(r),
-            ...(usesReviewRoutine(r, this.automation?.cycle?.env ?? {}) && { reviewRoutine: true }),
+            [assessmentField]: this.decisions!.available(r),
+            ...(this.routineEnabled(r) && { reviewRoutine: true }),
           },
         ]),
     );
@@ -530,7 +539,7 @@ export class Loops {
           ...(info?.base ? { base: info.base } : {}),
           ...(batch?.state ? { batchStage: batch.state } : {}),
           ...(batch && waitingOnPC(batch) ? { waitingOnPC: true } : {}),
-          ...(info?.codexReview ? { codexReview: info.codexReview } : {}),
+          ...(info?.[feedbackField] ? { [feedbackField]: info[feedbackField] } : {}),
           ...(!isFresh ? { stale: true } : {}),
         };
         return { readyForReview: true, prStatus };
@@ -544,13 +553,18 @@ export class Loops {
     };
   }
 
-  private githubFreshness(now: number) {
+  private githubStamps() {
     const stamps = new Map<string, number>();
     for (const row of this.metrics?.stamps() ?? []) {
       if (!this.repos.includes(row.repo)) continue;
       const parsed = Date.parse(row.stamp);
       stamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
     }
+    return stamps;
+  }
+
+  private githubFreshness(now: number) {
+    const stamps = this.githubStamps();
     const errors = new Map<string, string>();
     for (const status of this.metrics?.syncStatuses() ?? []) {
       if (!this.repos.includes(status.repo) || status.state !== "error") continue;
@@ -667,7 +681,7 @@ export class Loops {
       automation: this.modes(),
       credit: this.budget.usage(now),
       stitchRetryAt: this.retryAt(now),
-      claudeRetryAt: this.budget.routineRetryAt(undefined, now),
+      [routineRetryField]: this.budget.routineRetryAt(undefined, now),
     };
   }
 
@@ -838,12 +852,7 @@ export class Loops {
   viewVersion(now = Date.now()) {
     const credit = this.budget.usage(now);
     const { dataVersion, totalChanges } = this.dbVersion();
-    const githubStamps = new Map<string, number>();
-    for (const row of this.metrics?.stamps() ?? []) {
-      if (!this.repos.includes(row.repo)) continue;
-      const parsed = Date.parse(row.stamp);
-      githubStamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
-    }
+    const githubStamps = this.githubStamps();
     const repoState = this.repos
       .map((repo) => {
         const snap = this.boards.get(repo);
@@ -917,6 +926,14 @@ export class Loops {
   private runChange(form: URLSearchParams, withBoard: boolean) {
     const action = form.get("action");
     const expectedRevision = form.get("revision");
+    function findReadySolution(snap: ReturnType<Loops["snapshot"]>, key: string) {
+      for (const p of snap.projects) {
+        if (!p.ready) continue;
+        const item = p.solutions.find((s) => s.key === key);
+        if (item) return { p, item };
+      }
+      return {};
+    }
     let archivedState:
       | {
           inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">;
@@ -1018,10 +1035,7 @@ export class Loops {
       } else {
         const version = this.dbVersion();
         const snap = this.snapshot(false);
-        const p = snap.projects.find(
-          (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-        );
-        const item = p?.solutions.find((s) => s.key === key);
+        const { p, item } = findReadySolution(snap, key);
         const board = p ? this.boards.get(p.repo)?.board : undefined;
         if (
           expectedRevision !== String(snap.revision) ||
@@ -1059,10 +1073,7 @@ export class Loops {
           const selected: { repo: string; item: Solution }[] = [];
           let validation: "ok" | "stale" | "invalid" = "ok";
           for (const key of picks) {
-            const p = snap.projects.find(
-              (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-            );
-            const item = p?.solutions.find((s) => s.key === key);
+            const { p, item } = findReadySolution(snap, key);
             if (!p || p.readOnly || !item) {
               validation = "stale";
               break;
@@ -1520,7 +1531,7 @@ export class Loops {
       for (const { repo, tasks } of snap.projects) {
         // The integration size is not a project or task budget. In the shared
         // planner a held source PR cannot prevent an independent task.
-        if (this.turns.planner || !cycle.batches.includes(repo)) continue;
+        if (this.turns.planner || !cycle.writer?.(repo)) continue;
         const open = new Set(
           this.metrics
             .openPullRows(repo)
@@ -1648,7 +1659,7 @@ export class Loops {
           )
             continue;
           // Recheck all alternatives for a delayed decision. A rejected or
-          // superseded alternative changes the question Claude answered.
+          // superseded alternative changes the question the reviewer answered.
           const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
           if (
             !(await this.verifyParallel([
@@ -1886,16 +1897,11 @@ export class Loops {
           const title = completed.get(row.num);
           if (title === undefined) continue;
           const review = this.pendingReview(repo, row.num, row.sha);
-          if (review !== "running" && review !== "codex-running" && review !== "codex-queued")
-            continue;
+          const state = reviewActivity(review);
+          if (!state) continue;
           jobs.push({
             title: "#" + row.num + " · " + title,
-            state:
-              review === "running"
-                ? "CLAUDE_REVIEW"
-                : review === "codex-running"
-                  ? "CODEX_REVIEW"
-                  : "CODEX_QUEUED",
+            state,
             // Task completion predates the review. Don't report it as the review start.
             updated: 0,
             stale: stale || !github.fresh.has(repo),

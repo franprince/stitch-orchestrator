@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import { blobHash } from "./equivalence";
-import { decision, decisionSchema, type ReviewCall, reviewMode, reviewPR } from "./primary-review";
-import { claudeResult, reviewer } from "./review-cli";
+import {
+  decision,
+  decisionSchema,
+  type ReviewCall,
+  reviewMode,
+  reviewPR,
+} from "./review/primary-review";
+import { claudeResult, reviewer } from "./review/review-cli";
 import { fromGitHub, route, type Source } from "./review-patch";
 
 const base = "a".repeat(40);

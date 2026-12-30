@@ -537,7 +537,6 @@ dialog .processing-info {
   font-variant-numeric: tabular-nums;
 }
 #live-compact {
-  flex-wrap: wrap;
   gap: 4px 14px;
   margin-block: -6px;
 }
@@ -594,13 +593,50 @@ dialog .processing-info {
   background: #c4aaff;
   color: #170b2e;
 }
+/* Give polling a stable footprint, including before the first reading. */
+.board-head [data-log] {
+  position: relative;
+}
 #worker-operations {
-  padding: 12px var(--board-pad);
-  background: var(--inset);
+  position: absolute;
+  inset: -3px -12px auto auto;
+  min-width: 17px;
+  padding: 1px 4px;
+  border-radius: 9px;
+  background: var(--purple);
+  color: var(--canvas);
+  font-size: 10px;
+  font-weight: 650;
+}
+@media (min-width: 691px) {
+  .board-head {
+    flex-wrap: nowrap;
+  }
+  #overview-title,
+  .board-head-actions,
+  .board-head [data-log] {
+    flex-shrink: 0;
+  }
+}
+#live-status,
+#live-brief {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#live-compact a,
+#live-compact button {
+  flex-shrink: 0;
+}
+#global-limits .capacity-note {
+  min-height: 3em;
 }
 .live-primary {
+  height: 65px;
+  overflow: hidden;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   font-size: 13px;
   min-width: 0;
@@ -636,14 +672,30 @@ dialog .processing-info {
   grid-column: 1 / -1;
   padding-left: 23px;
 }
+.live-primary .live-line {
+  min-width: 0;
+}
+.live-primary strong {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-primary strong .icon {
+  margin-right: 7px;
+  vertical-align: -3px;
+}
 .live-primary .live-description {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
-.board-row[open] .live-description {
-  display: block;
+.board-row[open] .live-primary {
+  display: none;
+}
+.board-row[open] .project-head > .icon {
+  grid-column: -2;
 }
 .live-line .live-time {
   grid-area: 1 / 2;
@@ -657,11 +709,12 @@ dialog .processing-info {
   border-radius: 6px;
   padding: 3px 7px;
 }
-.board-row[open] .live-extra {
-  display: none;
+.live-more {
+  height: 9rem;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
-.live-more .live-line,
-#worker-operations .live-line + .live-line {
+.live-more .live-line {
   padding-block: 12px;
   border-bottom: 1px solid var(--border);
 }
@@ -721,16 +774,24 @@ dialog .processing-info {
     grid-template-columns: minmax(0, 1fr);
     gap: 3px;
   }
+  .live-primary {
+    height: 84px;
+  }
   .live-line .live-time {
     grid-area: auto;
     padding-left: 23px;
   }
 }
 @media (max-width: 690px) {
+  #live-compact {
+    flex-wrap: wrap;
+  }
   #live-status,
   #live-brief {
     order: 1;
     flex-basis: 100%;
+    height: 36px;
+    white-space: normal;
   }
   #live-compact a,
   #live-compact button,
@@ -739,7 +800,6 @@ dialog .processing-info {
     min-width: 44px;
   }
   .live-primary {
-    align-items: start;
     gap: 6px;
   }
   .live-line strong {
@@ -754,11 +814,5 @@ dialog .processing-info {
   }
   .live-event span:last-child {
     grid-column: 1 / -1;
-  }
-}
-@media (max-width: 360px) {
-  #live-status {
-    order: 0;
-    flex-basis: auto;
   }
 }

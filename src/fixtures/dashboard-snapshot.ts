@@ -5,6 +5,9 @@ import {
   queryBatches,
   queryPRs,
 } from "../dashboard-query";
+import { standardIntegration } from "../review/contract";
+import { options } from "../review/providers";
+import type { Worker } from "../worker";
 
 const repo = "nihongo-renshuu";
 
@@ -53,7 +56,7 @@ export function sampleSnapshot(overrides: Record<string, any> = {}) {
       started: now - 3600000,
       pr: 201,
       verdict: "ok",
-      review: { model: "sonnet", reasons: [], lines: 40, files: 2 },
+      review: { model: standardIntegration, reasons: [], lines: 40, files: 2 },
       items: [
         {
           pr: 101,
@@ -82,6 +85,7 @@ export function sampleSnapshot(overrides: Record<string, any> = {}) {
   );
   return {
     _allRows: baseRows,
+    reviewProviders: options,
     _allBatches: baseBatches,
     rowsTotal: initialPRs.total,
     unmergedTotal: initialPRs.unmergedTotal,
@@ -126,4 +130,40 @@ export function sampleSnapshot(overrides: Record<string, any> = {}) {
     rows: initialPRs.items,
     batches: initialBatches.items,
   };
+}
+
+export function seedBatchOutcomes(worker: Worker) {
+  const batch = {
+    id: "current",
+    repo,
+    started: 1,
+    attempt: 1,
+    base_sha: "base",
+    state: "checking",
+    items: [{ pr: 41, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
+  };
+  worker.save(batch, "checking");
+  for (let i = 0; i < 8; i++)
+    worker.save(
+      {
+        ...batch,
+        id: "past-" + i,
+        started: 2 + i,
+        items: [{ ...batch.items[0], pr: 100 + i }],
+      },
+      "done",
+    );
+  const save = (id: string, pr: number, state: string) =>
+    worker.save(
+      {
+        ...batch,
+        id,
+        started: 15 + pr,
+        items: [{ ...batch.items[0], pr }],
+      },
+      state,
+    );
+  save("failure", 200, "hold");
+  save("queued", 201, "recovering");
+  return batch;
 }

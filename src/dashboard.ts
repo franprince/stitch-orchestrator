@@ -1,7 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { apiQuotas } from "./api-quotas";
 import { passiveReservation, reservations, resultTimedOut } from "./auto-recovery";
-import { BlockResolutions } from "./block-resolution";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { ciDashboard } from "./ci-log";
 import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
@@ -28,32 +26,50 @@ import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
-import { firstPendingOffer, routineActivity } from "./loop-effects";
 import { loopBatches } from "./loop-map";
 import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
 import { orchestratorJobs } from "./orchestrator-ci";
-import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor } from "./processing";
 import { occupiedSlots, projectUsage } from "./project-planner";
+import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
 import { directPCProjects, parseNonNegativeInt } from "./quota";
 import { formatKnownBatchReason, type OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
-import { oid } from "./review-patch";
-import { preliminaryWith } from "./review-report";
+import { apiQuotas } from "./review/api-quotas";
+import { BlockResolutions } from "./review/block-resolution";
+import {
+  assessmentField,
+  feedbackField,
+  feedbackRoute,
+  feedbackRunning,
+  limitField,
+  reviewMessages,
+  scopeBackoff,
+  scopeError,
+  scopeManual,
+  scopeModel,
+  scopeReason,
+  scopeUnavailable,
+} from "./review/contract";
+import { loopCandidate, OrchestratorReviews } from "./review/orchestrator-reviews";
+import { defaults, options } from "./review/providers";
+import { firstPendingOffer, routineActivity } from "./review/receipts";
+import { preliminaryWith } from "./review/review-report";
 import {
   indexHistory,
   type ReviewRequestMap,
   reviewRequestKey,
   reviewTarget,
-} from "./review-requests";
+} from "./review/review-requests";
+import { oid } from "./review-patch";
 import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "./worker";
 
 const origin = DASHBOARD_ORIGIN;
@@ -358,7 +374,7 @@ export class Dashboard {
   }
   metrics: Metrics;
   private resolutions: BlockResolutions;
-  readonly codex: OrchestratorReviews;
+  readonly protectedReviews: OrchestratorReviews;
   readonly conflicts: ConflictFixes;
   private dataVersionStmt;
   private totalChangesStmt;
@@ -382,7 +398,7 @@ export class Dashboard {
   ) {
     this.metrics = new Metrics(worker.q.db);
     this.resolutions = new BlockResolutions(worker, this.metrics);
-    this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
+    this.protectedReviews = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);
     if (options.bindWorker !== false) {
       worker.loopTargets = createLoopTargets(this.loopTargetsDeps());
@@ -394,6 +410,14 @@ export class Dashboard {
     this.totalChangesStmt = worker.q.db.query<{ changes: number }, []>(
       "SELECT total_changes() AS changes",
     );
+  }
+  // All verified imports participate. GitHub write tools still require their
+  // own grants (conflict edits, release retries and manual sessions).
+  get participants() {
+    return this.loopApps?.unified ? [...this.loopApps.projects.keys()] : this.batchRepos;
+  }
+  private canConfigure(repo: string) {
+    return this.loopApps?.unified ? this.loopApps.writable(repo) : this.worker.routineReady(repo);
   }
   loopTargetsDeps(): LoopTargetsDeps {
     return {
@@ -418,7 +442,7 @@ export class Dashboard {
       : undefined;
     // A project can wait for CI, pause, or restart longer than the five-minute
     // planning cache. Re-hydrate missing planning entries for all open develop
-    // PRs from persisted Astra scope verdicts in a single batch query.
+    // PRs from persisted scope verdicts in a single batch query.
     if (planning) {
       const missing = rows.filter(
         (row) =>
@@ -437,27 +461,27 @@ export class Dashboard {
             planning.set(key, {
               status: "excluded",
               source: "worker",
-              reasons: ["astra-manual"],
-              ...(decision.reason ? { astraReason: decision.reason } : {}),
-              ...(decision.model ? { astraModel: decision.model } : {}),
+              reasons: [scopeManual],
+              ...(decision.reason ? { [scopeReason]: decision.reason } : {}),
+              ...(decision.model ? { [scopeModel]: decision.model } : {}),
             });
           } else if (decision.verdict === "error") {
             planning.set(key, {
               status: "excluded",
               source: "worker",
-              reasons: ["astra-error"],
+              reasons: [scopeError],
             });
           } else if (decision.verdict === "backoff") {
             planning.set(key, {
               status: "waiting",
               source: "worker",
-              reason: "astra-backoff",
+              reason: scopeBackoff,
             });
           } else if (decision.verdict === "unconfirmed" || decision.verdict === "uncertain") {
             planning.set(key, {
               status: "waiting",
               source: "worker",
-              reason: "astra-unavailable",
+              reason: scopeUnavailable,
             });
           } else if (decision.verdict === "allow") {
             const templateOnly = row.scope?.status === "sensitive" && !!row.scope.templateOnly;
@@ -485,14 +509,14 @@ export class Dashboard {
         row.repo !== ownRepo &&
         batchRepoSet.has(row.repo),
     );
-    const hasOpenCodexRow = classified.some(
-      (row) => isActiveDevelopRow(row) && row.repo === ownRepo && !row.codexReview,
+    const hasOpenFeedback = classified.some(
+      (row) => isActiveDevelopRow(row) && row.repo === ownRepo && !row[feedbackField],
     );
     const historyIndex = hasOpenBatchRow ? indexHistory(history) : undefined;
     const requestMap = hasOpenBatchRow ? this.worker.requests.allByKey() : undefined;
     if (requestMap) onRequestMap?.(requestMap);
-    const codexReceipts = hasOpenCodexRow ? this.codex.allReceipts() : undefined;
-    const codexPaused = paused || isStopped(ownRepo);
+    const feedbackReceipts = hasOpenFeedback ? this.protectedReviews.allReceipts() : undefined;
+    const feedbackPaused = paused || isStopped(ownRepo);
     const resolutionContext = hasOpenBatchRow
       ? {
           historyIndex,
@@ -501,11 +525,11 @@ export class Dashboard {
           isStopped,
         }
       : undefined;
-    const codexContext = hasOpenCodexRow
-      ? { receipts: codexReceipts, paused: codexPaused }
+    const feedbackContext = hasOpenFeedback
+      ? { receipts: feedbackReceipts, paused: feedbackPaused }
       : undefined;
     const action = (row: (typeof classified)[number]) => {
-      if (row.repo === ownRepo) return this.codex.action(row, codexContext);
+      if (row.repo === ownRepo) return this.protectedReviews.action(row, feedbackContext);
       if (!batchRepoSet.has(row.repo)) return;
       if (row.scope?.status === "sensitive" || row.scope?.status === "waiting") return;
       const target = reviewTarget(history, row, historyIndex);
@@ -537,7 +561,7 @@ export class Dashboard {
           (row.repo === ownRepo && pendingReview === "stitch") ||
           (row.repo !== ownRepo && !batchRepoSet.has(row.repo) && active));
       const commitBlock =
-        row.repo === ownRepo && loopPR && !project?.wait && !codexPaused
+        row.repo === ownRepo && loopPR && !project?.wait && !feedbackPaused
           ? this.loopBlocks.get(row.num + ":" + row.sha)
           : undefined;
       const loopManual = Boolean(commitBlock?.manual);
@@ -546,7 +570,7 @@ export class Dashboard {
         active &&
         row.repo === ownRepo &&
         !row.conflict &&
-        (row.codexReview === "CLEAN" || row.codexReview === "APPROVED") &&
+        (row[feedbackField] === "CLEAN" || row[feedbackField] === "APPROVED") &&
         row.reviewDecision !== "REVIEW_REQUIRED" &&
         row.reviewDecision !== "CHANGES_REQUESTED" &&
         !paused &&
@@ -562,9 +586,9 @@ export class Dashboard {
         resolution?.status === "manual" &&
         resolution.reassess === "manual" &&
         !resolution.error &&
-        !historyIndex?.byId.get(resolution.batch)?.astra &&
+        !historyIndex?.byId.get(resolution.batch)?.[assessmentField] &&
         !requestMap?.has(reviewRequestKey(row));
-      const loopReassess = needsOpinion && !project?.wait && !resolution.astra;
+      const loopReassess = needsOpinion && !project?.wait && !resolution[assessmentField];
       const loopBlock = loopPR
         ? (project?.wait ??
           (paused || isStopped(row.repo)
@@ -579,7 +603,7 @@ export class Dashboard {
                 ? "Esperando verificación del cambio."
                 : undefined))))
         : needsOpinion
-          ? (project?.wait ?? resolution.astra)
+          ? (project?.wait ?? resolution[assessmentField])
           : undefined;
       // Both confirmed and inconclusive votes can block a plain retry.
       // Resolve a conflict first, unless a recovery is already pending.
@@ -697,7 +721,7 @@ export class Dashboard {
     const { repo, num, sha } = target;
     const row = this.metrics.pullRows(repo, num)[0];
     if (!row || row.sha !== sha || row.state !== "OPEN") return "stale";
-    if (!this.worker.retryAstraScope(repo, num, sha)) return "stale";
+    if (!this.worker.retryScope(repo, num, sha)) return "stale";
     if (repo === ownRepo && this.loopBlocks.delete(num + ":" + sha)) this.loopRevision++;
     return "retried";
   }
@@ -726,12 +750,12 @@ export class Dashboard {
       );
       if (action === "merge") {
         if (!row?.canMerge) return { result: "stale" };
-        const response = await this.codex.merge(row.num, sha, authorized);
+        const response = await this.protectedReviews.merge(row.num, sha, authorized);
         if (response.result === "merged") this.metrics.markMerged(row);
         return response;
       }
       if (row?.reviewAction?.status !== "ready") return { result: "stale" };
-      return await this.codex.send(row.num, sha, authorized);
+      return await this.protectedReviews.send(row.num, sha, authorized);
     } finally {
       done();
     }
@@ -742,13 +766,13 @@ export class Dashboard {
   >();
   private loopRevision = 0;
   reviewOwner() {
-    const receipts = this.codex.allReceipts();
+    const receipts = this.protectedReviews.allReceipts();
     return this.metrics.rowsForRepos([ownRepo]).find((row) => {
       if (row.state !== "OPEN") return false;
       const receipt = receipts.exact.get(row.num + ":" + row.sha);
       return (
-        row.codexReview === "RUNNING" ||
-        (!row.codexReview &&
+        row[feedbackField] === "RUNNING" ||
+        (!row[feedbackField] &&
           receipt &&
           this.worker.controls.elapsed(ownRepo, receipt.requested) < 3600000)
       );
@@ -803,7 +827,7 @@ export class Dashboard {
             latest?.sha === row.sha &&
             loopCandidate(latest) &&
             latest.reviewDecision === row.reviewDecision &&
-            latest.codexReview === row.codexReview
+            latest[feedbackField] === row[feedbackField]
           );
         };
 
@@ -813,7 +837,8 @@ export class Dashboard {
         try {
           const result = await this.worker.activity.run(
             ownRepo + " #" + row.num + " · Revisar PR de Loop",
-            () => this.codex.advance(row, current, this.worker.loopScope.bind(this.worker)),
+            () =>
+              this.protectedReviews.advance(row, current, this.worker.loopScope.bind(this.worker)),
           );
           console.log("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), result);
           if (result === "merged") {
@@ -877,8 +902,7 @@ export class Dashboard {
             });
           if (result === "error")
             blocks.set(key, {
-              reason:
-                "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+              reason: reviewMessages.assessmentFailed,
               manual: false,
               failed: true,
               retryAt: now + 5 * 60_000,
@@ -905,11 +929,11 @@ export class Dashboard {
     const { worker, loops } = this;
     const action = form.get("action");
     if (action === "project" || action === "reviewers") {
-      const ready = (repo: string) => worker.routineReady(repo);
+      const ready = (repo: string) => this.canConfigure(repo);
       const result =
         action === "reviewers"
           ? worker.controls.changeReviewers(form, (loops?.repos ?? []).filter(ready))
-          : worker.controls.changeProject(form, this.scopes, this.batchRepos, ready);
+          : worker.controls.changeProject(form, this.scopes, this.participants, ready);
       if (result === action) {
         this.wake();
         loops?.wake();
@@ -933,7 +957,7 @@ export class Dashboard {
           if (!settings || !validLoopLimit(raw)) return "invalid";
           if (form.get("loopRevision") !== String(settings.revision)) return "stale";
         }
-        const result = worker.controls.change(form, this.batchRepos, this.scopes);
+        const result = worker.controls.change(form, this.participants, this.scopes);
         if (result === "invalid" || result === "stale") return result;
         if (
           loops &&
@@ -1031,7 +1055,7 @@ export class Dashboard {
     const controlState = this.worker.controls.read();
     const usage = this.worker.turns.planner ? projectUsage(this.worker.q.db) : undefined;
     const quota = {
-      ...this.worker.budget(this.batchRepos, controlState),
+      ...this.worker.budget(this.participants, controlState),
       ...(usage && {
         activeRepos: usage.active.map((p) => p.repo),
         usedTurns: occupiedSlots(usage) - usage.reserved.length,
@@ -1053,7 +1077,7 @@ export class Dashboard {
     };
     const { processing, turns } = processingFor({
       history,
-      batchRepos: this.batchRepos,
+      batchRepos: this.participants,
       credit: this.loops?.budget.usage(),
       policies: controlState.projects,
       quota,
@@ -1089,7 +1113,7 @@ export class Dashboard {
       };
       if (
         classified.processing?.status === "active" &&
-        (pendingReview === "running" || pendingReview === "codex-running")
+        (pendingReview === "running" || pendingReview === feedbackRunning)
       )
         reviewing.push(classified);
       return classified;
@@ -1146,7 +1170,7 @@ export class Dashboard {
           turn.reason =
             work.stage +
             (work.pr ? " · #" + work.pr : "") +
-            (work.reviewPR ? " · Codex revisa #" + work.reviewPR : "") +
+            (work.reviewPR ? reviewMessages.feedbackActivity + work.reviewPR : "") +
             (work.stale ? " · Última lectura sin actualizar" : "");
           if (
             !history.some(
@@ -1169,7 +1193,7 @@ export class Dashboard {
       rows.sort((a, b) => b.updated.localeCompare(a.updated));
     }
     // Attach display-only links after the worker's turn and processing calculations.
-    const loop = loopBatches(this.worker.q.db, rows, this.batchRepos);
+    const loop = this.loops || this.loopApps ? loopBatches(this.worker.q.db, rows) : [];
     if (loop.length) {
       batches.push(...loop);
       batches.sort((a, b) => b.started - a.started);
@@ -1242,6 +1266,14 @@ export class Dashboard {
       stopped,
       { byPR, latest },
     );
+    // The snapshot already carries the planner rows and their actions in projectMap.
+    const { items, total, failedCount, waitingCount } = queryBatches(
+      batches,
+      rows,
+      new URLSearchParams("latest=1&map=overview"),
+      stopped,
+      { byPR, latest, projectMap, work },
+    );
     const initialPRs = queryPRs(
       rows,
       batches,
@@ -1250,7 +1282,7 @@ export class Dashboard {
       undefined,
       { byPR, byBatch },
     );
-    const ready = new Set(prRepos.filter((repo) => this.worker.routineReady(repo)));
+    const ready = new Set(prRepos.filter((repo) => this.canConfigure(repo)));
     const activity = ready.size ? routineActivity(this.worker.q.db) : undefined;
     const direct = directPCProjects(this.loopApps?.unified ? this.worker.q.db : undefined);
     const projectSettings = prRepos.map((repo) => ({
@@ -1268,10 +1300,10 @@ export class Dashboard {
             : [],
       routine: ready.has(repo)
         ? {
-            reviewer: policies?.[repo]?.reviewer ?? "claude",
-            selection: policies?.[repo]?.selection ?? "claude",
-            opinion: policies?.[repo]?.opinion ?? "claude",
-            limit: policies?.[repo]?.claudeLimit,
+            reviewer: policies?.[repo]?.reviewer ?? defaults.reviewer,
+            selection: policies?.[repo]?.selection ?? defaults.selection,
+            opinion: policies?.[repo]?.opinion ?? defaults.opinion,
+            limit: policies?.[repo]?.[limitField],
             usage: activity?.get(repo),
           }
         : undefined,
@@ -1301,6 +1333,7 @@ export class Dashboard {
     return {
       prRepos,
       projectSettings,
+      reviewProviders: ready.size ? options : undefined,
       rows: initialPRs.items,
       rowsTotal: initialPRs.total,
       unmergedTotal: initialPRs.unmergedTotal,
@@ -1317,12 +1350,13 @@ export class Dashboard {
         projectMap,
         work,
       }),
+      batchResults: { items, total, failedCount, waitingCount },
       unblockTargets: currentBatches.unblockTargets,
       unblockCount: currentBatches.unblockCount,
       summary: computeSummary(prRepos, rows, batches, latest),
       processingCounts: computeProcessingCounts(prRepos, rows, batches),
       charts: computeCharts(prRepos, rows),
-      batchRepos: this.batchRepos,
+      batchRepos: this.participants,
       selectors,
       quota,
       stopped,
@@ -1376,6 +1410,7 @@ export class Dashboard {
       ),
       githubOwner: GITHUB_OWNER,
       repoSlugs: REPO_SLUGS,
+      releaseRunner: this.scopes.includes(releaseRunner) ? releaseRunner : undefined,
       deployments: state.deployments,
       postMerge: Object.keys(state.postMerge).length ? state.postMerge : undefined,
       dependabot: state.dependabot,
@@ -1449,7 +1484,7 @@ export class Dashboard {
           if (!passiveReservation(b, pr)) return [];
           const reason =
             b.state === "observing"
-              ? "En observación tras la evaluación de Astra."
+              ? reviewMessages.observation
               : b.recovery?.some((r) => r.pr === pr && r.timeoutRepair)
                 ? "Loop debe corregir el PR antes de reintentar la revisión."
                 : "Se espera una revisión o un cambio en este PR.";
@@ -1534,7 +1569,10 @@ export class Dashboard {
       if (!this.loopApps || !this.loops) return respond("", 503);
       if (this.worker.controls.stopped("*")) return respond("", 409);
       try {
-        return json({ apps: await this.loopApps.list() });
+        const version = this.loopApps.selectionVersion();
+        const apps = await this.loopApps.list();
+        if (version !== this.loopApps.selectionVersion()) return respond("", 412);
+        return json({ apps, version });
       } catch {
         return respond("", 502);
       }
@@ -1665,6 +1703,28 @@ export class Dashboard {
     if (path === "/dashboard/loops/apps") {
       if (!this.loopApps || !this.loops) return respond("", 503);
       const action = form.get("action");
+      if (action === "select") {
+        const apps = this.loopApps;
+        const picks = form.getAll("pick"),
+          remove = form.getAll("repo");
+        const version = form.get("version") ?? "";
+        if (form.get("confirm") !== "select:" + picks.length + ":" + remove.length)
+          return respond("", 400);
+        try {
+          const result = await this.worker.activity.run("Actualizar repositorios de Loops", () =>
+            apps.selectRepositories({ picks, remove, version }, authorized),
+          );
+          return actionResponse(session, headers, result, {
+            rotate: true,
+            onSuccess: () => {
+              for (const repo of remove) this.loops!.forgetRepo(repo);
+              this.loops!.syncProjects(true);
+            },
+          });
+        } catch {
+          return respond("", 502);
+        }
+      }
       if (action === "remove") {
         const repos = form.getAll("repo");
         if (form.get("confirm") !== "remove:" + repos.length) return respond("", 400);
@@ -1749,11 +1809,11 @@ export class Dashboard {
         body: () => response,
       });
     }
-    if (path === "/dashboard/codex-review" || path === "/dashboard/orchestrator-merge") {
+    if (path === feedbackRoute || path === "/dashboard/orchestrator-merge") {
       const response = await this.worker.activity.run(
         path === "/dashboard/orchestrator-merge"
           ? "Integrar PR del orquestador"
-          : "Solicitar revisión de Codex",
+          : reviewMessages.requestFeedback,
         () =>
           this.orchestratorAction(
             path === "/dashboard/orchestrator-merge" ? "merge" : "review",

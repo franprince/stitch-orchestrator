@@ -151,3 +151,19 @@ Use shared claim validity and current task evidence in the review, dashboard and
 ## Consistent project imports
 
 Use the existing registry as the authority for verified membership, integration and runner capabilities. Share workspace verification between migration, refresh and selection. Recheck live CI and project identity at dispatch. Preserve group ownership on refresh and exclude read-only projects from writes. Test offline with SQLite and simulated Stitch and GitHub responses. Exercise the dashboard, worker and PC queue through their public interfaces, then run the repository checks. Deployment stays separate.
+
+## Shared project and review workflow
+
+Resolve review, selection and opinion through the review module. Keep provider credentials, transports and receipts there. Build dashboard options from its public catalog. Verify the binding before each admitted publication.
+
+## Review module boundary
+
+Keep provider identifiers, wire formats, commands and user-facing labels in the review module. Package its dashboard assets separately. Share the operator project catalog with the PC.
+
+## Repository picker
+
+[LoopApps](../../src/loop-apps.ts) owns discovery, validation and publication of the project map. The authenticated GET on `/dashboard/loops/apps` returns candidates and an opaque `version` derived from repository, binding, status and removal time. Planner turns and job progress do not invalidate a draft. The browser keeps a draft independent of its search filter.
+
+POST `action=select` sends the version, opaque `pick` values for additions, `repo` keys for removals and confirmation counts. Validate remotely before taking a SQLite write lock. Recheck authorization and membership inside one immediate transaction. Publish once after commit and clear removed projects from the Loop view. Keep the earlier single-action endpoints for clients opened before the upgrade.
+
+Exercise a mixed edit through the dashboard, expired authorization during validation, stale and duplicate rows, a filtered removal and restart. Use local fixtures for selection tests. Confirm production membership with read-only queries after deployment.

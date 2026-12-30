@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Queue } from "./queue";
 import { verifyTest } from "./recovery";
-import { blockedReview, reviewVerdict } from "./review-report";
+import { blockedReview, reviewVerdict } from "./review/review-report";
 import { type Batch, resultError } from "./worker";
 
 const repo = "nihongo-renshuu";

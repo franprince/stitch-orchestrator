@@ -4,6 +4,7 @@ import { Dashboard } from "../src/dashboard";
 import { GitHubLogin } from "../src/oauth";
 import { fullName, Queue } from "../src/queue";
 import { Releases } from "../src/releases";
+import { integrationPrefix } from "../src/review/contract";
 import { type Batch, Worker } from "../src/worker";
 
 const repo = "nihongo-renshuu";
@@ -37,7 +38,7 @@ const worker = new Worker(new Queue("/tmp/queue.sqlite"), () => async (path, met
     base: { ref: "develop" },
     head: {
       sha: source ? "original" : "result",
-      ref: source ? "stitch/example" : "claude/stitch-smoke",
+      ref: source ? "stitch/example" : integrationPrefix + "smoke",
       repo: { full_name: fullName(repo) },
     },
   };

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { coordinateWork } from "./coordinate-work";
 import { Dependencies } from "./dependabot";
+import { registeredProject } from "./fixtures/project";
 import { Loops } from "./loops";
 import { pcWait } from "./pc-ci";
 import { Queue } from "./queue";
@@ -74,11 +75,13 @@ test("a multi-PR batch can resume through PC CI after restart and releases its t
   expect(next.loops.turns.claim(repo, "loop")).toBeDefined();
 });
 
-test("Bookmark Save integration keeps its turn even when its PC request expires", () => {
+test("an imported integration keeps its turn even when its PC request expires", () => {
   const queue = new Queue();
   const { worker, loops } = setup(queue);
-  queue.db.run("CREATE TABLE bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)");
-  queue.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+  registeredProject(queue.db, repo);
+
+  queue.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    repo,
     "w",
     JSON.stringify({ active: { pr: 178, members: [{ pr: 136 }, { pr: 147 }] } }),
   ]);

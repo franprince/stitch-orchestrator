@@ -221,3 +221,21 @@ Use one five-minute validity window for unclaimed PC reviews in dispatch and pre
 A saved import and a new selection with the same capabilities must follow the same integration path. Discover private managed CI from the reviewed workflow on develop. Only a verified direct route may expose a PC preference. Keep explicit native batch permissions, protected checks and publication permissions separate.
 
 A missing, ambiguous or changed workspace must remain removable without authorizing work. Removing a paused project must allow explicit reimport with its pause intact. Reject stale selections atomically. No legacy list may restore a removed import.
+
+## Shared project and review workflow
+
+Each verified repository and workspace appears once in the project map. All imports expose the same review settings. A local reviewer must work without credentials for a remote routine. Changing providers leaves a submitted request with its original provider and the same evidence requirements.
+
+## Review module boundary
+
+The dashboard, worker, CI and local agents consume one review contract. Project identity does not determine the reviewer. Provider changes preserve the receipts for work in flight.
+
+## Repository picker
+
+In **Loops → Elegir repositorios**, list GitHub repositories linked to single-repository Stitch workspaces for the configured owner. GitHub visibility alone does not enroll a repository. Keep current members checked, including missing or conflicting bindings that an operator may need to remove.
+
+1. Search by display name or repository key. Bulk actions change only visible, selectable entries and preserve edits outside the filter. Show unavailable candidates and explain ambiguous, paused, unverified and read-only states.
+2. Submit between one and 50 changes. Require explicit confirmation listing every removal, even when a filter hides it. Recalculate confirmation after any edit. Never interpret an omitted row as a removal.
+3. Revalidate the dashboard session, CSRF token, global pause and membership version. Resolve additions against the current catalog, owner, unique binding and branch. Reject the entire edit if one change is invalid or stale. A missing or non-develop base can yield read-only access only.
+4. Commit additions and removals together. Refresh the dashboard, planner and PC eligibility from the committed registry. Retain history, budgets, receipts and pauses. Preserve an empty selection across restarts. An edit never changes a remote workspace.
+5. A stale response must offer **Volver a consultar**. An uncertain response cannot trigger a blind resubmission. Reopen the catalog before retrying.

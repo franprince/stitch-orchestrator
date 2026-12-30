@@ -3,7 +3,7 @@ import type { FailedJob } from "./dependency-ci";
 import type { Dependency } from "./dependency-review";
 import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
-import { fingerprint } from "./loop-effects";
+import { fingerprint } from "./review/receipts";
 import { oid } from "./review-patch";
 
 export type DependencyFile = { filename: string; patch: string; sha?: string };
