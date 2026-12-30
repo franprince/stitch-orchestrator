@@ -1,10 +1,9 @@
 import {
-  checks,
+  ciRequirements,
   matchesRunPR,
   prRunsPath,
   runJobsPath,
   unrelatedWorkflow,
-  workflows,
 } from "./ci-config";
 import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI, installationFailure } from "./dependency-ci";
@@ -36,8 +35,10 @@ export async function loopCI(
   branch: string,
   fallback?: ReturnType<typeof loopFallback> & { onPCWait?: () => void; onPending?: () => void },
   requireReplacement = false,
+  env?: Record<string, string | undefined>,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "blocked";
+  const policy = ciRequirements(repo, env);
   const [catalog, runs, checksForHead, statuses] = await Promise.all([
     api("actions/workflows?per_page=100"),
     api(prRunsPath(head)),
@@ -113,7 +114,13 @@ export async function loopCI(
       fallback.onPending?.();
       return "blocked";
     }
-    const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
+    const gate = await dependencyCI(
+      api,
+      { repo, pr: num, head, base, branch },
+      fallback.previous,
+      [],
+      policy,
+    );
     if (
       gate.state === "failed" &&
       gate.thermal &&
@@ -160,7 +167,7 @@ export async function loopCI(
   // REST scopes. Never contradict available evidence or infer a pass.
   if (checksForHead === denied || statuses === denied) {
     if (
-      workflows[repo] ||
+      policy ||
       catalog.total_count ||
       runs.total_count ||
       (checksForHead !== denied &&
@@ -179,14 +186,16 @@ export async function loopCI(
     statuses.length >= 100
   )
     return "blocked";
-  const legacy = new Set<string>();
+  // GitHub lists the newest result first for each context. Check all
+  // current contexts for activity before rejecting a different failure.
+  const legacy = new Map<string, string>();
   for (const status of statuses) {
     if (!status?.context) return "blocked";
-    if (legacy.has(status.context)) continue;
-    legacy.add(status.context);
-    if (status.state === "pending") fallback?.onPending?.();
-    if (status.state !== "success") return "blocked";
+    if (!legacy.has(status.context)) legacy.set(status.context, status.state);
   }
+  const states = [...legacy.values()];
+  if (states.includes("pending")) fallback?.onPending?.();
+  if (states.some((state) => state !== "success")) return "blocked";
   let failedCheck = false;
   for (const check of checksForHead.check_runs) {
     if (check?.head_sha !== head || check.status !== "completed") return "blocked";
@@ -194,10 +203,7 @@ export async function loopCI(
     else if (check.conclusion !== "success") return "blocked";
   }
   if (!runs.total_count) {
-    return !catalog.total_count &&
-      !checksForHead.total_count &&
-      !statuses.length &&
-      !workflows[repo]
+    return !catalog.total_count && !checksForHead.total_count && !statuses.length && !policy
       ? "absent"
       : "blocked";
   }
@@ -221,7 +227,7 @@ export async function loopCI(
     if (typeof flow?.path !== "string") return "blocked";
     if (!latest.has(flow.path)) missingFlows.push(flow.path);
   }
-  const expected = workflows[repo] && ".github/workflows/" + workflows[repo];
+  const expected = policy && ".github/workflows/" + policy.workflow;
   if (expected && !latest.has(expected)) return "blocked";
   const latestRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
   const jobRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
@@ -278,7 +284,7 @@ export async function loopCI(
       names.add(job.name);
     }
     if (run.conclusion !== "success") return "blocked";
-    if (run.path === expected && checks[repo]?.some((name) => !names.has(name))) return "blocked";
+    if (run.path === expected && policy?.jobs?.some((name) => !names.has(name))) return "blocked";
   }
   return failedCheck ? "blocked" : "passed";
 }

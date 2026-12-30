@@ -887,6 +887,7 @@ export class LoopReview {
         },
       },
       billing || (revisit && !!resume),
+      this.config.env,
     ).catch(() => {
       activeCI = true;
       return "blocked";

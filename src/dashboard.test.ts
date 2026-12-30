@@ -7997,7 +7997,16 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
     commits: { totalCount: 1 },
   };
   const pullRequests = {
-    nodes: [pr, { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" }],
+    nodes: [
+      pr,
+      {
+        ...pr,
+        number: 25,
+        state: "MERGED",
+        mergedAt: "2026-12-17T18:00:00Z",
+        updatedAt: "2026-12-17T18:00:00Z",
+      },
+    ],
     pageInfo: { hasNextPage: false },
   };
   const request = async () => Response.json({ data: { repository: { pullRequests } } });

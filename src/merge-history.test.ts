@@ -219,3 +219,31 @@ test("a malformed or interrupted history page never advances the cursor", async 
   );
   expect(history.list(["repo"])).toMatchObject({ total: 1, pending: [] });
 });
+
+test("initial sync rejects incomplete merge evidence and retries from the beginning", async () => {
+  for (const problem of ["missing", "repeated", "timestamp"]) {
+    const metrics = new Metrics(new Database(":memory:"));
+    const request = (async () =>
+      problem === "timestamp"
+        ? page([{ ...merged(1), mergedAt: null }])
+        : Response.json({
+            data: {
+              repository: {
+                pullRequests: {
+                  nodes: [merged(1)],
+                  pageInfo: {
+                    hasNextPage: true,
+                    endCursor: problem === "missing" ? null : "stuck",
+                  },
+                },
+              },
+            },
+          })) as unknown as typeof fetch;
+    await expect(metrics.sync("repo", request)).rejects.toThrow(/cursor|Incomplete/);
+    expect(metrics.merges.list(["repo"])).toMatchObject({ total: 0, pending: ["repo"] });
+    expect(metrics.syncStatuses()[0].state).toBe("error");
+    await metrics.sync("repo", (async () =>
+      page([merged(1), merged(2)])) as unknown as typeof fetch);
+    expect(metrics.merges.list(["repo"])).toMatchObject({ total: 2, pending: [] });
+  }
+});

@@ -888,6 +888,12 @@ export class Dashboard {
               manual: false,
               retryAt: now + 5 * 60_000,
             });
+          if (result === "review_pending")
+            blocks.set(key, {
+              reason: "Esperando la revisión requerida en GitHub.",
+              manual: false,
+              retryAt: now + 60_000,
+            });
           if (result === "checking")
             blocks.set(key, {
               reason: "Se volverán a verificar la base y los dos controles de CI en GitHub.",

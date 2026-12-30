@@ -6,6 +6,7 @@ import { confirmChecks, pendingChecks } from "./loop-checks";
 import { managedWorkflow } from "./managed-ci";
 import { declineThermal, requests } from "./pc-queue";
 import { type Approved, compatible, ProjectBatch } from "./project-batch";
+import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { publishSelection } from "./project-publication";
 import { fullName, Queue } from "./queue";
 import { ReviewControls } from "./quota";
@@ -968,4 +969,32 @@ test("a blocked solo source cannot reclaim its turn while its successor collects
     await next.advance(s.heads);
   }
   expect(s.boot().solo(9, sha(9))).toBeTrue();
+});
+
+test("queued combined PC jobs keep the repository locked without taking a global turn", async () => {
+  const s = fixture();
+  registeredProject(s.db, repo);
+  registeredProject(s.db, "peer", "other");
+  new ReviewControls(s.db);
+  s.db.run("UPDATE review_controls SET data=json_set(data,'$.parallelBatches',1)");
+  await s.tick();
+  await s.tick();
+  const usage = projectUsage(s.db);
+  expect(usage.locked).toContain(repo);
+  expect(occupiedSlots(usage)).toBe(0);
+  expect(reserveProject(s.db, repo, "batch", 1)).toBeUndefined();
+  expect(reserveProject(s.db, repo, "task", 1)).toBeUndefined();
+  const release = reserveProject(s.db, "peer", "batch", 1);
+  expect(release).toBeFunction();
+  expect(reserveProject(s.db, repo, "loop", 1)).toBeUndefined();
+  expect(requests(s.db, [repo])).toEqual([]);
+  release?.();
+  expect(requests(s.db, [repo])).toMatchObject([{ pr: 20 }]);
+  s.db.run("UPDATE loop_pc SET branch='stitch/unrelated' WHERE pr=20");
+  expect(requests(s.db, [repo])).toEqual([]);
+  expect(occupiedSlots(projectUsage(s.db))).toBe(1);
+  s.config.job = "in_progress";
+  await s.tick();
+  expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 20 }]);
+  expect(reserveProject(s.db, "peer", "batch", 1)).toBeUndefined();
 });

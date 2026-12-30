@@ -725,7 +725,11 @@ export class Loops {
           ?.filter((r) => r.base === "develop" && r.state === "OPEN" && !r.integrated)
           .map((r) => [r.num, r.title]),
       );
-      const sources = new Set(p.tasks.flatMap((t) => (t.pr && openPRs.has(t.pr) ? [t.pr] : [])));
+      const sources = new Set<number>();
+      for (const task of p.tasks) {
+        if (task.pr && openPRs.has(task.pr)) sources.add(task.pr);
+        for (const pr of task.otherPRs ?? []) if (openPRs.has(pr)) sources.add(pr);
+      }
       const draining = limit > 0 && sources.size >= limit;
       const solutions = p.solutions.map((s) => {
         const advice = advise(s);
@@ -1420,11 +1424,19 @@ export class Loops {
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
             started = true;
           }
-          // An existing integration can outlive the tasks in the latest board.
+          // A historical link needs no PR turn. Keep missing evidence and live
+          // integrations on the PR path until their ownership is reconciled.
+          const pulls = rows.get(repo) ?? [];
+          const finished = new Set(
+            pulls.filter((r) => r.state === "MERGED" || r.state === "CLOSED").map((r) => r.num),
+          );
           const done = this.turns.planner
             ? await this.turns.acquire(
                 repo,
-                p.tasks.some((t) => t.pr) || activeProjectBatch(this.db, repo) ? "loop" : "task",
+                p.tasks.some((t) => t.pr && !finished.has(t.pr)) ||
+                  activeProjectBatch(this.db, repo)
+                  ? "loop"
+                  : "task",
                 current,
               )
             : this.turns.claim(repo, "loop");
@@ -1461,7 +1473,7 @@ export class Loops {
               claimReview,
               board: snapshot.board,
               tasks: p.tasks,
-              rows: rows.get(repo) ?? [],
+              rows: pulls,
               history: history.get(repo) ?? [],
               current,
               signal: abort.signal,

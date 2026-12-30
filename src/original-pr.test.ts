@@ -1338,7 +1338,7 @@ test("stale heads, external failures, skipped jobs and new feedback prevent merg
 });
 
 for (const gate of ["Loop", "scope"])
-  test(`an original CI retry reserves the project while waiting for ${gate} admission`, async () => {
+  test(`an original CI retry reserves only its PR while waiting for ${gate} admission`, async () => {
     const s = sandbox(true);
     await s.step();
     await s.step();
@@ -1377,16 +1377,16 @@ for (const gate of ["Loop", "scope"])
     };
     worker.loopAdmission = (_r, num) => gate === "scope" || num === 24;
     await worker.tick([repo]);
-    expect(launches).toEqual([]);
+    expect(launches).toEqual([[24]]);
     expect(worker.findById(failed.id)).toEqual(failed);
     blocked = false;
     worker.loopAdmission = () => true;
     await worker.tick([repo]);
-    expect(launches).toEqual([[23]]);
+    expect(launches).toEqual([[24], [23]]);
   });
 
 for (const requestState of ["ready", "reserved", "waiting for CI"])
-  test(`a direct retry awaiting Loop admission keeps the project reserved when a review request is ${requestState}`, async () => {
+  test(`a direct retry leaves independent work eligible when a review request is ${requestState}`, async () => {
     const s = sandbox(true);
     await s.step();
     await s.step();
@@ -1432,8 +1432,11 @@ for (const requestState of ["ready", "reserved", "waiting for CI"])
     const request = { repo, num: target.number, sha: target.head.sha };
     worker.requests.enqueue(request);
     await worker.tick([repo]);
-    expect(s.calls).toEqual([]);
-    expect(worker.requests.pending(repo)).toEqual([request]);
+    const ready = requestState === "ready";
+    const chosen = ready ? priority : independent;
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0].items).toEqual([{ pr: chosen.number, head_sha: chosen.head.sha }]);
+    expect(worker.requests.pending(repo)).toEqual(ready ? [] : [request]);
     expect(worker.findById(retry.id)).toEqual(retry);
   });
 
@@ -1997,4 +2000,17 @@ test("an admitted project selection reaches the existing CI gate without another
         expect(s.pr.merged).toBeFalse();
       }
     }
+});
+
+test("a direct CI retry reserves its source even after the PR head changes", async () => {
+  const s = sandbox(true);
+  await s.step();
+  await s.step();
+  s.runs.push(s.run(11, "failure"));
+  const retry = await s.step(false);
+  expect(retry.state).toBe("retryQueued");
+  s.pr.head.sha = sha("7");
+  const worker = s.boot();
+  expect(await worker.plan(repo)).toBeUndefined();
+  expect(worker.findById(retry.id)).toEqual(retry);
 });

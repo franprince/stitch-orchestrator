@@ -112,7 +112,23 @@ export function projectUsage(db: Database, now = Date.now()) {
     }
     const group = activeProjectBatch(db, repo);
     if (group) {
-      add("Integración conjunta", group.pr);
+      // A queued PC request protects the group, but only confirmed execution
+      // spends a PR turn. Match the exact integration rather than a sibling.
+      const queued =
+        group.pr &&
+        group.head &&
+        group.lastPCWait !== undefined &&
+        tables.has("loop_pc") &&
+        db
+          .query(
+            `SELECT 1 FROM loop_pc WHERE repo=? AND pr=? AND head=? AND base=? AND branch=?
+               AND updated>0 AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)`,
+          )
+          .get(repo, group.pr, group.head, group.base, "stitch/integration-" + group.id);
+      if (queued && !(entry.ci_pr === group.pr && entry.ci_at && entry.ci_at > now - 180000)) {
+        locked.push(repo);
+        if (entry.lease > now && entry.flow !== "task") reserved.push(repo);
+      } else add("Integración conjunta", group.pr);
       continue;
     }
     const release =
@@ -187,6 +203,7 @@ function available(
   )
     return false;
   const usage = projectUsage(db);
+  if (flow !== "loop" && usage.locked.includes(repo) && activeProjectBatch(db, repo)) return false;
   if (usage.reserved.includes(repo) || usage.active.some((a) => a.repo === repo))
     return !pc && flow !== "task";
   const work = usage.background.find((a) => a.repo === repo);
@@ -197,6 +214,25 @@ function available(
   } else if (flow !== "loop" && flow !== "task" && (work || usage.locked.includes(repo)))
     return false;
   return flow === "task" || occupiedSlots(usage) < limit;
+}
+
+function prLimit(db: Database) {
+  const controls = db
+    .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
+    .get();
+  return controls ? (JSON.parse(controls.data).parallelBatches ?? 4) : 4;
+}
+
+// Recheck free turns on each PC poll. Active groups already own their turn.
+export function groupOffers(db: Database) {
+  const usage = projectUsage(db);
+  let free = prLimit(db) - occupiedSlots(usage);
+  return (repo: string) => {
+    if (!usage.locked.includes(repo)) return true;
+    if (usage.reserved.includes(repo) || free <= 0) return false;
+    free--;
+    return true;
+  };
 }
 
 // Called inside the PC's BEGIN IMMEDIATE, just before replacing the offer.
@@ -213,16 +249,7 @@ export function pcCapacity(
     db.query("SELECT 1 FROM project_registry WHERE repo=? AND removed_at>=?").get(repo, offered)
   )
     return false;
-  const controls = db
-    .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
-    .get();
-  return available(
-    db,
-    repo,
-    controls ? (JSON.parse(controls.data).parallelBatches ?? 4) : 4,
-    taskRoutine(kind) ? "task" : "review",
-    { independent },
-  );
+  return available(db, repo, prLimit(db), taskRoutine(kind) ? "task" : "review", { independent });
 }
 
 export function reserveProject(db: Database, repo: string, flow: string, limit: number) {

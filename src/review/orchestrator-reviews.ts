@@ -65,14 +65,11 @@ type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 type PreflightResult =
   { ok: true; api: API } | { ok: false; response: { result: string; retryAt?: number } };
 
-function feedbackBlocked(feedback: Feedback) {
-  return (
-    feedback.requested ||
-    feedback.verdict === "block" ||
-    feedback.verdict === "pending" ||
-    feedback.summary?.state === "UNKNOWN" ||
-    feedback.summary?.state === "FINDINGS"
-  );
+function feedbackWait(feedback: Feedback) {
+  if (feedback.requested || feedback.verdict === "block" || feedback.summary?.state === "UNKNOWN")
+    return "blocked";
+  if (feedback.verdict === "pending") return "review_pending";
+  if (feedback.summary?.state === "FINDINGS") return "blocked";
 }
 
 // Codex mentions have no batch, integration candidate or recovery path.
@@ -297,7 +294,8 @@ export class OrchestratorReviews {
     )
       return "refreshing";
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
-    if (feedbackBlocked(feedback)) return "blocked";
+    const wait = feedbackWait(feedback);
+    if (wait) return wait;
     const [pr, develop] = await Promise.all([api("pulls/" + num), api("branches/develop")]);
     if (
       !writablePR(pr, ownRepo, num, sha) ||
@@ -364,7 +362,8 @@ export class OrchestratorReviews {
     if (pr.base.sha !== base) return this.refresh(api, row, base, current);
     if (action?.status === "ready") return (await this.send(num, sha, current)).result;
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
-    if (feedbackBlocked(feedback)) return "blocked";
+    const wait = feedbackWait(feedback);
+    if (wait) return wait;
     const existing = this.opinion(num, sha, base);
     if (existing && existing.verdict !== "ok") return "inconclusive";
     if (feedback.verdict !== "ok") {
@@ -459,7 +458,8 @@ export class OrchestratorReviews {
       }
       if (existing.verdict !== "ok" || existing.digest !== feedback.digest) return "blocked";
     }
-    if (row.reviewDecision === "REVIEW_REQUIRED" || pr.mergeable === false) return "blocked";
+    if (pr.mergeable === false) return "blocked";
+    if (row.reviewDecision === "REVIEW_REQUIRED") return "review_pending";
     if (pr.mergeable !== true || pr.mergeable_state === "unknown") return "checking";
     return (
       await this.merge(num, sha, current, { base, branch: pr.head.ref, digest: feedback.digest })

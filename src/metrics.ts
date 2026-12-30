@@ -4,7 +4,7 @@ import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
-import { type MergedPull, MergeHistory, mergeFields } from "./merge-history";
+import { type MergedPull, MergeHistory, mergeFields, nextCursor } from "./merge-history";
 import { waitingOnPC } from "./pc-ci";
 import { type Repo, slug } from "./queue";
 import { apiQuotas } from "./review/api-quotas";
@@ -654,7 +654,7 @@ export class Metrics {
           if (p.state === "MERGED") merged.push(mergeMetadata(p));
           if (!p.isCrossRepository && p.headRefName.startsWith("stitch/")) pending.set(p.number, p);
         }
-        after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+        after = nextCursor(pageInfo, after);
         if (!openOnly && stale) {
           // A change to the base can introduce or resolve a conflict without
           // touching the source PR's updatedAt. Refresh older open PRs too.
