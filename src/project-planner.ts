@@ -284,9 +284,21 @@ export function pcCapacity(
   return available(db, repo, prLimit(db), taskRoutine(kind) ? "task" : "review", { independent });
 }
 
-export function reserveProject(db: Database, repo: string, flow: string, limit: number) {
+export function reserveProject(
+  db: Database,
+  repo: string,
+  flow: string,
+  limit: number,
+  fromScan = false,
+) {
   return db
     .transaction(() => {
+      if (
+        fromScan &&
+        (runningRoutine(db, repo) ||
+          (hasTable(db, "pc_group_claims") && claimedGroups(db, Date.now()).has(repo)))
+      )
+        return;
       if (!available(db, repo, limit, flow)) return;
       const until = Date.now() + 180000;
       db.run("UPDATE project_registry SET lease=?,flow=? WHERE repo=?", [until, flow, repo]);

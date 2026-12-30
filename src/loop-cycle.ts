@@ -33,7 +33,14 @@ import { waitingForResult } from "./review";
 import { EmptyReviewMessage } from "./review/cloud-review";
 import { reviewStatus } from "./review/github-review";
 import { loopBudget } from "./review/loop-budget";
-import { delay, fingerprint, LoopEffects, nextRetryAt, reviewSlots } from "./review/receipts";
+import {
+  delay,
+  fingerprint,
+  LoopEffects,
+  nextRetryAt,
+  pcOfferCutoff,
+  reviewSlots,
+} from "./review/receipts";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
@@ -82,13 +89,25 @@ type Context = {
 const unknown = "Envío sin confirmar. Esperando a Stitch.";
 const refused = "Stitch rechazó la solicitud.";
 const deliveryNote = (state: string, sent: string) =>
-  state === "sent" ? sent : state === "refused" ? refused : unknown;
+  state === "deferred"
+    ? "Esperando el turno del proyecto."
+    : state === "sent"
+      ? sent
+      : state === "refused"
+        ? refused
+        : unknown;
 const syncing = "Esperando la sincronización con Stitch.";
 const credits = "Cupo de modelos agotado.";
 const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
 const GOAL_CONCURRENCY = 4;
 const admissionLifetime = 15 * 60_000;
-type ApprovalVisit = { receipt: string; green: boolean; retryAt?: number };
+type ApprovalVisit = {
+  receipt: string;
+  green: boolean;
+  retryAt?: number;
+  tip?: string;
+  reviewOnly: boolean;
+};
 const setGoalProgress = (
   goal: Goal,
   progress: string,
@@ -180,6 +199,7 @@ export class LoopCycle {
   constructor(
     private db: Database,
     config: CycleConfig,
+    reserve?: LoopEffects["reserve"],
   ) {
     db.run(
       `CREATE TABLE IF NOT EXISTS loop_streaks(subject TEXT PRIMARY KEY,evidence TEXT NOT NULL,attempts INTEGER NOT NULL, execution TEXT NOT NULL);
@@ -199,7 +219,7 @@ export class LoopCycle {
       save: db.query("INSERT OR REPLACE INTO loop_streaks VALUES(?,?,?,?)"),
       clear: db.query("DELETE FROM loop_streaks WHERE subject=?"),
     };
-    this.effects = new LoopEffects(db);
+    this.effects = new LoopEffects(db, reserve);
     this.regressions = new LoopRegressions(db);
     this.review = new LoopReview(db, this.effects, config);
     this.providers = this.review.reviews;
@@ -438,16 +458,26 @@ export class LoopCycle {
           t.remoteArchived
         )
           continue;
-        if (!job || job.sha !== row.sha) continue;
         if (row.createdAt) {
-          if (!group.integrating && !peers.size && t.state === "COMPLETED" && job.approved)
+          if (group.integrating || t.state !== "COMPLETED" || row.base !== "develop") continue;
+          const tip = row.developOid;
+          const approved = job?.sha === row.sha && job.approved;
+          const offer = !job ? this.effects.resumableReview(repo, n, row.sha) : undefined;
+          // The PC rejects a superseded base or an expired lease. Give each
+          // reason one visit per tip. A renewal alone must not restore priority.
+          const superseded = offer?.queued && tip && offer.base !== tip;
+          const expired = offer?.queued && offer.created <= pcOfferCutoff(now);
+          if (approved || superseded || expired)
             approvals.set(t.id, {
-              receipt: job.receipt,
+              receipt: approved ? job.receipt : superseded ? "superseded" : "expired",
               green: row.ciHead === row.sha,
               retryAt: retries.get(n),
+              tip,
+              reviewOnly: peers.has(t.id),
             });
           continue;
         }
+        if (!job || job.sha !== row.sha) continue;
         if (t.state === "COMPLETED" && job.approved) {
           // Active members already have priority. Only consider new approvals after the group finishes.
           if (!group.integrating && readyMembers.size < 2) readyMembers.add(t.id);
@@ -490,6 +520,7 @@ export class LoopCycle {
         if (this.requested.get(repo + "/" + t.pr) === sha) return 4;
         if (ready.get(t.pr) === sha) return 3;
         if (group?.solo(t.pr, sha)) return 2.5;
+        if (group?.replacingIndividual(t.pr, sha) && !this.recent.has(visitKey(t))) return 2.4;
         if (group?.priority(t.pr, sha)) return 2;
         // The completion request is already acknowledged. Revisit the
         // changed task once before the PC check expires.
@@ -503,6 +534,8 @@ export class LoopCycle {
         const last = this.inspectedApproval.get(visitKey(t));
         if (
           last?.receipt !== approval.receipt ||
+          (approval.tip && approval.tip !== last.tip) ||
+          (last.reviewOnly && !approval.reviewOnly) ||
           (approval.green && !last.green) ||
           (approval.retryAt && approval.retryAt !== last.retryAt)
         )
@@ -539,6 +572,7 @@ export class LoopCycle {
     );
     let checked = 0;
     let reviewed = 0;
+    let finishing = false;
     // Renew at most one approval per repository turn.
     const refreshAvailable = !history.some((b) => {
       if (b.repo !== repo || b.timeoutRetry) return false;
@@ -821,8 +855,9 @@ export class LoopCycle {
       // Starting a repair gives the turn to Stitch and discards this
       // cycle's offers. Finish selecting ready work first. Still allow
       // more approved heads to form a larger compatible set.
-      if (group?.readyToSelect) {
-        if (!group.multiple) break;
+      const readyToSelect = group?.readyToSelect;
+      if (readyToSelect || finishing) {
+        if (readyToSelect && !group.multiple) break;
         const job = t.pr ? prior.get(t.pr) : undefined;
         if (
           !t.pr ||
@@ -848,7 +883,7 @@ export class LoopCycle {
           reserved.has(row.num) ||
           row.batchId ||
           stopped(t) ||
-          this.admitted(board, repo, row.num, row.sha) ||
+          this.admitted(board, repo, row.num, row.sha, row.developOid) ||
           this.providers.busy(row))
       )
         continue;
@@ -1030,6 +1065,15 @@ export class LoopCycle {
         const previous = this.holds.get(repo + "/" + t.id);
         if (previous && !reviewOnly) delete previous.repair;
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
+        const approval = approvals.get(t.id);
+        const returning =
+          row &&
+          group &&
+          !reviewOnly &&
+          (approval ||
+            group.priority(row.num, row.sha) ||
+            group.replacingIndividual(row.num, row.sha));
+        const before = returning ? this.effects.resumableReview(repo, row.num, row.sha) : undefined;
         const result = await this.review.inspect(
           repo,
           board,
@@ -1069,11 +1113,21 @@ export class LoopCycle {
           return;
         }
 
-        const approval = approvals.get(t.id);
         if (approval) this.inspectedApproval.set(visit, approval);
         if (reviewOnly) {
           if (result.queued || result.pending) break;
           continue;
+        }
+        // A new PC offer for a returning source gets this pass before a
+        // repair can take the writer. Other approved PRs can still finish.
+        // A quota wait, existing offer or passive hold never sets this flag.
+        if (returning && result.queued) {
+          const offer = this.effects.resumableReview(repo, row.num, row.sha);
+          if (
+            offer?.queued &&
+            (!before?.queued || offer.base !== before.base || offer.created !== before.created)
+          )
+            finishing = true;
         }
         if (
           row &&
@@ -1125,7 +1179,7 @@ export class LoopCycle {
           });
           if (previousBase !== result.base) ctx.onAdmission?.();
           // Let the writer run while this exact board and admission are fresh.
-          if (group?.solo(row.num, row.sha)) {
+          if (group) {
             waiting(t, result.note);
             break;
           }
@@ -1136,7 +1190,7 @@ export class LoopCycle {
         }
         // A previously approved source can lose approval on revalidation.
         if (
-          group?.readyToSelect &&
+          (group?.readyToSelect || finishing) &&
           (result.action === "clarify" || result.action === "repair" || result.action === "resume")
         )
           break;
@@ -1470,6 +1524,7 @@ export class LoopCycle {
           "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
         ),
     );
+    if (receipt.state === "deferred") return receipt.note;
     return receipt.state === "refused"
       ? refused
       : "Detención solicitada sin confirmar. Se conserva el turno.";
@@ -1520,13 +1575,14 @@ export class LoopCycle {
         "archive",
         () => this.api.archiveTask(repo, board, t.id),
       );
-      if (result.state !== "sent") return result.state === "refused" ? refused : unknown;
+      if (result.state !== "sent") return deliveryNote(result.state, "");
       etags = await Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key)));
     }
     // Never resolve a shared issue based on one of several owners.
     let stop = false;
     let sawRefused = false;
     let sawUnknown = false;
+    let deferred: string | undefined;
     await mapWithConcurrency(
       activeKeys,
       GOAL_CONCURRENCY,
@@ -1553,7 +1609,8 @@ export class LoopCycle {
         );
         if (receipt.state !== "sent") {
           stop = true;
-          if (receipt.state === "refused") sawRefused = true;
+          if (receipt.state === "deferred") deferred = receipt.note;
+          else if (receipt.state === "refused") sawRefused = true;
           else sawUnknown = true;
         }
       },
@@ -1561,6 +1618,7 @@ export class LoopCycle {
     );
     if (sawRefused) return refused;
     if (sawUnknown) return unknown;
+    if (deferred) return deferred;
 
     return syncing;
   }
