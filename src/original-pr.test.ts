@@ -8,7 +8,7 @@ import { Loops } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import { inspectWorkflow } from "./onboard";
 import { createVerifiedCommit } from "./original-pr";
-import { pcWait } from "./pc-ci";
+import { approvedBatch, pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
 import { blockedReview } from "./review-report";
@@ -461,7 +461,7 @@ async function rejectedLoop(recovery = false, conflict = false) {
   return s;
 }
 
-test("busy projects persist an isolated repair turn and revalidate permissions at dispatch", async () => {
+test("busy projects defer an isolated repair turn and revalidate permissions at dispatch", async () => {
   for (const guard of ["active", "disabled", "new-base", "changes-requested"]) {
     const s = await rejectedLoop();
     const w = s.boot();
@@ -485,12 +485,7 @@ test("busy projects persist an isolated repair turn and revalidate permissions a
     await w.tick([repo]);
     expect(s.calls).toEqual([]);
     w.q.db.run("UPDATE pr_eligibility SET updated=0");
-    expect(
-      s
-        .boot()
-        .eligibility()
-        .get(repo + ":23:" + source),
-    ).toMatchObject({ status: "waiting", reason: "scope-repair" });
+    expect(w.findActive()).toEqual([]);
     expect(w.scopeDecision(repo, 23, source)?.verdict).toBe("manual");
     w.save(integration, "done");
     if (guard === "disabled") s.config.linked = false;
@@ -868,6 +863,21 @@ function fallback(local: boolean) {
   worker.save(waiting, "waiting", pcWait);
   return { ...s, worker, waiting, oldRun: run };
 }
+
+test("a reviewed original PR on an outdated base retains its claim while awaiting Loop", async () => {
+  const s = fallback(true);
+  s.config.base = sha("7");
+  s.worker.loopAdmission = () => false;
+  await s.worker.tick([repo]);
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(0);
+  expect(s.worker.planningNote({ repo, num: 23, sha: source })?.waitingForLoop).toBeTrue();
+  expect(s.worker.findById("isolated")?.state).toBe("recovering");
+  s.worker.loopAdmission = () => true;
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].base_sha).toBe(s.config.base);
+});
 
 test("an approved recovery stranded by develop gets one fresh review, never credit for old CI", async () => {
   for (const local of [true, false]) {
@@ -1878,7 +1888,7 @@ test("direct Worker.launch re-checks PR state after reading files and aborts if 
   expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
 });
 
-test("continueScope re-checks PR state after reading files and does not publish scope-repair eligibility if auto_merge is enabled during file reads", async () => {
+test("deferred scope waits for CI and re-checks PR state after reading files and does not publish scope-repair eligibility if auto_merge is enabled during file reads", async () => {
   const s = await rejectedLoop();
   const w = s.boot();
   const integration: Batch = {
@@ -1905,6 +1915,9 @@ test("continueScope re-checks PR state after reading files and does not publish 
     enabledAutoMerge = true;
   };
   s.reads.length = 0;
+  await w.tick([repo]);
+  expect(enabledAutoMerge).toBeFalse();
+  w.save(integration, "done");
   await w.tick([repo]);
   expect(enabledAutoMerge).toBeTrue();
   expect(s.calls).toEqual([]);
@@ -1946,5 +1959,34 @@ test("createVerifiedCommit validates sha, tree, parent count, and ordered parent
   ]) {
     response = invalid;
     expect(await createVerifiedCommit(api, "test commit", tree, parents)).toBeUndefined();
+  }
+});
+
+test("an admitted project selection reaches the existing CI gate without another reviewer", async () => {
+  for (const changed of [false, true]) {
+    const s = sandbox(false, { fromLoop: true });
+    const w = new ApprovedWorker(new Queue(), () => s.api, fetch, {});
+    w.loopSelected = (r, n, sha, live) => r === repo && n === 23 && sha === source && live === base;
+    if (changed) s.config.mergedHead = corrected;
+    await w.launch({
+      repo,
+      base_sha: base,
+      items: [{ pr: 23, branch, head_sha: source, paths: ["src/style.css"], lines: 2 }],
+    });
+    const [b] = w.all();
+    expect(b.state).toBe(changed ? "hold" : "checking");
+    expect(s.writes).toEqual([]);
+    if (!changed) {
+      expect(b.pr).toBe(23);
+      expect(b.head).toBe(source);
+      expect(b.review).toBeUndefined();
+      expect(batchSummaries([b])[0].selected).toBeTrue();
+      expect(approvedBatch(b)).toBeTrue();
+      expect(approvedBatch({ ...b, base_sha: corrected })).toBeFalse();
+      expect(approvedBatch({ ...b, items: [{ ...b.items[0], head_sha: corrected }] })).toBeFalse();
+      await w.step(b);
+      expect(s.writes).toContain("POST issues/23/labels");
+      expect(s.pr.merged).toBeFalse();
+    }
   }
 });

@@ -2,9 +2,9 @@
 import { execFileSync } from "node:child_process";
 import { inspectSource } from "../src/candidate";
 import type { API } from "../src/github";
-import { githubFeedback, githubPlan } from "../src/github-review";
 import { fullName, targets } from "../src/queue";
-import { defaults, inspectionOnly, primaryTier } from "../src/review-model";
+import { githubFeedback, githubPlan } from "../src/review/github-review";
+import { defaults, inspectionOnly, primaryTier } from "../src/review/review-model";
 import { fromGitHub } from "../src/review-patch";
 
 export async function previewCloud(api: API, repo: string, pr: number, selector = defaults) {

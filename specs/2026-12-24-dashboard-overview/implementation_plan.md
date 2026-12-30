@@ -42,3 +42,38 @@ Reuse the protected recovery route and the worker queue, serializing with poller
 ## List query rollback and detail modal warning banners
 
 15. For criteria 21–22, add `applyListState(state)` in `src/ui/panel.js` to roll back all list state fields and filter selects to `committedListState` on failed `fetchListPage` when `keepRows` is true, calling `display(undefined, true)` when `repo` changed to restore repository-dependent UI without issuing an extra list request, and re-running `updatePressed()` and `syncListToolbar(...)`; bind the error notice's **Reintentar** callback to reapply `attemptedState` (calling `display()` when `repo` changed, else `displayList()`). Add `detailWarningCallout(message, onRetry)` in `src/ui/panel.js` and layout styles (`.detail-warning`, `.detail-warning-body`, `.detail-retry`) in `src/ui/panel.css`, passing `options.warning` to `renderBatchDetail` and `renderPRDetail` for cached fallbacks and rendering the callout in non-cached error states. Cover list rollback, repository rollback, `Reintentar` restoration, and `batchDetail` / `prDetail` warning banners in `src/dashboard.test.ts`, and update `README.md`, `src/page.ts` help copy, and Chōwa records.
+
+## Loop batches in the map
+
+After worker scheduling and status calculations, project linked PRs and confirmed Loop receipts into read-only summaries. Verify group membership against the ordered revisions, base and authenticated integration records. Match reviews and PC checks by current commit. Join the existing list, search and detail indexes before pagination. Reuse the map with a Loop label, links to the sources, checks and verified merge commit. Test missing data, stale revisions, grouped and individual flows, UI rendering, correct totals and query counts. Verify production separately after the signed worker and UI releases.
+
+## Live worker activity
+
+Track concurrent operations on the worker and combine them with current job state at authenticated GET `/dashboard/activity`. Use the worker’s reservation order and exclude projects already shown in active batches or PC waits. Poll every five seconds in visible tabs. Render text only and retain 100 in-memory events without exception payloads.
+
+## CI and review diagnostics
+
+Keep the first CI failure detail alongside the queued retry. Use the structured check and per-PR review metadata for compact and expanded explanations. Match Loop PC and confirmation requests to the reviewed head and base within their three-minute lifetime, independently of the worker's admission decisions.
+
+## Project progress in live activity
+
+Compute project reasons alongside the cached global map. Match current ownership and exact planning notes before applying filters or pagination. Combine the result with the five-second activity feed. Use a single scrolling list per view, an expansion control and text-only event descriptions. Check mobile and desktop layouts, stale polling, full inventory and release compatibility.
+
+Deduplicate worker admission notes and the global PR list by project and PR. Show admission waits alongside candidates still being evaluated, even when no batch owns the project.
+
+Drive the live list and worker activity attribution from the same project inventory as Resumen. Index turns, processing counts and integrations as activity details. Retain the five-second worker feed, existing map refresh, server-side controls and real shared capacity. Exercise mixed projects, duplicate appearances, a newly registered project, pauses and narrow screens.
+
+## Current projects on the batch map
+
+For 25–26, use the complete dashboard inventory before pagination. Match native turn IDs, actual Loop integrations and running reviews to their latest rows. Select one batch per project, then limit the default map to four. Reuse the dashboard query for the snapshot, project selection and bulk actions. Add **Actuales** and **Historial** in the existing mode switch. Offset map navigation by the live panel height. Keep the previous list for older workers and for explicit history queries. Test a crowded Loop history, priority, pauses, empty results, filters, navigation and refresh.
+For 27, remove project queue rows and queued reservations from the current map. Keep the aggregate wait explanation and separate history. Verify zero through four distinct working projects, including eight pending PRs with four free slots.
+
+## Shared project turns
+
+Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.
+
+## One live project overview
+
+For 30–31, group the existing live snapshot in src/ui/activity.js, project it into expandable rows in panel.js and put scoped PR counts, global limits and release timing alongside the board. Replace the sticky tabs in page.ts and the associated styles in panel.css and processing.css. Keep the map and metrics as secondary controls and route direct searches into the correct view.
+
+For 32, exercise the activity projection and navigation in the Bun dashboard harness and check actual polling, disconnected readings, resizing, disclosure and focus in the local Chromium preview. Update help, README and the index, then run the repository gates.

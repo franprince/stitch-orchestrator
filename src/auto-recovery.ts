@@ -4,9 +4,10 @@ import { isOpenDevelopPR } from "./ci";
 import { retryWait } from "./ci-retry";
 import { mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
-import { pcWait } from "./pc-ci";
+import { approvedBatch, pcWait } from "./pc-ci";
 import { fullName } from "./queue";
-import { inspectionOnly, primaryTier } from "./review-model";
+import { integrationPrefix } from "./review/claude";
+import { inspectionOnly, primaryTier } from "./review/review-model";
 import { oid } from "./review-patch";
 import {
   blockedReview,
@@ -160,6 +161,79 @@ export function reservations(history: Batch[], repo: string) {
   }
   return reserved;
 }
+
+const revisionWait = "Se espera una nueva revisión del PR para evitar repetir una sesión.";
+
+// Only the already split timeout can wait for a repair without retaining
+// the project. An unresolved session on its own is never proof of a split.
+export function splitTimeoutRepair(b: Batch, pr: number): boolean {
+  const row = b.recovery?.find((r) => r.pr === pr);
+  return Boolean(
+    b.state === "waiting" &&
+      b.attempt === 1 &&
+      b.session &&
+      resultTimedOut(b) &&
+      !b.manual &&
+      !b.timeoutRetry &&
+      !b.pr &&
+      !b.previous_pr &&
+      !b.direct &&
+      !b.head &&
+      !b.reviewVerdict &&
+      !b.reviewFix &&
+      !b.scopeRepair &&
+      !b.publishingSince &&
+      !b.cloud &&
+      !b.localDispatchPending &&
+      !b.pc &&
+      row?.timeoutRepair &&
+      row.status === "waiting" &&
+      !row.next &&
+      row.sha &&
+      b.items.some((i) => i.pr === pr && i.head_sha === row.sha && !i.queuedReview?.manual) &&
+      b.recovery?.some(
+        (r) =>
+          r.pr !== pr &&
+          r.status === "sent" &&
+          r.next &&
+          r.next !== b.id &&
+          b.items.some((i) => i.pr === r.pr && i.head_sha === r.sha),
+      ),
+  );
+}
+
+// Preserve the individual claim, even across new commits. Only a confirmed
+// terminal machine decision may yield the project to an unrelated batch.
+export function passiveReservation(b: Batch, pr: number): boolean {
+  if (splitTimeoutRepair(b, pr)) return true;
+  if (
+    !b.astra?.interrupted ||
+    b.session ||
+    b.pr ||
+    b.previous_pr ||
+    b.direct ||
+    b.scopeRepair ||
+    b.head ||
+    b.pc ||
+    b.cloud?.jobs.length ||
+    b.localDispatchPending ||
+    b.publishingSince ||
+    b.reviewVerdict ||
+    b.items.length !== 1 ||
+    b.items[0].pr !== pr
+  )
+    return false;
+  const row = b.recovery?.find((r) => r.pr === pr);
+  if (!row || row.next || !row.sha || row.sha !== b.items[0].head_sha) return false;
+  return b.state === "observing"
+    ? autonomousHold(b, pr)
+    : b.state === "waiting" && row.status === "waiting" && row.reason === revisionWait;
+}
+
+export function projectOwner(reserved: Map<number, Batch>) {
+  for (const [pr, b] of reserved) if (!passiveReservation(b, pr)) return b;
+}
+
 export const sourceCIWaiting =
   "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export const baseChangedDuringCI =
@@ -167,8 +241,7 @@ export const baseChangedDuringCI =
 
 export function approvedOriginalCI(b: Batch, sha: string) {
   return (
-    b.reviewVerdict === "ok" &&
-    !!b.session &&
+    approvedBatch(b) &&
     !!b.direct?.ci &&
     !b.direct.ci.pending &&
     b.items.length === 1 &&
@@ -297,7 +370,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
       isOpenDevelopPR(p, fullName(b.repo), prior.pr) &&
       !p.auto_merge &&
       !p.labels?.some(rejectionLabel) &&
-      p.head.ref === "claude/stitch-" + prior.id &&
+      p.head.ref === integrationPrefix + prior.id &&
       p.head.sha === prior.head
     );
   }
@@ -308,7 +381,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
     isOpenDevelopPR(p, fullName(b.repo), b.pr) &&
     (b.direct
       ? p.head.ref === b.direct.branch && !p.auto_merge && !p.labels?.some(rejectionLabel)
-      : p.head.ref === "claude/stitch-" + b.id && p.head.sha === b.head) &&
+      : p.head.ref === integrationPrefix + b.id && p.head.sha === b.head) &&
     !(await changesRequested(api, b.pr))
   );
 }
@@ -540,7 +613,7 @@ async function assess(
       pr,
       sha,
       status: "waiting",
-      reason: "Se espera una nueva revisión del PR para evitar repetir una sesión.",
+      reason: revisionWait,
     };
   if (await changesRequested(api, pr))
     return {

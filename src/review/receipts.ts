@@ -1,18 +1,31 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { isGitHubRefusal } from "./github";
-import { Refused } from "./loop-api";
-import { loopBudget } from "./loop-budget";
-import { ModelHTTPError } from "./openai-responses";
-import { type LoopRole, projectPolicies } from "./quota";
+import { isGitHubRefusal } from "../github";
+import { Refused } from "../loop-api";
+import { loopBudget } from "../loop-budget";
+import { ModelHTTPError } from "../openai-responses";
+import { type LoopRole, projectPolicies } from "../quota";
+import { hasTable } from "../schema";
+import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "../stitch";
+import { usesReviewRoutine } from "./claude";
+import { providerFor, receiptProvider } from "./providers";
 import { isRejected, routineLimited } from "./routine";
-import { hasTable } from "./schema";
-import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "./stitch";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
-export const reviewSlots = { project: 4, worker: 12 };
+export const reviewSlots = { project: 1, worker: 12 };
 const hour = 3600_000;
+// The PC and every dashboard reader use the same exclusive lower bound.
+export const pcOfferCutoff = (now = Date.now()) => now - 5 * 60000;
+// Invalidate cached dashboard rows at the lease boundary even if neither
+// process touched SQLite during those five minutes.
+export function firstPendingOffer(db: Database, now: number) {
+  if (!hasTable(db, "loop_effects")) return;
+  return db
+    .query<{ created: number | null }, [number]>(`SELECT min(created) created FROM loop_effects
+    WHERE kind='routine-review' AND state='retry' AND json_extract(result,'$.provider')='codex' AND created>?`)
+    .get(pcOfferCutoff(now))?.created;
+}
 const routineClaims = `kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','routine-dependency')
   AND state IN ('sent','unknown') AND json_extract(result,'$.provider') IS NOT 'codex'`;
 type Activity = {
@@ -67,8 +80,11 @@ export function loopRole(kind: string): LoopRole | undefined {
 }
 
 export class LoopEffects {
-  prefersCodex(repo: string, role: LoopRole) {
-    return projectPolicies(this.db)[repo]?.[role] === "codex";
+  provider(repo: string, role: LoopRole) {
+    return providerFor(projectPolicies(this.db)[repo], role);
+  }
+  usesSession(repo: string, role: LoopRole, env: Record<string, string | undefined>) {
+    return !!projectPolicies(this.db)[repo]?.[role] || usesReviewRoutine(repo, env);
   }
   readonly budget;
   constructor(private db: Database) {
@@ -108,15 +124,18 @@ export class LoopEffects {
     return this.db
       .transaction(() => {
         const current = read();
-        if (!this.prefersCodex(repo, "reviewer")) return current;
+        if (!this.provider(repo, "reviewer").local) return current;
         const now = Date.now();
         const id = fingerprint(repo, kind, subject, transfer);
         if (current) {
-          if (current.state === "retry" && now >= nextRetryAt(current))
-            this.db.run("UPDATE loop_effects SET created=? WHERE id=? AND state='retry'", [
+          if (current.state === "retry" && current.created <= pcOfferCutoff(now)) {
+            this.db.run("UPDATE loop_effects SET created=?,result=? WHERE id=? AND state='retry'", [
               now,
+              offer,
               id,
             ]);
+            return read();
+          }
           return current;
         }
         const prior = this.receipt(repo, kind, subject, revision);
@@ -161,33 +180,51 @@ export class LoopEffects {
       )
       .get(repo, Date.now() - delay(1), base);
   }
-  recentReviews(repo: string) {
+  recentReviews(repo: string, includePCResults = false) {
     return this.db
       .query<
-        { pr: number; sha: string; id: string; created: number; pending: number; approved: number },
-        [string, number]
+        {
+          pr: number;
+          sha: string;
+          id: string | null;
+          created: number;
+          pending: number;
+          approved: number;
+          pcResult: number;
+        },
+        [string, number, number]
       >(
         `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha,
           json_extract(result,'$.id') id, created,
+          json_extract(result,'$.provider') IS 'codex' pcResult,
           json_extract(result,'$.vote.verdict')='approve' approved,
-          (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
+          (json_extract(result,'$.provider') IS NOT 'codex' AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
         FROM loop_effects e
         WHERE repo=? AND kind='routine-review' AND created>? AND state='sent'
-          AND json_extract(result,'$.provider') IS NOT 'codex'
+          AND (json_extract(result,'$.provider') IS NOT 'codex' OR
+            (?3=1 AND json_extract(result,'$.purpose')='review'
+            AND json_extract(result,'$.autonomous')=1 AND json_extract(result,'$.claim') IS NOT NULL
+            AND json_extract(result,'$.failed') IS NULL
+            AND json_extract(result,'$.vote.verdict') IN ('approve','repair')))
           AND e.rowid=(SELECT rowid FROM loop_effects
             WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
             ORDER BY created DESC,rowid DESC LIMIT 1)
         ORDER BY created,rowid`,
       )
-      .all(repo, Date.now() - hour);
+      .all(repo, Date.now() - hour, Number(includePCResults));
   }
 
   codexState(repo: string, pr: number, sha: string) {
     const receipt = this.latest(repo, "routine-review", repo + "/" + pr);
     if (!receipt?.result) return;
     const task = JSON.parse(receipt.result);
-    if (task.provider !== "codex" || task.sha !== sha || task.vote) return;
-    if (receipt.state === "retry") return "codex-queued" as const;
+    if (task.provider !== "codex" || task.sha !== sha) return;
+    if (task.vote)
+      return receipt.state === "sent" && task.claim ? ("codex-result" as const) : undefined;
+    if (receipt.state === "retry")
+      return receipt.created > pcOfferCutoff()
+        ? ("codex-queued" as const)
+        : ("codex-expired" as const);
     return task.failed || Date.now() - receipt.created >= hour
       ? ("codex-unknown" as const)
       : ("codex-running" as const);
@@ -276,7 +313,7 @@ export class LoopEffects {
     subject: string,
     revision: string,
     run: () => Promise<string> | Promise<void>,
-    routine?: { trigger: string; codexOffer?: string },
+    routine?: { trigger: string; codexOffer?: string; pcOnly?: boolean },
     signal?: AbortSignal,
   ) {
     if (signal?.aborted) return { state: "aborted" as const, result: null };
@@ -287,7 +324,22 @@ export class LoopEffects {
        FROM loop_effects e LEFT JOIN loop_effect_retries r ON r.id=e.id WHERE e.id=?`,
     );
     const prior = read.get(id);
-    if (prior && (prior.state !== "retry" || now < nextRetryAt(prior))) return prior;
+    if (prior) {
+      if (prior.state !== "retry") return prior;
+      // A verified, unclaimed PC offer is not a failed provider call. Renew
+      // its lease even when earlier provider attempts have a longer backoff.
+      if (now < nextRetryAt(prior)) {
+        if (
+          !routine?.codexOffer ||
+          prior.created > pcOfferCutoff(now) ||
+          !prior.result ||
+          kind !== "routine-review" ||
+          JSON.parse(prior.result)?.provider !== "codex" ||
+          !this.provider(repo, "reviewer").local
+        )
+          return prior;
+      }
+    }
     const claim = () => {
       const res = this.db.run(
         `INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'unknown',NULL)
@@ -310,7 +362,12 @@ export class LoopEffects {
           .transaction(() => {
             const policy = projectPolicies(this.db)[repo] ?? null;
             const role = loopRole(kind);
-            if (role && policy?.[role] === "codex") {
+            if (
+              (routine.pcOnly || (prior && now < nextRetryAt(prior))) &&
+              (!role || !providerFor(policy, role).local || kind !== "routine-review")
+            )
+              return { limited: false, note: "Esperando el turno del proyecto." };
+            if (role && providerFor(policy, role).local) {
               if (!routine.codexOffer)
                 return {
                   limited: false,
@@ -320,14 +377,17 @@ export class LoopEffects {
               // delay. Never overwrite a claim taken by the PC.
               if (prior?.result) {
                 this.db.run(
-                  "UPDATE loop_effects SET created=? WHERE id=? AND state='retry' AND created=?",
-                  [now, id, prior.created],
+                  "UPDATE loop_effects SET created=?,result=? WHERE id=? AND state='retry' AND created=? AND result=?",
+                  [now, routine.codexOffer, id, prior.created, prior.result],
                 );
               } else if (claim().changes) offer(true);
               return { changes: 0 };
             }
             // Tasks without a PR normally use the direct API, outside routine quotas.
             if (kind === "review") return claim();
+            // The preference may have changed since the offer was built.
+            if (!routine.trigger)
+              return { limited: false, note: "Configuración de revisión incompleta." };
             const wait = this.routineDelay(
               repo,
               subject,
@@ -415,4 +475,34 @@ export class LoopEffects {
     }
     return read.get(id)!;
   }
+}
+
+// Historical labels come from the submitted reviews, even after a settings
+// change. A mixed selection cannot be attributed to a single provider.
+export function selectionReviewer(
+  db: Database,
+  repo: string,
+  base: string,
+  items: { pr: number; head_sha: string }[],
+) {
+  if (!hasTable(db, "loop_effects")) return;
+  const query = db.query<{ result: string }, [string, string]>(
+    "SELECT result FROM loop_effects WHERE repo=? AND kind='routine-review' AND subject=? AND state='sent' AND json_valid(result) ORDER BY created DESC,rowid DESC LIMIT 1",
+  );
+  const reviewers = new Set(
+    items.map(({ pr, head_sha }) => {
+      const row = query.get(repo, repo + "/" + pr);
+      if (!row) return undefined;
+      const data = JSON.parse(row.result);
+      if (
+        data?.pr === pr &&
+        data.sha === head_sha &&
+        data.base === base &&
+        data.vote?.verdict === "approve"
+      )
+        return receiptProvider(data.provider);
+      return undefined;
+    }),
+  );
+  if (reviewers.size === 1) return [...reviewers][0];
 }

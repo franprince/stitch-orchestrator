@@ -10,7 +10,7 @@ import { dashboardPage, errorPage, loginPage } from "./src/page";
 import { pcWait } from "./src/pc-ci";
 import { fullName, Queue, type Repo, targets } from "./src/queue";
 import { Releases } from "./src/releases";
-import { classifyReview } from "./src/review-model";
+import { classifyReview } from "./src/review/review-model";
 import { blockedReview, classifyPR } from "./src/review-report";
 import { assetPolicy } from "./src/ui/frame";
 import { type Batch, Worker } from "./src/worker";
@@ -905,6 +905,7 @@ const server = Bun.serve({
         ? Response.json({ result, snapshot: panel.snapshot(csrf) })
         : Response.redirect(origin + "/dashboard?release=" + result, 303);
     }
+    if (pathname === "/dashboard/activity") return Response.json(panel.activitySnapshot());
     if (pathname === "/dashboard/loops") return Response.json(loops.view());
     if (pathname === "/dashboard/release-notes") {
       const q = new URL(req.url).searchParams;

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import type { ClassifiedRow } from "./dashboard-query";
 import { ApprovedWorker } from "./fixtures/approved-worker";
@@ -6,9 +6,11 @@ import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
+import { ensureBatchState } from "./project-evidence";
 import { fullName, Queue } from "./queue";
 import { BATCH_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
+import { fingerprint, LoopEffects } from "./review/receipts";
 import { blockedReview } from "./review-report";
 import { type Batch, Worker } from "./worker";
 
@@ -210,17 +212,95 @@ test("free global slots do not let a project start a second batch or bypass PC C
     { repo: other, status: "pc", batchId: "batch-4", eligible: 1 },
   ]);
   expect(snapshot.turns[1].reason).toMatch(/#4.*ART/);
+  expect(snapshot.projectMap.items.map((b) => b.id)).toEqual(["batch-1", "batch-4"]);
   expect(status(5, other)?.status).toBe("eligible");
   expect(status(5, other)?.reason).toBe(snapshot.turns[1].reason);
   expect(JSON.stringify(snapshot.turns)).not.toContain(fields.session);
   fields.direct.ci.start -= 2 * 3600_000;
   save(4, "waiting", fields);
   expect(status(5, other)?.reason).not.toContain("PC");
+  expect(panel.snapshot("csrf").projectMap.items.map((b) => b.id)).toEqual(["batch-1"]);
   expect(panel.snapshot("csrf").turns[1]).toMatchObject({
     status: "waiting",
     batchId: "batch-4",
     eligible: 1,
   });
+});
+
+test("current map selects four working projects before pagination, even under a flood of Loop PRs", async () => {
+  const { panel, worker, pr, save, sync } = fixture();
+  const app = "bookmark-save";
+  const [coffee, video] = ["asaichi-coffee", "brave-video-downloader"];
+  panel.repos.push(coffee, video);
+  panel.batchRepos.push(coffee, video);
+  new LoopEffects(worker.q.db);
+  panel.loops = new Loops(
+    worker.q.db,
+    [app],
+    new StitchLoops(
+      "test",
+      (r) => r,
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+  );
+  const numbers = Array.from({ length: 12 }, (_, n) => 100 + n);
+  panel.loops.dashboardPRs = (r) => ({ linked: new Set(r === app ? numbers : []) });
+  panel.loops.pendingReview = (_, n) => (n < 102 ? "codex-running" : "codex-queued");
+  await sync(
+    numbers.map((n) =>
+      pr(n, "src/test.ts", { updatedAt: new Date(Date.now() - (120 - n) * 1000).toISOString() }),
+    ),
+    app,
+  );
+  const map = () => panel.snapshot("csrf").projectMap.items;
+  expect(map()).toEqual([]);
+  const started = Date.now() - 3600_000;
+  save(1, "checking", { started });
+  save(2, "awaiting", { started, repo: other });
+  save(3, "merging", { started, repo: coffee });
+  save(4, "closing", { started, repo: video });
+  const snapshot = panel.snapshot("csrf");
+  expect(snapshot.currentBatches).toHaveLength(4);
+  expect(snapshot.currentBatches.some((b) => b.repo === app)).toBeFalse();
+  expect(snapshot.currentBatchesTotal).toBe(4);
+  expect(panel.listBatches(new URLSearchParams("latest=1&stage=active")).total).toBe(4);
+  expect(new Set(map().map((b) => b.repo))).toEqual(new Set([repo, other, coffee, video]));
+  expect(map()).toHaveLength(4);
+  expect(
+    panel.listBatches(new URLSearchParams("map=current&repo=" + app)).items.map((b) => b.pr),
+  ).toEqual([]);
+  expect(panel.listBatches(new URLSearchParams("latest=1&q=108")).total).toBe(0);
+  expect(panel.listPRs(new URLSearchParams("loose=1&repo=" + app)).total).toBe(12);
+  save(4, "done", { repo: video });
+  expect(map().map((b) => b.repo)).not.toContain(app);
+  save(3, "requeued", { repo: coffee });
+  expect(map().map((b) => b.repo)).not.toContain(coffee);
+  worker.controls.change(
+    new URLSearchParams("action=stop&scope=" + coffee + "&revision=0"),
+    panel.batchRepos,
+  );
+  expect(map().map((b) => b.repo)).not.toContain(coffee);
+  // A confirmed group takes precedence over newer individual review activity.
+  const members = [102, 103].map((pr) => ({ pr, sha: sha(pr) }));
+  const base = sha(1);
+  const id = fingerprint("workspace", base, members).slice(0, 32);
+  const active = { id, base, members, created: 1, pr: 104, head: sha(104) };
+  worker.q.db.run("CREATE TABLE loop_imports(repo TEXT PRIMARY KEY,workspace TEXT UNIQUE)");
+  worker.q.db.run("INSERT INTO loop_imports VALUES(?,?)", [app, "workspace"]);
+
+  ensureBatchState(worker.q.db);
+  worker.q.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    app,
+    "workspace",
+    JSON.stringify({ active }),
+  ]);
+  expect(map().filter((b) => b.repo === app)).toMatchObject([
+    { id, pr: 104, loop: { kind: "group" } },
+  ]);
+  worker.controls.change(new URLSearchParams("action=stop&scope=*&revision=1"), panel.batchRepos);
+  expect(map()).toEqual([]);
 });
 
 test("14 eligible PRs on two busy projects cannot use the other two slots", async () => {
@@ -362,7 +442,7 @@ test("exhausted Loop credit keeps pending reviews out of En curso even with free
   const loops = new Loops(worker.q.db, projects, google, () => false, panel.metrics, 2, undefined, {
     repos: projects,
     env,
-    cycle: { google, env, batches: [repo] },
+    cycle: { google, env, writer: (r) => r === repo },
   });
   panel.loops = loops;
   for (const r of projects)
@@ -433,6 +513,45 @@ test("exhausted Loop credit keeps pending reviews out of En curso even with free
   expect(status(1, app)?.reason).not.toContain("Cupo de modelos");
 });
 
+test("a cached dashboard drops an unclaimed review exactly at expiry without another write", async () => {
+  const { panel, worker, pr, sync, status } = fixture();
+  const db = worker.q.db;
+  const effects = new LoopEffects(db);
+  const loops = new Loops(
+    db,
+    [repo],
+    new StitchLoops(
+      "test",
+      (r) => r,
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+  );
+  panel.loops = loops;
+  loops.dashboardPRs = () => ({ linked: new Set([1]) });
+  loops.pendingReview = (r, n, h) => effects.codexState(r, n, h);
+  await sync([pr(1)]);
+  const now = Math.floor(Date.now() / 300000) * 300000 + 60000;
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    panel.lastTick = now;
+    db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'retry',?)", [
+      "offer",
+      repo,
+      "routine-review",
+      repo + "/1",
+      now - 299999,
+      JSON.stringify({ provider: "codex", pr: 1, sha: sha(1) }),
+    ]);
+    expect(status(1)?.reason).toContain("En cola para Codex");
+    clock.mockReturnValue(now + 1);
+    expect(status(1)?.reason).toContain("5 minutos");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test("queued Loop reviews explain free batch slots and keep manual requests independent", async () => {
   const { panel, worker, pr, sync, save, status } = fixture();
   const loops = new Loops(
@@ -474,6 +593,14 @@ test("queued Loop reviews explain free batch slots and keep manual requests inde
   expect(status(3)).toEqual({ status: "blocked", reason: "Falta confirmar el CI." });
   expect(status(4)?.status).toBe("active");
   expect(status(5)?.reason).toContain("API");
+  const pending = loops.pendingReview;
+  loops.pendingReview = (_, n) => (n === 1 ? "codex-expired" : "routine");
+  panel.lastTick++;
+  expect(status(1)?.reason).toContain("5 minutos");
+  expect(status(1)?.reason).not.toContain("En cola");
+  expect(status(2)?.reason).toContain("Pendiente de verificación");
+  loops.pendingReview = pending;
+  panel.lastTick++;
 
   worker.requests.enqueue({ repo, num: 1, sha: sha(1) });
   expect(status(1)?.reason).toContain("batch-4");
@@ -528,7 +655,7 @@ test("routine repairs stay visible while only completed tasks can enter integrat
       cycle: {
         google,
         env,
-        batches: [repo],
+        writer: (r) => r === repo,
         client: () => async () => {
           throw Error("No GitHub response");
         },
@@ -1034,7 +1161,7 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
   };
 
   let now = Date.now();
-  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+  for (let i = 0; i < cases.length; i++) {
     await panel.advanceLoopPRs(now);
     now += 30_000;
   }
@@ -1346,10 +1473,12 @@ test("Loop review sweeps rotate through live heads and ignore repeated worker wa
   const now = Date.now();
   await panel.advanceLoopPRs(now);
   await panel.advanceLoopPRs(now + 100);
-  expect(checked).toHaveLength(2);
+  expect(checked).toHaveLength(1);
   await panel.advanceLoopPRs(now + 30_000);
   await panel.advanceLoopPRs(now + 60_000);
-  expect(checked).toHaveLength(6);
+  await panel.advanceLoopPRs(now + 90_000);
+  await panel.advanceLoopPRs(now + 120_000);
+  expect(checked).toHaveLength(5);
   expect(new Set(checked.slice(0, 5))).toEqual(new Set(nums));
 });
 
@@ -1664,7 +1793,7 @@ test("Astra error and ci_failed Loop blocks preserve blocked status while disabl
     return resultsByNum.get(row.num) ?? "waiting";
   };
 
-  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+  for (let i = 0; i < cases.length; i++) {
     await panel.advanceLoopPRs(currentNow);
     currentNow += 30_000;
   }

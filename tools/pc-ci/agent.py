@@ -109,7 +109,7 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False, completion=None, ack=None, recover=None):
+def queue(managed=False, completion=None, ack=None, recover=None, decline=None):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
@@ -119,6 +119,10 @@ def queue(managed=False, completion=None, ack=None, recover=None):
         if type(hosted) is not int or type(pc) is not int or not 0 < hosted < pc:
             raise ValueError("Invalid release runs")
         remote += "release-runner.ts %d %d" % (hosted, pc)
+    elif decline is not None:
+        if not re.fullmatch("[a-f0-9]{64}", decline):
+            raise ValueError("Invalid thermal inspection")
+        remote += "pc-queue.ts decline-thermal " + decline
     elif ack is not None:
         if not re.fullmatch("[a-f0-9]{64}", ack):
             raise ValueError("Invalid Loop request")
@@ -137,7 +141,7 @@ def queue(managed=False, completion=None, ack=None, recover=None):
          "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion or recover else 25)
     if recover is not None:
         return json.loads(output) is True
-    if not completion and ack is None:
+    if not completion and ack is None and decline is None:
         return json.loads(output)
 
 
@@ -229,7 +233,7 @@ def rejected(q, run, jobs, get):
 
 def direct_run(q, run, attempt=1):
     actor = run.get("actor") or {}
-    return (q["repo"] == OWNER + "/bookmark-save" and q.get("loop") is True
+    return (q["repo"] in MANAGED and q.get("loop") is True
             and q["branch"].startswith("stitch/") and same_run(q, run)
             and len(run["pull_requests"]) == 1 and run["run_attempt"] == attempt
             and (actor.get("login") == OWNER or
@@ -264,22 +268,25 @@ def thermal_target(q, history, content, get):
         if jobs["total_count"] != 1 or len(jobs["jobs"]) != 1 or not rejected(q, history[1], jobs["jobs"], get):
             return
         target = "stitch-pc-%d" % latest["id"]
-    if thermal_retry.proven(HOME, q, target, get):
-        return target
+    proof = thermal_retry.proven(HOME, q, target, get)
+    return target if proof else proof
 
 
 def thermal_action(q, history, content, get):
     latest = history[0]
     target = thermal_target(q, history, content, get)
-    if not target:
+    if target is None:
         return
     receipt = thermal_receipt(q)
     if latest["run_attempt"] == 1:
         if (latest["status"] == "completed" and latest["conclusion"] == "failure"
                 and not receipt.exists() and time.time() * 1000 < q["thermal"]["until"]):
-            return "thermal-retry"
+            if target:
+                return "thermal-retry"
+            if re.fullmatch("[a-f0-9]{64}", q.get("thermalId", "")):
+                return "thermal-declined"
         return
-    if latest["status"] != "queued" or not receipt.is_file():
+    if not target or latest["status"] != "queued" or not receipt.is_file():
         return
     data = get("/actions/runs/%d/attempts/2/jobs?per_page=100" % latest["id"])
     if data["total_count"] != 1 or len(data["jobs"]) != 1:
@@ -464,6 +471,11 @@ def process(q, eligible=None):
         return False
     if not current(q, api(repo, "/pulls/%d" % q["pr"])):
         return False
+    if action == "thermal-declined":
+        if decide(q, lambda path: api(repo, path)) != action:
+            return False
+        queue(decline=q["thermalId"])
+        return True
     if action == "thermal-retry":
         import thermal
         if not thermal.retry_ready():

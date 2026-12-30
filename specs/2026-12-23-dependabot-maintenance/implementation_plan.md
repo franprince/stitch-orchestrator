@@ -11,3 +11,7 @@
 9. Route inconclusive Codex diagnoses to a single Claude session with constrained actions. Validate correlation, evidence, quotas and expiry.
 10. Test replays, timeouts, policy violations and recovery through a fresh successful check. Verify routine configuration, deployment and worker state.
 11. Expose active and recent Dependabot status in the dashboard snapshot, render **Mantenimiento de Dependabot** in **Estado del servicio** and the clickable **Dependabot activo** batch-hold indicator in **Mapa de lotes** with automatic three-minute expiry without updates, preserve `dependency_prs` history on Loops import removal, and keep operator docs and tests in sync.
+
+## Shared project turns
+
+Use verified imports for discovery and check shared project capacity before executing maintenance or claiming a review.

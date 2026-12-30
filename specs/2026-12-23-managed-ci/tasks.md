@@ -48,3 +48,40 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Verified a saturated review queue, invalid empty replies, eventual authenticated results and fair rotation. A malformed commit never grants approval.
 - [x] Reproduced the active task transition after successful CI, expiry and revision changes. Operator guides and help updated. Biome, TypeScript, 1,385 Bun tests and 101 PC tests passed locally. The deployment is verified separately.
+
+## Per-project runner override
+
+- [x] Tested per-project choices, rejected unsupported modes, pauses, stale writes, manual routing and automatic expiry.
+- [x] Verified Biome, typecheck, 1,389 Bun tests and 105 dispatcher tests. Documented timer installation and rollback. Production verification follows the merged release.
+
+## Rebuild selections with stale test merges
+
+- [x] Reproduced the stale first parent on compatible approved branches. No stale tree can be published, even when just one source is stale.
+- [x] Exercised divergent ancestry, update gating, interruption, missing responses and fresh selection. Checked guides, Biome, TypeScript, 1,391 Bun tests and 105 PC tests locally. Production verification is separate.
+
+## Completed PC review results in the Bookmark Save queue
+
+- [x] Reproduce a saturated queue missing completed Codex decisions, then exercise head mismatches, incomplete and failed claims, two cycles of rotation and no automatic approval from ordering alone.
+- [x] Keep the existing admission and CI checks intact. Update operator and PC documentation and panel help.
+
+- [x] Verify exclusive group progress across polls, queued repairs and resumed selection.
+
+- [x] Replay inherited tasks, restart, and PC offer admission after the last task completes.
+
+- [x] Verify the scheduler hands fresh compatible offers to selection before unrelated work, still admits up to four members and lets repairs proceed when no group can form.
+
+- [x] Exercise an approved individual followed by another repair, missing and unrelated approvals, workspace isolation, expiry and feedback admission through a restart.
+
+## Shared project turns
+
+- [x] Use the registry to select CI candidates and preserve verified workflow and runner restrictions. Resolve active groups by workspace.
+
+## Group selection after an interruption
+
+- [x] Reproduce a lost collection window and an unrelated repair taking a ready turn. Check recovery across a restart, changed inputs, stale waits, eligible individual checks and compatible alternatives.
+
+## Independent PR review and evidence renewal
+
+- [x] Verify queue availability and exclusion with actual task and review claims.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.

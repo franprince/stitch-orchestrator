@@ -1,6 +1,10 @@
 # Managed project CI
 
-Install real PR checks for Bookmark Save and future managed projects that lack CI. Preserve existing workflows. Keep the worker's token read-only for Actions. Execute only trusted same-repository jobs in disposable PC guests after proving a GitHub billing refusal, and require fresh successful checks for the current PR and develop commits. Preserve review subscriptions, deduplication, pauses and all existing merge controls.
+Status — Done
+
+Apply the same CI eligibility rules to every [imported project](../2026-12-22-loops-to-great/spec.md#one-import-registry). Install real PR checks where authorized and missing. Preserve existing workflows. Keep the worker's token read-only for Actions. Run only trusted same-repository jobs in disposable PC guests. Require a proven billing refusal for fallback and a verified direct route for an explicit PC policy. Require fresh successful checks for the current PR and develop commits. Preserve review subscriptions, deduplication, pauses and all existing merge controls.
+
+Bookmark Save is a regression case for the shared grouping and CI policies below. Apply each policy to any import that meets its requirements. A repository name cannot enable, exclude or prioritize a feature. Test identical selection and runner decisions for another verified import with the same policy. Keep a project with missing runner evidence blocked from that route.
 
 ## Recovery for imported Loop PRs
 
@@ -16,13 +20,15 @@ An approved private Loop PR can predate managed CI. Require the verified ancesto
 
 If Stitch reports a failed task due to Actions billing, allow an approved private managed PR to reach CI without reporting a code defect. A task summary never proves billing. Require the PC to verify the refusal and replacement on the current pair before asking Stitch to finish the task. Keep failed tasks out of merge and batch admission. Never repeat a confirmed or uncertain repair.
 
-## Billing-aware routing for Bookmark Save
+## Billing-aware routing
 
-Fran requested implementation, merge, deployment and automatic verification. For private Bookmark Save Loop PRs, remember a proven hosted billing refusal for one hour. During that window queue the first check directly on the PC. Return to GitHub automatically for the next check at expiry. Only a new billing refusal can reopen the window. Preserve explicit GitHub-only mode, pauses, independent approval, exact commit and workflow checks, disposable execution and real failure handling. Never use a probe result to approve a different commit.
+Fran requested implementation, merge, deployment and automatic verification. For private Loop PRs eligible for billing fallback, remember a proven hosted billing refusal for one hour. During that window queue the first check directly on the PC. Return to GitHub automatically for the next check at expiry. Only a new billing refusal can reopen the window. Preserve explicit GitHub-only mode, pauses, independent approval, exact commit and workflow checks, disposable execution and real failure handling. Never use a probe result to approve a different commit.
 
-## Combined Bookmark Save PRs
+## Combined PRs within an imported project
 
-Select compatible, approved and completed Loop changes before updating branches. Combine only distinct reviewed paths from GitHub merge trees with verified parents on the same develop. Keep original heads intact. Limit each group to the configured size and current review capacity. Require a successful combined check, current approvals and unchanged inputs before a merge preserving ancestry. Keep billing recovery for individual tasks. Reconcile the selected group after restart and separate failures.
+Submit individual and grouped work through the [global batch planner](../2026-12-25-batch-planner/spec.md#one-planner-for-all-projects). A compatible group, its member PRs and its running CI share one project turn. A queued PC job retains its safety checks and becomes active only on confirmed execution. Verify that an unrelated project can use free capacity during a passive wait. Reconcile existing groups before issuing new work after restart.
+
+Select compatible, approved and completed Loop changes from the same repository before updating branches. Combine only distinct reviewed paths from GitHub merge trees with verified parents on the same develop. Keep original heads intact. Limit each group to the configured size and current review capacity. Require a successful combined check, current approvals and unchanged inputs before a merge preserving ancestry. Keep billing recovery for individual tasks. Reconcile the selected group after restart and separate failures.
 
 An individual billing confirmation may stay pending while two or more independent completed changes form a group. Keep the waiting PR out of the group and revalidate it when the group finishes.
 
@@ -30,20 +36,46 @@ An integration with a live PC request may wait for capacity for up to 24 hours f
 
 ## Pending direct runs
 
-Recognize a pending direct Bookmark Save run only when its unique matching job is queued and unassigned. Keep existing approval, base refresh and merge requirements.
+Recognize a pending direct run only when its unique matching job is queued and unassigned. Keep existing approval, base refresh and merge requirements.
 
 ## Keep an individual turn after a branch update
 
-A confirmed worker update of the first individual Bookmark Save PR keeps its place for up to 15 minutes from the request while the new head is reviewed. Only a fresh offer for that head can restore individual CI selection. Expiry, an ambiguous update, a different source or another push must release the reservation. Preserve the order of existing individual work when splitting unrelated groups. All existing review, task, base and CI checks still apply.
+A confirmed worker update of the first individual PR keeps its place for up to 15 minutes from the request while the new head is reviewed. Only a fresh offer for that head can restore individual CI selection. Expiry, an ambiguous update, a different source or another push must release the reservation. Preserve the order of existing individual work when splitting unrelated groups. All existing review, task, base and CI checks still apply.
 
-## Recover stalled Bookmark Save tasks
+## Recover stalled tasks
 
-A verified open, private Bookmark Save PR may require new evidence before it can be reviewed. Detect a confirmed excess over the line limit, an unaddressed request for regression coverage and a confirmed wait on a failed task. Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
+A verified open, private PR may require new evidence before it can be reviewed. Detect a confirmed excess over the line limit, an unaddressed request for regression coverage and a confirmed wait on a failed task. Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
 
 ## Inline lint evidence after a reminder
 
-A previously unrecognized file-level ESLint import restriction in a test may provide regression evidence. Compare each newly forbidden import with the exact rejected proposal. A same-commit reminder in Bookmark Save can return to review only for a confirmed response on an approved revision, the identical outstanding requirement and newly recognized evidence. Preserve the requirement, active task, review and CI gates. Mere explanation, old rules and weaker settings cannot supply evidence.
+A previously unrecognized file-level ESLint import restriction in a test may provide regression evidence. Compare each newly forbidden import with the exact rejected proposal. A same-commit reminder can return to review only for a confirmed response on an approved revision, the identical outstanding requirement and newly recognized evidence. Preserve the requirement, active task, review and CI gates. Mere explanation, old rules and weaker settings cannot supply evidence.
 
 ## Keep independent reviews moving during CI
 
-Allow ordinary work to rotate when repeat visits to unselected approvals and incomplete reviews fill all four project slots. Preserve requested reviews, current PC confirmations, selected members and branch reservations. Empty commits without an authenticated message supply no verdict and cannot trigger a duplicate session or a provider transfer. A confirmed request for task completion may retain its individual turn for 15 minutes during the active response. It cannot authorize CI, batching or a merge.
+Allow ordinary work to rotate when repeat visits to unselected approvals and incomplete reviews fill the four source checks within one project. Preserve requested reviews, current PC confirmations, selected members and branch reservations. Empty commits without an authenticated message supply no verdict and cannot trigger a duplicate session or a provider transfer. A confirmed request for task completion may retain its individual turn for 15 minutes during the active response. It cannot authorize CI, batching or a merge.
+
+## Per-project runner override
+
+Keep Automatic as the default and preserve GitHub-only behavior. Allow persistent PC selection per project with a verified direct route. Require evidence for the selected repository, workflow and individual PR or group. No selection can authorize a runner, bypass approval, change another project or affect release checks.
+
+## Rebuild selections with stale test merges
+
+A potential merge from a previous develop cannot be used for a combined check. For selected, approved and completed sources only, allow the existing pinned branch synchronization when the old test merge has the exact second parent and a verified earlier develop as its first parent. Respect the individual CI turn, current controls, branch and workflow checks. Never combine a stale tree or authorize integration from the previous review. Require fresh review and CI.
+
+## Completed PC review results
+
+For every import using grouped integration, the shared planner must consider completed Codex approvals on the current PR head for group selection. Give a returned repair or failed task a bounded opportunity while the backlog rotates. Do not treat partial, failed, superseded or waiting Codex claims as pending Claude refs. Preserve selected members, live confirmations and all revalidation before effects.
+
+An active group owns the repository until its CI and integration finish. Only its members may advance. Other repositories remain independent.
+
+A queued PC review must wait while its own task is active, or while ownership cannot be verified, including after restart. Independent read-only reviews share the global capacity limit.
+
+A set of compatible PRs revalidated together in this cycle must reach batch selection before a different task can take the project for a repair. Keep the one-project turn, all current-source checks and the limit of four reviewed sources. An old approval or an overlapping pair cannot defer a repair on its own.
+
+An individual CI reservation with fresh approval after a worker sync must reach selection before any other task can take the turn. Do not start another task on the same repository while an individual reservation is live or after dispatching feedback until a successful board read. Other repositories remain eligible. A reservation alone never authorizes CI or a merge.
+
+A current approval for the same PR, head and base may use the five minutes already spent collecting a group across a restart, a long active task or an unrelated repair. The clock alone cannot reserve a project or authorize a check. Expire an old unmatched wait after an available pass. A fresh compatible set still has priority. Select a ready individual before handing the project to another repair, including a verified individual billing request.
+
+## Independent PR review and evidence renewal
+
+A confirmed Stitch task may yield spare capacity for read-only review of a different, independently verified Loop PR. Exclude shared work, expired observations, unconfirmed sends and competing writes. Preserve every CI gate and the project writer.

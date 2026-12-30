@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test";
-import { type Approved, BookmarkGroup, compatible } from "./bookmark-group";
 import { GITHUB_OWNER } from "./config";
-import { type API, bookmarkPublisher } from "./github";
+import { registeredProject } from "./fixtures/project";
+import { type API, batchPublisher } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
-import { LoopEffects } from "./loop-effects";
 import { managedWorkflow } from "./managed-ci";
+import { declineThermal, requests } from "./pc-queue";
+import { type Approved, compatible, ProjectBatch } from "./project-batch";
+import { publishSelection } from "./project-publication";
 import { fullName, Queue } from "./queue";
+import { ReviewControls } from "./quota";
+import { LoopEffects } from "./review/receipts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
 const base = sha(1),
@@ -17,6 +21,7 @@ const workflow = Buffer.from(
 ).toString("base64");
 function fixture() {
   const { db } = new Queue();
+  const completed = new Date(Date.now() - 1000).toISOString();
   const effects = new LoopEffects(db);
   const calls: string[] = [];
   let branch = "";
@@ -34,6 +39,7 @@ function fixture() {
     review: false,
     ready: true,
     badCommit: false,
+    stale: new Set<number>(),
     onPull: undefined as ((n: number, pull: any) => void) | undefined,
   };
   let pullReads = 0;
@@ -63,7 +69,10 @@ function fixture() {
       if (path === "git/commits/" + sha(n + 10))
         return {
           sha: sha(n + 10),
-          parents: [{ sha: config.changed ? head : base }, { sha: sha(n) }],
+          parents: [
+            { sha: config.stale.has(n) ? sha(22) : config.changed ? head : base },
+            { sha: sha(n) },
+          ],
           tree: { sha: sha(n + 20) },
         };
       if (path === "git/trees/" + sha(n + 20) + "?recursive=1") {
@@ -145,7 +154,7 @@ function fixture() {
           {
             id: 49 + config.attempt,
             runner_name: config.runner,
-            completed_at: new Date(Date.now() - 1000).toISOString(),
+            completed_at: completed,
             run_id: 40,
             run_attempt: config.attempt,
             head_sha: head,
@@ -181,9 +190,10 @@ function fixture() {
     throw Error("unexpected " + path);
   };
   const boot = (now = 1) =>
-    new BookmarkGroup(
+    new ProjectBatch(
       db,
       effects,
+      repo,
       "w",
       5,
       () => config.live,
@@ -196,7 +206,7 @@ function fixture() {
     for (const item of offers.slice(0, n)) group.offer(item);
     await group.advance(heads);
   };
-  return { db, calls, config, heads, offers, boot, tick };
+  return { db, calls, config, heads, offers, boot, tick, api };
 }
 test("select compatible reviewed heads first; a restart dispatches the one combined job and merges only after real checks", async () => {
   const s = fixture();
@@ -263,8 +273,39 @@ test("a mismatch in the merge parents, extra files, pauses and missing approval 
   await s.tick(1, 300001);
   expect(s.boot().solo(8, sha(8))).toBeTrue();
 });
+test("only a matching fresh offer can reuse time spent collecting before an interruption", async () => {
+  for (const mode of ["same", "busy", "unmatched", "head", "base", "lost", "pair"]) {
+    const s = fixture();
+    const first = s.offers[0];
+    if (mode === "lost") {
+      const interrupted = s.boot();
+      interrupted.offer(first);
+      interrupted.rememberCollection();
+    } else await s.tick(1);
+    const later = 20 * 60000;
+    if (mode === "busy" || mode === "unmatched")
+      await s.boot(later).advance(s.heads, undefined, mode === "busy");
+    const next = s.boot(later + 60000);
+    const revision = mode === "head" ? sha(18) : sha(8);
+    s.heads.set(8, revision);
+    expect(next.readyToSelect).toBeFalse();
+    next.offer({
+      ...first,
+      item: { ...first.item, head_sha: revision },
+      base: mode === "base" ? sha(19) : base,
+    });
+    if (mode === "pair") next.offer(s.offers[1]);
+    const ready = ["same", "busy", "lost", "pair"].includes(mode);
+    expect(next.readyToSelect, mode).toBe(ready);
+    await next.advance(s.heads);
+    expect(s.boot().solo(8, revision), mode).toBe(ready && mode !== "pair");
+    expect(s.boot().integrating, mode).toBe(mode === "pair");
+    if (mode !== "pair") expect(s.calls).toEqual([]);
+  }
+});
+
 test("the integration writer cannot update source refs, publish to another base or merge", () => {
-  const api = bookmarkPublisher("a".repeat(32));
+  const api = batchPublisher(repo, "a".repeat(32));
   for (const path of ["git/refs", "pulls", "pulls/8/merge", "git/refs/heads/develop"])
     expect(() =>
       api(path, "POST", { ref: "refs/heads/develop", sha: head, base: "main" }),
@@ -334,6 +375,27 @@ test("an unstarted hosted attempt can wait for the PC but cannot authorize merge
   s.config.base = sha(44);
   await s.tick(2, 70 * 60000);
   expect(s.calls.slice(4)).toEqual(["PATCH pulls/20"]);
+});
+
+test("a verified non-timeout releases the failed group on the next cycle without a rerun", async () => {
+  const s = fixture();
+  registeredProject(s.db, repo);
+  new ReviewControls(s.db);
+  await s.tick();
+  await s.tick();
+  s.config.runner = "stitch-abcdef1234567890";
+  s.config.job = "failure";
+  await s.tick();
+  const [request] = requests(s.db, [repo]);
+  if (!("thermalId" in request) || !request.thermalId) throw Error("No thermal inspection");
+  expect(request.thermalId).toMatch(/^[a-f0-9]{64}$/);
+  expect(s.calls).toHaveLength(4);
+  expect(declineThermal(s.db, [repo], request.thermalId)).toBeTrue();
+  expect(requests(s.db, [repo])).toEqual([]);
+  expect(pendingChecks(s.db, [repo])).toEqual([]);
+  await s.tick();
+  expect(s.calls.slice(4)).toEqual(["PATCH pulls/20"]);
+  expect(s.boot().solo(8, sha(8))).toBeTrue();
 });
 
 test("a direct PC timeout keeps the group intact until a real, separately verified retry succeeds", async () => {
@@ -494,9 +556,10 @@ test("combinedTree runs base and all 4 offer pipelines concurrently in 4 waves a
     throw Error("unexpected " + method + " " + path);
   };
 
-  const group = new BookmarkGroup(
+  const group = new ProjectBatch(
     db,
     effects,
+    repo,
     "w-parallel",
     4,
     () => true,
@@ -671,9 +734,10 @@ test("combinedTree rejects deletions, mode/type switches, overlapping paths, ext
       }
       throw Error("unexpected " + method + " " + path);
     };
-    const group = new BookmarkGroup(
+    const group = new ProjectBatch(
       db,
       effects,
+      repo,
       "w-" + mode,
       4,
       () => true,
@@ -685,9 +749,10 @@ test("combinedTree rejects deletions, mode/type switches, overlapping paths, ext
     await group.advance(heads);
     expect(calls).toEqual([]);
     // Rejection triggers done(true), splitting the batch so member 8 becomes solo.
-    const next = new BookmarkGroup(
+    const next = new ProjectBatch(
       db,
       effects,
+      repo,
       "w-" + mode,
       4,
       () => true,
@@ -759,4 +824,110 @@ test("an unrelated failed combination cannot push an existing individual PR behi
   s.heads.delete(10);
   await s.tick(0);
   expect(s.boot().solo(8, sha(8))).toBeTrue();
+});
+
+test("an outdated GitHub test merge refreshes only selected stale sources and cannot create an integration", async () => {
+  for (const mode of ["one", "both", "failed", "paused", "wrong-parent", "individual", "invalid"]) {
+    const s = fixture();
+    const updates: number[] = [];
+    for (const o of s.offers) {
+      if (mode !== "one" || o.item.pr === 9) s.config.stale.add(o.item.pr);
+      o.refresh = async (previous) => {
+        expect(previous).toBe(sha(22));
+        updates.push(o.item.pr);
+        if (mode === "paused") s.config.live = false;
+        return mode !== "failed";
+      };
+    }
+    if (mode === "invalid") s.offers[1].check = async () => undefined;
+    if (mode === "wrong-parent")
+      s.offers[1].check = async () => ({
+        mergeable: true,
+        head: { sha: sha(81) },
+        merge_commit_sha: sha(19),
+      });
+    if (mode === "individual") {
+      s.heads.set(11, sha(11));
+      const first = s.boot();
+      first.individual(11, sha(11));
+      await first.advance(s.heads);
+    }
+    await s.tick();
+    expect(updates, mode).toEqual(
+      mode === "one"
+        ? [9]
+        : mode === "both"
+          ? [8, 9]
+          : ["paused", "failed"].includes(mode)
+            ? [8]
+            : [],
+    );
+    expect(s.calls).toEqual([]);
+    if (mode === "individual") expect(s.boot().solo(11, sha(11))).toBeTrue();
+    if (mode === "both") {
+      s.heads.set(8, sha(41));
+      s.heads.set(9, sha(42));
+      await s.tick(0);
+      expect(s.calls).toEqual([]);
+      expect(s.boot().solo(8, sha(8))).toBeFalse();
+      expect(s.boot().solo(8, sha(41))).toBeFalse();
+    }
+  }
+});
+
+test("a single selected for the branch writer keeps its turn after a restart", async () => {
+  const s = fixture();
+  await s.tick(1);
+  const next = s.boot(300001);
+  next.offer(s.offers[0]);
+  const admitted: number[] = [];
+  await next.advance(s.heads, undefined, false, (items) =>
+    admitted.push(...items.map((o) => o.item.pr)),
+  );
+  expect(admitted).toEqual([8]);
+  expect(s.boot(300002).solo(8, sha(8))).toBeTrue();
+});
+
+test("CI writers accept the same exact combined tree and reject extra edits or changed reviews", async () => {
+  for (const change of ["none", "extra", "feedback", "stale"]) {
+    const s = fixture();
+    s.config.more = change === "extra";
+    s.config.review = change === "feedback";
+    s.config.changed = change === "stale";
+    const api: API = async (path, method, data) => {
+      const offer = s.offers.find((o) => path === "pulls/" + o.item.pr);
+      if (!offer) return s.api(path, method, data);
+      const { item } = offer;
+      return {
+        ...((await offer.check()) as object),
+        number: item.pr,
+        state: "open",
+        merged: false,
+        labels: [],
+        draft: false,
+        head: { ref: item.branch, sha: item.head_sha, repo: origin },
+        base: { ref: "develop", sha: base },
+      };
+    };
+    const id = "d".repeat(32);
+    const result = await publishSelection(
+      api,
+      {
+        id,
+        started: Date.now(),
+        repo,
+        state: "awaiting",
+        attempt: 1,
+        items: s.offers.map((o) => o.item),
+        base_sha: base,
+      },
+      "stitch/integration-" + id,
+      () => true,
+    );
+    if (change === "none") expect(result).toEqual({ head, pr: 20 });
+    else {
+      expect(result).toBeUndefined();
+      expect(s.calls).not.toContain("POST git/refs");
+    }
+  }
 });

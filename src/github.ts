@@ -5,15 +5,33 @@ import { jobLog } from "./dependency-log";
 import { reviewable } from "./eligibility";
 import { ownRepo } from "./loop-api";
 import { builtins, fullName, type Repo, slug, targets } from "./queue";
+import { routineRead } from "./review/claude";
+import { codexCommand } from "./review/codex";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
+
+// Keep write authority at the GitHub boundary. The planner never selects
+// a reviewer or a project from a list of credentials.
+export function publicationAccess(
+  repo: string,
+  writer?: (repo: string) => boolean,
+  workflow?: string | null,
+) {
+  const protectedPR = repo === ownRepo;
+  const externalWriter = !protectedPR && !!writer?.(repo) && !workflow;
+  return {
+    protectedPR,
+    externalWriter,
+    handoff: protectedPR || externalWriter,
+    combine: !protectedPR && (!!workflow || externalWriter),
+    synchronize: !protectedPR && !Object.hasOwn(builtins, repo),
+  };
+}
 
 export function github(repo: Repo): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
   return repository(repo);
 }
-
-export const codexCommand = "@codex review";
 
 // Manual conflict resolution never registers the orchestrator as a batch
 // target. No operation here can merge a PR or update develop.
@@ -61,14 +79,6 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
       return api(ref, method, { sha: update.sha, force: false });
     throw Error("Invalid conflict operation");
   };
-}
-
-// Read the result only from a review branch and the commit it names.
-function routineRead(path: string) {
-  return (
-    /^git\/matching-refs\/heads\/claude\/review-[a-f0-9]{32}$/.test(path) ||
-    /^commits\/[a-f0-9]{40}$/.test(path)
-  );
 }
 
 // Shared read allowlist for PR-scoped clients.
@@ -588,6 +598,26 @@ export function dependencyAPI(repo: string, request = fetch): API {
   };
 }
 
+// Discovery may inspect a new import without granting a batch or PR writer.
+export function projectAPI(repo: string): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, fetch, true);
+  return (path, method = "GET", body) => {
+    if (
+      method !== "GET" ||
+      body ||
+      !(
+        path === "" ||
+        path === "branches/develop" ||
+        path === "actions/workflows?per_page=100" ||
+        /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path)
+      )
+    )
+      throw Error("Invalid project read");
+    return api(path);
+  };
+}
+
 // Dashboard reads include the orchestrator and imported projects without granting a writer.
 export function postMergeAPI(repo: string, request = fetch): API {
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
@@ -605,11 +635,11 @@ export function postMergeAPI(repo: string, request = fetch): API {
   };
 }
 
-// The managed Loop integrator can publish a new candidate only in Bookmark
-// Save's dedicated namespace. Source branches and develop have no ref writer.
-export function bookmarkPublisher(id: string, request = fetch): API {
-  if (!/^[a-f0-9]{32}$/.test(id)) throw Error("Invalid group");
-  const api = repository("bookmark-save", request);
+// Only the integration namespace is writable. Never modify a source branch or develop.
+export function batchPublisher(repo: string, id: string, request = fetch): API {
+  if (repo === ownRepo || !/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo) || !/^[a-f0-9]{32}$/.test(id))
+    throw Error("Invalid group");
+  const api = repository(repo, request);
   const branch = "stitch/integration-" + id;
   const ref = "refs/heads/" + branch;
   return (path, method = "GET", body) => {

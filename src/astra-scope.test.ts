@@ -208,7 +208,7 @@ test("a later Loop sync can resolve a saved scope doubt for the same evidence", 
   expect(s.calls[1].input).toBe(s.calls[0].input);
 });
 
-test("an integration waiting on PC drains deferred scope calls without starting another batch", async () => {
+test("an integration waiting on PC defers unrelated scope calls without starting another batch", async () => {
   const s = fixture();
   const w = s.worker;
   w.q.replace(repo, [s.pull]);
@@ -240,8 +240,8 @@ test("an integration waiting on PC drains deferred scope calls without starting 
   await w.tick([repo]);
   await Bun.sleep(0);
   await s.build().tick([repo]);
-  expect(w.eligibility().get(repo + ":378:" + head)?.status).toBe("eligible");
-  expect(s.calls).toHaveLength(1);
+  expect(w.eligibility().get(repo + ":378:" + head)?.status).not.toBe("eligible");
+  expect(s.calls).toHaveLength(0);
   expect(w.all().map((b) => b.id)).toEqual(["waiting"]);
 });
 

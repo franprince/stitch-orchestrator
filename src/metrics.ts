@@ -5,10 +5,10 @@ import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
-import { codexBot, codexSummary } from "./github-review";
 import { waitingOnPC } from "./pc-ci";
 import { type Repo, slug } from "./queue";
-import { primaryTier, thresholds } from "./review-model";
+import { codexBot, codexSummary } from "./review/github-review";
+import { primaryTier, thresholds } from "./review/review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
 import type { Batch } from "./worker";
 
@@ -239,6 +239,7 @@ export function batchSummaries(history: Batch[]) {
     verdict: reviewVerdict(batch),
     cli: batch.primaryReviews !== undefined && !batch.cloud,
     cloud: !!batch.cloud,
+    ...(batch.selected && { selected: true, selectionReviewer: batch.selectionReviewer }),
     integrationSent: !!batch.session,
     items: batch.items.map((item) => {
       const primary = primarySummary(batch, item.pr);
@@ -312,6 +313,7 @@ const moreFilesConcurrency = 4;
 const loopPRChunkSize = 500;
 
 export class Metrics {
+  activity?: import("./activity").Activity;
   constructor(public db: Database) {
     db.run(`
       CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
@@ -757,7 +759,9 @@ export class Metrics {
     interval = 300000,
   ) {
     if (this.stopping) return;
-    await this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
+    const work = () =>
+      this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
+    await (this.activity ? this.activity.run("Actualizar PRs y checks de GitHub", work) : work());
     if (this.stopping) return;
     this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, interval), interval);
   }

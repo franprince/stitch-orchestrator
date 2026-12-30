@@ -1,10 +1,10 @@
-import { autonomousHold, groupableRecovery, reservations } from "./auto-recovery";
+import { autonomousHold, groupableRecovery, projectOwner, reservations } from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { type BatchReasonCode, formatBatchReason, formatKnownBatchReason } from "./reasons";
-import { exceedsGroupSize, largeChange } from "./review-model";
+import { exceedsGroupSize, largeChange } from "./review/review-model";
 import { blockedReview, mismatchedSession } from "./review-report";
 import type { Batch, NewerBatchLookup, Worker } from "./worker";
 
@@ -34,6 +34,8 @@ type Pull = Row & {
   canMerge: boolean;
   pendingReview?:
     | "codex-queued"
+    | "codex-expired"
+    | "codex-result"
     | "codex-running"
     | "codex-unknown"
     | "api"
@@ -51,7 +53,7 @@ type Pull = Row & {
 type Context = {
   history: Batch[];
   batchRepos: string[];
-  quota: ReturnType<Worker["budget"]>;
+  quota: ReturnType<Worker["budget"]> & { usedTurns?: number; reservedRepos?: string[] };
   credit?: { remaining: number; nextAt: number | null };
   stopped: string[];
   publishing: string[];
@@ -171,6 +173,22 @@ const githubOnly =
 
 const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
 
+// A queued replacement normally has project priority. Only a confirmed
+// admission wait lets the planner consider unrelated PRs in this cycle.
+export function displayReservation(reserved: Map<number, Batch>, worker: Worker) {
+  const owner = projectOwner(reserved);
+  if (owner?.state === "recovering" && owner.items.length === 1) {
+    const next = owner.recovery?.find((r) => r.pr === owner.items[0].pr && r.status === "queued");
+    if (next?.sha) {
+      const target = { repo: owner.repo, num: next.pr, sha: next.sha };
+      const note = worker.planningNote(target);
+      if (note?.waitingForLoop && worker.requests.get(target)?.error !== null)
+        return { loopWait: { pr: next.pr, reason: note.reason } };
+    }
+  }
+  return { owner };
+}
+
 // Classify a snapshot without making GitHub calls or changing dispatch decisions.
 export function processingFor({
   history,
@@ -183,6 +201,8 @@ export function processingFor({
   policies,
   hasNewerBatch,
 }: Context) {
+  const occupied =
+    (quota.usedTurns ?? quota.activeRepos.length) + (quota.reservedRepos?.length ?? 0);
   const byId = new Map(history.map((b) => [b.id, b]));
   const byRepo = Map.groupBy(history, (batch) => batch.repo);
   const projects = new Map(
@@ -210,7 +230,7 @@ export function processingFor({
         {
           stop,
           active,
-          retry: retry ?? held.values().next().value,
+          retry: retry ?? displayReservation(held, worker).owner,
           pc,
           pcReason,
           limit: reviewLimit(repo, quota),
@@ -250,6 +270,14 @@ export function processingFor({
         reason: "Stitch está trabajando en la tarea del PR. Se verificará el próximo commit.",
       };
     if (pending === "codex-queued") return waitingForLoop("En cola para Codex en la PC.");
+    if (pending === "codex-result")
+      return waitingForLoop(
+        "Revisión recibida. Loop verificará la tarea y la versión actual de develop antes de continuar.",
+      );
+    if (pending === "codex-expired")
+      return waitingForLoop(
+        "La PC no tomó la revisión en 5 minutos. Loop volverá a verificar el PR antes de ofrecerlo a Codex.",
+      );
     if (pending === "codex-running")
       return {
         status: "active",
@@ -262,8 +290,8 @@ export function processingFor({
     if (pending === "routine")
       return waitingForLoop(
         policies?.[repo]?.reviewer === "codex"
-          ? "En cola de revisión con Codex en la PC."
-          : "En cola de revisión con la rutina de Claude.",
+          ? "Pendiente de verificación antes de enviarlo a Codex en la PC."
+          : "Pendiente de verificación antes de enviarlo a la rutina de Claude.",
       );
   }
   function processing(row: Pull): Processing | undefined {
@@ -429,7 +457,10 @@ export function processingFor({
           (pcReason ?? "Se verificará de nuevo el alcance antes de actualizar el PR."),
       );
     if (pcReason) return eligible(pcReason);
-    const note = worker.planningNote(row);
+    const recorded = worker.planningNote(row);
+    const note =
+      recorded?.waitingForLoop && worker.requests.get(row)?.error === null ? undefined : recorded;
+    if (note?.waitingForLoop) return waitingForLoop(note.reason);
     if (note?.status === "blocked") return note;
     if (active)
       return eligible("Espera a que termine el lote " + active.id.slice(0, 7) + " del proyecto.");
@@ -442,7 +473,7 @@ export function processingFor({
         until: note.until,
         reason: note.reason + " las " + localTime.format(note.until) + " ART.",
       };
-    if (quota.activeRepos.length >= quota.parallelBatches) return eligible(full);
+    if (occupied >= quota.parallelBatches) return eligible(full);
     if (queued) {
       if (row.loopReassess)
         return eligible("Segunda opinión automática con Astra e integración con Opus.");
@@ -534,8 +565,7 @@ export function processingFor({
           status: "waiting",
           reason: `#${loop[0].num} · ${loop[0].processing!.reason}`,
         };
-      if (quota.activeRepos.length >= quota.parallelBatches)
-        return { ...base, status: "full", reason: full };
+      if (occupied >= quota.parallelBatches) return { ...base, status: "full", reason: full };
       const timed = candidates.find((r) => r.processing?.until);
       if (timed)
         return {

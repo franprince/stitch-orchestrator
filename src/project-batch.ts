@@ -1,19 +1,25 @@
 import type { Database } from "bun:sqlite";
 import { type Item, reviewable, writablePR } from "./candidate";
 import { GITHUB_OWNER } from "./config";
-import { type API, bookmarkPublisher, loopPullAPI } from "./github";
-import { githubFeedback } from "./github-review";
+import { type API, batchPublisher, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
-import { fingerprint, type LoopEffects, reviewSlots } from "./loop-effects";
 import { loopFallback, trustedCI } from "./managed-ci";
-import { createVerifiedCommit, mergeTree } from "./original-pr";
+import { createVerifiedCommit, testMerge } from "./original-pr";
+import { batchState, ensureBatchState } from "./project-evidence";
 import { fullName } from "./queue";
-import { batchExclusion, inspectionOnly, largeChange } from "./review-model";
+import { githubFeedback } from "./review/github-review";
+import { fingerprint, type LoopEffects } from "./review/receipts";
+import { batchExclusion, inspectionOnly, largeChange } from "./review/review-model";
 import { oid } from "./review-patch";
 
-const repo = "bookmark-save";
 const collectMs = 5 * 60000;
-export type Approved = { item: Item; base: string; check: () => Promise<unknown> };
+const individualMs = 45 * 60000;
+export type Approved = {
+  item: Item;
+  base: string;
+  check: () => Promise<unknown>;
+  refresh?: (previous: string) => Promise<boolean>;
+};
 type Member = { pr: number; sha: string };
 type Individual = Member & { reviewUntil?: number };
 type Group = {
@@ -25,7 +31,7 @@ type Group = {
   head?: string;
   pr?: number;
 };
-type State = {
+export type BatchState = {
   active?: Group;
   waiting?: { member: Member; since: number; base: string };
   separate?: Individual[];
@@ -34,10 +40,28 @@ type State = {
 const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
 const member = ({ item }: Approved) => ({ pr: item.pr, sha: item.head_sha });
 
-// At most four reviews reach this point per project and cycle. Try each
+// A new Stitch task would occupy the project before the selected PR's
+// next poll. Keep existing reviews and CI eligible during the reservation.
+export function hasIndividualTurn(
+  db: Database,
+  repo: string,
+  workspace?: string,
+  now = Date.now(),
+) {
+  if (!workspace) return false;
+  const state = batchState(db, repo, workspace);
+  if (!state) return false;
+  const selected = state.separate?.[0];
+  if (!selected) return false;
+  return selected.reviewUntil
+    ? now < selected.reviewUntil
+    : now - (state.since ?? 0) <= individualMs;
+}
+
+// Check up to four already reviewed sources independently of session capacity. Try each
 // subset so one large or overlapping change cannot strand a compatible set.
 export function compatible(offers: Approved[], size: number) {
-  const candidates = offers.slice(0, reviewSlots.project);
+  const candidates = offers.slice(0, 4);
   let best: Approved[] = [];
   for (let mask = 1; mask < 1 << candidates.length; mask++) {
     const subset = candidates.filter((_, i) => mask & (1 << i));
@@ -93,26 +117,30 @@ async function tree(api: API, sha: string) {
 
 // Use GitHub's test merge for each reviewed head against exactly the same
 // develop. Reject any additional change, mode switch or overlapping path.
-async function combinedTree(api: API, offers: Approved[]) {
+export async function combinedTree(api: API, offers: Approved[]) {
   const base = offers[0].base;
   const baseTree = async () => {
     const commit = await api("git/commits/" + base);
     if (commit.sha !== base || !oid.test(commit.tree?.sha)) throw Error("Missing base");
     return { sha: commit.tree.sha as string, files: await tree(api, commit.tree.sha) };
   };
-  const offerTree = async ({ check }: Approved) => {
-    const pull = await check();
+  const offerTree = async (offer: Approved) => {
+    const pull = await offer.check();
     if (!pull) return;
-    const merged = await mergeTree(api, pull, base);
-    if (!oid.test(merged)) return;
-    return tree(api, merged);
+    const merged = await testMerge(api, pull);
+    if (typeof merged === "string") return;
+    if (merged.base !== base) return { offer, previous: merged.base };
+    return tree(api, merged.tree);
   };
   const [origin, ...incomingTrees] = await Promise.all([baseTree(), ...offers.map(offerTree)]);
+  if (incomingTrees.some((t) => !t)) return;
+  const stale = incomingTrees.flatMap((t) => (t && "offer" in t ? [t] : []));
+  if (stale.length) return stale;
   const original = origin.files;
   const changes = new Map<string, Blob>();
   for (let i = 0; i < offers.length; i++) {
     const incoming = incomingTrees[i];
-    if (!incoming) return;
+    if (!(incoming instanceof Map)) return;
     const paths = new Set(offers[i].item.paths);
     for (const [path, next] of incoming) {
       const old = original.get(path);
@@ -142,35 +170,38 @@ async function combinedTree(api: API, offers: Approved[]) {
   return result.sha as string;
 }
 
-export class BookmarkGroup {
-  private state: State;
+export class ProjectBatch {
+  private state: BatchState;
   private offers: Approved[] = [];
   private individualChecks: Member[] = [];
   private now: number;
   constructor(
     private db: Database,
     private effects: LoopEffects,
+    private repo: string,
     private workspace: string,
     private size: number,
     private current: () => boolean,
-    private publisher = bookmarkPublisher,
+    private publisher = batchPublisher,
     private pull = loopPullAPI,
     now = Date.now(),
   ) {
     this.now = now;
-    db.run(
-      "CREATE TABLE IF NOT EXISTS bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)",
-    );
-    const row = db
-      .query<{ data: string }, [string]>("SELECT data FROM bookmark_groups WHERE workspace=?")
-      .get(workspace);
-    this.state = row ? JSON.parse(row.data) : {};
+    ensureBatchState(db);
+    this.state = batchState(db, repo, workspace) ?? {};
   }
   private save() {
-    this.db.run("INSERT OR REPLACE INTO bookmark_groups VALUES(?,?)", [
+    this.db.run("INSERT OR REPLACE INTO project_batch_state(repo,workspace,data) VALUES(?,?,?)", [
+      this.repo,
       this.workspace,
       JSON.stringify(this.state),
     ]);
+  }
+  get multiple() {
+    return this.size > 1;
+  }
+  get integrating() {
+    return !!this.state.active;
   }
   priority(pr: number, sha: string) {
     const { active, waiting, separate } = this.state;
@@ -203,8 +234,62 @@ export class BookmarkGroup {
       );
   }
   offer(value: Approved) {
-    if (value.item.incomplete) this.individual(value.item.pr, value.item.head_sha);
-    else this.offers.push(value);
+    if (value.item.incomplete) return this.individual(value.item.pr, value.item.head_sha);
+    this.offers.push(value);
+  }
+  rememberCollection() {
+    // Another task can end the pass before advance(). Save only the
+    // collection time, never the approval or a reservation.
+    if (this.integrating || this.state.separate?.length || !this.current()) return;
+    const [value] = this.candidates(() => true);
+    if (value && !this.sameWait(value)) {
+      this.state.waiting = { member: member(value), since: this.now, base: value.base };
+      this.save();
+    }
+  }
+  private sameWait(value: Approved) {
+    const { waiting } = this.state;
+    return !!waiting && matches(waiting.member, value.item) && waiting.base === value.base;
+  }
+  private collected(value: Approved) {
+    const { waiting } = this.state;
+    return (
+      this.size === 1 ||
+      (!!waiting && this.sameWait(value) && this.now - waiting.since >= collectMs)
+    );
+  }
+  private candidates(valid: (m: Member) => boolean) {
+    return compatible(
+      this.offers.filter(
+        (o) => valid(member(o)) && !this.state.separate?.some((m) => matches(m, o.item)),
+      ),
+      this.size,
+    );
+  }
+  // Only offers verified in this cycle can reserve the selection step.
+  // advance still validates the live heads and the combined tree.
+  get readyToSelect() {
+    if (this.integrating) return false;
+    const chosen = this.candidates(() => true);
+    if (chosen.length > 1) return true;
+    if (this.state.separate?.length) return false;
+    if (chosen.length) return this.collected(chosen[0]);
+    return !this.state.waiting && this.individualChecks.length > 0;
+  }
+  private reviewed(selected: Individual) {
+    return (
+      this.offers.some((o) => matches(selected, o.item)) ||
+      this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
+    );
+  }
+  get renewedIndividual() {
+    const first = this.state.separate?.[0];
+    return (
+      !this.integrating &&
+      first?.reviewUntil &&
+      this.now < first.reviewUntil &&
+      this.reviewed(first)
+    );
   }
   private done(split = false) {
     const group = this.state.active!;
@@ -214,7 +299,7 @@ export class BookmarkGroup {
     if (group.pr && group.head)
       loopFallback(
         this.db,
-        repo,
+        this.repo,
         group.pr,
         "stitch/integration-" + group.id,
         group.head,
@@ -228,7 +313,7 @@ export class BookmarkGroup {
   // review turn. The new revision must pass LoopReview before solo CI.
   private resumeUpdate(first: Individual, sha: string): Individual | undefined {
     const update = this.effects.latest(
-      repo,
+      this.repo,
       "loop-update-branch",
       this.workspace + "/pr/" + first.pr,
     );
@@ -242,7 +327,12 @@ export class BookmarkGroup {
     const reviewUntil = update.created + 15 * 60000;
     if (this.now < reviewUntil) return { pr: first.pr, sha, reviewUntil };
   }
-  async advance(heads: Map<number, string>, completing?: Member) {
+  async advance(
+    heads: Map<number, string>,
+    completing?: Member,
+    interrupted = false,
+    admit?: (selected: Approved[]) => void,
+  ) {
     const valid = (m: Member) => heads.get(m.pr) === m.sha;
     const state = this.state;
     if (!state.active && state.separate?.length) {
@@ -255,12 +345,9 @@ export class BookmarkGroup {
       const selected = state.separate[0];
       if (selected.reviewUntil) {
         if (this.now >= selected.reviewUntil) state.separate.shift();
-        else if (
-          this.offers.some((o) => matches(selected, o.item)) ||
-          this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
-        )
+        else if (this.reviewed(selected))
           state.separate[0] = { pr: selected.pr, sha: selected.sha };
-      } else if (this.now - (state.since ?? 0) > 45 * 60000) state.separate.shift();
+      } else if (this.now - (state.since ?? 0) > individualMs) state.separate.shift();
       // A reply to a completion request can temporarily put the selected
       // task back in ACTIVE. Keep its place only, never add it to heads.
       state.separate = state.separate.filter(
@@ -275,20 +362,20 @@ export class BookmarkGroup {
       if (first !== state.separate[0]) state.since = this.now;
       this.save();
     }
-    if (
-      state.waiting &&
-      (!valid(state.waiting.member) || this.now - state.waiting.since > 15 * 60000)
-    )
-      delete state.waiting;
     if (!state.active) {
       // A billing-only task is waiting on its own proof. It cannot join
       // a batch or reserve the entire project while the PC is unavailable.
-      const chosen = compatible(
-        this.offers.filter(
-          (o) => valid(member(o)) && !state.separate?.some((m) => matches(m, o.item)),
-        ),
-        this.size,
-      );
+      const chosen = this.candidates(valid);
+      // A running Stitch task excluded the other sources from inspection.
+      // An available pass still expires an unmatched wait after 15 minutes.
+      if (
+        state.waiting &&
+        (!valid(state.waiting.member) ||
+          (!interrupted &&
+            this.now - state.waiting.since > 15 * 60000 &&
+            !chosen.some((o) => this.sameWait(o))))
+      )
+        delete state.waiting;
       if (state.separate?.length && chosen.length < 2) {
         if (chosen.length && !state.waiting)
           state.waiting = { member: member(chosen[0]), since: this.now, base: chosen[0].base };
@@ -296,22 +383,41 @@ export class BookmarkGroup {
         return;
       }
       if (!chosen.length) {
-        if (!state.waiting && this.individualChecks.length) {
-          state.separate = this.individualChecks.slice(0, 1);
+        const individual = this.individualChecks.find(valid);
+        if (!state.waiting && individual) {
+          state.separate = [individual];
           state.since = this.now;
         }
         this.save();
         return;
       }
       const first = chosen[0];
-      if (chosen.length === 1) {
+      // Decide once, before handing the selected sources to a writer. A
+      // previous combined PR always stays with the publisher that opened it.
+      if (admit && (chosen.length > 1 || this.collected(first))) {
         if (
-          !state.waiting ||
-          !matches(state.waiting.member, first.item) ||
-          state.waiting.base !== first.base
+          !this.current() ||
+          !(await Promise.all(chosen.map((o) => o.check()))).every(Boolean) ||
+          !this.current()
         )
+          return;
+        if (chosen.length === 1) {
+          state.separate = [member(first)];
+          state.since = this.now;
+        }
+        delete state.waiting;
+        this.db
+          .transaction(() => {
+            this.save();
+            admit(chosen);
+          })
+          .immediate();
+        return;
+      }
+      if (chosen.length === 1) {
+        if (!this.sameWait(first))
           state.waiting = { member: member(first), since: this.now, base: first.base };
-        if (this.size === 1 || this.now - state.waiting.since >= collectMs) {
+        if (this.collected(first)) {
           state.separate = [member(first)];
           state.since = this.now;
           delete state.waiting;
@@ -326,7 +432,7 @@ export class BookmarkGroup {
       this.save();
     }
     const g = state.active;
-    const api = this.publisher(g.id);
+    const api = this.publisher(this.repo, g.id);
     const branch = "stitch/integration-" + g.id;
     const current = async () =>
       this.current() && (await api("branches/develop")).commit.sha === g.base && this.current();
@@ -349,7 +455,7 @@ export class BookmarkGroup {
       return;
     }
     const once = async (kind: string, run: () => Promise<string>) => {
-      const result = await this.effects.once(repo, "group-" + kind, this.workspace, g.id, run);
+      const result = await this.effects.once(this.repo, "group-" + kind, this.workspace, g.id, run);
       if (result.state !== "sent" || !result.result) throw Error("Unconfirmed group " + kind);
       return result.result;
     };
@@ -358,6 +464,31 @@ export class BookmarkGroup {
       const tree = await combinedTree(api, offered);
       if (!tree) {
         this.done(true);
+        return;
+      }
+      if (Array.isArray(tree)) {
+        // Never combine stale trees. A different individual already in CI
+        // can change develop again, so let that turn finish first.
+        if (!(await current())) return;
+        if (tree.some(({ offer }) => !offer.refresh)) {
+          this.done(true);
+          return;
+        }
+        if (state.separate?.length) {
+          this.done();
+          return;
+        }
+        for (const { offer, previous } of tree) {
+          if (!(await current())) return;
+          const refreshed = await offer.refresh?.(previous);
+          if (!this.current()) return;
+          if (!refreshed) {
+            this.done(true);
+            return;
+          }
+        }
+        // Only a fresh selection can use the updated heads.
+        this.done();
         return;
       }
       if (!(await current())) return;
@@ -407,18 +538,18 @@ export class BookmarkGroup {
       return;
     }
     const pr = g.pr;
-    const client = this.pull(repo, pr, head);
+    const client = this.pull(this.repo, pr, head);
     const path = "pulls/" + pr;
     const owned = (p: any) =>
       p.number === pr &&
       p.head?.ref === branch &&
       p.head.sha === head &&
-      p.head.repo?.full_name === fullName(repo) &&
+      p.head.repo?.full_name === fullName(this.repo) &&
       p.base?.ref === "develop" &&
-      p.base.repo?.full_name === fullName(repo) &&
+      p.base.repo?.full_name === fullName(this.repo) &&
       p.user?.login === GITHUB_OWNER;
-    const readyBookmarkPR = (p: any, requireClean = false) =>
-      writablePR(p, repo, pr, head) &&
+    const readyIntegrationPR = (p: any, requireClean = false) =>
+      writablePR(p, this.repo, pr, head) &&
       p.head?.repo?.private === true &&
       p.base?.repo?.private === true &&
       !p.requested_reviewers?.length &&
@@ -430,16 +561,18 @@ export class BookmarkGroup {
       this.done(!p.merged);
       return;
     }
-    if (!readyBookmarkPR(p) || !this.current()) return;
+    if (!readyIntegrationPR(p) || !this.current()) return;
     const fallback = {
-      ...loopFallback(this.db, repo, pr, branch, head, g.base),
+      ...loopFallback(this.db, this.repo, pr, branch, head, g.base),
       onPCWait: () => {
         if (!this.current()) return;
         g.lastPCWait = this.now;
         this.save();
       },
     };
-    const ci = stale ? "stale" : await loopCI(client, repo, pr, head, g.base, branch, fallback);
+    const ci = stale
+      ? "stale"
+      : await loopCI(client, this.repo, pr, head, g.base, branch, fallback);
     if (!this.current()) return;
     if (ci === "stale" || ci === "failed" || ci === "installation") {
       await once("close", async () => {
@@ -450,7 +583,7 @@ export class BookmarkGroup {
       this.done(ci === "failed" || ci === "installation" || expired);
       return;
     }
-    if (ci !== "passed" || !complete || !readyBookmarkPR(p, true)) return;
+    if (ci !== "passed" || !complete || !readyIntegrationPR(p, true)) return;
     const feedback = await githubFeedback(client, { pr, head_sha: head });
     if (
       feedback.requested ||
@@ -461,7 +594,7 @@ export class BookmarkGroup {
     const latest = await client(path);
     if (
       !owned(latest) ||
-      !readyBookmarkPR(latest, true) ||
+      !readyIntegrationPR(latest, true) ||
       latest.base.sha !== g.base ||
       !(await current())
     )
