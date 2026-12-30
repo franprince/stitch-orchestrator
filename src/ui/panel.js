@@ -104,7 +104,10 @@ function githubRateLimitMessage(retryAt, detail) {
     "Intentá de nuevo tras el reinicio."
   );
 }
-function githubRestCallout(retryAt, bodyText) {
+function githubRestCallout(
+  retryAt,
+  bodyText = "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+) {
   const box = div(
     "github-limit-callout",
     el(
@@ -3363,14 +3366,7 @@ function confirmMerge(r) {
       [reviewDisplay.model, feedbackStates[r[reviewDisplay.feedbackField]]],
       ["Destino", r.base],
     ),
-    ...(retryAt > 0
-      ? [
-          githubRestCallout(
-            retryAt,
-            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-          ),
-        ]
-      : []),
+    ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
     el(
       "p",
       "",
@@ -5418,7 +5414,7 @@ function healthDetail(options = {}) {
       : []),
     dependabotSection(expandDependabot),
     el("h3", "", "Sincronización con GitHub"),
-    ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
+    ...(retryAt > 0 ? [githubRestCallout(retryAt, reviewDisplay.quotaWait)] : []),
     syncStatusList(),
     el(
       "p",
