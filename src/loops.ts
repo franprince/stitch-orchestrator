@@ -726,7 +726,11 @@ export class Loops {
         }
       }
       for (const [insight, err] of this.dismissalErrors.get(p.repo) ?? []) {
-        if (visibleInsights.has(insight)) activeErrors.set(insight, err);
+        if (
+          visibleInsights.has(insight) &&
+          !(board && this.decisions?.isDismissalActive(board.workspace, insight))
+        )
+          activeErrors.set(insight, err);
       }
       const dismissalErrors = [...activeErrors.values()].sort((a, b) => b.at - a.at);
       const notes = new Map<string, string>();
@@ -863,6 +867,7 @@ export class Loops {
       this.retryAt(now),
       this.budget.routineRetryAt(undefined, now),
       this.decisions?.retryCooldownKey(now) ?? "",
+      this.decisions?.activeDismissalsKey() ?? "",
       repoState,
     ].join("|");
   }
@@ -1802,6 +1807,7 @@ export class Loops {
           )
         )
           return;
+        const release = this.decisions!.trackDismissal(board.workspace, insight);
         try {
           await this.api.dismiss!(repo, board, insight, plan.reason, "suggestion");
           this.decisions!.finishDismissal(board.workspace, insight, "SENT");
@@ -1839,6 +1845,8 @@ export class Loops {
             state,
             at: Date.now(),
           });
+        } finally {
+          release();
         }
       },
       () => stop || !current(),

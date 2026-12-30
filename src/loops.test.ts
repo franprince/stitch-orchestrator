@@ -5751,6 +5751,167 @@ test("retry_dismissal and clear_dismissal enforce optimistic revision, confirm t
   ).toBe("stale");
 });
 
+test("retry_dismissal progresses a retried insight in a multi-insight proposal despite sibling receipts", async () => {
+  const s = automaticExample(discardVote);
+  const multi = {
+    ...solution("a"),
+    insights: ["a", "b"],
+    problem: "Multi-insight duplicate",
+    goals: ["goal"],
+  };
+  s.source.solutions = [multi];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+  const initialDismissed: string[] = [];
+  s.api.dismiss = async (_r, _b, insight) => {
+    initialDismissed.push(insight);
+    throw new Refused("Stitch 403", 403);
+  };
+  await s.loops.tick();
+  expect(initialDismissed.toSorted()).toEqual(["a", "b"]);
+  const before = s.loops.view();
+  expect(before.projects[0].dismissalErrors.map((e) => e.insight).toSorted()).toEqual(["a", "b"]);
+
+  // Retry only insight "a" while sibling "b" remains REFUSED.
+  const retryA = s.loops.mutate(
+    new URLSearchParams({
+      action: "retry_dismissal",
+      revision: String(before.revision),
+      repo,
+      insight: "a",
+      confirm: `retry_dismissal:${repo}:a`,
+    }),
+  );
+  expect(retryA.result).toBe("retried");
+
+  let checked = 0;
+  const origCheck = s.api.check;
+  s.api.check = async (...args) => {
+    checked++;
+    return origCheck(...args);
+  };
+  const retriedInsights: string[] = [];
+  s.api.dismiss = async (_r, _b, insight) => {
+    retriedInsights.push(insight);
+  };
+  await s.loops.tick();
+  expect(checked).toBeGreaterThan(0);
+  expect(retriedInsights).toEqual(["a"]);
+  const statesAfterA = s.db
+    .query<{ insight: string; state: string }, []>(
+      "SELECT insight, state FROM loop_dismissals ORDER BY insight",
+    )
+    .all();
+  expect(statesAfterA).toEqual([
+    { insight: "a", state: "SENT" },
+    { insight: "b", state: "REFUSED" },
+  ]);
+
+  // If Stitch still returns the multi-insight proposal because "b" failed, retrying "b"
+  // must also execute even though sibling "a" is already SENT.
+  s.source.solutions = [multi];
+  await s.loops.tick();
+  const mid = s.loops.view();
+  expect(mid.projects[0].dismissalErrors.map((e) => e.insight)).toEqual(["b"]);
+  const retryB = s.loops.mutate(
+    new URLSearchParams({
+      action: "retry_dismissal",
+      revision: String(mid.revision),
+      repo,
+      insight: "b",
+      confirm: `retry_dismissal:${repo}:b`,
+    }),
+  );
+  expect(retryB.result).toBe("retried");
+
+  retriedInsights.length = 0;
+  await s.loops.tick();
+  expect(retriedInsights).toEqual(["b"]);
+  const statesAfterB = s.db
+    .query<{ insight: string; state: string }, []>(
+      "SELECT insight, state FROM loop_dismissals ORDER BY insight",
+    )
+    .all();
+  expect(statesAfterB).toEqual([
+    { insight: "a", state: "SENT" },
+    { insight: "b", state: "SENT" },
+  ]);
+});
+
+test("in-flight dismissals are hidden from recovery controls and reject retry_dismissal/clear_dismissal until settled", async () => {
+  const s = automaticExample(discardVote);
+  s.source.solutions = [{ ...solution("a"), problem: "Slow dismissal", goals: ["goal"] }];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+
+  let started!: () => void;
+  const dismissalStarted = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let rejectDismiss!: (err: Error) => void;
+  s.api.dismiss = () => {
+    started();
+    return new Promise<void>((_resolve, reject) => {
+      rejectDismiss = reject;
+    });
+  };
+
+  const tickPromise = s.loops.tick();
+  await dismissalStarted;
+
+  // While api.dismiss() is still running, the UNKNOWN claim must not surface as a failed alert
+  // or accept clear_dismissal / retry_dismissal mutations.
+  const inflight = s.loops.view();
+  expect(inflight.projects[0].dismissalErrors).toEqual([]);
+  expect(inflight.projects[0].dismissals).toEqual([]);
+  expect(inflight.projects[0].solutions[0].automatic).toContain("Descarte en curso.");
+
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: String(inflight.revision),
+        repo,
+        insight: "a",
+        confirm: `clear_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "retry_dismissal",
+        revision: String(inflight.revision),
+        repo,
+        insight: "a",
+        confirm: `retry_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+
+  // Once the request fails ambiguously (row stays UNKNOWN), view cache invalidates and
+  // the completed UNKNOWN dismissal is exposed and clearable.
+  rejectDismiss(new Error("socket hang up"));
+  await tickPromise;
+
+  const afterFail = s.loops.view();
+  expect(afterFail.projects[0].dismissalErrors).toHaveLength(1);
+  expect(afterFail.projects[0].dismissalErrors[0].state).toBe("UNKNOWN");
+  expect(afterFail.projects[0].dismissals).toHaveLength(1);
+  expect(afterFail.projects[0].dismissals[0].state).toBe("UNKNOWN");
+
+  const cleared = s.loops.mutate(
+    new URLSearchParams({
+      action: "clear_dismissal",
+      revision: String(afterFail.revision),
+      repo,
+      insight: "a",
+      confirm: `clear_dismissal:${repo}:a`,
+    }),
+  );
+  expect(cleared.result).toBe("cleared");
+  expect(cleared.board?.projects[0].dismissalErrors).toEqual([]);
+  expect(cleared.board?.projects[0].dismissals[0].state).toBe("ACKNOWLEDGED");
+});
+
 test("PC offers wait across restarts for every inherited Stitch task in their repo", async () => {
   const { loops, db, source, restart } = example();
   source.tasks = [task("a"), task("b")];

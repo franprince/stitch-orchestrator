@@ -141,6 +141,7 @@ function question(
 
 export class LoopDecisions {
   private active = new Set<string>();
+  private activeDismissals = new Set<string>();
   private effects: LoopEffects;
   private retryCooldownStmt;
   constructor(
@@ -237,6 +238,26 @@ export class LoopDecisions {
     this.db.run("DELETE FROM loop_dismissals WHERE repo=? AND state='RETRY'", [repo]);
   }
 
+  private dismissalKey(workspace: string, insight: string): string {
+    return workspace + "\0" + insight;
+  }
+
+  trackDismissal(workspace: string, insight: string): () => void {
+    const key = this.dismissalKey(workspace, insight);
+    this.activeDismissals.add(key);
+    return () => {
+      this.activeDismissals.delete(key);
+    };
+  }
+
+  isDismissalActive(workspace: string, insight: string): boolean {
+    return this.activeDismissals.has(this.dismissalKey(workspace, insight));
+  }
+
+  activeDismissalsKey(): string {
+    return this.activeDismissals.size ? [...this.activeDismissals].sort().join("\x1e") : "";
+  }
+
   allDismissals(): Map<string, DismissalRecord[]> {
     const grouped = new Map<string, DismissalRecord[]>();
     const rows = this.db
@@ -257,6 +278,7 @@ export class LoopDecisions {
       )
       .all();
     for (const row of rows) {
+      if (this.isDismissalActive(row.workspace, row.insight)) continue;
       let goals: string[] = [];
       try {
         const parsed = JSON.parse(row.goals);
@@ -297,14 +319,14 @@ export class LoopDecisions {
       );
       return;
     }
-    this.db.run("UPDATE loop_dismissals SET state=?,retry_at=0 WHERE workspace=? AND insight=?", [
-      state,
-      workspace,
-      insight,
-    ]);
+    this.db.run(
+      "UPDATE loop_dismissals SET state=?,retry_at=0 WHERE workspace=? AND insight=? AND state='UNKNOWN'",
+      [state, workspace, insight],
+    );
   }
 
   retryDismissal(repo: string, workspace: string, insight: string): boolean {
+    if (this.isDismissalActive(workspace, insight)) return false;
     return (
       this.db.run(
         "UPDATE loop_dismissals SET state='RETRY',retry_at=0 WHERE repo=? AND workspace=? AND insight=? AND state IN ('REFUSED','UNKNOWN')",
@@ -314,6 +336,7 @@ export class LoopDecisions {
   }
 
   acknowledgeDismissal(repo: string, workspace: string, insight: string): boolean {
+    if (this.isDismissalActive(workspace, insight)) return false;
     return (
       this.db.run(
         "UPDATE loop_dismissals SET state='ACKNOWLEDGED',retry_at=0 WHERE repo=? AND workspace=? AND insight=? AND state IN ('REFUSED','UNKNOWN')",
@@ -335,7 +358,12 @@ export class LoopDecisions {
       retryable
         ? { options, action: "wait", reason, retryable: true }
         : { options, action: "wait", reason };
+    let hasDueRetry = false;
+    let blockingReason: string | undefined;
     for (const insight of options[0].insights) {
+      if (this.isDismissalActive(board.workspace, insight)) {
+        return wait("Descarte en curso.");
+      }
       const receipt = this.db
         .query<{ state: string; retry_at: number }, [string, string]>(
           "SELECT state,retry_at FROM loop_dismissals WHERE workspace=? AND insight=?",
@@ -344,19 +372,23 @@ export class LoopDecisions {
       if (receipt) {
         if (receipt.state === "RETRY") {
           if (receipt.retry_at > now) {
-            return wait("Stitch limitó los pedidos. Se volverá a verificar el descarte.");
+            blockingReason ??= "Stitch limitó los pedidos. Se volverá a verificar el descarte.";
+          } else {
+            hasDueRetry = true;
           }
           continue;
         }
-        if (receipt.state === "REFUSED") return wait("Stitch rechazó el descarte.");
-        if (receipt.state === "ACKNOWLEDGED") return wait("Aviso de descarte ocultado.");
-        return wait(
-          receipt.state === "SENT"
-            ? "Descarte informado a Stitch."
-            : "Descarte sin confirmar en Stitch.",
-        );
+        blockingReason ??=
+          receipt.state === "REFUSED"
+            ? "Stitch rechazó el descarte."
+            : receipt.state === "ACKNOWLEDGED"
+              ? "Aviso de descarte ocultado."
+              : receipt.state === "SENT"
+                ? "Descarte informado a Stitch."
+                : "Descarte sin confirmar en Stitch.";
       }
     }
+    if (blockingReason && !hasDueRetry) return wait(blockingReason);
     // The original key also finds decisions made before escalation was available.
     // Reserve at most one consultation per tier for a version of the alternatives.
     const key = createHash("sha256")
@@ -447,6 +479,7 @@ export class LoopDecisions {
         : undefined;
     const apply = (result: Decision, label: string): Plan => {
       const reason = label + " · " + result.reason;
+      if (result.action === "start" && blockingReason) return wait(blockingReason);
       if (result.action === "start" && !viable.length)
         return wait("La opción coincide con trabajo existente.");
       if (result.action === "start")
