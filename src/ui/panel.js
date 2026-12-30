@@ -270,12 +270,18 @@ const outsideWorker = (repo) => !!repo && !data.repos.includes(repo);
 const integratedHash = "#prs-integrados";
 const section = (hash = location.hash) => (hash === integratedHash ? "#prs" : hash);
 const diagnostics = () => ["#procesamiento", "#lotes"].includes(section());
+const tasksView = () => section() === "#tareas";
 const titleFor = () =>
   diagnostics()
     ? "Diagnóstico de integraciones"
-    : { "#prs": "PRs de Stitch", "#releases": "Releases", "#loops": "Loops" }[section()] ||
-      "Resumen";
-const overview = () => !diagnostics() && !["#prs", "#releases", "#loops"].includes(section());
+    : {
+        "#prs": "PRs de Stitch",
+        "#releases": "Releases",
+        "#loops": "Loops",
+        "#tareas": "Tareas",
+      }[section()] || "Resumen";
+const overview = () =>
+  !diagnostics() && !tasksView() && !["#prs", "#releases", "#loops"].includes(section());
 const emptySummary = { open: 0, unassigned: 0, integrated: 0, onHold: 0, integratedBatches: 0 };
 let page = 0;
 let listPages = 1;
@@ -1111,7 +1117,7 @@ function buildViewUrl(activeFilters) {
   set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
   const hash = location.hash || "";
   const inLoops = hash === "#loops";
-  const inWorkspace = hash !== "#releases" && !inLoops;
+  const inWorkspace = hash !== "#releases" && !inLoops && !tasksView();
   if (inWorkspace) {
     const groups = diagnostics() && !loose;
     const integrated = hash === integratedHash;
@@ -1152,7 +1158,7 @@ function hydrateFromUrl(urlParams) {
   const repoParam = urlParams.get("repo");
   if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
   const hash = location.hash || "";
-  if (hash === "#releases") return;
+  if (hash === "#releases" || tasksView()) return;
   if (hash === "#loops") {
     loopPanel.hydrateUrl(urlParams);
     return;
@@ -6094,9 +6100,10 @@ function display(prefetchedList, keepList = false) {
   $("hero").classList.toggle("overview", overview());
   $("overview").hidden = !overview();
   $("summary").hidden = !overview() || !choices.length;
-  $("live-compact").hidden = overview();
+  $("live-compact").hidden = overview() || tasksView();
   $("metric-period").hidden = section() !== "#prs";
-  $("workspace").hidden = releases || loops;
+  $("workspace").hidden = releases || loops || tasksView();
+  $("tasks-view").hidden = !tasksView();
   $("loop-panel").hidden = !loops;
   $("loop-settings").hidden = !loops && !data.projectSettings?.length;
   $("new").hidden = !releases;
@@ -6123,6 +6130,9 @@ function display(prefetchedList, keepList = false) {
   if (loops) {
     syncUrl();
     loopPanel.display();
+  } else if (tasksView()) {
+    syncUrl();
+    tasksPanel.display();
   } else if (!releases) {
     if (section() === "#prs") metrics();
     if (overview() || diagnostics()) {
@@ -6530,7 +6540,7 @@ async function refresh({ manual = false, auto = false } = {}) {
     const releases = location.hash === "#releases";
     const loops = location.hash === "#loops";
     const groups = diagnostics() && !loose;
-    const needList = !releases && !loops && !canUseSnapshotList(groups);
+    const needList = !releases && !loops && !tasksView() && !canUseSnapshotList(groups);
     const listUrl = needList ? buildListUrl(groups) : null;
     const canCondList = Boolean(needList && listUrl === lastListUrl && lastListData);
     const listSeqAtStart = listSeq;
@@ -6636,6 +6646,721 @@ async function refresh({ manual = false, auto = false } = {}) {
     setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
   }
 }
+// Vista por tarea (#tareas). It reads the same private endpoints as the other
+// sections and explains the worker's own reasons without changing any decision.
+const taskSteps = ["Código", "Revisión", "CI", "develop"];
+const taskLanes = {
+  work: ["Trabajando", "Avanza ahora", "blue", "pulse"],
+  you: ["Te toca a vos", "No avanza sin tu decisión", "purple", "edit"],
+  wait: ["Frenado, sigue solo", "No tenés que hacer nada", "orange", "clock"],
+  change: ["Frenado hasta un cambio", "El commit actual no alcanza", "pink", "warning"],
+};
+// [reason, lane, step, title, how it continues, timing]. The first match wins.
+// An unknown reason keeps its original text instead of a guessed explanation.
+const taskRules = [
+  [/Stitch está trabajando/, "work", 0, "Stitch escribe código", "Al terminar, vuelve a revisión."],
+  [
+    /propuesta para resolver|Aplicando la solución/,
+    "work",
+    0,
+    "Resolviendo conflictos",
+    "Al terminar, vuelve a revisión.",
+  ],
+  [/resultado de la rutina de (\w+)/, "work", 1, "Lo revisa $1", "Si aprueba, pasa a CI.", "hour"],
+  [/^(\w+) está revisando/, "work", 1, "Lo revisa $1", "Si aprueba, pasa a CI.", "hour"],
+  [/El PR está en revisión/, "work", 1, "En revisión", "Si aprueba, pasa a CI."],
+  [/^CI de respaldo/, "work", 2, "Corre el CI en la PC", "Si pasa, se integra en develop."],
+  [
+    /Se comprueban el CI|controles de CI/,
+    "work",
+    2,
+    "Corre el CI",
+    "Si pasa, se integra en develop.",
+  ],
+  [/Se está integrando/, "work", 3, "Integrando en develop", "Falta confirmar el merge."],
+  [/Se confirma el merge/, "work", 3, "Cerrando los PRs", "El merge ya está hecho."],
+  [
+    /pausa global|proyecto está en pausa|revisiones nuevas están en pausa|están en pausa\.$/i,
+    "you",
+    1,
+    "Está en pausa",
+    "Sigue cuando lo reanudes en Configuración.",
+  ],
+  [
+    /cupo de revisiones en cero|API en cero/,
+    "you",
+    1,
+    "Tiene el cupo en cero",
+    "Sigue cuando subas el límite en Configuración.",
+  ],
+  [
+    /pago[\s\S]*aprobación automática|aprobación automática[\s\S]*pago/i,
+    "you",
+    1,
+    "Cambia pagos",
+    "El worker no aprueba solo los cambios en pagos.",
+  ],
+  [
+    /aprobación automática/,
+    "you",
+    1,
+    "Queda fuera de la aprobación automática",
+    "Revisalo antes de integrar.",
+  ],
+  [/Supera el límite de/, "you", 1, "Es demasiado grande", "Revisalo antes de integrar."],
+  [
+    /afecta credenciales|configuración protegida/,
+    "you",
+    1,
+    "Toca configuración protegida",
+    "Revisalo antes de integrar.",
+  ],
+  [
+    /está en borrador/i,
+    "you",
+    0,
+    "Está en borrador",
+    "Sigue cuando lo marques como listo en GitHub.",
+  ],
+  [
+    /próxima sincronización|sincronización de GitHub|cierre en GitHub/,
+    "wait",
+    0,
+    "Falta sincronizar con GitHub",
+    "El worker lo comprueba en la próxima sincronización.",
+    "loop",
+  ],
+  [
+    /^Espera a que termine la integración de (#[\d#, ]+)\./,
+    "wait",
+    1,
+    "Espera al $1",
+    "Empieza cuando termine esa integración.",
+    "after",
+  ],
+  [
+    /^Espera el CI en la PC del PR (#\d+)/,
+    "wait",
+    1,
+    "Espera el CI del $1",
+    "Empieza cuando termine ese CI.",
+    "pc",
+  ],
+  [
+    /Pendiente de verificación antes de enviarlo a (?!la rutina)(\w+)/,
+    "wait",
+    1,
+    "Falta enviarlo a revisión",
+    "El worker lo verifica y se lo ofrece a $1.",
+    "loop",
+  ],
+  [
+    /Pendiente de verificación antes de enviarlo a la rutina de (\w+)/,
+    "wait",
+    1,
+    "Falta enviarlo a revisión",
+    "El worker lo verifica y se lo manda a $1, que tiene hasta 1 h.",
+    "loop",
+  ],
+  [
+    /^Revisión recibida/,
+    "wait",
+    1,
+    "Falta la comprobación final",
+    "Ya tiene revisión. Loop la compara con develop.",
+    "loop",
+  ],
+  [
+    /^En cola para (\w+) en la PC/,
+    "wait",
+    1,
+    "En cola para $1",
+    "La PC tiene 5 minutos para tomarla.",
+    "loop",
+  ],
+  [
+    /no tomó la revisión en 5 minutos/,
+    "wait",
+    1,
+    "La PC no la tomó a tiempo",
+    "Loop verifica el PR y la vuelve a ofrecer.",
+    "loop",
+  ],
+  [
+    /^Aprobado para integrar en lote/,
+    "wait",
+    2,
+    "Aprobado, espera turno",
+    "El worker lo elige y corre el CI.",
+    "cycle",
+  ],
+  [
+    /^(\w+) no devolvió resultado después de una hora/,
+    "wait",
+    1,
+    "$1 no respondió",
+    "El worker busca la respuesta tardía y puede reintentar una vez.",
+  ],
+  [
+    /requiere una revisión aprobada|espera una revisión nueva/,
+    "wait",
+    1,
+    "Falta una revisión nueva",
+    "Sigue cuando llegue esa revisión.",
+  ],
+  [
+    /sugerencia ya no está activa/,
+    "wait",
+    0,
+    "Falta confirmar el descarte",
+    "Sigue cuando Loop confirme que ya no hace falta.",
+  ],
+  [
+    /turnos están ocupados/,
+    "wait",
+    1,
+    "Espera un turno libre",
+    "Empieza cuando termine otra integración.",
+  ],
+  [
+    /agotó (?:el|su) cupo|cupo restante|verificación de cupo/,
+    "wait",
+    1,
+    "Sin cupo de revisiones",
+    "Sigue cuando se libere el próximo lugar.",
+    "quota",
+  ],
+  [/corrección está en cola/, "wait", 0, "Falló el CI", "La corrección ya está en cola.", "cycle"],
+  [
+    /preparando una release/,
+    "wait",
+    3,
+    "Se prepara una release",
+    "Sigue cuando termine la release.",
+  ],
+  [/Esperando otro commit/, "change", 0, "Espera un commit de Stitch", "Ya se le pidió el cambio."],
+  [
+    /^Revisión de (\w+) sin confirmar/,
+    "change",
+    1,
+    "Se cortó la revisión de $1",
+    "Se repite con otro commit o si avanza develop.",
+  ],
+  [
+    /^El parche|evidencia|control(?:es)? .*regresión|corrección antes del reintento/,
+    "change",
+    0,
+    "La revisión pidió cambios",
+    "Se vuelve a revisar con un commit nuevo.",
+  ],
+];
+const taskMinute = 60_000;
+const clip = (text, max = 150) =>
+  text.length > max ? text.slice(0, max).replace(/\s+\S*$/, "") + "…" : text;
+
+function explainTask({ status, reason = "", until }) {
+  const known = taskRules.find(([pattern]) => pattern.test(reason));
+  if (known) {
+    const [pattern, lane, step, title, how, timing = ""] = known;
+    const match = pattern.exec(reason)[1] ?? "";
+    const fill = (text) => text.replace("$1", match);
+    return { lane, step, title: fill(title), how: fill(how), timing, until };
+  }
+  const text = clip(reason) || "Sin motivo registrado.";
+  if (status === "active") return { lane: "work", step: 1, title: "En curso", how: text, until };
+  if (status === "manual")
+    return { lane: "you", step: 1, title: "Necesita tu revisión", how: text, until };
+  if (status === "eligible")
+    return { lane: "wait", step: 1, title: "En cola", how: text, timing: "cycle", until };
+  // Reviewers write free-form objections. Anything else stays literal.
+  if (reason.length > 150)
+    return {
+      lane: "change",
+      step: 0,
+      title: "La revisión pidió cambios",
+      how: "Se vuelve a revisar con un commit nuevo.",
+    };
+  return { lane: "change", step: 1, title: "Bloqueado", how: text, until };
+}
+
+function duration(ms) {
+  const minutes = Math.max(1, Math.round(ms / taskMinute));
+  if (minutes < 60) return minutes + " min";
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return Math.floor(hours / 24) + plural(Math.floor(hours / 24), " día", " días");
+  return hours + " h" + (minutes % 60 ? " " + (minutes % 60) + " min" : "");
+}
+
+const queueClosed = () => ["draining", "deploying"].includes(data.rollout?.phase);
+// The worker reopens its queue one hour after closing it if work never ends.
+const queueReopens = () => data.rollout.drain + 60 * taskMinute;
+
+function taskTiming(task, now) {
+  const { lane, timing, until, since } = task;
+  if (until > now) {
+    const label = lane === "work" ? "como máximo" : "próximo intento";
+    return [duration(until - now), label + " · " + timeOfDay(until)];
+  }
+  if (lane === "you") return ["Cuando decidas", ""];
+  if (lane === "work") {
+    if (since) return [duration(now - since), task.sinceLabel];
+    return timing === "hour" ? ["Hasta 1 h", "límite de la revisión"] : ["Ahora", ""];
+  }
+  if (lane === "wait") {
+    if (["loop", "cycle"].includes(timing) && queueClosed())
+      return data.rollout.phase === "draining" && queueReopens() > now
+        ? [duration(queueReopens() - now), "como máximo · cola cerrada"]
+        : ["Al actualizarse", "cola cerrada"];
+    if (timing === "loop") return ["~1 min", "próximo intento"];
+    if (timing === "cycle")
+      return ["~" + (data.quota?.busySeconds ?? 30) + " s", "próximo intento"];
+    if (timing === "after") return ["Después", ""];
+    if (timing === "quota" && data.quota?.nextAt > now)
+      return [duration(data.quota.nextAt - now), "a las " + timeOfDay(data.quota.nextAt)];
+  }
+  return ["Sin hora", ""];
+}
+
+// A Stitch task and its PR are one piece of work. The PR is known only when
+// the planner reports a single task for the project.
+function collectTasks(rows, activity, now) {
+  const tasks = [];
+  const taken = new Set();
+  const key = (repo, num) => repo + "/" + num;
+  const byPR = new Map(rows.map((r) => [key(r.repo, r.num), r]));
+  const turns = new Map(data.turns?.map((t) => [t.repo, t]));
+  for (const t of activity?.loops ?? []) {
+    // Reviews of finished tasks are also reported by their PR.
+    if (/_(?:REVIEW|QUEUED)$/.test(t.state)) continue;
+    const running = activity.loops.filter((o) => o.repo === t.repo && o.state === "ACTIVE");
+    const work = (activity.usage?.background ?? []).filter((w) => w.repo === t.repo && w.tasks);
+    const num =
+      t.state === "ACTIVE" && running.length === 1 && work.length === 1 && work[0].tasks === 1
+        ? work[0].pr
+        : undefined;
+    const row = num && byPR.get(key(t.repo, num));
+    if (row) taken.add(key(t.repo, num));
+    const base = { repo: t.repo, step: 0, prs: [row ?? { repo: t.repo, title: t.title }] };
+    if (t.paused)
+      tasks.push({
+        ...base,
+        lane: "you",
+        title: "Está en pausa",
+        how: "Sigue cuando lo reanudes en Configuración.",
+      });
+    else if (t.state === "ACTIVE")
+      tasks.push({
+        ...base,
+        lane: "work",
+        title: "Stitch escribe código",
+        how:
+          row?.processing.status === "manual"
+            ? "Al terminar, te toca revisarlo."
+            : "Al terminar, pasa a revisión.",
+        since: t.updated,
+        sinceLabel: t.stale ? "sin actualizar" : "desde el último avance",
+      });
+    else if (t.state === "AWAITING_USER_INPUT")
+      tasks.push({
+        ...base,
+        lane: "you",
+        title: "Stitch te hizo una pregunta",
+        how: "Sigue cuando respondas en la tarea.",
+      });
+    else if (t.state === "BLOCKED")
+      tasks.push({
+        ...base,
+        lane: "change",
+        title: "Tarea bloqueada",
+        how: "Abrí Loops para ver el motivo.",
+      });
+    else
+      tasks.push({
+        ...base,
+        lane: "wait",
+        title: "Tarea en cola",
+        how: "Stitch todavía no la empezó.",
+      });
+  }
+  for (const r of rows) {
+    if (taken.has(key(r.repo, r.num))) continue;
+    const info = explainTask(r.processing);
+    const turn = turns.get(r.repo);
+    if (info.timing === "pc") info.until ??= turn?.pcUntil;
+    const batch = activity?.batches?.find((b) => b.repo === r.repo && b.prs.includes(r.num));
+    if (batch && info.lane === "work" && !info.until)
+      Object.assign(info, { since: batch.started, sinceLabel: "en este intento" });
+    tasks.push({ ...info, repo: r.repo, prs: [r] });
+  }
+  for (const d of activity?.dependencies ?? []) {
+    const [label] = dependabotStates[d.status] ?? [d.status];
+    const lane = { waiting: "wait", blocked: "you", unresolved: "you" }[d.status] ?? "work";
+    tasks.push({
+      repo: d.repo,
+      prs: [{ repo: d.repo, num: d.pr, title: "Dependabot", external: true }],
+      lane,
+      step: d.status === "review" ? 1 : ["repair", "sync"].includes(d.status) ? 0 : 2,
+      title: "Dependabot · " + label,
+      how: lane === "you" ? "Revisalo en GitHub." : "Si pasa, se integra.",
+      since: d.updated,
+      sinceLabel: "desde el último avance",
+    });
+  }
+  for (const x of activity?.releases ?? [])
+    tasks.push({
+      repo: x.repo,
+      prs: [{ repo: x.repo, title: "Release " + x.version, release: true }],
+      lane: x.state === "queued" ? "wait" : "work",
+      step: 3,
+      title: x.state === "queued" ? "Release en cola" : "Publicando una release",
+      how: x.state === "queued" ? "Empieza cuando el proyecto quede libre." : "De develop a main.",
+      since: x.started,
+      sinceLabel: "en curso",
+    });
+  // PRs of one project held by the same reason share one row.
+  const groups = new Map();
+  for (const task of tasks) {
+    const id = [task.lane, task.repo, task.title, task.how, task.since ?? ""].join("|");
+    const group = groups.get(id);
+    if (!group) groups.set(id, { ...task, id });
+    else {
+      group.prs = [...group.prs, ...task.prs];
+      if (task.until) group.until = Math.min(group.until ?? task.until, task.until);
+    }
+  }
+  return [...groups.values()].map((group) => ({ ...group, time: taskTiming(group, now) }));
+}
+
+function taskAlert(feed, now) {
+  const worker = feed.activity?.worker;
+  if (feed.failed)
+    return {
+      color: "pink",
+      time: "Sin conexión",
+      title: "No se pudo leer el estado del worker",
+      detail: feed.at
+        ? "Lo que ves es de las " + timeOfDay(feed.at) + ". Se vuelve a consultar solo."
+        : "Se vuelve a consultar solo.",
+    };
+  if (stopped("*"))
+    return {
+      color: "purple",
+      time: "En pausa",
+      title: "El worker está en pausa global",
+      detail: "Sigue cuando lo reanudes en Configuración.",
+    };
+  if (worker?.state === "stale")
+    return {
+      color: "pink",
+      time: worker.updated ? duration(now - Date.parse(worker.updated)) : "Sin ciclos",
+      title: "El worker no completa un ciclo",
+      detail: "Las tareas pueden estar frenadas. Revisá el servicio si sigue así.",
+    };
+  const update = data.rollout;
+  if (update?.phase === "deploying")
+    return {
+      color: "orange",
+      time: "Ahora",
+      title: "El worker se está actualizando",
+      detail: "Vuelve a tomar trabajo cuando se verifique la versión nueva.",
+    };
+  if (update?.phase === "draining") {
+    const left = queueReopens() - now;
+    return {
+      color: "orange",
+      time: left > 0 ? "Hasta " + duration(left) : "En breve",
+      title: "El worker no toma trabajo nuevo porque se va a actualizar",
+      detail:
+        (update.projects.length
+          ? "Espera que termine " + update.projects.join(", ") + ". "
+          : "Está por actualizarse. ") +
+        (left > 0 ? "Si no puede, vuelve a las " + timeOfDay(queueReopens()) + "." : ""),
+      postpone: true,
+    };
+  }
+  if (update?.phase === "pending" && update.drain > now)
+    return {
+      color: "orange",
+      time: "En " + duration(update.drain - now),
+      title:
+        "A las " + timeOfDay(update.drain) + " el worker deja de tomar trabajo para actualizarse",
+      detail:
+        "Vuelve apenas termine lo que está en curso y se actualice. Si no termina, vuelve a las " +
+        timeOfDay(queueReopens()) +
+        ".",
+      postpone: true,
+    };
+  if (data.quota?.paused)
+    return {
+      color: "purple",
+      time: "En pausa",
+      title: "Las revisiones nuevas están en pausa",
+      detail: "Siguen cuando las reanudes en Configuración.",
+    };
+}
+
+function renderTaskAlert(alert) {
+  const box = div(
+    "task-alert " + alert.color,
+    el("strong", "task-alert-time", alert.time),
+    div("task-alert-copy", el("h2", "", alert.title), el("p", "", alert.detail)),
+  );
+  if (alert.postpone) {
+    const form = workerForm("", "/dashboard/rollout");
+    const send = Object.assign(el("button", "btn", "Posponer 1 h"), {
+      name: "action",
+      value: "postpone",
+      type: "submit",
+    });
+    send.dataset.focusKey = "task:postpone";
+    form.append(
+      Object.assign(el("input"), { type: "hidden", name: "sha", value: data.rollout.sha }),
+      send,
+    );
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      if (event.submitter) void submitMutation(form, event.submitter, "worker");
+    };
+    box.append(form);
+  }
+  return box;
+}
+
+function taskSource(pr) {
+  const open = pr.release
+    ? () => openProjectView(pr.repo, "releases")
+    : !pr.num
+      ? () => openProjectView(pr.repo, "loops")
+      : () => prDetail(pr);
+  const name = pr.num ? "#" + pr.num : pr.release ? "Release" : "Tarea";
+  const title = pr.release ? pr.title.replace(/^Release /, "") : pr.title || "";
+  const content = [
+    icon(pr.release ? "rocket" : pr.num ? "pull" : "loops"),
+    el("strong", "", name),
+    span("truncate", title),
+  ];
+  const node = pr.external
+    ? link(pr.repo, pr.num, ...content)
+    : button("", "Ver " + name + " de " + pr.repo + " · " + title, open, ...content);
+  node.className = "task-source flex";
+  node.title = pr.processing?.reason || title;
+  node.dataset.focusKey = "task:pr:" + pr.repo + ":" + (pr.num ?? title);
+  if (pr.num && !pr.external) node.setAttribute("aria-haspopup", "dialog");
+  return node;
+}
+
+const taskSourceHeight = 38;
+function taskMerge(count) {
+  const height = count * taskSourceHeight - 6;
+  const middle = height / 2;
+  const lines = svg("svg", {
+    class: "task-merge",
+    viewBox: "0 0 40 " + height,
+    width: 40,
+    height,
+    "aria-hidden": true,
+  });
+  for (let i = 0; i < count; i++) {
+    const y = i * taskSourceHeight + 16;
+    lines.append(svg("path", { d: `M0 ${y}C24 ${y} 16 ${middle} 40 ${middle}` }));
+  }
+  return lines;
+}
+
+function renderTask(task, expanded, expand) {
+  const [, , color, symbol] = taskLanes[task.lane];
+  const max = 4;
+  const all = expanded || task.prs.length <= max;
+  const shown = all ? task.prs : task.prs.slice(0, max - 1);
+  const sources = shown.map(taskSource);
+  if (!all) {
+    const more = button(
+      "task-source task-more",
+      "",
+      () => expand(task.id),
+      "Ver " + (task.prs.length - shown.length) + " más",
+    );
+    more.dataset.focusKey = "task:more:" + task.id;
+    sources.push(more);
+  }
+  const flow = el("ol", "task-flow");
+  flow.setAttribute("aria-label", "Recorrido");
+  taskSteps.forEach((name, i) => {
+    const state = i < task.step ? "done" : i === task.step ? "current" : "next";
+    const step = el(
+      "li",
+      state,
+      icon(state === "done" ? "check" : state === "current" ? symbol : "next"),
+      name,
+      span(
+        "sr-only",
+        state === "done" ? " · listo" : state === "current" ? " · " + task.title : " · pendiente",
+      ),
+    );
+    if (state === "current") step.setAttribute("aria-current", "step");
+    flow.append(step);
+  });
+  const [value, note] = task.time;
+  return el(
+    "li",
+    "task-row " + color,
+    div("task-project flex", span("project-icon " + task.repo, icon(task.repo)), task.repo),
+    div("task-path", div("task-sources", ...sources), taskMerge(sources.length), flow),
+    div(
+      "task-status",
+      el("h3", "", task.title),
+      div("task-time", el("strong", "", value), span("", note)),
+      el("p", "", task.how),
+    ),
+  );
+}
+
+function createTasksPanel() {
+  const feed = { rows: null, activity: null, at: 0, failed: false };
+  const expanded = new Set();
+  let timer = null;
+  let loading = false;
+  let signature = "";
+
+  async function read(url) {
+    const res = await fetchDashboard(url, { signal: AbortSignal.timeout(15000) });
+    if (!res) return null;
+    if (!res.ok) throw Error("tasks_unavailable");
+    return res.json();
+  }
+  async function readRows() {
+    const rows = [];
+    for (let next = 0, pages = 1; next < pages; next++) {
+      const result = await read("/dashboard/prs?category=open&pageSize=50&page=" + next);
+      if (!result) return null;
+      rows.push(...result.items);
+      pages = result.pages;
+    }
+    // The list can shift between pages.
+    return [...new Map(rows.map((r) => [r.repo + "/" + r.num, r])).values()].filter(
+      (r) => r.state === "OPEN" && r.processing && !r.integration,
+    );
+  }
+  async function load() {
+    if (loading || document.hidden) return;
+    loading = true;
+    try {
+      const [rows, activity] = await Promise.all([readRows(), read("/dashboard/activity")]);
+      if (!rows || !activity) return;
+      Object.assign(feed, { rows, activity, at: Date.now(), failed: false });
+    } catch {
+      feed.failed = true;
+    } finally {
+      loading = false;
+    }
+    if (tasksView()) render();
+  }
+  function schedule() {
+    if (timer !== null) return;
+    timer = setTimeout(async () => {
+      timer = null;
+      if (!tasksView()) return;
+      await load();
+      schedule();
+    }, 10000);
+  }
+  function render() {
+    const now = Date.now();
+    const repo = $("repo").value;
+    const box = $("tasks-view");
+    const alert = taskAlert(feed, now);
+    const tasks = feed.rows
+      ? collectTasks(feed.rows, feed.activity, now).filter((t) => !repo || t.repo === repo)
+      : null;
+    // Redraw only when something visible changed, so reading and focus stay put.
+    const view = JSON.stringify([
+      alert,
+      repo,
+      [...expanded],
+      data.csrf,
+      data.quota?.usedTurns,
+      tasks?.map((t) => [t.id, t.time, t.step, t.prs.map((p) => [p.num, p.title, p.sha])]),
+    ]);
+    if (view === signature) return;
+    signature = view;
+    const focused = document.activeElement;
+    const target = captureFocusTarget(focused);
+    const content = alert ? [renderTaskAlert(alert)] : [];
+    if (!tasks) {
+      if (!alert)
+        content.push(div("detail-loading flex", span("spinner"), span("", "Cargando tareas…")));
+    } else {
+      const count = (list) => list.reduce((n, t) => n + t.prs.length, 0);
+      const lanes = Object.entries(taskLanes).map(([lane, labels]) => {
+        const list = tasks.filter((t) => t.lane === lane);
+        return { lane, labels, list, n: count(list) };
+      });
+      const totals = div("task-totals");
+      for (const { lane, labels, n } of lanes) {
+        const [name, hint, color] = labels;
+        const total = button(
+          "task-total " + color,
+          "",
+          () => $("task-lane-" + lane)?.scrollIntoView({ block: "start" }),
+          el("strong", "", n),
+          span("", el("b", "", name), el("small", "", hint)),
+        );
+        total.disabled = !n;
+        total.dataset.focusKey = "task:total:" + lane;
+        totals.append(total);
+      }
+      content.push(totals);
+      for (const { lane, labels, list, n } of lanes) {
+        if (!n) continue;
+        const [name, , color] = labels;
+        const heading = el("h2", "task-lane-title " + color, name, span("section-count", n));
+        const { usedTurns, activeRepos, parallelBatches } = data.quota ?? {};
+        const used = usedTurns ?? activeRepos?.length;
+        const turns =
+          lane === "work" && used != null
+            ? [
+                span(
+                  "task-turns",
+                  used + " de " + parallelBatches + " turnos de integración en uso",
+                ),
+              ]
+            : [];
+        const section = el(
+          "section",
+          "card task-lane",
+          div("task-lane-head flex", heading, ...turns),
+          el(
+            "ul",
+            "",
+            ...list.map((t) =>
+              renderTask(t, expanded.has(t.id), (id) => {
+                expanded.add(id);
+                render();
+              }),
+            ),
+          ),
+        );
+        section.id = "task-lane-" + lane;
+        content.push(section);
+      }
+      const repos = repo ? [repo] : data.prRepos;
+      const idle = repos.filter((name) => !tasks.some((t) => t.repo === name));
+      if (idle.length) content.push(el("p", "task-idle", "Sin tareas: " + idle.join(", ") + "."));
+    }
+    box.replaceChildren(...content);
+    if (focused && !focused.isConnected) restoreFocusIfUnfocused(target);
+  }
+  return {
+    display() {
+      signature = "";
+      render();
+      if (!feed.at || Date.now() - feed.at > 5000) void load();
+      schedule();
+    },
+  };
+}
+
+const tasksPanel = createTasksPanel();
 const loopPanel = createLoopPanel();
 $("worker").onclick = () => healthDetail();
 if (depActiveBtn) {
