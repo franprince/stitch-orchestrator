@@ -4,13 +4,13 @@ import { parsePositiveInt, runBatchReviewCycle } from "./batch-review";
 import { mapWithConcurrency } from "./concurrency";
 import { github, githubCli } from "./github";
 import { Queue, type Repo, targets } from "./queue";
-import { reviewCredentials } from "./review-model";
-import { dispatch } from "./routine";
+import { reviewCredentials } from "./review/review-model";
+import { dispatch } from "./review/routine";
 import { createSyncer, parseSyncConcurrency } from "./sync";
 
 const pollMs = 900000;
 
-export interface MainDeps {
+interface MainDeps {
   env?: Record<string, string | undefined>;
   q?: Queue;
   repos?: Repo[];

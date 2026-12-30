@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { examplePath, redactedExamplePatch } from "./eligibility";
+import { examplePath, redactedExamplePatch } from "../eligibility";
+import { type Patch, route, type Source } from "../review-patch";
 import { runCLI } from "./review-cli";
 import { defaults } from "./review-model";
-import { type Patch, route, type Source } from "./review-patch";
 
 export type ReviewCall = (
   model: "haiku" | "codex" | "opus" | "sonnet",
@@ -15,6 +15,19 @@ export function reviewMode(repo: string, env: Record<string, string | undefined>
   if (mode !== "codex" && mode !== "github" && mode !== "routine")
     throw Error("Modo de revisión inválido en " + key);
   return mode;
+}
+
+export function decisionSchema(verdicts: readonly string[]) {
+  return {
+    type: "object",
+    properties: {
+      verdict: { type: "string", enum: [...verdicts] },
+      path: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["verdict", "path", "reason"],
+    additionalProperties: false,
+  };
 }
 
 export function decision<V extends string>(text: string, allowed: readonly V[], paths: string[]) {

@@ -5,7 +5,6 @@ import type { LoopAdvice } from "./loop-advisor";
 import { type Board, type LoopTask, type Solution, terminal } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import type { CycleConfig } from "./loop-cycle";
-import { fingerprint, isAbortError, LoopEffects } from "./loop-effects";
 import {
   escalationModel,
   hasAstra,
@@ -13,15 +12,15 @@ import {
   loopOpinion,
   modelFailure,
   preferFable,
-} from "./loop-model";
-import { routineCredentials, usesReviewRoutine } from "./loop-routine";
+} from "./review/api";
+import { fingerprint, isAbortError, LoopEffects } from "./review/receipts";
 import {
   type Decision,
   parseDecision,
   type Selection,
   selectionPlan,
   selectWithRoutine,
-} from "./loop-selection";
+} from "./review/selection";
 
 export type LoopAutomation = {
   selectionClient?: (repo: string) => API;
@@ -152,6 +151,7 @@ export class LoopDecisions {
       CREATE TABLE IF NOT EXISTS loop_decisions (
         key TEXT PRIMARY KEY, repo TEXT NOT NULL, created INTEGER NOT NULL, evidence TEXT NOT NULL, result TEXT
       );
+      CREATE INDEX IF NOT EXISTS idx_loop_decisions_created ON loop_decisions(created);
       CREATE TABLE IF NOT EXISTS loop_preferences (
         profile TEXT PRIMARY KEY, learned INTEGER NOT NULL
       );
@@ -190,7 +190,7 @@ export class LoopDecisions {
   }
 
   subscription(repo: string) {
-    return this.effects.prefersCodex(repo, "selection") || usesReviewRoutine(repo, this.routineEnv);
+    return this.effects.usesSession(repo, "selection", this.routineEnv);
   }
 
   available(repo: string) {
@@ -434,12 +434,6 @@ export class LoopDecisions {
     };
     if (cached && cached.action !== "defer") return apply(cached, recorded.label ?? "Astra");
     if (subscription) {
-      let trigger: string;
-      try {
-        trigger = routineCredentials(repo, this.routineEnv).id;
-      } catch {
-        return wait("Configuración de la rutina de Claude incompleta.");
-      }
       // Bind the decision to all alternatives (including excluded duplicates),
       // insight versions and goals, even when their display text is unchanged.
       const revision = fingerprint(
@@ -448,9 +442,8 @@ export class LoopDecisions {
         options[0].insights.map((id) => board.etags?.get(id)),
         options[0].goals.map((id) => board.goals.find((g) => g.id === id)?.updated),
       );
-      const state = selectionPlan(this.effects, repo, key, revision, q.input, now, trigger);
-      if ("decision" in state)
-        return apply(state.decision, state.codex ? "Codex · PC" : "Claude · rutina");
+      const state = selectionPlan(this.effects, repo, key, revision, q.input, now, this.routineEnv);
+      if ("decision" in state) return apply(state.decision, state.label);
       if (!("selection" in state)) return wait(state.reason);
       q.routine = state.selection;
       return { options, action: "ask", question: q, reason: state.reason };

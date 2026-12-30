@@ -1,9 +1,10 @@
+import { sensitivePatch } from "../eligibility";
+import { type API, selectionAPI } from "../github";
+import { oid } from "../review-patch";
 import { routineCommit } from "./cloud-review";
-import { sensitivePatch } from "./eligibility";
-import { type API, selectionAPI } from "./github";
-import { isAbortError, type LoopEffects, nextRetryAt } from "./loop-effects";
-import { confirmRoutine, routineCredentials, triggerRoutine } from "./loop-routine";
-import { oid } from "./review-patch";
+import { sessionLabel } from "./providers";
+import { isAbortError, type LoopEffects, nextRetryAt, pcOfferCutoff } from "./receipts";
+import { confirmRoutine, triggerRoutine } from "./sessions";
 
 export type Decision = { action: "start" | "discard" | "defer"; choice: number; reason: string };
 export function parseDecision(value: unknown, count: number): Decision {
@@ -69,16 +70,16 @@ export function selectionPlan(
   revision: string,
   input: string,
   now: number,
-  trigger: string,
+  env: Record<string, string | undefined>,
 ):
   | { reason: string; selection: Selection }
-  | { decision: Decision; codex: boolean }
+  | { decision: Decision; label: string }
   | { reason: string } {
   const prior = effects.receipt(repo, kind, key, revision);
   if (prior?.state === "sent" && prior.result) {
     const session: Session = JSON.parse(prior.result);
     const codex = session.provider === "codex";
-    if (session.decision) return { decision: session.decision, codex };
+    if (session.decision) return { decision: session.decision, label: sessionLabel(codex) };
     if (codex)
       return {
         reason: session.failed
@@ -95,21 +96,24 @@ export function selectionPlan(
   }
   if (prior?.state === "unknown")
     return { reason: "Envío a Claude sin confirmar. No se repetirá." };
-  const codex = effects.prefersCodex(repo, "selection");
+  const codex = effects.provider(repo, "selection").local;
   if (prior?.state === "retry" && now < nextRetryAt(prior))
     return {
-      reason: prior.result
-        ? "En cola para Codex en la PC."
-        : "Se reintentará la selección automáticamente.",
+      reason:
+        prior.result && prior.created > pcOfferCutoff(now)
+          ? "En cola para Codex en la PC."
+          : "Se reintentará la selección automáticamente.",
     };
   if (!safeSelection(input))
     return { reason: "Contexto sensible o demasiado extenso para seleccionar." };
-  const wait = !codex && effects.routineDelay(repo, key, now, true, trigger);
+  const config = effects.provider(repo, "selection").connect(repo, env);
+  if (!codex && !config) return { reason: "Configuración de la rutina de Claude incompleta." };
+  const wait = !codex && effects.routineDelay(repo, key, now, true, config?.id);
   if (wait) return { reason: wait.note };
   const lastAsked = effects.latest(repo, kind, key)?.created;
   return {
     selection: { revision, poll: false, lastAsked },
-    reason: codex ? "En cola para Codex en la PC." : "En cola para la rutina de Claude.",
+    reason: codex ? "Pendiente de envío a Codex en la PC." : "En cola para la rutina de Claude.",
   };
 }
 
@@ -135,9 +139,9 @@ export async function selectWithRoutine(
   const receiptKey = { repo, kind, subject: key, revision };
   try {
     if (!poll) {
-      const config = routineCredentials(repo, env);
+      const config = effects.provider(repo, "selection").connect(repo, env);
       if (!safeSelection(input) || !current() || signal?.aborted) return;
-      const codex = effects.prefersCodex(repo, "selection");
+      const codex = effects.provider(repo, "selection").local;
       const parent = codex ? undefined : (await client(repo)("branches/develop")).commit?.sha;
       if (
         (!codex && (typeof parent !== "string" || !oid.test(parent))) ||
@@ -145,7 +149,7 @@ export async function selectWithRoutine(
         signal?.aborted
       )
         return;
-      if (codex !== effects.prefersCodex(repo, "selection")) return;
+      if (codex !== effects.provider(repo, "selection").local) return;
       // develop anchors only the empty response commit. The choice depends
       // on the Stitch alternatives and related work, never on a code diff.
       await triggerRoutine(effects, {

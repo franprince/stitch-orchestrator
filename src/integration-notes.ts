@@ -3,7 +3,7 @@ import { type Comparison, type Corrections, checks, compareEdits } from "./ci";
 import type { API } from "./github";
 import { description, fold, markdown, plain } from "./pr-markdown";
 import { fullName } from "./queue";
-import { defaults } from "./review-model";
+import { defaults } from "./review/review-model";
 import type { Patch } from "./review-patch";
 import type { Batch } from "./worker";
 

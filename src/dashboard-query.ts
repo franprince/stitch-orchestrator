@@ -2,6 +2,7 @@ import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import type { Provider } from "./review/providers";
 import {
   canUnblock,
   discardedSource,
@@ -48,6 +49,12 @@ type ProcessingCounts = {
   closed: number;
 };
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
+  loop?: {
+    kind: "individual" | "group";
+    reviewer?: Provider;
+    detail: string;
+    merge?: string;
+  };
   retryHead?: string;
   recoveryEligibility?: RecoveryEligibility;
 };
@@ -169,15 +176,19 @@ function matchesReview(
   filters: { model: string; verdict: string; level: string },
   enabledRepos?: ReadonlySet<string>,
 ): boolean {
-  const reviewer = b?.astra
-    ? "astra"
-    : fixingCI(b)
-      ? "opus"
-      : !b && hasCodex(item)
-        ? "codex"
-        : b?.cli || b?.cloud
-          ? item?.primary?.model
-          : b?.review?.model;
+  const reviewer = b?.selected
+    ? b.selectionReviewer
+    : b?.loop
+      ? b.loop.reviewer
+      : b?.astra
+        ? "astra"
+        : fixingCI(b)
+          ? "opus"
+          : !b && hasCodex(item)
+            ? "codex"
+            : b?.cli || b?.cloud
+              ? item?.primary?.model
+              : b?.review?.model;
   if (filters.model && (reviewer || "unknown") !== filters.model) return false;
   if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict) return false;
   return (
@@ -199,9 +210,11 @@ export function indexBatches(batches: BaseBatchSummary[]) {
 }
 
 type QueryIndexes = {
+  work?: import("./project-planner").ProjectWork[];
   byPR?: Map<string, ClassifiedRow>;
   byBatch?: Map<string, BaseBatchSummary>;
   latest?: Array<BaseBatchSummary & { totalItems?: number }>;
+  projectMap?: ReturnType<typeof latestBatches>;
 };
 
 function enrichBatch(
@@ -220,7 +233,9 @@ function enrichBatch(
         ...(sameSha && r?.conflict ? { conflict: true } : {}),
         ...(r?.sha ? { currentSha: r.sha } : {}),
         ...(includeDetail && sameSha && r?.batchId ? { latestBatchId: r.batchId } : {}),
-        ...(r && ((includeDetail && r.batchId === batch.id) || r.resolution?.batch === batch.id)
+        ...(!batch.loop &&
+        r &&
+        ((includeDetail && r.batchId === batch.id) || r.resolution?.batch === batch.id)
           ? { prRow: r }
           : {}),
       };
@@ -354,7 +369,7 @@ export function queryBatches(
   rows: ClassifiedRow[],
   params: URLSearchParams,
   stopped: readonly string[] = [],
-  indexes?: Pick<QueryIndexes, "byPR" | "latest">,
+  indexes?: Pick<QueryIndexes, "byPR" | "latest" | "projectMap" | "work">,
 ) {
   const byPR = indexes?.byPR ?? indexRows(rows);
   const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
@@ -365,7 +380,11 @@ export function queryBatches(
   const verdict = params.get("verdict") ?? "";
   const query = (params.get("q") ?? "").trim().toLowerCase();
   const order = params.get("order") ?? "";
-  const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
+  const projectMap =
+    params.get("map") === "current" || (stage === "active" && indexes?.work !== undefined);
+  const pageSize = projectMap
+    ? Math.max(4, indexes?.work ? (indexes.projectMap?.length ?? 0) + indexes.work.length : 0)
+    : parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
   const requestedPage = parsePage(params.get("page"));
   const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
@@ -376,7 +395,11 @@ export function queryBatches(
     stage === "superseded" ||
     stage === "discarded" ||
     (query.length >= 7 && batches.some((b) => b.id.startsWith(query)));
-  const source = historyMode ? batches : (indexes?.latest ?? latestBatches(batches));
+  const source = projectMap
+    ? (indexes?.projectMap ?? [])
+    : historyMode
+      ? batches
+      : (indexes?.latest ?? latestBatches(batches));
 
   const matchesBatch = (b: BaseBatchSummary & { totalItems?: number }) => {
     if (repo && b.repo !== repo) return false;
@@ -386,7 +409,7 @@ export function queryBatches(
         return false;
     } else if (
       stage === "active"
-        ? !ACTIVE_STATES.has(b.state) || isStopped(b.repo)
+        ? (!projectMap && (b.loop || !ACTIVE_STATES.has(b.state))) || isStopped(b.repo)
         : stage && b.state !== stage
     )
       return false;
@@ -401,6 +424,10 @@ export function queryBatches(
     const terms: (string | number | undefined)[] = [
       b.repo,
       b.id,
+      b.loop && "loop",
+      b.loop?.reviewer,
+      b.loop?.merge,
+      b.loop?.detail,
       b.review?.model,
       b.astra ? "astra" : "",
       b.pr ? "#" + b.pr : "",
@@ -420,13 +447,15 @@ export function queryBatches(
   };
 
   const filtered = source.filter(matchesBatch);
+  if (projectMap) filtered.splice(pageSize);
 
   if (order === "old") filtered.reverse();
 
-  const filterBatches = Boolean(query || stage || level || model || verdict);
+  const filterBatches = projectMap || Boolean(query || stage || level || model || verdict);
   const unblockTargets: ClassifiedRow[] = [];
   if (filterBatches) {
     for (const b of filtered) {
+      if (b.loop) continue;
       for (const item of b.items) {
         if (!matchesBatch({ ...b, items: [item] })) continue;
         const r = byPR.get(prKey(b.repo, item.pr));
@@ -439,13 +468,25 @@ export function queryBatches(
     }
   }
 
-  const total = filtered.length;
+  const work = projectMap
+    ? indexes?.work?.filter(
+        (p) =>
+          (!repo || p.repo === repo) &&
+          !level &&
+          !model &&
+          !verdict &&
+          (!stage || stage === "active") &&
+          (!query || p.repo.includes(query) || p.pr === numericQuery),
+      )
+    : undefined;
+  const total = filtered.length + (work?.length ?? 0);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, pages - 1);
   const start = page * pageSize;
   const items = filtered.slice(start, start + pageSize).map((b) => enrichBatch(b, byPR));
 
   return {
+    ...(work && { work }),
     items,
     total,
     page,

@@ -14,12 +14,12 @@ import { ownRepo } from "./loop-api";
 import { Loops } from "./loops";
 import { batchSummaries, classify } from "./metrics";
 import { GitHubLogin } from "./oauth";
-import { OrchestratorReviews } from "./orchestrator-reviews";
 import { pcWait } from "./pc-ci";
 import { processingFor } from "./processing";
 import { Queue } from "./queue";
 import { quota } from "./quota";
 import { publishing, Releases } from "./releases";
+import { OrchestratorReviews } from "./review/orchestrator-reviews";
 import { preliminaryWith } from "./review-report";
 import { indexHistory, reviewTarget } from "./review-requests";
 import { initFeedbackTable } from "./stitch";
@@ -532,8 +532,27 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     prBatches: baselineInitialPRs.batches,
     turns: baselineTurns,
     turnBatches: baselineTurnBatches,
+    batchProgress: [
+      {
+        repo: "spoty-stats",
+        eligible: 0,
+        waitingForLoop: 0,
+        reason: "El proyecto está preparando una release.",
+        blocked: true,
+      },
+    ],
     currentBatches: baselineCurrentBatches.items,
     currentBatchesTotal: baselineCurrentBatches.total,
+    // This inventory has completed attempts and a hold, with no ongoing batch.
+    projectMap: {
+      items: [],
+      total: 0,
+      page: 0,
+      pageSize: 4,
+      pages: 1,
+      unblockCount: 0,
+      unblockTargets: [],
+    },
     unblockTargets: baselineCurrentBatches.unblockTargets,
     unblockCount: baselineCurrentBatches.unblockCount,
     summary: computeSummary(prRepos, baselineRows, baselineBatches),

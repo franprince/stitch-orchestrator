@@ -1,6 +1,10 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
 const depActiveBtn = $("dependabot-active");
+const currentMapButton = $("map-current");
+const listSort = $("list-sort");
+const listPaging = $("list-paging");
+const mapFilters = ["search", "order", "stage", "level", "model", "verdict"].map($);
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
   node.className = className;
@@ -184,7 +188,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Si el PR original espera aprobación de Loop, el worker puede procesar otros PRs aprobados mientras tanto.",
+    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -194,6 +198,7 @@ const stages = {
   ],
 };
 const reviewModels = {
+  claude: "Claude",
   sonnet: "Sonnet",
   opus: "Opus",
   haiku: "Haiku",
@@ -217,6 +222,16 @@ function declinedFirstScopeRepair(batch) {
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.selected && batch.state === "awaiting")
+    return ["En proceso", "purple", "Verificando los cambios aprobados para iniciar CI."];
+  if (batch.loop) {
+    if (batch.waitingOnPC) return ["CI en la PC", "blue", batch.loop.detail];
+    if (batch.state === "awaiting") return ["En proceso", "purple", batch.loop.detail];
+    if (batch.state === "waiting" && batch.verdict === "blocked")
+      return ["Cambios pedidos", "orange", batch.loop.detail];
+    const [label, color] = stages[batch.state] || ["En espera", "muted"];
+    return [label, color, batch.loop.detail];
+  }
   if (batch.scopeRepair) {
     if (batch.state === "awaiting") {
       if (batch.scopeRepair.publishing)
@@ -371,6 +386,8 @@ function classification(item) {
   return chip;
 }
 function modelName(batch, item) {
+  if (batch?.selected) return reviewModels[batch.selectionReviewer] || "Loop";
+  if (batch?.loop) return reviewModels[batch.loop.reviewer] || "Loop";
   if (batch?.scopeRepair) return reviewModels[batch.review?.model] || reviewModels.opus;
   if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
@@ -383,6 +400,7 @@ function modelName(batch, item) {
     : reviewModels[[...models][0]] || (batch.cloud ? "Cloud" : "CLI");
 }
 function modelIcon(name) {
+  if (name === reviewModels.claude) return "claude";
   if (name === reviewModels.codex) return "codex";
   if ([reviewModels.astra, reviewModels.luna, reviewModels.terra].includes(name)) return "openai";
   if (
@@ -416,6 +434,10 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", icon(modelIcon(name)), name);
+  if (batch?.selected || batch?.loop) {
+    label.title = mapReason(batch);
+    return label;
+  }
   label.title = batch?.scopeRepair
     ? batch.review
       ? "Corrección de alcance con " + name + " · " + selection(batch.review)
@@ -433,6 +455,31 @@ function modelLabel(batch, item) {
 }
 function verdictKey(batch, item) {
   return classifyVerdict(batch, item, data.repos, verdicts);
+}
+function verdictReason(batch, key) {
+  if (batch?.loop) return batch.loop.detail;
+  if (key === "failed")
+    return formatBatchReason(batch) || "Falló el CI. Abrí el lote para ver los checks.";
+  if (key !== "blocked") return "";
+  const sources = batch.items.filter((i) => i.primary?.verdict === "blocked");
+  if (sources.length)
+    return (
+      "La revisión pidió corregir " +
+      sources.map((i) => "#" + i.pr).join(", ") +
+      ". " +
+      (sources.every((i) => i.primary.validation === "confirm")
+        ? "Opus confirmó el hallazgo."
+        : "Revisá el detalle del lote.")
+    );
+  const conflicts = batch.items.filter((i) => i.conflict);
+  if (conflicts.length)
+    return "Hay conflictos con develop en " + conflicts.map((i) => "#" + i.pr).join(", ") + ".";
+  if (batch.reason?.code === "review_blocked" || !formatBatchReason(batch))
+    return (
+      "La revisión bloqueó la integración. Solo se registró el veredicto." +
+      (batch.inspected ? " Podés consultar el commit revisado." : "")
+    );
+  return formatBatchReason(batch);
 }
 function verdictLabel(batch, item) {
   if (!batch && item && outsideWorker(item.repo)) {
@@ -519,9 +566,11 @@ function verdictLabel(batch, item) {
   const key = verdictKey(batch, item);
   const [label, color, symbol] = Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown;
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = item?.primary
-    ? cliDescription(item.primary)
-    : "Revisión de código. El CI se valida por separado.";
+  result.title =
+    verdictReason(batch, key) ||
+    (item?.primary
+      ? cliDescription(item.primary)
+      : "Revisión de código. El CI se valida por separado.");
   return result;
 }
 const codexStates = {
@@ -612,6 +661,8 @@ let page = 0;
 let listPages = 1;
 let category = "";
 let loose = false;
+let mapHistory = false;
+let mapOpen = false;
 let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
@@ -774,6 +825,7 @@ function nodeStatus(status) {
 }
 function progress(batch) {
   const { state, pr } = batch;
+  if (batch.loop && state === "awaiting") return { ci: "waiting", merge: "waiting" };
   const validated = ["merging", "closing", "done"].includes(state);
   const merged = ["closing", "done"].includes(state);
   const ci = !pr
@@ -844,7 +896,9 @@ function pipeline(batch) {
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
   if (pr)
     integration.title =
-      (batch.originalBranch ? "Abrir PR original #" : "Abrir PR de integración #") + pr;
+      (batch.originalBranch || batch.loop?.kind === "individual"
+        ? "Abrir PR original #"
+        : "Abrir PR de integración #") + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
   const destination = div("node branch " + merge, icon("branch"), "develop");
   return div(
@@ -857,6 +911,21 @@ function pipeline(batch) {
     check,
     span("edge " + merge),
     destination,
+  );
+}
+function projectWorkRow(work) {
+  const detail = work.pr
+    ? link(work.repo, work.pr, "PR #" + work.pr, icon("external"))
+    : el("a", "", "Ver tareas de Loop");
+  if (!work.pr) detail.href = "?repo=" + encodeURIComponent(work.repo) + "#loops";
+  return div(
+    "batch-row project-work",
+    project(
+      work.repo,
+      span("batch-id", work.stage + (work.reviewPR ? " · Codex revisa #" + work.reviewPR : "")),
+    ),
+    div("work-link", detail),
+    badge(work.stale ? ["Última lectura", "orange"] : ["En curso", "blue"]),
   );
 }
 function batchRow(b) {
@@ -885,10 +954,25 @@ function batchRow(b) {
   more.setAttribute("aria-haspopup", "dialog");
   more.dataset.focusKey = "batch:" + b.id;
   const outcome = div("outcome", badge(state));
+  const key = verdictKey(b);
+  const diagnosis =
+    !b.scopeRepair &&
+    (key === "blocked" || key === "failed") &&
+    !["done", "discarded", "superseded"].includes(b.state)
+      ? verdictReason(b, key)
+      : "";
   const holdSummary =
-    b.state === "hold" || (b.scopeRepair && b.state === "waiting") ? formatBatchReason(b) : "";
+    diagnosis ||
+    (b.loop && ["waiting", "hold"].includes(b.state)
+      ? b.loop.detail
+      : b.state === "hold" || (b.scopeRepair && b.state === "waiting")
+        ? formatBatchReason(b)
+        : "");
   if (holdSummary) {
-    const holdReason = span("hold-reason truncate", holdSummary);
+    const holdReason = span(
+      "hold-reason truncate",
+      (key === "failed" && b.reason?.params?.detail) || holdSummary,
+    );
     holdReason.title = holdSummary;
     outcome.append(holdReason);
   }
@@ -1122,7 +1206,7 @@ function prRow(r) {
         "",
         r.integration
           ? "Integración del worker"
-          : b.originalBranch
+          : b.originalBranch || b.loop?.kind === "individual"
             ? "Individual · PR original"
             : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : ""),
       ),
@@ -1196,6 +1280,19 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       div("empty-actions flex", ...actions),
     );
   } else if (groups) {
+    if (currentMap()) {
+      box.append(
+        el("h3", "", "No hay lotes en curso."),
+        button(
+          "text-link",
+          "Ver historial",
+          () => $("groups").click(),
+          "Ver historial",
+          icon("arrow"),
+        ),
+      );
+      return box;
+    }
     const viewUnassigned = unassigned
       ? button(
           "text-link",
@@ -1216,7 +1313,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
         el(
           "p",
           "",
-          "Los PRs vinculados a una tarea de Stitch se revisan e integran por separado en develop.",
+          "Cuando Loop tome un PR vinculado a Stitch, lo vas a ver en el mapa, solo o junto a otros PRs.",
         ),
         viewUnassigned || viewPRs(),
       );
@@ -1236,11 +1333,12 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       const help = button(
         "text-link",
         "Cómo funciona",
-        () => openHelp(),
+        () => openHelp("lotes"),
         "Cómo funciona",
         icon("help"),
       );
       help.setAttribute("aria-haspopup", "dialog");
+      help.setAttribute("data-help-topic", "lotes");
       box.append(
         el("h3", "", "Todavía no hay lotes"),
         div(
@@ -1354,11 +1452,13 @@ function buildViewUrl(activeFilters) {
   };
   set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
   const hash = location.hash || "";
-  const inWorkspace = hash !== "#releases" && hash !== "#loops";
+  const inLoops = hash === "#loops";
+  const inWorkspace = hash !== "#releases" && !inLoops;
   if (inWorkspace) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
     if (overview() && loose) next.set("loose", "1");
+    if (groups && mapHistory) next.set("map", "all");
     if (!overview()) set("category", category);
     if (!integrated && (!overview() || loose)) set("processing", processingFilter);
     set("q", activeFilters ? activeFilters.q : $("search").value.trim());
@@ -1372,6 +1472,8 @@ function buildViewUrl(activeFilters) {
         set(id, $(id).value);
       }
     }
+  } else if (inLoops) {
+    loopPanel.serializeUrl(next);
   }
   const qs = next.toString();
   return "/dashboard" + (qs ? "?" + qs : "") + hash;
@@ -1392,7 +1494,11 @@ function hydrateFromUrl(urlParams) {
   const repoParam = urlParams.get("repo");
   if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
   const hash = location.hash || "";
-  if (hash === "#releases" || hash === "#loops") return;
+  if (hash === "#releases") return;
+  if (hash === "#loops") {
+    loopPanel.hydrateUrl(urlParams);
+    return;
+  }
   const integrated = hash === integratedHash;
   loose = overview() && urlParams.get("loose") === "1";
   const groups = overview() && !loose;
@@ -1401,6 +1507,7 @@ function hydrateFromUrl(urlParams) {
   setSelectValue("order", urlParams.get("order"));
   const pageParam = Number.parseInt(urlParams.get("page") || "", 10);
   if (Number.isFinite(pageParam) && pageParam > 0) page = pageParam;
+  mapHistory = groups && (urlParams.get("map") === "all" || page > 0);
   if (!overview()) {
     const cat = urlParams.get("category");
     if (cat && categories.some(([k]) => k === cat) && !(integrated && cat === "open"))
@@ -1415,6 +1522,12 @@ function hydrateFromUrl(urlParams) {
     setSelectValue(id, urlParams.get(id));
   }
   reconcileCategory();
+  mapOpen =
+    overview() &&
+    (loose ||
+      mapHistory ||
+      mapFilters.some((el) => el.value.trim()) ||
+      urlParams.get("map") === "current");
 }
 function resetFilters() {
   clearSearchTimer();
@@ -1442,7 +1555,10 @@ function filterChip(label, clear) {
   return span("filter-chip", span("", label), remove);
 }
 // The project board uses the entire snapshot, independently of the paged map.
-const openQueues = ["eligible", "active", "blocked", "manual"];
+const openQueues = ["active", "eligible", "blocked", "manual"];
+// Live polls update only the activity text. The row controls belong to the slower
+// project snapshot and stay in place while the operator is using them.
+const activityBoard = { rows: new Map(), refresh: null };
 let requestedState = "";
 function openQueue(repo, processing = "", state = "") {
   $("repo").value = repo;
@@ -1458,6 +1574,12 @@ function boardButton(repo, key, label, action, ...content) {
   return control;
 }
 
+const processingDescriptions = {
+  active: "En revisión, CI o integración",
+  eligible: "A la espera de un lote",
+  blocked: "Necesitan un cambio o reintento",
+  manual: "Requieren intervención",
+};
 function queueCounts(repo, heading = false) {
   const counts = data.processingCounts?.[repo];
   return div(
@@ -1465,17 +1587,18 @@ function queueCounts(repo, heading = false) {
     ...openQueues.map((status) => {
       const [, label, color] = processingStates[status];
       const caption = span("queue-label", span("dot"), label);
-      if (heading && repo) return span("queue-count " + color, caption);
       const n = counts?.[status];
       const control = boardButton(
         repo,
         status,
         label + " · " + (n ?? "Sin datos"),
         () => openQueue(repo, status),
-        caption,
+        heading ? span("queue-copy", caption, span("", processingDescriptions[status])) : caption,
         el("strong", "", n ?? "—"),
+        ...(heading ? [icon("next")] : []),
       );
       control.className = "queue-count " + color;
+      if (heading) control.dataset.focusKey = "totals:" + status;
       control.disabled = !n;
       control.dataset.status = status;
       control.title = (heading ? "Ver PRs · " : repo + " · ") + label;
@@ -1491,30 +1614,30 @@ function projectWarning(repo, sync, stamp) {
   return Date.now() - Date.parse(stamp) > 15 * 60_000 ? "GitHub desactualizado" : "";
 }
 
-function boardProject(repo, warning) {
-  const n = data.summary?.[repo]?.open;
-  const total = n == null ? "Sin datos" : n + plural(n, " PR abierto", " PRs abiertos");
-  const sub = span("board-sub", total);
-  if (warning) sub.append(span("board-warning", " · " + warning));
+function boardActions(repo) {
   const control = boardButton(
     repo,
     "project",
-    total + (warning ? " · " + warning : ""),
+    "Ver PRs abiertos",
     () => openQueue(repo),
-    project(repo, sub),
+    icon("pull"),
+    "Ver PRs abiertos",
   );
   control.title = "Ver PRs abiertos · " + syncDetail(repo);
-  if (!data.projectSettings?.some((p) => p.repo === repo)) return control;
-  const settings = boardButton(
-    repo,
-    "settings",
-    "Configurar proyecto",
-    () => healthDetail({ tab: "projects", repo }),
-    icon("filters"),
-    "Configurar",
-  );
-  settings.setAttribute("aria-haspopup", "dialog");
-  return div("board-identity", control, settings);
+  const actions = div("board-actions flex", control);
+  if (data.projectSettings?.some((p) => p.repo === repo)) {
+    const settings = boardButton(
+      repo,
+      "settings",
+      "Configurar proyecto",
+      () => healthDetail({ tab: "projects", repo }),
+      icon("filters"),
+      "Configurar",
+    );
+    settings.setAttribute("aria-haspopup", "dialog");
+    actions.append(settings);
+  }
+  return actions;
 }
 
 function goalRing(optimal, goals) {
@@ -1534,12 +1657,14 @@ function boardEmpty(area, text, extra = "") {
   );
 }
 
+function openProjectView(repo, view) {
+  $("repo").value = repo;
+  location.hash = view;
+}
+
 function boardLoops(repo) {
   const progress = data.loopCapacity?.projects?.[repo];
-  const go = () => {
-    $("repo").value = repo;
-    location.hash = "loops";
-  };
+  const go = () => openProjectView(repo, "loops");
   if (!data.loopRepos?.includes(repo)) return boardEmpty("Loops", "Sin Loops", "board-loops");
   const stale = Boolean(progress?.at && Date.now() - progress.at > 6 * 60_000);
   const [warning, symbol] = stopped(repo)
@@ -1663,6 +1788,15 @@ function boardWork(repo, turn, batch, warning) {
     active: ["Lote activo", "blue"],
     pc: ["CI en la PC", "blue"],
   };
+  if (status === "active" && turn.reason) {
+    const work = data.projectMap?.work?.find((item) => item.repo === repo);
+    const go = () => {
+      if (!work) return openQueue(repo, "active");
+      if (work.pr) return prDetail({ repo, num: work.pr });
+      openProjectView(repo, work.stage === "Publicación" ? "releases" : "loops");
+    };
+    return boardStep(repo, "work", ["En curso", "blue"], "pulse", turn.reason, go, !!work?.pr);
+  }
   if (turn && status !== "idle") {
     const detail = turn.reason || (status === "pending" ? "Ver PRs elegibles" : "Ver cola");
     return boardStep(repo, "work", waits[status] || ["Sin datos", "muted"], "clock", detail, () =>
@@ -1789,10 +1923,7 @@ function boardRelease(repo, latest) {
   const direct = !enabled && Object.hasOwn(data.deployments ?? {}, repo);
   const deployment = data.deployments?.[repo];
   const settings = data.releaseSettings?.[repo];
-  const go = () => {
-    $("repo").value = repo;
-    location.hash = "releases";
-  };
+  const go = () => openProjectView(repo, "releases");
   if (direct) {
     const state = deployment?.staleSince
       ? ["Sin actualizar", "orange"]
@@ -1838,7 +1969,7 @@ function boardRelease(repo, latest) {
   );
 }
 
-function renderProjectBoard(repos) {
+function renderCapacity(usage) {
   const { quota, loopCapacity } = data;
   const meter = (label, n, max, color) => {
     const bar = el("meter", color);
@@ -1848,38 +1979,64 @@ function renderProjectBoard(repos) {
     bar.setAttribute("aria-hidden", "true");
     return span("limit flex", bar, span("", label), el("strong", "", n + "/" + max));
   };
-  $("global-limits").replaceChildren(
-    span("", "Global"),
-    ...(loopCapacity ? [meter("Tareas", loopCapacity.active, loopCapacity.limit, "purple")] : []),
-    ...(quota
-      ? [
-          meter("Lotes", quota.activeRepos.length, quota.parallelBatches, "blue"),
-          quota.limit === 0 || quota.remaining === null
-            ? span(
-                "limit flex",
-                span("", "Revisiones · 24 h"),
-                el("strong", "", quota.used + " · Sin límite"),
-              )
-            : meter(
-                "Revisiones · 24 h",
-                quota.used,
-                quota.limit,
-                quota.remaining === 0 ? "orange" : "purple",
-              ),
-        ]
-      : []),
-    icon("next"),
-  );
+  const used = usage?.used ?? quota?.usedTurns ?? quota?.activeRepos?.length;
+  const limit = usage?.limit ?? quota?.parallelBatches;
+  const reserved = usage?.reserved ?? quota?.reservedRepos?.length ?? 0;
+  const free = Math.max(0, limit - used - reserved);
+  const items = [span("capacity-heading flex", "Capacidad global", icon("next"))];
+  if (limit != null && used != null) {
+    items.push(meter("Turnos de proyecto", used, limit, "blue"));
+    items.push(
+      span(
+        "capacity-note",
+        (free ? free + plural(free, " libre", " libres") : "Sin turnos libres") +
+          (reserved ? " · " + reserved + plural(reserved, " reservado", " reservados") : "") +
+          " · 1 integración por proyecto",
+      ),
+    );
+  }
+  if (loopCapacity)
+    items.push(meter("Tareas de Loop", loopCapacity.active, loopCapacity.limit, "purple"));
+  if (quota)
+    items.push(
+      quota.limit === 0 || quota.remaining === null
+        ? span(
+            "limit flex",
+            span("", "Revisiones · 24 h"),
+            el("strong", "", quota.used + " · Sin límite"),
+          )
+        : meter(
+            "Revisiones · 24 h",
+            quota.used,
+            quota.limit,
+            quota.remaining === 0 ? "orange" : "purple",
+          ),
+    );
+  $("global-limits").replaceChildren(...items);
+}
+
+function renderProjectBoard(repos) {
   const scope = $("repo").value;
-  const headings = div(
-    "board-grid board-columns" + (scope ? " scoped" : ""),
-    span("", "Proyecto"),
-    span("flex", icon("loops"), "Loops"),
-    queueCounts(scope, true),
-    span("flex", icon("workflow"), "Revisión y CI"),
-    span("flex", icon("check"), "Post-merge"),
-    span("flex", icon("rocket"), "Última publicación"),
-  );
+  const counts = data.processingCounts?.[scope];
+  const chart = svg("svg", {
+    class: "pr-distribution",
+    viewBox: "0 0 100 1",
+    preserveAspectRatio: "none",
+    "aria-hidden": true,
+  });
+  const total = openQueues.reduce((sum, key) => sum + (counts?.[key] ?? 0), 0);
+  let offset = 0;
+  if (total)
+    for (const key of openQueues) {
+      const width = (100 * (counts[key] ?? 0)) / total;
+      if (width)
+        chart.append(svg("rect", { x: offset, width, height: 1, class: processingStates[key][2] }));
+      offset += width;
+    }
+  $("pr-overview").replaceChildren(...(total ? [chart] : []), queueCounts(scope, true));
+  renderCapacity();
+  const previousRows = activityBoard.rows;
+  activityBoard.rows = new Map();
   const turns = new Map(data.turns?.map((t) => [t.repo, t]));
   const batches = new Map(data.currentBatches?.map((b) => [b.id, b]));
   const releases = new Map();
@@ -1892,22 +2049,47 @@ function renderProjectBoard(repos) {
     const batch = turn?.batchId && (data.turnBatches?.[turn.batchId] || batches.get(turn.batchId));
     const entry = sync.get(repo);
     const warning = projectWarning(repo, entry, entry?.stamp || stamps.get(repo));
-    const row = div(
-      "board-grid board-row",
-      boardProject(repo, warning),
-      boardLoops(repo),
-      queueCounts(repo),
-      boardWork(repo, turn, batch, warning),
-      boardPostMerge(repo),
-      boardRelease(repo, releases.get(repo)),
+    const n = data.summary?.[repo]?.open;
+    const sub = span(
+      "board-sub",
+      n == null ? "Sin datos" : n + plural(n, " PR abierto", " PRs abiertos"),
     );
-    row.setAttribute("role", "group");
-    row.setAttribute("aria-label", repo);
+    const manual = data.processingCounts?.[repo]?.manual;
+    if (warning) sub.append(span("board-warning", " · " + warning));
+    else if (manual)
+      sub.append(span("board-warning", " · " + manual + plural(manual, " manual", " manuales")));
+    const primary = span("live-primary", turn?.reason || "Consultando actividad…");
+    const more = div("live-more");
+    const head = el("summary", "project-head", project(repo, sub), primary, icon("down"));
+    head.dataset.focusKey = "board:expand:" + repo;
+    const row = el(
+      "details",
+      "board-row",
+      head,
+      div(
+        "board-details",
+        more,
+        div(
+          "board-grid",
+          boardLoops(repo),
+          boardWork(repo, turn, batch, warning),
+          boardPostMerge(repo),
+          boardRelease(repo, releases.get(repo)),
+        ),
+        ...(!scope ? [queueCounts(repo)] : []),
+        boardActions(repo),
+      ),
+    );
+    row.open =
+      scope && scope !== activityBoard.scope ? true : (previousRows.get(repo)?.row.open ?? false);
+    activityBoard.rows.set(repo, { row, primary, more });
     return row;
   });
   $("project-board").replaceChildren(
-    ...(rows.length ? [headings, ...rows] : [div("empty", "No hay proyectos habilitados.")]),
+    ...(rows.length ? rows : [div("empty", "No hay proyectos habilitados.")]),
   );
+  activityBoard.scope = scope;
+  activityBoard.refresh?.();
 }
 
 function currentSummary() {
@@ -1915,21 +2097,43 @@ function currentSummary() {
 }
 function renderSummary() {
   const s = currentSummary();
-  const count = (id, n, singular, pluralForm) =>
-    $(id).replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
-  count("actionable-pr", s.actionable ?? 0, "PR con acciones de lote", "PRs con acciones de lote");
-  $("actionable-pr").disabled = !s.actionable;
-  $("integration-pr").hidden = !s.integrations;
-  count("integration-pr", s.integrations ?? 0, "integración abierta", "integraciones abiertas");
+  const count = (id, n, singular, pluralForm) => {
+    const control = $(id);
+    control.replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
+    return control;
+  };
+  const actionable = count(
+    "actionable-pr",
+    s.actionable ?? 0,
+    "PR con acciones de lote",
+    "PRs con acciones de lote",
+  );
+  actionable.disabled = !s.actionable;
+  actionable.hidden = !s.actionable;
+  count(
+    "integration-pr",
+    s.integrations ?? 0,
+    "integración abierta",
+    "integraciones abiertas",
+  ).hidden = !s.integrations;
   count("open-pr", s.open, "PR abierto", "PRs abiertos");
   count("integrated-pr", s.integrated, "PR integrado", "PRs integrados");
   for (const [id, stage, n, singular, pluralForm] of [
     ["on-hold", "hold", s.onHold, "lote en pausa", "lotes en pausa"],
     ["integrated-batches", "done", s.integratedBatches, "lote integrado", "lotes integrados"],
   ]) {
-    count(id, n, singular, pluralForm);
-    $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
+    count(id, n, singular, pluralForm).setAttribute(
+      "aria-pressed",
+      String(!loose && $("stage").value === stage),
+    );
   }
+}
+// Searching or filtering always reaches the full history. Older workers
+// provide just the paginated list, which cannot identify current projects.
+function currentMap() {
+  return Boolean(
+    data.projectMap && !mapHistory && !page && !mapFilters.some((el) => el.value.trim()),
+  );
 }
 function canUseSnapshotList(groups) {
   return (
@@ -1950,6 +2154,7 @@ function canUseSnapshotList(groups) {
   );
 }
 function snapshotListPage(groups) {
+  if (groups && currentMap()) return data.projectMap;
   const pageSize = groups ? 6 : 10;
   const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
   const total = groups
@@ -1982,10 +2187,11 @@ function buildListUrl(groups) {
   params.set("page", String(page));
   if (groups) {
     params.set("latest", "1");
+    if (currentMap()) params.set("map", "current");
+    else params.set("pageSize", "6");
     set("stage", $("stage").value);
     set("model", $("model").value);
     set("verdict", $("verdict").value);
-    params.set("pageSize", "6");
     return "/dashboard/batches?" + params;
   }
   set("category", category);
@@ -2020,6 +2226,7 @@ function renderListPage(groups, result, filtered, unassigned) {
     $("integrated").setAttribute("aria-pressed", String(integrated));
   }
   $("processing").hidden = integrated || groups;
+  if (integrated || groups) $("processing").open = false;
   renderWaitSummary(groups);
   const size = result.pageSize || (groups ? 6 : 10);
   const total = result.total;
@@ -2100,8 +2307,17 @@ function renderListPage(groups, result, filtered, unassigned) {
       span("", "Veredicto"),
     );
   else labelsRow[2].className = "processing-heading";
-  const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
+  const head =
+    groups && result.work?.length && !result.items.length
+      ? div(
+          "batch-row project-work columns",
+          span("", "Proyecto y actividad"),
+          span("", "Tarea o PR"),
+          span("", "Estado"),
+        )
+      : div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const rows = result.items.map(groups ? batchRow : prRow);
+  if (groups && result.work) rows.push(...result.work.map(projectWorkRow));
   const otherCount =
     overview() || processingFilter
       ? 0
@@ -2113,16 +2329,24 @@ function renderListPage(groups, result, filtered, unassigned) {
       ? [head, ...rows]
       : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo)]),
   );
-  $("count").textContent = total
-    ? start +
-      1 +
-      "–" +
-      Math.min(start + size, total) +
-      " de " +
-      total +
+  const current = groups && currentMap();
+  listPaging.hidden = current;
+  $("count").textContent = current
+    ? total +
       " " +
-      (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
-    : "0 resultados";
+      (result.work
+        ? plural(total, "proyecto en curso", "proyectos en curso")
+        : plural(total, "proyecto con lote vigente", "proyectos con lote vigente"))
+    : total
+      ? start +
+        1 +
+        "–" +
+        Math.min(start + size, total) +
+        " de " +
+        total +
+        " " +
+        (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
+      : "0 resultados";
   $("page").textContent = page + 1 + " / " + pages;
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
@@ -2170,9 +2394,14 @@ function syncListToolbar(groups, integrated, unassigned) {
   if (overview()) renderSummary();
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
-  $("groups").setAttribute("aria-pressed", String(groups));
+  $("map-history-links").hidden = !groups;
+  const current = groups && currentMap();
+  listSort.hidden = current;
+  currentMapButton.hidden = !data.projectMap;
+  currentMapButton.setAttribute("aria-pressed", String(current));
+  $("groups").setAttribute("aria-pressed", String(groups && !current));
   $("loose").setAttribute("aria-pressed", String(loose));
-  $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
+
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
   const repo = $("repo").value;
@@ -2250,6 +2479,7 @@ function syncListToolbar(groups, integrated, unassigned) {
       page,
       pages: listPages,
       loose,
+      mapHistory,
       category,
       processingFilter,
       repo,
@@ -2266,6 +2496,17 @@ async function fetchDashboard(url, init) {
     return null;
   }
   return res;
+}
+function applyListState(state) {
+  page = state.page;
+  loose = state.loose;
+  mapHistory = state.mapHistory;
+  category = state.category;
+  processingFilter = state.processingFilter;
+  $("repo").value = state.repo;
+  $("search").value = state.search;
+  $("order").value = state.order;
+  for (const id of filterKeys) $(id).value = state.filters[id] || "";
 }
 async function displayList(prefetched) {
   const groups = overview() && !loose;
@@ -2325,17 +2566,28 @@ async function displayList(prefetched) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
     if (attemptedState.hash !== location.hash) return;
     const keepRows = committedListState?.hash === attemptedState.hash;
+    const repoChanged = keepRows && attemptedState.repo !== committedListState.repo;
     const retry = () => {
       if (seq !== listSeq || location.hash !== attemptedState.hash) return;
-      page = attemptedState.page;
-      void displayList();
+      applyListState(attemptedState);
+      updatePressed();
+      if (repoChanged) display();
+      else void displayList();
     };
     if (keepRows) {
-      page = committedListState.page;
+      applyListState(committedListState);
       listPages = committedListState.pages;
       unblockBtn.hidden = committedListState.unblockHidden;
       prevBtn.disabled = page === 0;
       nextBtn.disabled = page + 1 >= listPages;
+      pendingListState = committedListState;
+      if (repoChanged) display(undefined, true);
+      updatePressed();
+      syncListToolbar(
+        overview() && !loose,
+        location.hash === integratedHash,
+        currentSummary().unassigned,
+      );
     } else {
       listEl.replaceChildren(listErrorState(retry));
       $("count").textContent = "Sin datos";
@@ -2448,12 +2700,148 @@ function restoreDetailFocus() {
   if (document.querySelector("dialog[open]")) return;
   restoreFocusTarget(target, { force: true });
 }
-function openHelp() {
-  const help = $("help");
-  if (!help.open) help.showModal();
+const helpTopics = ["resumen", "loops", "lotes", "metricas"];
+let activeHelpTopic = "resumen";
+function normalizeHelpText(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+function inferHelpTopic() {
+  const current = typeof section === "function" ? section() : "";
+  if (current === "#loops") return "loops";
+  if (current === "#prs") return "metricas";
+  if (current === "#releases") return "lotes";
+  return "resumen";
+}
+function resolveHelpTopic(topic) {
+  return helpTopics.includes(topic) ? topic : inferHelpTopic();
+}
+function helpNodes(root, selector) {
+  return root?.querySelectorAll ? [...root.querySelectorAll(selector)] : [];
+}
+function collapseSearchOpenedDetails(help) {
+  for (const details of helpNodes(help, "details[data-search-opened]")) {
+    details.open = false;
+    if (details.dataset) delete details.dataset.searchOpened;
+    details.removeAttribute?.("data-search-opened");
+  }
+}
+function resetHelpScroll(help) {
+  if (!help) return;
   help.scrollTop = 0;
   const body = help.querySelector?.(".dialog-body");
   if (body) body.scrollTop = 0;
+}
+function syncHelpTabs(help, selectedTopic, focusTopic = selectedTopic || activeHelpTopic) {
+  const panelRole = selectedTopic ? "tabpanel" : "region";
+  for (const tab of helpNodes(help, "[data-topic]")) {
+    const tabTopic = tab.dataset?.topic || tab.getAttribute?.("data-topic");
+    const selected = Boolean(selectedTopic) && tabTopic === selectedTopic;
+    tab.setAttribute("aria-selected", selected ? "true" : "false");
+    tab.tabIndex = tabTopic === focusTopic ? 0 : -1;
+  }
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    panel.setAttribute?.("role", panelRole);
+  }
+}
+function selectHelpTopic(topic, { resetScroll = true, clearSearch = true } = {}) {
+  const help = $("help");
+  activeHelpTopic = resolveHelpTopic(topic);
+  if (!help) return activeHelpTopic;
+  if (clearSearch) {
+    const input = $("help-search");
+    if (input) input.value = "";
+  }
+  help.classList?.remove("help-searching");
+  collapseSearchOpenedDetails(help);
+  syncHelpTabs(help, activeHelpTopic, activeHelpTopic);
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    const panelTopic = panel.dataset?.helpPanel || panel.getAttribute?.("data-help-panel");
+    panel.hidden = panelTopic !== activeHelpTopic;
+    for (const item of helpNodes(panel, "[data-help-item]")) item.hidden = false;
+  }
+  const clearBtn = $("help-clear");
+  if (clearBtn) clearBtn.hidden = true;
+  const status = $("help-status");
+  if (status) {
+    status.textContent = "";
+    status.hidden = true;
+  }
+  const empty = $("help-empty");
+  if (empty) empty.hidden = true;
+  if (resetScroll) resetHelpScroll(help);
+  return activeHelpTopic;
+}
+function filterHelp(rawQuery) {
+  const help = $("help");
+  if (!help) return 0;
+  const trimmed = String(rawQuery || "").trim();
+  const clearBtn = $("help-clear");
+  if (clearBtn) clearBtn.hidden = !trimmed;
+  if (!trimmed) {
+    selectHelpTopic(activeHelpTopic, { resetScroll: true, clearSearch: false });
+    return -1;
+  }
+  const terms = normalizeHelpText(trimmed).split(/\s+/).filter(Boolean);
+  help.classList?.add("help-searching");
+  let matches = 0;
+  const matchingTopics = [];
+  for (const panel of helpNodes(help, "[data-help-panel]")) {
+    const panelTopic = panel.dataset?.helpPanel || panel.getAttribute?.("data-help-panel") || "";
+    const label = normalizeHelpText(
+      panel.dataset?.helpLabel || panel.getAttribute?.("data-help-label") || "",
+    );
+    let panelMatches = 0;
+    for (const item of helpNodes(panel, "[data-help-item]")) {
+      const haystack = label + " " + normalizeHelpText(item.textContent || "");
+      const hit = terms.every((term) => haystack.includes(term));
+      item.hidden = !hit;
+      if (item.tagName === "DETAILS") {
+        if (hit) {
+          if (!item.open) {
+            item.open = true;
+            if (item.dataset) item.dataset.searchOpened = "1";
+            item.setAttribute?.("data-search-opened", "1");
+          }
+        } else if (
+          item.dataset?.searchOpened === "1" ||
+          item.getAttribute?.("data-search-opened") === "1"
+        ) {
+          item.open = false;
+          if (item.dataset) delete item.dataset.searchOpened;
+          item.removeAttribute?.("data-search-opened");
+        }
+      }
+      if (hit) {
+        panelMatches++;
+        matches++;
+      }
+    }
+    panel.hidden = panelMatches === 0;
+    if (panelMatches > 0 && panelTopic) matchingTopics.push(panelTopic);
+  }
+  const selectedTopic = matchingTopics.length === 1 ? matchingTopics[0] : "";
+  syncHelpTabs(help, selectedTopic, selectedTopic || activeHelpTopic);
+  const status = $("help-status");
+  if (status) {
+    status.textContent =
+      matches > 0
+        ? matches + (matches === 1 ? " resultado en la ayuda" : " resultados en la ayuda")
+        : 'Sin resultados para "' + trimmed + '"';
+    status.hidden = false;
+  }
+  const empty = $("help-empty");
+  if (empty) empty.hidden = matches > 0;
+  resetHelpScroll(help);
+  return matches;
+}
+function openHelp(topic) {
+  const help = $("help");
+  selectHelpTopic(topic, { resetScroll: false, clearSearch: true });
+  if (!help.open) help.showModal();
+  resetHelpScroll(help);
   const guide = $("guide");
   guide.tabIndex = -1;
   guide.focus({ preventScroll: true });
@@ -2527,10 +2915,54 @@ function fields(...entries) {
   for (const [label, val] of entries) list.append(el("dt", "", label), el("dd", "", val));
   return list;
 }
-function renderBatchDetail(detail) {
+function detailWarningCallout(message, onRetry) {
+  const retry = button("text-link detail-retry", "Reintentar", onRetry, "Reintentar");
+  retry.type = "button";
+  const box = div(
+    "callout orange detail-warning",
+    icon("warning"),
+    div("detail-warning-body", el("p", "", message), retry),
+  );
+  box.setAttribute("role", "alert");
+  return box;
+}
+function renderBatchDetail(detail, options = {}) {
   const b = detail.batch;
-  const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
+  const content = [
+    ...(options.warning ? [options.warning] : []),
+    batchMap(b),
+    el("p", "", batchStage(b)[2] || ""),
+  ];
   const originals = div("originals", el("h3", "", "PRs de origen"));
+  if (b.loop) {
+    const links = div("detail-links flex");
+    if (b.loop.merge)
+      links.append(
+        externalLink(
+          githubBase(b.repo) + "/commit/" + b.loop.merge,
+          "Commit en develop · " + b.loop.merge.slice(0, 7),
+          icon("external"),
+        ),
+      );
+    const ci =
+      safeGitHubUrl(b.repo, b.ciUrl) ||
+      (b.pr ? githubBase(b.repo) + "/pull/" + b.pr + "/checks" : "");
+    if (ci) links.append(externalLink(ci, "Ver checks", icon("external")));
+    for (const item of b.items) originals.append(source(b, item));
+    showDetail(
+      "Lote " + b.id.slice(0, 7),
+      ...content,
+      links,
+      fields(
+        ["Proyecto", b.repo],
+        ["Estado", badge(batchStage(b))],
+        [b.loop.merge ? "Integrado" : "Actividad", date(b.started)],
+        ["Destino", "develop"],
+      ),
+      originals,
+    );
+    return;
+  }
   const repairBranch = b.scopeRepair ? b.scopeRepair.branch || b.originalBranch || "" : "";
   const branchName = b.scopeRepair ? repairBranch : b.originalBranch || "claude/stitch-" + b.id;
   const targets = batchSources([b]).filter(canUnblock);
@@ -2545,7 +2977,7 @@ function renderBatchDetail(detail) {
         targets.length,
       ),
     );
-  const cause = formatBatchReason(b);
+  const cause = (!b.scopeRepair && verdictReason(b, verdictKey(b))) || formatBatchReason(b);
   if (cause && !(b.scopeRepair && b.state === "superseded" && b.scopeRepair.published)) {
     content.push(
       (b.state === "hold" && !b.recovery) || (b.scopeRepair && b.state === "waiting")
@@ -2863,19 +3295,37 @@ async function batchDetail(batchOrId) {
     div("detail-loading flex", span("spinner"), span("", "Cargando detalle del lote…")),
   );
   $("detail-content").setAttribute("aria-busy", "true");
-  const render = (detail) => {
+  const render = (detail, options) => {
     try {
-      renderBatchDetail(detail);
+      renderBatchDetail(detail, options);
     } catch {
       showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo mostrar el detalle del lote."));
     }
   };
-  await fetchDetail("/dashboard/batch?" + new URLSearchParams({ id }), render, () => {
-    if (typeof batchOrId === "object" && batchOrId?.items)
-      render({ batch: batchOrId, recoveryNext: {} });
-    else
-      showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
-  });
+  await fetchDetail(
+    "/dashboard/batch?" + new URLSearchParams({ id }),
+    (detail) => render(detail),
+    () => {
+      if (typeof batchOrId === "object" && batchOrId?.items)
+        render(
+          { batch: batchOrId, recoveryNext: {} },
+          {
+            warning: detailWarningCallout(
+              "No se pudieron cargar los datos actualizados del lote ni los enlaces de recuperación. Se muestra el resumen guardado.",
+              () => void batchDetail(batchOrId),
+            ),
+          },
+        );
+      else
+        showDetail(
+          "Lote " + id.slice(0, 7),
+          detailWarningCallout(
+            "No se pudo cargar el detalle del lote.",
+            () => void batchDetail(batchOrId),
+          ),
+        );
+    },
+  );
 }
 function ciRetryButton(b) {
   const label = "Reintentar CI";
@@ -3027,6 +3477,9 @@ async function sendMutation(url, fields, options = {}) {
     if (staleStatuses.includes(res.status)) {
       return { outcome: "stale", status: res.status, data: payload };
     }
+    if (res.status === 400) {
+      return { outcome: "validation_error", status: res.status, data: payload };
+    }
     if (res.ok) {
       return { outcome: "ok", status: res.status, data: payload };
     }
@@ -3118,7 +3571,10 @@ function createModalMutation(options = {}) {
     status.replaceChildren();
     alert.textContent = error;
     restoreCloseLabel();
-    if (defaultSubmit) defaultSubmit.hidden = false;
+    if (defaultSubmit) {
+      defaultSubmit.hidden = false;
+      defaultSubmit.disabled = false;
+    }
   }
 
   function setStatus(message = "") {
@@ -3689,7 +4145,7 @@ function integrationPRFields(r, batch) {
     ["Actualizado", date(r.updated)],
   );
 }
-function renderPRDetail(detail) {
+function renderPRDetail(detail, options = {}) {
   const r = detail.pr;
   const batch = detail.batch;
   const item = itemFor(batch, r);
@@ -3700,6 +4156,7 @@ function renderPRDetail(detail) {
     r.eligibility.reasons.length === 1 &&
     r.eligibility.reasons[0] === "astra-error";
   const content = [
+    ...(options.warning ? [options.warning] : []),
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
     r.integration
@@ -3880,18 +4337,26 @@ async function prDetail(r) {
   $("detail-content").setAttribute("aria-busy", "true");
   await fetchDetail(
     "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
-    renderPRDetail,
+    (detail) => renderPRDetail(detail),
     () => {
       if (r.sha)
-        renderPRDetail({
-          pr: r,
-          batch: byBatch.get(r.batchId || r.originBatchId),
-          history: [],
-        });
+        renderPRDetail(
+          {
+            pr: r,
+            batch: byBatch.get(r.batchId || r.originBatchId),
+            history: [],
+          },
+          {
+            warning: detailWarningCallout(
+              "No se pudieron cargar los datos actualizados del PR, las decisiones de alcance ni el historial de lotes. Se muestra el resumen guardado.",
+              () => void prDetail(r),
+            ),
+          },
+        );
       else
         showDetail(
           r.repo + " #" + r.num,
-          el("p", "", "No se pudo cargar el detalle del PR."),
+          detailWarningCallout("No se pudo cargar el detalle del PR.", () => void prDetail(r)),
           link(r.repo, r.num, "Ver #" + r.num + " en GitHub", icon("external")),
         );
     },
@@ -4253,7 +4718,8 @@ function releaseDetail(x) {
       const publishEnabled = data.publish.includes(x.repo);
       const busy = isReleaseBusy(latest);
       const disabled = !publishEnabled || paused || busy;
-      const retryCopy = releaseRetryCopy(x, x.repo);
+      const interrupted = isUnretryableCreationInterrupted(latest);
+      const retryCopy = interrupted ? null : releaseRetryCopy(x, x.repo);
       const title = !publishEnabled
         ? "Releases no habilitadas"
         : paused
@@ -4264,24 +4730,32 @@ function releaseDetail(x) {
       const hint = !publishEnabled
         ? "Las releases no están habilitadas para este proyecto."
         : paused
-          ? "El proyecto está en pausa. Reanudalo para reintentar la release."
+          ? interrupted
+            ? "El proyecto está en pausa. Reanudalo para crear una nueva release."
+            : "El proyecto está en pausa. Reanudalo para reintentar la release."
           : busy
             ? releaseBusyMessage(x.repo, true)
-            : retryCopy.help;
-      const retryBtn = Object.assign(el("button", "btn primary", retryCopy.actionLabel + "…"), {
-        type: "button",
-        disabled,
-      });
-      if (title) retryBtn.title = title;
-      retryBtn.onclick = () => {
+            : interrupted
+              ? "Inspeccioná la rama en GitHub antes de iniciar una nueva release desde develop."
+              : retryCopy.help;
+      const actionBtn = Object.assign(
+        el("button", "btn primary", interrupted ? "Nueva release…" : retryCopy.actionLabel + "…"),
+        {
+          type: "button",
+          disabled,
+        },
+      );
+      if (title) actionBtn.title = title;
+      actionBtn.onclick = () => {
         detailReturnFocus = null;
         if ($("detail").open) $("detail").close();
-        openReleaseModal(x.repo, x);
+        if (interrupted) openReleaseModal(x.repo);
+        else openReleaseModal(x.repo, x);
       };
       content.push(
         div(
           "modal-footer",
-          div("dialog-actions flex", closeBtn, retryBtn),
+          div("dialog-actions flex", closeBtn, actionBtn),
           el("p", "footer-hint" + (disabled ? " orange" : ""), hint),
         ),
       );
@@ -4531,14 +5005,26 @@ function isReleaseBusy(release) {
 function releaseBusyMessage(repo, withPeriod = true) {
   return "Ya hay una release en curso para " + repo + (withPeriod ? "." : "");
 }
+function hasReleaseTargetOptions(target = $("target")) {
+  if (!target) return false;
+  if (target.options) return target.options.length > 0;
+  return Boolean(target.children?.length);
+}
 function confirmRepo() {
-  const repo = $("target").value;
-  const latest = latestReleaseFor(repo);
+  const target = $("target");
+  const repo = target.value;
+  const latest = repo ? latestReleaseFor(repo) : null;
   const busy = isReleaseBusy(latest);
   $("confirmRepo").value = repo;
-  $("warning").textContent = busy
-    ? releaseBusyMessage(repo, false)
-    : "Publicar en producción · " + repo;
+  if (!repo) {
+    $("warning").textContent = hasReleaseTargetOptions(target)
+      ? "Elegí un proyecto habilitado para crear una release."
+      : "No hay proyectos habilitados para crear una release.";
+  } else {
+    $("warning").textContent = busy
+      ? releaseBusyMessage(repo, false)
+      : "Publicar en producción · " + repo;
+  }
   $("submit").disabled = busy || !repo;
   if (typeof syncReleaseModal === "function") syncReleaseModal(repo, busy, latest);
 }
@@ -4567,6 +5053,13 @@ function onboardingEntries() {
   ]);
 }
 const hasOnboardingAlert = () => onboardingEntries().some(([, info]) => info.error);
+function syncFormRevision(form, revision) {
+  const value = String(revision ?? 0);
+  for (const input of form.querySelectorAll?.('input[name="revision"]') ?? []) input.value = value;
+  const named = form.elements?.revision;
+  if (named && "value" in named) named.value = value;
+  if (form._revisionInput && "value" in form._revisionInput) form._revisionInput.value = value;
+}
 function workerForm(className, action = "/dashboard/worker") {
   const form = el("form", className);
   form.method = "post";
@@ -4575,7 +5068,9 @@ function workerForm(className, action = "/dashboard/worker") {
     ["csrf", data.csrf],
     ["revision", data.quota?.revision ?? 0],
   ]) {
-    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+    const input = Object.assign(el("input"), { type: "hidden", name, value });
+    if (name === "revision") form._revisionInput = input;
+    form.append(input);
   }
   return form;
 }
@@ -4731,6 +5226,26 @@ function settingsGroup(label, summary, ...content) {
     ...content,
   );
 }
+function normalizeNonNegativeInt(value) {
+  const text = String(value ?? "");
+  return /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, "") : text;
+}
+function normalizeNumericInput(input) {
+  if (input?.type !== "number") return;
+  const raw = String(input.value ?? "");
+  const normalized = normalizeNonNegativeInt(raw);
+  if (normalized !== raw) input.value = normalized;
+}
+function normalizeNumericInputs(form) {
+  const fromQuery = form.querySelectorAll?.('input[type="number"]') ?? [];
+  const fromElements =
+    form.elements && typeof form.elements[Symbol.iterator] === "function"
+      ? [...form.elements]
+      : Object.values(form.elements || {});
+  for (const control of new Set([...fromQuery, ...fromElements])) {
+    normalizeNumericInput(control);
+  }
+}
 function firstInvalidControl(form) {
   const match = form.querySelector?.("input:invalid, select:invalid, textarea:invalid");
   if (match?.validity && !match.validity.valid) return match;
@@ -4788,6 +5303,7 @@ function reviewControls(...intro) {
     if (input.tagName === "SELECT")
       for (let i = min; i <= max; i++) input.add(new Option(String(i), String(i)));
     Object.assign(input, { name, value, required: true });
+    if (input.type === "number") input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", title);
     const description = el("small", "", detail);
     description.id = "hint-" + name;
@@ -4819,7 +5335,7 @@ function reviewControls(...intro) {
       "parallelBatches",
       "Lotes simultáneos",
       "",
-      activeRepos.length + " en curso · 1 por repo",
+      (data.quota.usedTurns ?? activeRepos.length) + " en curso · 1 integración por proyecto",
     ),
     setting("batchSize", "Máximo de PRs por lote", "", "Solo PRs compatibles"),
   );
@@ -4921,6 +5437,7 @@ function reviewControls(...intro) {
       inputMode: "numeric",
       placeholder: "Auto",
     });
+    input.onblur = () => normalizeNumericInput(input);
     input.setAttribute("aria-label", label);
     quota.append(el("label", "", span("", label), span("muted", String(count)), input));
     return input;
@@ -4944,7 +5461,7 @@ function reviewControls(...intro) {
           : "";
     capacityNote.textContent =
       (note ? note + " " : "") +
-      "El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa.";
+      "Cada proyecto puede usar un turno adicional para revisar otro PR independiente con Codex mientras Stitch trabaja. Las integraciones siguen de a una por proyecto. Si bajás los límites, el trabajo en curso continúa.";
     idleSeconds.setCustomValidity(
       idleSeconds.valueAsNumber < busySeconds.valueAsNumber
         ? "La espera en reposo debe ser igual o mayor que la espera con trabajo."
@@ -4987,6 +5504,7 @@ function reviewControls(...intro) {
   form.onsubmit = (event) => {
     event.preventDefault();
     if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
     if (typeof form.checkValidity === "function" && !form.checkValidity()) {
       const invalid = firstInvalidControl(form);
       if (invalid) {
@@ -5119,7 +5637,7 @@ function dependabotSection(expand = false) {
     el(
       "p",
       "dependabot-note muted",
-      "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+      "El mantenimiento incluye los proyectos verificados y activos del registro.",
     ),
     ...(deferredRepos.length
       ? [
@@ -5145,14 +5663,22 @@ const loopRoles = [
   ["opinion", "Segundas opiniones", "Opiniones"],
 ];
 function providerSummary(routine) {
-  const labels = loopRoles.map(([key]) => (routine?.[key] === "codex" ? "Codex" : "Claude"));
-  if (labels.every((label) => label === labels[0]))
-    return labels[0] === "Codex" ? "Todo con Codex · PC" : "Todo con Claude";
-  return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
+  const providers = data.reviewProviders ?? [];
+  if (!providers.length) return "Sin configurar";
+  const selected = loopRoles.map(
+    ([key]) => providers.find((p) => p.key === routine?.[key]) ?? providers[0],
+  );
+  if (selected.every((p) => p === selected[0])) return "Todo con " + selected[0].label;
+  return loopRoles.map(([, , short], i) => short + " con " + selected[i].name).join(" · ");
 }
 function projectControls(initialRepo) {
-  const projects = data.projectSettings;
+  let projects = [];
+  let loops = [];
+  let eligible = [];
+  let choices = [];
   const form = workerForm("review-controls project-controls");
+  form.noValidate = true;
+  const intPattern = /^(0|[1-9]\d*)$/;
   const body = div("dialog-body");
   const editor = div("project-editor");
   const jumps = div("project-jumps flex");
@@ -5166,7 +5692,7 @@ function projectControls(initialRepo) {
     return input;
   }
   function limit(name, value) {
-    return Object.assign(el("input"), {
+    const input = Object.assign(el("input"), {
       name,
       type: "number",
       min: 0,
@@ -5176,26 +5702,46 @@ function projectControls(initialRepo) {
       placeholder: "Sin tope propio",
       value: value ?? "",
     });
+    input.onblur = () => normalizeNumericInput(input);
+    input.oninput = () => {
+      clearFieldError(input);
+      syncDirty();
+    };
+    return input;
   }
-  const loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
-  const eligible = loops.filter((p) => p.routine);
-  const choices = projects.map((p) => [p.repo, p.repo]);
-  if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
-  const repoSelect = select(
-    "repo",
-    choices.some(([key]) => key === initialRepo) ? initialRepo : choices[0][0],
-    choices,
-  );
+  const repoSelect = select("repo", "", []);
+  const syncFromSnapshot = (preferred) => {
+    projects = data.projectSettings ?? [];
+    loops = projects.filter((p) => data.loopRepos?.includes(p.repo));
+    eligible = loops.filter((p) => p.routine);
+    choices = projects.map((p) => [p.repo, p.repo]);
+    if (loops.length) choices.unshift(["*", "Todos los proyectos de Loops"]);
+    repoSelect.replaceChildren();
+    for (const [key, title] of choices)
+      repoSelect.append(Object.assign(el("option", "", title), { value: key }));
+    const target = choices.some(([key]) => key === preferred) ? preferred : (choices[0]?.[0] ?? "");
+    repoSelect.value = target;
+    syncFormRevision(form, data.quota?.revision ?? 0);
+    return target;
+  };
+  syncFromSnapshot(initialRepo);
   const providerFields = (routine, update) => {
     const inputs = loopRoles.map(([key]) => {
-      const choices = [
-        ["claude", key === "reviewer" ? "Claude · Codex de respaldo" : "Claude"],
-        ["codex", "Codex · PC"],
-      ];
+      const choices = (data.reviewProviders ?? []).map((p) => [
+        p.key,
+        key === "reviewer" ? p.reviewer : p.label,
+      ]);
       if (!routine) choices.unshift(["keep", "Sin cambios"]);
-      const picker = select(key, routine ? (routine[key] ?? "claude") : "keep", choices);
+      const picker = select(
+        key,
+        routine ? (routine[key] ?? data.reviewProviders?.[0]?.key) : "keep",
+        choices,
+      );
       picker.disabled = !routine && !eligible.length;
-      picker.onchange = () => update(inputs);
+      picker.onchange = () => {
+        update(inputs);
+        syncDirty();
+      };
       return picker;
     });
     const shortcut = (value, label) => {
@@ -5204,8 +5750,8 @@ function projectControls(initialRepo) {
         label,
         () => {
           for (const input of inputs) input.value = value;
-          dirty = true;
           update(inputs);
+          syncDirty();
         },
         label,
       );
@@ -5217,8 +5763,9 @@ function projectControls(initialRepo) {
     return [
       div(
         "flex provider-shortcuts",
-        shortcut("codex", "Todo con Codex"),
-        shortcut("claude", "Todo con Claude"),
+        ...(data.reviewProviders ?? [])
+          .toReversed()
+          .map((p) => shortcut(p.key, "Todo con " + p.name)),
       ),
       div("project-fields", ...loopRoles.map(([, label], i) => field(label, inputs[i]))),
       note(
@@ -5235,22 +5782,64 @@ function projectControls(initialRepo) {
   const actions = div("dialog-actions flex", save);
   const mutation = createModalMutation({ actions, submitButton: save });
   form._modalMutation = mutation;
+  const clearFieldError = (input) => {
+    if (input.getAttribute?.("aria-invalid") !== "true") return;
+    input.removeAttribute?.("aria-invalid");
+    if (!mutation.isLocked()) mutation.setIdle("");
+  };
   let active;
-  let dirty = false;
+  let limitFields = [];
+  let isDirty = () => false;
+  const confirmMessage = () =>
+    active === "*"
+      ? "Hay cambios sin guardar en los proyectos de Loops."
+      : "Hay cambios sin guardar en este proyecto.";
   const confirm = createInlineConfirm({
     message: "Hay cambios sin guardar en este proyecto.",
     cancelLabel: "Seguir editando",
     proceedLabel: "Descartar cambios",
     onProceed: (next) => next.run?.(),
   });
+  const syncDirty = () => {
+    if (!isDirty()) confirm.clear();
+  };
+  const bulkChanged = (inputs) => {
+    const chosen = inputs.filter((input) => input.value !== "keep");
+    return eligible.filter((p) =>
+      chosen.some(
+        (input) => (p.routine[input.name] ?? data.reviewProviders?.[0]?.key) !== input.value,
+      ),
+    ).length;
+  };
+  const trimValue = (value) => String(value ?? "").trim();
+  function resetLock(preferred = active) {
+    if (!mutation.isLocked()) return;
+    syncFromSnapshot(preferred);
+    save.disabled = false;
+    mutation.setIdle();
+  }
   function leave(origin, run) {
-    if (form.dataset.busy === "1" || mutation.isLocked()) return;
-    if (dirty) confirm.show({ origin, run });
-    else run();
+    if (form.dataset.busy === "1") return;
+    if (isDirty()) {
+      confirm.show({
+        origin,
+        run: () => {
+          resetLock();
+          run();
+        },
+        message: confirmMessage(),
+      });
+      return;
+    }
+    resetLock();
+    run();
   }
   function render(repo) {
+    if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
-    dirty = false;
+    limitFields = [];
+    isDirty = () => false;
+    syncDirty();
     mutation.setIdle();
     editor.replaceChildren();
     jumps.replaceChildren();
@@ -5263,17 +5852,17 @@ function projectControls(initialRepo) {
         .map((p) => p.repo)
         .sort()
         .join(",");
+      let bulkInputs = [];
       const fields = providerFields(null, (inputs) => {
-        const chosen = inputs.filter((input) => input.value !== "keep");
-        const changed = eligible.filter((p) =>
-          chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
-        ).length;
+        bulkInputs = inputs;
+        const changed = bulkChanged(inputs);
         save.disabled = !changed;
-        save.textContent =
-          chosen.length && !changed
-            ? "Sin cambios"
-            : "Aplicar a " + eligible.length + plural(eligible.length, " proyecto", " proyectos");
+        save.textContent = !changed
+          ? "Sin cambios"
+          : "Aplicar a " + changed + plural(changed, " proyecto", " proyectos");
       });
+      isDirty = () => bulkChanged(bulkInputs) > 0;
+      syncDirty();
       editor.append(
         Object.assign(el("input"), { type: "hidden", name: "targets", value: targets }),
         div(
@@ -5287,7 +5876,7 @@ function projectControls(initialRepo) {
               span("", p.repo),
               span(
                 p.routine ? "" : "muted",
-                !p.routine ? "Sin rutina · se omite" : providerSummary(p.routine),
+                !p.routine ? "Sin verificar · se omite" : providerSummary(p.routine),
               ),
             ),
           ),
@@ -5297,7 +5886,15 @@ function projectControls(initialRepo) {
       body.scrollTop = 0;
       return;
     }
-    const { routine, ci, workflows } = projects.find((p) => p.repo === repo);
+    const entry = projects.find((p) => p.repo === repo);
+    if (!entry) return;
+    const { routine, ci, workflows } = entry;
+    const tracked = [];
+    const track = (input, initial, normalize = (value) => String(value ?? "")) => {
+      const expected = normalize(initial);
+      tracked.push(() => normalize(input.value) !== expected);
+      return input;
+    };
     const section = (symbol, title, ...content) => {
       const heading = el("h3", "settings-heading flex", icon(symbol), title);
       heading.tabIndex = -1;
@@ -5325,11 +5922,22 @@ function projectControls(initialRepo) {
         }),
         { recent: 0, total: 0 },
       );
+      let providerInputs = [];
+      const fields = providerFields(routine, (inputs) => {
+        providerInputs = inputs;
+      });
+      for (const input of providerInputs)
+        track(input, routine[input.name] ?? data.reviewProviders?.[0]?.key);
+      const claudeLimitInput = track(limit("claudeLimit", routine.limit), routine.limit, trimValue);
+      limitFields.push([
+        claudeLimitInput,
+        "Tope de Claude en 5 h debe ser un número entero entre 0 y 9999.",
+      ]);
       section(
         "loops",
         "Proveedores de Loops",
-        ...providerFields(routine, () => {}),
-        field("Tope de Claude en 5 h", limit("claudeLimit", routine.limit)),
+        ...fields,
+        field("Tope de Claude en 5 h", claudeLimitInput),
         div(
           "routine-usage",
           el("strong", "", "Claude · " + (usage?.recent ?? 0) + " en 10 min · " + used + " en 5 h"),
@@ -5359,22 +5967,31 @@ function projectControls(initialRepo) {
       section(
         "loops",
         "Proveedores de Loops",
-        note(
-          "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
-        ),
+        note("La revisión se configura cuando se verifica la importación del proyecto."),
       );
-    const policy = select("ci", ci, [
-      ["auto", "GitHub con respaldo en la PC"],
-      ["github", "Solo GitHub"],
-    ]);
+    const policy = track(
+      select("ci", ci, [
+        ["auto", "Automático · GitHub con respaldo en la PC"],
+        ["github", "Solo GitHub"],
+        ...(entry.directPC ? [["pc", "Siempre PC"]] : []),
+      ]),
+      ci,
+    );
     const hint = note("");
     const describe = () => {
-      hint.textContent =
-        policy.value === "auto"
-          ? "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar."
-          : "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.";
+      hint.textContent = {
+        auto: entry.directPC
+          ? "GitHub primero. Si la facturación bloquea el CI, la PC ejecuta los checks de Stitch durante una hora."
+          : "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar.",
+        github:
+          "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.",
+        pc: "Los nuevos PRs y lotes de Stitch esperan a la PC desde el primer intento. Se aplica tras la próxima sincronización con GitHub. No cambia Dependabot ni las publicaciones.",
+      }[policy.value];
     };
-    policy.onchange = describe;
+    policy.onchange = () => {
+      describe();
+      syncDirty();
+    };
     describe();
     section(
       "workflow",
@@ -5405,12 +6022,21 @@ function projectControls(initialRepo) {
         models.type = "button";
         links.push(models);
       }
+      const batchLimitInput = track(
+        limit("batchLimit", data.quota.caps[repo]),
+        data.quota.caps[repo],
+        trimValue,
+      );
+      limitFields.push([
+        batchLimitInput,
+        "Máximo de intentos en 24 h debe ser un número entero entre 0 y 9999.",
+      ]);
       section(
         "layers",
         "Lotes",
         div(
           "project-fields",
-          field("Máximo de intentos en 24 h", limit("batchLimit", data.quota.caps[repo])),
+          field("Máximo de intentos en 24 h", batchLimitInput),
           div(
             "project-usage",
             el("strong", "", data.quota.counts[repo] + " usados en 24 h"),
@@ -5422,6 +6048,8 @@ function projectControls(initialRepo) {
         ),
       );
     } else section("layers", "Lotes", note("Este proyecto no procesa lotes."));
+    isDirty = () => tracked.some((changed) => changed());
+    syncDirty();
     body.scrollTop = 0;
   }
   repoSelect.onchange = () => {
@@ -5429,12 +6057,29 @@ function projectControls(initialRepo) {
     repoSelect.value = active;
     leave(repoSelect, () => render(next));
   };
-  editor.oninput = () => {
-    dirty = true;
-  };
+  editor.oninput = syncDirty;
+  editor.onchange = syncDirty;
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!mutation.isLocked()) void submitMutation(form, save, "worker");
+    if (mutation.isLocked()) return;
+    normalizeNumericInputs(form);
+    for (const [input] of limitFields) {
+      normalizeNumericInput(input);
+      input.removeAttribute?.("aria-invalid");
+    }
+    for (const [input, message] of limitFields) {
+      const raw = String(input.value ?? "").trim();
+      const badInput = !!input.validity?.badInput;
+      if (!badInput && raw === "") continue;
+      const value = Number(raw);
+      if (badInput || !intPattern.test(raw) || value < 0 || value > 9999) {
+        input.setAttribute("aria-invalid", "true");
+        mutation.setIdle(message);
+        input.focus?.();
+        return;
+      }
+    }
+    void submitMutation(form, save, "worker");
   };
   body.append(div("project-nav", field("Proyecto", repoSelect), jumps), editor);
   form.append(body, div("modal-footer", confirm.node, mutation.feedback, actions));
@@ -5442,7 +6087,10 @@ function projectControls(initialRepo) {
   return {
     form,
     guard: () =>
-      confirm.guardClose(() => dirty && !mutation.isLocked() && !form.closest("[hidden]")),
+      confirm.guardClose(
+        () => isDirty() && !mutation.isLocked() && !form.closest("[hidden]"),
+        (origin) => confirm.show({ origin, closeOnProceed: true, message: confirmMessage() }),
+      ),
     beforeTab: (run) =>
       leave(repoSelect, () => {
         render(active);
@@ -5621,10 +6269,13 @@ function healthDetail(options = {}) {
   const buttons = [];
   const panels = new Map();
   let currentTab;
+  const titleForTab = (id) => (id === "projects" ? "Configuración" : "Estado del servicio");
   const selectTab = (id, moveFocus = false, confirmed = false) => {
     if (currentTab === "projects" && id !== currentTab && !confirmed)
       return projectPanel.beforeTab(() => selectTab(id, true, true));
     currentTab = id;
+    const title = $("detail-title");
+    if (title) title.textContent = titleForTab(id);
     for (const btn of buttons) {
       const activeTab = btn.dataset.tab === id;
       btn.setAttribute("aria-selected", String(activeTab));
@@ -5647,7 +6298,7 @@ function healthDetail(options = {}) {
     btn.setAttribute("aria-controls", "service-panel-" + entry.id);
     if (entry.alert) {
       const dot = span("tab-dot");
-      dot.setAttribute("aria-label", retryAt > 0 ? "Alerta activa" : "Alerta de alta");
+      dot.setAttribute("aria-label", retryAt > 0 ? "Alerta activa" : "Revisar importación");
       btn.append(dot);
     }
     btn.onclick = () => selectTab(entry.id);
@@ -5678,10 +6329,7 @@ function healthDetail(options = {}) {
     }
   };
   selectTab(initial);
-  showDetail(
-    initial === "projects" ? "Configuración" : "Estado del servicio",
-    div("service-status", ...status, tablist, ...panels.values()),
-  );
+  showDetail(titleForTab(initial), div("service-status", ...status, tablist, ...panels.values()));
   projectPanel?.guard();
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
@@ -5745,7 +6393,7 @@ function showStatus(repos = visibleRepos()) {
                 : data.quota?.remaining === 0
                   ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
                   : onboardingAlert
-                    ? "Alerta de alta"
+                    ? "Revisar importación"
                     : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
@@ -5784,10 +6432,13 @@ function display(prefetchedList, keepList = false) {
   $("hero").classList.toggle("overview", overview());
   $("overview").hidden = !overview();
   $("summary").hidden = !overview() || !choices.length;
-  $("workspace").hidden = releases || loops;
+  $("live-compact").hidden = overview();
+  $("metric-details").hidden = section() !== "#prs";
+  $("workspace").hidden = releases || loops || (overview() && !mapOpen);
+  syncMapToggle();
   $("loop-panel").hidden = !loops;
   $("loop-settings").hidden = !loops && !data.projectSettings?.length;
-  $("new").hidden = loops;
+  $("new").hidden = !releases;
   $("metrics").hidden = section() !== "#prs";
   const repo = $("repo").value;
   const visible = repo ? [repo] : choices;
@@ -5949,6 +6600,8 @@ async function submitMutation(form, submitter, kind) {
   if (form.dataset.busy === "1") return;
   const inModal = Boolean($("modal")?.contains?.(form));
   if (kind === "release" && inModal && !validateReleaseRetryBeforeSubmit()) return;
+  if (kind === "worker" && typeof normalizeNumericInputs === "function")
+    normalizeNumericInputs(form);
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
@@ -6003,7 +6656,7 @@ async function submitMutation(form, submitter, kind) {
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
       timeoutMs: kind === "recover" ? 45000 : 15000,
-      staleStatuses: [400, 409],
+      staleStatuses: kind === "worker" ? [409] : [400, 409],
       includeCsrf: false,
     });
     if (result.outcome === "session_expired") {
@@ -6123,6 +6776,13 @@ async function submitMutation(form, submitter, kind) {
       guard.release();
       restoreReleaseTarget(body.get("repo"));
       refreshedModal = true;
+    } else if (
+      currentRelease() &&
+      payload?.snapshot &&
+      modalMutation?.isLocked?.() &&
+      hasReleaseTargetOptions()
+    ) {
+      $("target").disabled = false;
     }
     if (currentRelease() && !modalMutation) $("warning").textContent = message;
   } catch {
@@ -6358,12 +7018,20 @@ function releaseRetryCopy(release, repo = release?.repo) {
     actionLabel: release?.merge ? "Verificar producción" : "Reintentar release",
   };
 }
+const LEGACY_CREATION_INTERRUPTED = "Creation interrupted. Inspect branch before retrying.";
+function isUnretryableCreationInterrupted(release) {
+  return Boolean(
+    release &&
+      !release.merge &&
+      !release.pr &&
+      !release.recoverable &&
+      (release.reason?.code === "creation_interrupted" ||
+        release.message === LEGACY_CREATION_INTERRUPTED),
+  );
+}
 function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) {
   if (!retry) return "";
-  if (!latest) {
-    return "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.";
-  }
-  if (!isLatestRelease(retry, latest)) {
+  if (latest && !isLatestRelease(retry, latest)) {
     return (
       "Ya existe una release posterior (" +
       latest.version +
@@ -6372,12 +7040,18 @@ function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) 
       ")."
     );
   }
-  if (!["failed", "blocked"].includes(latest.state)) {
+  if (latest && !["failed", "blocked"].includes(latest.state)) {
     return (
       "La release cambió de estado (" +
       releaseState(latest.state, latest.reason)[0] +
       "). Actualizá el panel."
     );
+  }
+  if (isUnretryableCreationInterrupted(latest ?? retry)) {
+    return "La creación de esta release se interrumpió y no se puede reintentar. Inspeccioná la rama en GitHub y creá una nueva release.";
+  }
+  if (!latest) {
+    return "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.";
   }
   return "";
 }
@@ -6390,6 +7064,10 @@ function setReleaseRetry(release) {
           start: release.start,
           merge: Boolean(release.merge),
           onlyPR: Boolean(release.onlyPR),
+          ...(release.pr ? { pr: release.pr } : {}),
+          ...(release.recoverable ? { recoverable: true } : {}),
+          ...(release.reason ? { reason: release.reason } : {}),
+          ...(release.message ? { message: release.message } : {}),
         }
       : null;
   syncReleaseRetryInput();
@@ -6549,12 +7227,55 @@ for (const b of document.querySelectorAll("dialog .dismiss"))
     }
     dialog.close();
   };
-for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => openHelp();
+for (const b of document.querySelectorAll("[data-help]")) {
+  b.onclick = () => openHelp(b.getAttribute("data-help-topic") || b.dataset?.helpTopic);
+}
+const helpEl = $("help");
+const helpSearchInput = $("help-search");
+if (helpSearchInput) {
+  helpSearchInput.oninput = () => filterHelp(helpSearchInput.value);
+}
+const clearHelpSearch = () => {
+  if (helpSearchInput) helpSearchInput.value = "";
+  filterHelp("");
+  helpSearchInput?.focus?.({ preventScroll: true });
+};
+const helpClearBtn = $("help-clear");
+if (helpClearBtn) helpClearBtn.onclick = clearHelpSearch;
+const helpEmptyClearBtn = $("help-empty-clear");
+if (helpEmptyClearBtn) helpEmptyClearBtn.onclick = clearHelpSearch;
+const helpTabList = helpEl?.querySelector?.(".help-tabs");
+if (helpTabList) {
+  const helpTabButtons = helpNodes(helpTabList, "[data-topic]");
+  for (const tab of helpTabButtons) {
+    tab.onclick = () => selectHelpTopic(tab.dataset?.topic || tab.getAttribute?.("data-topic"));
+  }
+  helpTabList.onkeydown = (event) => {
+    const idx = helpTabButtons.indexOf(document.activeElement);
+    if (idx < 0) return;
+    let next = -1;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      next = (idx + 1) % helpTabButtons.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      next = (idx - 1 + helpTabButtons.length) % helpTabButtons.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = helpTabButtons.length - 1;
+    }
+    if (next < 0) return;
+    event.preventDefault();
+    const target = helpTabButtons[next];
+    selectHelpTopic(target.dataset?.topic || target.getAttribute?.("data-topic"));
+    target.focus({ preventScroll: true });
+  };
+}
 $("notice").querySelector(".dismiss").onclick = clearNotice;
-function mode(unassigned) {
+function mode(unassigned, showHistory = false) {
   clearSearchTimer();
-  if (loose === unassigned) return;
+  if (loose === unassigned && mapHistory === showHistory) return;
   loose = unassigned;
+  mapHistory = showHistory;
   page = 0;
   category = "";
   processingFilter = "";
@@ -6576,11 +7297,29 @@ $("unmerged").onclick = () => {
 $("integrated").onclick = $("integrated-pr").onclick = () => {
   location.hash = integratedHash;
 };
-function jumpToMap() {
-  $("heading").focus({ preventScroll: true });
-  $("workspace").scrollIntoView({ block: "start" });
+function scrollToWorkspace(force = false) {
+  const workspace = $("workspace");
+  if (force || workspace.getBoundingClientRect().top < 0)
+    workspace.scrollIntoView({ block: "start" });
 }
-$("jump-map").onclick = jumpToMap;
+function syncMapToggle() {
+  $("jump-map").setAttribute("aria-expanded", String(mapOpen));
+  $("map-label").textContent = mapOpen ? "Ocultar mapa de lotes" : "Ver mapa de lotes";
+}
+function showMap(open) {
+  mapOpen = open;
+  $("workspace").hidden = !open;
+  syncMapToggle();
+}
+function jumpToMap() {
+  showMap(true);
+  $("heading").focus({ preventScroll: true });
+  scrollToWorkspace(true);
+}
+$("jump-map").onclick = () => {
+  if (mapOpen) showMap(false);
+  else jumpToMap();
+};
 function toggleStage(stage) {
   const selected = !loose && $("stage").value === stage;
   resetFilters();
@@ -6592,7 +7331,15 @@ function toggleStage(stage) {
 }
 $("on-hold").onclick = () => toggleStage("hold");
 $("integrated-batches").onclick = () => toggleStage("done");
-$("groups").onclick = () => mode(false);
+currentMapButton.onclick = () => {
+  resetFilters();
+  $("search").value = "";
+  $("order").value = "";
+  loose = false;
+  mapHistory = false;
+  displayList();
+};
+$("groups").onclick = () => mode(false, true);
 $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
   resetFilters();
@@ -6643,8 +7390,7 @@ function paginate(step) {
   if (target === page) return;
   page = target;
   void displayList();
-  if ($("workspace").getBoundingClientRect().top < 0)
-    $("workspace").scrollIntoView({ block: "start" });
+  scrollToWorkspace();
 }
 $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
@@ -6671,6 +7417,9 @@ window.onhashchange = ({ oldURL } = {}) => {
   processingFilter = requestedProcessing;
   requestedProcessing = "";
   loose = false;
+  mapHistory = false;
+  mapOpen = false;
+  if (overview() && data.projectMap) $("order").value = "";
   display();
   if (overview() && oldURL && new URL(oldURL).hash === "#loops") void refresh();
   window.scrollTo(0, 0);
@@ -6715,8 +7464,9 @@ document.addEventListener("keydown", (event) => {
     !event.altKey &&
     !event.target.closest("input,select,textarea")
   ) {
-    if (!$("workspace").hidden) {
+    if (overview() || !$("workspace").hidden) {
       event.preventDefault();
+      if (overview()) showMap(true);
       $("search").focus();
     } else if (!$("loop-panel").hidden) {
       event.preventDefault();

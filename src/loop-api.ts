@@ -5,9 +5,9 @@ import { mapWithConcurrency } from "./concurrency";
 import { repoAliases } from "./config";
 import { fullName } from "./queue";
 import {
-  DEFAULT_STITCH_BACKOFF_MS,
   parseRetryAfterMs,
   recordStitchLimit,
+  StitchLimitCollector,
   stitchBackoffUntil,
   stitchHeaders,
 } from "./stitch";
@@ -72,6 +72,26 @@ export type Board = {
   solutions: Solution[];
   tasks: LoopTask[];
 };
+export function soleLoopTask(board: Board, t: LoopTask) {
+  return !!(
+    t.pr &&
+    !board.readOnly &&
+    !t.ambiguousPR &&
+    !t.remoteArchived &&
+    t.assessment &&
+    t.insights.length &&
+    t.insights.every((k) => board.activeInsights?.some((i) => i.id === k)) &&
+    !board.tasks.some(
+      (o) =>
+        o.id !== t.id &&
+        (o.pr === t.pr || (!o.remoteArchived && o.insights.some((k) => t.insights.includes(k)))),
+    )
+  );
+}
+
+export const occupiesTurn = (t: LoopTask) =>
+  !terminal.has(t.state) && !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state);
+
 type CooldownScope = "shared" | "suggestion";
 export interface LoopAPI {
   bindBackoff?(db: Database): void;
@@ -88,8 +108,8 @@ export interface LoopAPI {
 }
 export const ASSESSMENT_TITLE_CONCURRENCY = 4;
 export const MAX_ASSESSMENT_TITLES = 2000;
-export const STITCH_MAX_PAGES = 200;
-export const MAX_ETAG_CACHE = 256;
+const STITCH_MAX_PAGES = 200;
+const MAX_ETAG_CACHE = 256;
 const MAX_ETAG_BODY_BYTES = 512 * 1024;
 
 export class StitchContractError extends Error {
@@ -297,6 +317,7 @@ export class StitchLoops implements LoopAPI {
     private stopped: (repo: string) => boolean,
     private request: typeof fetch = fetch,
     private imported: (repo: string) => string | undefined = () => undefined,
+    private registration?: (repo: string) => { workspace: string; writable: boolean } | undefined,
   ) {}
 
   private rememberAssessmentTitle(key: string, title: string) {
@@ -340,6 +361,11 @@ export class StitchLoops implements LoopAPI {
     const until = this.backoffDb && stitchBackoffUntil(this.backoffDb, now);
     if (until) throw new Refused("Stitch 429", 429, until - now, now);
     const isGet = method === "GET" && !body;
+    if (!isGet) {
+      const access = this.registration?.(repo);
+      if (access && (!access.writable || !path.startsWith("workspaces/" + access.workspace + "/")))
+        throw new WrongProject();
+    }
     const headers = stitchHeaders(this.token, { json: Boolean(body) });
     const cached = isGet ? this.validators.get(path) : undefined;
     if (cached) headers["If-None-Match"] = cached.etag;
@@ -411,10 +437,15 @@ export class StitchLoops implements LoopAPI {
     return this.list("*", "", "workspaces");
   }
 
-  async workspaceBranch(repo: string, workspace: string) {
+  async workspaceBranch(repo: string, workspace: string, scope: "project" | "catalog" = "project") {
     if (!valid(workspace)) throw new WrongProject();
     const base = "workspaces/" + workspace;
-    const ws = await this.call(repo, base + "?fields=" + masks.workspaces).catch((error) => {
+    // A removed, paused import can only be restored from the catalog. Its
+    // metadata read respects the global pause, like workspaces().
+    const ws = await this.call(
+      scope === "catalog" ? "*" : repo,
+      base + "?fields=" + masks.workspaces,
+    ).catch((error) => {
       if (repo === ownRepo) this.ownWorkspace = "";
       throw error;
     });
@@ -434,8 +465,10 @@ export class StitchLoops implements LoopAPI {
   }
 
   async read(repo: string): Promise<Board> {
+    const access = this.registration?.(repo);
+    if (access && !access.workspace) throw new WrongProject();
     const configured = this.workspace(repo);
-    const imported = !configured && this.imported(repo);
+    const imported = access?.workspace ?? (!configured && this.imported(repo));
     let workspace = configured || imported || "";
     // The orchestrator can have a Loop workspace without being a worker target.
     if (!workspace && repo === ownRepo) {
@@ -576,7 +609,7 @@ export class StitchLoops implements LoopAPI {
       solutions,
       tasks,
       etags,
-      ...(!verifyRes.value && { readOnly: true }),
+      ...((!verifyRes.value || access?.writable === false) && { readOnly: true }),
     };
   }
 
@@ -591,31 +624,14 @@ export class StitchLoops implements LoopAPI {
         this.call(repo, base + "/insights/" + k + "?fields=" + masks.insights),
       ),
     ]);
-    let limitError: Refused | undefined;
-    let limitUntil = -1;
-    let firstError: unknown;
-    let hasError = false;
-    for (const res of [assessmentRes, tasksRes, ...insightRes]) {
-      if (res.status !== "rejected") continue;
-      if (res.reason instanceof Refused && res.reason.status === 429) {
-        const until =
-          (res.reason.receivedAt ?? 0) + (res.reason.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
-        if (!limitError || until > limitUntil) {
-          limitError = res.reason;
-          limitUntil = until;
-        }
-      }
-      if (!hasError) {
-        hasError = true;
-        firstError = res.reason;
-      }
-    }
-    if (limitError) throw limitError;
-    if (hasError) throw firstError;
-    if (assessmentRes.status === "rejected" || tasksRes.status === "rejected") throw firstError;
+    const errors = new StitchLimitCollector();
+    errors.addSettled([assessmentRes, tasksRes, ...insightRes]);
+    errors.throwIfFailed();
+    if (assessmentRes.status === "rejected") throw assessmentRes.reason;
+    if (tasksRes.status === "rejected") throw tasksRes.reason;
     const issues: Record<string, any>[] = [];
     for (const res of insightRes) {
-      if (res.status === "rejected") throw firstError;
+      if (res.status === "rejected") throw res.reason;
       issues.push(res.value);
     }
     const a = assessmentRes.value;

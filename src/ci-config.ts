@@ -19,6 +19,9 @@ export const prRunsPath = (head: string) =>
 
 export const runJobsPath = (runId: number) => "actions/runs/" + runId + "/jobs?per_page=100";
 
+export const attemptJobsPath = (runId: number, attempt: number) =>
+  "actions/runs/" + runId + "/attempts/" + attempt + "/jobs?per_page=100";
+
 export function matchesRunPR(
   run: {
     pull_requests?: {

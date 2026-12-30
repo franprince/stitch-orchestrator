@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { reviewSchema } from "./astra-review";
-import { inspectSource, writablePR } from "./candidate";
+import { inspectSource, writablePR } from "../candidate";
 import {
   type API,
   GitHubError,
@@ -9,22 +8,25 @@ import {
   mergeOrchestratorPR,
   orchestratorReviewAPI,
   refreshOrchestratorPR,
-} from "./github";
+} from "../github";
+import { ownRepo } from "../loop-api";
+import { loopBudget } from "../loop-budget";
+import { loopFallback } from "../managed-ci";
+import type { Row } from "../metrics";
+import { ModelHTTPError } from "../openai-responses";
+import { onlyBrowserGlobals, orchestratorCI } from "../orchestrator-ci";
+import type { ReviewControls } from "../quota";
+import { fromGitHub, oid } from "../review-patch";
+import type { Worker } from "../worker";
+import { escalationModel, loopModelAvailable, loopOpinion } from "./api";
+import { reviewSchema } from "./astra-review";
+import { usesReviewRoutine } from "./claude";
 import { githubFeedback, postCodexReview } from "./github-review";
-import { ownRepo } from "./loop-api";
-import { loopBudget } from "./loop-budget";
-import { LoopEffects } from "./loop-effects";
-import { escalationModel, loopModelAvailable, loopOpinion } from "./loop-model";
-import { routineReview, usesReviewRoutine } from "./loop-routine";
-import { loopFallback } from "./managed-ci";
-import type { Row } from "./metrics";
-import { ModelHTTPError } from "./openai-responses";
-import { onlyBrowserGlobals, orchestratorCI } from "./orchestrator-ci";
 import { decision, prepareReview, primaryInstructions } from "./primary-review";
-import type { ReviewControls } from "./quota";
+import { sessionLabel } from "./providers";
+import { LoopEffects } from "./receipts";
 import { inspectionOnly } from "./review-model";
-import { fromGitHub, oid } from "./review-patch";
-import type { Worker } from "./worker";
+import { routineReview } from "./sessions";
 
 type OrchestratorReviewReceipt = {
   sha: string;
@@ -195,7 +197,9 @@ export class OrchestratorReviews {
       }
       // Re-read the PR last. Neither the dashboard cache nor a review of an
       // earlier revision can authorize a write to the current branch.
-      const pr = await api("pulls/" + num);
+      const [pr, develop] = automatic
+        ? await Promise.all([api("pulls/" + num), api("branches/develop")])
+        : [await api("pulls/" + num), undefined];
       if (
         !writablePR(pr, ownRepo, num, sha, { strictMerged: Boolean(automatic) }) ||
         (automatic && (pr.base.sha !== automatic.base || pr.head.ref !== automatic.branch))
@@ -203,8 +207,7 @@ export class OrchestratorReviews {
         return "stale";
       if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
         return "blocked";
-      if (automatic && (await api("branches/develop")).commit.sha !== automatic.base)
-        return "stale";
+      if (automatic && develop?.commit?.sha !== automatic.base) return "stale";
     } catch (e) {
       if ((e instanceof GitHubError && e.status === 429) || githubRetryAt()) return "rate_limited";
       return "unavailable";
@@ -295,12 +298,12 @@ export class OrchestratorReviews {
       return "refreshing";
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
     if (feedbackBlocked(feedback)) return "blocked";
-    const pr = await api("pulls/" + num);
+    const [pr, develop] = await Promise.all([api("pulls/" + num), api("branches/develop")]);
     if (
       !writablePR(pr, ownRepo, num, sha) ||
       pr.mergeable !== true ||
       pr.base.sha === base ||
-      (await api("branches/develop")).commit.sha !== base ||
+      develop?.commit?.sha !== base ||
       !current()
     )
       return "stale";
@@ -337,11 +340,14 @@ export class OrchestratorReviews {
     if (this.db.query("SELECT 1 FROM orchestrator_merges WHERE num=? AND sha=?").get(num, sha))
       return "unknown";
     const api = this.controls.guard(ownRepo, this.client(num));
-    const source = await inspectSource(api, ownRepo, num, sha);
+    const [source, develop] = await Promise.all([
+      inspectSource(api, ownRepo, num, sha),
+      api("branches/develop"),
+    ]);
     if (!source.item || source.item.conflict || inspectionOnly(source.item) || !current())
       return "blocked";
-    const pr = await api("pulls/" + num);
-    const base = (await api("branches/develop")).commit.sha;
+    const pr = source.pull;
+    const base = develop?.commit?.sha;
     checkedBase = base;
     if (
       !oid.test(base) ||
@@ -371,7 +377,7 @@ export class OrchestratorReviews {
         return "waiting";
       if (!existing) {
         if (
-          this.controls.read().projects?.[ownRepo]?.opinion === "codex" ||
+          this.controls.read().projects?.[ownRepo]?.opinion ||
           usesReviewRoutine(ownRepo, this.env)
         ) {
           const { sha256 } = prepareReview(await fromGitHub(api, ownRepo, base, source.item));
@@ -396,7 +402,7 @@ export class OrchestratorReviews {
             sha,
             base,
             feedback.digest,
-            codex ? "Codex · PC" : "Claude · rutina",
+            sessionLabel(!!codex),
             vote.verdict === "approve" ? "ok" : "uncertain",
           ]);
           return "evaluated";

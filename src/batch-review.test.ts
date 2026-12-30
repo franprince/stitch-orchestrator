@@ -4,7 +4,7 @@ import { type API, github } from "./github";
 import { runMain } from "./main";
 import { fullName, type Pull, Queue, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
-import { dispatch } from "./routine";
+import { dispatch } from "./review/routine";
 import { Worker } from "./worker";
 
 const originalToken = process.env.GITHUB_TOKEN;

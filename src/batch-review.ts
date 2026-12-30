@@ -1,13 +1,13 @@
 import { inspectConcurrency } from "./batch-limits";
 import { mapWithConcurrency } from "./concurrency";
 import { type API, github, githubCli } from "./github";
-import { githubFeedback } from "./github-review";
 import { collect, type Job, type Pull, type Queue, type Repo, targets } from "./queue";
 import { quota } from "./quota";
-import { reviewCredentials } from "./review-model";
-import { dispatchClaimed, isTriggerId } from "./routine";
+import { githubFeedback } from "./review/github-review";
+import { reviewCredentials } from "./review/review-model";
+import { dispatchClaimed, isTriggerId } from "./review/routine";
 
-export type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
+type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 
 const quotaWindowMs = 86_400_000;
 type Controls = NonNullable<Parameters<typeof quota>[3]>;
@@ -110,12 +110,12 @@ function readQuotaHistory(db: Queue["db"], now: number): Array<{ repo: Repo; sta
   return history;
 }
 
-export type CycleSnapshot = {
+type CycleSnapshot = {
   pulls: Map<string, Pull>;
   feedback: Map<string, Feedback>;
 };
 
-export type BatchReviewOptions = {
+type BatchReviewOptions = {
   q: Queue;
   repos: readonly Repo[];
   maxConcurrent?: number;
@@ -128,7 +128,7 @@ export type BatchReviewOptions = {
   now?: () => number;
 };
 
-export type BatchReviewResult = {
+type BatchReviewResult = {
   ok: boolean;
   syncedRepos: Repo[];
   failedRepos: Repo[];

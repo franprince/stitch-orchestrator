@@ -19,3 +19,53 @@ Require real hosted evidence first. When a managed project only has PR checks, r
 ## Queue storage
 
 Only a successful initialization of all core worker tables may mark schema version 1. A read-only PC poll returns eligible requests oldest first. Any newer batch for a shared source PR in the same repository supersedes the request, regardless of its state.
+
+## PC temperature during CI
+
+Fran requested continuous monitoring, merge and rollout on the runner PC.
+The startup check alone cannot protect a running VM. On this Intel host, the optional
+systemd override must sample the hottest coretemp package every two seconds, including
+during blocking operations. At 80 °C or on unreadable telemetry, pause the dispatcher
+and its VM together. Leave unrelated services running. Apply the adaptive recovery policy below. Require
+fresh samples after a monitoring gap. Log transitions, preserve the same job and leave
+GitHub timeouts, billing evidence, approvals and external results unchanged.
+
+## Adaptive capacity
+
+Fran requested sizing according to available resources and autonomous verification of
+Bookmark Save #167. On monitored hosts keep the dispatcher responsive without requiring
+space for a new guest to resume an existing one. Keep the 80 °C stop, sensor failure
+handling and process isolation. With a sustained service quota of at most one CPU allow
+recovery after three readings below 76 °C across four seconds. Otherwise require one
+minute below 70 °C. Require 1 GiB available to resume. Re-evaluate host load, available
+RAM and service limits for each new VM. Bound guests to 1–4 vCPUs and 2–6 GiB in
+512 MiB steps, reserving at least half of available host memory. Defer without
+registering a runner on insufficient capacity. Never bypass a required check.
+
+## December 29 · Runner continuity
+
+Throttle before the 80 °C cutoff to preserve CI connections during sustained load. Allow short recovery intervals for existing work with safe readings and memory while retaining the full cooldown for new guests. Keep the hard stop at 80 °C and on unavailable telemetry. Exercise a live process group and verify the runner between jobs.
+
+## Thermal test timeouts
+
+Fran requested automatic retry, merge and deployment after Bookmark Save #167. On
+private managed Loop PRs, including combined groups, allow one full rerun of the
+same Actions run when the local JIT runner had a measured thermal stop overlapping
+the failed test step for at least the reported timeout. Require timeout-only Vitest
+errors, current commits, a trusted workflow, active policy and a cool PC. Do not
+retry mixed failures, throttling alone, missing evidence or an unrelated run.
+Keep the 80 °C cutoff. Attempt two must pass all gates independently.
+
+## Per-job timings, December 29
+
+Measure JIT, guest lifetime, cleanup and overlapping throttle and pause windows per runner. Resolve Actions queue and steps on demand by exact runner. Preserve credentials, retry evidence, thermal limits and dispatch outcomes, including failures. Missing metadata stays unknown.
+
+## Dashboard logs
+
+Fran requested visible CI logs on the dashboard. Provide time-ordered supervisor and job events, outcomes, step durations and links to full Actions logs. Restrict the hosted report to signed-in sessions and allow only structured timing fields and known event formats. Show stale or missing data explicitly.
+
+A short cool interval can resume the monitored dispatcher and a running guest. Starting any new monitored CI guest requires a full minute of continuous thermal headroom in addition to all existing capacity checks. Check before JIT registration and again before starting the VM. Preserve full stops, limits, running jobs, actual CI results and one-shot retry proof.
+
+## Early end to a thermal inspection
+
+For every managed Loop PR and group, keep ten minutes as a maximum. When the PC verifies the exact failed first attempt and rules out a thermal timeout, resume normal failure handling on the next cycle. Unavailable or incomplete evidence keeps the bounded wait. Never count a negative decision as a passed check, authorize a rerun from it or reuse it for another job, commit pair or project.

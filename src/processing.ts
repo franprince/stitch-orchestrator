@@ -1,10 +1,10 @@
-import { autonomousHold, groupableRecovery, reservations } from "./auto-recovery";
+import { autonomousHold, groupableRecovery, projectOwner, reservations } from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { type BatchReasonCode, formatBatchReason, formatKnownBatchReason } from "./reasons";
-import { exceedsGroupSize, largeChange } from "./review-model";
+import { exceedsGroupSize, largeChange } from "./review/review-model";
 import { blockedReview, mismatchedSession } from "./review-report";
 import type { Batch, NewerBatchLookup, Worker } from "./worker";
 
@@ -12,11 +12,13 @@ export type Processing = {
   status: "eligible" | "active" | "blocked" | "manual" | "closed";
   reason: string;
   until?: number;
+  waitingForLoop?: true;
 };
 
 type Turn = {
   repo: string;
   eligible: number;
+  loopWaiting?: number;
   status: "active" | "pc" | "blocked" | "full" | "waiting" | "planning" | "pending" | "idle";
   batchId?: string;
   reason?: string;
@@ -32,6 +34,8 @@ type Pull = Row & {
   canMerge: boolean;
   pendingReview?:
     | "codex-queued"
+    | "codex-expired"
+    | "codex-result"
     | "codex-running"
     | "codex-unknown"
     | "api"
@@ -49,7 +53,7 @@ type Pull = Row & {
 type Context = {
   history: Batch[];
   batchRepos: string[];
-  quota: ReturnType<Worker["budget"]>;
+  quota: ReturnType<Worker["budget"]> & { usedTurns?: number; reservedRepos?: string[] };
   credit?: { remaining: number; nextAt: number | null };
   stopped: string[];
   publishing: string[];
@@ -69,6 +73,11 @@ const manual = (reason: string): Processing => ({ status: "manual", reason });
 const eligible = (reason: string): Processing => ({
   status: "eligible",
   reason,
+});
+const waitingForLoop = (reason: string): Processing => ({
+  status: "eligible",
+  reason,
+  waitingForLoop: true,
 });
 
 function manualReview(row: Pull, paused: boolean) {
@@ -103,6 +112,7 @@ function previousAttempt(batch: Batch, row: Pull): Processing {
   const recovery = batch.recovery?.find((r) => r.pr === row.num);
   if (recovery?.sha ? recovery.sha !== row.sha : !includesRevision(batch, row.num, row.sha))
     return blocked("El worker está comprobando el intento de la versión anterior.");
+  if (recovery?.timeoutRepair) return blocked(recovery.reason);
   if (recovery?.status === "sensitive") return manual(recovery.reason);
   const code = batch.reason?.code;
   const message = batch.message ?? "";
@@ -163,6 +173,22 @@ const githubOnly =
 
 const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
 
+// A queued replacement normally has project priority. Only a confirmed
+// admission wait lets the planner consider unrelated PRs in this cycle.
+export function displayReservation(reserved: Map<number, Batch>, worker: Worker) {
+  const owner = projectOwner(reserved);
+  if (owner?.state === "recovering" && owner.items.length === 1) {
+    const next = owner.recovery?.find((r) => r.pr === owner.items[0].pr && r.status === "queued");
+    if (next?.sha) {
+      const target = { repo: owner.repo, num: next.pr, sha: next.sha };
+      const note = worker.planningNote(target);
+      if (note?.waitingForLoop && worker.requests.get(target)?.error !== null)
+        return { loopWait: { pr: next.pr, reason: note.reason } };
+    }
+  }
+  return { owner };
+}
+
 // Classify a snapshot without making GitHub calls or changing dispatch decisions.
 export function processingFor({
   history,
@@ -175,6 +201,8 @@ export function processingFor({
   policies,
   hasNewerBatch,
 }: Context) {
+  const occupied =
+    (quota.usedTurns ?? quota.activeRepos.length) + (quota.reservedRepos?.length ?? 0);
   const byId = new Map(history.map((b) => [b.id, b]));
   const byRepo = Map.groupBy(history, (batch) => batch.repo);
   const projects = new Map(
@@ -188,6 +216,8 @@ export function processingFor({
             : "";
       const batches = byRepo.get(repo) ?? [];
       const active = batches.find((b) => activeReasons[b.state]);
+      const held = reservations(batches, repo);
+
       const retry = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
       const pc = !stop && !active ? worker.projectCIWait(repo, batches, hasNewerBatch) : undefined;
       const pcReason =
@@ -200,11 +230,11 @@ export function processingFor({
         {
           stop,
           active,
-          retry,
+          retry: retry ?? displayReservation(held, worker).owner,
           pc,
           pcReason,
           limit: reviewLimit(repo, quota),
-          held: reservations(batches, repo),
+          held,
         },
       ];
     }),
@@ -229,13 +259,25 @@ export function processingFor({
       return pending.progress
         ? { status: "active", reason: pending.reason }
         : blocked(pending.reason);
-    if (pending === "api") return exhausted;
+    if (pending === "api")
+      return (
+        exhausted ??
+        (projects.has(repo) ? waitingForLoop("Espera la revisión de Loop por API.") : undefined)
+      );
     if (pending === "stitch")
       return {
         status: "active",
         reason: "Stitch está trabajando en la tarea del PR. Se verificará el próximo commit.",
       };
-    if (pending === "codex-queued") return eligible("En cola para Codex en la PC.");
+    if (pending === "codex-queued") return waitingForLoop("En cola para Codex en la PC.");
+    if (pending === "codex-result")
+      return waitingForLoop(
+        "Revisión recibida. Loop verificará la tarea y la versión actual de develop antes de continuar.",
+      );
+    if (pending === "codex-expired")
+      return waitingForLoop(
+        "La PC no tomó la revisión en 5 minutos. Loop volverá a verificar el PR antes de ofrecerlo a Codex.",
+      );
     if (pending === "codex-running")
       return {
         status: "active",
@@ -246,10 +288,10 @@ export function processingFor({
     if (pending === "running")
       return { status: "active", reason: "Esperando el resultado de la rutina de Claude." };
     if (pending === "routine")
-      return eligible(
+      return waitingForLoop(
         policies?.[repo]?.reviewer === "codex"
-          ? "En cola de revisión con Codex en la PC."
-          : "En cola de revisión con la rutina de Claude.",
+          ? "Pendiente de verificación antes de enviarlo a Codex en la PC."
+          : "Pendiente de verificación antes de enviarlo a la rutina de Claude.",
       );
   }
   function processing(row: Pull): Processing | undefined {
@@ -394,38 +436,44 @@ export function processingFor({
     if (scope?.status === "sensitive") return manual(scope.reason);
     if (scope?.status === "waiting") return blocked(scope.reason);
     const previous = project.held.get(row.num);
+    const recovering = previous?.recovery?.some(
+      (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued",
+    );
     const queued =
       row.loopReassess ||
       row.resolution?.status === "queued" ||
       row.reviewAction?.status === "queued" ||
-      previous?.recovery?.some(
-        (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued",
-      );
+      recovering;
     if (!queued && previous) return previousAttempt(previous, row);
     if (scope?.status === "inspection" && row.resolution?.status !== "queued")
       return manual(scope.reason);
     if (!queued && row.reviewAction?.error) return blocked(row.reviewAction.error);
     if (stop) return blocked(stop);
     if (limit) return blocked(limit);
-    if (reviewWait && !row.reviewAction?.error && row.reviewAction?.status !== "queued" && !batch)
-      return reviewWait;
+    if (reviewWait && !row.reviewAction?.error && (recovering || !batch)) return reviewWait;
     if (row.eligibility?.status === "waiting" && row.eligibility.reason === "scope-repair")
       return eligible(
         "Corrección aislada en cola con Opus. " +
           (pcReason ?? "Se verificará de nuevo el alcance antes de actualizar el PR."),
       );
     if (pcReason) return eligible(pcReason);
-    const note = worker.planningNote(row);
+    const recorded = worker.planningNote(row);
+    const note =
+      recorded?.waitingForLoop && worker.requests.get(row)?.error === null ? undefined : recorded;
+    if (note?.waitingForLoop) return waitingForLoop(note.reason);
     if (note?.status === "blocked") return note;
     if (active)
       return eligible("Espera a que termine el lote " + active.id.slice(0, 7) + " del proyecto.");
+    const owner = project.retry;
+    if (owner && !owner.items.some((i) => i.pr === row.num))
+      return eligible("Espera a que termine el lote " + owner.id.slice(0, 7) + " del proyecto.");
     if (!queued && note?.until)
       return {
         status: "eligible",
         until: note.until,
         reason: note.reason + " las " + localTime.format(note.until) + " ART.",
       };
-    if (quota.activeRepos.length >= quota.parallelBatches) return eligible(full);
+    if (occupied >= quota.parallelBatches) return eligible(full);
     if (queued) {
       if (row.loopReassess)
         return eligible("Segunda opinión automática con Astra e integración con Opus.");
@@ -470,7 +518,12 @@ export function processingFor({
     );
     return Array.from(projects, ([repo, { active, retry, stop, limit, pc, pcReason }]): Turn => {
       const candidates = candidatesByRepo.get(repo) ?? [];
-      const base = { repo, eligible: candidates.length };
+      const loop = candidates.filter((r) => r.processing?.waitingForLoop);
+      const base = {
+        repo,
+        eligible: candidates.length,
+        ...(loop.length && { loopWaiting: loop.length }),
+      };
       if (active && quota.activeRepos.includes(repo))
         return {
           ...base,
@@ -503,11 +556,16 @@ export function processingFor({
           ...base,
           status: "waiting",
           batchId: retry.id,
-          reason: "El worker comprueba este reintento antes de armar otro lote.",
+          reason: "El proyecto queda reservado hasta que termine este lote.",
         };
       if (!candidates.length) return { ...base, status: "idle" };
-      if (quota.activeRepos.length >= quota.parallelBatches)
-        return { ...base, status: "full", reason: full };
+      if (loop.length === candidates.length)
+        return {
+          ...base,
+          status: "waiting",
+          reason: `#${loop[0].num} · ${loop[0].processing!.reason}`,
+        };
+      if (occupied >= quota.parallelBatches) return { ...base, status: "full", reason: full };
       const timed = candidates.find((r) => r.processing?.until);
       if (timed)
         return {

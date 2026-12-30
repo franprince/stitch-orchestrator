@@ -52,40 +52,59 @@ export class ConflictFixes {
       return { result: "proposed", id: job.id, model, branch, base, blocks };
     }
     if (!authorized()) return { result: "stale" };
-    if (action === "propose") {
-      const choice = this.worker.conflictModels
-        .options(target.repo)
-        .find((m) => m.family === form.get("model"));
-      if (!choice || form.get("metered") !== "yes") return { result: "invalid" };
-      if (!choice.available || (job && job.result !== "error")) return { result: "stale" };
-      job = {
-        id: crypto.randomUUID(),
-        family: choice.family,
-        result: "preparing",
-      };
-      this.jobs.set(k, job);
-      this._revision++;
-      const id = job.id;
-      setTimeout(() => {
-        if (this.jobs.get(k)?.id === id) {
+    const done = this.worker.turns.claim(target.repo, "repair");
+    if (!done) return { result: "stale" };
+    let submitted = false;
+    try {
+      if (action === "propose") {
+        const choice = this.worker.conflictModels
+          .options(target.repo)
+          .find((m) => m.family === form.get("model"));
+        if (!choice || form.get("metered") !== "yes") return { result: "invalid" };
+        if (!choice.available || (job && job.result !== "error")) return { result: "stale" };
+        job = {
+          id: crypto.randomUUID(),
+          family: choice.family,
+          result: "preparing",
+        };
+        this.jobs.set(k, job);
+        this._revision++;
+        const id = job.id;
+        setTimeout(() => {
+          if (this.jobs.get(k)?.id === id) {
+            this.jobs.delete(k);
+            this._revision++;
+          }
+        }, 15 * 60_000).unref();
+      } else if (action === "apply" || action === "discard") {
+        if (job?.result !== "proposed" || form.get("id") !== job.id) return { result: "stale" };
+        if (action === "discard") {
           this.jobs.delete(k);
           this._revision++;
+          return { result: "ready" };
         }
-      }, 15 * 60_000).unref();
-    } else if (action === "apply" || action === "discard") {
-      if (job?.result !== "proposed" || form.get("id") !== job.id) return { result: "stale" };
-      if (action === "discard") {
-        this.jobs.delete(k);
+        if (form.get("confirm") !== "branch") return { result: "invalid" };
+        job.result = "applying";
         this._revision++;
-        return { result: "ready" };
-      }
-      if (form.get("confirm") !== "branch") return { result: "invalid" };
-      job.result = "applying";
-      this._revision++;
-    } else return { result: "invalid" };
-    const pending = this.run(target, job, () => this.jobs.get(k) === job && authorized());
-    this.worker.onBackground?.(pending);
-    return this.status(target);
+      } else return { result: "invalid" };
+      const current = job;
+      const pending = this.worker.activity.run(
+        target.repo +
+          " #" +
+          target.num +
+          " · " +
+          (action === "apply" ? "Aplicar corrección" : "Preparar resolución de conflictos"),
+        () =>
+          this.run(target, current, () => this.jobs.get(k) === current && authorized()).finally(
+            done,
+          ),
+      );
+      submitted = true;
+      this.worker.onBackground?.(pending);
+      return this.status(target);
+    } finally {
+      if (!submitted) done();
+    }
   }
 
   private async run(target: Target, job: Job, authorized: () => boolean) {
