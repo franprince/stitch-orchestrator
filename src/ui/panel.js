@@ -5550,7 +5550,7 @@ function dependabotSection(expand = false) {
     el(
       "p",
       "dependabot-note muted",
-      "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+      "El mantenimiento incluye los proyectos verificados y activos del registro.",
     ),
     ...(deferredRepos.length
       ? [

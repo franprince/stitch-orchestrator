@@ -1,5 +1,5 @@
 [Unit]
-Description=Check Bookmark Save CI routing every minute
+Description=Check managed project CI routing every minute
 
 [Timer]
 OnStartupSec=15

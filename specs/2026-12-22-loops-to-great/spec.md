@@ -215,3 +215,9 @@ Keep stored waits passive after restart or an unrelated target change. Independe
 ## Independent PR review and evidence renewal
 
 Use one five-minute validity window for unclaimed PC reviews in dispatch and presentation. Report unsent, queued, expired, running and unconfirmed work separately. Recheck source, task and base before renewal. Never duplicate a claimed or uncertain session. A confirmed active Stitch task may coexist with a read-only review of an independent terminal task while spare capacity exists. Preserve one writer. A verified withdrawn test edit must stay out of future repair instructions even when the new revision has no added checks. Require functional coverage for the original task and a new verdict before integration.
+
+## Consistent project imports
+
+A saved import and a new selection with the same capabilities must follow the same integration path. Discover private managed CI from the reviewed workflow on develop. Only a verified direct route may expose a PC preference. Keep explicit native batch permissions, protected checks and publication permissions separate.
+
+A missing, ambiguous or changed workspace must remain removable without authorizing work. Removing a paused project must allow explicit reimport with its pause intact. Reject stale selections atomically. No legacy list may restore a removed import.
