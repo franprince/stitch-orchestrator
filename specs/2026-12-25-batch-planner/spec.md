@@ -114,3 +114,13 @@ If both an operator hold and a review decision apply, a new commit leaves the op
 Set `LOOP_OPEN_PR_LIMIT` to a nonnegative integer for all projects. Missing or invalid values default to 10. At or above a positive threshold, defer new automatic starts in that project until the count drops below it. Manual orders, review, repair and reconciliation continue under their own rules. Zero disables only this threshold. Preserve Loop task capacity, project ownership, pauses and budgets.
 
 With a batch size of four and the default threshold, nine open sources allow an otherwise eligible automatic start. Ten defer it. Closing one restores eligibility. With the threshold disabled and no free Loop slot, the task still waits. [Loop criterion 33](../2026-12-22-loops-to-great/spec.md#batch-progress-with-a-waiting-loop-review) scopes the older one-batch limit to legacy writers.
+
+## Finishing approved PRs
+
+20. In every imported project, give the oldest approved current head the next available inspection before routine rotation. A new approval, a successful GitHub check rollup for that head or an expired synchronization wait can each prompt one revisit. Preserve explicit requests, expiring evidence, active work, collection deadlines and fair project rotation. A scheduling hint never grants admission or proves CI.
+21. A passive wait for permission to synchronize yields the individual turn until the next eligible time. Keep accepted updates, ambiguous writes, active CI and live review reservations safe. Recheck the exact task, head, base, feedback and required jobs before integration. Never transfer approval to a different revision.
+22. Finish a verified individual handoff before starting unrelated reviews. Avoid redundant inspection when a single selection is ready. Keep compatible groups and independent approvals available when grouping is allowed.
+
+23. An in-place review summary on an older issue comment must wake a waiting PR, including when at least ten newer comments follow it. Match the bot and current head in all projects. Keep the independent final REST check. Incomplete, ambiguous or inconsistent evidence must never authorize a merge.
+
+24. When GitHub denies only the optional status check rollup, retry that project’s inventory without the hint. Never use partial GraphQL data, relax CI, request new permissions or hide unrelated errors.

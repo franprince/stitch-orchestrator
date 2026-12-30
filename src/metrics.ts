@@ -4,7 +4,7 @@ import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
-import { type MergedPull, MergeHistory, mergeFields } from "./merge-history";
+import { type MergedPull, MergeHistory, mergeFields, nextCursor } from "./merge-history";
 import { waitingOnPC } from "./pc-ci";
 import { type Repo, slug } from "./queue";
 import { apiQuotas } from "./review/api-quotas";
@@ -14,11 +14,17 @@ import { primaryTier, thresholds } from "./review/review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review/review-report";
 import type { Batch } from "./worker";
 
+const commentPage = "pageInfo{hasNextPage endCursor} nodes{author{__typename login} body}";
+const moreComments = `query Discussion($repo:String!,$num:Int!,$cursor:String!){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
+ pullRequest(number:$num){headRefOid comments(first:100,after:$cursor){${commentPage}}}}}`;
 const filePage = "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
-const prFields = `${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
+const prFields = (
+  includeRollup: boolean,
+) => `${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:${filePageSize}){${filePage}}
- commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
- comments(last:10){nodes{author{__typename login} body}}
+ commits(last:1){totalCount ${includeRollup ? rollup : ""}} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
+ comments(first:100){${commentPage}}
  labels(first:30){nodes{name}}`;
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
@@ -29,9 +35,9 @@ const openConflictsQuery = `query OpenPRConflicts($repo:String!,$first:Int!,$aft
  pageInfo{hasNextPage endCursor}
  nodes{number state updatedAt headRefName headRefOid baseRefName baseRefOid isCrossRepository mergeable}
  }}}`;
-const singlePRQuery = `query PR($repo:String!,$num:Int!){
+const singlePRQuery = (includeRollup: boolean) => `query PR($repo:String!,$num:Int!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
- pullRequest(number:$num){${prFields}}}}`;
+ pullRequest(number:$num){${prFields(includeRollup)}}}}`;
 const mergeQuery = `query Merges($repo:String!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:100,after:$after,states:[MERGED],orderBy:{field:CREATED_AT,direction:DESC}){
@@ -54,11 +60,36 @@ function mergeMetadata(p: MergedPull): MergedPull {
   };
 }
 
-const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after:String){
+const rollup = "nodes{commit{oid statusCheckRollup{state}}}";
+class RollupDenied extends Error {}
+function rollupDenied(error: { type?: string; path?: unknown[] }) {
+  const path = error?.path;
+  if (error?.type !== "FORBIDDEN" || !Array.isArray(path)) return false;
+  if (
+    path.length === 9 &&
+    typeof path[3] === "number" &&
+    Number.isSafeInteger(path[3]) &&
+    path[3] >= 0 &&
+    path[6] === 0 &&
+    path.slice(0, 3).join(".") === "repository.pullRequests.nodes" &&
+    path.slice(4).join(".") === "commits.nodes.0.commit.statusCheckRollup"
+  )
+    return true;
+  return (
+    path.length === 7 &&
+    path[4] === 0 &&
+    path.join(".") === "repository.pullRequest.commits.nodes.0.commit.statusCheckRollup"
+  );
+}
+
+const query = (
+  openOnly: boolean,
+  includeRollup: boolean,
+) => `query PRs($repo:String!,$first:Int!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{${prFields}}
+ nodes{${prFields(includeRollup)}}
  }}}`;
 export type Row = {
   repo: Repo;
@@ -68,6 +99,8 @@ export type Row = {
   base: string;
   baseSha?: string;
   createdAt?: string;
+  // A scheduling hint only. The writer still verifies the required jobs.
+  ciHead?: string;
   updated: string;
   state: string;
   draft: boolean;
@@ -164,6 +197,7 @@ function reconcilePreliminaryConflict(
 
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
   const feedback = feedbackSummary(p);
+  const commit = p.commits?.nodes?.[0]?.commit;
   const rejected = p.reviewDecision === "CHANGES_REQUESTED" || p.labels.nodes.some(rejectionLabel);
   return {
     repo,
@@ -173,6 +207,10 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     base: p.baseRefName,
     baseSha: p.baseRefOid,
     createdAt: p.createdAt ?? prev?.createdAt,
+    ciHead:
+      commit?.oid === p.headRefOid && commit?.statusCheckRollup?.state === "SUCCESS"
+        ? p.headRefOid
+        : undefined,
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
@@ -390,6 +428,7 @@ const driftedSingleFetchLimit = 4;
 const loopPRChunkSize = 500;
 
 export class Metrics {
+  private rollupRetry = new Map<Repo, number>();
   activity?: import("./activity").Activity;
   readonly merges: MergeHistory;
   constructor(public db: Database) {
@@ -403,6 +442,7 @@ export class Metrics {
       CREATE INDEX IF NOT EXISTS idx_metrics_repo_open
         ON metrics(repo, num)
         WHERE json_extract(data, '$.state') = 'OPEN';
+      CREATE TABLE IF NOT EXISTS loop_other_pulls(repo TEXT PRIMARY KEY, nums TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
       CREATE TABLE IF NOT EXISTS sync_status(repo TEXT PRIMARY KEY,state TEXT NOT NULL,stamp TEXT NOT NULL,error TEXT);
     `);
@@ -439,6 +479,18 @@ export class Metrics {
       .all(repo, num)
       .map((x) => JSON.parse(x.data) as Row);
   }
+  // Count valid links outside the worker's branch scope without making
+  // their contents available for review, integration or dashboard actions.
+  private otherInventory(repo: Repo) {
+    const row = this.db
+      .query<{ nums: string }, [string]>("SELECT nums FROM loop_other_pulls WHERE repo=?")
+      .get(repo);
+    return row ? new Set<number>(JSON.parse(row.nums)) : undefined;
+  }
+  otherOpenPRs(repo: Repo) {
+    return this.otherInventory(repo) ?? new Set<number>();
+  }
+
   openPullRows(repo: Repo, nums?: Iterable<number>): Row[] {
     if (nums === undefined) {
       return this.db
@@ -650,6 +702,13 @@ export class Metrics {
       )
     )
       throw Error("GitHub repository not found");
+    if (
+      document.includes(rollup) &&
+      Array.isArray(json.errors) &&
+      json.errors.length &&
+      json.errors.every(rollupDenied)
+    )
+      throw new RollupDenied();
     if (json.errors?.length || !json.data?.repository) throw Error("GraphQL metrics unavailable");
     return json.data.repository;
   }
@@ -667,6 +726,9 @@ export class Metrics {
     const conflictPatches = new Map<number, { conflict: boolean; sha: string; baseSha?: string }>();
     const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
     const merged: MergedPull[] = [];
+    const seenCursors = new Set<string>();
+    const other = new Set<number>();
+    const knownOther = this.otherInventory(repo);
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
       // Pausing is an overlay. Keep the last real attempt and its outcome.
@@ -675,6 +737,24 @@ export class Metrics {
     };
     const graphql = (document: string, variables: object) =>
       this.graphql(repo, request, document, variables);
+    let includeRollup = (this.rollupRetry.get(repo) ?? 0) <= Date.now();
+    const withRollupFallback = async <T>(run: (withRollup: boolean) => Promise<T>): Promise<T> => {
+      const triedRollup = includeRollup;
+      try {
+        return await run(triedRollup);
+      } catch (error) {
+        // The rollup is only a scheduling hint. Discard the entire partial
+        // page. Keep required CI verification independent of this token.
+        if (!(error instanceof RollupDenied) || !triedRollup || stopped(repo)) throw error;
+        includeRollup = false;
+        this.rollupRetry.set(repo, Date.now() + 15 * 60_000);
+        return run(false);
+      }
+    };
+    const pullPage = (openOnly: boolean, pageSize: number, cursor: string | null) =>
+      withRollupFallback((withRollup) =>
+        graphql(query(openOnly, withRollup), { first: pageSize, after: cursor }),
+      );
     try {
       let checkOpenConflicts = false;
       for (;;) {
@@ -685,12 +765,7 @@ export class Metrics {
         }: {
           nodes: any[];
           pageInfo: { hasNextPage: boolean; endCursor: string | null };
-        } = (
-          await graphql(query(false), {
-            first,
-            after,
-          })
-        ).pullRequests;
+        } = (await pullPage(false, first, after)).pullRequests;
         let stale = false;
         for (const p of nodes) {
           if (cutoff !== null) {
@@ -700,10 +775,14 @@ export class Metrics {
               break;
             }
           }
+          knownOther?.delete(p.number);
           if (p.state === "MERGED") merged.push(mergeMetadata(p));
           if (!p.isCrossRepository && p.headRefName.startsWith("stitch/")) pending.set(p.number, p);
+          else if (p.state === "OPEN" && p.baseRefName === "develop") other.add(p.number);
         }
-        after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+        after = nextCursor(pageInfo, after);
+        if (after && seenCursors.has(after)) throw Error("Repeated GitHub merge cursor");
+        if (after) seenCursors.add(after);
         if (stale) {
           // A change to the base can introduce or resolve a conflict without
           // touching the source PR's updatedAt. Check older open PRs via a
@@ -713,7 +792,9 @@ export class Metrics {
               "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
             )
             .all(repo);
-          if (!open.every((r) => pending.has(r.num))) checkOpenConflicts = true;
+          if (knownOther?.size !== 0 || !open.every((r) => pending.has(r.num))) {
+            checkOpenConflicts = true;
+          }
           break;
         }
         if (!after) break;
@@ -721,6 +802,8 @@ export class Metrics {
       if (checkOpenConflicts) {
         const driftedNums = new Set<number>();
         let openAfter: string | null = null;
+        seenCursors.clear();
+        other.clear();
         for (;;) {
           if (pauseIfStopped()) return;
           const {
@@ -736,7 +819,10 @@ export class Metrics {
             })
           ).pullRequests;
           for (const p of nodes) {
-            if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) continue;
+            if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) {
+              if (p.state === "OPEN" && p.baseRefName === "develop") other.add(p.number);
+              continue;
+            }
             const queued = pending.get(p.number);
             if (queued) {
               if (queued.state === "MERGED") continue;
@@ -778,7 +864,9 @@ export class Metrics {
               driftedNums.add(p.number);
             }
           }
-          openAfter = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+          openAfter = nextCursor(pageInfo, openAfter);
+          if (openAfter && seenCursors.has(openAfter)) throw Error("Repeated GitHub merge cursor");
+          if (openAfter) seenCursors.add(openAfter);
           if (!openAfter) break;
         }
         let useBulkOpenFallback = driftedNums.size > driftedSingleFetchLimit;
@@ -791,7 +879,9 @@ export class Metrics {
             async (num) => {
               try {
                 if (hasDriftedError || useBulkOpenFallback || stopped(repo)) return;
-                const result = await graphql(singlePRQuery, { num });
+                const result = await withRollupFallback((withRollup) =>
+                  graphql(singlePRQuery(withRollup), { num }),
+                );
                 if (hasDriftedError || stopped(repo)) return;
                 const full = result.pullRequest;
                 if (!full) {
@@ -818,6 +908,8 @@ export class Metrics {
         }
         if (useBulkOpenFallback) {
           let bulkAfter: string | null = null;
+          seenCursors.clear();
+          other.clear();
           for (;;) {
             if (pauseIfStopped()) return;
             const {
@@ -826,23 +918,46 @@ export class Metrics {
             }: {
               nodes: any[];
               pageInfo: { hasNextPage: boolean; endCursor: string | null };
-            } = (
-              await graphql(query(true), {
-                first: 50,
-                after: bulkAfter,
-              })
-            ).pullRequests;
+            } = (await pullPage(true, 50, bulkAfter)).pullRequests;
             for (const p of nodes) {
-              if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) continue;
+              if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) {
+                if (p.state === "OPEN" && p.baseRefName === "develop") other.add(p.number);
+                continue;
+              }
               if (pending.get(p.number)?.state === "MERGED") continue;
               pending.set(p.number, p);
               conflictPatches.delete(p.number);
             }
-            bulkAfter = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+            bulkAfter = nextCursor(pageInfo, bulkAfter);
+            if (bulkAfter && seenCursors.has(bulkAfter))
+              throw Error("Repeated GitHub merge cursor");
+            if (bulkAfter) seenCursors.add(bulkAfter);
             if (!bulkAfter) break;
           }
         }
       }
+      // Editing a review summary does not move it to the end of the thread.
+      // Keep the same three-page bound as the independent REST verification.
+      const discussions = [...pending.values()].filter(
+        (p) => p.state === "OPEN" && p.comments?.pageInfo?.hasNextPage,
+      );
+      await mapWithConcurrency(
+        discussions,
+        moreFilesConcurrency,
+        async (p) => {
+          let cursor = nextCursor(p.comments.pageInfo, null);
+          for (let n = 2; n <= 3 && cursor; n++) {
+            if (stopped(repo)) return;
+            const { pullRequest: next } = await graphql(moreComments, { num: p.number, cursor });
+            if (next?.headRefOid !== p.headRefOid || !next?.comments?.nodes?.length) break;
+            cursor = nextCursor(next.comments.pageInfo, cursor);
+            p.comments.nodes.push(...next.comments.nodes);
+          }
+          if (cursor) p.comments = undefined;
+        },
+        () => stopped(repo),
+      );
+      if (pauseIfStopped()) return;
       // Fetch the tail only for open, in-scope PRs whose revision changed or
       // lacks a complete cached assessment. Never combine metadata from
       // different revisions, or treat a truncated list as reviewable.
@@ -917,6 +1032,10 @@ export class Metrics {
       let written = 0;
       this.db.transaction(() => {
         this.merges.save(repo, merged);
+        this.db.run("INSERT OR REPLACE INTO loop_other_pulls VALUES(?,?)", [
+          repo,
+          JSON.stringify([...other]),
+        ]);
         if (!prev) this.merges.recordCursor(repo, null);
         for (const p of pending.values()) {
           const existing = old.get(repo, p.number) as { data: string } | null;

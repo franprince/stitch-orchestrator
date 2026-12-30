@@ -26,6 +26,19 @@ type Entry = {
 };
 type Page = { nodes: MergedPull[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
 
+// An incomplete page cannot establish a complete history, even on first sync.
+export function nextCursor(pageInfo: Page["pageInfo"], previous: string | null) {
+  if (pageInfo?.hasNextPage === false) return null;
+  if (
+    pageInfo?.hasNextPage !== true ||
+    typeof pageInfo.endCursor !== "string" ||
+    !pageInfo.endCursor.trim() ||
+    pageInfo.endCursor === previous
+  )
+    throw Error("Missing GitHub merge cursor");
+  return pageInfo.endCursor;
+}
+
 // Read-only GitHub history has a wider scope than the PRs that Stitch may process.
 // A source closed after a combined merge is not itself a GitHub merge.
 export class MergeHistory {
@@ -38,6 +51,7 @@ export class MergeHistory {
       );
       CREATE INDEX IF NOT EXISTS idx_github_merges_time ON github_merges(merged DESC,repo,num DESC);
       CREATE INDEX IF NOT EXISTS idx_github_merges_repo ON github_merges(repo,merged DESC,num DESC);
+      CREATE TABLE IF NOT EXISTS github_merge_pages(repo TEXT,cursor TEXT,PRIMARY KEY(repo,cursor));
       CREATE TABLE IF NOT EXISTS github_merge_history(repo TEXT PRIMARY KEY, cursor TEXT);
     `);
   }
@@ -48,9 +62,9 @@ export class MergeHistory {
         base=excluded.base, branch=excluded.branch, merged=excluded.merged, sha=excluded.sha, updated=excluded.updated
       WHERE excluded.updated > github_merges.updated`);
     for (const p of pulls) {
-      if (p.state !== "MERGED" || !p.mergedAt) continue;
-      const merged = Date.parse(p.mergedAt);
-      if (!Number.isFinite(merged)) continue;
+      const merged = Date.parse(p.mergedAt ?? "");
+      if (p.state !== "MERGED" || !Number.isFinite(merged))
+        throw Error("Incomplete GitHub merge page");
       insert.run(
         repo,
         p.number,
@@ -66,6 +80,11 @@ export class MergeHistory {
   }
 
   recordCursor(repo: Repo, cursor: string | null) {
+    if (cursor === null) this.db.run("DELETE FROM github_merge_pages WHERE repo=?", [repo]);
+    else if (
+      !this.db.run("INSERT OR IGNORE INTO github_merge_pages VALUES(?,?)", [repo, cursor]).changes
+    )
+      throw Error("Repeated GitHub merge cursor");
     this.db.run("INSERT OR REPLACE INTO github_merge_history VALUES(?,?)", [repo, cursor]);
   }
 
@@ -84,17 +103,10 @@ export class MergeHistory {
     if (progress?.cursor === null || stopped()) return;
     const { nodes, pageInfo } = await read(progress?.cursor ?? null);
     if (stopped()) return;
-    if (
-      nodes.some(
-        (p) => p.state !== "MERGED" || !p.mergedAt || !Number.isFinite(Date.parse(p.mergedAt)),
-      )
-    )
-      throw Error("Incomplete GitHub merge page");
-    if (pageInfo.hasNextPage && (!pageInfo.endCursor || pageInfo.endCursor === progress?.cursor))
-      throw Error("Missing GitHub merge cursor");
+    const next = nextCursor(pageInfo, progress?.cursor ?? null);
     this.db.transaction(() => {
       this.save(repo, nodes);
-      this.recordCursor(repo, pageInfo.hasNextPage ? pageInfo.endCursor : null);
+      this.recordCursor(repo, next);
     })();
   }
 

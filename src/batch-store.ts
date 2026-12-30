@@ -414,23 +414,22 @@ export class BatchStore {
     );
   }
 
-  findPending(repo: Repo) {
-    return parseBatch(
-      this.db
-        .query<BatchRow, [string]>(
-          `SELECT data FROM batches INDEXED BY idx_batches_active_pending
-           WHERE json_extract(data, '$.state') IN (${activePendingSql})
-             AND json_extract(data, '$.state') IN (${pendingSql})
-             AND json_extract(data, '$.repo') = ?
-           ORDER BY rowid DESC
-           LIMIT 1`,
-        )
-        .get(repo),
+  private pendingBatches() {
+    return this.db.query<BatchRow, [string]>(
+      `SELECT data FROM batches INDEXED BY idx_batches_active_pending
+       WHERE json_extract(data, '$.state') IN (${activePendingSql})
+         AND json_extract(data, '$.state') IN (${pendingSql})
+         AND json_extract(data, '$.repo') = ?
+       ORDER BY rowid DESC`,
     );
   }
 
+  findPending(repo: Repo) {
+    return parseBatch(this.pendingBatches().get(repo));
+  }
+
   listPending(repo: Repo) {
-    return this.queryByRepos([repo], `json_extract(data, '$.state') IN (${pendingSql})`);
+    return parseBatches(this.pendingBatches().all(repo));
   }
 
   supersededPRs(repo: Repo) {
