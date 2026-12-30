@@ -229,6 +229,10 @@ h1 {
   flex-wrap: wrap;
   gap: 5px 18px;
 }
+.hero .intro .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 #overview {
   --board-pad: clamp(18px, 1.8vw, 26px);
   display: grid;
@@ -4038,7 +4042,7 @@ dialog .pink {
   }
 }
 @media (max-width: 540px) {
-  .overview #refresh {
+  .hero #refresh {
     margin-left: 0;
   }
   .hero.overview {

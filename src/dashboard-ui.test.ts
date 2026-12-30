@@ -303,3 +303,24 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
   expect(collapsedDetailsBodies).toContain("<code>repo</code>");
   expect(collapsedDetailsBodies).toContain("<code>page</code>");
 });
+
+test("panel.css applies flex layout to .hero .intro and aligns .hero #refresh across all tabs without requiring .overview", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  expect(css).toMatch(
+    /\.hero\s+\.intro\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;[^}]*flex-wrap:\s*wrap;[^}]*gap:\s*5px 18px;/s,
+  );
+  expect(css).toMatch(
+    /\.hero\s+\.intro\s+\.btn\s*\{[^}]*flex:\s*0 0 auto;[^}]*white-space:\s*nowrap;/s,
+  );
+  expect(css).toMatch(/\.hero\s+#refresh\s*\{[^}]*margin-top:\s*0;/s);
+  expect(css).not.toMatch(/\.overview\s+\.intro\b/);
+  expect(css).not.toMatch(/\.overview\s+#refresh\b/);
+
+  const tabletBlock = css.match(/@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*?\n\}/);
+  expect(tabletBlock).not.toBeNull();
+  expect(tabletBlock?.[0] ?? "").toMatch(/\.hero\s+\.intro\s*\{[^}]*flex-basis:\s*100%;/s);
+
+  const narrowBlock = css.match(/@media\s*\(max-width:\s*540px\)\s*\{[\s\S]*?\n\}/);
+  expect(narrowBlock).not.toBeNull();
+  expect(narrowBlock?.[0] ?? "").toMatch(/\.hero\s+#refresh\s*\{[^}]*margin-left:\s*0;/s);
+});
