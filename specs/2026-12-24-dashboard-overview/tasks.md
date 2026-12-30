@@ -147,3 +147,11 @@ Chromium confirmed zero current rows with six Loop waits and two other candidate
 ## Shared project turns
 
 - [x] Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.
+
+## One live project overview
+
+- [x] Combine current operations and waits by project and show timing and reasons (30).
+- [x] Simplify controls and preserve routes, global capacity, events and scoped actions (31).
+- [x] Cover mixed activity, disconnects, focus and narrow layouts. Update operator guidance and run local checks (32).
+
+Verified locally with Bun 1.4.5, the frozen install, Biome, typecheck, 1,472 Bun tests and 107 offline PC tests. In Chromium, checked the demo at 16 widths from 320 to 1440 px. Verified project scope and actions, keyboard navigation, the worker log, map search and URL restoration, PR filters and disclosures. Simulated a failed activity poll and recovery with a row open and focused. Also verified that a parallel review occupies a second turn on the same project row. Production rollout is separate.

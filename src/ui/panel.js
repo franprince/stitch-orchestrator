@@ -659,6 +659,7 @@ let listPages = 1;
 let category = "";
 let loose = false;
 let mapHistory = false;
+let mapOpen = false;
 let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
@@ -1518,6 +1519,12 @@ function hydrateFromUrl(urlParams) {
     setSelectValue(id, urlParams.get(id));
   }
   reconcileCategory();
+  mapOpen =
+    overview() &&
+    (loose ||
+      mapHistory ||
+      mapFilters.some((el) => el.value.trim()) ||
+      urlParams.get("map") === "current");
 }
 function resetFilters() {
   clearSearchTimer();
@@ -1545,7 +1552,10 @@ function filterChip(label, clear) {
   return span("filter-chip", span("", label), remove);
 }
 // The project board uses the entire snapshot, independently of the paged map.
-const openQueues = ["eligible", "active", "blocked", "manual"];
+const openQueues = ["active", "eligible", "blocked", "manual"];
+// Live polls update only the activity text. The row controls belong to the slower
+// project snapshot and stay in place while the operator is using them.
+const activityBoard = { rows: new Map(), refresh: null };
 let requestedState = "";
 function openQueue(repo, processing = "", state = "") {
   $("repo").value = repo;
@@ -1561,6 +1571,12 @@ function boardButton(repo, key, label, action, ...content) {
   return control;
 }
 
+const processingDescriptions = {
+  active: "En revisión, CI o integración",
+  eligible: "A la espera de un lote",
+  blocked: "Necesitan un cambio o reintento",
+  manual: "Requieren intervención",
+};
 function queueCounts(repo, heading = false) {
   const counts = data.processingCounts?.[repo];
   return div(
@@ -1568,17 +1584,18 @@ function queueCounts(repo, heading = false) {
     ...openQueues.map((status) => {
       const [, label, color] = processingStates[status];
       const caption = span("queue-label", span("dot"), label);
-      if (heading && repo) return span("queue-count " + color, caption);
       const n = counts?.[status];
       const control = boardButton(
         repo,
         status,
         label + " · " + (n ?? "Sin datos"),
         () => openQueue(repo, status),
-        caption,
+        heading ? span("queue-copy", caption, span("", processingDescriptions[status])) : caption,
         el("strong", "", n ?? "—"),
+        ...(heading ? [icon("next")] : []),
       );
       control.className = "queue-count " + color;
+      if (heading) control.dataset.focusKey = "totals:" + status;
       control.disabled = !n;
       control.dataset.status = status;
       control.title = (heading ? "Ver PRs · " : repo + " · ") + label;
@@ -1594,30 +1611,30 @@ function projectWarning(repo, sync, stamp) {
   return Date.now() - Date.parse(stamp) > 15 * 60_000 ? "GitHub desactualizado" : "";
 }
 
-function boardProject(repo, warning) {
-  const n = data.summary?.[repo]?.open;
-  const total = n == null ? "Sin datos" : n + plural(n, " PR abierto", " PRs abiertos");
-  const sub = span("board-sub", total);
-  if (warning) sub.append(span("board-warning", " · " + warning));
+function boardActions(repo) {
   const control = boardButton(
     repo,
     "project",
-    total + (warning ? " · " + warning : ""),
+    "Ver PRs abiertos",
     () => openQueue(repo),
-    project(repo, sub),
+    icon("pull"),
+    "Ver PRs abiertos",
   );
   control.title = "Ver PRs abiertos · " + syncDetail(repo);
-  if (!data.projectSettings?.some((p) => p.repo === repo)) return control;
-  const settings = boardButton(
-    repo,
-    "settings",
-    "Configurar proyecto",
-    () => healthDetail({ tab: "projects", repo }),
-    icon("filters"),
-    "Configurar",
-  );
-  settings.setAttribute("aria-haspopup", "dialog");
-  return div("board-identity", control, settings);
+  const actions = div("board-actions flex", control);
+  if (data.projectSettings?.some((p) => p.repo === repo)) {
+    const settings = boardButton(
+      repo,
+      "settings",
+      "Configurar proyecto",
+      () => healthDetail({ tab: "projects", repo }),
+      icon("filters"),
+      "Configurar",
+    );
+    settings.setAttribute("aria-haspopup", "dialog");
+    actions.append(settings);
+  }
+  return actions;
 }
 
 function goalRing(optimal, goals) {
@@ -1637,12 +1654,14 @@ function boardEmpty(area, text, extra = "") {
   );
 }
 
+function openProjectView(repo, view) {
+  $("repo").value = repo;
+  location.hash = view;
+}
+
 function boardLoops(repo) {
   const progress = data.loopCapacity?.projects?.[repo];
-  const go = () => {
-    $("repo").value = repo;
-    location.hash = "loops";
-  };
+  const go = () => openProjectView(repo, "loops");
   if (!data.loopRepos?.includes(repo)) return boardEmpty("Loops", "Sin Loops", "board-loops");
   const stale = Boolean(progress?.at && Date.now() - progress.at > 6 * 60_000);
   const [warning, symbol] = stopped(repo)
@@ -1766,10 +1785,15 @@ function boardWork(repo, turn, batch, warning) {
     active: ["Lote activo", "blue"],
     pc: ["CI en la PC", "blue"],
   };
-  if (status === "active" && turn.reason)
-    return boardStep(repo, "work", ["En curso", "blue"], "pulse", turn.reason, () =>
-      openQueue(repo, "active"),
-    );
+  if (status === "active" && turn.reason) {
+    const work = data.projectMap?.work?.find((item) => item.repo === repo);
+    const go = () => {
+      if (!work) return openQueue(repo, "active");
+      if (work.pr) return prDetail({ repo, num: work.pr });
+      openProjectView(repo, work.stage === "Publicación" ? "releases" : "loops");
+    };
+    return boardStep(repo, "work", ["En curso", "blue"], "pulse", turn.reason, go, !!work?.pr);
+  }
   if (turn && status !== "idle") {
     const detail = turn.reason || (status === "pending" ? "Ver PRs elegibles" : "Ver cola");
     return boardStep(repo, "work", waits[status] || ["Sin datos", "muted"], "clock", detail, () =>
@@ -1896,10 +1920,7 @@ function boardRelease(repo, latest) {
   const direct = !enabled && Object.hasOwn(data.deployments ?? {}, repo);
   const deployment = data.deployments?.[repo];
   const settings = data.releaseSettings?.[repo];
-  const go = () => {
-    $("repo").value = repo;
-    location.hash = "releases";
-  };
+  const go = () => openProjectView(repo, "releases");
   if (direct) {
     const state = deployment?.staleSince
       ? ["Sin actualizar", "orange"]
@@ -1945,7 +1966,7 @@ function boardRelease(repo, latest) {
   );
 }
 
-function renderProjectBoard(repos) {
+function renderCapacity(usage) {
   const { quota, loopCapacity } = data;
   const meter = (label, n, max, color) => {
     const bar = el("meter", color);
@@ -1955,43 +1976,64 @@ function renderProjectBoard(repos) {
     bar.setAttribute("aria-hidden", "true");
     return span("limit flex", bar, span("", label), el("strong", "", n + "/" + max));
   };
-  $("global-limits").replaceChildren(
-    span("", "Global"),
-    ...(loopCapacity ? [meter("Tareas", loopCapacity.active, loopCapacity.limit, "purple")] : []),
-    ...(quota
-      ? [
-          meter(
-            "Turnos",
-            quota.usedTurns ?? quota.activeRepos.length,
-            quota.parallelBatches,
-            "blue",
+  const used = usage?.used ?? quota?.usedTurns ?? quota?.activeRepos?.length;
+  const limit = usage?.limit ?? quota?.parallelBatches;
+  const reserved = usage?.reserved ?? quota?.reservedRepos?.length ?? 0;
+  const free = Math.max(0, limit - used - reserved);
+  const items = [span("capacity-heading flex", "Capacidad global", icon("next"))];
+  if (limit != null && used != null) {
+    items.push(meter("Turnos de proyecto", used, limit, "blue"));
+    items.push(
+      span(
+        "capacity-note",
+        (free ? free + plural(free, " libre", " libres") : "Sin turnos libres") +
+          (reserved ? " · " + reserved + plural(reserved, " reservado", " reservados") : "") +
+          " · 1 integración por proyecto",
+      ),
+    );
+  }
+  if (loopCapacity)
+    items.push(meter("Tareas de Loop", loopCapacity.active, loopCapacity.limit, "purple"));
+  if (quota)
+    items.push(
+      quota.limit === 0 || quota.remaining === null
+        ? span(
+            "limit flex",
+            span("", "Revisiones · 24 h"),
+            el("strong", "", quota.used + " · Sin límite"),
+          )
+        : meter(
+            "Revisiones · 24 h",
+            quota.used,
+            quota.limit,
+            quota.remaining === 0 ? "orange" : "purple",
           ),
-          quota.limit === 0 || quota.remaining === null
-            ? span(
-                "limit flex",
-                span("", "Revisiones · 24 h"),
-                el("strong", "", quota.used + " · Sin límite"),
-              )
-            : meter(
-                "Revisiones · 24 h",
-                quota.used,
-                quota.limit,
-                quota.remaining === 0 ? "orange" : "purple",
-              ),
-        ]
-      : []),
-    icon("next"),
-  );
+    );
+  $("global-limits").replaceChildren(...items);
+}
+
+function renderProjectBoard(repos) {
   const scope = $("repo").value;
-  const headings = div(
-    "board-grid board-columns" + (scope ? " scoped" : ""),
-    span("", "Proyecto"),
-    span("flex", icon("loops"), "Loops"),
-    queueCounts(scope, true),
-    span("flex", icon("workflow"), "Revisión y CI"),
-    span("flex", icon("check"), "Post-merge"),
-    span("flex", icon("rocket"), "Última publicación"),
-  );
+  const counts = data.processingCounts?.[scope];
+  const chart = svg("svg", {
+    class: "pr-distribution",
+    viewBox: "0 0 100 1",
+    preserveAspectRatio: "none",
+    "aria-hidden": true,
+  });
+  const total = openQueues.reduce((sum, key) => sum + (counts?.[key] ?? 0), 0);
+  let offset = 0;
+  if (total)
+    for (const key of openQueues) {
+      const width = (100 * (counts[key] ?? 0)) / total;
+      if (width)
+        chart.append(svg("rect", { x: offset, width, height: 1, class: processingStates[key][2] }));
+      offset += width;
+    }
+  $("pr-overview").replaceChildren(...(total ? [chart] : []), queueCounts(scope, true));
+  renderCapacity();
+  const previousRows = activityBoard.rows;
+  activityBoard.rows = new Map();
   const turns = new Map(data.turns?.map((t) => [t.repo, t]));
   const batches = new Map(data.currentBatches?.map((b) => [b.id, b]));
   const releases = new Map();
@@ -2004,22 +2046,47 @@ function renderProjectBoard(repos) {
     const batch = turn?.batchId && (data.turnBatches?.[turn.batchId] || batches.get(turn.batchId));
     const entry = sync.get(repo);
     const warning = projectWarning(repo, entry, entry?.stamp || stamps.get(repo));
-    const row = div(
-      "board-grid board-row",
-      boardProject(repo, warning),
-      boardLoops(repo),
-      queueCounts(repo),
-      boardWork(repo, turn, batch, warning),
-      boardPostMerge(repo),
-      boardRelease(repo, releases.get(repo)),
+    const n = data.summary?.[repo]?.open;
+    const sub = span(
+      "board-sub",
+      n == null ? "Sin datos" : n + plural(n, " PR abierto", " PRs abiertos"),
     );
-    row.setAttribute("role", "group");
-    row.setAttribute("aria-label", repo);
+    const manual = data.processingCounts?.[repo]?.manual;
+    if (warning) sub.append(span("board-warning", " · " + warning));
+    else if (manual)
+      sub.append(span("board-warning", " · " + manual + plural(manual, " manual", " manuales")));
+    const primary = span("live-primary", turn?.reason || "Consultando actividad…");
+    const more = div("live-more");
+    const head = el("summary", "project-head", project(repo, sub), primary, icon("down"));
+    head.dataset.focusKey = "board:expand:" + repo;
+    const row = el(
+      "details",
+      "board-row",
+      head,
+      div(
+        "board-details",
+        more,
+        div(
+          "board-grid",
+          boardLoops(repo),
+          boardWork(repo, turn, batch, warning),
+          boardPostMerge(repo),
+          boardRelease(repo, releases.get(repo)),
+        ),
+        ...(!scope ? [queueCounts(repo)] : []),
+        boardActions(repo),
+      ),
+    );
+    row.open =
+      scope && scope !== activityBoard.scope ? true : (previousRows.get(repo)?.row.open ?? false);
+    activityBoard.rows.set(repo, { row, primary, more });
     return row;
   });
   $("project-board").replaceChildren(
-    ...(rows.length ? [headings, ...rows] : [div("empty", "No hay proyectos habilitados.")]),
+    ...(rows.length ? rows : [div("empty", "No hay proyectos habilitados.")]),
   );
+  activityBoard.scope = scope;
+  activityBoard.refresh?.();
 }
 
 function currentSummary() {
@@ -2027,20 +2094,35 @@ function currentSummary() {
 }
 function renderSummary() {
   const s = currentSummary();
-  const count = (id, n, singular, pluralForm) =>
-    $(id).replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
-  count("actionable-pr", s.actionable ?? 0, "PR con acciones de lote", "PRs con acciones de lote");
-  $("actionable-pr").disabled = !s.actionable;
-  $("integration-pr").hidden = !s.integrations;
-  count("integration-pr", s.integrations ?? 0, "integración abierta", "integraciones abiertas");
+  const count = (id, n, singular, pluralForm) => {
+    const control = $(id);
+    control.replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
+    return control;
+  };
+  const actionable = count(
+    "actionable-pr",
+    s.actionable ?? 0,
+    "PR con acciones de lote",
+    "PRs con acciones de lote",
+  );
+  actionable.disabled = !s.actionable;
+  actionable.hidden = !s.actionable;
+  count(
+    "integration-pr",
+    s.integrations ?? 0,
+    "integración abierta",
+    "integraciones abiertas",
+  ).hidden = !s.integrations;
   count("open-pr", s.open, "PR abierto", "PRs abiertos");
   count("integrated-pr", s.integrated, "PR integrado", "PRs integrados");
   for (const [id, stage, n, singular, pluralForm] of [
     ["on-hold", "hold", s.onHold, "lote en pausa", "lotes en pausa"],
     ["integrated-batches", "done", s.integratedBatches, "lote integrado", "lotes integrados"],
   ]) {
-    count(id, n, singular, pluralForm);
-    $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
+    count(id, n, singular, pluralForm).setAttribute(
+      "aria-pressed",
+      String(!loose && $("stage").value === stage),
+    );
   }
 }
 // Searching or filtering always reaches the full history. Older workers
@@ -2141,6 +2223,7 @@ function renderListPage(groups, result, filtered, unassigned) {
     $("integrated").setAttribute("aria-pressed", String(integrated));
   }
   $("processing").hidden = integrated || groups;
+  if (integrated || groups) $("processing").open = false;
   renderWaitSummary(groups);
   const size = result.pageSize || (groups ? 6 : 10);
   const total = result.total;
@@ -2308,13 +2391,14 @@ function syncListToolbar(groups, integrated, unassigned) {
   if (overview()) renderSummary();
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
+  $("map-history-links").hidden = !groups;
   const current = groups && currentMap();
   listSort.hidden = current;
   currentMapButton.hidden = !data.projectMap;
   currentMapButton.setAttribute("aria-pressed", String(current));
   $("groups").setAttribute("aria-pressed", String(groups && !current));
   $("loose").setAttribute("aria-pressed", String(loose));
-  $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
+
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
   const repo = $("repo").value;
@@ -6202,7 +6286,7 @@ function healthDetail(options = {}) {
     btn.setAttribute("aria-controls", "service-panel-" + entry.id);
     if (entry.alert) {
       const dot = span("tab-dot");
-      dot.setAttribute("aria-label", retryAt > 0 ? "Alerta activa" : "Alerta de alta");
+      dot.setAttribute("aria-label", retryAt > 0 ? "Alerta activa" : "Revisar importación");
       btn.append(dot);
     }
     btn.onclick = () => selectTab(entry.id);
@@ -6297,7 +6381,7 @@ function showStatus(repos = visibleRepos()) {
                 : data.quota?.remaining === 0
                   ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
                   : onboardingAlert
-                    ? "Alerta de alta"
+                    ? "Revisar importación"
                     : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
@@ -6336,10 +6420,13 @@ function display(prefetchedList, keepList = false) {
   $("hero").classList.toggle("overview", overview());
   $("overview").hidden = !overview();
   $("summary").hidden = !overview() || !choices.length;
-  $("workspace").hidden = releases || loops;
+  $("live-compact").hidden = overview();
+  $("metric-details").hidden = section() !== "#prs";
+  $("workspace").hidden = releases || loops || (overview() && !mapOpen);
+  syncMapToggle();
   $("loop-panel").hidden = !loops;
   $("loop-settings").hidden = !loops && !data.projectSettings?.length;
-  $("new").hidden = loops;
+  $("new").hidden = !releases;
   $("metrics").hidden = section() !== "#prs";
   const repo = $("repo").value;
   const visible = repo ? [repo] : choices;
@@ -7200,16 +7287,27 @@ $("integrated").onclick = $("integrated-pr").onclick = () => {
 };
 function scrollToWorkspace(force = false) {
   const workspace = $("workspace");
-  const height = $("live-work").getBoundingClientRect().height;
-  if (!force && workspace.getBoundingClientRect().top >= height) return;
-  if (height) workspace.style.scrollMarginTop = "calc(var(--gap) + " + height + "px)";
-  workspace.scrollIntoView({ block: "start" });
+  if (force || workspace.getBoundingClientRect().top < 0)
+    workspace.scrollIntoView({ block: "start" });
+}
+function syncMapToggle() {
+  $("jump-map").setAttribute("aria-expanded", String(mapOpen));
+  $("map-label").textContent = mapOpen ? "Ocultar mapa de lotes" : "Ver mapa de lotes";
+}
+function showMap(open) {
+  mapOpen = open;
+  $("workspace").hidden = !open;
+  syncMapToggle();
 }
 function jumpToMap() {
+  showMap(true);
   $("heading").focus({ preventScroll: true });
   scrollToWorkspace(true);
 }
-$("jump-map").onclick = jumpToMap;
+$("jump-map").onclick = () => {
+  if (mapOpen) showMap(false);
+  else jumpToMap();
+};
 function toggleStage(stage) {
   const selected = !loose && $("stage").value === stage;
   resetFilters();
@@ -7308,6 +7406,7 @@ window.onhashchange = ({ oldURL } = {}) => {
   requestedProcessing = "";
   loose = false;
   mapHistory = false;
+  mapOpen = false;
   if (overview() && data.projectMap) $("order").value = "";
   display();
   if (overview() && oldURL && new URL(oldURL).hash === "#loops") void refresh();
@@ -7353,8 +7452,9 @@ document.addEventListener("keydown", (event) => {
     !event.altKey &&
     !event.target.closest("input,select,textarea")
   ) {
-    if (!$("workspace").hidden) {
+    if (overview() || !$("workspace").hidden) {
       event.preventDefault();
+      if (overview()) showMap(true);
       $("search").focus();
     } else if (!$("loop-panel").hidden) {
       event.preventDefault();

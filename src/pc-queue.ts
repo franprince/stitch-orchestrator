@@ -1,4 +1,4 @@
-// Read-only command invoked over the owner's existing SSH connection.
+// Read-only by default. A negative receipt can only end a live inspection.
 // Never send patches, tokens or routine details to the runner host.
 
 import type { Database } from "bun:sqlite";
@@ -8,7 +8,7 @@ import { actionsRunUrl, checks, workflows } from "./ci";
 import { DEFAULT_GITHUB_OWNER, GITHUB_OWNER } from "./config";
 import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
-import { pendingChecks } from "./loop-checks";
+import { pendingChecks, thermalDeclined, thermalId } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { knownRoutes, legacyGroup, verifiedProjects } from "./project-registry";
@@ -164,10 +164,16 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
         )
         .all(project, Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
-        const { run, attempt, checkIds, custom, inactive, direct, thermal } = JSON.parse(pc);
+        const request = JSON.parse(pc);
+        const { run, attempt, checkIds, custom, inactive, direct, thermal } = request;
         if (inactive || (direct === true && !routes.has(project))) continue;
         if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
           continue;
+        const inspection =
+          !dependency && thermal
+            ? thermalId({ repo: project, pr, branch, head, base }, request)
+            : undefined;
+        if (inspection && thermalDeclined(db, inspection)) continue;
         ready.push({
           repo: fullName(project),
           pr,
@@ -185,7 +191,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
           attempt,
           checkIds,
           ...(direct === true && { direct: true }),
-          ...(!dependency && thermal && { thermal }),
+          ...(inspection && { thermal, thermalId: inspection }),
         });
       }
     }
@@ -380,39 +386,67 @@ export function snapshot(
   };
 }
 
+export function declineThermal(db: Database, enabled: string[], id: string) {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid thermal inspection");
+  return db
+    .transaction(() => {
+      // Re-read policy, pauses, active group and both commits under the write lock.
+      const item = requests(db, [], [], enabled).find(
+        (q) => "thermalId" in q && q.thermalId === id,
+      );
+      const now = Date.now();
+      const until = item?.thermal?.until;
+      if (!Number.isSafeInteger(until) || until <= now || until > now + 600000) return false;
+      db.run(
+        "CREATE TABLE IF NOT EXISTS loop_thermal_declines(id TEXT PRIMARY KEY, until INTEGER NOT NULL)",
+      );
+      db.run("DELETE FROM loop_thermal_declines WHERE until<=?", [now]);
+      return (
+        db.run("INSERT OR IGNORE INTO loop_thermal_declines VALUES(?,?)", [id, until]).changes === 1
+      );
+    })
+    .immediate();
+}
+
 if (import.meta.main) {
-  const db = openDatabase((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
-    readonly: true,
-  });
+  const declining = process.argv[2] === "decline-thermal";
+  const db = openDatabase(
+    (process.env.DATA_DIR ?? "./data") + "/queue.sqlite",
+    declining ? { readwrite: true, create: false } : { readonly: true },
+  );
   try {
     const members = verifiedProjects(db);
     const enabled = members?.map((m) => m.repo) ?? (process.env.ENABLED_REPOS ?? "").split(",");
-    const active =
-      members?.filter((m) => m.mode === "batch").map((m) => m.repo) ??
-      (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
-    const releases = (process.env.RELEASE_REPOS ?? "").split(",");
-    const mode = process.argv[2];
-    console.log(
-      JSON.stringify(
-        mode === "snapshot"
-          ? snapshot(db, enabled, active, releases)
-          : mode === "managed"
-            ? {
-                ...runnerRouting(db, enabled),
-                loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-                projects: managedProjects(db, enabled).map(fullName),
-                production: productionRequest(db, enabled, releases),
-                releaseRecovery: disconnectRequest(db, enabled, releases),
-                fallback: activeProjects(db, enabled).map(fullName),
-              }
-            : requests(
-                db,
-                enabled.filter((r) => active.includes(r)),
-                enabled.filter((r) => releases.includes(r)),
-                enabled,
-              ),
-      ),
-    );
+    if (declining) {
+      if (!declineThermal(db, enabled, process.argv[3])) throw Error("Expired thermal inspection");
+    } else {
+      const active =
+        members?.filter((m) => m.mode === "batch").map((m) => m.repo) ??
+        (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
+      const releases = (process.env.RELEASE_REPOS ?? "").split(",");
+      const mode = process.argv[2];
+      console.log(
+        JSON.stringify(
+          mode === "snapshot"
+            ? snapshot(db, enabled, active, releases)
+            : mode === "managed"
+              ? {
+                  ...runnerRouting(db, enabled),
+                  loopChecks: pendingChecks(db, managedProjects(db, enabled)),
+                  projects: managedProjects(db, enabled).map(fullName),
+                  production: productionRequest(db, enabled, releases),
+                  releaseRecovery: disconnectRequest(db, enabled, releases),
+                  fallback: activeProjects(db, enabled).map(fullName),
+                }
+              : requests(
+                  db,
+                  enabled.filter((r) => active.includes(r)),
+                  enabled.filter((r) => releases.includes(r)),
+                  enabled,
+                ),
+        ),
+      );
+    }
   } finally {
     db.close();
   }

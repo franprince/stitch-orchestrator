@@ -1034,3 +1034,113 @@ test("pc-queue snapshot mode matches the combined output of managed and default 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("pc-queue CLI preserves read-only snapshot parity alongside decline-thermal validations", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pc-queue-thermal-"));
+  try {
+    const q = new Queue(join(dir, "queue.sqlite"));
+    new Worker(
+      q,
+      () => async () => {
+        throw Error("unexpected");
+      },
+      fetch,
+      {},
+    );
+    new Releases(q.db);
+    const now = Date.now();
+    q.db.run(
+      "CREATE TABLE IF NOT EXISTS loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
+    );
+    q.db.run("INSERT INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
+      repo,
+      12,
+      "stitch/thermal-test",
+      head,
+      base,
+      JSON.stringify({
+        run: 42,
+        attempt: 1,
+        checkIds: [65],
+        thermal: { run: 43, job: 65, until: now + 300000 },
+      }),
+      now,
+    ]);
+    const env = {
+      ...process.env,
+      DATA_DIR: dir,
+      ENABLED_REPOS: repo,
+      BATCH_REPOS: repo,
+      RELEASE_REPOS: repo,
+    };
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn([process.execPath, "--no-env-file", "src/pc-queue.ts", ...args], {
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { code, stdout, stderr };
+    };
+
+    const [snapBefore, managedBefore, defaultBefore] = await Promise.all([
+      run(["snapshot"]),
+      run(["managed"]),
+      run([]),
+    ]);
+    expect(snapBefore.code).toBe(0);
+    expect(managedBefore.code).toBe(0);
+    expect(defaultBefore.code).toBe(0);
+    const snapJson = JSON.parse(snapBefore.stdout);
+    expect(snapJson).toEqual({
+      ...JSON.parse(managedBefore.stdout),
+      requests: JSON.parse(defaultBefore.stdout),
+    });
+    expect(snapJson.requests).toHaveLength(1);
+    const id = snapJson.requests[0].thermalId as string;
+    expect(id).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      q.db
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_thermal_declines'")
+        .get(),
+    ).toBeNull();
+
+    const invalid = await run(["decline-thermal", "not-a-valid-id"]);
+    expect(invalid.code).not.toBe(0);
+    expect(invalid.stderr).toContain("Invalid thermal inspection");
+
+    const unknown = await run(["decline-thermal", "0".repeat(64)]);
+    expect(unknown.code).not.toBe(0);
+    expect(unknown.stderr).toContain("Expired thermal inspection");
+
+    const declined = await run(["decline-thermal", id]);
+    expect(declined.code).toBe(0);
+    expect(declined.stdout).toBe("");
+
+    const duplicate = await run(["decline-thermal", id]);
+    expect(duplicate.code).not.toBe(0);
+    expect(duplicate.stderr).toContain("Expired thermal inspection");
+
+    const [snapAfter, managedAfter, defaultAfter] = await Promise.all([
+      run(["snapshot"]),
+      run(["managed"]),
+      run([]),
+    ]);
+    expect(snapAfter.code).toBe(0);
+    expect(managedAfter.code).toBe(0);
+    expect(defaultAfter.code).toBe(0);
+    const snapAfterJson = JSON.parse(snapAfter.stdout);
+    expect(snapAfterJson).toEqual({
+      ...JSON.parse(managedAfter.stdout),
+      requests: JSON.parse(defaultAfter.stdout),
+    });
+    expect(snapAfterJson.requests).toEqual([]);
+    q.db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

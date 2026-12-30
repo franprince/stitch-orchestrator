@@ -2,7 +2,7 @@ import os
 import subprocess
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import agent as a
 
 
@@ -1153,3 +1153,21 @@ assert not agent.production_step({})
                 get = Mock(return_value=bad_notes)
                 self.assertFalse(a.rejected(self.q, self.run, [job], get))
                 get.assert_called_once_with("/check-runs/50/annotations")
+
+    def test_queue_supports_snapshot_and_decline_parameters_with_validation(self):
+        valid_id = "a" * 64
+        with patch.dict(os.environ, {"STITCH_SSH": "worker-host"}), patch.object(a.subprocess, "check_output") as run:
+            run.return_value = b'{"requests": [], "projects": []}'
+            snap = a.queue(snapshot=True)
+            self.assertEqual(snap, {"requests": [], "projects": []})
+            self.assertTrue(run.call_args.args[0][-1].endswith("pc-queue.ts snapshot"))
+
+            run.reset_mock()
+            run.return_value = b""
+            self.assertIsNone(a.queue(decline=valid_id))
+            self.assertTrue(run.call_args.args[0][-1].endswith("pc-queue.ts decline-thermal " + valid_id))
+
+            run.reset_mock()
+            with self.assertRaisesRegex(ValueError, "Invalid thermal inspection"):
+                a.queue(decline="not-a-valid-hex-id")
+            run.assert_not_called()
