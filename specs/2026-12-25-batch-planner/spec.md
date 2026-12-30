@@ -28,7 +28,7 @@ Include task selection and execution, scope checks, PR review, second opinions, 
 4. **In-run pull reuse and conflict freshness**: A per-run `PullCache` keyed by `(repo, pr, sha)` is shared across `nextPlan`, `inspectIndividualCandidate`, `fillPlan`, and `repairPlan`, limiting `GET pulls/{num}` to at most one fetch per unique `(repo, pr, sha)` when `mergeable` is already resolved. When `mergeable === null`, the planner performs at most one targeted re-read of `pulls/{num}` (updating `item.conflict` and the cache) so freshly computed conflicts are not grouped. `priorReady` is memoized per `parent.id`, `branches/develop` is overlapped with `openPRs`, and independent `sourceCI` and `changesRequested` checks run concurrently.
 5. **Deterministic failure handling and skip re-evaluation**: Inspection errors propagate in deterministic input index order. Before propagating a speculative error or invoking `consume`, `drainLoop` re-evaluates `shouldSkip` so an inspection failure on a candidate that became skipped (such as an isolated request after a groupable `first` candidate is selected) does not abort an otherwise valid batch, while non-skipped failures still propagate. Drain synchronization re-checks `settled[commit]` before exiting or waiting to prevent microtask deadlocks when index `0` settles after later indices.
 6. Preserve the existing candidate inspection guarantees and deployment boundaries through the registry migration. Verify candidate validation and bounded concurrency independently of the new cross-project scenarios. Keep local checks distinct from production rollout.
-7. Preserve project ownership through restarts, CI, operator holds, pauses and unconfirmed dispatches. Preserve every held PR claim, including across head changes. A safety hold can prevent another write without implying that work is running.
+7. Preserve each claim at its original scope through restarts. Active CI, project pauses and unconfirmed dispatches retain their protections. An operator hold on a source PR follows that PR across head changes and leaves unrelated work eligible. See [criterion 18](#holds-and-individual-selections) for revision-specific decisions. A safety hold can prevent a write without implying that work is running.
 8. Let independent work proceed when an interrupted Astra resolution is parked by the machine or a split timeout has already retried its approved siblings. Allow one verified branch repair request for the rejected source without approving the old head or retrying the session.
 9. Recheck Loop admission for a new revision queued after a manual parent. If an isolated interrupted Astra replacement or an approved original awaiting a base refresh only lacks admission, consider unrelated candidates during that turn. Preserve manual priority, exact head and base checks, integration guards, scope, CI and slot limits.
 10. When a queued replacement yields for Loop, check older admitted single-source original-PR recoveries before ordinary work. Keep each eligible replacement isolated and verify the exact branch, head, base and parent again. Unconfirmed dispatches and pending CI remain guarded.
@@ -86,7 +86,7 @@ Three projects held four unchanged sources after their selections failed to publ
 
 ## Automatic progress after review
 
-- Manual decisions keep the PR reserved across restarts and head changes. Independent work must proceed. Preserve active CI, open integrations, unconfirmed writes and pauses.
+- An explicit operator hold reserves the source PR across restarts and head changes. Let independent work proceed under [criterion 18](#holds-and-individual-selections). Preserve active CI, open integrations, unconfirmed writes and pauses.
 - Return obsolete unpublished holds to selection. Handle reviewed backend changes through the verified Loop handoff, keeping protected paths and inspection above 1250 production backend lines. A frontend API client alone is not a backend route.
 - After a failed selected original, verify the same PR and branch. Only a new head returns to ordinary admission. Never reuse the failed candidate, approval or CI.
 - Recognize the fixed private/public script matrix during workflow inspection. Require successful jobs and reject unknown dynamic expressions.
@@ -94,5 +94,23 @@ Three projects held four unchanged sources after their selections failed to publ
 ## Oldest actionable PR in each project
 
 17. Preserve GitHub creation time across commits. Within each imported project, visit ordinary open PRs oldest first, with PR number as a deterministic fallback. Keep explicit requests, live work, expiring evidence and fair project rotation. Do not repeatedly spend every inspection on the same passive waits. Keep the oldest compatible source in a new selection. A returning PR cannot restart its successor’s collection window.
-18. A manual or passive blocker releases the individual selection for another candidate without granting any write. Remember a protected decision for that revision across restarts. A new head needs new evidence. Never unreserve a live group, an unconfirmed write, active CI or an operator hold.
-19. Show age and the reason for waiting in the dashboard. At ten open Stitch sources per project by default, defer automatic creation of new tasks until the backlog decreases. Make the limit configurable, with zero disabling it. Continue manual orders, review, repair and reconciliation.
+
+### Holds and individual selections
+
+18. For a manual decision or passive wait, release only the affected individual selection so another eligible PR can take the turn. This grants no write. Preserve live groups, active CI, dispatched reviews, unconfirmed writes, project pauses and any independent reservations. Apply the following rules across restarts.
+
+| Blocker                             | Scope                                                      | When the source can return                                                     |
+| ----------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Explicit operator hold              | The source PR by repository and number, across all heads.  | After the operator releases the hold, recheck current evidence.                |
+| Review requires manual intervention | The reviewed head of that PR. Discard its admission.       | A new head may enter fresh review. The same head needs an explicit resolution. |
+| Temporary wait                      | The current attempt, pending evidence or a retry deadline. | Recheck the same head when evidence arrives or the deadline expires.           |
+
+If both an operator hold and a review decision apply, a new commit leaves the operator hold in force. No approval or CI result transfers to the new commit.
+
+### Automatic task starts
+
+19. Show PR age and the reason for waiting in the dashboard. Before starting a new automatic task, use fresh GitHub and Stitch inventories to count open, unintegrated PRs linked to Stitch tasks and targeting `develop` in that project. Include drafts. Count a PR linked to several tasks once.
+
+Set `LOOP_OPEN_PR_LIMIT` to a nonnegative integer for all projects. Missing or invalid values default to 10. At or above a positive threshold, defer new automatic starts in that project until the count drops below it. Manual orders, review, repair and reconciliation continue under their own rules. Zero disables only this threshold. Preserve Loop task capacity, project ownership, pauses and budgets.
+
+With a batch size of four and the default threshold, nine open sources allow an otherwise eligible automatic start. Ten defer it. Closing one restores eligibility. With the threshold disabled and no free Loop slot, the task still waits. [Loop criterion 33](../2026-12-22-loops-to-great/spec.md#batch-progress-with-a-waiting-loop-review) scopes the older one-batch limit to legacy writers.
