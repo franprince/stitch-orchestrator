@@ -69,3 +69,7 @@ A short cool interval can resume the monitored dispatcher and a running guest. S
 ## Early end to a thermal inspection
 
 For every managed Loop PR and group, keep ten minutes as a maximum. When the PC verifies the exact failed first attempt and rules out a thermal timeout, resume normal failure handling on the next cycle. Unavailable or incomplete evidence keeps the bounded wait. Never count a negative decision as a passed check, authorize a rerun from it or reuse it for another job, commit pair or project.
+
+## CI runtime follow-up
+
+Reduce time per check without weakening the release or PC verification gates. New PC images should provide the media tools used by managed CI before a job starts.
