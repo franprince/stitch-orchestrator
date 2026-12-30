@@ -7,6 +7,16 @@ import agent as a
 
 
 class Fallback(unittest.TestCase):
+    def test_managed_setup_requires_exactly_one_mode(self):
+        repo = "example/sample"
+        q = dict(repo=repo, branch=a.SETUP, setup=True, workflow=a.WORKFLOW,
+                 head="a" * 40, base="b" * 40, jobs=a.VERIFY)
+        with patch.object(a, "MANAGED", {repo}):
+            self.assertEqual(a.target_base(q), "develop")
+            for key in ("loop", "dependabot"):
+                for value in (False, True):
+                    self.assertIsNone(a.target_base({**q, key: value}))
+
     def setUp(self):
         repo = {"full_name": "franprince/asaichi-coffee", "private": True}
         self.q = dict(repo=repo["full_name"], pr=9, head="abc", base="def",

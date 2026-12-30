@@ -58,7 +58,7 @@ def target_base(q):
                 or not all(re.fullmatch("[0-9a-f]{40}", q[k]) for k in ("head", "base"))
                 or ".." in q["branch"]):
             return None
-        if q.get("setup") is True and q["branch"] == SETUP and "dependabot" not in q:
+        if q.get("setup") is True and q["branch"] == SETUP:
             return "develop"
         if q.get("dependabot") is True and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"]):
             return "develop"
