@@ -77,3 +77,25 @@ Use the same execution snapshot for project totals, available capacity and curre
 For 30–31, group the existing live snapshot in src/ui/activity.js, project it into expandable rows in panel.js and put scoped PR counts, global limits and release timing alongside the board. Replace the sticky tabs in page.ts and the associated styles in panel.css and processing.css. Keep the map and metrics as secondary controls and route direct searches into the correct view.
 
 For 32, exercise the activity projection and navigation in the Bun dashboard harness and check actual polling, disconnected readings, resizing, disclosure and focus in the local Chromium preview. Update help, README and the index, then run the repository gates.
+
+## Batch results and stable live updates
+
+For 33, combine the tabs from prototype A with the compact successful rows from B. Use the planner projection above separately paginated results. Partition the latest attempts before pagination and reuse the existing query for filters and bulk selection. Preserve the old worker response and URL paths. Verify transitions, scopes and error recovery with Bun and the local preview.
+
+For 34, reserve space for project summaries, timing and capacity. Keep variable-length operation lists inside bounded disclosures and the existing worker log. Simulate short, long, simultaneous and missing readings in Chromium and measure row and map positions. Update in-app help, operator instructions and verification notes.
+
+## Full PR history
+
+For 35–36, extend computeCharts in src/dashboard-query.ts with a bounded full-history series per project and for all projects. Reuse the classified snapshot and existing category predicates. Keep the recent series for older clients. In page.ts and ui/panel.js, restore the visible cards, label the period and scale each curve to fit. Verify dates, counts, filters, compatibility and responsive layouts. Update the guide and help.
+
+## Project cards and integrated PRs
+
+For 37, use the existing activity feed and inventory in panel.js and activity.js. Replace the board and sidebar layout in page.ts, panel.css and processing.css with a responsive card grid and compact controls. For 38, store GitHub merges separately during metrics sync, backfill existing installations in bounded pages and serve a private, paginated query. Render the project, PR, author, branch and merge time. For 39, move the old processing map to a technical route linked from help. Test the dashboard harness, mixed merges, old links, live refresh and responsive layouts. Update help and README, then run the local gates.
+
+For 40, separate the project buttons from their controlled regions in panel.js. Place those regions below the card container in normal document flow. Keep the active project by repository name when rendering updated data. Test the first, middle and last positions, switching, closing, keyboard focus, refresh and the phone strip.
+
+For 41, use the planner's PR inventory for the dashboard quota, current map, global settings and live meter. Keep other activity on the cards and support the previous worker's combined task and review rows. Check initial, refreshed and disconnected readings and update the operator guide and help.
+
+## Collapsible live activity and stable polling
+
+For 42, add `#live-toggle` (`Ocultar detalle` / `Mostrar detalle`), `#live-summary`, and `#live-body` in `src/page.ts` (removing `role="status"` from `#live-status`), and wire `localStorage` persistence (`stitch-live-collapsed`) with a `<= 690px` collapsed default in `src/ui/activity.js`. Replace unconditional `replaceChildren()` calls during 5-second polls with `reconcileKeyed()` and `updateActivityLine()`, route worker state transitions through `#notice-status`, enrich `#live-brief` with waiting counts and turn usage, and add the sticky `#live-log-paused` banner with `#live-log-resume` (**Ir al inicio**) in **Registro del worker**. Style collapsed state, sticky pause banner, and mobile `>= 44px` touch targets in `src/ui/panel.css` and `src/ui/processing.css`. Cover all behaviors in `src/dashboard-assets.test.ts` and update `README.md`, dashboard help in `src/page.ts`, and Chōwa records.

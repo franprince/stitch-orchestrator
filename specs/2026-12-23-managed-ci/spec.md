@@ -44,7 +44,7 @@ A confirmed worker update of the first individual PR keeps its place for up to 1
 
 ## Recover stalled tasks
 
-A verified open, private PR may require new evidence before it can be reviewed. Detect a confirmed excess over the line limit, an unaddressed request for regression coverage and a confirmed wait on a failed task. Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
+A verified open, private PR may require new evidence before it can be reviewed. Detect an unaddressed request for regression coverage or a confirmed wait on a failed task. Never request a reduction to fit the [multi-PR budget](../2026-12-25-batch-planner/spec.md#individual-review-and-grouped-line-limits). Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
 
 ## Inline lint evidence after a reminder
 
@@ -79,3 +79,15 @@ A current approval for the same PR, head and base may use the five minutes alrea
 ## Independent PR review and evidence renewal
 
 A confirmed Stitch task may yield spare capacity for read-only review of a different, independently verified Loop PR. Exclude shared work, expired observations, unconfirmed sends and competing writes. Preserve every CI gate and the project writer.
+
+## Integration gate
+
+Use the same [IntegrationGate](../../src/integration-ci.ts) for equivalent integrations. Accept the batch, pull request, scoped API, repair state, owner and checkpoint. Return a pause, a PC request, a block with a reason, or the CI result. Only fresh successful required jobs qualify. Recheck inputs, branch protections and authorizations before merging.
+
+Resolve the authorized integration path and required checks before interpreting GitHub results. Apply the same rules to a new import and an existing project.
+
+1. Enforce branch protection and every configured workflow and job on every path. A missing run or a missing, skipped, failing or unverifiable required job blocks the merge. An empty Actions catalog cannot override a requirement.
+2. For a project using worker batch integration, apply the configured gate to individual sources and combined candidates alike. For a repository without a profile or override, require `ci.yml` and its `Verify` job. Never switch to a direct Loop merge because the gate could not pass.
+3. Only an independently authorized direct Loop merge outside batch integration can use [verified absence of CI](../2026-12-22-loops-to-great/spec.md#acceptance) under criteria 4 and 15. The worker default does not apply to this path. If the path, requirements or evidence are unknown, wait.
+
+The reviewed workflow determines managed PC eligibility. A pinned fallback, direct execution, release verification or preparation privilege requires its own authorization.

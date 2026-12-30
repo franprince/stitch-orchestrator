@@ -44,6 +44,8 @@ write_files:
         runuser -u runner -- docker version >/dev/null
         runuser -u runner -- docker compose version >/dev/null
         runuser -u runner -- docker buildx version >/dev/null
+        runuser -u runner -- ffmpeg -version >/dev/null
+        runuser -u runner -- ffprobe -version >/dev/null
         runuser -u runner -- bin/Runner.Listener --version
         curl --max-time 20 -fsS https://api.github.com/zen >/dev/null
         echo STITCH_SMOKE_OK >/dev/ttyS0
@@ -60,7 +62,7 @@ write_files:
       export DEBIAN_FRONTEND=noninteractive
       sed -i -e 's|http://archive.ubuntu.com|https://archive.ubuntu.com|g' -e 's|http://security.ubuntu.com|https://security.ubuntu.com|g' /etc/apt/sources.list.d/ubuntu.sources
       apt-get -o Acquire::Retries=3 update
-      apt-get -o Acquire::Retries=3 install -y --no-install-recommends docker.io docker-buildx docker-compose-v2 shellcheck git jq curl unzip python3-pip python3-venv python-is-python3 libicu74 libssl3t64 libkrb5-3 zlib1g nftables sudo
+      apt-get -o Acquire::Retries=3 install -y --no-install-recommends docker.io docker-buildx docker-compose-v2 ffmpeg shellcheck git jq curl unzip python3-pip python3-venv python-is-python3 libicu74 libssl3t64 libkrb5-3 zlib1g nftables sudo
       useradd -m -s /bin/bash -G docker runner
       echo 'runner ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/ci
       chmod 440 /etc/sudoers.d/ci

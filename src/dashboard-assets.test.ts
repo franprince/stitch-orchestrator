@@ -946,6 +946,9 @@ test("one live row per project retains concurrent work, scoped waits and events 
   expect(row("one")).toContain("Espera a Codex");
   expect(row("one")).toContain("En pausa");
   expect(row("two")).toContain("task 5");
+  expect(String(rows.get("two")?.primary)).toContain("task 0");
+  expect(String(rows.get("two")?.more)).toContain("task 0");
+  expect(String(rows.get("two")?.more)).toContain("task 5");
   expect(row("two")).toContain("Espera del PR #33");
   expect(row("two")).toContain("Falta un cambio");
   expect(row("two")).toContain("Sin reservar proyecto");
@@ -955,6 +958,14 @@ test("one live row per project retains concurrent work, scoped waits and events 
   expect(row("new-import")).toContain("1 PR elegible");
   expect(row("paused")).toContain("En pausa");
   expect(String(get("live-log"))).toContain("Actualizar PRs");
+  response = Response.json({
+    ...snapshot,
+    running: [{ at: now, description: "Actualizar proyectos" }],
+  });
+  await poll();
+  expect(get("worker-operations").textContent).toBe("1");
+  expect(get("worker-operations").children).toHaveLength(0);
+  expect(String(get("live-log"))).toContain("Actualizar proyectos");
   const before = row("two");
   response = new Response("", { status: 503 });
   await poll();
@@ -979,6 +990,33 @@ test("one live row per project retains concurrent work, scoped waits and events 
   expect(row("two")).not.toContain("task 5");
   expect(row("bookmark-save")).not.toContain("#178");
   expect(get("live-status").textContent).not.toContain("Sin conexión");
+  const tasks = [
+    { repo: "two", stage: "2 tareas de Stitch", tasks: 2, pr: 42 },
+    { repo: "new-import", stage: "Tarea de Stitch", tasks: 1 },
+  ];
+  const loops = [
+    snapshot.loops[0],
+    snapshot.loops[1],
+    { ...snapshot.loops[2], repo: "new-import" },
+  ];
+  for (const usage of [
+    { active: [], background: tasks, reserved: [] },
+    { active: tasks, reserved: [] },
+  ]) {
+    response = Response.json({ ...snapshot, usage, loops });
+    await poll();
+    expect(capacity).toEqual({ used: 0, limit: 4, reserved: 0 });
+    expect(row("two")).toContain("task 1");
+    expect(row("new-import")).toContain("task 2");
+  }
+  response = Response.json({
+    ...snapshot,
+    usage: { active: [{ repo: "one", stage: "CI", pr: 463 }], background: tasks, reserved: [] },
+    loops,
+  });
+  await poll();
+  expect(capacity).toEqual({ used: 1, limit: 4, reserved: 0 });
+  expect(row("one")).toContain("PR #463");
   response = Response.json({
     ...snapshot,
     usage: {
@@ -991,9 +1029,662 @@ test("one live row per project retains concurrent work, scoped waits and events 
     held: [],
   });
   await poll();
-  expect(capacity).toEqual({ used: 2, limit: 4, reserved: 0 });
+  expect(capacity).toEqual({ used: 1, limit: 4, reserved: 0 });
   expect(row("two")).toContain("task 0");
   expect(row("two")).toContain("Revisión de Codex");
   expect(row("two")).toContain("PR #88");
   expect(get("live-brief").textContent).toContain("2 operaciones en curso");
+  expect(get("live-brief").textContent).toContain("1/4 turnos");
+  expect(get("live-summary").textContent).toContain("2 en curso");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
+});
+
+test("live activity uses keyed in-place updates, announces only state transitions, and shows a paused banner in scrolled logs", async () => {
+  const { panel, cookie } = createTestPanel();
+  const pageRes = await panel.handle(
+    new Request("http://127.0.0.1/dashboard", { headers: { cookie } }),
+  );
+  const html = await pageRes.text();
+  expect(html).toContain('<span id="live-status">Conectando…</span>');
+  expect(html).not.toContain('id="live-status" role="status"');
+  expect(html).toContain('id="live-toggle"');
+  expect(html).toContain('aria-controls="live-body"');
+  expect(html).toContain('id="live-summary"');
+  expect(html).toContain('id="live-body"');
+  expect(html.indexOf('<h1 id="title">')).toBeGreaterThan(-1);
+  expect(html.indexOf('<h2 id="overview-title"')).toBeGreaterThan(html.indexOf('<h1 id="title">'));
+  expect(Buffer.byteLength(html, "utf8")).toBeLessThan(60 * 1024);
+  const helpDialog = html.match(/<dialog id="help"[\s\S]*?<\/dialog>/)?.[0];
+  expect(helpDialog).toBeDefined();
+  expect(helpDialog).not.toMatch(/\n[ \t]+/);
+
+  const pageSource = readFileSync(join(import.meta.dir, "page.ts"), "utf8");
+  expect(pageSource).not.toContain("compactHtml");
+  expect(pageSource).toMatch(/<\/main>\n\$\{help\}\n<dialog id="detail"/);
+
+  const panelCss = readFileSync(join(import.meta.dir, "ui", "panel.css"), "utf8");
+  const processingCss = readFileSync(join(import.meta.dir, "ui", "processing.css"), "utf8");
+  expect(panelCss).toContain(
+    ".board-head .text-link,\n  .board-head [data-log] {\n    min-height: 44px;",
+  );
+  expect(processingCss).toContain(
+    "#live-compact a,\n  #live-compact button,\n  #live-log-resume {\n    min-height: 44px;",
+  );
+
+  const script = uiText("activity.js");
+  const now = Date.UTC(2026, 3, 18, 12, 0, 0);
+
+  let selectedNode: FakeNode | null = null;
+  const containsNode = (root: FakeNode, target: FakeNode | null): boolean => {
+    if (!target) return false;
+    if (root === target) return true;
+    return root.children.some((child) => containsNode(child, target));
+  };
+
+  class FakeNode {
+    nodeType = 1;
+    tagName: string;
+    className: string;
+    id = "";
+    type = "";
+    hidden = false;
+    open = false;
+    isConnected = true;
+    dataset: Record<string, string> = {};
+    children: FakeNode[] = [];
+    childNodes: (FakeNode | { nodeType: number; text: string; remove: () => void })[] = [];
+    parentNode: FakeNode | null = null;
+    onclick: (() => void) | null = null;
+    private _text = "";
+    private listeners = new Map<string, (() => void)[]>();
+    scrollTop = 0;
+
+    constructor(tag: string, className = "", ...content: unknown[]) {
+      this.tagName = tag;
+      this.className = className;
+      this.append(...content);
+    }
+
+    get textContent(): string {
+      if (this.children.length === 0) return this._text;
+      return this.childNodes.map((c) => (c instanceof FakeNode ? c.textContent : c.text)).join("");
+    }
+    set textContent(v: string) {
+      this._text = String(v);
+      this.children = [];
+      this.childNodes = [];
+    }
+
+    setAttribute() {}
+
+    append(...items: unknown[]) {
+      for (const item of items) {
+        if (item instanceof FakeNode) {
+          item.remove();
+          item.parentNode = this;
+          item.isConnected = true;
+          this.children.push(item);
+          this.childNodes.push(item);
+        } else if (item != null) {
+          const textNode = {
+            nodeType: 3,
+            text: String(item),
+            remove: () => {
+              this.childNodes = this.childNodes.filter((n) => n !== textNode);
+            },
+          };
+          this.childNodes.push(textNode);
+          if (this.children.length === 0) this._text += String(item);
+        }
+      }
+    }
+
+    insertBefore(node: FakeNode, ref: FakeNode | null) {
+      node.remove();
+      node.parentNode = this;
+      if (!ref) {
+        this.children.push(node);
+        this.childNodes.push(node);
+      } else {
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        const nIdx = this.childNodes.indexOf(ref);
+        if (nIdx >= 0) this.childNodes.splice(nIdx, 0, node);
+        else this.childNodes.push(node);
+      }
+      return node;
+    }
+
+    remove() {
+      if (!this.parentNode) return;
+      if (containsNode(this, selectedNode)) selectedNode = null;
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+
+    replaceChildren(...items: unknown[]) {
+      for (const c of [...this.children]) {
+        c.parentNode = null;
+        c.isConnected = false;
+      }
+      this.children = [];
+      this.childNodes = [];
+      this._text = "";
+      this.append(...items);
+    }
+
+    querySelector(selector: string): FakeNode | null {
+      for (const c of this.children) {
+        if (selector === "strong" && c.tagName === "strong") return c;
+        if (selector.startsWith(".") && c.className.split(" ").includes(selector.slice(1)))
+          return c;
+        const nested = c.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    }
+
+    addEventListener(event: string, fn: () => void) {
+      const list = this.listeners.get(event) ?? [];
+      list.push(fn);
+      this.listeners.set(event, list);
+    }
+
+    removeEventListener(event: string, fn: () => void) {
+      const list = this.listeners.get(event);
+      if (!list) return;
+      this.listeners.set(
+        event,
+        list.filter((item) => item !== fn),
+      );
+    }
+
+    listenerCount(event: string) {
+      return (this.listeners.get(event) ?? []).length;
+    }
+
+    dispatch(event: string) {
+      for (const fn of [...(this.listeners.get(event) ?? [])]) fn();
+    }
+
+    closest(selector: string): FakeNode | null {
+      if (selector === ".dialog-body") return dialogBody;
+      return null;
+    }
+  }
+
+  const dialogBody = new FakeNode("div", "dialog-body");
+  const nodes = new Map<string, FakeNode>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) {
+      const n = new FakeNode("div");
+      n.id = id;
+      nodes.set(id, n);
+    }
+    return nodes.get(id)!;
+  };
+  const registerTree = (node: FakeNode) => {
+    if (node.id) nodes.set(node.id, node);
+    for (const c of node.children) registerTree(c);
+  };
+
+  const primary = new FakeNode("span", "live-primary", "Consultando actividad…");
+  const more = new FakeNode("div", "live-more");
+  const rows = new Map([["alpha", { primary, more }]]);
+  const logTrigger = new FakeNode("button", "text-link");
+
+  let snapshot = {
+    now,
+    worker: { state: "active", updated: new Date(now - 5_000).toISOString() },
+    limit: 4,
+    usage: { active: [{ repo: "alpha", stage: "Verificando CI", pr: 12 }], reserved: [] },
+    running: [],
+    batches: [
+      {
+        repo: "alpha",
+        prs: [12],
+        state: "checking",
+        started: new Date(now - 60_000).toISOString(),
+      },
+    ],
+    loops: [] as { repo: string; state: string; title: string; updated: string }[],
+    pc: [],
+    releases: [],
+    reservations: [],
+    held: [],
+    checks: [],
+    dependencies: [],
+    events: [{ at: now - 10_000, description: "Sync · Primer evento" }],
+  };
+  let response = Response.json(snapshot);
+
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    "showDetail",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { querySelectorAll: (sel: string) => (sel === "[data-log]" ? [logTrigger] : []) },
+    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    { rows },
+    (tag: string, cls = "", ...c: unknown[]) => new FakeNode(tag, cls, ...c),
+    (cls = "", ...c: unknown[]) => new FakeNode("div", cls, ...c),
+    (cls = "", ...c: unknown[]) => new FakeNode("span", cls, ...c),
+    (name: string) => new FakeNode("svg", "icon", name),
+    {},
+    () => true,
+    () => {},
+    async () => response,
+    () => "Sonnet",
+    (_title: string, ...items: FakeNode[]) => {
+      get("detail").open = true;
+      dialogBody.replaceChildren(...items);
+      for (const item of items) registerTree(item);
+    },
+  );
+
+  // 1. Initial active poll stays silent on #notice-status and creates keyed node
+  await poll();
+  expect(get("notice-status").textContent).toBe("");
+  const firstLineNode = primary.children[0];
+  expect(firstLineNode).toBeDefined();
+  expect(firstLineNode.querySelector(".live-time")?.textContent).toBe("Hace 1 min");
+
+  // 2. Subsequent 5-second active polls reuse the exact same DOM node and keep #notice-status silent
+  snapshot = {
+    ...snapshot,
+    now: now + 65_000,
+    worker: { state: "active", updated: new Date(now + 60_000).toISOString() },
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(primary.children[0]).toBe(firstLineNode);
+  expect(firstLineNode.querySelector(".live-time")?.textContent).toBe("Hace 2 min");
+  expect(get("notice-status").textContent).toBe("");
+
+  // 2b. When an earlier activity disappears, stale nodes are removed before reconciling so
+  // the retained row is not moved and its active text selection survives intact
+  snapshot = {
+    ...snapshot,
+    now: now + 70_000,
+    loops: [
+      {
+        repo: "alpha",
+        state: "ACTIVE",
+        title: "Revisar selección activa",
+        updated: new Date(now + 40_000).toISOString(),
+      },
+    ],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(more.children.length).toBe(2);
+  const retainedRow = more.children[1];
+  const selectedDescription = retainedRow.querySelector(".live-description");
+  expect(selectedDescription?.textContent).toBe("Revisar selección activa");
+  selectedNode = selectedDescription;
+
+  snapshot = {
+    ...snapshot,
+    now: now + 105_000,
+    worker: { state: "active", updated: new Date(now + 100_000).toISOString() },
+    usage: { active: [], reserved: [] },
+    batches: [],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(more.children.length).toBe(1);
+  expect(more.children[0]).toBe(retainedRow);
+  expect(selectedNode).toBe(selectedDescription);
+  expect(retainedRow.querySelector(".live-time")?.textContent).toBe("Hace 1 min");
+  selectedNode = null;
+
+  // 3. Worker state transitions announce politely once via #notice-status
+  response = new Response("", { status: 503 });
+  await poll();
+  expect(get("notice-status").textContent).toBe("Actividad en vivo: sin conexión con el worker.");
+
+  get("notice-status").textContent = "";
+  response = new Response("", { status: 503 });
+  await poll();
+  expect(get("notice-status").textContent).toBe("");
+
+  response = Response.json({
+    ...snapshot,
+    worker: { state: "paused", updated: snapshot.worker.updated },
+  });
+  await poll();
+  expect(get("notice-status").textContent).toBe("Actividad en vivo: pausa global.");
+
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("notice-status").textContent).toBe("Actividad en vivo: worker activo.");
+
+  // 4. Scrolled #live-log displays Pausado banner with buffered event count and resumes via Ir al inicio
+  logTrigger.onclick?.();
+  expect(get("live-log-paused").hidden).toBeTrue();
+  expect(get("live-log").textContent).toContain("Primer evento");
+
+  dialogBody.scrollTop = 120;
+  dialogBody.dispatch("scroll");
+  expect(get("live-log-paused").hidden).toBeFalse();
+  expect(get("live-log-paused-text").textContent).toBe("Pausado");
+
+  snapshot = {
+    ...snapshot,
+    now: now + 70_000,
+    events: [
+      { at: now + 69_000, description: "Fin · Segundo evento" },
+      { at: now + 68_000, description: "Error · Tercer evento" },
+      ...snapshot.events,
+    ],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("live-log-paused").hidden).toBeFalse();
+  expect(get("live-log-paused-text").textContent).toBe("Pausado · 2 eventos nuevos");
+  expect(get("live-log").textContent).not.toContain("Segundo evento");
+
+  get("live-log-resume").onclick?.();
+  expect(dialogBody.scrollTop).toBe(0);
+  expect(get("live-log-paused").hidden).toBeTrue();
+  expect(get("live-log").textContent).toContain("Segundo evento");
+  expect(get("live-log").textContent).toContain("Tercer evento");
+
+  // 5. Reopening the log multiple times keeps only a single scroll listener and cleans up on close
+  const firstLog = get("live-log");
+  logTrigger.onclick?.();
+  const secondLog = get("live-log");
+  logTrigger.onclick?.();
+  const thirdLog = get("live-log");
+  expect(firstLog.isConnected).toBeFalse();
+  expect(secondLog.isConnected).toBeFalse();
+  expect(thirdLog.isConnected).toBeTrue();
+  expect(dialogBody.listenerCount("scroll")).toBe(1);
+
+  dialogBody.scrollTop = 80;
+  dialogBody.dispatch("scroll");
+  expect(get("live-log-paused").hidden).toBeFalse();
+
+  get("detail").open = false;
+  get("detail").dispatch("close");
+  expect(dialogBody.listenerCount("scroll")).toBe(0);
+
+  logTrigger.onclick?.();
+  expect(dialogBody.listenerCount("scroll")).toBe(1);
+});
+
+test("live activity bar collapses and expands while preserving the chosen state across periodic polls", async () => {
+  const script = uiText("activity.js");
+  const now = Date.UTC(2026, 3, 18, 12, 0, 0);
+
+  class ToggleNode {
+    nodeType = 1;
+    tagName: string;
+    className: string;
+    id = "";
+    hidden = false;
+    open = false;
+    isConnected = true;
+    dataset: Record<string, string> = {};
+    attributes = new Map<string, string>();
+    children: ToggleNode[] = [];
+    childNodes: (ToggleNode | { nodeType: number; text: string; remove: () => void })[] = [];
+    parentNode: ToggleNode | null = null;
+    onclick: (() => void) | null = null;
+    private _text = "";
+
+    constructor(tag: string, className = "", ...content: unknown[]) {
+      this.tagName = tag;
+      this.className = className;
+      this.append(...content);
+    }
+
+    get textContent(): string {
+      if (this.children.length === 0) return this._text;
+      return this.childNodes
+        .map((c) => (c instanceof ToggleNode ? c.textContent : c.text))
+        .join("");
+    }
+    set textContent(v: string) {
+      this._text = String(v);
+      this.children = [];
+      this.childNodes = [];
+    }
+
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    }
+
+    getAttribute(name: string) {
+      return this.attributes.get(name) ?? null;
+    }
+
+    append(...items: unknown[]) {
+      for (const item of items) {
+        if (item instanceof ToggleNode) {
+          item.remove();
+          item.parentNode = this;
+          this.children.push(item);
+          this.childNodes.push(item);
+        } else if (item != null) {
+          const textNode = {
+            nodeType: 3,
+            text: String(item),
+            remove: () => {
+              this.childNodes = this.childNodes.filter((n) => n !== textNode);
+            },
+          };
+          this.childNodes.push(textNode);
+          if (this.children.length === 0) this._text += String(item);
+        }
+      }
+    }
+
+    insertBefore(node: ToggleNode, ref: ToggleNode | null) {
+      node.remove();
+      node.parentNode = this;
+      if (!ref) {
+        this.children.push(node);
+        this.childNodes.push(node);
+      } else {
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        const nIdx = this.childNodes.indexOf(ref);
+        if (nIdx >= 0) this.childNodes.splice(nIdx, 0, node);
+        else this.childNodes.push(node);
+      }
+      return node;
+    }
+
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+
+    replaceChildren(...items: unknown[]) {
+      for (const c of [...this.children]) c.parentNode = null;
+      this.children = [];
+      this.childNodes = [];
+      this._text = "";
+      this.append(...items);
+    }
+
+    querySelector(selector: string): ToggleNode | null {
+      for (const c of this.children) {
+        if (selector === "strong" && c.tagName === "strong") return c;
+        if (selector.startsWith(".") && c.className.split(" ").includes(selector.slice(1)))
+          return c;
+        const nested = c.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    }
+
+    closest() {
+      return null;
+    }
+  }
+
+  const nodes = new Map<string, ToggleNode>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) {
+      const n = new ToggleNode("div");
+      n.id = id;
+      nodes.set(id, n);
+    }
+    return nodes.get(id)!;
+  };
+  const primary = new ToggleNode("span", "live-primary", "Consultando actividad…");
+  const more = new ToggleNode("div", "live-more");
+  const board: {
+    rows: Map<string, { primary: ToggleNode; more: ToggleNode }>;
+    refresh?: () => void;
+  } = {
+    rows: new Map([["alpha", { primary, more }]]),
+  };
+
+  let snapshot = {
+    now,
+    worker: { state: "active", updated: new Date(now - 10_000).toISOString() },
+    limit: 4,
+    usage: { active: [{ repo: "alpha", stage: "Verificando CI", pr: 12 }], reserved: [] },
+    running: [],
+    batches: [
+      {
+        repo: "alpha",
+        prs: [12],
+        state: "checking",
+        started: new Date(now - 60_000).toISOString(),
+      },
+    ],
+    loops: [],
+    pc: [],
+    releases: [],
+    reservations: [],
+    held: [] as { repo: string; pr: number; reason: string }[],
+    checks: [],
+    dependencies: [],
+    events: [],
+  };
+  let response = Response.json(snapshot);
+
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    "showDetail",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { querySelectorAll: () => [] },
+    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    board,
+    (tag: string, cls = "", ...c: unknown[]) => new ToggleNode(tag, cls, ...c),
+    (cls = "", ...c: unknown[]) => new ToggleNode("div", cls, ...c),
+    (cls = "", ...c: unknown[]) => new ToggleNode("span", cls, ...c),
+    (name: string) => new ToggleNode("svg", "icon", name),
+    {},
+    () => true,
+    () => {},
+    async () => response,
+    () => "Sonnet",
+    () => {},
+  );
+
+  // Initial state: expanded
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(get("live-toggle-label").textContent).toBe("Ocultar detalle");
+  const initialLineNode = primary.children[0];
+  expect(initialLineNode).toBeDefined();
+
+  // Transition 1: collapse via #live-toggle
+  expect(typeof get("live-toggle").onclick).toBe("function");
+  get("live-toggle").onclick?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-summary").hidden).toBeFalse();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+  expect(get("live-toggle-label").textContent).toBe("Mostrar detalle");
+  expect(get("live-summary").textContent).toContain("1 en curso");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
+
+  // Periodic poll while collapsed must preserve collapsed state and refresh summary + keyed rows
+  snapshot = {
+    ...snapshot,
+    now: now + 65_000,
+    worker: { state: "active", updated: new Date(now + 5_000).toISOString() },
+    held: [{ repo: "alpha", pr: 19, reason: "Espera Loop" }],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-summary").hidden).toBeFalse();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+  expect(get("live-summary").textContent).toContain("1 en curso");
+  expect(get("live-summary").textContent).toContain("1 en espera");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
+  expect(get("live-summary").textContent).toContain("Último ciclo hace 1 min");
+  expect(primary.children[0]).toBe(initialLineNode);
+
+  // Board refresh while collapsed must also preserve collapsed state
+  board.refresh?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+
+  // Transition 2: expand via #live-toggle
+  get("live-toggle").onclick?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(get("live-toggle-label").textContent).toBe("Ocultar detalle");
+
+  // Periodic poll while expanded must preserve expanded state and DOM node identity
+  snapshot = {
+    ...snapshot,
+    now: now + 125_000,
+    worker: { state: "active", updated: new Date(now + 120_000).toISOString() },
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(primary.children[0]).toBe(initialLineNode);
+  expect(initialLineNode.querySelector(".live-time")?.textContent).toBe("Hace 3 min");
 });

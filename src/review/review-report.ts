@@ -1,13 +1,21 @@
+import type { BatchReasonCode } from "../reasons";
 import type { Batch } from "../worker";
 import {
   classifyReview,
   defaults,
+  exceedsGroupSize,
   type ReviewInput,
   sizeReasons,
   thresholds,
 } from "./review-model";
 
 export const blockedReview = "Claude bloqueó el lote durante la revisión.";
+export const manualReasonCodes = new Set<BatchReasonCode>([
+  "inspection_required",
+  "backend_inspection_required",
+  "recovery_inputs_changed",
+]);
+export const operatorObservation = "En observación hasta que lo retomes desde el panel.";
 export const remoteReviewFailed = "No se pudo verificar la revisión remota. Revisar manualmente.";
 export const remoteReviewTimeout =
   "Sin veredicto remoto verificable después de una hora. Revisar manualmente.";
@@ -25,7 +33,14 @@ export function classifyPR(item: ReviewInput, selector = defaults) {
 
 function classification(lines: number, files: number, reasons: string[], selector = defaults) {
   const level = reasons.includes("backend") ? "backend" : reasons.length ? "complex" : "standard";
-  return { level, reasons, lines, files, thresholds: thresholds(selector) };
+  return {
+    level,
+    reasons,
+    lines,
+    files,
+    thresholds: thresholds(selector),
+    ...(exceedsGroupSize(files, lines) && { individual: true }),
+  };
 }
 
 // Reapply the current size limits without retaining the GitHub file list.

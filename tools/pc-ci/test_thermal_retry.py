@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import agent
 import test_enroll
@@ -153,9 +153,25 @@ class ThermalRetry(unittest.TestCase):
         payload = dict(total_count=1, jobs=[job])
         s.data["/actions/runs/76/attempts/2/jobs?per_page=100"] = payload
         s.data["/actions/runs/76/jobs?per_page=100"] = payload
+        self.q["groupOffer"] = "a" * 64
+        token = "b" * 64
         with patch.object(agent, "run_vm") as vm:
+            self.queue.side_effect = [[self.q], None]
+            self.assertFalse(agent.process(self.q))
+            vm.assert_not_called()
+            self.queue.side_effect = [[self.q], token, True]
             self.assertTrue(agent.process(self.q))
             vm.assert_called_once_with(s.repo, s.job["labels"][0])
+            self.assertEqual(self.queue.call_args_list[-2:], [
+                call(group=("claim-group", self.q["groupOffer"])),
+                call(group=("release-group", token)),
+            ])
+            vm.side_effect = RuntimeError("guest failed")
+            self.queue.side_effect = [[self.q], token, True]
+            with self.assertRaises(RuntimeError):
+                agent.process(self.q)
+            self.queue.assert_called_with(group=("release-group", token))
+            self.queue.side_effect = None
         s.run.update(status="completed", conclusion="success")
         job.update(status="completed", conclusion="success", runner_id=42,
                    steps=[dict(name="Run project checks", conclusion="success")])

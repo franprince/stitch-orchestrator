@@ -1,17 +1,26 @@
 import type { Database } from "bun:sqlite";
 import { type Board, type LoopTask, occupiesTurn, ownRepo, soleLoopTask } from "./loop-api";
-import { activeProjectBatch, runningRoutine } from "./project-evidence";
+import {
+  activeDependencySql,
+  activeProjectBatch,
+  dependencyCutoff,
+  runningBotReview,
+  runningRoutine,
+} from "./project-evidence";
 import { verifiedProjects } from "./project-registry";
 import { feedbackField, reviewMessages } from "./review/contract";
 import { fingerprint } from "./review/receipts";
+import { rolloutPhase } from "./rollout-guard";
 import { activeSql, hasTable } from "./schema";
 
 export type ProjectWork = {
   repo: string;
   stage: string;
   pr?: number;
+};
+type BackgroundWork = ProjectWork & {
+  flow: "task" | "release";
   tasks?: number;
-  reviewPR?: number;
   stale?: boolean;
 };
 type Entry = {
@@ -31,26 +40,27 @@ const entries = (db: Database) =>
     )
     .all();
 
-// Reconstruct ownership from the same receipts used at pickup. Never turn
-// a queued offer, a polling callback or an uncertain send into activity.
-export function projectUsage(db: Database, now = Date.now()) {
-  const active: ProjectWork[] = [],
-    reserved: string[] = [];
-  if (!hasTable(db, "project_registry")) return { active, reserved };
+export function taskRoutine(kind: string) {
+  return kind === "routine-selection" || kind === "review";
+}
+
+function claimedGroups(db: Database, now: number) {
+  return new Set(
+    db
+      .query<{ repo: string }, [number]>("SELECT repo FROM pc_group_claims WHERE expires>?")
+      .all(now)
+      .map((row) => row.repo),
+  );
+}
+
+function projectEvidence(db: Database, now: number, claims?: Set<string>) {
   const tables = new Set(
     db
       .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
       .all()
       .map((r) => r.name),
   );
-  const paused = new Set(
-    tables.has("pauses")
-      ? db
-          .query<{ scope: string }, []>("SELECT scope FROM pauses WHERE ended IS NULL")
-          .all()
-          .map((r) => r.scope)
-      : [],
-  );
+  claims ??= tables.has("pc_group_claims") ? claimedGroups(db, now) : new Set<string>();
   const batches = new Map(
     tables.has("batches")
       ? db
@@ -61,64 +71,119 @@ export function projectUsage(db: Database, now = Date.now()) {
           .map((b) => [b.repo, b])
       : [],
   );
+  const releases = new Map(
+    tables.has("releases")
+      ? db
+          .query<{ repo: string; state: string }, []>(
+            "SELECT repo,json_extract(data,'$.state') state FROM releases WHERE state IN ('creating','checking','merging','monitoring')",
+          )
+          .all()
+          .map((r) => [r.repo, r])
+      : [],
+  );
+  return { tables, batches, claims, releases };
+}
+
+// Only active and reserved PR work consumes global capacity. Other work
+// still owns the project and must be checked again at pickup.
+export function projectUsage(db: Database, now = Date.now(), claims?: Set<string>) {
+  const active: ProjectWork[] = [],
+    reserved: string[] = [],
+    background: BackgroundWork[] = [],
+    locked: string[] = [];
+  const usage = { active, reserved, background, locked };
+  if (!hasTable(db, "project_registry")) return usage;
+  const { tables, batches, releases, claims: held } = projectEvidence(db, now, claims);
+  const paused = new Set(
+    tables.has("pauses")
+      ? db
+          .query<{ scope: string }, []>("SELECT scope FROM pauses WHERE ended IS NULL")
+          .all()
+          .map((r) => r.scope)
+      : [],
+  );
+  const unbound = new Set(held);
   for (const entry of entries(db)) {
     const { repo, tasks, task_pr, observed } = entry;
+    unbound.delete(repo);
     if (paused.has("*") || paused.has(repo)) continue;
     const batch = batches.get(repo);
     const add = (stage: string, pr?: number | null) =>
       active.push({ repo, stage, pr: pr ?? undefined });
+    if (tasks > 0) {
+      background.push({
+        repo,
+        flow: "task",
+        stage: tasks === 1 ? "Tarea de Stitch" : tasks + " tareas de Stitch",
+        tasks,
+        pr: task_pr ?? undefined,
+        stale: observed < now - 180000,
+      });
+    }
+    // A task can link to a PR without preparing it. Look for independent
+    // evidence of review, integration or CI even when the task is active.
     if (batch) {
       if (batch.state === "awaiting" && !batch.session) reserved.push(repo);
       else add(batch.state === "checking" ? "CI" : "Integración", batch.pr);
       continue;
     }
     const job = runningRoutine(db, repo);
-    if (tasks > 0) {
-      const reviewPR =
-        (job?.state === "sent" && job.kind === "routine-review" && job.pr) || undefined;
-      active.push({
-        repo,
-        stage: tasks === 1 ? "Tarea de Stitch" : tasks + " tareas de Stitch",
-        tasks,
-        reviewPR,
-        pr: task_pr ?? undefined,
-        stale: observed < now - 180000,
-      });
-      continue;
-    }
+    const taskJob = job && taskRoutine(job.kind);
     if (job?.state === "sent") {
-      add(
-        job.kind === "routine-selection"
-          ? "Selección de tarea"
-          : job.kind.includes("dependency")
-            ? "Dependabot"
-            : job.kind === "routine-scope"
-              ? "Verificación de alcance"
-              : job.kind === "routine-opinion"
-                ? "Segunda opinión"
-                : "Revisión",
-        job.pr,
-      );
-      continue;
+      if (taskJob) {
+        background.push({
+          repo,
+          flow: "task",
+          stage: job.kind === "routine-selection" ? "Selección de tarea" : "Revisión de tarea",
+        });
+      } else {
+        if (job.kind.includes("dependency")) add("Dependabot", job.pr);
+        else if (job.kind === "routine-scope") add("Verificación de alcance", job.pr);
+        else if (job.kind === "routine-opinion") add("Segunda opinión", job.pr);
+        else add(tasks ? reviewMessages.feedbackTitle : "Revisión", job.pr);
+        continue;
+      }
     }
     const group = activeProjectBatch(db, repo);
     if (group) {
-      add("Integración conjunta", group.pr);
+      // A queued PC request protects the group, but only confirmed execution
+      // spends a PR turn. Match the exact integration rather than a sibling.
+      const queued =
+        group.pr &&
+        group.head &&
+        group.lastPCWait !== undefined &&
+        tables.has("loop_pc") &&
+        db
+          .query(
+            `SELECT 1 FROM loop_pc WHERE repo=? AND pr=? AND head=? AND base=? AND branch=?
+               AND updated>0 AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)`,
+          )
+          .get(repo, group.pr, group.head, group.base, "stitch/integration-" + group.id);
+      if (queued && !(entry.ci_pr === group.pr && entry.ci_at && entry.ci_at > now - 180000)) {
+        locked.push(repo);
+        if (held.has(repo) || (entry.lease > now && entry.flow !== "task")) reserved.push(repo);
+      } else add("Integración conjunta", group.pr);
       continue;
     }
-    const release =
-      tables.has("releases") &&
-      db
-        .query(
-          "SELECT 1 FROM releases WHERE repo=? AND json_extract(data,'$.state') IN ('creating','checking','merging','monitoring') LIMIT 1",
-        )
-        .get(repo);
+    if (held.has(repo)) {
+      reserved.push(repo);
+      locked.push(repo);
+      continue;
+    }
+    const release = releases.get(repo);
     if (release) {
-      add("Publicación");
+      if (release.state === "monitoring")
+        background.push({ repo, flow: "release", stage: "Publicación" });
+      else add("Publicación");
       continue;
     }
     if (entry.ci_pr && entry.ci_at && entry.ci_at > now - 180000) {
       add("CI", entry.ci_pr);
+      continue;
+    }
+    const bot = repo === ownRepo ? runningBotReview(db, now) : undefined;
+    if (bot !== undefined) {
+      add(reviewMessages.feedbackTitle, bot);
       continue;
     }
     const review =
@@ -137,24 +202,35 @@ export function projectUsage(db: Database, now = Date.now()) {
       add(reviewMessages.feedbackTitle, review.num);
       continue;
     }
-    if (
+    if ((entry.lease > now && entry.flow !== "task") || (job && !taskJob) || review)
+      reserved.push(repo);
+    else if (
       entry.lease > now ||
-      job ||
-      review ||
+      job?.state === "unknown" ||
       (tables.has("loop_orders") &&
         db.query("SELECT 1 FROM loop_orders WHERE repo=? AND state='UNKNOWN' LIMIT 1").get(repo)) ||
-      (tables.has("loop_busy") && db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))
+      (!tasks &&
+        tables.has("loop_busy") &&
+        db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))
     )
-      reserved.push(repo);
+      locked.push(repo);
   }
-  return { active, reserved };
+  // Removing an import revokes new offers but cannot cancel a dispatched VM.
+  reserved.push(...unbound);
+  return usage;
 }
 
 export function occupiedSlots(usage: ReturnType<typeof projectUsage>) {
-  return usage.active.reduce((n, p) => n + (p.reviewPR ? 2 : 1), usage.reserved.length);
+  return usage.active.length + usage.reserved.length;
 }
 
-function available(db: Database, repo: string, limit: number, pc: boolean, independent = false) {
+function available(
+  db: Database,
+  repo: string,
+  limit: number,
+  flow: string,
+  pc?: { independent: boolean },
+) {
   const entry = db
     .query<{ lease: number }, [string]>(
       "SELECT lease FROM project_registry JOIN loop_imports USING(repo,workspace) WHERE repo=? AND status='ready'",
@@ -167,36 +243,137 @@ function available(db: Database, repo: string, limit: number, pc: boolean, indep
   )
     return false;
   const usage = projectUsage(db);
-  const work = usage.active.find((a) => a.repo === repo);
-  if (usage.reserved.includes(repo)) return !pc;
-  if (work && !(pc && independent && work.tasks === 1 && !work.stale && !work.reviewPR)) return !pc;
-  return occupiedSlots(usage) < limit;
+  if (
+    flow !== "loop" &&
+    usage.locked.includes(repo) &&
+    (usage.reserved.includes(repo) || activeProjectBatch(db, repo))
+  )
+    return false;
+  if (usage.reserved.includes(repo) || usage.active.some((a) => a.repo === repo))
+    return !pc && flow !== "task";
+  const work = usage.background.find((a) => a.repo === repo);
+  if (work?.flow === "release") return !pc && flow === "release";
+  if (pc) {
+    if (usage.locked.includes(repo)) return false;
+    if (work && !(pc.independent && work.tasks === 1 && !work.stale)) return false;
+  } else if (flow !== "loop" && flow !== "task" && (work || usage.locked.includes(repo)))
+    return false;
+  return flow === "task" || occupiedSlots(usage) < limit;
+}
+
+function prLimit(db: Database) {
+  const controls = db
+    .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
+    .get();
+  return controls ? (JSON.parse(controls.data).parallelBatches ?? 4) : 4;
+}
+
+// Recheck free turns on each PC poll. Active groups already own their turn.
+export function groupOffers(db: Database) {
+  const now = Date.now();
+  const claims = hasTable(db, "pc_group_claims") ? claimedGroups(db, now) : new Set<string>();
+  const usage = projectUsage(db, now, claims);
+  let free = prLimit(db) - occupiedSlots(usage);
+  return (repo: string) => {
+    if (claims.has(repo)) return false;
+    if (!usage.locked.includes(repo)) return true;
+    if (usage.reserved.includes(repo) || free <= 0) return false;
+    free--;
+    return true;
+  };
+}
+
+// The planner omits paused projects and separates PR turns from background work.
+// An update has to wait for both, including PC jobs claimed on another connection.
+export function busyProjects(db: Database, now: number) {
+  const { tables, batches, claims, releases } = projectEvidence(db, now);
+  const busy = new Set([...claims, ...batches.keys(), ...releases.keys()]);
+  const collect = (table: string, query: string, ...params: number[]) => {
+    if (tables.has(table))
+      for (const row of db.query<{ repo: string }, number[]>(query).all(...params))
+        busy.add(row.repo);
+  };
+  collect(
+    "dependency_prs",
+    `SELECT repo FROM dependency_prs WHERE ${activeDependencySql}`,
+    dependencyCutoff(now),
+  );
+  collect(
+    "loop_pc",
+    "SELECT repo FROM loop_pc WHERE updated>? AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)",
+    now - 180000,
+  );
+  // An accepted task can precede its board entry. Only an explicit removal
+  // or a different binding retires that evidence. Keep uncertain sends.
+  collect(
+    "loop_orders",
+    tables.has("project_registry")
+      ? `SELECT o.repo FROM loop_orders o LEFT JOIN project_registry r USING(repo)
+         WHERE o.state='UNKNOWN' OR (o.state='ACCEPTED' AND
+           (r.repo IS NULL OR (r.status!='removed' AND (r.workspace='' OR r.workspace=o.workspace))))`
+      : "SELECT repo FROM loop_orders WHERE state IN ('ACCEPTED','UNKNOWN')",
+  );
+  if (tables.has("project_registry")) {
+    for (const entry of db
+      .query<Entry & { status: string }, []>("SELECT * FROM project_registry")
+      .all()) {
+      const { repo, lease, tasks, ci_pr, ci_at, status } = entry;
+      if (busy.has(repo)) continue;
+      if (
+        lease > now ||
+        runningRoutine(db, repo) ||
+        activeProjectBatch(db, repo) ||
+        (status !== "removed" &&
+          (tasks > 0 ||
+            (ci_pr && ci_at && ci_at > now - 180000) ||
+            (tables.has("loop_busy") &&
+              db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))))
+      )
+        busy.add(repo);
+    }
+  }
+  return busy;
 }
 
 // Called inside the PC's BEGIN IMMEDIATE, just before replacing the offer.
-export function pcCapacity(db: Database, repo: string, offered?: number, independent = false) {
+export function pcCapacity(
+  db: Database,
+  repo: string,
+  offered?: number,
+  independent = false,
+  kind = "",
+) {
   if (!hasTable(db, "project_registry")) return true;
+  const now = Date.now();
+  const phase = rolloutPhase(db, now);
+  if (phase === "deploying") return false;
+  // A drain waits for the work already running. Its reviews still have to
+  // reach the PC, or the worker would wait for a review it refuses to hand out.
+  if (phase === "draining" && !busyProjects(db, now).has(repo)) return false;
   if (
     offered !== undefined &&
     db.query("SELECT 1 FROM project_registry WHERE repo=? AND removed_at>=?").get(repo, offered)
   )
     return false;
-  const controls = db
-    .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
-    .get();
-  return available(
-    db,
-    repo,
-    controls ? (JSON.parse(controls.data).parallelBatches ?? 4) : 4,
-    true,
-    independent,
-  );
+  return available(db, repo, prLimit(db), taskRoutine(kind) ? "task" : "review", { independent });
 }
 
-export function reserveProject(db: Database, repo: string, flow: string, limit: number) {
+export function reserveProject(
+  db: Database,
+  repo: string,
+  flow: string,
+  limit: number,
+  fromScan = false,
+) {
   return db
     .transaction(() => {
-      if (!available(db, repo, limit, false)) return;
+      if (
+        fromScan &&
+        (runningRoutine(db, repo) ||
+          (hasTable(db, "pc_group_claims") && claimedGroups(db, Date.now()).has(repo)))
+      )
+        return;
+      if (!available(db, repo, limit, flow)) return;
       const until = Date.now() + 180000;
       db.run("UPDATE project_registry SET lease=?,flow=? WHERE repo=?", [until, flow, repo]);
       return () => {

@@ -25,7 +25,7 @@ Use the exact previous head and the workspace's sent update receipt to bind a sh
 
 ## Recover stalled Bookmark Save tasks
 
-Select at most one stalled task per cycle alongside ordinary reviews. Recheck the current private PR and its complete file metadata, active insights, branch ownership, task, feedback and live base. Ask only the original task for a narrower patch or missing evidence using a durable receipt. Cover stale heads, shared tasks, paused controls, incomplete evidence and restarts. Observe subsequent fresh review and real CI against develop after the worker rollout.
+Select at most one stalled task per cycle alongside ordinary reviews. Recheck the current private PR and its complete file metadata, active insights, branch ownership, task, feedback and live base. Ask only the original task for missing evidence using a durable receipt. Ignore old size exclusions. Recheck evidence requests independently of line count. Cover stale heads, shared tasks, paused controls, incomplete evidence and restarts. Observe subsequent fresh review and real CI against develop after the worker rollout.
 
 ## Inline lint evidence after a reminder
 
@@ -66,3 +66,9 @@ Start the collection clock at the first verified compatible offer. Keep it acros
 ## Independent PR review and evidence renewal
 
 Apply the shared planner rules for independent reads and keep existing CI and publication guards.
+
+## Integration gate
+
+Resolve workflow, gate and required jobs through [project profiles](../../src/project-profiles.ts). Use the trusted installation catalog for the PC agent and keep branch compatibility policy in the review adapter. Never load execution policy from the PR. Inject the gate into the worker so it can change independently of turn allocation, retries and merges. Verify original PRs, combined candidates and PC requests on their actual head and base.
+
+Compare two new imports with empty inventories. A batch candidate without a configured profile or override waits for `ci.yml` and `Verify`. An authorized direct Loop PR can satisfy Loop criterion 15 only with complete proof of absence. Repeat with a configured job or required branch check and verify that both wait for success.

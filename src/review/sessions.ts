@@ -10,6 +10,7 @@ import { fingerprint, type LoopEffects, pcOfferCutoff } from "./receipts";
 
 type Env = Record<string, string | undefined>;
 export type Review = {
+  createdAt?: string;
   identity?: string;
   pcOnly?: boolean;
   purpose: "review" | "scope" | "opinion";
@@ -137,6 +138,7 @@ export async function routineReview(
     purpose,
     evidence,
     legacyEvidence,
+    createdAt,
     identity,
     pcOnly,
     context,
@@ -221,6 +223,7 @@ export async function routineReview(
   // A Codex review may also establish scope, never a second opinion
   // on GitHub Codex feedback. Store a digest, not the patch.
   const offer = reviewOffer({
+    createdAt,
     identity,
     item,
     base,

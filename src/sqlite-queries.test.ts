@@ -525,6 +525,13 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
         workflows: [{ file: "deployment-persistence.yml", jobs: ["verify"] }],
       },
     ],
+    merges: { items: [], total: 0, page: 0, pageSize: 10, pages: 1, pending: prRepos },
+    oldestPR: {
+      "nihongo-renshuu": {
+        num: 4,
+        reason: "Faltan datos de archivos. Esperando la sincronización de GitHub.",
+      },
+    },
     rows: baselineInitialPRs.items,
     rowsTotal: baselineInitialPRs.total,
     unmergedTotal: baselineInitialPRs.unmergedTotal,
@@ -552,6 +559,12 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
       pages: 1,
       unblockCount: 0,
       unblockTargets: [],
+    },
+    batchResults: {
+      items: baselineCurrentBatches.items.filter((b) => b.state === "done"),
+      total: baselineBatches.filter((b) => b.state === "done").length,
+      failedCount: 1,
+      waitingCount: 0,
     },
     unblockTargets: baselineCurrentBatches.unblockTargets,
     unblockCount: baselineCurrentBatches.unblockCount,
@@ -939,7 +952,10 @@ test("Dashboard.snapshot() executes O(1) SQLite queries as open PR count scales 
   const small = countSnapshotQueries(10, 5);
   const large = countSnapshotQueries(100, 25);
   expect(large.length).toBe(small.length);
-  expect(large.length).toBeLessThan(30);
+  // The history reads a scoped count, one page and the import cursors, regardless of PR count.
+  const history = large.filter((s) => /\bgithub_merge(s|_history)\b/i.test(s));
+  expect(history).toHaveLength(3);
+  expect(large.length - history.length).toBeLessThan(30);
   expect(large.filter((s) => /\brelease_settings\b/i.test(s))).toHaveLength(1);
   expect(large.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(1);
   expect(large.filter((s) => /\borchestrator_reviews\b/i.test(s)).length).toBe(1);

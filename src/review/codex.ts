@@ -11,6 +11,7 @@ export const local = {
 } as const;
 
 export type CodexOffer = {
+  createdAt?: string;
   identity?: string;
   provider: "codex";
   purpose: "scope" | "review" | "opinion";
@@ -26,6 +27,7 @@ export type CodexOffer = {
 };
 
 export function reviewOffer({
+  createdAt,
   identity,
   item,
   base,
@@ -39,6 +41,7 @@ export function reviewOffer({
   const opinion = purpose === "opinion" && /^[a-f0-9]{128}$/.test(evidence);
   if (purpose === "scope" || opinion || (purpose === "review" && proof && context)) {
     const candidate: CodexOffer = {
+      createdAt,
       identity,
       provider: "codex",
       purpose,

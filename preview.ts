@@ -54,6 +54,8 @@ const now = Date.now(),
   day = 1440 * minute;
 queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
   repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_pr_reasons(
+  repo TEXT,pr INTEGER,reason TEXT,PRIMARY KEY(repo,pr))`);
 queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
   "spoty-stats",
   142,
@@ -75,6 +77,27 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   now - 45 * minute,
   now - 35 * minute,
   null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+  "nihongo-renshuu",
+  281,
+  "merge_conflict",
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "dependabot/github_actions/actions/checkout-4",
+  "5".repeat(40),
+  "6".repeat(40),
+  "unresolved",
+  now - 25 * minute,
+  now - 12 * minute,
+  null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "retry_exhausted",
 ]);
 panel.deploymentSource = () =>
   JSON.stringify({
@@ -206,6 +229,7 @@ function addPR(
       num,
       sha: revision,
       title: titles[index][num % titles[index].length],
+      createdAt: new Date(stamp - day).toISOString(),
       updated: new Date(stamp).toISOString(),
       state,
       base,
@@ -489,6 +513,77 @@ addPR(2, 264, now - 5 * minute, "OPEN", false);
 addPR(0, 270, now - 3 * minute, "OPEN", false);
 addPR(0, 271, now - 4 * minute, "OPEN", false);
 addPR(0, 273, now - 6 * minute, "OPEN", false);
+// GitHub merges include work outside the managed Stitch queues.
+for (const repo of loopRepos) panel.metrics.merges.recordCursor(repo, null);
+for (const [i, num, age, login, branch, base, title] of [
+  [
+    5,
+    209,
+    32,
+    "franprince",
+    "fix/inbox-retry",
+    "develop",
+    "Evitar reintentos duplicados al guardar un enlace",
+  ],
+  [
+    4,
+    398,
+    44,
+    "stitch",
+    "stitch/dashboard-query",
+    "develop",
+    "Extraer filtros y paginación del panel",
+  ],
+  [3, 223, 45, "stitch", "stitch/demo-223", "develop", "Validar nombres de archivo"],
+  [
+    2,
+    141,
+    65,
+    "dependabot[bot]",
+    "dependabot/npm_and_yarn/vite",
+    "main",
+    "Actualizar Vite a la última versión estable",
+  ],
+  [
+    1,
+    318,
+    93,
+    "franprince",
+    "integration/316-317",
+    "develop",
+    "Mejorar el carrito móvil y la vista de productos",
+  ],
+  [
+    0,
+    249,
+    123,
+    "contributor",
+    "fix/audio",
+    "develop",
+    "Corregir la reproducción de los ejercicios de audio",
+  ],
+  [1, 315, 318, "franprince", "develop", "main", "Publicar la nueva carta de temporada"],
+  [5, 198, 444, "stitch", "stitch/bookmarks", "develop", "Filtrar marcadores por colección"],
+  [4, 205, 1440, "franprince", "stitch/demo-205", "develop", "Verificar la rama de integración"],
+  [1, 310, 2395, "stitch", "integration/308-309", "develop", "Ajustar las tarjetas del menú"],
+  [0, 246, 4127, "stitch", "integration/244-245", "develop", "Mejorar la navegación de lecciones"],
+  [2, 242, 5634, "stitch", "integration/240-241", "develop", "Añadir filtros de actividad"],
+] as const) {
+  const mergedAt = new Date(now - age * minute).toISOString();
+  panel.metrics.merges.save(loopRepos[i], [
+    {
+      number: num,
+      title,
+      author: { login },
+      state: "MERGED",
+      baseRefName: base,
+      headRefName: branch,
+      mergedAt,
+      updatedAt: mergedAt,
+      mergeCommit: { oid: sha(loopRepos[i] + num) },
+    },
+  ]);
+}
 panel.onboarding["sample-project"] = {
   status: "ok",
   routinesReady: true,
@@ -871,6 +966,9 @@ const server = Bun.serve({
       const q = new URL(req.url).searchParams;
       const notes = panel.releases.notes(q.get("repo") ?? "", q.get("version") ?? "");
       return Response.json(notes, { status: notes ? 200 : 404 });
+    }
+    if (pathname === "/dashboard/merges") {
+      return Response.json(panel.metrics.merges.list(panel.scopes, new URL(req.url).searchParams));
     }
     if (pathname === "/dashboard/batches") {
       return Response.json(panel.listBatches(new URL(req.url).searchParams));

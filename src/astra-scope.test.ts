@@ -125,6 +125,30 @@ test("Astra reads the pinned patch before a payment return test enters a batch",
   expect((await build().plan(repo))?.items.map((i) => i.pr)).toEqual([378]);
   expect(calls).toHaveLength(1);
 }, 1200);
+test("a script needs semantic approval even after its patch passes the execution checks", async () => {
+  const s = fixture();
+  const filename = "scripts/report.ts";
+  const sha = "c".repeat(40);
+  Object.assign(s.file, { filename, sha });
+  s.setResponse(JSON.stringify({ verdict: "manual", reason: "Reduce la cobertura del control." }));
+  await s.settle();
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].instructions).toContain("controles de CI");
+  expect(JSON.parse(s.calls[0].input).files).toMatchObject([
+    { filename, sha, patch: s.file.patch },
+  ]);
+  expect(await s.build().plan(repo)).toBeUndefined();
+  expect(s.worker.eligibility().get(repo + ":378:" + head)).toMatchObject({
+    status: "excluded",
+    reasons: ["astra-manual"],
+  });
+
+  const unsafe = fixture();
+  Object.assign(unsafe.file, { filename, sha, patch: "@@ -1 +1 @@\n-old\n+execSync(cmd)" });
+  expect(await unsafe.worker.plan(repo)).toBeUndefined();
+  expect(unsafe.calls).toHaveLength(0);
+});
+
 test("missing, invalid and sensitive evidence cannot result in an API submission", async () => {
   for (const patch of [
     "@@ -2,3 +2,1 @@\n-old\n+new",
