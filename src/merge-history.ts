@@ -51,6 +51,7 @@ export class MergeHistory {
       );
       CREATE INDEX IF NOT EXISTS idx_github_merges_time ON github_merges(merged DESC,repo,num DESC);
       CREATE INDEX IF NOT EXISTS idx_github_merges_repo ON github_merges(repo,merged DESC,num DESC);
+      CREATE TABLE IF NOT EXISTS github_merge_pages(repo TEXT,cursor TEXT,PRIMARY KEY(repo,cursor));
       CREATE TABLE IF NOT EXISTS github_merge_history(repo TEXT PRIMARY KEY, cursor TEXT);
     `);
   }
@@ -79,6 +80,11 @@ export class MergeHistory {
   }
 
   recordCursor(repo: Repo, cursor: string | null) {
+    if (cursor === null) this.db.run("DELETE FROM github_merge_pages WHERE repo=?", [repo]);
+    else if (
+      !this.db.run("INSERT OR IGNORE INTO github_merge_pages VALUES(?,?)", [repo, cursor]).changes
+    )
+      throw Error("Repeated GitHub merge cursor");
     this.db.run("INSERT OR REPLACE INTO github_merge_history VALUES(?,?)", [repo, cursor]);
   }
 

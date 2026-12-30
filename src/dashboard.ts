@@ -36,7 +36,7 @@ import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
-import { displayReservation, processingFor } from "./processing";
+import { displayReservation, processingFor, projectRetry } from "./processing";
 import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
@@ -213,7 +213,7 @@ function batchProgress(
   return turns.flatMap<BatchProgress>((turn) => {
     const { repo, eligible } = turn;
     const batches = projects.get(repo) ?? [];
-    const pending = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
+    const pending = projectRetry(batches);
     const reserved = reservations(batches, repo);
     const { owner: project, loopWait } = displayReservation(reserved, worker);
     const owner = pending ?? project;

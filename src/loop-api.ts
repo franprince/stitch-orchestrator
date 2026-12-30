@@ -56,7 +56,7 @@ export type LoopTask = {
   updated: number;
   pr?: number;
   ambiguousPR?: boolean;
-  // Extra same-repository links count toward the backlog only. They never authorize a write.
+  // Secondary links count for both backlog and ambiguity, never for write authorization.
   otherPRs?: number[];
   remoteArchived?: boolean;
   progress?: string;
@@ -75,6 +75,14 @@ export type Board = {
   solutions: Solution[];
   tasks: LoopTask[];
 };
+export function linkedPRs(task: LoopTask) {
+  return task.pr ? [task.pr, ...(task.otherPRs ?? [])] : [];
+}
+
+export function linksPR(task: LoopTask, pr: number | undefined) {
+  return pr !== undefined && (task.pr === pr || !!task.otherPRs?.includes(pr));
+}
+
 export function soleLoopTask(board: Board, t: LoopTask) {
   return !!(
     t.pr &&
@@ -87,7 +95,7 @@ export function soleLoopTask(board: Board, t: LoopTask) {
     !board.tasks.some(
       (o) =>
         o.id !== t.id &&
-        (o.pr === t.pr || (!o.remoteArchived && o.insights.some((k) => t.insights.includes(k)))),
+        (linksPR(o, t.pr) || (!o.remoteArchived && o.insights.some((k) => t.insights.includes(k)))),
     )
   );
 }

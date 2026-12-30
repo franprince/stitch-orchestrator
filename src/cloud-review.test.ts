@@ -1792,10 +1792,11 @@ test("an edited summary near the beginning of a long discussion resumes review f
 
 test("long discussions require complete, distinct issue comment pages before approval", async () => {
   const first = Array.from({ length: 100 }, (_, i) => ({ id: i + 200, user: bot, body: "note" }));
-  const feedback = (tail: unknown[]) =>
+  const feedback = (tail: unknown[], last?: unknown[]) =>
     githubFeedback(async (path) => {
       if (path === "issues/" + code.pr + "/comments?per_page=100") return first;
       if (path === "issues/" + code.pr + "/comments?per_page=100&page=2") return tail;
+      if (last && path === "issues/" + code.pr + "/comments?per_page=100&page=3") return last;
       if (path === "pulls/" + code.pr + "/reviews?per_page=100") return [];
       throw Error("unexpected page");
     }, code);
@@ -1803,5 +1804,8 @@ test("long discussions require complete, distinct issue comment pages before app
   expect((await feedback([summary(css)])).verdict).toBeUndefined();
   await expect(feedback([first[0], summary()])).rejects.toThrow();
   await expect(feedback([summary(), { ...summary(), id: 101 }])).rejects.toThrow();
-  await expect(feedback(first.map((c) => ({ ...c, id: c.id + 100 })))).rejects.toThrow();
+  const second = first.map((c) => ({ ...c, id: c.id + 100 }));
+  expect((await feedback(second, [summary()])).verdict).toBe("ok");
+  const third = first.map((c) => ({ ...c, id: c.id + 200 }));
+  await expect(feedback(second, third)).rejects.toThrow("Listado de reviews incompleto");
 });

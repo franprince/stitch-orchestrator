@@ -5,6 +5,7 @@ import {
   autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
+  canYieldRetry,
   failedOriginal,
   groupableRecovery,
   integrationReady,
@@ -3602,7 +3603,11 @@ export class Worker {
       }
       // Admission and scope can expire while waiting for CI. Leave the
       // original retryable until launch reserves its replacement atomically.
-      if (b.state !== "retryQueued")
+      // The gate already returns pause/pc for a live or unconfirmed
+      // fallback. A confirmed failure supersedes the old refusal receipt.
+      const staleReceipt = b.direct && b.pc;
+      if (staleReceipt) delete b.pc;
+      if (b.state !== "retryQueued" || staleReceipt)
         this.save(b, "retryQueued", reviewMessages.waitingForRepair, {
           code: "ci_retry_queued",
           ...(ciDetail ? { params: { detail: ciDetail } } : {}),
@@ -4426,16 +4431,7 @@ export class Worker {
       if (pending.state !== "retryQueued" || !pending.pr)
         return this.dispatchRecovery(pending, participants);
       const result = await this.step(pending, true, participants);
-      if (
-        result !== "awaitingAdmission" ||
-        !pending.direct ||
-        pending.items.length !== 1 ||
-        pending.pr !== pending.items[0].pr ||
-        pending.direct.ci?.pending ||
-        pending.pc ||
-        this.evaluating(r)
-      )
-        return;
+      if (result !== "awaitingAdmission" || !canYieldRetry(pending) || this.evaluating(r)) return;
     }
     if (expired && !this.requests.pending(r).some((x) => expired.items.some((i) => i.pr === x.num)))
       return this.dispatchRecovery(expired, participants);

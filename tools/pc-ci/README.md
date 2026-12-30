@@ -144,7 +144,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now stitch-ci.service
 ```
 
-El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
+El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Para las integraciones conjuntas, el agente consulta `offers` y reserva un turno con `claim-group` antes de lanzar la VM. El worker vuelve a comprobar el proyecto, la base, la rama, el commit, los jobs y el cupo en la misma transacción. El agente devuelve el turno con `release-group` al terminar. Si se pierde la conexión, la reserva vence a los 70 minutos. El CI en ejecución mantiene su propio turno. Para actualizar, desplegá el worker y después instalá el nuevo `agent.py` y reiniciá `stitch-ci.service` entre jobs. Un agente antiguo no recibe ofertas conjuntas. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
 ## Confirmación de Loops
 

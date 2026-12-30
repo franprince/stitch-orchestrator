@@ -64,6 +64,19 @@ export async function loopCI(
     )
   )
     fallback?.onPending?.();
+  // The newest status per context wins, including on managed/private PRs.
+  // Check activity before any workflow can short-circuit the decision.
+  let statusBlocked = false;
+  if (Array.isArray(statuses)) {
+    const legacy = new Map<string, string>();
+    for (const status of statuses) {
+      if (!status?.context) return "blocked";
+      if (!legacy.has(status.context)) legacy.set(status.context, status.state);
+    }
+    const states = [...legacy.values()];
+    if (states.includes("pending")) fallback?.onPending?.();
+    statusBlocked = states.some((state) => state !== "success");
+  }
   // Imported Loop PRs use the same deployment-independent, pinned workflow.
   // Keep other projects on their own checks and require a clean rollup too.
   if (
@@ -96,6 +109,7 @@ export async function loopCI(
         last.head_repository?.full_name === fullName(repo) &&
         matchesRunPR(last, num, base, head),
     );
+    if (statusBlocked) return "blocked";
     if (
       last?.path === managedWorkflow &&
       last.event === "pull_request" &&
@@ -162,7 +176,7 @@ export async function loopCI(
       return "passed";
     return "blocked";
   }
-  if (requireReplacement) return "blocked";
+  if (statusBlocked || requireReplacement) return "blocked";
   // A fine-grained token can read the PR rollup but lack one or both
   // REST scopes. Never contradict available evidence or infer a pass.
   if (checksForHead === denied || statuses === denied) {
@@ -186,16 +200,6 @@ export async function loopCI(
     statuses.length >= 100
   )
     return "blocked";
-  // GitHub lists the newest result first for each context. Check all
-  // current contexts for activity before rejecting a different failure.
-  const legacy = new Map<string, string>();
-  for (const status of statuses) {
-    if (!status?.context) return "blocked";
-    if (!legacy.has(status.context)) legacy.set(status.context, status.state);
-  }
-  const states = [...legacy.values()];
-  if (states.includes("pending")) fallback?.onPending?.();
-  if (states.some((state) => state !== "success")) return "blocked";
   let failedCheck = false;
   for (const check of checksForHead.check_runs) {
     if (check?.head_sha !== head || check.status !== "completed") return "blocked";

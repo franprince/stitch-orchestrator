@@ -1176,3 +1176,24 @@ test("a refresh slot occupied by another PR yields, while the same head waits fo
   expect(await boot().advance(linked, authorized, allowScope)).toBe("waiting");
   expect(state.writes).toEqual([]);
 });
+
+test("a live bot review retains the turn even before GraphQL reports it", async () => {
+  for (const codexReview of ["CLEAN", "RUNNING"] as const) {
+    const { manual, state, ok } = automatic();
+    state.reviews = [];
+    state.comments = [
+      {
+        id: 100,
+        user: ok.user,
+        body:
+          "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+          JSON.stringify({ code_review: { commit_sha: sha, status: "running" } }) +
+          " -->\n",
+      },
+    ];
+    expect(await manual.advance({ ...linked, codexReview }, authorized, allowScope)).toBe(
+      "waiting",
+    );
+    expect(state.writes).toEqual([]);
+  }
+});

@@ -129,11 +129,28 @@ test("initial backfill without prior stamp requests first: 50 and writes eligibl
   expect(metrics.stamps().find((s) => s.repo === repo)?.stamp).toBeDefined();
 });
 
+test("the first incremental sync after upgrade discovers older open links outside the writer scope", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  const extra = makePR(71, { headRefName: "feature/linked", updatedAt: "2024-01-01T00:00:00Z" });
+  const calls: boolean[] = [];
+  await metrics.sync(repo, (async (_url, init) => {
+    const open = JSON.parse(String(init?.body)).query.includes("states:[OPEN]");
+    calls.push(open);
+    return pageResponse([extra], false, null);
+  }) as typeof fetch);
+  expect(calls).toEqual([false, true]);
+  expect([...metrics.otherOpenPRs(repo)]).toEqual([71]);
+  expect(metrics.rows()).toEqual([]);
+});
+
 test("incremental sync sends first: 10, stops at first node older than prev - 300000, and ignores older stitch PRs on same page", async () => {
   const db = new Database(":memory:");
   const metrics = new Metrics(db);
   const prevStamp = new Date(baseTime).toISOString();
   db.run("INSERT INTO fetched VALUES(?,?)", [repo, prevStamp]);
+  db.run("INSERT INTO loop_other_pulls VALUES(?, '[]')", [repo]);
 
   const tracker = trackDbWrites(db);
   const calls: { first: number; after: string | null }[] = [];
@@ -172,6 +189,7 @@ test("incremental sync paginates to page 2 when all 10 nodes on page 1 are newer
   const metrics = new Metrics(db);
   db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
 
+  db.run("INSERT INTO loop_other_pulls VALUES(?, '[]')", [repo]);
   const calls: { first: number; after: string | null }[] = [];
   const page1Nodes = Array.from({ length: 10 }, (_, i) =>
     makePR(200 - i, {
@@ -304,6 +322,7 @@ test("steady-state poll with all stale nodes updates fetched with zero metrics w
   const metrics = new Metrics(db);
   const prevStamp = new Date(baseTime).toISOString();
   db.run("INSERT INTO fetched VALUES(?,?)", [repo, prevStamp]);
+  db.run("INSERT INTO loop_other_pulls VALUES(?, '[]')", [repo]);
 
   const tracker = trackDbWrites(db);
   const calls: number[] = [];

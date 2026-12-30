@@ -247,3 +247,27 @@ test("initial sync rejects incomplete merge evidence and retries from the beginn
     expect(metrics.merges.list(["repo"])).toMatchObject({ total: 2, pending: [] });
   }
 });
+
+test("a cursor cycle cannot complete initial history or advance a restarted backfill", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const keys = ["A", "B", "A", null];
+  let calls = 0;
+  await expect(
+    metrics.sync("repo", (async () => page([merged(1)], keys[calls++])) as unknown as typeof fetch),
+  ).rejects.toThrow("cursor");
+  expect(calls).toBe(3);
+  expect(metrics.merges.list(["repo"])).toMatchObject({ total: 0, pending: ["repo"] });
+  const backfill = (cursor: string | null, n: number) =>
+    new MergeHistory(db).backfill(
+      "repo",
+      async () => ({ nodes: [merged(n)], pageInfo: { hasNextPage: !!cursor, endCursor: cursor } }),
+      () => false,
+    );
+  await backfill("A", 1);
+  await backfill("B", 2);
+  await expect(backfill("A", 3)).rejects.toThrow("cursor");
+  expect(metrics.merges.list(["repo"])).toMatchObject({ total: 2, pending: ["repo"] });
+  await backfill(null, 3);
+  expect(metrics.merges.list(["repo"])).toMatchObject({ total: 3, pending: [] });
+});

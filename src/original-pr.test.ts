@@ -2014,3 +2014,51 @@ test("a direct CI retry reserves its source even after the PR head changes", asy
   expect(await worker.plan(repo)).toBeUndefined();
   expect(worker.findById(retry.id)).toEqual(retry);
 });
+
+test("a confirmed failed PC replacement clears the old refusal and leaves siblings eligible", async () => {
+  const s = fallback(true);
+  Object.assign(s.oldRun, { status: "completed", conclusion: "failure" });
+  s.config.hostedJob = {
+    runner_id: 33,
+    labels: ["stitch-pc-12"],
+    steps: [{ conclusion: "failure" }],
+  };
+  s.config.job = "failure";
+  const retry = await s.step(false);
+  expect(retry.state).toBe("retryQueued");
+  expect(retry.pc).toBeUndefined();
+  // A restart can also load a retry written before this fix.
+  const worker = s.boot();
+  worker.save(
+    { ...retry, pc: { run: 11, attempt: 1, checkIds: [44] } },
+    "retryQueued",
+    retry.message,
+  );
+  const sibling = {
+    ...s.pr,
+    number: 24,
+    created_at: "2026-01-01T00:00:00Z",
+    head: { ...s.pr.head, ref: "stitch/other", sha: sha("7") },
+  };
+  worker.client = () => async (path, method, data) => {
+    if (path.startsWith("pulls?state=open")) return [s.pr, sibling];
+    if (path === "pulls/24") return sibling;
+    if (path.startsWith("pulls/24/files?")) return s.api(path.replace("24", "23"));
+    if (path.startsWith("actions/runs?") && path.includes(sibling.head.sha))
+      return { workflow_runs: [] };
+    return s.api(path, method, data);
+  };
+  worker.loopAdmission = (_r, num) => num !== 23;
+  worker.controls.change(
+    new URLSearchParams({ action: "save", revision: "0", limit: "6", batchSize: "1" }),
+    [repo],
+  );
+  const launches: number[][] = [];
+  worker.launch = async (plan) => {
+    launches.push(plan.items.map((i) => i.pr));
+  };
+  await worker.tick([repo]);
+  expect(launches).toEqual([[24]]);
+  expect(worker.findById(retry.id)).toMatchObject({ state: "retryQueued", pr: 23 });
+  expect(worker.findById(retry.id)?.pc).toBeUndefined();
+});
