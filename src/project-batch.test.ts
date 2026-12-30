@@ -6,7 +6,13 @@ import { confirmChecks, pendingChecks } from "./loop-checks";
 import { managedWorkflow } from "./managed-ci";
 import { claimGroup, declineThermal, releaseGroup, requests } from "./pc-queue";
 import { bookmarkGroupStatus } from "./pc-status";
-import { type Approved, combinedTree, compatible, ProjectBatch } from "./project-batch";
+import {
+  type Approved,
+  combinedTree,
+  compatible,
+  hasIndividualTurn,
+  ProjectBatch,
+} from "./project-batch";
 import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { publishSelection } from "./project-publication";
 import { removeProjects } from "./project-registry";
@@ -927,6 +933,46 @@ test("description and bookmarkGroupStatus distinguish pending review and its 15-
       until: approvedAt + 45 * 60_000,
     },
   });
+});
+
+test("description reports an expired individual turn once reviewUntil is reached before the next worker cycle", async () => {
+  const s = fixture();
+  const now = Date.now();
+  s.config.changed = true;
+  await s.tick(2, now);
+  expect(s.boot(now).solo(8, sha(8))).toBeTrue();
+
+  const effects = new LoopEffects(s.db);
+  const receipt = await effects.once(repo, "loop-update-branch", "w/pr/8", "update", async () =>
+    sha(8),
+  );
+  if (receipt.state !== "sent") throw Error("expected sent receipt");
+  const reviewUntil = receipt.created + 15 * 60_000;
+  s.heads.set(8, sha(38));
+  await s.tick(0, receipt.created + 60_000);
+
+  // Still reserved immediately before the deadline.
+  expect(hasIndividualTurn(s.db, repo, "w", reviewUntil - 1)).toBeTrue();
+  expect(s.boot(reviewUntil - 1).description(8)).toBe(
+    "Revisión pendiente tras actualizar · quedan 1 min de turno individual.",
+  );
+
+  // At and after expiration (before the next worker advance), allocation already treats the turn as expired.
+  for (const at of [reviewUntil, reviewUntil + 60_000]) {
+    expect(hasIndividualTurn(s.db, repo, "w", at)).toBeFalse();
+    const expired = s.boot(at);
+    expect(expired.solo(8, sha(38))).toBeFalse();
+    expect(expired.description(8)).toBe(
+      "Revisión pendiente tras actualizar · turno individual vencido.",
+    );
+  }
+
+  // On the next worker cycle at expiration, PR #8 drops its turn and PR #9 takes solo fallback.
+  await s.tick(0, reviewUntil);
+  const next = s.boot(reviewUntil);
+  expect(next.description(8)).toBeUndefined();
+  expect(next.solo(9, sha(9))).toBeTrue();
+  expect(next.description(9)).toBe("Respaldo individual en curso · quedan 45 min de ventana.");
 });
 
 test("an outdated GitHub test merge refreshes only selected stale sources and cannot create an integration", async () => {

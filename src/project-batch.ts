@@ -265,12 +265,13 @@ export class ProjectBatch {
       const entry = this.state.separate![separateIdx];
       if (separateIdx === 0 && !g) {
         if (entry.reviewUntil !== undefined) {
-          const remaining = Math.max(0, Math.ceil((entry.reviewUntil - this.now) / 60000));
-          return remaining > 0
-            ? "Revisión pendiente tras actualizar · quedan " +
-                remaining +
-                " min de turno individual."
-            : "Revisión pendiente tras actualizar · turno individual reservado.";
+          if (this.now >= entry.reviewUntil) {
+            return "Revisión pendiente tras actualizar · turno individual vencido.";
+          }
+          const remaining = Math.ceil((entry.reviewUntil - this.now) / 60000);
+          return (
+            "Revisión pendiente tras actualizar · quedan " + remaining + " min de turno individual."
+          );
         }
         const remaining =
           this.state.since !== undefined
