@@ -10,10 +10,12 @@ import os
 import pathlib
 import re
 
+from profiles import ADAPTER, BRANCHES
+
 WORKFLOW = ".github/workflows/stitch-ci.yml"
 VERIFY = ["Stitch verify"]
-SETUP = "codex/managed-dependency-ci"
-TEMPLATE = pathlib.Path(__file__).with_name("stitch-ci.yml").read_bytes()
+SETUP = BRANCHES["setup"]
+TEMPLATE = (ADAPTER / "stitch-ci.yml").read_bytes()
 OWNER = os.environ.get("GITHUB_OWNER", "").strip() or "franprince"
 if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?", OWNER):
     raise ValueError("Invalid GITHUB_OWNER")
@@ -113,7 +115,7 @@ def latest_run(runs, pr, repo, base, head):
     return max(runs["workflow_runs"], key=lambda r: r["id"])
 
 
-def green(run, job):
+def green(run, job, direct=False):
     return (
         run["status"] == "completed"
         and run["conclusion"] == "success"
@@ -124,7 +126,8 @@ def green(run, job):
         and job["head_sha"] == run["head_sha"]
         and job["name"] == VERIFY[0]
         and job["runner_id"] > 0
-        and job["labels"] in (["ubuntu-24.04"], ["stitch-pc-%d" % run["id"]])
+        and (job["labels"] == ["stitch-direct-%d" % run["id"]] if direct
+             else job["labels"] in (["ubuntu-24.04"], ["stitch-pc-%d" % run["id"]]))
         and any(s["name"] == "Run project checks" and s["conclusion"] == "success" for s in job["steps"])
     )
 

@@ -1,8 +1,9 @@
+import { mapWithConcurrency } from "./concurrency";
 import type { FailedJob } from "./dependency-ci";
 import type { Dependency } from "./dependency-review";
 import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
-import { fingerprint } from "./loop-effects";
+import { fingerprint } from "./review/receipts";
 import { oid } from "./review-patch";
 
 export type DependencyFile = { filename: string; patch: string; sha?: string };
@@ -154,10 +155,7 @@ export async function diagnosis(
   fixed: boolean,
   regenerated: boolean,
 ) {
-  const findings = [];
-  let fix: Fix | undefined;
-  let canClose = false;
-  for (const job of jobs) {
+  const results = await mapWithConcurrency(jobs, 4, async (job) => {
     const log = await api("actions/jobs/" + job.id + "/logs");
     if (typeof log !== "string" || !log) throw Error("No verified CI diagnostic");
     // GitHub timestamps step boundaries to whole seconds. Ignore output
@@ -171,6 +169,7 @@ export async function diagnosis(
     const conflict = issue.conflicts.length === 1 ? issue.conflicts[0] : undefined;
     const input = conflict && (await buildInput(api, x, job, files));
     let attributed = false;
+    let jobFix: Fix | undefined;
     if (input && conflict) {
       const text = await readFile(api, input.filename, x.head, input.sha);
       if (
@@ -184,11 +183,21 @@ export async function diagnosis(
       ) {
         attributed = true;
         const contents = apkFix(text, conflict);
-        if (contents && !fixed) fix = { path: input.filename, contents };
+        if (contents && !fixed) jobFix = { path: input.filename, contents };
       }
     }
-    if (attributed || issue.incompatible.length) canClose = true;
-    findings.push({ job: job.id, ...issue, ...(input ? { dockerfile: input.filename } : {}) });
+    return {
+      finding: { job: job.id, ...issue, ...(input ? { dockerfile: input.filename } : {}) },
+      fix: jobFix,
+      canClose: attributed || issue.incompatible.length > 0,
+    };
+  });
+  const findings = results.map((r) => r.finding);
+  let fix: Fix | undefined;
+  let canClose = false;
+  for (const r of results) {
+    if (r.fix) fix = r.fix;
+    if (r.canClose) canClose = true;
   }
   const uncertain = findings.some((f) => f.transient);
   if (uncertain || jobs.length !== 1) fix = undefined;

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Stitch CI logs
+
+[Timer]
+OnStartupSec=5
+OnUnitInactiveSec=30
+AccuracySec=3
+
+[Install]
+WantedBy=timers.target

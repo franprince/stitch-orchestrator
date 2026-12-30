@@ -17,3 +17,55 @@
 - Local verification is distinct from production worker rollout, which remains manual after merge to `develop`.
 
 - [x] Reproduced a speculative scope check for PR 101 ahead of PR 100 in a one-item batch. Moved admission and repair selection to ordered consumption. The regression verifies both read-only inspections can run but only the selected PR reaches scope review.
+
+- [x] Verify project ownership across waits, retries, restarts and completion with other projects progressing. Worker deployment remains manual.
+
+- [x] Reproduce the empty-turn failure. Test automatic observation, changed revisions, base refresh, provider cooldown, split repair, restarts and negative cases for manual holds, unresolved sessions and integration attempts.
+- [x] Reproduce the three queued recoveries in production. Test an approved older revision, an unapproved peer, branch drift, pending CI, an uncertain owner and the preferred owner's restored admission.
+
+## Maximum simultaneous project progress
+
+- [x] Reproduce delayed refill on completion and behind a slow plan. Verify independent release and maximum occupancy within limits, including the next cycle when all projects were busy.
+- [x] Verify locally with Bun 1.4.5, frozen install, Biome, typecheck, lint, formatting, 1,428 Bun tests and 105 PC tests. Verify both runtime images and the first worker cycle separately during manual deployment.
+
+## Shared project turns
+
+- [x] Admit work from the complete registry through a single SQLite transaction shared by worker and PC. Rotate on dispatch and refill from waiting projects. Count execution separately from reservations.
+
+## Independent task selection
+
+- [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.
+
+## Independent PR review and evidence renewal
+
+- [x] Verify independent pickup across all modes, full capacity, task changes, pause, restart and claims racing with timers.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
+## Shared project and review workflow
+
+- [x] Verify migration twice, workspace reuse, equal turns, stale evidence rejection, interrupted collection, actual batch display and publication without a second model session.
+
+## Independent integration checks
+
+- [x] Verify the same gate on two arbitrary project names, invalid modes, mandatory checks and both exact runner selectors. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.
+
+## Project identity and capabilities
+
+- [x] Verify turn allocation, restart, removal and equivalent scheduling for unrelated imports.
+- [x] Check that a profile alone grants neither a project turn nor release authority.
+
+## Unpublished selections and turn refill
+
+- [x] Reproduce held selections and a missed fourth turn with real registry claims.
+- [x] Test guarded recovery, restart, stale base, lost replies and fresh admission.
+- [x] Verify refill without exceeding the cap and run the repository checks.
+
+Local verification covered the worker and planner with Bun, type checking, Biome and the offline PC suite. After deployment, verify recovery of the old selections, release progress and project usage against the configured limit.
+
+## Automatic progress after review
+
+- [x] Test manual decisions alongside independent work while preserving outstanding operations.
+- [x] Recover a revised original after failed CI and both obsolete backend holds.
+- [x] Verify path classification, backend inspection limits and the exact CI matrix.
+- [x] Run all local checks and update operator help. Verify deployed recovery separately.

@@ -1,19 +1,21 @@
 import type { Database } from "bun:sqlite";
-import { apiQuotas } from "./api-quotas";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
 import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
-import { codexBot, codexSummary } from "./github-review";
+import { type MergedPull, MergeHistory, mergeFields } from "./merge-history";
 import { waitingOnPC } from "./pc-ci";
 import { type Repo, slug } from "./queue";
-import { primaryTier, thresholds } from "./review-model";
-import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
+import { apiQuotas } from "./review/api-quotas";
+import { assessmentField, feedbackField } from "./review/contract";
+import { type FeedbackState, feedbackSummary } from "./review/github-review";
+import { primaryTier, thresholds } from "./review/review-model";
+import { classifyPR, rejectionLabel, reviewVerdict } from "./review/review-report";
 import type { Batch } from "./worker";
 
 const filePage = "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
-const prFields = `number title state updatedAt headRefName headRefOid baseRefName baseRefOid reviewDecision isDraft isCrossRepository
+const prFields = `${mergeFields} headRefOid baseRefOid reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:${filePageSize}){${filePage}}
  commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(last:10){nodes{author{__typename login} body}}
@@ -30,6 +32,28 @@ const openConflictsQuery = `query OpenPRConflicts($repo:String!,$first:Int!,$aft
 const singlePRQuery = `query PR($repo:String!,$num:Int!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequest(number:$num){${prFields}}}}`;
+const mergeQuery = `query Merges($repo:String!,$after:String){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
+ pullRequests(first:100,after:$after,states:[MERGED],orderBy:{field:CREATED_AT,direction:DESC}){
+ pageInfo{hasNextPage endCursor} nodes{${mergeFields}}
+ }}}`;
+
+// Keep the compact history fields only. A full sync can span thousands of PRs
+// with file lists, comments and reviews that the dashboard will never process.
+function mergeMetadata(p: MergedPull): MergedPull {
+  return {
+    number: p.number,
+    title: p.title,
+    state: p.state,
+    updatedAt: p.updatedAt,
+    mergedAt: p.mergedAt,
+    author: p.author,
+    baseRefName: p.baseRefName,
+    headRefName: p.headRefName,
+    mergeCommit: p.mergeCommit,
+  };
+}
+
 const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
@@ -49,7 +73,7 @@ export type Row = {
   scope?: SourceScope;
   conflict?: boolean;
   reviewed: boolean;
-  codexReview?: "APPROVED" | "COMMENTED" | "CHANGES_REQUESTED" | ReturnType<typeof codexSummary>;
+  [feedbackField]?: FeedbackState;
   preliminary?: ReturnType<typeof classifyPR>;
   eligibility?: EligibilityStatus;
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
@@ -116,17 +140,7 @@ function reconcilePreliminaryConflict(
 }
 
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
-  const formal = p.reviews.nodes?.findLast(
-    (review: any) =>
-      review.commit?.oid === p.headRefOid &&
-      codexBot(review.author?.login, review.author?.__typename),
-  )?.state;
-  // For display only. The worker checks the full REST evidence separately.
-  const summaries = (p.comments?.nodes ?? [])
-    .filter((c: any) => codexBot(c?.author?.login, c?.author?.__typename))
-    .map((c: any) => codexSummary(c.body, p.headRefOid))
-    .filter(Boolean);
-  const codexReview = formal ?? (summaries.length > 1 ? "UNKNOWN" : summaries[0]);
+  const feedback = feedbackSummary(p);
   const rejected = p.reviewDecision === "CHANGES_REQUESTED" || p.labels.nodes.some(rejectionLabel);
   return {
     repo,
@@ -154,7 +168,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     preliminary: preliminary(p),
     eligibility: preliminaryEligibility(p),
     reviewDecision: p.reviewDecision,
-    codexReview,
+    [feedbackField]: feedback,
     reviewed:
       p.reviews.totalCount > 0 ||
       p.reviewDecision === "CHANGES_REQUESTED" ||
@@ -220,8 +234,8 @@ export function classify(rows: Row[], history: Batch[], planning?: Map<string, E
       githubReviewed: r.reviewed,
       reviewed:
         r.reviewed ||
-        r.codexReview === "CLEAN" ||
-        r.codexReview === "FINDINGS" ||
+        r[feedbackField] === "CLEAN" ||
+        r[feedbackField] === "FINDINGS" ||
         verdict === "ok" ||
         verdict === "blocked",
       integrated,
@@ -231,7 +245,7 @@ export function classify(rows: Row[], history: Batch[], planning?: Map<string, E
   });
 }
 // Batches can predate metrics sync, or have no integration PR yet. Keep the
-// original revisions visible without sending file paths or Claude session IDs.
+// original revisions visible without sending file paths or review session IDs.
 export function batchSummaries(history: Batch[]) {
   return history.map((batch) => ({
     id: batch.id,
@@ -248,10 +262,12 @@ export function batchSummaries(history: Batch[]) {
         : undefined,
     previous_pr: batch.previous_pr,
     manual: batch.manual,
-    reassess: batch.astra?.reassess,
-    astra:
-      batch.astra &&
-      (batch.astra.interrupted ? "manual" : (batch.astra.proposal?.verdict ?? "pending")),
+    reassess: batch[assessmentField]?.reassess,
+    [assessmentField]:
+      batch[assessmentField] &&
+      (batch[assessmentField].interrupted
+        ? "manual"
+        : (batch[assessmentField].proposal?.verdict ?? "pending")),
     isolatedFrom: batch.isolatedFrom,
     scopeRepair: batch.scopeRepair && {
       reason: batch.scopeRepair.finding.reason,
@@ -274,6 +290,7 @@ export function batchSummaries(history: Batch[]) {
     verdict: reviewVerdict(batch),
     cli: batch.primaryReviews !== undefined && !batch.cloud,
     cloud: !!batch.cloud,
+    ...(batch.selected && { selected: true, selectionReviewer: batch.selectionReviewer }),
     integrationSent: !!batch.session,
     items: batch.items.map((item) => {
       const primary = primarySummary(batch, item.pr);
@@ -349,7 +366,10 @@ const driftedSingleFetchLimit = 4;
 const loopPRChunkSize = 500;
 
 export class Metrics {
+  activity?: import("./activity").Activity;
+  readonly merges: MergeHistory;
   constructor(public db: Database) {
+    this.merges = new MergeHistory(db);
     db.run(`
       CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
       CREATE INDEX IF NOT EXISTS idx_metrics_repo_updated
@@ -508,7 +528,7 @@ export class Metrics {
           conflict: number | null;
           rejected: number | null;
           reviewed: number | null;
-          codexReview: Row["codexReview"] | null;
+          [feedbackField]: Row[typeof feedbackField] | null;
           reviewDecision: Row["reviewDecision"] | null;
         },
         Row
@@ -522,7 +542,7 @@ export class Metrics {
          json_extract(data, '$.conflict') AS conflict,
          json_extract(data, '$.rejected') AS rejected,
          json_extract(data, '$.reviewed') AS reviewed,
-         json_extract(data, '$.codexReview') AS codexReview,
+         json_extract(data, '$.${feedbackField}') AS ${feedbackField},
          json_extract(data, '$.reviewDecision') AS reviewDecision`,
         (repo, pr) => {
           if (!pr.state) return null;
@@ -537,7 +557,7 @@ export class Metrics {
             draft: pr.draft === 1,
             conflict: pr.conflict === 1,
             reviewed: pr.reviewed === 1,
-            codexReview: pr.codexReview ?? undefined,
+            [feedbackField]: pr[feedbackField] ?? undefined,
             reviewDecision: pr.reviewDecision ?? null,
             modified: false,
             rejected: pr.rejected === 1,
@@ -579,6 +599,36 @@ export class Metrics {
       [state, new Date().toISOString(), row.repo, row.num, row.sha],
     );
   }
+  private async graphql(repo: Repo, request: typeof fetch, document: string, variables: object) {
+    const res: Response = await request("https://api.github.com/graphql", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + process.env.GITHUB_TOKEN,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        query: document,
+        variables: { repo: slug(repo), ...variables },
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30000),
+    });
+    apiQuotas.observe("GitHub GraphQL", res);
+    if (!res.ok) throw Error("GitHub metrics " + res.status);
+    const json = await res.json();
+    // A missing nested PR or file does not imply missing repository access.
+    if (
+      json.data?.repository === null &&
+      Array.isArray(json.errors) &&
+      json.errors.some(
+        (e: { type?: string; path?: unknown[] }) =>
+          e?.type === "NOT_FOUND" && e.path?.length === 1 && e.path[0] === "repository",
+      )
+    )
+      throw Error("GitHub repository not found");
+    if (json.errors?.length || !json.data?.repository) throw Error("GraphQL metrics unavailable");
+    return json.data.repository;
+  }
   async sync(
     repo: Repo,
     request: typeof fetch = fetch,
@@ -592,42 +642,15 @@ export class Metrics {
     const pending = new Map<number, any>();
     const conflictPatches = new Map<number, { conflict: boolean; sha: string; baseSha?: string }>();
     const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
+    const merged: MergedPull[] = [];
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
       // Pausing is an overlay. Keep the last real attempt and its outcome.
       console.log("Dashboard sync paused", repo);
       return true;
     };
-    const graphql = async (document: string, variables: object) => {
-      const res: Response = await request("https://api.github.com/graphql", {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer " + process.env.GITHUB_TOKEN,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          query: document,
-          variables: { repo: slug(repo), ...variables },
-        }),
-        redirect: "error",
-        signal: AbortSignal.timeout(30000),
-      });
-      apiQuotas.observe("GitHub GraphQL", res);
-      if (!res.ok) throw Error("GitHub metrics " + res.status);
-      const json = await res.json();
-      // A missing nested PR or file does not imply missing repository access.
-      if (
-        json.data?.repository === null &&
-        Array.isArray(json.errors) &&
-        json.errors.some(
-          (e: { type?: string; path?: unknown[] }) =>
-            e?.type === "NOT_FOUND" && e.path?.length === 1 && e.path[0] === "repository",
-        )
-      )
-        throw Error("GitHub repository not found");
-      if (json.errors?.length || !json.data?.repository) throw Error("GraphQL metrics unavailable");
-      return json.data.repository;
-    };
+    const graphql = (document: string, variables: object) =>
+      this.graphql(repo, request, document, variables);
     try {
       let checkOpenConflicts = false;
       for (;;) {
@@ -653,6 +676,7 @@ export class Metrics {
               break;
             }
           }
+          if (p.state === "MERGED") merged.push(mergeMetadata(p));
           if (!p.isCrossRepository && p.headRefName.startsWith("stitch/")) pending.set(p.number, p);
         }
         after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
@@ -747,6 +771,7 @@ export class Metrics {
                   useBulkOpenFallback = true;
                   return;
                 }
+                if (full.state === "MERGED") merged.push(mergeMetadata(full));
                 if (!full.isCrossRepository && full.headRefName.startsWith("stitch/")) {
                   if (pending.get(full.number)?.state === "MERGED" && full.state !== "MERGED")
                     return;
@@ -865,6 +890,8 @@ export class Metrics {
       if (pauseIfStopped()) return;
       let written = 0;
       this.db.transaction(() => {
+        this.merges.save(repo, merged);
+        if (!prev) this.merges.recordCursor(repo, null);
         for (const p of pending.values()) {
           const existing = old.get(repo, p.number) as { data: string } | null;
           const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
@@ -950,6 +977,16 @@ export class Metrics {
         await this.sync(r, request, stopped);
       } catch (error) {
         console.error("Dashboard sync failed", r, sanitizeSyncError(error));
+        return;
+      }
+      try {
+        await this.merges.backfill(
+          r,
+          async (after) => (await this.graphql(r, request, mergeQuery, { after })).pullRequests,
+          () => this.stopping || stopped(r),
+        );
+      } catch (error) {
+        console.error("Dashboard merge history pending", r, sanitizeSyncError(error));
       }
     })
       .then(() => undefined)
@@ -975,7 +1012,9 @@ export class Metrics {
     interval = 300000,
   ) {
     if (this.stopping) return;
-    await this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
+    const work = () =>
+      this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
+    await (this.activity ? this.activity.run("Actualizar PRs y checks de GitHub", work) : work());
     if (this.stopping) return;
     this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, interval), interval);
   }
