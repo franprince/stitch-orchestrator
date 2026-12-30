@@ -10,9 +10,10 @@ import { escalationModel, loopOpinion, modelFailure } from "./api";
 import { usesReviewRoutine } from "./claude";
 import { loopBudget } from "./loop-budget";
 import { ModelHTTPError } from "./openai-responses";
-import { decision, decisionSchema, executionRisk, prepareReview } from "./primary-review";
+import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { providerFor } from "./providers";
 import { LoopEffects } from "./receipts";
+import { executionRisk } from "./review-cli";
 import { astraKey } from "./review-selector";
 import { routineReview } from "./sessions";
 

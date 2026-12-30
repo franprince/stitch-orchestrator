@@ -480,7 +480,7 @@ El servicio usa una sola sesión a la vez de Codex CLI con [inicio de sesión de
 
 La selección con Codex recibe objetivos, opciones numeradas y tareas relacionadas. La PC devuelve `start`, `discard` o `defer`. Para tareas sin PR abierto recibe el resumen filtrado de la tarea. El worker quita estos textos de la oferta al reservarla y revalida la evidencia antes de actuar. La segunda opinión del orquestador requiere una sesión nueva, con el mismo parche, base, commit y comentarios verificados. No reutiliza la aprobación de Codex ni reemplaza una objeción de GitHub.
 
-Con Bun, Codex y el acceso SSH del [servicio de CI](tools/pc-ci/) ya configurados, instalá desde el commit verificado después de desplegar el worker. Antes de activar nuevas etapas en el panel, actualizá la PC entre trabajos y reiniciá el servicio si ya estaba activo.
+Con Bun, Codex y el acceso SSH del [servicio de CI](tools/pc-ci/) ya configurados, instalá desde el commit verificado después de desplegar el worker. Antes de activar nuevas etapas en el panel, actualizá la PC entre trabajos y reiniciá el servicio si ya estaba activo. Probá la instalación aislada de los tres archivos con `bun --no-env-file test tools/codex-fallback.test.ts`. La prueba carga el módulo sin tomar trabajos.
 
 ```sh
 codex login status

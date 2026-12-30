@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { examplePath, redactedExamplePatch } from "../eligibility";
 import { type Patch, route, type Source } from "../review-patch";
-import { runCLI } from "./review-cli";
+import { executionRisk, runCLI } from "./review-cli";
 import { defaults } from "./review-model";
 
 export type ReviewCall = (
@@ -83,9 +83,6 @@ export function prepareReview(source: Source, attempt = 1, selector = defaults) 
   const sha256 = createHash("sha256").update(evidence).digest("hex");
   return { model, reasons, sha256, evidence };
 }
-
-export const executionRisk =
-  "Evaluá qué ejecuta el cambio, también en scripts y pruebas. No apruebes si altera comandos de instalación, permisos, acceso a secretos, despliegues o controles de CI. Distinguí esos efectos de cambios descriptivos o datos sintéticos.";
 
 const common = [
   "Revisión estática de un PR contra develop. No uses herramientas ni ejecutes código.",
