@@ -143,3 +143,7 @@ With a batch size of four and the default threshold, nine open sources allow an 
 ## Loop discovery and project turns
 
 31. With four turns and one CI running, three slow Loop inspections of linked PRs must leave all three other turns available to PC reviews, including reviews in those same projects. Scans, receipt reads and queued offers consume no PR capacity. Recheck project ownership, freshness and the current limit before dispatch. A losing worker must leave no unconfirmed send. A fifth project waits until capacity returns. Keep local worker serialization, independent task limits and durable review, integration and CI ownership.
+
+## Expired PC offers
+
+32. If the PC reconnects after the offer deadline, revisit expired unclaimed reviews in creation order even when develop has not moved or its optional hint is unavailable. Give a head one priority visit on expiry per observed tip. Repeated renewals alone must not monopolize the project. No change to the five-minute offer lease, claim transaction, CI or approval requirements.

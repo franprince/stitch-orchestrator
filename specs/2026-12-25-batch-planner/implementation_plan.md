@@ -87,3 +87,5 @@ Fran authorized prioritizing completion in all projects. Observe the repository 
 ## Loop discovery and project turns
 
 Keep a local project lock while checking linked PRs. Recheck the current snapshot and claim SQLite capacity when sending an effect, committing a new group or requesting individual fallback CI. Preserve existing receipt replay and the PC pickup transaction. Release temporary capacity on every exit. Exercise a competing PC claim, a limit reduction and four simultaneous projects. Update operator and dashboard guidance, then verify the worker and UI together.
+
+The first rollout exposed offers that expired during a PC reconnect with no further base change. Apply the existing PC deadline to the same completion priority (32). Distinguish expiry from a superseded base. Do not key priority on the renewal timestamp. Preserve the current-head filter and exercise invalid, live, manual and repeated offers in the planner.
