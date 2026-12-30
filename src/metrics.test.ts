@@ -1129,3 +1129,64 @@ test("a green rollup only hints at readiness on the exact latest head", () => {
     expect(summarize(pr, repo, row).ciHead).toBeUndefined();
   }
 });
+
+test("a denied optional CI rollup retries the same page without partial data, only in that project", async () => {
+  const metrics = new Metrics(new Database(":memory:"));
+  const calls: unknown[] = [];
+  const denied = {
+    type: "FORBIDDEN",
+    path: [
+      "repository",
+      "pullRequests",
+      "nodes",
+      0,
+      "commits",
+      "nodes",
+      0,
+      "commit",
+      "statusCheckRollup",
+    ],
+  };
+  const request = (async (_url: unknown, init: RequestInit) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    const hint = query.includes("statusCheckRollup");
+    calls.push([variables.repo, variables.first, variables.after, hint]);
+    if (hint && variables.repo === repo)
+      return Response.json({
+        errors: [denied],
+        data: {
+          repository: { pullRequests: { nodes: [makePR(77)], pageInfo: { hasNextPage: false } } },
+        },
+      });
+    return pageResponse([makePR(8)]);
+  }) as typeof fetch;
+  await metrics.sync(repo, request);
+  expect(metrics.rows().map((r) => [r.num, r.ciHead])).toEqual([[8, undefined]]);
+  await metrics.sync(repo, request);
+  await metrics.sync("spoty-stats", request);
+  expect(calls).toEqual([
+    [repo, 50, null, true],
+    [repo, 50, null, false],
+    [repo, 10, null, false],
+    // Older open PRs are refreshed in a second pass.
+    [repo, 50, null, false],
+    ["spoty-stats", 50, null, true],
+  ]);
+  for (const errors of [
+    [denied, { type: "FORBIDDEN", path: ["repository"] }],
+    [{ ...denied, type: "NOT_FOUND" }],
+    [{ type: "FORBIDDEN", path: ["repository", "statusCheckRollup"] }],
+    [denied],
+  ]) {
+    const other = new Metrics(new Database(":memory:"));
+    let tries = 0;
+    await expect(
+      other.sync(repo, (async () => {
+        tries++;
+        return Response.json({ errors });
+      }) as unknown as typeof fetch),
+    ).rejects.toThrow("GraphQL metrics unavailable");
+    expect(tries).toBe(errors.length === 1 && errors[0] === denied ? 2 : 1);
+    expect(other.rows()).toEqual([]);
+  }
+});

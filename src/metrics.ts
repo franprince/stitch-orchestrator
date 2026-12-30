@@ -44,13 +44,33 @@ function mergeMetadata(p: MergedPull): MergedPull {
   };
 }
 
-const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after:String){
+const rollup = "nodes{commit{oid statusCheckRollup{state}}}";
+class RollupDenied extends Error {}
+function rollupDenied(error: { type?: string; path?: unknown[] }) {
+  const path = error?.path;
+  return (
+    error?.type === "FORBIDDEN" &&
+    Array.isArray(path) &&
+    path.length === 9 &&
+    typeof path[3] === "number" &&
+    Number.isSafeInteger(path[3]) &&
+    path[3] >= 0 &&
+    path[6] === 0 &&
+    path.slice(0, 3).join(".") === "repository.pullRequests.nodes" &&
+    path.slice(4).join(".") === "commits.nodes.0.commit.statusCheckRollup"
+  );
+}
+
+const query = (
+  openOnly: boolean,
+  includeRollup: boolean,
+) => `query PRs($repo:String!,$first:Int!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:${filePageSize}){${filePage}}
- commits(last:1){totalCount nodes{commit{oid statusCheckRollup{state}}}} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
+ commits(last:1){totalCount ${includeRollup ? rollup : ""}} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(first:100){${commentPage}}
  labels(first:30){nodes{name}}}
  }}}`;
@@ -354,6 +374,7 @@ const moreFilesConcurrency = 4;
 const loopPRChunkSize = 500;
 
 export class Metrics {
+  private rollupRetry = new Map<Repo, number>();
   activity?: import("./activity").Activity;
   readonly merges: MergeHistory;
   constructor(public db: Database) {
@@ -614,6 +635,13 @@ export class Metrics {
       )
     )
       throw Error("GitHub repository not found");
+    if (
+      document.includes(rollup) &&
+      Array.isArray(json.errors) &&
+      json.errors.length &&
+      json.errors.every(rollupDenied)
+    )
+      throw new RollupDenied();
     if (json.errors?.length || !json.data?.repository) throw Error("GraphQL metrics unavailable");
     return json.data.repository;
   }
@@ -638,6 +666,20 @@ export class Metrics {
     };
     const graphql = (document: string, variables: object) =>
       this.graphql(repo, request, document, variables);
+    let includeRollup = (this.rollupRetry.get(repo) ?? 0) <= Date.now();
+    const pullPage = async () => {
+      const variables = { first: openOnly ? 50 : first, after };
+      try {
+        return await graphql(query(openOnly, includeRollup), variables);
+      } catch (error) {
+        // The rollup is only a scheduling hint. Discard the entire partial
+        // page. Keep required CI verification independent of this token.
+        if (!(error instanceof RollupDenied) || !includeRollup || stopped(repo)) throw error;
+        includeRollup = false;
+        this.rollupRetry.set(repo, Date.now() + 15 * 60_000);
+        return graphql(query(openOnly, false), variables);
+      }
+    };
     try {
       for (;;) {
         if (pauseIfStopped()) return;
@@ -647,12 +689,7 @@ export class Metrics {
         }: {
           nodes: any[];
           pageInfo: { hasNextPage: boolean; endCursor: string | null };
-        } = (
-          await graphql(query(openOnly), {
-            first: openOnly ? 50 : first,
-            after,
-          })
-        ).pullRequests;
+        } = (await pullPage()).pullRequests;
         let stale = false;
         for (const p of nodes) {
           if (!openOnly && cutoff !== null) {
