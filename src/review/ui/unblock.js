@@ -836,8 +836,10 @@ function unblockDialog(rows) {
             const rateLimitDetail = state.deferred
               ? "Cierre postergado sin enviar."
               : "No se cerró el PR.";
+            const isTerminalStatusError =
+              task.action === "status" && state.result === "error" && !state.aborted;
             if (status) {
-              status.textContent =
+              const baseText =
                 state.error ||
                 (state.result === "rate_limited"
                   ? typeof githubRateLimitMessage === "function"
@@ -845,6 +847,10 @@ function unblockDialog(rows) {
                     : "GitHub limitó las consultas REST. " + rateLimitDetail
                   : messages[state.result]) ||
                 "Revisá el estado del PR.";
+              status.textContent = isTerminalStatusError
+                ? baseText +
+                  " Pedí una nueva propuesta eligiendo modelo y autorizando la facturación por API."
+                : baseText;
               status.className = ["proposed", "applied", "queued", "discarded"].includes(
                 state.result,
               )
@@ -870,7 +876,7 @@ function unblockDialog(rows) {
               (isQueuedStopped ||
                 isQueuedAborted ||
                 state.result === "rate_limited" ||
-                (state.result === "error" && !state.aborted));
+                (state.result === "error" && !state.aborted && !isTerminalStatusError));
             const isUnconfirmedOutcome =
               (state.result === "error" && state.aborted && !state.unsent) ||
               (state.result === "stopped" && Boolean(state.error)) ||

@@ -3217,3 +3217,166 @@ test("interrupted proposal apply batch excludes unsent proposals from general re
     expect(calls).toEqual(["status/11", "status/15", "apply/11", "apply/15"]);
   }
 });
+
+test("terminal error on status-only conflict task is excluded from replay while unsent status tasks stay retryable", async () => {
+  // Case 1: Preparing conflict proposal fails with terminal error -> excluded from Reintentar pendientes with guidance
+  {
+    const { panel } = fixture();
+    const sid = [...panel.sessions.keys()][0]!;
+    const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+    const calls: string[] = [];
+    let statusPolls = 0;
+    let fail14 = true;
+
+    const send = async (path: string, { body }: { body: URLSearchParams }) => {
+      const key = body.get("action") + "/" + body.get("pr");
+      calls.push(key);
+      if (key === "status/11") {
+        statusPolls++;
+        if (statusPolls === 1) {
+          return Response.json({ csrf: data.csrf, result: "preparing" });
+        }
+        return Response.json({
+          csrf: data.csrf,
+          result: "error",
+          error: "El conflicto supera el tamaño máximo.",
+        });
+      }
+      if (key === "astra/14" && fail14) {
+        fail14 = false;
+        return new Response("stale", { status: 409 });
+      }
+      return panel.handle(
+        new Request(origin + path, {
+          method: "POST",
+          body,
+          headers: { cookie: "__Host-stitch=" + sid, origin },
+        }),
+      );
+    };
+
+    const clock = createFakeClock(1_700_000_000_000);
+    const h = dialogHarness(send, data, clock);
+    const pr11 = {
+      ...data.rows.find((r) => r.num === 11)!,
+      conflictFix: { ...data.rows.find((r) => r.num === 11)!.conflictFix!, result: "preparing" },
+    };
+    const pr14 = data.rows.find((r) => r.num === 14)!;
+
+    h.client.unblockDialog([pr11, pr14]);
+    const root = h.getPanel();
+
+    for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+      const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+      for (const input of rowInputs) {
+        input.checked = true;
+        input.onchange?.();
+      }
+    }
+    h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+    for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+      consent.checked = true;
+      consent.onchange?.();
+    }
+    const runPromise = h
+      .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>;
+
+    // Allow initial status/11 (preparing) + astra/14 (409) to complete, then advance polling timer
+    await new Promise((r) => setTimeout(r, 0));
+    clock.advanceBy(1500);
+    await runPromise;
+
+    expect(calls).toEqual(["status/11", "astra/14", "status/11"]);
+    const statusNodes = h.findAll(
+      h.findAll(root, (n) => n.className === "unblock-results")[0]!,
+      (n) => n.tag === "span" && n.className === "orange",
+    );
+    expect(statusNodes[0]!.textContent).toBe(
+      "El conflicto supera el tamaño máximo. Pedí una nueva propuesta eligiendo modelo y autorizando la facturación por API.",
+    );
+
+    const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+    const footerButtons = h.findAll(footer, (n) => n.tag === "button");
+    expect(footerButtons.map((b) => b.textContent)).toEqual([
+      "Cerrar",
+      "Reintentar pendientes (1)",
+    ]);
+
+    // Retrying submits ONLY astra/14 and never replays the failed status/11 task
+    await (footerButtons[1]!.onclick?.() as unknown as Promise<void>);
+    expect(calls).toEqual(["status/11", "astra/14", "status/11", "astra/14"]);
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+    ]);
+  }
+
+  // Case 2: Unsent status-only task (stopped before sending) stays retryable in place
+  {
+    const { panel } = fixture();
+    const sid = [...panel.sessions.keys()][0]!;
+    const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+    const calls: string[] = [];
+    let stopOnFirst = true;
+
+    const send = async (_path: string, { body }: { body: URLSearchParams }) => {
+      const key = body.get("action") + "/" + body.get("pr");
+      calls.push(key);
+      if (key === "status/11" && stopOnFirst) {
+        stopOnFirst = false;
+        const stopBtn = h.findAll(
+          h.getPanel(),
+          (n) => n.tag === "button" && n.textContent === "Detener",
+        )[0];
+        stopBtn?.onclick?.();
+      }
+      return Response.json({
+        csrf: data.csrf,
+        result: "proposed",
+        id: "prop-" + body.get("pr"),
+        changes: [],
+        blocks: [],
+      });
+    };
+
+    const h = dialogHarness(send, data);
+    const pr11 = {
+      ...data.rows.find((r) => r.num === 11)!,
+      conflictFix: { ...data.rows.find((r) => r.num === 11)!.conflictFix!, result: "proposed" },
+    };
+    const pr15 = { ...pr11, num: 15, sha: sha(15), title: "PR 15" };
+
+    h.client.unblockDialog([pr11, pr15]);
+    const root = h.getPanel();
+
+    for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+      const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+      for (const input of rowInputs) {
+        input.checked = true;
+        input.onchange?.();
+      }
+    }
+    h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+    await (h
+      .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    expect(calls).toEqual(["status/11"]);
+    const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+    const footerButtons = h.findAll(footer, (n) => n.tag === "button");
+    expect(footerButtons.map((b) => b.textContent)).toEqual([
+      "Cerrar",
+      "Reintentar pendientes (1)",
+      "Aplicar propuestas",
+    ]);
+
+    // Retrying submits the unsent status/15 task and adds its proposal alongside #11
+    await (footerButtons[1]!.onclick?.() as unknown as Promise<void>);
+    expect(calls).toEqual(["status/11", "status/15"]);
+    expect(h.findAll(root, (n) => n.className === "unblock-proposal")).toHaveLength(2);
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+      "Aplicar propuestas",
+    ]);
+  }
+});
