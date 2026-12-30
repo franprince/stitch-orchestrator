@@ -470,7 +470,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       </div>
     </div>
   </div>
-</dialog>`;
+</dialog>`.replace(/\n[ \t]+/g, "\n");
 
 export function dashboardPage(
   data: DashboardSnapshot,
