@@ -155,11 +155,6 @@ def queue(managed=False, completion=None, ack=None, recover=None, decline=None, 
 
 def _read_snapshot():
     data = queue(snapshot=True)
-    if isinstance(data, list):
-        managed = queue(managed=True)
-        if not isinstance(managed, dict):
-            raise ValueError("Invalid managed queue response")
-        return dict(managed, requests=data)
     if not isinstance(data, dict):
         raise ValueError("Invalid queue snapshot")
     return data

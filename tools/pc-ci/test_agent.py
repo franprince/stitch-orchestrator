@@ -369,6 +369,15 @@ assert not agent.production_step({})
         prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
         loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
         queued_req = dict(self.q, repo=managed_repo)
+        group_offer_req = dict(
+            self.q,
+            repo=managed_repo,
+            pr=72,
+            run=702,
+            branch="stitch/integration-grp",
+            loop=True,
+            groupOffer="e" * 64,
+        )
         ssh_calls = []
 
         def legacy_queue(managed=False, completion=None, ack=None, snapshot=False):
@@ -380,8 +389,11 @@ assert not agent.production_step({})
                     "production": prod_release,
                     "loopChecks": [loop_req],
                 }
-            # Older worker ignores "snapshot" arg and returns the default requests list.
-            return [queued_req]
+            if snapshot:
+                # Older worker ignores "snapshot" arg and returns default requests without groupOffer.
+                return [queued_req]
+            # Explicit offers query returns both ordinary requests and group offers.
+            return [queued_req, group_offer_req]
 
         class StopLoop(BaseException):
             pass
@@ -397,7 +409,7 @@ assert not agent.production_step({})
             ), patch.object(
                 a, "process_loop", side_effect=lambda chk: loop_calls.append(chk) or True
             ), patch.object(
-                a, "process", side_effect=lambda req: proc_calls.append(req) or True
+                a, "process", side_effect=lambda req: (proc_calls.append(req), bool(req.get("groupOffer")))[1]
             ), patch.object(
                 a, "postmerge_step", return_value=False
             ), patch.object(a.time, "sleep", side_effect=StopLoop()):
@@ -408,17 +420,17 @@ assert not agent.production_step({})
             self.assertEqual(a.NATIVE, {managed_repo, native_repo})
             self.assertEqual(prod_calls, [prod_release])
             self.assertEqual(loop_calls, [loop_req])
-            self.assertEqual(proc_calls, [queued_req])
+            self.assertEqual(proc_calls, [queued_req, group_offer_req])
             self.assertEqual(
                 ssh_calls,
                 [
-                    dict(managed=False, snapshot=True), dict(managed=True, snapshot=False),
-                    dict(managed=False, snapshot=True), dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=True),
+                    dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=False),
                 ],
             )
-            self.assertNotIn(dict(managed=False, snapshot=False), ssh_calls)
 
-            # Without production/loop work, a legacy worker list is reused directly with zero separate queue() calls.
+            # Without production/loop work, a legacy worker list still falls back to managed + offers.
             idle_ssh_calls = []
             idle_proc_calls = []
 
@@ -426,21 +438,29 @@ assert not agent.production_step({})
                 idle_ssh_calls.append(dict(managed=managed, snapshot=snapshot))
                 if managed:
                     return {"projects": [managed_repo], "fallback": [managed_repo], "loopChecks": []}
-                return [queued_req]
+                if snapshot:
+                    return [queued_req]
+                return [queued_req, group_offer_req]
 
             with patch.object(a, "queue", idle_legacy_queue), patch.object(
-                a, "process", side_effect=lambda req: idle_proc_calls.append(req) or True
+                a, "process", side_effect=lambda req: (idle_proc_calls.append(req), bool(req.get("groupOffer")))[1]
             ), patch.object(
                 a, "postmerge_step", return_value=False
             ), patch.object(a.time, "sleep", side_effect=StopLoop()):
                 with self.assertRaises(StopLoop):
                     a.main()
 
-            self.assertEqual(idle_proc_calls, [queued_req])
-            self.assertEqual(idle_ssh_calls, [dict(managed=False, snapshot=True), dict(managed=True, snapshot=False)])
-            self.assertNotIn(dict(managed=False, snapshot=False), idle_ssh_calls)
+            self.assertEqual(idle_proc_calls, [queued_req, group_offer_req])
+            self.assertEqual(
+                idle_ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=True, snapshot=False),
+                    dict(managed=False, snapshot=False),
+                ],
+            )
 
-            # Non-dict managed response fails closed rather than silently emptying projects.
+            # Non-dict snapshot response fails closed so main() uses managed + offers.
             with patch.object(a, "queue", lambda managed=False, snapshot=False: []):
                 with self.assertRaises(ValueError):
                     a._read_snapshot()
@@ -965,6 +985,15 @@ assert not agent.production_step({})
         legacy_processed = []
         failure_processed = []
         legacy_req = dict(self.q, repo="franprince/managed-demo", pr=71, run=701)
+        legacy_offer = dict(
+            self.q,
+            repo="franprince/managed-demo",
+            pr=73,
+            run=703,
+            branch="stitch/integration-grp",
+            loop=True,
+            groupOffer="d" * 64,
+        )
         failure_req = dict(self.q, repo="franprince/managed-demo", pr=72, run=702)
 
         def extract_remote(cmd):
@@ -987,7 +1016,9 @@ assert not agent.production_step({})
                 return json.dumps([legacy_req]).encode()
             if remote_cmd == "bun src/pc-queue.ts managed":
                 return b'{"projects":["franprince/managed-demo"],"fallback":["franprince/managed-demo"],"loopChecks":[]}'
-            raise AssertionError(f"Unexpected separate query on legacy list response: {remote_cmd}")
+            if remote_cmd == "bun src/pc-queue.ts offers":
+                return json.dumps([legacy_req, legacy_offer]).encode()
+            raise AssertionError(f"Unexpected remote command on legacy list response: {remote_cmd}")
 
         def fake_failure_check_output(cmd, timeout=None):
             remote_cmd = extract_remote(cmd)
@@ -1020,7 +1051,7 @@ assert not agent.production_step({})
             with patch.dict(os.environ, {"STITCH_SSH": "ops@example.test"}, clear=False), patch.object(
                 a.subprocess, "check_output", fake_legacy_check_output
             ), patch.object(
-                a, "process", side_effect=lambda req: legacy_processed.append(req) or True
+                a, "process", side_effect=lambda req: (legacy_processed.append(req), bool(req.get("groupOffer")))[1]
             ), patch.object(
                 a, "postmerge_step", return_value=False
             ), patch.object(a.time, "sleep", side_effect=StopLoop()):
@@ -1043,8 +1074,8 @@ assert not agent.production_step({})
             a.NATIVE.update(saved_native)
 
         self.assertEqual(commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts offers"])
-        self.assertEqual(legacy_commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed"])
-        self.assertEqual(legacy_processed, [legacy_req])
+        self.assertEqual(legacy_commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts offers"])
+        self.assertEqual(legacy_processed, [legacy_req, legacy_offer])
         self.assertEqual(failure_commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts offers"])
         self.assertEqual(failure_processed, [failure_req])
         self.assertIn(f"`{main_query}`", readme, f"tools/pc-ci/README.md must document `{main_query}`")
@@ -1052,15 +1083,13 @@ assert not agent.production_step({})
         self.assertIn("`bun src/pc-queue.ts offers`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts offers`")
 
         sentences = re.split(r"(?<=[.!?])\s+", readme)
-        legacy_sentences = [s for s in sentences if "worker anterior devuelve una lista" in s]
-        self.assertEqual(len(legacy_sentences), 1, "tools/pc-ci/README.md must describe the legacy worker list response")
-        self.assertIn("reutiliza esa lista", legacy_sentences[0], "legacy list sentence must state that the agent reuses that list")
-        self.assertNotIn("luego `bun src/pc-queue.ts offers` por separado", legacy_sentences[0], "legacy list sentence must not claim requests are queried separately")
-        failure_sentences = [s for s in sentences if "Si la instantánea falla" in s]
-        self.assertEqual(len(failure_sentences), 1, "tools/pc-ci/README.md must describe the snapshot failure fallback")
-        self.assertIn("`bun src/pc-queue.ts managed`", failure_sentences[0], "snapshot failure sentence must mention managed fallback")
-        self.assertIn("`bun src/pc-queue.ts offers` por separado", failure_sentences[0], "snapshot failure sentence must mention separate requests fallback")
-        self.assertNotIn("worker anterior devuelve una lista", failure_sentences[0], "snapshot failure sentence must not conflate legacy list responses with separate requests")
+        fallback_sentences = [s for s in sentences if "Si la instantánea falla" in s]
+        self.assertEqual(len(fallback_sentences), 1, "tools/pc-ci/README.md must describe the snapshot fallback")
+        self.assertIn("worker anterior devuelve una lista", fallback_sentences[0], "fallback sentence must cover legacy list responses")
+        self.assertIn("`bun src/pc-queue.ts managed`", fallback_sentences[0], "fallback sentence must mention managed fallback")
+        self.assertIn("`bun src/pc-queue.ts offers` por separado", fallback_sentences[0], "fallback sentence must mention separate offers fallback")
+        self.assertIn("ofertas conjuntas", fallback_sentences[0], "fallback sentence must explain group offers recovery")
+        self.assertNotIn("reutiliza esa lista", readme, "README must not claim the filtered legacy list is reused without offers")
 
     def test_main_falls_back_to_separate_requests_when_stale_snapshot_refresh_fails(self):
         import subprocess
@@ -1254,6 +1283,75 @@ assert not agent.production_step({})
             with self.assertRaisesRegex(ValueError, "Invalid thermal inspection"):
                 a.queue(decline="not-a-valid-hex-id")
             run.assert_not_called()
+
+    def test_legacy_worker_recovers_group_offers_without_duplicating_requests(self):
+        import json
+
+        managed_repo = "franprince/managed-demo"
+        ordinary_req = dict(self.q, repo=managed_repo, pr=71, run=701)
+        group_offer_req = dict(
+            self.q,
+            repo=managed_repo,
+            pr=72,
+            run=702,
+            branch="stitch/integration-grp",
+            loop=True,
+            groupOffer="f" * 64,
+        )
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            for default_list, offers_list in (
+                ([ordinary_req], [ordinary_req, group_offer_req]),
+                ([], [group_offer_req]),
+            ):
+                with self.subTest(default_count=len(default_list)):
+                    commands = []
+                    processed = []
+
+                    def fake_check_output(cmd, timeout=None):
+                        remote = cmd[-1]
+                        remote_cmd = remote.split('docker exec "$id" ', 1)[1]
+                        commands.append(remote_cmd)
+                        if remote_cmd == "bun src/pc-queue.ts snapshot":
+                            return json.dumps(default_list).encode()
+                        if remote_cmd == "bun src/pc-queue.ts managed":
+                            return json.dumps(
+                                {"projects": [managed_repo], "fallback": [managed_repo], "loopChecks": []}
+                            ).encode()
+                        if remote_cmd == "bun src/pc-queue.ts offers":
+                            return json.dumps(offers_list).encode()
+                        raise AssertionError(f"Unexpected remote command: {remote_cmd}")
+
+                    def fake_process(req):
+                        processed.append(req)
+                        return bool(req.get("groupOffer"))
+
+                    with patch.dict(os.environ, {"STITCH_SSH": "ops@example.test"}, clear=False), patch.object(
+                        a.subprocess, "check_output", fake_check_output
+                    ), patch.object(
+                        a, "process", side_effect=fake_process
+                    ), patch.object(
+                        a, "reconcile", return_value=None
+                    ), patch.object(
+                        a.native, "reconcile", return_value=None
+                    ), patch.object(
+                        a, "postmerge_step", return_value=False
+                    ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                        with self.assertRaises(StopLoop):
+                            a.main()
+
+                    self.assertEqual(processed, offers_list)
+                    self.assertEqual(commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts offers"])
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
 
 
 class GroupPickup(unittest.TestCase):
