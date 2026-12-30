@@ -89,6 +89,8 @@ function pullRead(pr: number): (path: string) => boolean {
     pull,
     "branches/develop",
     "issues/" + pr + "/comments?per_page=100",
+    "issues/" + pr + "/comments?per_page=100&page=2",
+    "issues/" + pr + "/comments?per_page=100&page=3",
     pull + "/reviews?per_page=100",
     pull + "/comments?per_page=100",
   ]);

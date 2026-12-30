@@ -194,7 +194,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
+    "El CI falló. Si al PR original solo le falta la aprobación de Loop o de alcance, otros PRs del proyecto pueden avanzar.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [

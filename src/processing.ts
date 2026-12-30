@@ -1,4 +1,10 @@
-import { autonomousHold, groupableRecovery, projectOwner, reservations } from "./auto-recovery";
+import {
+  autonomousHold,
+  canYieldRetry,
+  groupableRecovery,
+  projectOwner,
+  reservations,
+} from "./auto-recovery";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
@@ -107,6 +113,12 @@ const githubOnly =
 
 const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
 
+export function projectRetry(batches: Batch[]) {
+  return batches.find(
+    (b) => b.state === "requeued" || (b.state === "retryQueued" && !canYieldRetry(b)),
+  );
+}
+
 // A queued replacement normally has project priority. Only a confirmed
 // admission wait lets the planner consider unrelated PRs in this cycle.
 export function displayReservation(reserved: Map<number, Batch>, worker: Worker) {
@@ -152,7 +164,7 @@ export function processingFor({
       const active = batches.find((b) => activeReasons[b.state]);
       const held = reservations(batches, repo);
 
-      const retry = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
+      const retry = projectRetry(batches);
       const pc = !stop && !active ? worker.projectCIWait(repo, batches, hasNewerBatch) : undefined;
       const pcReason =
         pc &&

@@ -110,12 +110,17 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False, completion=None, ack=None, recover=None, decline=None):
+def queue(managed=False, completion=None, ack=None, recover=None, decline=None, group=None):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
               'sudo -n docker exec "$id" bun src/')
-    if recover is not None:
+    if group is not None:
+        operation, key = group
+        if operation not in ("claim-group", "release-group") or not re.fullmatch("[a-f0-9]{64}", key):
+            raise ValueError("Invalid group request")
+        remote += "pc-queue.ts " + operation + " " + key
+    elif recover is not None:
         hosted, pc = recover
         if type(hosted) is not int or type(pc) is not int or not 0 < hosted < pc:
             raise ValueError("Invalid release runs")
@@ -134,7 +139,7 @@ def queue(managed=False, completion=None, ack=None, recover=None, decline=None):
             raise ValueError("Invalid production result")
         remote += "production-pc.ts %s %s %d" % completion
     else:
-        remote += "pc-queue.ts managed" if managed else "pc-queue.ts"
+        remote += "pc-queue.ts managed" if managed else "pc-queue.ts offers"
     if not host:
         raise ValueError("Missing SSH target")
     output = subprocess.check_output(
@@ -516,6 +521,17 @@ def process(q, eligible=None):
             api(repo, path + "/" + LABEL, method="DELETE")
         receipt.touch(exist_ok=False)
         api(repo, path, {"labels": [LABEL]}, "POST")
+    elif q.get("groupOffer"):
+        token = queue(group=("claim-group", q["groupOffer"]))
+        if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{64}", token):
+            return False
+        try:
+            run_vm(repo, action)
+        finally:
+            queue(group=("release-group", token))
+    elif q.get("loop") and q["branch"].startswith("stitch/integration-"):
+        # An older worker does not support atomic pickup.
+        return False
     else:
         run_vm(repo, action)
     return True

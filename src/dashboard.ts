@@ -43,7 +43,7 @@ import {
 import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
-import { displayReservation, processingFor } from "./processing";
+import { displayReservation, processingFor, projectRetry } from "./processing";
 import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
@@ -220,7 +220,7 @@ function batchProgress(
   return turns.flatMap<BatchProgress>((turn) => {
     const { repo, eligible } = turn;
     const batches = projects.get(repo) ?? [];
-    const pending = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
+    const pending = projectRetry(batches);
     const reserved = reservations(batches, repo);
     const { owner: project, loopWait } = displayReservation(reserved, worker);
     const owner = pending ?? project;
@@ -866,7 +866,13 @@ export class Dashboard {
               reason: "La evaluación del diff no autorizó el procesamiento automático.",
               manual: true,
             });
-          if (result === "refreshing" || result === "updated")
+          if (result === "refreshing")
+            blocks.set(key, {
+              reason: "Esperando el próximo turno para actualizar la rama con develop.",
+              manual: false,
+              retryAt: this.protectedReviews.nextRefreshAt() || now + 30_000,
+            });
+          if (result === "updated")
             blocks.set(key, {
               reason: "Esperando la actualización de la rama con develop y el nuevo CI.",
               manual: false,
@@ -896,6 +902,12 @@ export class Dashboard {
                   : "Falta confirmar el diff. El worker volverá a consultar GitHub.",
               manual: false,
               retryAt: now + 5 * 60_000,
+            });
+          if (result === "review_pending")
+            blocks.set(key, {
+              reason: "Esperando la revisión requerida en GitHub.",
+              manual: false,
+              retryAt: now + 60_000,
             });
           if (result === "checking")
             blocks.set(key, {

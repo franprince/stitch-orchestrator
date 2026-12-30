@@ -7104,3 +7104,291 @@ test("a temporary block lets another PR advance and expires for the same revisio
   savePRBlock(s.db, project, 8, head, { ...block, retryAt: now - 1 }, now);
   expect(await tick()).toEqual([8, 13, 14, 15]);
 });
+
+test("a direct import honors an explicit workflow or job after restart without becoming a writer", async () => {
+  for (const settings of [
+    { SAMPLE_APP_CI_WORKFLOW: "required.yml" },
+    { SAMPLE_APP_CI_JOBS: "Unit" },
+  ]) {
+    const s = fixture();
+    registeredProject(s.db, repo, "w", false);
+    s.cycle.writer = () => false;
+    Object.assign(s.cycle.env!, settings);
+    await s.boot().tick();
+    await s.boot().tick();
+    expect(s.events).toContain("loop_review");
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a historical PR leaves a stalled task eligible when all PR turns are in use", async () => {
+  for (const merged of [true, false]) {
+    const s = reviewFixture();
+    registeredProject(s.db, repo, "w", false);
+    registeredProject(s.db, "peer", "other", false);
+    s.db.run("UPDATE project_registry SET ci_pr=11,ci_at=? WHERE repo='peer'", [Date.now()]);
+    s.pr.merged = merged;
+    s.sync();
+    s.board.tasks.push({ ...s.task, id: "earlier", assessment: "a-old", insights: ["past"] });
+    delete s.task.pr;
+    s.task.state = "ACTIVE";
+    s.task.updated = Date.now() - 90_000_000;
+    s.loops.turns.planner = { db: s.db, limit: () => 1 };
+    await s.loops.tick();
+    expect(s.events).toEqual(merged ? ["fix t"] : []);
+    expect(occupiedSlots(projectUsage(s.db))).toBe(1);
+  }
+});
+
+test("task admission counts distinct linked PRs including drafts, separately from integration and task limits", async () => {
+  for (const mode of ["multiple", "duplicate", "draft", "disabled", "full"]) {
+    const s = fixture();
+    s.add();
+    registeredProject(s.db, repo, "w", false);
+    s.loops.turns.planner = { db: s.db, limit: () => 1 };
+    s.cycle.batchSize = () => 4;
+    s.cycle.writer = () => true;
+    if (mode === "disabled" || mode === "full") s.cycle.env!.LOOP_OPEN_PR_LIMIT = "0";
+    s.cycle.client = () => async (path, method, body) => {
+      const match = /^pulls\/(\d+)$/.exec(path);
+      if (match)
+        return {
+          ...s.pr,
+          number: Number(match[1]),
+          head: { ...s.pr.head, ref: "stitch/source-" + match[1] },
+        };
+      return s.api(path.replace(/^pulls\/\d+\//, "pulls/8/"), method, body);
+    };
+    if (mode === "multiple") {
+      const client = new StitchLoops(
+        "test",
+        () => "w",
+        () => false,
+        (async () =>
+          Response.json({
+            name: "workspaces/w/tasks/multi",
+            state: "COMPLETED",
+            artifacts: [8, 9].map((n) => ({
+              pullRequest: { url: "https://github.com/franprince/" + repo + "/pull/" + n },
+            })),
+          })) as unknown as typeof fetch,
+      );
+      const task = await client.readTask(repo, s.board, "multi");
+      expect(task.ambiguousPR).toBeTrue();
+      s.board.tasks.push(task);
+    }
+    for (let pr = 8; pr < 18; pr++) {
+      if (pr > 8)
+        s.db.run(
+          "INSERT INTO metrics SELECT repo,?,json_set(data,'$.num',?) FROM metrics WHERE num=8",
+          [pr, pr],
+        );
+      if (mode === "draft" && pr === 17)
+        s.db.run("UPDATE metrics SET data=json_set(data,'$.draft',json('true')) WHERE num=17");
+      if (mode === "multiple" && pr < 10) continue;
+      s.board.tasks.push({
+        ...s.task,
+        id: "task" + pr,
+        pr: mode === "duplicate" && pr === 17 ? 16 : pr,
+        assessment: "other" + pr,
+        goals: [],
+        insights: [],
+      });
+    }
+    if (mode === "full") {
+      s.loops.saveLimit(1, 0, 0);
+      s.board.tasks.push({
+        ...s.task,
+        pr: undefined,
+        id: "older",
+        goals: [],
+        insights: [],
+        state: "ACTIVE",
+        updated: Date.now(),
+      });
+    }
+    s.control.verdict = "wait";
+    await s.loops.tick();
+    expect({ mode, started: s.events.includes("start") }).toEqual({
+      mode,
+      started: mode === "duplicate" || mode === "disabled",
+    });
+  }
+});
+
+test("dated approvals and finished checks resume once before ordinary rotation in every project", async () => {
+  for (const project of [ownRepo, "bookmark-save", "new-import"]) {
+    const { s, rows, insert, tick } = bookmarkCodexRotation(project);
+    for (const row of rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+    expect(await tick()).toEqual([8, 9, 10, 11]);
+    // The offer predates our last visit. The response arrived afterwards.
+    insert(11, "approve");
+    insert(9, "approve");
+    insert(8, "approve", base);
+    insert(10, "approve", head, { failed: true });
+    expect(await tick()).toEqual([9, 11, 12, 13]);
+    const row = rows.find((r) => r.num === 11)!;
+    row.ciHead = head;
+    expect(await tick()).toEqual([11, 14, 15, 16]);
+    expect((await tick())[0]).toBe(17);
+    expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
+    savePRBlock(
+      s.db,
+      project,
+      11,
+      head,
+      { manual: false, reason: "Cooldown", retryAt: Date.now() - 1 },
+      Date.now(),
+    );
+    expect((await tick())[0]).toBe(11);
+  }
+});
+
+test("a verified solo handoff reaches the writer before unrelated inspections", async () => {
+  const { s, effects, project, review, rows, tick, insert } = bookmarkCodexRotation(ownRepo);
+  for (const row of rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+  const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+  group.individual(9, head);
+  await group.advance(new Map([[9, head]]));
+  insert(8, "approve");
+  const seen: number[] = [];
+  review.inspect = async (_repo, _board, t) => {
+    seen.push(t.pr!);
+    return { action: "handoff", note: "ready", base };
+  };
+  await tick(1);
+  expect(seen).toEqual([9]);
+  expect(s.db.query("SELECT key FROM loop_approvals").values()).toEqual([[project + "/9/" + head]]);
+});
+
+test("an accepted write waits for its poll without inspecting the same revision or dropping the selection", async () => {
+  const { s, effects, project, rows, tick, insert } = bookmarkCodexRotation();
+  for (const row of rows) row.createdAt = "2026-12-12T00:00:00Z";
+  const boot = () => new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+  const group = boot();
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  insert(8, "approve");
+  const block = {
+    reason: "Updating",
+    manual: false,
+    retryAt: Date.now() + 30000,
+    retainTurn: true,
+  };
+  savePRBlock(s.db, project, 8, head, block, Date.now());
+  expect(await tick()).toEqual([9, 10, 11, 12]);
+  expect(boot().solo(8, head)).toBeTrue();
+  savePRBlock(s.db, project, 8, head, { ...block, retryAt: Date.now() - 1 }, Date.now());
+  expect((await tick())[0]).toBe(8);
+});
+
+test("both orders of conflicting multi-PR links block review, admission and direct merge", async () => {
+  for (const primary of [8, 9]) {
+    const s = fixture();
+    registeredProject(s.db, repo, "w", false);
+    s.cycle.writer = () => false;
+    const client = new StitchLoops(
+      "test",
+      () => "w",
+      () => false,
+      (async () =>
+        Response.json({
+          name: "workspaces/w/tasks/multi",
+          state: "COMPLETED",
+          artifacts: [primary, 17 - primary].map((n) => ({
+            pullRequest: { url: "https://github.com/franprince/" + repo + "/pull/" + n },
+          })),
+        })) as unknown as typeof fetch,
+    );
+    s.board.tasks.push(await client.readTask(repo, s.board, "multi"));
+    for (let i = 0; i < 2; i++) {
+      const loop = s.boot();
+      loop.turns.planner = { db: s.db, limit: () => 1 };
+      await loop.tick();
+      for (const num of [8, 9]) expect(loop.allowsReview(repo, num, head, base)).toBeFalse();
+    }
+    expect(s.events).not.toContain("loop_review");
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("the tenth linked draft counts outside the writer branch scope without gaining eligibility", async () => {
+  const s = fixture();
+  s.add();
+  registeredProject(s.db, repo, "w", false);
+  s.loops.turns.planner = { db: s.db, limit: () => 1 };
+  const metrics = new Metrics(s.db);
+  const pulls = Array.from({ length: 10 }, (_, i) => ({
+    number: 23 + i,
+    title: "Open",
+    state: "OPEN",
+    updatedAt: new Date().toISOString(),
+    baseRefName: "develop",
+    headRefName: (i === 9 ? "feature/" : "stitch/") + i,
+    isCrossRepository: false,
+    headRefOid: head,
+    isDraft: true,
+    additions: 1,
+    deletions: 1,
+    files: { totalCount: 1, nodes: [{ path: "file.ts", changeType: "MODIFIED" }] },
+    commits: { totalCount: 1 },
+    reviews: { totalCount: 0, nodes: [] },
+    labels: { nodes: [] },
+  }));
+  for (const row of pulls)
+    s.board.tasks.push({
+      ...s.task,
+      pr: row.number,
+      id: "task" + row.number,
+      goals: [],
+      insights: [],
+      assessment: "other" + row.number,
+    });
+  const sync = () =>
+    metrics.sync(repo, (async () =>
+      Response.json({
+        data: { repository: { pullRequests: { nodes: pulls, pageInfo: { hasNextPage: false } } } },
+      })) as unknown as typeof fetch);
+  await sync();
+  expect(metrics.pullRows(repo, 32)).toEqual([]);
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  pulls[9].state = "CLOSED";
+  await sync();
+  await s.loops.tick();
+  expect(s.events).toContain("start");
+});
+
+test("legacy batch capacity counts every distinct open task artifact", async () => {
+  const s = fixture();
+  s.add();
+  s.cycle.writer = () => true;
+  s.cycle.batchSize = () => 2;
+  s.db.run("INSERT INTO metrics SELECT repo,9,json_set(data,'$.num',9) FROM metrics WHERE num=8");
+  s.board.tasks.push({
+    ...s.task,
+    id: "else",
+    goals: [],
+    insights: [],
+    assessment: "else",
+    ambiguousPR: true,
+    otherPRs: [9],
+  });
+  s.control.verdict = "wait";
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  s.db.run("UPDATE metrics SET data=json_set(data,'$.state','CLOSED') WHERE num=9");
+  await s.loops.tick();
+  expect(s.events).toContain("start");
+});
+
+test("a matching approval still wakes once on green CI more than an hour after the offer", async () => {
+  const { s, rows, insert, tick } = bookmarkCodexRotation("new-import");
+  for (const row of rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+  insert(9, "approve");
+  expect((await tick())[0]).toBe(9);
+  s.db.run("UPDATE loop_effects SET created=? WHERE id='receipt9'", [Date.now() - 61 * 60000]);
+  rows.find((r) => r.num === 9)!.ciHead = head;
+  expect(await tick()).toEqual([9, 12, 13, 14]);
+  expect((await tick())[0]).toBe(15);
+});

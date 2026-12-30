@@ -44,9 +44,18 @@ export function savePRBlock(
         db.run("DELETE FROM loop_pr_blocks WHERE repo=? AND pr=? AND sha=?", [repo, pr, sha]);
       return;
     }
+    // Upgrade the old single-row-per-PR table under the same write lock.
+    const upgrade = db
+      .query("SELECT 1 FROM pragma_table_info('loop_pr_blocks') WHERE name='sha' AND pk=0")
+      .get();
+    if (upgrade) db.run("ALTER TABLE loop_pr_blocks RENAME TO previous_pr_blocks");
     db.run(
-      "CREATE TABLE IF NOT EXISTS loop_pr_blocks(repo TEXT,pr INTEGER,sha TEXT,data TEXT,PRIMARY KEY(repo,pr))",
+      "CREATE TABLE IF NOT EXISTS loop_pr_blocks(repo TEXT,pr INTEGER,sha TEXT,data TEXT,PRIMARY KEY(repo,pr,sha))",
     );
+    if (upgrade) {
+      db.run("INSERT INTO loop_pr_blocks SELECT repo,pr,sha,data FROM previous_pr_blocks");
+      db.run("DROP TABLE previous_pr_blocks");
+    }
     db.run("INSERT OR REPLACE INTO loop_pr_blocks VALUES(?,?,?,?)", [
       repo,
       pr,

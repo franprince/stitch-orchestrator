@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { Metrics } from "./metrics";
+import { Metrics, summarize } from "./metrics";
 import type { Repo } from "./queue";
 
 const repo: Repo = "nihongo-renshuu";
@@ -129,11 +129,28 @@ test("initial backfill without prior stamp requests first: 50 and writes eligibl
   expect(metrics.stamps().find((s) => s.repo === repo)?.stamp).toBeDefined();
 });
 
+test("the first incremental sync after upgrade discovers older open links outside the writer scope", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  const extra = makePR(71, { headRefName: "feature/linked", updatedAt: "2024-01-01T00:00:00Z" });
+  const calls: boolean[] = [];
+  await metrics.sync(repo, (async (_url, init) => {
+    const open = JSON.parse(String(init?.body)).query.includes("states:[OPEN]");
+    calls.push(open);
+    return pageResponse([extra], false, null);
+  }) as typeof fetch);
+  expect(calls).toEqual([false, true]);
+  expect([...metrics.otherOpenPRs(repo)]).toEqual([71]);
+  expect(metrics.rows()).toEqual([]);
+});
+
 test("incremental sync sends first: 10, stops at first node older than prev - 300000, and ignores older stitch PRs on same page", async () => {
   const db = new Database(":memory:");
   const metrics = new Metrics(db);
   const prevStamp = new Date(baseTime).toISOString();
   db.run("INSERT INTO fetched VALUES(?,?)", [repo, prevStamp]);
+  db.run("INSERT INTO loop_other_pulls VALUES(?, '[]')", [repo]);
 
   const tracker = trackDbWrites(db);
   const calls: { first: number; after: string | null }[] = [];
@@ -172,6 +189,7 @@ test("incremental sync paginates to page 2 when all 10 nodes on page 1 are newer
   const metrics = new Metrics(db);
   db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
 
+  db.run("INSERT INTO loop_other_pulls VALUES(?, '[]')", [repo]);
   const calls: { first: number; after: string | null }[] = [];
   const page1Nodes = Array.from({ length: 10 }, (_, i) =>
     makePR(200 - i, {
@@ -304,6 +322,7 @@ test("steady-state poll with all stale nodes updates fetched with zero metrics w
   const metrics = new Metrics(db);
   const prevStamp = new Date(baseTime).toISOString();
   db.run("INSERT INTO fetched VALUES(?,?)", [repo, prevStamp]);
+  db.run("INSERT INTO loop_other_pulls VALUES(?, '[]')", [repo]);
 
   const tracker = trackDbWrites(db);
   const calls: number[] = [];
@@ -1106,5 +1125,87 @@ test("loopPRStates and loopPRRows batch queries in chunks of 500 per repo with z
   } finally {
     JSON.parse = origParse;
     spy.restore();
+  }
+});
+
+test("a green rollup only hints at readiness on the exact latest head", () => {
+  const pr = makePR(156);
+  for (const [oid, state] of [
+    [pr.headRefOid, "SUCCESS"],
+    [pr.headRefOid, "PENDING"],
+    ["old", "SUCCESS"],
+  ]) {
+    const row = summarize(
+      {
+        ...pr,
+        commits: { totalCount: 1, nodes: [{ commit: { oid, statusCheckRollup: { state } } }] },
+      },
+      repo,
+    );
+    expect(row.ciHead).toBe(
+      oid === pr.headRefOid && state === "SUCCESS" ? pr.headRefOid : undefined,
+    );
+    expect(summarize(pr, repo, row).ciHead).toBeUndefined();
+  }
+});
+
+test("a denied optional CI rollup retries the same page without partial data, only in that project", async () => {
+  const metrics = new Metrics(new Database(":memory:"));
+  const calls: unknown[] = [];
+  const denied = {
+    type: "FORBIDDEN",
+    path: [
+      "repository",
+      "pullRequests",
+      "nodes",
+      0,
+      "commits",
+      "nodes",
+      0,
+      "commit",
+      "statusCheckRollup",
+    ],
+  };
+  const request = (async (_url: unknown, init: RequestInit) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    const hint = query.includes("statusCheckRollup");
+    calls.push([variables.repo, variables.first, variables.after, hint]);
+    if (hint && variables.repo === repo)
+      return Response.json({
+        errors: [denied],
+        data: {
+          repository: { pullRequests: { nodes: [makePR(77)], pageInfo: { hasNextPage: false } } },
+        },
+      });
+    return pageResponse([makePR(8)]);
+  }) as typeof fetch;
+  await metrics.sync(repo, request);
+  expect(metrics.rows().map((r) => [r.num, r.ciHead])).toEqual([[8, undefined]]);
+  await metrics.sync(repo, request);
+  await metrics.sync("spoty-stats", request);
+  expect(calls).toEqual([
+    [repo, 50, null, true],
+    [repo, 50, null, false],
+    [repo, 10, null, false],
+    // Older open PRs are refreshed in a second pass.
+    [repo, 50, null, false],
+    ["spoty-stats", 50, null, true],
+  ]);
+  for (const errors of [
+    [denied, { type: "FORBIDDEN", path: ["repository"] }],
+    [{ ...denied, type: "NOT_FOUND" }],
+    [{ type: "FORBIDDEN", path: ["repository", "statusCheckRollup"] }],
+    [denied],
+  ]) {
+    const other = new Metrics(new Database(":memory:"));
+    let tries = 0;
+    await expect(
+      other.sync(repo, (async () => {
+        tries++;
+        return Response.json({ errors });
+      }) as unknown as typeof fetch),
+    ).rejects.toThrow("GraphQL metrics unavailable");
+    expect(tries).toBe(errors.length === 1 && errors[0] === denied ? 2 : 1);
+    expect(other.rows()).toEqual([]);
   }
 });
