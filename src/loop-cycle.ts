@@ -82,7 +82,13 @@ type Context = {
 const unknown = "Envío sin confirmar. Esperando a Stitch.";
 const refused = "Stitch rechazó la solicitud.";
 const deliveryNote = (state: string, sent: string) =>
-  state === "sent" ? sent : state === "refused" ? refused : unknown;
+  state === "deferred"
+    ? "Esperando el turno del proyecto."
+    : state === "sent"
+      ? sent
+      : state === "refused"
+        ? refused
+        : unknown;
 const syncing = "Esperando la sincronización con Stitch.";
 const credits = "Cupo de modelos agotado.";
 const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
@@ -186,6 +192,7 @@ export class LoopCycle {
   constructor(
     private db: Database,
     config: CycleConfig,
+    reserve?: LoopEffects["reserve"],
   ) {
     db.run(
       `CREATE TABLE IF NOT EXISTS loop_streaks(subject TEXT PRIMARY KEY,evidence TEXT NOT NULL,attempts INTEGER NOT NULL, execution TEXT NOT NULL);
@@ -205,7 +212,7 @@ export class LoopCycle {
       save: db.query("INSERT OR REPLACE INTO loop_streaks VALUES(?,?,?,?)"),
       clear: db.query("DELETE FROM loop_streaks WHERE subject=?"),
     };
-    this.effects = new LoopEffects(db);
+    this.effects = new LoopEffects(db, reserve);
     this.regressions = new LoopRegressions(db);
     this.review = new LoopReview(db, this.effects, config);
     this.providers = this.review.reviews;
@@ -1508,6 +1515,7 @@ export class LoopCycle {
           "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
         ),
     );
+    if (receipt.state === "deferred") return receipt.note;
     return receipt.state === "refused"
       ? refused
       : "Detención solicitada sin confirmar. Se conserva el turno.";
@@ -1558,13 +1566,14 @@ export class LoopCycle {
         "archive",
         () => this.api.archiveTask(repo, board, t.id),
       );
-      if (result.state !== "sent") return result.state === "refused" ? refused : unknown;
+      if (result.state !== "sent") return deliveryNote(result.state, "");
       etags = await Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key)));
     }
     // Never resolve a shared issue based on one of several owners.
     let stop = false;
     let sawRefused = false;
     let sawUnknown = false;
+    let deferred: string | undefined;
     await mapWithConcurrency(
       activeKeys,
       GOAL_CONCURRENCY,
@@ -1591,7 +1600,8 @@ export class LoopCycle {
         );
         if (receipt.state !== "sent") {
           stop = true;
-          if (receipt.state === "refused") sawRefused = true;
+          if (receipt.state === "deferred") deferred = receipt.note;
+          else if (receipt.state === "refused") sawRefused = true;
           else sawUnknown = true;
         }
       },
@@ -1599,6 +1609,7 @@ export class LoopCycle {
     );
     if (sawRefused) return refused;
     if (sawUnknown) return unknown;
+    if (deferred) return deferred;
 
     return syncing;
   }

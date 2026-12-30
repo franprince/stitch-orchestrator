@@ -369,6 +369,46 @@ function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "ap
   };
 }
 
+test("Loop admits a real review after discovery and leaves no receipt if another project wins", async () => {
+  const s = reviewFixture();
+  registeredProject(s.db, repo, "w", false);
+  registeredProject(s.db, "peer", "other", false);
+  s.loops.turns.planner = { db: s.db, limit: () => 1 };
+  const original = s.cycle.client!;
+  const readings: number[] = [];
+  let compete = true;
+  s.cycle.client = (...args) => {
+    const api = original(...args);
+    return async (...call) => {
+      readings.push(occupiedSlots(projectUsage(s.db)));
+      if (compete) {
+        compete = false;
+        s.db.run("UPDATE project_registry SET ci_at=?,ci_pr=1 WHERE repo='peer'", [Date.now()]);
+      }
+      return api(...call);
+    };
+  };
+  const during: string[][] = [];
+  const request = s.cycle.request!;
+  s.cycle.request = (async (...args: Parameters<typeof fetch>) => {
+    during.push(projectUsage(s.db).reserved);
+    return request(...args);
+  }) as typeof fetch;
+  await s.loops.tick();
+  expect(readings[0]).toBe(0);
+  expect(during).toEqual([]);
+  expect(s.db.query("SELECT state FROM loop_effects WHERE kind='routine-review'").all()).toEqual(
+    [],
+  );
+  s.db.run("UPDATE project_registry SET ci_at=NULL,ci_pr=NULL WHERE repo='peer'");
+  await s.loops.tick();
+  expect(during).toEqual([[repo]]);
+  expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 8 }]);
+  expect(s.db.query("SELECT lease FROM project_registry WHERE repo=?").get(repo)).toEqual({
+    lease: 0,
+  });
+});
+
 test("Claude routine reviews a Loop PR with zero API credit and requires its exact session, base and CI", async () => {
   const s = reviewFixture();
   await s.loops.tick();
@@ -6797,6 +6837,27 @@ async function independentFixture(limit = 4) {
   s.board.activeInsights!.push({ ...issue, id: "j" });
   return { ...s, working };
 }
+
+test("PC offers can queue at capacity and pickup wins against a concurrent Loop write", async () => {
+  const s = await independentFixture(1);
+  registeredProject(s.db, "peer", "other");
+  s.db.run("UPDATE project_registry SET ci_at=?,ci_pr=1 WHERE repo='peer'", [Date.now()]);
+  await s.loops.tick();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  expect(await s.take()).toBeNull();
+  s.db.run("UPDATE project_registry SET ci_at=NULL,ci_pr=NULL WHERE repo='peer'");
+  const turns = s.loops.turns;
+  const done = await turns.acquire(repo, "scan", () => true);
+  expect(done).toBeFunction();
+  try {
+    const job = await s.take();
+    expect(job?.change.pr).toBe(8);
+    expect(turns.reserveLoop(repo, "loop")).toBeUndefined();
+    expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 8 }]);
+  } finally {
+    done?.();
+  }
+});
 
 test("one independent PC review can use the only turn while the project's writer stays exclusive", async () => {
   const s = await independentFixture(1);

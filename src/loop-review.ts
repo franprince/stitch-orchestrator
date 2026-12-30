@@ -687,6 +687,7 @@ export class LoopReview {
           throw Error("Unconfirmed close");
         return vote.reason;
       });
+      if (receipt.state === "deferred") return hold(receipt.note);
       return (receipt.state === "unknown" ? retain : hold)(
         receipt.state === "sent"
           ? "Cierre confirmado. Sincronizando con Stitch."
@@ -803,6 +804,7 @@ export class LoopReview {
               return sha;
             },
           );
+          if (refresh.state === "deferred") return hold(refresh.note);
           if (refresh.state === "sent") return "updated";
           return retain("Actualización de la rama sin confirmar.");
         }
@@ -882,6 +884,14 @@ export class LoopReview {
       item.branch!,
       {
         ...fallback,
+        confirm: (check) => this.effects.commit(repo, () => fallback.confirm(check)),
+        save: (pc) => {
+          if (!pc) return fallback.save();
+          this.effects.commit(repo, () => {
+            fallback.save(pc);
+            return true;
+          });
+        },
         onPending: () => {
           activeCI = true;
         },
@@ -929,6 +939,7 @@ export class LoopReview {
       if (response?.merged !== true || !oid.test(response.sha)) throw Error("Unconfirmed merge");
       return String(response.sha);
     });
+    if (receipt.state === "deferred") return hold(receipt.note);
     return receipt.state === "sent"
       ? { action: "merged", note: "Merge confirmado. Sincronizando con Stitch." }
       : retain("Merge por confirmar.");

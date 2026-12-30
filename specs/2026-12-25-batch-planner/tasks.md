@@ -124,3 +124,11 @@ Verified locally on 2b1ed2b3 with Bun 1.4.5. Strict Biome, TypeScript, 1,593 Bun
 - [x] Verify behavior and update operator help, then run the repository checks (29, 30).
 
 Verified on e516fdd9 with Bun 1.4.5. Strict Biome, TypeScript, 1,601 Bun tests and 112 PC tests passed. The simulated GitHub and PC flow covered two base changes, approval while another task ran, missing CI, reselection and eventual merge. Production rollout and observed merges are separate checks.
+
+## Loop discovery and project turns
+
+- [x] Reproduce three spurious reservations beside a running CI (31).
+- [x] Separate scans from dispatch. Exercise queued offers, conflicting claims, four projects, reduced limits and reuse after release.
+- [x] Run the complete local checks and verify the operator guide and dashboard help.
+
+Verified locally on the change rebased onto f3805594 with Bun 1.4.5. Biome, TypeScript, 1,605 Bun tests and 112 PC tests passed. The regression failed on e516fdd9 with three reserved projects. The tests use simulated GitHub and reviewer responses. Production rollout is separate.

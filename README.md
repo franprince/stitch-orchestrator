@@ -256,6 +256,8 @@ El worker examina hasta 15 candidatos por proyecto en cada pasada. Agrupa los PR
 
 Si GitHub confirma que el bot está revisando el commit actual, el proyecto conserva el turno aunque el resumen del panel todavía muestre la revisión anterior. El worker vuelve a consultar GitHub. La observación de la revisión vence a los tres minutos si no se renueva. Un estado externo fallido bloquea la integración y los demás controles en curso conservan el turno.
 
+Loops puede consultar PRs, esperar resultados y dejar revisiones en cola sin reservar turnos de PR. Antes de enviar trabajo o iniciar una integración, vuelve a comprobar el cupo y quién está trabajando en ese proyecto. Por ejemplo, con un CI en curso, la PC puede tomar revisiones de otros tres proyectos aunque Loops esté consultando esos mismos PRs. Un quinto proyecto espera hasta que se libere un turno.
+
 Cuando un proyecto cede su turno durante la preparación, el planificador vuelve a probar los proyectos pendientes en el mismo ciclo. Puede ocupar los cuatro turnos si hay cuatro operaciones listas. Las ofertas en cola y las reservas temporales quedan fuera de **En proceso**.
 
 Si GitHub informa una base anterior en un PR seleccionado, el worker con permiso de escritura comprueba que sea antecesora de `develop`, revalida la aprobación y pide actualizar la rama con el commit esperado. Guarda el pedido antes del envío. El commit nuevo necesita revisión y CI propios. Si la preparación termina sin publicar, las fuentes vuelven a selección. Para el mismo commit se esperan cinco minutos. Los demás PRs pueden avanzar.
