@@ -6,13 +6,16 @@
 - [x] 4. Exercise authenticated controls and update operator help.
 - [x] 5. Simulate deployment, failed health, rollback and interrupted requests.
 - [x] 6. Fix the review findings: journal order, cancelled push checks, independent PC queues, reviews and nightly queueing while draining, the drain limit and the release history after a reserved start.
+- [x] 7. Exercise pending PC batches, admission deadlines and delayed nightly timeouts.
+- [x] 8. Verify packaged inputs, mixed push outcomes, failed downloads, independent queue reads and replica recovery.
+- [x] 9. Check help, backup and recovery instructions against the socket and controller.
 - [x] Run local checks and compare the implementation with the docs.
 
 ## Local verification
 
-Bun 1.4.5 passed the frozen install, Biome, typecheck, 1,615 Bun tests and 122 PC tests. Both production Dockerfiles built locally. The offline worker smoke test exercised a busy PC claim, container replacement, reservation continuity and resumed work. The dashboard smoke test kept a live batch through a failed UI replacement and rollback. The worker rollback and remote history checks used simulated Dokploy responses.
+After the rebase onto develop, Bun 1.4.5 passed the frozen install, Biome, lint, formatting, typecheck and 1,662 tests. All 133 PC tests passed. Regression cases cover a completed and a pending PC job during drain, the five-minute boundary, a nightly with a 15-minute timeout after a 20-minute wait, failed downloads, mixed workflow outcomes, replica replacement and lost SSH access.
 
-After the rebase onto develop and the review fixes, Bun 1.4.5 passed the frozen install, Biome, typecheck, 1,627 Bun tests and 128 PC tests. The worker Dockerfile built locally and the offline worker smoke test passed again. The UI image and the dashboard smoke test were not repeated. The release history load after a reserved start has a unit test for its trigger. The smoke test cannot observe the load.
+Both production Dockerfiles built locally. The offline worker smoke test exercised a busy PC claim, container replacement, reservation continuity and resumed work while the maintainer stayed up. The dashboard smoke test kept a live batch through a failed UI replacement and rollback. A unit test covers the release history trigger after a reserved start. Dokploy requests, health failures and remote history used simulated responses. Production activation remains pending.
 
 ## Rollout
 

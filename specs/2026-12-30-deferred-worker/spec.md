@@ -13,8 +13,12 @@ Fran approved the proposed maintainer, project worker, external deployment contr
 5. Reserve the idle worker before updating Dokploy. Verify the current target, history, image, revision, readiness and single instance. Restore a known healthy digest on confirmed failure. Recover interrupted requests without replaying unconfirmed writes or overwriting manual changes. A failure before a request is sent releases the worker. No credentials in the application, CI or browser for deployment.
 6. An outage of one worker does not stop the PC from serving the other. A replacement that starts reserved loads the release history once it is released.
 
+7. A draining worker continues polling previously admitted PC batches, shows them in the dashboard and never plans new batches. A nightly enqueued during that interval keeps its version and gets its full timeout on admission. The PC and worker agree at exactly five minutes without contact.
+8. Only changes to packaged backend inputs qualify. Check every required push workflow before treating a cancellation as eligible for a later build. Failures and incomplete evidence take precedence. Verify the downloaded image before refreshing a pending candidate.
+9. If a replica changes before dispatch, validate its identity and release the original reservation on the current replica. Lost connectivity keeps recovery pending. Roll back only on a confirmed deployment or health failure.
+
 ## Spec refinement
 
 The plan was already approved in the implementation request. Live installation, editing production and merging the PR are outside this change.
 
-The review of PR #427 found eight defects. Fran asked to rebase onto develop and fix all of them. Seven changed the code. The maintainer never offers a group, because the protected repository does not combine PRs, so its filter stays as it is. The 60 minute limit and the 30 minute reopening are implementation choices that Fran can change.
+Fran requested the review fixes and a rebase of PR #427 onto develop. The protected repository does not combine PRs, so the maintainer continues to exclude group offers. The 60-minute admission limit and 30-minute reopening are defaults for this implementation.

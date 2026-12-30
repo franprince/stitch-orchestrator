@@ -42,7 +42,7 @@ bun run --parallel --no-exit-on-error typecheck test test:pc-ci
 ## CI & Deployment Boundaries
 
 - `.github/workflows/ci.yml` runs the `Verify` job on every `pull_request` targeting `develop` and every `push` to `develop`.
-- Keep CI free of auto-merge and deployment credentials. Only the separately installed dashboard timer may automatically deploy verified UI-only merges from `develop`. Worker and mixed deployments remain manual.
+- Keep CI free of auto-merge and deployment credentials. The separately installed dashboard timer handles verified UI-only merges from `develop`. With [split workers and deferred updates](docs/deferred-worker.md), the optional PC controller may deploy verified backend-only changes to the idle projects worker. Mixed releases and the maintainer require manual deployment.
 
 ## TypeScript and Packaging Constraints
 
@@ -132,7 +132,7 @@ Follow [the two-service Dokploy guide](docs/dokploy-dashboard.md). For UI-only c
 
 ## Dokploy GHCR worker deployment procedure (manual)
 
-Worker deployments remain **manual**. Keep native Dokploy auto deploy disabled for both services. Never modify production from CI.
+Worker deployments are **manual by default**. Use this procedure for initial setup, mixed releases and the maintainer. The optional projects worker timer requires explicit installation and verification as described in [deferred updates](docs/deferred-worker.md). Keep native Dokploy auto deploy disabled for both services. Never modify production from CI.
 
 1. After a commit is merged to `develop`, wait for the `Container release` workflow (`verify` and `publish`) to succeed and copy the published `ghcr.io/franprince/stitch-orchestrator@sha256:...` digest (or commit SHA tag) from the workflow summary or checksum artifact.
 2. Verify the image's SLSA build provenance locally before deploying:
@@ -146,4 +146,4 @@ Worker deployments remain **manual**. Keep native Dokploy auto deploy disabled f
    - Existing environment variables (never copy secrets into git, Docker images, or logs).
    - Single replica (`replicas: 1`).
    - Internal port `3180` and persistent `/var/lib/stitch` SQLite volume.
-6. After deploy, confirm single-replica status, passing Docker/Dokploy `HEALTHCHECK` (`GET /health` returns HTTP `200` after the first completed tick), `Worker tick complete` logs, and HTTPS availability on `https://stitch.franprince.dev`.
+6. After manual deployment, confirm single-replica status, passing Docker/Dokploy `HEALTHCHECK` (`GET /health` returns HTTP `200` after the first completed tick), `Worker tick complete` logs, and HTTPS availability on `https://stitch.franprince.dev`.
