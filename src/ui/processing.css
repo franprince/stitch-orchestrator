@@ -373,6 +373,9 @@ dialog .processing-info {
 .unblock-panel {
   font-size: 13px;
 }
+.unblock-panel .dialog-actions {
+  flex-wrap: wrap;
+}
 .unblock-panel input {
   flex: none;
   width: 16px;
