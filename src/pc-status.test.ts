@@ -2243,3 +2243,97 @@ test("#help documents Respaldo en PC y lotes in default view and STITCH_PC_BILLI
   expect(collapsedDetailsBodies).toContain("STITCH_PC_BILLING");
   expect(collapsedDetailsBodies).toContain("Cola en PC");
 });
+
+test("403 permission refusal on STITCH_PC_BILLING is distinguished from 404 non-existent window across cache, snapshot, and healthDetail", async () => {
+  const now = Date.UTC(2026, 11, 30, 16, 0, 0);
+  const untilSec = Math.floor(now / 1000) + 1800;
+  let rateLimited = 0;
+  let response: () => Promise<unknown> = async () => ({ value: `pc:55:${untilSec}` });
+  const cache = new BillingRouteCache(
+    () => async (path) => {
+      expect(path).toBe("actions/variables/STITCH_PC_BILLING");
+      return response();
+    },
+    () => rateLimited,
+  );
+
+  // 1. Seed an active route, then simulate a 403 rate-limit (retryAt > 0):
+  //    must NOT be misclassified as unauthorized and must preserve unexpired route.
+  await cache.refresh({ repos: ["bookmark-save"], policy: "auto", stopped: false, now });
+  expect(cache.snapshot("auto", now)?.runId).toBe(55);
+  expect(cache.isUnauthorized("auto")).toBeFalse();
+
+  response = async () => {
+    rateLimited = now + 60_000;
+    throw new GitHubError(403, "GET", "actions/variables/STITCH_PC_BILLING");
+  };
+  await cache.refresh({ repos: ["bookmark-save"], policy: "auto", stopped: false, now });
+  expect(cache.snapshot("auto", now)?.runId).toBe(55);
+  expect(cache.isUnauthorized("auto")).toBeFalse();
+
+  // 2. Simulate a 403 permission refusal (retryAt === 0):
+  //    clears cached route and marks unauthorized instead of silently reporting no active window.
+  rateLimited = 0;
+  response = async () => {
+    throw new GitHubError(
+      403,
+      "GET",
+      "actions/variables/STITCH_PC_BILLING",
+      "actions_variables=read",
+    );
+  };
+  await cache.refresh({ repos: ["bookmark-save"], policy: "auto", stopped: false, now });
+  expect(cache.snapshot("auto", now)).toBeNull();
+  expect(cache.isUnauthorized("auto")).toBeTrue();
+  expect(cache.isUnauthorized("github")).toBeFalse();
+
+  // 3. Dashboard snapshot and healthDetail UI distinguish 403 unauthorized from 404 inactive.
+  const queue = new Queue(":memory:");
+  const dashboard = new Dashboard(
+    new Worker(queue),
+    new Releases(queue.db),
+    ["bookmark-save"],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+  );
+  dashboard.billingRoute = cache;
+
+  const snap403 = dashboard.snapshot("csrf");
+  expect(snap403.pcStatus.billing).toBeNull();
+  expect(snap403.pcStatus.billingUnauthorized).toBeTrue();
+
+  const dialog403 = await createHealthDetailHarness(snap403.pcStatus, now);
+  dialog403.api.healthDetail();
+  const billingText403 = dialog403.fieldValue(
+    dialog403.elements.get("detail-content"),
+    "Ruta por facturación",
+  );
+  expect(billingText403).not.toBe("Sin ventana activa");
+  expect(billingText403).toContain("sin permiso");
+
+  // Unrelated repository scope must not expose bookmark-save's unauthorized state.
+  const otherDashboard = new Dashboard(
+    new Worker(queue),
+    new Releases(queue.db),
+    ["other-repo"],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+  );
+  otherDashboard.billingRoute = cache;
+  expect(otherDashboard.snapshot("csrf").pcStatus.billingUnauthorized).toBeUndefined();
+
+  // 4. Switching to 404 (variable absent) clears unauthorized and restores "Sin ventana activa".
+  response = async () => {
+    throw new GitHubError(404, "GET", "actions/variables/STITCH_PC_BILLING");
+  };
+  await dashboard.refreshBillingRoute(now);
+  const snap404 = dashboard.snapshot("csrf");
+  expect(snap404.pcStatus.billing).toBeNull();
+  expect(snap404.pcStatus.billingUnauthorized).toBeUndefined();
+
+  const dialog404 = await createHealthDetailHarness(snap404.pcStatus, now);
+  dialog404.api.healthDetail();
+  expect(
+    dialog404.fieldValue(dialog404.elements.get("detail-content"), "Ruta por facturación"),
+  ).toBe("Sin ventana activa");
+});

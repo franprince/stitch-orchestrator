@@ -1444,15 +1444,17 @@ export class Dashboard {
   }
   private pcStatusSnapshot(now = Date.now()): PCStatusSnapshot {
     const scopes = this.scopes;
-    const billing =
-      scopes.includes(billingRepo) && this.billingRoute.hasActive(now)
-        ? this.billingRoute.snapshot(
-            this.worker.controls.read().projects?.[billingRepo]?.ci ?? "auto",
-            now,
-          )
-        : null;
+    const inScope = scopes.includes(billingRepo);
+    const hasBillingState =
+      inScope && (this.billingRoute.hasActive(now) || this.billingRoute.isUnauthorized());
+    const policy = hasBillingState
+      ? (this.worker.controls.read().projects?.[billingRepo]?.ci ?? "auto")
+      : "";
+    const billing = hasBillingState ? this.billingRoute.snapshot(policy, now) : null;
+    const billingUnauthorized = hasBillingState && this.billingRoute.isUnauthorized(policy);
     return {
       billing,
+      ...(billingUnauthorized ? { billingUnauthorized: true as const } : {}),
       queue: pcQueueStatus(this.worker.q.db, this.pcQueueSeen, scopes, now),
       bookmarkGroup: bookmarkGroupStatus(this.worker.q.db, this.bookmarkGroupWorkspace()),
     };

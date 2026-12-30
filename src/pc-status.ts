@@ -49,6 +49,7 @@ type BookmarkGroupSnapshot = {
 
 export type PCStatusSnapshot = {
   billing: BillingRoute | null;
+  billingUnauthorized?: true;
   queue: PCQueueSnapshot;
   bookmarkGroup: BookmarkGroupSnapshot | null;
 };
@@ -67,12 +68,14 @@ export function parseBillingVariable(value: unknown, now = Date.now()): BillingR
 
 export class BillingRouteCache {
   private cached: BillingRoute | null = null;
+  private unauthorized = false;
   constructor(
     private client: () => API = () => billingVariableAPI(billingRepo),
     private retryAt: () => number = githubRetryAt,
   ) {}
   set(route: BillingRoute | null) {
     this.cached = route;
+    this.unauthorized = false;
   }
   async refresh({
     repos,
@@ -87,21 +90,35 @@ export class BillingRouteCache {
   }) {
     if (!repos.includes(billingRepo) || policy !== "auto") {
       this.cached = null;
+      this.unauthorized = false;
       return;
     }
     if (stopped || this.retryAt() > 0) return;
     try {
       const data = await this.client()("actions/variables/STITCH_PC_BILLING");
       this.cached = parseBillingVariable(data?.value, now);
+      this.unauthorized = false;
     } catch (error) {
-      if (error instanceof GitHubError && error.status === 404) {
-        this.cached = null;
+      if (error instanceof GitHubError) {
+        if (error.status === 404) {
+          this.cached = null;
+          this.unauthorized = false;
+          return;
+        }
+        if (error.status === 401 || (error.status === 403 && this.retryAt() === 0)) {
+          this.cached = null;
+          this.unauthorized = true;
+          return;
+        }
       }
-      // Preserve any unexpired cached value on transient errors or rate limits.
+      // Preserve any unexpired cached value and authorization state on transient errors or rate limits.
     }
   }
   hasActive(now = Date.now()): boolean {
     return !!this.cached && this.cached.until > now;
+  }
+  isUnauthorized(policy = "auto"): boolean {
+    return policy === "auto" && this.unauthorized;
   }
   snapshot(policy: string, now = Date.now()): BillingRoute | null {
     if (policy !== "auto" || !this.cached || this.cached.until <= now) return null;

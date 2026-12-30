@@ -5830,6 +5830,10 @@ function pcStatusSection(now = Date.now()) {
       billing.repo + " · Directo en PC hasta " + timeOfDay(billing.until) + " ART",
     );
     billingValue.title = date(billing.until) + " · Buenos Aires";
+  } else if (data.pcStatus?.billingUnauthorized) {
+    billingValue = span("orange", "No disponible · consulta sin permiso en GitHub");
+    billingValue.title =
+      "GitHub rechazó la lectura de STITCH_PC_BILLING por permisos del token del worker. No implica ausencia de ventana activa.";
   } else {
     billingValue = span("muted", "Sin ventana activa");
   }
