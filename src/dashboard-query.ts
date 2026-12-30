@@ -116,11 +116,46 @@ function parsePage(raw: string | null): number {
   return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
+function parseBoolParam(raw: string | null): boolean {
+  return raw === "1" || raw === "true";
+}
+
 function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
   if (!raw || !/^\d+$/.test(raw)) return fallback;
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < 1) return fallback;
   return Math.min(n, max);
+}
+
+function parseReviewFilters(params: URLSearchParams) {
+  const query = (params.get("q") ?? "").trim().toLowerCase();
+  return {
+    repo: params.get("repo") ?? "",
+    level: params.get("level") ?? "",
+    model: params.get("model") ?? "",
+    verdict: params.get("verdict") ?? "",
+    order: params.get("order") ?? "",
+    query,
+    requestedPage: parsePage(params.get("page")),
+    numericQuery: /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null,
+  };
+}
+
+function paginateItems<T>(
+  items: readonly T[],
+  requestedPage: number,
+  pageSize: number,
+  total = items.length,
+) {
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, pages - 1);
+  const start = page * pageSize;
+  return {
+    items: items.slice(start, start + pageSize),
+    total,
+    page,
+    pages,
+  };
 }
 
 function isExcludedDiscardedClosedPR(
@@ -402,13 +437,9 @@ export function queryBatches(
 ) {
   const byPR = indexes?.byPR ?? indexRows(rows);
   const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
-  const repo = params.get("repo") ?? "";
+  const { repo, level, model, verdict, order, query, requestedPage, numericQuery } =
+    parseReviewFilters(params);
   const stage = params.get("stage") ?? "";
-  const level = params.get("level") ?? "";
-  const model = params.get("model") ?? "";
-  const verdict = params.get("verdict") ?? "";
-  const query = (params.get("q") ?? "").trim().toLowerCase();
-  const order = params.get("order") ?? "";
   const mode = params.get("map");
   const overview = mode === "overview";
   const failures = mode === "failed";
@@ -417,11 +448,8 @@ export function queryBatches(
   const pageSize = projectMap
     ? Math.max(4, indexes?.work ? (indexes.projectMap?.length ?? 0) + indexes.work.length : 0)
     : parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
-  const requestedPage = parsePage(params.get("page"));
-  const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
-  const latestParam = params.get("latest") ?? "";
-  const latestOnly = latestParam === "1" || latestParam === "true";
+  const latestOnly = parseBoolParam(params.get("latest"));
   const historyMode =
     !latestOnly ||
     stage === "superseded" ||
@@ -529,11 +557,18 @@ export function queryBatches(
         )
       : undefined;
   // Only the result list is paginated. Keep active projects visible on every page.
-  const total = filtered.length + (projectMap ? (work?.length ?? 0) : 0);
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  const page = Math.min(requestedPage, pages - 1);
-  const start = page * pageSize;
-  const items = filtered.slice(start, start + pageSize).map((b) => enrichBatch(b, byPR));
+  const {
+    items: pageItems,
+    total,
+    page,
+    pages,
+  } = paginateItems(
+    filtered,
+    requestedPage,
+    pageSize,
+    filtered.length + (projectMap ? (work?.length ?? 0) : 0),
+  );
+  const items = pageItems.map((b) => enrichBatch(b, byPR));
 
   return {
     ...(work && { work }),
@@ -561,24 +596,17 @@ export function queryPRs(
 ) {
   const byBatch = indexes?.byBatch ?? indexBatches(batches);
 
-  const repo = params.get("repo") ?? "";
+  const { repo, level, model, verdict, order, query, requestedPage, numericQuery } =
+    parseReviewFilters(params);
   const category = params.get("category") ?? "";
-  const looseParam = params.get("loose") ?? "";
-  const loose = looseParam === "1" || looseParam === "true";
+  const loose = parseBoolParam(params.get("loose"));
   const integratedParam = params.get("integrated") ?? "";
   const state = params.get("state") ?? "";
   const eligibility = params.get("eligibility") ?? "";
   const review = params.get("review") ?? "";
   const base = params.get("base") ?? "";
-  const level = params.get("level") ?? "";
-  const model = params.get("model") ?? "";
-  const verdict = params.get("verdict") ?? "";
   const processing = params.get("processing") ?? "";
-  const query = (params.get("q") ?? "").trim().toLowerCase();
-  const order = params.get("order") ?? "";
   const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_PR_PAGE_SIZE);
-  const requestedPage = parsePage(params.get("page"));
-  const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
   const filtered = rows.filter((r) => {
     if (repo && r.repo !== repo) return false;
@@ -642,8 +670,7 @@ export function queryPRs(
     if (r.integrated) merged.push(r);
     else unmerged.push(r);
   }
-  const hideDiscardedParam = params.get("hideDiscarded") ?? "";
-  const hideDiscarded = hideDiscardedParam === "1" || hideDiscardedParam === "true";
+  const hideDiscarded = parseBoolParam(params.get("hideDiscarded"));
   const visibleUnmerged =
     hideDiscarded && processing !== "closed" && state !== "closed"
       ? unmerged.filter((r) => !isExcludedDiscardedClosedPR(r, byBatch))
@@ -651,7 +678,7 @@ export function queryPRs(
   const unmergedTotal = visibleUnmerged.length;
   const integratedTotal = merged.length;
 
-  const isIntegratedList = integratedParam === "1" || integratedParam === "true";
+  const isIntegratedList = parseBoolParam(integratedParam);
   const isUnmergedList = integratedParam === "0" || integratedParam === "false";
   const scoped = isIntegratedList ? merged : isUnmergedList ? visibleUnmerged : filtered;
 
@@ -674,11 +701,7 @@ export function queryPRs(
 
   const unblockTargets = isIntegratedList ? [] : results.filter(canUnblock);
 
-  const total = results.length;
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  const page = Math.min(requestedPage, pages - 1);
-  const start = page * pageSize;
-  const items = results.slice(start, start + pageSize);
+  const { items, total, page, pages } = paginateItems(results, requestedPage, pageSize);
 
   const byPR = indexes?.byPR ?? indexRows(rows);
   const linkedBatches: Record<string, BatchSummary> = {};
