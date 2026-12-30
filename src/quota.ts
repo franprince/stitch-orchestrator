@@ -3,6 +3,7 @@ import { maxBatchSize } from "./batch-limits";
 import type { API } from "./github";
 import { directRoutes } from "./project-registry";
 import type { Repo } from "./queue";
+import { limitField } from "./review/contract";
 import { hasTable } from "./schema";
 
 const windowMs = 86_400_000;
@@ -74,7 +75,7 @@ export function directPCProjects(db?: Database) {
   return new Set<string>();
 }
 type ProjectPolicy = Providers & {
-  claudeLimit?: number;
+  [limitField]?: number;
   ci: "auto" | "github" | "pc";
 };
 type Controls = typeof scheduleDefaults & {
@@ -201,7 +202,7 @@ export class ReviewControls {
       const required = ["action", "revision", "repo", "ci"];
       if (batches.includes(repo)) required.push("batchLimit");
       if (ready(repo)) {
-        required.push("reviewer", "claudeLimit");
+        required.push("reviewer", limitField);
         for (const role of ["selection", "opinion"]) if (form.has(role)) required.push(role);
       }
       if (!validFormKeys(form, required)) return "invalid";
@@ -210,11 +211,11 @@ export class ReviewControls {
       const policy: ProjectPolicy = { ...current.projects?.[repo], ci, ...patch };
       const batchLimit = form.get("batchLimit");
       if (batchLimit !== null && !setCap(current.caps, repo, batchLimit)) return "invalid";
-      const claudeLimit = form.get("claudeLimit");
-      if (claudeLimit !== null) {
-        const parsed = claudeLimit === "" ? null : parseNonNegativeInt(claudeLimit, 0, 9999);
-        if (claudeLimit !== "" && parsed === null) return "invalid";
-        policy.claudeLimit = parsed ?? undefined;
+      const routineLimit = form.get(limitField);
+      if (routineLimit !== null) {
+        const parsed = routineLimit === "" ? null : parseNonNegativeInt(routineLimit, 0, 9999);
+        if (routineLimit !== "" && parsed === null) return "invalid";
+        policy[limitField] = parsed ?? undefined;
       }
       current.projects = { ...current.projects, [repo]: policy };
       return "project";

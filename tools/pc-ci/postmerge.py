@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 
 import native
+from profiles import RUNNER
 from enroll import OWNER, PROJECT, TEMPLATE, WORKFLOW
 
 SHA = re.compile("[a-f0-9]{40}")
 BRANCHES = ("develop", "main")
-SEPARATE = OWNER + "/asaichi-coffee"
+SEPARATE = OWNER + "/" + RUNNER
 RUNNER = "${{ format('stitch-pc-{0}', github.run_id) }}"
 MANAGED = {
     hashlib.sha256(TEMPLATE).hexdigest(),
@@ -113,7 +114,7 @@ def workflow(raw, managed, merge, ref, pc):
         check(isinstance(permissions, dict) and all(v in ("read", "none") for v in permissions.values()))
         runner = job["runs-on"]
         if not managed:
-            check(runner in native.UBUNTU or runner in [native.selector(h) for h in native.UBUNTU])
+            check(runner in native.UBUNTU or runner in native.SELECTORS)
         # The guard installed by native.adapt is true for pushes and must be preserved.
         check(
             job.get("if") in (None, native.PREFIX + native.LABEL_GUARD + " }}") and not job.get("concurrency")
@@ -214,7 +215,7 @@ def sources(merge, get):
                 check(
                     set(opts) <= {"branches", "types"}
                     and all(
-                        job["runs-on"] in [native.selector(h) for h in native.UBUNTU]
+                        job["runs-on"] in native.SELECTORS
                         for job in config["jobs"].values()
                     )
                 )

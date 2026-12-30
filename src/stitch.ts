@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
-import { apiQuotas } from "./api-quotas";
 import { githubPrUrl, repoAliases } from "./config";
 import { slug } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
 import type { Batch } from "./worker";
 
 export const DEFAULT_STITCH_BACKOFF_MS = 300_000;

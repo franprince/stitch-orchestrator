@@ -225,3 +225,7 @@ A missing, ambiguous or changed workspace must remain removable without authoriz
 ## Shared project and review workflow
 
 Each verified repository and workspace appears once in the project map. All imports expose the same review settings. A local reviewer must work without credentials for a remote routine. Changing providers leaves a submitted request with its original provider and the same evidence requirements.
+
+## Review module boundary
+
+The dashboard, worker, CI and local agents consume one review contract. Project identity does not determine the reviewer. Provider changes preserve the receipts for work in flight.

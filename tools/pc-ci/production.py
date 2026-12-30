@@ -1,9 +1,20 @@
-"""Asaichi production verification. Never write to main or trigger deployment."""
+"""Pinned production verification. Never write to main or trigger deployment."""
 import base64
 import hashlib
 import re
 
-REPO = "franprince/asaichi-coffee"
+import json
+from pathlib import Path
+
+# This verifier also runs independently with only the standard library.
+_catalog = Path(__file__).resolve().with_name("project-profiles.json")
+if not _catalog.is_file():
+    _catalog = _catalog.parent.parent.parent / "src" / "project-profiles.json"
+_projects = json.loads(_catalog.read_text())["projects"]
+RUNNER, = (key for key, value in _projects.items() if value.get("releaseRunner"))
+RELEASE = _projects[RUNNER]
+
+REPO = RELEASE["releaseOwner"] + "/" + RUNNER
 STORE = ".github/workflows/checks.yml"
 SMOKE = ".github/workflows/post-deploy-smoke.yml"
 SOURCES = {
@@ -15,7 +26,7 @@ JOBS = {STORE: {"Verify", "Security audit", "Integration tests", "Container imag
         SMOKE: {SMOKE_JOB}}
 ALL = JOBS[STORE] | JOBS[SMOKE]
 LABEL = "${{ format('stitch-pc-{0}', github.run_id) }}"
-GUARD = "${{ github.repository == 'franprince/asaichi-coffee' && github.event.repository.private == true && github.actor == github.repository_owner && vars.BACKUP_GATED_DEPLOY != 'true' }}"
+GUARD = "${{ github.repository == '" + REPO + "' && github.event.repository.private == true && github.actor == github.repository_owner && vars.BACKUP_GATED_DEPLOY != 'true' }}"
 
 
 def require(ok):
@@ -111,7 +122,7 @@ def definition(q, branch, get):
                   r"\1        with:" + "\n          ref: " + q["merge"] + "\n", body)
     body = body.replace("${{ github.event.pull_request.base.sha || github.event.before }}", q["main"])
     require(body.count(GUARD) == body.count(LABEL) == body.count("ref: " + q["merge"]) == 5)
-    return ("name: Asaichi production verification\non:\n  push:\n    branches: [" + branch +
+    return ("name: " + RELEASE["verificationName"] + "\non:\n  push:\n    branches: [" + branch +
             "]\npermissions:\n  contents: read\njobs:\n" + body)
 
 
@@ -121,7 +132,7 @@ def prepare(q, branch, get, write):
     require(commit["sha"] == q["merge"])
     tree = write("/git/trees", {"base_tree": commit["tree"]["sha"], "tree": [
         {"path": STORE, "mode": "100644", "type": "blob", "content": workflow}]})
-    return write("/git/commits", {"message": "ci: verify Asaichi production " + q["merge"],
+    return write("/git/commits", {"message": "ci: verify " + RUNNER + " production " + q["merge"],
                                   "tree": tree["sha"], "parents": [q["merge"]]})["sha"]
 
 

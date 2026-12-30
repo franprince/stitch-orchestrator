@@ -2508,12 +2508,12 @@ test("panel formatters localize all structured reasons, legacy English rows, and
 });
 
 const classificationSource = uiText("classification.js");
-const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
-const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
-const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
-const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
-const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
-const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+const batchMapSource = uiText("batch-map.js");
+const processingSource = uiText("processing.js");
+const resolutionSource = uiText("resolution.js");
+const unblockSource = uiText("unblock.js");
+const reasonsSource = uiText("reasons.js");
+const panelSource = uiText("panel.js");
 const loopsSource = uiText("loops.js");
 const selectorSource = uiText("selector.js");
 
@@ -7963,6 +7963,7 @@ test("onboarding statuses report structured alert flags for ok, incomplete, erro
     "span",
     "data",
     `${source.slice(fmtStart, fmtEnd)}
+    ${source.slice(0, source.indexOf("const reviewModels"))}
     ${source.slice(infoStart, infoEnd)}
     return { onboardingInfo, hasOnboardingAlert };`,
   )((cls: string, text: string) => ({ cls, text }), snapshot);
@@ -8044,7 +8045,7 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
   let wakes = 0;
   panel.wake = () => wakes++;
   const writes: unknown[] = [];
-  panel.codex.client =
+  panel.protectedReviews.client =
     () =>
     async (route, method = "GET", body) => {
       if (method === "POST") {
@@ -8124,7 +8125,7 @@ test("merging from the panel requires a separate owner confirmation for the revi
         },
       })) as unknown as typeof fetch);
   const writes: unknown[] = [];
-  panel.codex.client =
+  panel.protectedReviews.client =
     () =>
     async (route, method = "GET") => {
       if (method !== "GET") throw Error("Unexpected write");
@@ -8148,7 +8149,7 @@ test("merging from the panel requires a separate owner confirmation for the revi
         };
       return [];
     };
-  panel.codex.mergePull = async (num, head) => {
+  panel.protectedReviews.mergePull = async (num, head) => {
     writes.push([num, head]);
     return { merged: true, sha: "b".repeat(40) };
   };
@@ -10252,7 +10253,7 @@ test("cross-loop selections persist across sidebar switches, prune stale hidden 
 });
 
 test("notice() routes polite and assertive live regions and ciRetryButton uses an inline role=status element", async () => {
-  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const panelSource = uiText("panel.js");
   const makeNode = (tag = "div") => {
     const attrs = new Map<string, string>();
     const classes = new Set<string>();
@@ -10403,7 +10404,7 @@ test("notice() routes polite and assertive live regions and ciRetryButton uses a
 });
 
 test("dialogs focus #guide and #target on open, bindRowClick focuses target, and #detail restores focus after re-render", async () => {
-  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const panelSource = uiText("panel.js");
   expect(panelSource).toContain("target.focus({ preventScroll: true });");
   expect(panelSource).toContain('$("target").focus({ preventScroll: true });');
   expect(panelSource).toContain("guide.tabIndex = -1;");
@@ -11209,7 +11210,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
       codexReview: "CLEAN",
     }),
   ]);
-  panel.codex.client = () => async () => {
+  panel.protectedReviews.client = () => async () => {
     throw Error("network error");
   };
   const mergeUnavailableRes = await send("/orchestrator-merge", {
@@ -11224,7 +11225,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   const mergeUnavailableBody = await mergeUnavailableRes.json();
   expect(mergeUnavailableBody).toEqual({ result: "unavailable", csrf });
 
-  panel.codex.client = () => async (route) => {
+  panel.protectedReviews.client = () => async (route) => {
     if (route === "pulls/32")
       return {
         number: 32,
@@ -11261,7 +11262,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
       ];
     return [];
   };
-  panel.codex.mergePull = async () => {
+  panel.protectedReviews.mergePull = async () => {
     throw Error("connection reset");
   };
   const mergeUnknownRes = await send("/orchestrator-merge", {
@@ -19021,7 +19022,7 @@ test("src/ui/loops.js reschedules 4s syncPoll and 20s steady polls while a dialo
   expect(h.timers.size).toBe(0);
 });
 
-test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fresh planning entries, and transitions cleanly on retryAstraScope", () => {
+test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fresh planning entries, and transitions cleanly on retryScope", () => {
   const { panel } = setup();
   const db = panel.worker.q.db;
   const old = Date.now() - 600_000;
@@ -19107,7 +19108,7 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
   expect(panel.prDetail(repo, 3)?.scopeDecision?.verdict).toBe("error");
 
   // Retrying PR #2 clears the error receipt and transitions both PR list and PR detail to astra-pending.
-  expect(panel.worker.retryAstraScope(repo, 2, sha(2))).toBeTrue();
+  expect(panel.worker.retryScope(repo, 2, sha(2))).toBeTrue();
   const afterRetry = panel.listPRs(new URLSearchParams({ integrated: "0" }));
   const retriedRow = afterRetry.items.find((r) => r.num === 2);
   expect(retriedRow?.eligibility).toEqual({

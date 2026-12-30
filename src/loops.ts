@@ -23,7 +23,6 @@ import {
   type Plan,
   type SelectionTask,
 } from "./loop-automation";
-import { loopBudget } from "./loop-budget";
 import { LoopCycle } from "./loop-cycle";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
@@ -36,6 +35,8 @@ import {
 } from "./project-planner";
 import { activeProjectBatch, RepoTurns } from "./repo-turns";
 import { isFinalReview, reviewActivity } from "./review";
+import { assessmentField, feedbackField, routineRetryField } from "./review/contract";
+import { loopBudget } from "./review/loop-budget";
 import { reviewSlots } from "./review/receipts";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
@@ -60,7 +61,7 @@ type LoopPRStatus = {
   base?: string;
   batchStage?: string;
   waitingOnPC?: boolean;
-  codexReview?: string;
+  [feedbackField]?: string;
   stale?: boolean;
 };
 
@@ -459,7 +460,7 @@ export class Loops {
           r,
           {
             enabled: true,
-            astra: this.decisions!.available(r),
+            [assessmentField]: this.decisions!.available(r),
             ...(this.routineEnabled(r) && { reviewRoutine: true }),
           },
         ]),
@@ -538,7 +539,7 @@ export class Loops {
           ...(info?.base ? { base: info.base } : {}),
           ...(batch?.state ? { batchStage: batch.state } : {}),
           ...(batch && waitingOnPC(batch) ? { waitingOnPC: true } : {}),
-          ...(info?.codexReview ? { codexReview: info.codexReview } : {}),
+          ...(info?.[feedbackField] ? { [feedbackField]: info[feedbackField] } : {}),
           ...(!isFresh ? { stale: true } : {}),
         };
         return { readyForReview: true, prStatus };
@@ -675,7 +676,7 @@ export class Loops {
       automation: this.modes(),
       credit: this.budget.usage(now),
       stitchRetryAt: this.retryAt(now),
-      claudeRetryAt: this.budget.routineRetryAt(undefined, now),
+      [routineRetryField]: this.budget.routineRetryAt(undefined, now),
     };
   }
 
@@ -1656,7 +1657,7 @@ export class Loops {
           )
             continue;
           // Recheck all alternatives for a delayed decision. A rejected or
-          // superseded alternative changes the question Claude answered.
+          // superseded alternative changes the question the reviewer answered.
           const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
           if (
             !(await this.verifyParallel([

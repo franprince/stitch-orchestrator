@@ -25,8 +25,31 @@ export const dashboardJsFiles = [
 
 type UiFile = (typeof dashboardCssFiles)[number] | (typeof dashboardJsFiles)[number];
 
-export const uiText = (file: UiFile, dir = import.meta.dir) =>
-  readFileSync(dir + "/" + file, "utf8");
+// Classic scripts share one global scope. Keep each review adapter beside its
+// consumer in the versioned bundle so the UI container needs no worker code.
+const reviewScripts = new Set([
+  "resolution.js",
+  "selector.js",
+  "unblock.js",
+  "classification.js",
+  "reasons.js",
+]);
+const adapters: Partial<Record<UiFile, string[]>> = {
+  "panel.js": ["display.js", "models.js", "scope.js", "actions.js"],
+  "panel.css": ["models.css"],
+  "batch-map.js": ["map-reason.js"],
+  "activity.js": ["activity-stages.js"],
+  "loops.js": ["loop-labels.js"],
+};
+function reviewAsset(file: string) {
+  return readFileSync(import.meta.dir + "/../review/ui/" + file, "utf8");
+}
+export function uiText(file: UiFile, dir = import.meta.dir) {
+  if (reviewScripts.has(file)) return reviewAsset(file);
+  return [...(adapters[file] ?? []).map(reviewAsset), readFileSync(dir + "/" + file, "utf8")].join(
+    "\n",
+  );
+}
 
 type VersionedAsset = {
   name: string;
