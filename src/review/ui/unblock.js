@@ -742,7 +742,10 @@ function unblockDialog(rows) {
           const target = retryTasks().filter(
             (t) => offeredKeys.has(prKey(t.r)) && (!activeCooldown || t.action !== "discard"),
           );
-          if (!target.length) return;
+          if (!target.length) {
+            syncRetryControls(retryBtn);
+            return;
+          }
           disableProposals?.();
           return runPass(target, { retryPass: true });
         };

@@ -2920,13 +2920,23 @@ test("clicking retry after GitHub quota expires but before visual refresh submit
   expect(clock.pendingCount()).toBe(1);
   expect(retryBtn.textContent).toBe("Reintentar pendientes (1)");
   expect(retryBtn.disabled).toBeFalse();
+  expect(progress.textContent).toBe(
+    "0 de 3 · 1 con error · 2 postergados · Podés reintentar 1 PR pendiente ahora; 2 cierres quedan en pausa por la cuota de GitHub.",
+  );
   expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(1);
 
   // Clicking the button while it still announces 1 PR must only submit astra/14, never the 2 discards
   await (retryBtn.onclick?.() as unknown as Promise<void>);
   expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
+  expect(calls.filter((c) => c.startsWith("discard/"))).toEqual(["discard/12"]);
 
-  // After astra/14 finishes, the refreshed footer explicitly offers the 2 remaining closes
+  // Both discard PRs remain deferred (unclosed) and the refreshed footer explicitly offers them
+  const resultStatuses = h
+    .findAll(root, (n) => n.className === "unblock-summary")
+    .map((row) => h.findAll(row, (n) => n.tag === "span").at(-1)?.textContent ?? "");
+  expect(resultStatuses[0]).toContain("No se cerró el PR");
+  expect(resultStatuses[1]).toContain("Cierre postergado sin enviar");
+  expect(resultStatuses[2]).toBe("Astra en cola");
   expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
   const [, retryDiscardsBtn] = h.findAll(footer, (n) => n.tag === "button");
   expect(retryDiscardsBtn.textContent).toBe("Reintentar pendientes (2)");
@@ -2935,7 +2945,26 @@ test("clicking retry after GitHub quota expires but before visual refresh submit
     "1 de 3 · 2 postergados · Podés reintentar 2 PRs pendientes desde acá.",
   );
 
-  // Explicit click on the refreshed button now closes #12 and #13
+  // If GitHub quota reactivates before clicking the refreshed discard retry button, no close is sent
+  const nextRetryAt = clock.now() + 60_000;
+  data.githubRetryAt = nextRetryAt;
+  await (retryDiscardsBtn.onclick?.() as unknown as Promise<void>);
+  expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
+  expect(retryDiscardsBtn.disabled).toBeTrue();
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(1);
+
+  // Even after the second quota expires, clicking before the +50ms visual refresh stays blocked
+  clock.advanceBy(60_000 + 25);
+  expect(clock.pendingCount()).toBe(1);
+  expect(retryDiscardsBtn.disabled).toBeTrue();
+  await (retryDiscardsBtn.onclick?.() as unknown as Promise<void>);
+  expect(calls).toEqual(["discard/12", "astra/14", "astra/14"]);
+
+  // Once the visual refresh fires, the button unlocks and explicit click closes #12 and #13
+  clock.advanceBy(25);
+  expect(clock.pendingCount()).toBe(0);
+  expect(retryDiscardsBtn.disabled).toBeFalse();
+  expect(h.findAll(root, (n) => n.className === "github-limit-callout")).toHaveLength(0);
   await (retryDiscardsBtn.onclick?.() as unknown as Promise<void>);
   expect(calls).toEqual(["discard/12", "astra/14", "astra/14", "discard/12", "discard/13"]);
   expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
