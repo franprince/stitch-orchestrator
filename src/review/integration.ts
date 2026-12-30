@@ -1,7 +1,7 @@
 import { maxBatchLines } from "../batch-limits";
-import { reviewable } from "../candidate";
+import { pinnedFile, reviewable } from "../candidate";
 import { repairRequest } from "../ci";
-import { numericExample, sensitivePatch } from "../eligibility";
+import { sensitivePatch } from "../eligibility";
 import { fullName as name } from "../queue";
 import type { BatchReason } from "../reasons";
 import type { Batch } from "../worker";
@@ -55,8 +55,7 @@ export function resultCheck(
     if (
       !paths.delete(f.filename) ||
       f.previous_filename ||
-      (!reviewable(f.filename) &&
-        !(numericExample(f) && b.items.some((i) => i.exampleBlobs?.[f.filename] === f.sha)))
+      (!reviewable(f.filename) && !b.items.some((i) => pinnedFile(i, f)))
     )
       return {
         message: "Archivo inesperado o renombrado en el resultado.",
@@ -68,7 +67,7 @@ export function resultCheck(
         reason: { code: "incomplete_patch", params: { path: f.filename } },
       };
   }
-  if (verifiedPath) paths.delete(verifiedPath);
+  if (verifiedPath && reviewable(verifiedPath)) paths.delete(verifiedPath);
   if (paths.size) {
     const missing = [...paths];
     return {
@@ -76,9 +75,15 @@ export function resultCheck(
       reason: { code: "missing_files", params: { paths: missing } },
     };
   }
-  if (!(c.stats?.total <= maxBatchLines))
+  const total = c.stats?.total;
+  if (!Number.isSafeInteger(total) || total < 0)
     return {
-      message: `Tamaño del cambio inválido o superior a ${maxBatchLines} líneas.`,
+      message: "El resultado tiene un recuento de líneas inválido.",
+      reason: { code: "invalid_diff_size" },
+    };
+  if (b.items.length > 1 && total > maxBatchLines)
+    return {
+      message: `El resultado del lote de varios PRs supera las ${maxBatchLines} líneas.`,
       reason: { code: "diff_too_large", params: { limit: maxBatchLines } },
     };
 }

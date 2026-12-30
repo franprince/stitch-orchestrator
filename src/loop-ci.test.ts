@@ -144,19 +144,20 @@ test("a refused check read cannot hide workflows, runs, independent checks, or o
   }
 });
 
+const makeRun = (id: number, path: string, conclusion = "success", status = "completed") => ({
+  id,
+  path,
+  event: "pull_request",
+  head_sha: sha,
+  head_branch: branch,
+  head_repository: { full_name: "franprince/imported" },
+  status,
+  conclusion,
+  pull_requests: [{ number: 52, base: { ref: "develop", sha: base }, head: { sha } }],
+});
+
 test("loopCI fetches unrelated workflows and run jobs in 2 waves with bounded concurrency and exact precedence", async () => {
   const b64 = (text: string) => Buffer.from(text).toString("base64");
-  const makeRun = (id: number, path: string, conclusion = "success", status = "completed") => ({
-    id,
-    path,
-    event: "pull_request",
-    head_sha: sha,
-    head_branch: branch,
-    head_repository: { full_name: "franprince/imported" },
-    status,
-    conclusion,
-    pull_requests: [{ number: 52, base: { ref: "develop", sha: base }, head: { sha } }],
-  });
   const makeJob = (runId: number, conclusion = "success") => ({
     run_id: runId,
     head_sha: sha,
@@ -1027,4 +1028,64 @@ test("an independent pending status retains the turn regardless of failure order
     expect(retained).toBe(statuses.length === 2);
   }
   db.close();
+});
+
+test("managed CI retains pending external statuses even when the required run is missing", async () => {
+  const db = new Database(":memory:");
+  for (const status of ["pending", "success"]) {
+    const api: LoopPullAPI = async (path) => {
+      if (path.includes("/statuses?"))
+        return [
+          { context: "unit", state: "failure" },
+          { context: "integration", state: status },
+          { context: "integration", state: "pending" },
+        ];
+      if (path.startsWith("actions/workflows?"))
+        return { total_count: 1, workflows: [{ path: managedWorkflow, state: "active" }] };
+      return { total_count: 0, check_runs: [], workflow_runs: [] };
+    };
+    let retained = false;
+    expect(
+      await loopCI(api, "imported", 52, sha, base, branch, {
+        ...loopFallback(db, "imported", 52, branch, sha, base),
+        onPending: () => {
+          retained = true;
+        },
+      }),
+    ).toBe("blocked");
+    expect(retained).toBe(status === "pending");
+  }
+  db.close();
+});
+
+test("a failed status cannot hide a matching live workflow behind a newer check", async () => {
+  for (const path of [managedWorkflow, ".github/workflows/unit.yml"]) {
+    const active = makeRun(11, path, "", "in_progress");
+    for (const newer of [makeRun(12, ".github/workflows/lint.yml"), makeRun(12, path)]) {
+      const db = new Database(":memory:");
+      const api: LoopPullAPI = async (url) => {
+        if (url.startsWith("actions/workflows?")) return { total_count: 1, workflows: [{ path }] };
+        if (url.startsWith("actions/runs?"))
+          return { total_count: 2, workflow_runs: [newer, active] };
+        if (url.includes("/statuses?")) return [{ context: "external", state: "failure" }];
+        return { total_count: 0, check_runs: [] };
+      };
+      let retained = false;
+      let executing = false;
+      expect(
+        await loopCI(api, "imported", 52, sha, base, branch, {
+          ...loopFallback(db, "imported", 52, branch, sha, base),
+          observe: (running) => {
+            executing = running;
+          },
+          onPending: () => {
+            retained = true;
+          },
+        }),
+      ).toBe("blocked");
+      expect(retained).toBe(newer.path !== path);
+      expect(executing).toBe(newer.path !== path);
+      db.close();
+    }
+  }
 });

@@ -44,7 +44,7 @@ A confirmed worker update of the first individual PR keeps its place for up to 1
 
 ## Recover stalled tasks
 
-A verified open, private PR may require new evidence before it can be reviewed. Detect a confirmed excess over the line limit, an unaddressed request for regression coverage and a confirmed wait on a failed task. Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
+A verified open, private PR may require new evidence before it can be reviewed. Detect an unaddressed request for regression coverage or a confirmed wait on a failed task. Never request a reduction to fit the [multi-PR budget](../2026-12-25-batch-planner/spec.md#individual-review-and-grouped-line-limits). Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
 
 ## Inline lint evidence after a reminder
 

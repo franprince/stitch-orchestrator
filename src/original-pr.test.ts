@@ -10,6 +10,7 @@ import { inspectWorkflow } from "./onboard";
 import { createVerifiedCommit } from "./original-pr";
 import { approvedBatch, pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
+import { projectRetry } from "./processing";
 import { fullName, Queue } from "./queue";
 import { blockedReview } from "./review/review-report";
 import { reviewTarget } from "./review/review-requests";
@@ -1337,6 +1338,23 @@ test("stale heads, external failures, skipped jobs and new feedback prevent merg
   }
 });
 
+function withSibling(s: ReturnType<typeof sandbox>): API {
+  const sibling = {
+    ...s.pr,
+    number: 24,
+    created_at: "2026-01-01T00:00:00Z",
+    head: { ...s.pr.head, ref: "stitch/other", sha: sha("7") },
+  };
+  return async (path, method, data) => {
+    if (path.startsWith("pulls?state=open")) return [s.pr, sibling];
+    if (path === "pulls/24") return sibling;
+    if (path.startsWith("pulls/24/files?")) return s.api(path.replace("24", "23"));
+    if (path.startsWith("actions/runs?") && path.includes(sibling.head.sha))
+      return { workflow_runs: [] };
+    return s.api(path, method, data);
+  };
+}
+
 for (const gate of ["Loop", "scope"])
   test(`an original CI retry reserves only its PR while waiting for ${gate} admission`, async () => {
     const s = sandbox(true);
@@ -1345,20 +1363,7 @@ for (const gate of ["Loop", "scope"])
     s.runs.push(s.run(11, "failure"));
     const failed = await s.step(false);
     expect(failed.state).toBe("retryQueued");
-    const sibling = {
-      ...s.pr,
-      number: 24,
-      created_at: "2026-01-01T00:00:00Z",
-      head: { ...s.pr.head, ref: "stitch/other", sha: sha("7") },
-    };
-    const api: API = async (path, method, data) => {
-      if (path.startsWith("pulls?state=open")) return [s.pr, sibling];
-      if (path === "pulls/24") return sibling;
-      if (path.startsWith("pulls/24/files?")) return s.api(path.replace("24", "23"));
-      if (path.startsWith("actions/runs?") && path.includes(sibling.head.sha))
-        return { workflow_runs: [] };
-      return s.api(path, method, data);
-    };
+    const api = withSibling(s);
     let blocked = true;
     class ScopeWorker extends Worker {
       protected override scope(_api: API, _repo: string, item: Batch["items"][number]) {
@@ -1379,6 +1384,8 @@ for (const gate of ["Loop", "scope"])
     await worker.tick([repo]);
     expect(launches).toEqual([[24]]);
     expect(worker.findById(failed.id)).toEqual(failed);
+    expect(projectRetry(worker.all(), worker)).toBeUndefined();
+    expect(projectRetry(worker.all(), s.boot())?.id).toBe(failed.id);
     blocked = false;
     worker.loopAdmission = () => true;
     await worker.tick([repo]);
@@ -2013,4 +2020,70 @@ test("a direct CI retry reserves its source even after the PR head changes", asy
   const worker = s.boot();
   expect(await worker.plan(repo)).toBeUndefined();
   expect(worker.findById(retry.id)).toEqual(retry);
+});
+
+test("a confirmed failed PC replacement clears the old refusal and leaves siblings eligible", async () => {
+  const s = fallback(true);
+  Object.assign(s.oldRun, { status: "completed", conclusion: "failure" });
+  s.config.hostedJob = {
+    runner_id: 33,
+    labels: ["stitch-pc-12"],
+    steps: [{ conclusion: "failure" }],
+  };
+  s.config.job = "failure";
+  const retry = await s.step(false);
+  expect(retry.state).toBe("retryQueued");
+  expect(retry.pc).toBeUndefined();
+  // A restart can also load a retry written before this fix.
+  const worker = s.boot();
+  worker.save(
+    { ...retry, pc: { run: 11, attempt: 1, checkIds: [44] } },
+    "retryQueued",
+    retry.message,
+  );
+  worker.client = () => withSibling(s);
+  worker.loopAdmission = (_r, num) => num !== 23;
+  worker.controls.change(
+    new URLSearchParams({ action: "save", revision: "0", limit: "6", batchSize: "1" }),
+    [repo],
+  );
+  const launches: number[][] = [];
+  worker.launch = async (plan) => {
+    launches.push(plan.items.map((i) => i.pr));
+  };
+  await worker.tick([repo]);
+  expect(launches).toEqual([[24]]);
+  expect(worker.findById(retry.id)).toMatchObject({ state: "retryQueued", pr: 23 });
+  expect(worker.findById(retry.id)?.pc).toBeUndefined();
+});
+
+test("a live run between CI reads restores retry priority on the dashboard", async () => {
+  const s = sandbox(true);
+  await s.step();
+  await s.step();
+  s.runs.push(s.run(11, "failure"));
+  const retry = await s.step(false);
+  const worker = s.boot();
+  const api = withSibling(s);
+  let reads = 0;
+  worker.client = () => async (path, method, data) => {
+    if (path.startsWith("actions/runs?") && path.includes(s.pr.head.sha) && ++reads === 2)
+      return {
+        total_count: 1,
+        workflow_runs: [{ ...s.run(12), status: "in_progress", conclusion: null }],
+      };
+    return api(path, method, data);
+  };
+  worker.loopAdmission = (_repo, num) => num !== 23;
+  const launches: number[] = [];
+  worker.launch = async (plan) => {
+    launches.push(...plan.items.map((item) => item.pr));
+  };
+  await worker.tick([repo]);
+  expect(reads).toBe(2);
+  expect(launches).toEqual([]);
+  expect(projectRetry(worker.all(), worker)?.id).toBe(retry.id);
+  await worker.tick([repo]);
+  expect(launches).toEqual([24]);
+  expect(projectRetry(worker.all(), worker)).toBeUndefined();
 });

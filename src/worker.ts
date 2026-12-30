@@ -5,6 +5,7 @@ import {
   autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
+  canYieldRetry,
   failedOriginal,
   groupableRecovery,
   integrationReady,
@@ -291,6 +292,7 @@ type OpenPRs = {
 };
 
 const branch = (b: Batch) => integrationPrefix + b.id;
+const loopApprovalWait = "Falta la aprobación de Loop para el commit y la base actuales.";
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
 // Earlier versions stopped an approved selection before the first write
 // merely because one path looked like backend code. Only that checkpoint
@@ -389,7 +391,7 @@ export class Worker {
       {
         status: "eligible",
         ...(independent && { waitingForLoop: true }),
-        reason: "Falta la aprobación de Loop para el commit y la base actuales.",
+        reason: loopApprovalWait,
       },
       source,
     );
@@ -426,16 +428,21 @@ export class Worker {
     return { ...budget, activeRepos };
   }
 
-  private deferredRetryAt(b: Batch, now: number): number | undefined {
-    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+  private deferredDispatch(b: Batch, now?: number) {
     const dispatchUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
     if (
-      dispatchUntil > now &&
+      dispatchUntil > (now ?? Date.now()) &&
       (b.dispatchRejected ||
         b.dispatchRetryAt !== undefined ||
         (!b.session && b.primaryReviews?.length === b.items.length))
     )
       return dispatchUntil;
+  }
+
+  private deferredRetryAt(b: Batch, now: number): number | undefined {
+    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+    const dispatchUntil = this.deferredDispatch(b, now);
+    if (dispatchUntil !== undefined) return dispatchUntil;
     if (b.cloud && b.cloud.phase === "review" && !b.reviewFix && b.cloud.jobs.length) {
       const reviewed = b.primaryReviews ?? [];
       const unfinished = b.cloud.jobs.filter(
@@ -532,7 +539,7 @@ export class Worker {
   ) {
     const result = this.scope(api, repo, item, base);
     if (result === "allow") {
-      if (item.exampleBlobs)
+      if (item.exampleBlobs || item.screenedBlobs)
         this.recordEligibility(repo, item.pr, item.head_sha, {
           status: "eligible",
           source: "worker",
@@ -3337,14 +3344,7 @@ export class Worker {
           "hold",
           "Publicación interrumpida. Verificá el lote antes de reintentar.",
         );
-      const deferredUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
-      if (
-        deferredUntil > Date.now() &&
-        (b.dispatchRejected ||
-          b.dispatchRetryAt !== undefined ||
-          (!b.session && b.primaryReviews?.length === b.items.length))
-      )
-        return;
+      if (this.deferredDispatch(b) !== undefined) return;
       if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b[assessmentField] && !b[assessmentField].proposal)
         return this.pauseResolution(b, reviewMessages.unconfirmedAssessment);
@@ -3602,7 +3602,11 @@ export class Worker {
       }
       // Admission and scope can expire while waiting for CI. Leave the
       // original retryable until launch reserves its replacement atomically.
-      if (b.state !== "retryQueued")
+      // The gate already returns pause/pc for a live or unconfirmed
+      // fallback. A confirmed failure supersedes the old refusal receipt.
+      const staleReceipt = b.direct && b.pc;
+      if (staleReceipt) delete b.pc;
+      if (b.state !== "retryQueued" || staleReceipt)
         this.save(b, "retryQueued", reviewMessages.waitingForRepair, {
           code: "ci_retry_queued",
           ...(ciDetail ? { params: { detail: ciDetail } } : {}),
@@ -4426,16 +4430,16 @@ export class Worker {
       if (pending.state !== "retryQueued" || !pending.pr)
         return this.dispatchRecovery(pending, participants);
       const result = await this.step(pending, true, participants);
-      if (
-        result !== "awaitingAdmission" ||
-        !pending.direct ||
-        pending.items.length !== 1 ||
-        pending.pr !== pending.items[0].pr ||
-        pending.direct.ci?.pending ||
-        pending.pc ||
-        this.evaluating(r)
-      )
-        return;
+      if (result !== "awaitingAdmission" || !canYieldRetry(pending) || this.evaluating(r)) return;
+      // Publish the actual decision for this pass only. Scope already supplied
+      // its own reason. Otherwise the confirmed failure is waiting for Loop.
+      const source = { repo: r, num: pending.pr, sha: pending.head! };
+      const note = this.planningNote(source) ?? {
+        status: "eligible",
+        waitingForLoop: true,
+        reason: loopApprovalWait,
+      };
+      this.note(r, { ...note, yieldedRetry: pending.id }, source);
     }
     if (expired && !this.requests.pending(r).some((x) => expired.items.some((i) => i.pr === x.num)))
       return this.dispatchRecovery(expired, participants);

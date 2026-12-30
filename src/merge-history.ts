@@ -51,6 +51,7 @@ export class MergeHistory {
       );
       CREATE INDEX IF NOT EXISTS idx_github_merges_time ON github_merges(merged DESC,repo,num DESC);
       CREATE INDEX IF NOT EXISTS idx_github_merges_repo ON github_merges(repo,merged DESC,num DESC);
+      CREATE TABLE IF NOT EXISTS github_merge_pages(repo TEXT,cursor TEXT,PRIMARY KEY(repo,cursor));
       CREATE TABLE IF NOT EXISTS github_merge_history(repo TEXT PRIMARY KEY, cursor TEXT);
     `);
   }
@@ -79,6 +80,11 @@ export class MergeHistory {
   }
 
   recordCursor(repo: Repo, cursor: string | null) {
+    if (cursor === null) this.db.run("DELETE FROM github_merge_pages WHERE repo=?", [repo]);
+    else if (
+      !this.db.run("INSERT OR IGNORE INTO github_merge_pages VALUES(?,?)", [repo, cursor]).changes
+    )
+      throw Error("Repeated GitHub merge cursor");
     this.db.run("INSERT OR REPLACE INTO github_merge_history VALUES(?,?)", [repo, cursor]);
   }
 
@@ -99,6 +105,13 @@ export class MergeHistory {
     if (stopped()) return;
     const next = nextCursor(pageInfo, progress?.cursor ?? null);
     this.db.transaction(() => {
+      // Legacy backfills stored only the last cursor. Keep it in the same
+      // transaction as its successor so a later cycle cannot return to it.
+      if (progress?.cursor && next)
+        this.db.run("INSERT OR IGNORE INTO github_merge_pages VALUES(?,?)", [
+          repo,
+          progress.cursor,
+        ]);
       this.save(repo, nodes);
       this.recordCursor(repo, next);
     })();

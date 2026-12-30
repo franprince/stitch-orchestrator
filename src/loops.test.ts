@@ -21,6 +21,7 @@ import { LoopCycle } from "./loop-cycle";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
+import { projectUsage } from "./project-planner";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { pcReviewBlocked } from "./repo-turns";
@@ -1111,6 +1112,7 @@ function automaticExample(
   };
   const app = example(history, config);
   app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.db.run("INSERT OR REPLACE INTO loop_other_pulls VALUES(?,'[]')", [repo]);
   app.source.solutions = [solution("a")];
   const discarded: { id: string; reason: string }[] = [];
   app.api.dismiss = async (_repo, _board, id, reason) => {
@@ -3210,6 +3212,60 @@ test("automatic pickup rotates across busy projects in a cycle and after restart
   expect(starts).toEqual(["first1", "second1", "third1", "first2"]);
 });
 
+test("three slow Loop scans leave three PC turns free beside one running CI", async () => {
+  const { db } = new Worker(new Queue()).q;
+  const repos = ["one", "two", "three"];
+  const metrics = new Metrics(db);
+  for (const r of [...repos, "ci", "fifth"]) {
+    registeredProject(db, r, r);
+    db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+  }
+  db.run("UPDATE project_registry SET ci_at=?,ci_pr=9 WHERE repo='ci'", [Date.now()]);
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  google.read = async (workspace) => ({
+    workspace,
+    tasks: [{ ...task(workspace, "COMPLETED"), pr: 1 }],
+    goals: [],
+    solutions: [],
+  });
+  const loops = new Loops(db, repos, google, () => false, metrics, 4, undefined, {
+    repos,
+    cycle: { google, writer: () => true },
+  });
+  loops.turns.planner = { db, limit: () => 4 };
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const advance = spyOn(LoopCycle.prototype, "advance").mockImplementation(async () => {
+    if (advance.mock.calls.length === 3) started.resolve();
+    await finish.promise;
+  });
+  const tick = loops.tick();
+  try {
+    await Promise.race([started.promise, tick]);
+    expect(advance).toHaveBeenCalledTimes(3);
+    expect(projectUsage(db).reserved).toEqual([]);
+    for (const r of repos) {
+      expect(loops.turns.claim(r, "batch")).toBeUndefined();
+      expect(pcReviewBlocked(db, r, 1)).toBeFalse();
+      db.run("UPDATE project_registry SET ci_at=?,ci_pr=1 WHERE repo=?", [Date.now(), r]);
+    }
+    expect(
+      projectUsage(db)
+        .active.map((p) => p.repo)
+        .sort(),
+    ).toEqual([...repos, "ci"].sort());
+    expect(pcReviewBlocked(db, "fifth", 1)).toBeTrue();
+  } finally {
+    finish.resolve();
+    await tick;
+    advance.mockRestore();
+  }
+});
+
 test("independent Loop checks fill the configured project capacity", async () => {
   for (const capacity of [4, 2]) {
     const { db } = new Queue();
@@ -4564,6 +4620,287 @@ test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance w
     db.query<{ state: string }, []>("SELECT state FROM loop_effects WHERE kind='review'").all(),
   ).toEqual([{ state: "sent" }]);
   expect(resolved).toBe(1);
+});
+
+test("settings revision drift during run() review pass aborts further review actions", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const now = new Date().toISOString();
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, now]);
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    8,
+    JSON.stringify({
+      repo,
+      num: 8,
+      title: "Task " + repo,
+      state: "OPEN",
+      base: "develop",
+      sha: head,
+      scope: { status: "ok" },
+      updated: now,
+    }),
+  ]);
+
+  const events: string[] = [];
+  let loops!: Loops;
+  const board: Board = {
+    workspace: "ws-" + repo,
+    goals: [{ id: "goal", title: "Loop", updated: "1" }],
+    solutions: [],
+    activeInsights: [{ id: "ins-1", title: "Insight", goals: ["goal"], updated: 1 }],
+    etags: new Map([["ins-1", "etag-1"]]),
+    tasks: [
+      {
+        id: "task-1",
+        assessment: "ass-1",
+        goals: ["goal"],
+        insights: ["ins-1"],
+        title: "Task " + repo,
+        state: "COMPLETED",
+        updated: 10,
+        pr: 8,
+      },
+    ],
+  };
+
+  const google = {
+    read: async () => board,
+    check: async () => true,
+    start: async (_r: string, _b: Board, s: Solution) => task(s.id),
+    readGoal: async () => ({ id: "goal", title: "Loop", updated: "1" }),
+    readTask: async () => {
+      events.push("readTask");
+      // Drift settings revision mid-review so current() becomes false.
+      loops.saveLimit(4, loops.settings().revision);
+      return board.tasks[0];
+    },
+    workspaceBranch: async () => "develop",
+    generation: async () => undefined,
+    generate: async () => "1",
+    assess: async () => {},
+    insight: async () => ({ state: "ACTIVE", etag: "etag-1" }),
+    resolve: async () => {},
+    dismiss: async () => {},
+    archiveTask: async () => {},
+    message: async () => {
+      events.push("message");
+      return "msg";
+    },
+  };
+
+  const client = () => async (path: string) => {
+    const pr = {
+      number: 8,
+      state: "open",
+      draft: false,
+      merged: false,
+      labels: [],
+      changed_files: 1,
+      additions: 1,
+      deletions: 1,
+      head: { sha: head, ref: "stitch/test", repo: { full_name: "franprince/" + repo } },
+      base: { sha: base, ref: "develop" },
+      mergeable: true,
+      mergeable_state: "clean",
+    };
+    const files = [
+      {
+        filename: "src/calc.ts",
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+        patch: "@@ -1 +1 @@\n-return x;\n+return x+1;",
+      },
+    ];
+    if (path === "pulls/8") return pr;
+    if (path === "branches/develop") return { commit: pr.base };
+    if (path === "pulls/8/files?per_page=100") return files;
+    if (path.startsWith("compare/"))
+      return { base_commit: pr.base, merge_base_commit: pr.base, files };
+    if (path.includes("check-runs?")) return { check_runs: [], total_count: 0 };
+    if (path.startsWith("actions/workflows?")) return { workflows: [], total_count: 0 };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [], total_count: 0 };
+    return [];
+  };
+
+  let reviewCalls = 0;
+  const reviewRequest = (async () => {
+    reviewCalls++;
+    return Response.json({
+      status: "completed",
+      model: "gpt-6.3-astra",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({
+                verdict: "repair",
+                path: "src/calc.ts",
+                reason: "Falta corregir.",
+              }),
+            },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const env = { OPENAI_API_KEY: "test" };
+  loops = new Loops(
+    db,
+    [repo],
+    google,
+    () => false,
+    metrics,
+    4,
+    () => [],
+    {
+      repos: [repo],
+      env,
+      request: reviewRequest,
+      cycle: { env, writer: undefined, client, google, request: reviewRequest },
+    },
+  );
+
+  const initialRevision = loops.settings().revision;
+  await loops.tick();
+  expect(reviewCalls).toBe(0);
+  expect(loops.settings().revision).toBe(initialRevision + 1);
+  expect(events).toEqual(["readTask"]);
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_effects WHERE kind='repair'").all(),
+  ).toEqual([]);
+});
+
+test("syncAt staleness during automate() aborts preflight before starting work", async () => {
+  const { loops, db, api, started } = automaticExample();
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    api.check = async () => {
+      // Advance clock past the 15m Stitch sync freshness window while keeping GitHub fresh.
+      now += 16 * 60_000;
+      db.run("UPDATE fetched SET stamp=?", [new Date(now).toISOString()]);
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("verification errors mark only the live snapshot in run() and automate()", async () => {
+  // 1. Manual order verification failure in Loops.run()
+  {
+    const { db } = new Queue();
+    const source = sample();
+    let failCheck = false;
+    const loops = new Loops(
+      db,
+      [repo],
+      {
+        read: async () => structuredClone(source),
+        check: async () => {
+          if (failCheck) throw new Error("network");
+          return true;
+        },
+        start: async (_r, _b, s) => task(s.id),
+      },
+      () => false,
+    );
+    await loops.tick();
+    expect(loops.change(requestPicks("key-a"))).toBe("queued");
+    failCheck = true;
+    await loops.tick();
+    expect(loops.view().projects[0].error).toBe("No se pudo verificar la solución.");
+  }
+
+  // 2. Selection preflight ("ask") verification failure in Loops.automate()
+  {
+    const { loops, api, source, started, requests } = automaticExample();
+    source.solutions[0].risk = "HIGH";
+    api.check = async () => {
+      throw new Error("preflight failed");
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(loops.view().projects[0].error).toBe("No se pudo verificar la solución.");
+  }
+
+  // 3. Selection execution verification failure in Loops.automate() and stale-snapshot guard
+  {
+    const { loops, api, started } = automaticExample();
+    api.check = async () => {
+      throw new Error("start verification failed");
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+    expect(loops.view().projects[0].error).toBe("No se pudo verificar la solución.");
+  }
+
+  // 4. Forgotten snapshot during verification error does not attach error to a removed repo
+  {
+    const { loops, api, started } = automaticExample();
+    api.check = async () => {
+      loops.forgetRepo(repo);
+      throw new Error("removed mid-check");
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+    expect(loops.view().projects[0].error).toBeUndefined();
+  }
+});
+
+test("GitHub sync error during automate() prevents starting work even while timestamp stays fresh", async () => {
+  // 1. Mid-preflight sync_status error with an unchanged fresh fetched timestamp blocks starting work.
+  {
+    const { loops, db, api, started } = automaticExample();
+    api.check = async () => {
+      db.run("INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)", [
+        repo,
+        "error",
+        new Date().toISOString(),
+        "HTTP 503",
+      ]);
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+  }
+
+  // 2. Explicit !errors.has(repo) guard in automate() blocks starting work even if fresh still contains repo.
+  {
+    const { loops, api, started } = automaticExample();
+    type GithubFreshness = {
+      stamps: Map<string, number>;
+      errors: Map<string, string>;
+      fresh: Set<string>;
+    };
+    const internal = loops as unknown as { githubFreshness(now: number): GithubFreshness };
+    const realFreshness = internal.githubFreshness.bind(loops);
+    let injectError = false;
+    internal.githubFreshness = (now: number) => {
+      const result = realFreshness(now);
+      if (injectError) result.errors.set(repo, "HTTP 503");
+      return result;
+    };
+    api.check = async () => {
+      injectError = true;
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+  }
 });
 
 test("StitchLoops.check verifies workspace before querying assessment, insights, and tasks concurrently", async () => {

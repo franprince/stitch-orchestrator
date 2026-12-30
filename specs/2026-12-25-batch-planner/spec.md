@@ -124,3 +124,32 @@ With a batch size of four and the default threshold, nine open sources allow an 
 23. An in-place review summary on an older issue comment must wake a waiting PR, including when at least ten newer comments follow it. Match the bot and current head in all projects. Keep the independent final REST check. Incomplete, ambiguous or inconsistent evidence must never authorize a merge.
 
 24. When GitHub denies only the optional status check rollup, retry that project’s inventory without the hint. Never use partial GraphQL data, relax CI, request new permissions or hide unrelated errors.
+
+## Individual review and grouped line limits
+
+25. Apply the 2500-line budget to selections and integration results with more than one source PR. Count additions and deletions. A single 2534-line change can reach review and integration. Keep the 299-file source limit, complete patch and scope checks, technical byte budgets, required CI and inspection for large production backend changes. Reject missing or invalid counts.
+26. Isolate a change over 1250 lines or 30 files in either selection order. Keep the configured individual delay and the Opus integration rule. Once Loop has verified approval, skip its five-minute search for a partner that cannot be selected. Report the actual reason for waiting. Never request a smaller individual patch just to fit the group budget.
+
+## Protected paths and change risk
+
+27. Keep hard exclusions for invalid paths, renames, environment files, key material, credentials, CI, deployment, infrastructure and execution controls. Preserve the redacted numeric template exception and the orchestrator's browser globals check. Names alone must not exclude ordinary documentation, tests about secrets, scripts or descriptive package and manifest edits.
+28. Separate preliminary inventory from inspection. Require complete, credential-screened evidence before reviewing a conditional path. Check both sides of the change, distinguish metadata from execution or permissions and withhold uncertain changes. Keep the reviewed blob pinned through individual and grouped integration. Never store file names or patch text in dashboard metrics.
+
+## Finishing after develop advances
+
+29. In every verified project, a new develop tip gives an approved open head one more inspection in creation order. A PC offer for a superseded base must also be reconsidered without waiting for its lease to expire. Preserve live ownership, explicit requests, manual holds and fair rotation. A branch name, the base recorded on a PR and an old vote cannot establish the current tip or authorize integration.
+30. When revalidating an approval or a selected PR after synchronization, let a newly queued PC review reach the reviewer before starting unrelated repairs in that pass. Continue checking independent PRs. A passive wait, an existing unclaimed offer or a failed request cannot reserve the project. Finish a verified handoff before unrelated work. Retain exact head, base, task, review, scope and CI checks.
+
+## Loop discovery and project turns
+
+31. With four turns and one CI running, three slow Loop inspections of linked PRs must leave all three other turns available to PC reviews, including reviews in those same projects. Scans, receipt reads and queued offers consume no PR capacity. Recheck project ownership, freshness and the current limit before dispatch. A losing worker must leave no unconfirmed send. A fifth project waits until capacity returns. Keep local worker serialization, independent task limits and durable review, integration and CI ownership.
+
+## Expired PC offers
+
+32. If the PC reconnects after the offer deadline, revisit expired unclaimed reviews in creation order even when develop has not moved or its optional hint is unavailable. Give a head one priority visit on expiry per observed tip. Repeated renewals alone must not monopolize the project. No change to the five-minute offer lease, claim transaction, CI or approval requirements.
+
+33. After a failed queue pickup, the PC reviewer must poll again after 15 seconds, including when a worker rollout briefly leaves zero or two workers. Require exactly one worker before claiming. Keep the five-minute pause for sign-in failures and held or unconfirmed results, even if another review finishes later in the same cycle. Preserve the offer deadline and never repeat a claimed inference.
+
+## Completed reviews without a verdict
+
+34. Across all projects, release the individual turn when the trusted GitHub bot reports a completed v1 review for the exact head with both finding flags explicitly null. Keep the PR blocked for merge. An active review, even in the cached snapshot, still owns its turn. Preserve handling of malformed, ambiguous and incomplete evidence.
