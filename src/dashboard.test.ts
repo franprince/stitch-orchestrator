@@ -8527,7 +8527,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   const text = allText(dialog());
   expect(text).toContain("Gestionar apps de Loops");
   expect(text).toContain(
-    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
+    "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
   );
   expect(text).toContain(
     "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.",
@@ -8545,7 +8545,9 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
 
   // Clicking Quitar shows inline confirmation; clicking Cancelar restores Quitar without posting.
   removeButtons[0].onclick();
-  expect(allText(dialog())).toContain("¿Quitar del panel? No modifica Stitch.");
+  expect(allText(dialog())).toContain(
+    "¿Quitar del planificador y del panel? Se conserva el historial y el workspace de Stitch.",
+  );
   const cancelConfirm = dialog()
     .querySelectorAll("button")
     .find((b: unknown) => allText(b).trim() === "Cancelar");
@@ -9017,7 +9019,9 @@ test("Gestionar apps collapses confirming row, keeps list locked, and focuses Vo
     expect(removeBtn.hidden).toBeFalse();
     expect(removeBtn.disabled).toBeTrue();
     expect(allText(dialog())).not.toContain("Quitando…");
-    expect(allText(dialog())).not.toContain("¿Quitar del panel? No modifica Stitch.");
+    expect(allText(dialog())).not.toContain(
+      "¿Quitar del planificador y del panel? Se conserva el historial y el workspace de Stitch.",
+    );
     expect(allText(dialog())).toContain("Cambió el catálogo. Volvé a consultar las apps.");
 
     const checkbox = dialog().querySelectorAll("input")[0];
@@ -9243,7 +9247,7 @@ test("Gestionar apps collapses confirming row, unlocks controls, focuses Quitar,
 
 test("Gestionar apps shows import impact warning only when available apps exist", async () => {
   const warning =
-    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
+    "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
   const removalNote = "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
   const baseSnapshot = {
     ...sampleSnapshot({ loopRepos: [repo, "bookmark-save"] }),
@@ -13048,7 +13052,7 @@ function collectText(node: any): string {
   return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
 }
 
-test("Actuales shows eligible projects with all four slots free", () => {
+test("Actuales keeps eight pending PRs out of the map with all four slots free", () => {
   const base = sampleSnapshot({ rows: [], batches: [] });
   const turns = [
     { repo: "bookmark-save", status: "waiting", eligible: 5, loopWaiting: 5 },
@@ -13067,106 +13071,10 @@ test("Actuales shows eligible projects with all four slots free", () => {
     "PRs elegibles · 6 esperan la revisión de Loop · 2 sin espera registrada · 4 turnos libres",
   );
   const list = collectText(get("list"));
-  expect(list.match(/bookmark-save/g)).toHaveLength(1);
-  expect(list).toContain("5 PRs elegibles");
-  expect(list).toContain("Espera Loop");
-  expect(list).toContain("Pendiente");
-  expect(list).toContain(repo);
-  expect(list).toContain("spoty-stats");
-  expect(list).not.toContain("No hay lotes");
-  expect(get("count").textContent).toBe("3 proyectos");
+  expect(list).toContain("No hay lotes en curso");
+  for (const turn of turns) expect(list).not.toContain(turn.repo);
+  expect(get("count").textContent).toContain("0 proyectos");
   expect(get("unblock").hidden).toBeTrue();
-  get("groups").click();
-  expect(collectText(get("list"))).not.toContain("bookmark-save");
-});
-
-test("Actuales keeps one project waiting for Loop visible without an assigned batch", async () => {
-  const base = sampleSnapshot();
-  const waiting = sampleSnapshot({
-    projectMap: { items: [], total: 0 },
-    turns: [{ repo, status: "waiting", eligible: 1, loopWaiting: 1 }],
-    batches: [],
-    rows: [
-      {
-        ...base.rows[0],
-        batchId: undefined,
-        batch: undefined,
-        processing: { status: "eligible", reason: "En cola para Codex." },
-      },
-    ],
-  });
-  const h = createPanelHarness(
-    {
-      ...waiting,
-      projectMap: { items: base.currentBatches, total: 1 },
-    },
-    {
-      fetchImpl: async (url) => {
-        expect(url).toBe("/dashboard/data");
-        return Response.json(waiting);
-      },
-    },
-  );
-  const list = () => collectText(h.elements.get("list"));
-  expect(list()).toContain(repo);
-  await h.api.refresh();
-  expect(h.elements.get("wait-summary").textContent).toContain("1 espera la revisión de Loop");
-  expect(list()).toContain(repo);
-  expect(list()).not.toContain("Lote ");
-  expect(h.elements.get("count").textContent).toBe("1 proyecto");
-});
-
-test("Actuales prioritizes batches and active PRs, then scopes and opens each project queue", async () => {
-  const base = sampleSnapshot();
-  const prRepos = [repo, "paused", "empty", "one", "two", "three", "working"];
-  const rows = prRepos
-    .filter((r) => r !== "empty")
-    .map((r) => ({
-      ...base.rows[0],
-      repo: r,
-      batchId: undefined,
-      batch: undefined,
-      processing: { status: r === "working" ? "active" : "eligible", reason: "Revisión." },
-    }));
-  const turns = prRepos.slice(0, -1).map((r) => ({
-    repo: r,
-    eligible: r === "empty" ? 0 : 1,
-    status: r === "empty" ? "idle" : "pending",
-  }));
-  const snapshot = sampleSnapshot({
-    prRepos,
-    repos: prRepos,
-    rows,
-    turns,
-    stopped: ["paused"],
-    projectMap: { items: base.currentBatches, total: 1 },
-  });
-  const h = createPanelHarness(snapshot);
-  const get = (id: string) => h.elements.get(id);
-  const projects = () =>
-    collectNodes(get("list"), (n) => n.className === "project-info").map((n) =>
-      collectText(n.children[0]),
-    );
-  expect(projects()).toEqual([repo, "working", "one", "two"]);
-  expect(get("count").textContent).toBe("4 proyectos");
-  get("repo").value = "three";
-  await h.api.displayList();
-  expect(projects()).toEqual(["three"]);
-  const [open] = collectNodes(get("list"), (n) => n.tagName === "BUTTON");
-  open.click();
-  expect(h.location.hash).toBe("prs");
-  h.location.hash = "#prs";
-  await h.window.onhashchange();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(get("repo").value).toBe("three");
-  expect(collectText(get("filter-chips"))).toContain("Procesamiento: Elegibles");
-  expect(get("count").textContent).toBe("1–1 de 1 PR");
-  const paused = createPanelHarness({
-    ...snapshot,
-    stopped: ["*"],
-    projectMap: { items: [], total: 0 },
-  });
-  expect(collectText(paused.elements.get("list"))).toContain("No hay lotes en curso");
 });
 
 test("Actuales opens on the current project map and keeps history, search and refresh independent", async () => {

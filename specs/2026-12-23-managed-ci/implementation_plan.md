@@ -52,3 +52,13 @@ Read persisted group membership before selecting work. Verify only group members
 Persist repository occupancy with the board sync and recheck it in the SQLite claim transaction.
 
 Reuse the same compatibility and individual reservation filters for the scheduling decision and actual group selection. Replay a cycle with two compatible approvals and a repair, then exercise incompatible, stale and occupied cases. Confirm deferred tasks remain eligible after the batch.
+
+Use the existing group state and workspace to defer new task starts. Stop collecting reviews once a refreshed individual is ready for selection, without claiming approval from a stored receipt. Record a busy project before sending feedback inside the one-shot effect. Reuse board sync and restart behavior to clear or retain the reservation.
+
+## Shared project turns
+
+Use the registry to select CI candidates and preserve verified workflow and runner restrictions. Resolve active groups by workspace.
+
+## Group selection after an interruption
+
+Start the collection clock at the first verified compatible offer. Keep it across an interrupted pass and expire it on an available pass without a matching source. Use the same readiness predicate in the review loop and the group selector. Verify exact inputs, stale clocks, overlapping repairs, individual billing, other workspaces and preference for compatible groups.

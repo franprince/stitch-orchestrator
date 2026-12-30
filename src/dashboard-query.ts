@@ -207,6 +207,7 @@ export function indexBatches(batches: BaseBatchSummary[]) {
 }
 
 type QueryIndexes = {
+  work?: import("./project-planner").ProjectWork[];
   byPR?: Map<string, ClassifiedRow>;
   byBatch?: Map<string, BaseBatchSummary>;
   latest?: Array<BaseBatchSummary & { totalItems?: number }>;
@@ -365,7 +366,7 @@ export function queryBatches(
   rows: ClassifiedRow[],
   params: URLSearchParams,
   stopped: readonly string[] = [],
-  indexes?: Pick<QueryIndexes, "byPR" | "latest" | "projectMap">,
+  indexes?: Pick<QueryIndexes, "byPR" | "latest" | "projectMap" | "work">,
 ) {
   const byPR = indexes?.byPR ?? indexRows(rows);
   const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
@@ -376,8 +377,11 @@ export function queryBatches(
   const verdict = params.get("verdict") ?? "";
   const query = (params.get("q") ?? "").trim().toLowerCase();
   const order = params.get("order") ?? "";
-  const projectMap = params.get("map") === "current";
-  const pageSize = projectMap ? 4 : parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
+  const projectMap =
+    params.get("map") === "current" || (stage === "active" && indexes?.work !== undefined);
+  const pageSize = projectMap
+    ? Math.max(4, indexes?.work ? (indexes.projectMap?.length ?? 0) + indexes.work.length : 0)
+    : parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
   const requestedPage = parsePage(params.get("page"));
   const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
@@ -402,7 +406,7 @@ export function queryBatches(
         return false;
     } else if (
       stage === "active"
-        ? b.loop || !ACTIVE_STATES.has(b.state) || isStopped(b.repo)
+        ? (!projectMap && (b.loop || !ACTIVE_STATES.has(b.state))) || isStopped(b.repo)
         : stage && b.state !== stage
     )
       return false;
@@ -461,13 +465,25 @@ export function queryBatches(
     }
   }
 
-  const total = filtered.length;
+  const work = projectMap
+    ? indexes?.work?.filter(
+        (p) =>
+          (!repo || p.repo === repo) &&
+          !level &&
+          !model &&
+          !verdict &&
+          (!stage || stage === "active") &&
+          (!query || p.repo.includes(query) || p.pr === numericQuery),
+      )
+    : undefined;
+  const total = filtered.length + (work?.length ?? 0);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, pages - 1);
   const start = page * pageSize;
   const items = filtered.slice(start, start + pageSize).map((b) => enrichBatch(b, byPR));
 
   return {
+    ...(work && { work }),
     items,
     total,
     page,

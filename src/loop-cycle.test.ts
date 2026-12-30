@@ -688,6 +688,20 @@ test("changed head, changed base, and pause during review invalidate approval", 
   }
 });
 
+test("a fresh Loop admission wakes the batch worker once after releasing the project", async () => {
+  const s = fixture();
+  s.cycle.batches = [repo];
+  const wakes: boolean[] = [];
+  s.loops.onBatchReady = () => {
+    const release = s.loops.turns.claim(repo, "batch");
+    wakes.push(!!release && s.loops.allowsReview(repo, 8, head, base));
+    release?.();
+  };
+  await s.loops.tick();
+  await s.loops.tick();
+  expect(wakes).toEqual([true]);
+});
+
 test("a verified configured batch needs an approval for its precise head and base before admission", async () => {
   const s = fixture();
   s.cycle.batches = [repo];
@@ -5266,7 +5280,7 @@ test("Bookmark Save visits a synchronized head before unseen completed tasks aft
   expect(s.pr.merged).toBeFalse();
 });
 
-function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder") {
+function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder" | "missing-evidence") {
   const s = reviewFixture(scenario === "reminder" ? "approve" : "wait");
   const project = "bookmark-save";
   const old = Date.now() - 3600000;
@@ -5310,7 +5324,7 @@ function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder") {
       head,
       JSON.stringify({ head, reason: "Falta validar el cálculo.", baseline: [] }),
     ]);
-  } else if (scenario === "reminder") {
+  } else if (scenario === "reminder" || scenario === "missing-evidence") {
     const oldHead = "7".repeat(40);
     s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
       fingerprint(project, "w", "t", "a", 8),
@@ -5318,7 +5332,7 @@ function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder") {
       JSON.stringify({
         head: oldHead,
         reason: "Falta validar el cálculo.",
-        reminded: true,
+        reminded: scenario === "reminder",
         baseline: [],
       }),
     ]);
@@ -5368,6 +5382,90 @@ test("a new Bookmark head with an approval but no added regression receives a pi
   expect(s.effects.receipt("bookmark-save", "fix", "w/t", fingerprint(8, head))?.state).toBe(
     "sent",
   );
+});
+
+test("a completed task missing a required regression gets one reminder despite a wait verdict", async () => {
+  for (const mode of [
+    "confirmed",
+    "recent",
+    "shared",
+    "stale",
+    "ordinary",
+    "unsigned",
+    "paused",
+    "covered",
+  ]) {
+    const s = stalledBookmark("missing-evidence");
+    if (mode === "covered") {
+      s.addCheck();
+      s.pull.additions = s.pr.additions;
+      s.pull.changed_files = s.pr.changed_files;
+    }
+    if (mode === "recent") s.task.updated = Date.now();
+    if (mode === "ordinary") s.db.run("DELETE FROM loop_regressions");
+    if (mode === "shared")
+      s.board.tasks.push({ ...s.task, id: "sibling", pr: undefined, state: "COMPLETED" });
+    await s.next();
+    if (mode !== "unsigned") s.sign("verified");
+    if (mode === "paused") s.control.paused = true;
+    if (mode === "stale") s.pull.head.sha = base;
+    await s.next();
+    await s.next();
+    expect(s.messages, mode).toHaveLength(mode === "confirmed" ? 1 : 0);
+    if (mode === "confirmed") {
+      expect(s.messages[0]).toContain("cálculo");
+      expect(s.messages[0]).not.toContain("Dictamen confirmado.");
+      expect(s.effects.receipt("bookmark-save", "fix", "w/t", fingerprint(8, head))?.state).toBe(
+        "sent",
+      );
+    }
+    expect(s.pr.merged, mode).toBeFalse();
+    expect(pendingChecks(s.db, ["bookmark-save"])).toEqual([]);
+  }
+});
+
+test("a saved wait keeps a missing regression visible only after a confirmed original repair", async () => {
+  for (const mode of [
+    "same",
+    "base",
+    "codex",
+    "no-claim",
+    "no-fix",
+    "uncertain",
+    "before-fix",
+    "failed-review",
+  ]) {
+    const s = stalledBookmark("missing-evidence");
+    if (mode !== "no-fix") s.record("fix", "w/t", fingerprint(8, "7".repeat(40)), "original");
+    if (mode === "uncertain") s.db.run("UPDATE loop_effects SET state='unknown' WHERE kind='fix'");
+    // Authenticate the response before the publication window opens.
+    const completed = s.task.updated;
+    s.task.updated = Date.now();
+    await s.next();
+    s.sign("verified");
+    await s.next();
+    expect(s.messages, mode).toEqual([]);
+    s.task.updated = mode === "before-fix" ? completed - 60000 : completed;
+    if (mode === "base") s.pull.base.sha = s.pr.base.sha = "c".repeat(40);
+    if (mode === "codex" || mode === "no-claim")
+      s.db.run(
+        "UPDATE loop_effects SET result=json_set(json_remove(result,'$.session','$.id'),'$.provider','codex','$.purpose','review','$.claim',?) WHERE kind='routine-review'",
+        [mode === "codex" ? "a".repeat(32) : null],
+      );
+    if (mode === "failed-review")
+      s.db.run(
+        "UPDATE loop_effects SET result=json_set(result,'$.failed',1) WHERE kind='routine-review'",
+      );
+    await s.next();
+    await s.next();
+    expect(
+      s.events.filter((e) => e.endsWith("/fire")),
+      mode,
+    ).toHaveLength(1);
+    expect(s.messages, mode).toHaveLength(["same", "base", "codex"].includes(mode) ? 1 : 0);
+    expect(s.pr.merged).toBeFalse();
+    expect(pendingChecks(s.db, ["bookmark-save"])).toEqual([]);
+  }
 });
 
 test("stalled Bookmark Save tasks receive one scoped request with no CI or approval across restart", async () => {
@@ -5889,6 +5987,124 @@ function bookmarkCodexRotation() {
   };
   return { s, effects, project, insert, tick, rows, review };
 }
+
+test("sending task feedback holds the project until the next successful board read", async () => {
+  const s = fixture();
+  s.control.verdict = "repair";
+  await s.loops.tick();
+  expect(s.messages).toHaveLength(1);
+  expect(s.loops.occupied(repo)).toBeTrue();
+  expect(s.loops.occupied("another-app")).toBeFalse();
+  const restarted = s.boot();
+  expect(restarted.occupied(repo)).toBeTrue();
+  await restarted.tick();
+  expect(restarted.occupied(repo)).toBeFalse();
+  expect(s.messages).toHaveLength(1);
+});
+
+test("a reserved individual defers new work only in its own workspace until expiry", async () => {
+  for (const mode of ["individual", "review", "expired", "other"]) {
+    const s = fixture();
+    s.add();
+    const now = Date.now();
+    const workspace = mode === "other" ? "other" : s.board.workspace;
+    new BookmarkGroup(s.db, new LoopEffects(s.db), workspace, 4, () => true);
+    s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+      workspace,
+      JSON.stringify({
+        since: now,
+        separate: [
+          {
+            pr: 8,
+            sha: head,
+            reviewUntil:
+              mode === "review" ? now + 60000 : mode === "expired" ? now - 1000 : undefined,
+          },
+        ],
+      }),
+    ]);
+    await s.loops.tick();
+    if (mode === "review" || mode === "individual") {
+      expect(s.events).toEqual([]);
+      s.db.run(
+        "UPDATE bookmark_groups SET data=json_remove(json_set(data,'$.since',0),'$.separate[0].reviewUntil')",
+      );
+      await s.boot().tick();
+    }
+    expect(s.events, mode).toEqual(["loop_decision", "start"]);
+  }
+});
+
+test("a freshly reviewed individual keeps its handoff ahead of a different repair", async () => {
+  for (const mode of ["ready", "billing", "missing", "unrelated", "expired"]) {
+    const { s, effects, insert, tick, review } = bookmarkCodexRotation();
+    const now = Date.now();
+    new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    const selected = { pr: 8, sha: head, reviewUntil: now + (mode === "expired" ? -1000 : 60000) };
+    s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+      "w",
+      JSON.stringify({ since: now, separate: [selected] }),
+    ]);
+    insert(8, "approve");
+    insert(9, "repair");
+    review.inspect = async (_repo, _board, t, _row, _block, _current, _verified, { group }) => {
+      if (t.pr === 9) return { action: "repair", note: "fix", verified: true };
+      if (mode === "billing") group!.individual(8, head);
+      else if (mode !== "missing")
+        group!.offer({
+          item: {
+            pr: 8,
+            head_sha: mode === "unrelated" ? base : head,
+            paths: ["src/item.ts"],
+            branch: "stitch/item",
+            lines: 5,
+          },
+          base,
+          check: async () => undefined,
+        });
+      return { action: "hold", note: "pending" };
+    };
+    const approved = mode === "ready" || mode === "billing";
+    await tick(approved ? 1 : 2);
+    expect(s.messages, mode).toHaveLength(approved ? 0 : 1);
+    expect(new BookmarkGroup(s.db, effects, "w", 4, () => true).solo(8, head), mode).toBe(approved);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("an unrelated repair cannot discard a ready single source or verified individual check", async () => {
+  for (const mode of ["ready", "billing", "early", "new-base", "missing", "lost"]) {
+    const { s, effects, insert, tick, review } = bookmarkCodexRotation();
+    new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    if (mode !== "billing" && mode !== "lost") {
+      const since = Date.now() - (mode === "early" ? 1 : 20) * 60000;
+      s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+        "w",
+        JSON.stringify({ waiting: { member: { pr: 8, sha: head }, since, base } }),
+      ]);
+    }
+    insert(8, "approve");
+    insert(9, "repair");
+    review.inspect = async (_repo, _board, t, _row, _block, _current, _verified, { group }) => {
+      if (t.pr === 9) return { action: "repair", note: "fix", verified: true };
+      if (mode === "billing") group!.individual(8, head);
+      else if (mode !== "missing")
+        group!.offer({
+          item: { pr: 8, head_sha: head, paths: ["src/item.ts"], branch: "stitch/item", lines: 5 },
+          base: mode === "new-base" ? head : base,
+          check: async () => undefined,
+        });
+      return { action: "hold", note: "pending" };
+    };
+    const ready = mode === "ready" || mode === "billing";
+    await tick(ready ? 1 : 2);
+    expect(s.messages, mode).toHaveLength(ready ? 0 : 1);
+    const after = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    expect(after.solo(8, head), mode).toBe(ready);
+    if (mode === "lost") expect(after.priority(8, head)).toBeTrue();
+    expect(s.pr.merged).toBeFalse();
+  }
+});
 
 test("a compatible group reaches selection before an unrelated repair can take the turn", async () => {
   for (const mode of ["ready", "changed", "overlap", "missing", "reserved"]) {
