@@ -129,3 +129,8 @@ With a batch size of four and the default threshold, nine open sources allow an 
 
 25. Apply the 2500-line budget to selections and integration results with more than one source PR. Count additions and deletions. A single 2534-line change can reach review and integration. Keep the 299-file source limit, complete patch and scope checks, technical byte budgets, required CI and inspection for large production backend changes. Reject missing or invalid counts.
 26. Isolate a change over 1250 lines or 30 files in either selection order. Keep the configured individual delay and the Opus integration rule. Once Loop has verified approval, skip its five-minute search for a partner that cannot be selected. Report the actual reason for waiting. Never request a smaller individual patch just to fit the group budget.
+
+## Protected paths and change risk
+
+27. Keep hard exclusions for invalid paths, renames, environment files, key material, credentials, CI, deployment, infrastructure and execution controls. Preserve the redacted numeric template exception and the orchestrator's browser globals check. Names alone must not exclude ordinary documentation, tests about secrets, scripts or descriptive package and manifest edits.
+28. Separate preliminary inventory from inspection. Require complete, credential-screened evidence before reviewing a conditional path. Check both sides of the change, distinguish metadata from execution or permissions and withhold uncertain changes. Keep the reviewed blob pinned through individual and grouped integration. Never store file names or patch text in dashboard metrics.

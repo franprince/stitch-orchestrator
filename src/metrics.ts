@@ -137,6 +137,7 @@ function preliminaryEligibility(p: any): EligibilityStatus | undefined {
     lines,
     files: validNodes?.map((f) => ({
       path: f.path,
+      change: { filename: f.path, status: f.changeType?.toLowerCase() },
       renamed: f.changeType === "RENAMED",
     })),
     complete,
@@ -172,6 +173,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
               status: f?.changeType?.toLowerCase(),
               previous_filename: f?.changeType === "RENAMED",
             })) ?? [],
+            "preliminary",
           )
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
@@ -232,12 +234,26 @@ export function classify(rows: Row[], history: Batch[], planning?: Map<string, E
       (eligibility?.source === "worker" &&
         (eligibility.status === "eligible" ||
           (eligibility.status === "waiting" &&
-            !["reserved", "integrating", "incomplete-files"].includes(eligibility.reason))));
+            !["reserved", "integrating", "incomplete-files", "patch-review"].includes(
+              eligibility.reason,
+            ))));
     return {
       ...r,
       ...(r.scope?.status === "sensitive" &&
         r.scope.templateOnly &&
         inspected && { scope: { status: "ok" as const } }),
+      ...(r.eligibility?.status === "waiting" &&
+        r.eligibility.reason === "patch-review" &&
+        eligibility?.status === "excluded" &&
+        eligibility.source === "worker" &&
+        eligibility.reasons.includes("restricted-paths") && {
+          scope: {
+            status: "sensitive" as const,
+            reason:
+              eligibility.restriction ??
+              "El parche afecta una protección o no se pudo verificar su alcance.",
+          },
+        }),
       conflict: !integrated && r.state === "OPEN" && r.conflict === true,
       preliminary: b ? undefined : r.preliminary,
       eligibility,

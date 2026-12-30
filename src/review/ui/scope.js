@@ -10,7 +10,9 @@ function exclusionSummary(e) {
   const base =
     primary === "astra-manual" && e.astraModel
       ? "Revisión solicitada por " + e.astraModel
-      : exclusionLabels[primary] || "Requiere revisión manual";
+      : primary === "restricted-paths" && e.restriction
+        ? "Cambio protegido"
+        : exclusionLabels[primary] || "Requiere revisión manual";
   let detail = "";
   if (primary === "too-many-files" && e.files) detail = e.files + " archivos";
   else if (primary === "restricted-paths" && e.restricted > 1) detail = e.restricted + " archivos";
@@ -26,6 +28,7 @@ function exclusionDetail(code, e) {
       ? (e.astraModel ?? "Astra") + " solicitó revisión manual: " + e.astraReason
       : "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
   if (code === "restricted-paths") {
+    if (e.restriction) return e.restriction;
     return e.restricted > 1
       ? "Modifica " + e.restricted + " rutas protegidas o no válidas."
       : "Toca una ruta protegida o no válida.";
@@ -77,6 +80,10 @@ const waitCopy = {
   reserved: {
     summary: "Recuperación en curso",
     detail: "Este PR está reservado mientras se recupera una integración anterior.",
+  },
+  "patch-review": {
+    summary: "Parche pendiente de validar",
+    detail: "El worker necesita el diff completo y la versión del archivo para evaluar el riesgo.",
   },
   "incomplete-files": {
     summary: "Archivos pendientes de validar",

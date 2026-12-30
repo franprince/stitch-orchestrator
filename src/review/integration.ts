@@ -1,7 +1,7 @@
 import { maxBatchLines } from "../batch-limits";
-import { reviewable } from "../candidate";
+import { pinnedFile, reviewable } from "../candidate";
 import { repairRequest } from "../ci";
-import { numericExample, sensitivePatch } from "../eligibility";
+import { sensitivePatch } from "../eligibility";
 import { fullName as name } from "../queue";
 import type { BatchReason } from "../reasons";
 import type { Batch } from "../worker";
@@ -55,8 +55,7 @@ export function resultCheck(
     if (
       !paths.delete(f.filename) ||
       f.previous_filename ||
-      (!reviewable(f.filename) &&
-        !(numericExample(f) && b.items.some((i) => i.exampleBlobs?.[f.filename] === f.sha)))
+      (!reviewable(f.filename) && !b.items.some((i) => pinnedFile(i, f)))
     )
       return {
         message: "Archivo inesperado o renombrado en el resultado.",
@@ -68,7 +67,7 @@ export function resultCheck(
         reason: { code: "incomplete_patch", params: { path: f.filename } },
       };
   }
-  if (verifiedPath) paths.delete(verifiedPath);
+  if (verifiedPath && reviewable(verifiedPath)) paths.delete(verifiedPath);
   if (paths.size) {
     const missing = [...paths];
     return {

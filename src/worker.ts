@@ -539,7 +539,7 @@ export class Worker {
   ) {
     const result = this.scope(api, repo, item, base);
     if (result === "allow") {
-      if (item.exampleBlobs)
+      if (item.exampleBlobs || item.screenedBlobs)
         this.recordEligibility(repo, item.pr, item.head_sha, {
           status: "eligible",
           source: "worker",

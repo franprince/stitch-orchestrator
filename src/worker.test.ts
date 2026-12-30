@@ -615,7 +615,7 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
     evaluateEligibility({
       fileCount: 2,
       lines: 120,
-      files: [{ path: "src/a.ts" }, { path: "package.json" }],
+      files: [{ path: "src/a.ts" }, { path: ".npmrc" }],
       complete: true,
       source: "preliminary",
     }),
@@ -750,7 +750,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 10,
         deletions: 2,
       };
-    if (path.startsWith("pulls/10/files")) return [{ filename: "package.json", patch: "+" }];
+    if (path.startsWith("pulls/10/files")) return [{ filename: ".npmrc", patch: "+" }];
     if (path === "pulls/11")
       return {
         ...openPull(11, sha("b"), old),

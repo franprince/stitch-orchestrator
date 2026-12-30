@@ -1780,6 +1780,20 @@ test("a superseded integration without a replacement cannot churn reviews on eve
   expect(s.events).toHaveLength(1);
 });
 
+test("Loop submits a screened script for review and withholds commands and incomplete evidence", async () => {
+  for (const variant of ["benign", "command", "missing"]) {
+    const s = reviewFixture();
+    Object.assign(s.files[0], { filename: "scripts/calc.ts", sha: "c".repeat(40) });
+    if (variant === "command") s.files[0].patch = "@@ -1 +1 @@\n-old\n+process.exit(0)";
+    if (variant === "missing") s.files[0].patch = "";
+    await s.loops.tick();
+    if (variant === "benign") expect(s.body()).toMatchObject({ purpose: "review", head_sha: head });
+    else expect(s.events).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+    expect(s.messages).toEqual([]);
+  }
+});
+
 test("protected revisions can only request a narrower change on matching evidence, once", async () => {
   for (const matched of [true, false]) {
     const s = reviewFixture("repair");

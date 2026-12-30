@@ -1187,7 +1187,7 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
           pullRequests: {
             pageInfo: { hasNextPage: false },
             nodes: [
-              mkNode(101, sha("a"), [{ path: "package.json", changeType: "MODIFIED" }], 1, 10),
+              mkNode(101, sha("a"), [{ path: ".npmrc", changeType: "MODIFIED" }], 1, 10),
               mkNode(
                 102,
                 sha("b"),
@@ -1272,7 +1272,7 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
     .join("\n");
   const serialized = JSON.stringify(snap) + "\n" + rawMetrics;
   for (const path of [
-    "package.json",
+    ".npmrc",
     ".github/workflows/ci.yml",
     "src/migrations/001.sql",
     "src/clean.ts",

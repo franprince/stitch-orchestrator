@@ -109,3 +109,10 @@ Verified strict Biome, TypeScript, 1,565 Bun tests and 110 PC tests. Isolated in
 - [x] Verify isolation in both orders, approved Loop selection, dashboard reasons and retirement of size-only recovery. Update help and run local CI checks (26).
 
 Verified locally on d00130d8 with Bun 1.4.5. Biome, TypeScript, 1,579 Bun tests and 111 PC tests passed, including both dashboard servers. The worker and UI still require a separate rollout.
+
+## Protected paths and change risk
+
+- [x] Exercise critical paths, benign changes, execution risks and credentials on both sides of a diff (27).
+- [x] Verify inventory, source inspection, review, integration and dashboard behavior. Update help and run local CI checks (28).
+
+Verified locally on 2b1ed2b3 with Bun 1.4.5. Strict Biome, TypeScript, 1,593 Bun tests and 111 PC tests passed. The checks covered the dashboard, local Git, simulated GitHub and reviewer responses, Loop and both integration paths. Verified the new links and shared routine length. No live reviews, routine updates or deployments were performed.
