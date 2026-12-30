@@ -13,6 +13,8 @@ import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { pcReviewBlocked } from "./repo-turns";
 import { integrationPrefix } from "./review/contract";
+import { LoopEffects } from "./review/receipts";
+import { completeCodex } from "./review/workstation";
 import { rolloutPhase } from "./rollout-guard";
 import { Worker } from "./worker";
 import { serveRollout, WorkerRollout } from "./worker-rollout";
@@ -62,6 +64,24 @@ test("new revisions retain the original deadline and manual deferral without sta
   expect(gate.snapshot()).toBeUndefined();
 });
 
+test("an operator update retires the old candidate and refuses stale decisions", () => {
+  const { gate, stage, lock } = setup();
+  stage();
+  expect(lock()).toBe("locked");
+  expect(() => gate.command(["clear", next])).toThrow("Deployment active");
+  gate.command(["abort", head, token]);
+  expect(gate.command(["clear", next])).toBe("cleared");
+  expect(gate.snapshot()).toBeUndefined();
+  expect(gate.decide(head, "postpone")).toBeFalse();
+  stage();
+  lock();
+  gate.command(["reverted", head, token]);
+  gate.command(["clear", live]);
+  expect(gate.snapshot()?.phase).toBe("reverted");
+  gate.command(["clear", next]);
+  expect(gate.snapshot()).toBeUndefined();
+});
+
 test("reserve once across restart, reject late PC work, release only the matching deployment", () => {
   const { gate, db, clock, stage, lock } = setup();
   registeredProject(db, "demo");
@@ -86,6 +106,36 @@ test("reserve once across restart, reject late PC work, release only the matchin
   expect(lock(next)).toBe("locked");
   expect(gate.command(["done", next, token])).toBe("done");
   expect(gate.snapshot()).toBeUndefined();
+});
+
+test("a delayed Codex reply cannot write during a reservation and can retry after release", () => {
+  const { db, gate, stage, lock } = setup();
+  registeredProject(db, "garden");
+  new LoopEffects(db);
+  const id = "d".repeat(64);
+  const claim = "e".repeat(32);
+  db.run(
+    "INSERT INTO loop_effects VALUES(?,'garden','routine-selection','garden/1',?,1,'sent',?)",
+    [
+      id,
+      Date.now() - 61 * minute,
+      JSON.stringify({ provider: "codex", purpose: "selection", count: 1, claim }),
+    ],
+  );
+  const answer = {
+    id,
+    claim,
+    review: JSON.stringify({ action: "defer", choice: 0, reason: "Check again." }),
+  };
+  stage();
+  expect(lock()).toBe("locked");
+  expect(completeCodex(db, answer)).toBeFalse();
+  expect(completeCodex(db, { ...answer, review: null })).toBeFalse();
+  gate.command(["abort", head, token]);
+  expect(completeCodex(db, answer)).toBeTrue();
+  expect(lock()).toBe("locked");
+  expect(completeCodex(db, answer)).toBeTrue();
+  expect(db.query("SELECT completed FROM project_registry").get()).toEqual({ completed: 1 });
 });
 
 test("a reservation suspends managed production and rejects late Loop receipts until release", () => {
@@ -210,6 +260,24 @@ test("draining keeps PC reviews for work in flight and refuses other projects", 
   expect(lock()).toBe("locked");
   db.run("UPDATE dependency_prs SET updated=?", [now]);
   expect(pcReviewBlocked(db, "garden")).toBeTrue();
+});
+
+test("Dependabot and rollout reservations agree on active PRs and expiry", () => {
+  const { db, gate, clock, stage, lock } = setup();
+  const dependencies = new Dependencies(db, []);
+  stage();
+  for (const status of ["sync", "review", "waiting", "diagnosing", "blocked", "merged"]) {
+    db.run(
+      "INSERT OR REPLACE INTO dependency_prs VALUES('garden',7,'dependabot/bun','b','h',?,?,?,NULL)",
+      [status, clock.now, clock.now],
+    );
+    const active = !["blocked", "merged"].includes(status);
+    expect(dependencies.busy("garden")).toBe(active);
+    expect(gate.snapshot()?.projects).toEqual(active ? ["garden"] : []);
+  }
+  db.run("UPDATE dependency_prs SET status='review',updated=?", [clock.now - 3 * minute]);
+  expect(dependencies.busy("garden")).toBeFalse();
+  expect(lock()).toBe("locked");
 });
 
 test("PC admission and the dashboard use the same five-minute cutoff", () => {

@@ -3,6 +3,7 @@ import { type Board, type LoopTask, occupiesTurn, ownRepo, soleLoopTask } from "
 import {
   activeDependencySql,
   activeProjectBatch,
+  dependencyCutoff,
   runningBotReview,
   runningRoutine,
 } from "./project-evidence";
@@ -295,7 +296,7 @@ export function busyProjects(db: Database, now: number) {
   collect(
     "dependency_prs",
     `SELECT repo FROM dependency_prs WHERE ${activeDependencySql}`,
-    now - 180000,
+    dependencyCutoff(now),
   );
   collect(
     "loop_pc",

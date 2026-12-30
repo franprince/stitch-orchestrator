@@ -3,8 +3,11 @@ import { ownRepo } from "./loop-api";
 import type { BatchState } from "./project-batch";
 import { hasTable } from "./schema";
 
-export const activeDependencySql =
-  "status IN ('sync','review','waiting','diagnosing') AND updated>?";
+const runningStates = ["sync", "review", "waiting", "diagnosing"];
+export const runningDependency = (status: string) => runningStates.includes(status);
+export const runningDependencySql = runningStates.map((status) => `'${status}'`).join(",");
+export const activeDependencySql = `status IN (${runningDependencySql}) AND updated>?`;
+export const dependencyCutoff = (now: number) => now - 3 * 60_000;
 
 // Migrate once, with the binding that owned each selection at upgrade time.
 // A workspace reused by a different repository cannot inherit its prior state.

@@ -133,7 +133,12 @@ export class WorkerRollout {
         }
         if (action === "clear") {
           if (c?.token) throw Error("Deployment active");
-          this.db.run("DELETE FROM worker_rollout WHERE live=? AND result IS NULL", [revision]);
+          // The controller verified this container and found no pending change.
+          // A manual replacement can inherit a candidate for a different baseline.
+          this.db.run(
+            "DELETE FROM worker_rollout WHERE result IS NULL OR (result='reverted' AND live<>?)",
+            [revision],
+          );
           return "cleared";
         }
         const { token: reservation } = command;

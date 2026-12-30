@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { integrationReady } from "./auto-recovery";
 import { actionsGate, checks, matchesRunPR, workflows } from "./ci";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError } from "./github";
 import type { Board } from "./loop-api";
 import { Loops } from "./loops";
@@ -11,6 +12,7 @@ import { createVerifiedCommit } from "./original-pr";
 import { approvedBatch, pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
 import { projectRetry } from "./processing";
+import { refreshProjects, registrations, verifiedProjects } from "./project-registry";
 import { fullName, Queue } from "./queue";
 import { blockedReview } from "./review/review-report";
 import { reviewTarget } from "./review/review-requests";
@@ -926,6 +928,28 @@ test("a pending PC check keeps its poll interval during a drain", async () => {
   expect(wakes).toBe(0);
 });
 
+test("a catalog outage cannot hide an admitted PC wait or allow a rollout", () => {
+  const { worker } = fallback(true);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  const gate = new WorkerRollout(
+    db,
+    () => worker.turns.busy,
+    Date.now,
+    () => worker.waitingForPC(),
+  );
+  gate.command(["stage", source, base, "1"]);
+  gate.decide(source, "drain");
+  expect(gate.command(["lock", source, "c".repeat(32)])).toBe("busy");
+  refreshProjects(
+    db,
+    registrations(db)!.map((record) => ({ record })),
+  );
+  expect(verifiedProjects(db)).toEqual([]);
+  expect(gate.snapshot()?.projects).toEqual([repo]);
+  expect(gate.command(["lock", source, "c".repeat(32)])).toBe("busy");
+});
+
 test("draining collects successful PC checks without planning a new batch", async () => {
   const s = fallback(true);
   const w = s.worker;
@@ -933,7 +957,7 @@ test("draining collects successful PC checks without planning a new batch", asyn
     w.q.db,
     () => w.turns.busy,
     Date.now,
-    () => [repo].filter((r) => w.projectCIWait(r)),
+    () => w.waitingForPC(),
   );
   gate.command(["stage", source, base, "1"]);
   gate.decide(source, "drain");

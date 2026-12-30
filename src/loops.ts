@@ -1424,7 +1424,7 @@ export class Loops {
           board.solutions = board.solutions.filter((s) => !overlaps(s, item));
           continue;
         }
-        if (active >= this.settings().limit) break;
+        if (this.draining() || active >= this.settings().limit) break;
         // Commit before the network call. A crash or an ambiguous response must
         // never result in a second POST, even after the process restarts.
         const claimed = this.db.run(
@@ -1778,6 +1778,7 @@ export class Loops {
               verifyGoals(),
               this.verifyOptions(repo, board, options, current),
             ])) ||
+            this.draining() ||
             !current()
           )
             continue;

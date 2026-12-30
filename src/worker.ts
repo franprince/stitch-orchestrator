@@ -4412,6 +4412,12 @@ export class Worker {
     }
   }
 
+  // A catalog outage can revoke write access without ending an admitted check.
+  waitingForPC() {
+    const held = this.store.heldWithPC();
+    return [...new Set(held.map((b) => b.repo))].filter((repo) => this.projectCIWait(repo, held));
+  }
+
   // A PC check frees the global slot but protects this project's develop
   // tip for up to two hours. The dashboard uses the same pause-aware clock.
   projectCIWait(r: Repo, history = this.findHeld([r]), hasNewerBatch?: NewerBatchLookup) {

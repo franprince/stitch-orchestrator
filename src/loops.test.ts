@@ -1086,6 +1086,37 @@ const discardVote = {
   choice: 0,
   reason: "Ya existe un cambio con el mismo título.",
 };
+test("a drain during final manual validation leaves the order queued until admission resumes", async () => {
+  const { loops, api, started } = example();
+  await loops.tick();
+  expect(loops.change(requestPicks("key-a"))).toBe("queued");
+  api.check = async () => {
+    loops.draining = () => true;
+    return true;
+  };
+  await loops.tick();
+  expect(started).toEqual([]);
+  api.check = async () => true;
+  loops.draining = () => false;
+  await loops.tick();
+  expect(started).toEqual(["a"]);
+});
+
+test("a drain during final automatic validation leaves the solution available", async () => {
+  const { loops, api, started, source } = automaticExample();
+  source.solutions = [solution("a")];
+  let checks = 0;
+  api.check = async () => {
+    if (++checks === 2) loops.draining = () => true;
+    return true;
+  };
+  await loops.tick();
+  expect(started).toEqual([]);
+  loops.draining = () => false;
+  await loops.tick();
+  expect(started).toEqual(["a"]);
+});
+
 function automaticExample(
   answer: unknown = { action: "start", choice: 1, reason: "Alcance acotado." },
   history: Batch[] = [],

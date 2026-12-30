@@ -124,7 +124,7 @@ if (cmd === "refresh-release") {
           worker.activity.snapshot().running.length > 0 ||
           worker.controls.stopped("*"),
         Date.now,
-        () => panel.participants.filter((repo) => worker.projectCIWait(repo)),
+        () => worker.waitingForPC(),
         (since, now) => releases.enqueueNightlies(releaseRepos, new Date(now), since),
       )
     : undefined;
