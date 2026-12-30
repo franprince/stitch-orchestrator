@@ -1974,9 +1974,13 @@ test("an admitted project selection reaches the existing CI gate without another
       items: [{ pr: 23, branch, head_sha: source, paths: ["src/style.css"], lines: 2 }],
     });
     const [b] = w.all();
-    expect(b.state).toBe(changed ? "hold" : "checking");
+    expect(b.state).toBe(changed ? "superseded" : "checking");
     expect(s.writes).toEqual([]);
-    if (!changed) {
+    if (changed) {
+      expect(b.selectionProof).toBeUndefined();
+      expect(b.pr).toBeUndefined();
+      expect(w.findHeld([repo])).toEqual([]);
+    } else {
       expect(b.pr).toBe(23);
       expect(b.head).toBe(source);
       expect(b.review).toBeUndefined();

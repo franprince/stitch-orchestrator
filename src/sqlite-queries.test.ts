@@ -553,6 +553,12 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
       unblockCount: 0,
       unblockTargets: [],
     },
+    batchResults: {
+      items: baselineCurrentBatches.items.filter((b) => b.state === "done"),
+      total: baselineBatches.filter((b) => b.state === "done").length,
+      failedCount: 1,
+      waitingCount: 0,
+    },
     unblockTargets: baselineCurrentBatches.unblockTargets,
     unblockCount: baselineCurrentBatches.unblockCount,
     summary: computeSummary(prRepos, baselineRows, baselineBatches),

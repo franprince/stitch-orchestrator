@@ -44,11 +44,5 @@ jobs:
       - name: Biome check
         run: bun run check
 
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Run tests
-        run: bun test
-
-      - name: Run pc-ci Python tests
-        run: bun run test:pc-ci
+      - name: Typecheck and run Bun and PC tests
+        run: bun run --parallel --no-exit-on-error typecheck test test:pc-ci

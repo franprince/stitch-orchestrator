@@ -397,12 +397,7 @@ function unblockDialog(rows) {
       const retryAt = activeGithubRetryAt();
       if (retryAt > 0) {
         if (discard.length && typeof githubRestCallout === "function") {
-          cooldown.append(
-            githubRestCallout(
-              retryAt,
-              "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-            ),
-          );
+          cooldown.append(githubRestCallout(retryAt));
         } else if (astra.length && typeof githubRestQueuedNote === "function") {
           cooldown.append(githubRestQueuedNote(retryAt));
         }
