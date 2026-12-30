@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test";
-import { type Approved, BookmarkGroup, compatible } from "./bookmark-group";
 import { GITHUB_OWNER } from "./config";
-import { type API, bookmarkPublisher } from "./github";
+import { registeredProject } from "./fixtures/project";
+import { type API, batchPublisher } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
-import { LoopEffects } from "./loop-effects";
 import { managedWorkflow } from "./managed-ci";
 import { declineThermal, requests } from "./pc-queue";
+import { type Approved, compatible, ProjectBatch } from "./project-batch";
+import { publishSelection } from "./project-publication";
 import { fullName, Queue } from "./queue";
 import { ReviewControls } from "./quota";
+import { LoopEffects } from "./review/receipts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
 const base = sha(1),
@@ -188,9 +190,10 @@ function fixture() {
     throw Error("unexpected " + path);
   };
   const boot = (now = 1) =>
-    new BookmarkGroup(
+    new ProjectBatch(
       db,
       effects,
+      repo,
       "w",
       5,
       () => config.live,
@@ -203,7 +206,7 @@ function fixture() {
     for (const item of offers.slice(0, n)) group.offer(item);
     await group.advance(heads);
   };
-  return { db, calls, config, heads, offers, boot, tick };
+  return { db, calls, config, heads, offers, boot, tick, api };
 }
 test("select compatible reviewed heads first; a restart dispatches the one combined job and merges only after real checks", async () => {
   const s = fixture();
@@ -302,7 +305,7 @@ test("only a matching fresh offer can reuse time spent collecting before an inte
 });
 
 test("the integration writer cannot update source refs, publish to another base or merge", () => {
-  const api = bookmarkPublisher("a".repeat(32));
+  const api = batchPublisher(repo, "a".repeat(32));
   for (const path of ["git/refs", "pulls", "pulls/8/merge", "git/refs/heads/develop"])
     expect(() =>
       api(path, "POST", { ref: "refs/heads/develop", sha: head, base: "main" }),
@@ -376,6 +379,7 @@ test("an unstarted hosted attempt can wait for the PC but cannot authorize merge
 
 test("a verified non-timeout releases the failed group on the next cycle without a rerun", async () => {
   const s = fixture();
+  registeredProject(s.db, repo);
   new ReviewControls(s.db);
   await s.tick();
   await s.tick();
@@ -552,9 +556,10 @@ test("combinedTree runs base and all 4 offer pipelines concurrently in 4 waves a
     throw Error("unexpected " + method + " " + path);
   };
 
-  const group = new BookmarkGroup(
+  const group = new ProjectBatch(
     db,
     effects,
+    repo,
     "w-parallel",
     4,
     () => true,
@@ -729,9 +734,10 @@ test("combinedTree rejects deletions, mode/type switches, overlapping paths, ext
       }
       throw Error("unexpected " + method + " " + path);
     };
-    const group = new BookmarkGroup(
+    const group = new ProjectBatch(
       db,
       effects,
+      repo,
       "w-" + mode,
       4,
       () => true,
@@ -743,9 +749,10 @@ test("combinedTree rejects deletions, mode/type switches, overlapping paths, ext
     await group.advance(heads);
     expect(calls).toEqual([]);
     // Rejection triggers done(true), splitting the batch so member 8 becomes solo.
-    const next = new BookmarkGroup(
+    const next = new ProjectBatch(
       db,
       effects,
+      repo,
       "w-" + mode,
       4,
       () => true,
@@ -864,6 +871,63 @@ test("an outdated GitHub test merge refreshes only selected stale sources and ca
       expect(s.calls).toEqual([]);
       expect(s.boot().solo(8, sha(8))).toBeFalse();
       expect(s.boot().solo(8, sha(41))).toBeFalse();
+    }
+  }
+});
+
+test("a single selected for the branch writer keeps its turn after a restart", async () => {
+  const s = fixture();
+  await s.tick(1);
+  const next = s.boot(300001);
+  next.offer(s.offers[0]);
+  const admitted: number[] = [];
+  await next.advance(s.heads, undefined, false, (items) =>
+    admitted.push(...items.map((o) => o.item.pr)),
+  );
+  expect(admitted).toEqual([8]);
+  expect(s.boot(300002).solo(8, sha(8))).toBeTrue();
+});
+
+test("CI writers accept the same exact combined tree and reject extra edits or changed reviews", async () => {
+  for (const change of ["none", "extra", "feedback", "stale"]) {
+    const s = fixture();
+    s.config.more = change === "extra";
+    s.config.review = change === "feedback";
+    s.config.changed = change === "stale";
+    const api: API = async (path, method, data) => {
+      const offer = s.offers.find((o) => path === "pulls/" + o.item.pr);
+      if (!offer) return s.api(path, method, data);
+      const { item } = offer;
+      return {
+        ...((await offer.check()) as object),
+        number: item.pr,
+        state: "open",
+        merged: false,
+        labels: [],
+        draft: false,
+        head: { ref: item.branch, sha: item.head_sha, repo: origin },
+        base: { ref: "develop", sha: base },
+      };
+    };
+    const id = "d".repeat(32);
+    const result = await publishSelection(
+      api,
+      {
+        id,
+        started: Date.now(),
+        repo,
+        state: "awaiting",
+        attempt: 1,
+        items: s.offers.map((o) => o.item),
+        base_sha: base,
+      },
+      "stitch/integration-" + id,
+      () => true,
+    );
+    if (change === "none") expect(result).toEqual({ head, pr: 20 });
+    else {
+      expect(result).toBeUndefined();
+      expect(s.calls).not.toContain("POST git/refs");
     }
   }
 });

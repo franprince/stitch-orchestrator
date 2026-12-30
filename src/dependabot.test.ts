@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { checks, inferredCI, workflows } from "./ci-config";
-import { completeCodex } from "./codex-queue";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
 import { diagnosis } from "./dependency-diagnosis";
@@ -9,10 +8,11 @@ import { candidate, claimDependency, current, inspect, projects } from "./depend
 import type { API } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
-import { LoopEffects } from "./loop-effects";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { declineThermal, managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
+import { completeCodex } from "./review/codex-queue";
+import { LoopEffects } from "./review/receipts";
 import { Worker } from "./worker";
 
 const base = "a".repeat(40),

@@ -1,3 +1,4 @@
+import { batchBranch } from "./pc-ci";
 // Read-only by default. A negative receipt can only end a live inspection.
 // Never send patches, tokens or routine details to the runner host.
 
@@ -11,23 +12,19 @@ import { ownRepo } from "./loop-api";
 import { pendingChecks, thermalDeclined, thermalId } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
-import { knownRoutes, legacyGroup, verifiedProjects } from "./project-registry";
+import { knownRoutes, verifiedProjects } from "./project-registry";
 import { builtins, fullName, openDatabase } from "./queue";
 import { directPCProjects, projectPolicies } from "./quota";
 import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
-import { activeBookmarkGroup } from "./repo-turns";
+import { activeProjectBatch } from "./repo-turns";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
 // Only explicit registry entries can authorize additional PC targets.
 // Read controls without initializing a writer on this read-only connection.
 export function managedProjects(db: Database, enabled: string[]) {
-  const members = verifiedProjects(db);
-  if (members)
-    return activeProjects(db, enabled).filter((repo) =>
-      members.some((m) => m.repo === repo && (m.mode === "group" || m.mode === "individual")),
-    );
+  if (verifiedProjects(db)) return activeProjects(db, enabled);
   return activeProjects(db, enabled).filter(
     (repo) => repo !== ownRepo && !Object.hasOwn(builtins, repo),
   );
@@ -95,12 +92,12 @@ export function requests(
 ) {
   const members = verifiedProjects(db);
   const seen = new Set<string>();
+  const repos = members?.map((m) => m.repo) ?? [...projects(db, registered)];
+  const byName = new Map(repos.map((repo) => [fullName(repo), repo]));
   return candidates(db, enabled, publish, registered).filter((item) => {
-    const project =
-      members?.find((m) => fullName(m.repo) === item.repo)?.repo ??
-      (!members && item.repo === fullName(legacyGroup) ? legacyGroup : undefined);
+    const project = byName.get(item.repo);
     if (members && !project) return false;
-    const group = project ? activeBookmarkGroup(db, project) : undefined;
+    const group = project ? activeProjectBatch(db, project) : undefined;
     if (group && item.pr !== group.pr) return false;
     if (seen.has(item.repo)) return false;
     seen.add(item.repo);
@@ -132,7 +129,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
       ready.push({
         repo: fullName(b.repo),
         pr: b.pr,
-        branch: b.direct?.branch ?? "claude/stitch-" + b.id,
+        branch: batchBranch(b),
         base: b.base_sha,
         head: b.head,
         ...(b.pc.custom
@@ -398,8 +395,7 @@ if (import.meta.main) {
       if (!declineThermal(db, enabled, process.argv[3])) throw Error("Expired thermal inspection");
     } else {
       const active =
-        members?.filter((m) => m.mode === "batch").map((m) => m.repo) ??
-        (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
+        members?.map((m) => m.repo) ?? (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
       const releases = (process.env.RELEASE_REPOS ?? "").split(",");
       console.log(
         JSON.stringify(

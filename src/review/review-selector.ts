@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { maxBatchFiles, maxBatchLines } from "./batch-limits";
+import { maxBatchFiles, maxBatchLines } from "../batch-limits";
+import type { Batch } from "../worker";
 import { reviewMode } from "./primary-review";
 import {
   defaults,
@@ -9,7 +10,6 @@ import {
   reviewCredentials,
   type Selector,
 } from "./review-model";
-import type { Batch } from "./worker";
 
 type Env = Record<string, string | undefined>;
 type Role = "haiku-review" | "sonnet-review" | "opus-review" | "opus-validation";

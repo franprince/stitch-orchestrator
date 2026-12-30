@@ -4,7 +4,7 @@ import { ApprovedWorker } from "./fixtures/approved-worker";
 import { loopBudget } from "./loop-budget";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
-import { classifyReview, inspectionOnly } from "./review-model";
+import { classifyReview, inspectionOnly } from "./review/review-model";
 import type { Batch } from "./worker";
 
 const repos = ["nihongo-renshuu", "spoty-stats", "asaichi-coffee", "brave-video-downloader"];
