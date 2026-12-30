@@ -736,10 +736,12 @@ export class Loops {
           .map((r) => [r.num, r.title]),
       );
       const other = prs && this.metrics?.otherOpenPRs(p.repo);
-      const sources = new Set(
-        p.tasks.flatMap(linkedPRs).filter((pr) => openPRs.has(pr) || other?.has(pr)),
-      );
-      const draining = limit > 0 && sources.size >= limit;
+      const linked = p.tasks.flatMap(linkedPRs);
+      // Old sync stamps predate the inventory of branches outside the writer.
+      // Wait for the next complete sync if it could affect a task's PR count.
+      const incomplete = !other && linked.length > 0;
+      const sources = new Set(linked.filter((pr) => openPRs.has(pr) || other?.has(pr)));
+      const draining = incomplete || (limit > 0 && sources.size >= limit);
       const solutions = p.solutions.map((s) => {
         const advice = advise(s);
         return {
@@ -837,11 +839,13 @@ export class Loops {
             for (const option of options)
               notes.set(
                 option.key,
-                "Primero se procesan los PRs abiertos de Stitch (" +
-                  sources.size +
-                  "/" +
-                  limit +
-                  ").",
+                incomplete
+                  ? "Esperando la sincronización de los PRs vinculados en GitHub."
+                  : "Primero se procesan los PRs abiertos de Stitch (" +
+                      sources.size +
+                      "/" +
+                      limit +
+                      ").",
               );
             continue;
           }
@@ -1596,7 +1600,7 @@ export class Loops {
             .filter((r) => r.base === "develop")
             .map((r) => r.num),
         );
-        for (const pr of this.metrics.otherOpenPRs(repo)) open.add(pr);
+        for (const pr of this.metrics.otherOpenPRs(repo) ?? []) open.add(pr);
         const branches = new Set<number>();
         let preparing = 0;
         for (const task of tasks) {

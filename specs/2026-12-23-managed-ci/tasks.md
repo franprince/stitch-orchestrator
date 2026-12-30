@@ -92,6 +92,8 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 - [x] Run offline PC dispatcher and worker tests. Exercise installation profiles independently of repository membership.
 - [x] Document the default worker gate and the separate direct Loop exception for newly imported projects.
 
+- [x] Verify that an old line exclusion cannot trigger a reduction request and that a large PR missing evidence can still receive one scoped reminder.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 - [x] Verify read-only `STITCH_PC_BILLING` polling (`auto` only, ETag, 404/expiry clearing, rate-limit respect), `loop_pc` `firstSeen` wait tracking, `bookmark_groups` / `reviewUntil` status descriptions, live in-dialog timer refresh, and zero changes to `tools/pc-ci/`.

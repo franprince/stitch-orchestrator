@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { type Board, type LoopTask, occupiesTurn, ownRepo, soleLoopTask } from "./loop-api";
-import { activeProjectBatch, runningRoutine } from "./project-evidence";
+import { activeProjectBatch, runningBotReview, runningRoutine } from "./project-evidence";
 import { verifiedProjects } from "./project-registry";
 import { feedbackField, reviewMessages } from "./review/contract";
 import { fingerprint } from "./review/receipts";
@@ -80,8 +80,10 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
           .map((b) => [b.repo, b])
       : [],
   );
+  const unbound = new Set(claims);
   for (const entry of entries(db)) {
     const { repo, tasks, task_pr, observed } = entry;
+    unbound.delete(repo);
     if (paused.has("*") || paused.has(repo)) continue;
     const batch = batches.get(repo);
     const add = (stage: string, pr?: number | null) =>
@@ -163,6 +165,11 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
       add("CI", entry.ci_pr);
       continue;
     }
+    const bot = repo === ownRepo ? runningBotReview(db, now) : undefined;
+    if (bot !== undefined) {
+      add(reviewMessages.feedbackTitle, bot);
+      continue;
+    }
     const review =
       repo === ownRepo && tables.has("metrics") && tables.has("orchestrator_reviews")
         ? db
@@ -192,6 +199,8 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
     )
       locked.push(repo);
   }
+  // Removing an import revokes new offers but cannot cancel a dispatched VM.
+  reserved.push(...unbound);
   return usage;
 }
 

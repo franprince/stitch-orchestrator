@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { type Item, reviewable, writablePR } from "./candidate";
+import { type Item, reviewable, screenedBlob, writablePR } from "./candidate";
 import { GITHUB_OWNER } from "./config";
 import { type API, batchPublisher, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
@@ -95,8 +95,9 @@ function fits(offers: Approved[]) {
       item.conflict ||
       item.exampleBlobs ||
       inspectionOnly(item) ||
-      item.paths.some((p) => !reviewable(p)) ||
+      item.paths.some((p) => !reviewable(p) && !screenedBlob(item, p)) ||
       !Number.isSafeInteger(item.lines) ||
+      item.lines! < 0 ||
       !item.branch?.startsWith("stitch/") ||
       item.branch.startsWith("stitch/integration-")
     )
@@ -104,7 +105,6 @@ function fits(offers: Approved[]) {
     if (
       group.length &&
       (group[0].base !== base ||
-        largeChange(group[0].item) ||
         group.some((x) => x.item.pr === item.pr || x.item.head_sha === item.head_sha) ||
         batchExclusion(
           group.map((x) => x.item),
@@ -163,7 +163,7 @@ export async function combinedTree(api: API, offers: Approved[]) {
       if (old?.sha === next.sha && old?.mode === next.mode && old?.type === next.type) continue;
       if (
         !paths.delete(path) ||
-        !reviewable(path) ||
+        (!reviewable(path) && screenedBlob(offers[i].item, path) !== next.sha) ||
         changes.has(path) ||
         next.mode !== "100644" ||
         next.type !== "blob" ||
@@ -302,6 +302,7 @@ export class ProjectBatch {
     const { waiting } = this.state;
     return (
       this.size === 1 ||
+      largeChange(value.item) ||
       (!!waiting && this.sameWait(value) && this.now - waiting.since >= collectMs)
     );
   }
