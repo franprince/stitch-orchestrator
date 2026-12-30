@@ -408,7 +408,7 @@ test("private snapshot explains the current revision separately from GitHub stat
     status: "active",
     reason: expect.stringContaining("CI"),
   });
-  expect(status(270)?.reason).toContain("batch-2");
+  expect(status(270)?.reason).toContain("integración de #279.");
   await sync([pr(279, "src/new.ts", { headRefOid: sha(900) })]);
   expect(status(279)?.status).not.toBe("active");
 });
@@ -603,7 +603,7 @@ test("queued Loop reviews explain free batch slots and keep manual requests inde
   panel.lastTick++;
 
   worker.requests.enqueue({ repo, num: 1, sha: sha(1) });
-  expect(status(1)?.reason).toContain("batch-4");
+  expect(status(1)?.reason).toContain("integración de #4.");
   expect(snapshot().turns[0]).toMatchObject({ status: "waiting", eligible: 3, loopWaiting: 2 });
   save(1, "checking");
   expect(status(1)?.status).toBe("active");
@@ -873,17 +873,17 @@ test("inspection and the actual failed attempt take precedence over a generic wa
   expect(status(267)?.reason).toContain("versión anterior");
   expect(status(267)?.reason).not.toContain("Claude");
   worker.requests.enqueue({ repo, num: 10, sha: sha(10) });
-  expect(status(10)?.reason).toContain("batch-9");
+  expect(status(10)?.reason).toContain("integración de #9.");
   save(10, "recovering", {
     session: "cse_previous",
     reviewVerdict: "ok",
     message: "Inputs changed",
     recovery: [{ pr: 10, sha: sha(10), status: "queued", reason: "En cola." }],
   });
-  expect(status(10)?.reason).toContain("compartir lote");
+  expect(status(10)?.reason).toContain("revisarse junto");
   await sync([pr(11, undefined, { additions: 1400 })]);
   worker.requests.enqueue({ repo, num: 11, sha: sha(11) });
-  expect(status(11)?.reason).toContain("batch-1");
+  expect(status(11)?.reason).toContain("integración de #10.");
 });
 
 test("live pauses, review budgets and releases explain delays without hiding an active review", async () => {
@@ -2088,7 +2088,7 @@ test("Dashboard snapshot and default listPRs exclude persisted open integration 
     integration: true,
     processing: {
       status: "active",
-      reason: "El worker comprueba el CI y la integración del lote.",
+      reason: "El worker comprueba el CI y el estado de la integración.",
     },
   };
   const driftedIntegration: ClassifiedRow = {
@@ -2103,7 +2103,7 @@ test("Dashboard snapshot and default listPRs exclude persisted open integration 
     originBatchId: "batch-old",
     processing: {
       status: "manual",
-      reason: "La integración ya no coincide con el lote registrado.",
+      reason: "La integración ya no coincide con los PRs registrados.",
     },
   };
   worker.q.db.run("INSERT OR REPLACE INTO open_integrations VALUES(?,?)", [

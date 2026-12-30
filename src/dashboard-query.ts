@@ -313,7 +313,7 @@ export function computeSummary(
           if (!r.batchId) bucket.unassigned++;
         }
       }
-      if (r.integrated) bucket.integrated++;
+      if (r.integrated && !r.integration) bucket.integrated++;
     }
   }
   for (const b of latest ?? latestBatches(batches)) {
