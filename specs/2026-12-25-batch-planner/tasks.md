@@ -94,3 +94,7 @@ Verified locally with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 
 - [x] Test individual handoff and group fairness, update operator help and run local checks (22).
 
 Verified locally against develop at 4ab7a876 with Bun 1.4.5, strict Biome, TypeScript, 1,562 Bun tests and 110 PC tests. The local run included HTTP listeners and headless Chrome. Production verification requires the released worker and actual GitHub merge events.
+
+- [x] Reproduce the edited summary outside the ten most recent comments. Test pagination, changed heads, duplicate summaries, truncation and scoped GitHub reads (23).
+
+Verified with 1,564 Bun tests and 110 PC tests, strict Biome and TypeScript. A read-only GitHub comparison on 2026-12-30 found the clean bot summary for #156 at 5bab7eb among 59 comments. The last ten comments omitted it. The same check did not find a current summary for #169 at 25d1633.

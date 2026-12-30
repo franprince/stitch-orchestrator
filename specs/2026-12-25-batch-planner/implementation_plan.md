@@ -67,3 +67,5 @@ For [19](spec.md#automatic-task-starts), count linked open sources in the advice
 ## Finishing approved PRs
 
 Follow-up authorized by Fran. Relate the latest review receipt and GitHub check summary to each current task and head in LoopCycle (20). Consume scheduling hints only on inspection. Split passive synchronization delays from accepted updates at the protected writer, using the existing durable block and admission transaction (21). Finish individual selections promptly and keep the group collection window (22). Verify through simulated reviews, SQLite restarts and CI transitions, then compare production merges against the pre-deployment inventory.
+
+For criterion 23, cover the observed 59-comment discussion and the next page for long-lived PRs. Read bounded comment pages, validate identity and reject incomplete evidence at the writer. Keep the existing review timeout for genuinely unanswered requests.

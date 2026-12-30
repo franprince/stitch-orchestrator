@@ -14,6 +14,10 @@ import { primaryTier, thresholds } from "./review/review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review/review-report";
 import type { Batch } from "./worker";
 
+const commentPage = "pageInfo{hasNextPage endCursor} nodes{author{__typename login} body}";
+const moreComments = `query Discussion($repo:String!,$num:Int!,$cursor:String!){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
+ pullRequest(number:$num){headRefOid comments(first:100,after:$cursor){${commentPage}}}}}`;
 const filePage = "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
@@ -47,7 +51,7 @@ const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after
  nodes{${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:${filePageSize}){${filePage}}
  commits(last:1){totalCount nodes{commit{oid statusCheckRollup{state}}}} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
- comments(last:10){nodes{author{__typename login} body}}
+ comments(first:100){${commentPage}}
  labels(first:30){nodes{name}}}
  }}}`;
 export type Row = {
@@ -677,6 +681,28 @@ export class Metrics {
         }
         if (!after) break;
       }
+      // Editing a review summary does not move it to the end of the thread.
+      // Keep the same three-page bound as the independent REST verification.
+      const discussions = [...pending.values()].filter(
+        (p) => p.state === "OPEN" && p.comments?.pageInfo?.hasNextPage,
+      );
+      await mapWithConcurrency(
+        discussions,
+        moreFilesConcurrency,
+        async (p) => {
+          let cursor = nextCursor(p.comments.pageInfo, null);
+          for (let n = 2; n <= 3 && cursor; n++) {
+            if (stopped(repo)) return;
+            const { pullRequest: next } = await graphql(moreComments, { num: p.number, cursor });
+            if (next?.headRefOid !== p.headRefOid || !next?.comments?.nodes?.length) break;
+            cursor = nextCursor(next.comments.pageInfo, cursor);
+            p.comments.nodes.push(...next.comments.nodes);
+          }
+          if (cursor) p.comments = undefined;
+        },
+        () => stopped(repo),
+      );
+      if (pauseIfStopped()) return;
       // Fetch the tail only for open, in-scope PRs. Never combine metadata
       // from different revisions, or treat a truncated list as reviewable.
       const moreFilesPRs = [...pending.values()].filter((p) => {
