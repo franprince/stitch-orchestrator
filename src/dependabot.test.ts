@@ -2430,6 +2430,116 @@ test("Dependencies recording and displaying failure reasons does not alter CI ev
   }
 });
 
+test("Dependencies blocks empty-string and corrupt PC evidence without merging or dispatching, even after retry", async () => {
+  const corruptValues = ["", "{corrupt-json", JSON.stringify([1, 2])];
+
+  // 1. Passing CI must stay blocked and never merge, even after cooldown retry.
+  for (const rawPC of corruptValues) {
+    const f = fixture();
+    await f.vote("approve");
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "waiting",
+      0,
+      0,
+      rawPC,
+    ]);
+
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(
+      f.db
+        .query<{ status: string; pc: string | null }, [string, number]>(
+          "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+        )
+        .get(store, 12),
+    ).toEqual({ status: "blocked", pc: rawPC });
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+
+    f.expire();
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(
+      f.db
+        .query<{ status: string; pc: string | null }, [string, number]>(
+          "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+        )
+        .get(store, 12),
+    ).toEqual({ status: "blocked", pc: rawPC });
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+  }
+
+  // 2. Unstarted failing CI must stay blocked and never dispatch a PC request, even after retry.
+  for (const rawPC of corruptValues) {
+    const f = fixture();
+    f.run.conclusion = "failure";
+    for (const j of f.jobs) {
+      j.conclusion = "failure";
+      j.runner_id = 0;
+      j.steps = [];
+    }
+    await f.vote("approve");
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "waiting",
+      0,
+      0,
+      rawPC,
+    ]);
+
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(
+      f.db
+        .query<{ status: string; pc: string | null }, [string, number]>(
+          "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+        )
+        .get(store, 12),
+    ).toEqual({ status: "blocked", pc: rawPC });
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+
+    f.expire();
+    await f.worker.tick();
+
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [store])).toEqual([]);
+    expect(
+      f.db
+        .query<{ status: string; pc: string | null }, [string, number]>(
+          "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+        )
+        .get(store, 12),
+    ).toEqual({ status: "blocked", pc: rawPC });
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "invalid_evidence",
+    });
+  }
+});
+
 function createBarrier(expected: number, label: string) {
   let arrived = 0;
   let release!: () => void;
