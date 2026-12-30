@@ -538,7 +538,7 @@ export function dashboardPage(
       <div class="board-head flex">
         <h2 id="overview-title" class="flex"><span class="dot"></span>Actividad en vivo</h2>
         <button type="button" class="quiet" data-help data-help-topic="resumen" aria-label="Cómo leer la actividad por proyecto" aria-haspopup="dialog">${icon("info")}</button>
-        <span id="live-status" role="status">Conectando…</span>
+        <span id="live-status">Conectando…</span>
         <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
       </div>
       <div id="worker-operations" hidden></div>

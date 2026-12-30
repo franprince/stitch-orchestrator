@@ -657,6 +657,33 @@ dialog .processing-info {
   font-size: 13px;
   margin-top: 12px;
 }
+.live-log-paused {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--orange) 40%, var(--border));
+  border-radius: 10px;
+  background: var(--inset);
+  box-shadow: 0 -18px 0 2px var(--dialog-surface, var(--panel));
+  color: var(--orange);
+  font-size: 12px;
+  font-weight: 540;
+  font-variant-numeric: tabular-nums;
+}
+.live-log-paused[hidden] {
+  display: none;
+}
+#live-log-resume {
+  min-height: 34px;
+  color: var(--purple);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
 #detail:has(.live-records) {
   width: min(760px, 100% - 28px);
 }
@@ -675,6 +702,12 @@ dialog .processing-info {
   #live-brief {
     order: 1;
     flex-basis: 100%;
+  }
+  #live-compact a,
+  #live-compact button,
+  #live-log-resume {
+    min-height: 44px;
+    min-width: 44px;
   }
   .live-primary {
     align-items: start;

@@ -259,23 +259,126 @@
   }
 
   function activityLine(item) {
-    return span(
+    const title = el("strong", "flex", icon(item.symbol), item.title);
+    const desc = span("live-description", item.detail);
+    const node = span(
       "live-line " + item.kind,
-      el("strong", "flex", icon(item.symbol), item.title),
-      span("live-description", item.detail),
+      title,
+      desc,
       ...(item.timing ? [span("live-time", item.timing)] : []),
     );
+    if (node.dataset) {
+      node.dataset.symbol = item.symbol;
+      node.dataset.title = item.title;
+    }
+    return node;
   }
+
+  function updateActivityLine(node, item) {
+    const nextClass = "live-line " + item.kind;
+    if (node.className !== nextClass) node.className = nextClass;
+    const title = node.querySelector?.("strong");
+    if (title && (node.dataset?.symbol !== item.symbol || node.dataset?.title !== item.title)) {
+      title.replaceChildren(icon(item.symbol), item.title);
+      if (node.dataset) {
+        node.dataset.symbol = item.symbol;
+        node.dataset.title = item.title;
+      }
+    }
+    const desc = node.querySelector?.(".live-description");
+    if (desc && desc.textContent !== item.detail) desc.textContent = item.detail;
+    const timeEl = node.querySelector?.(".live-time");
+    if (item.timing) {
+      if (timeEl) {
+        if (timeEl.textContent !== item.timing) timeEl.textContent = item.timing;
+      } else {
+        node.append?.(span("live-time", item.timing));
+      }
+    } else if (timeEl) {
+      timeEl.remove?.();
+    }
+  }
+
+  function activityEntries(items) {
+    const seen = new Map();
+    return items.map((item) => {
+      const base = [item.repo, item.title, item.detail].join("|");
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      const key = count ? base + "#" + count : base;
+      return {
+        key,
+        create: () => activityLine(item),
+        update: (node) => updateActivityLine(node, item),
+      };
+    });
+  }
+
+  function reconcileKeyed(container, entries) {
+    if (typeof container.insertBefore !== "function") {
+      container.replaceChildren(...entries.map((entry) => entry.create()));
+      return;
+    }
+    for (const child of Array.from(container.childNodes ?? [])) {
+      if (child.nodeType !== 1) child.remove?.();
+    }
+    const existing = new Map();
+    for (const child of Array.from(container.children ?? [])) {
+      const key = child.dataset?.liveKey;
+      if (key && !existing.has(key)) existing.set(key, child);
+      else child.remove?.();
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let node = existing.get(entry.key);
+      if (node) {
+        existing.delete(entry.key);
+        entry.update(node);
+      } else {
+        node = entry.create();
+        if (node.dataset) node.dataset.liveKey = entry.key;
+      }
+      const current = container.children[i] ?? null;
+      if (current !== node) container.insertBefore(node, current);
+    }
+    for (const stale of existing.values()) stale.remove?.();
+  }
+
+  const workerStateMessages = {
+    active: "Actividad en vivo: worker activo.",
+    stale: "Actividad en vivo: sin ciclo reciente.",
+    paused: "Actividad en vivo: pausa global.",
+    offline: "Actividad en vivo: sin conexión con el worker.",
+    unconfigured: "Actividad en vivo: sin configurar.",
+  };
 
   let last;
   let offline = false;
   let pending = false;
+  let lastWorkerState = null;
+  let renderedEventKeys = new Set();
+
+  function eventKey(e) {
+    return String(e.at) + "|" + e.description;
+  }
+
+  function announceWorkerState(state) {
+    const previous = lastWorkerState;
+    lastWorkerState = state;
+    if (previous === null && state === "active") return;
+    if (previous === state) return;
+    const region = $("notice-status");
+    const message = workerStateMessages[state];
+    if (region && message) region.textContent = message;
+  }
+
   const render = (activity) => {
     const reading = last ? clock.format(last.now) + " ART" : "";
     const status = $("live-status");
     const brief = $("live-brief");
     const state = offline ? "offline" : last.worker.state;
     for (const id of ["live-work", "live-compact"]) $(id).setAttribute("data-state", state);
+    announceWorkerState(state);
     if (offline) {
       status.textContent = brief.textContent =
         "Sin conexión" + (reading ? " · Última lectura " + reading : "");
@@ -287,15 +390,18 @@
     }
     const { projects, operations, capacity, state: label } = activity ?? groupActivity(last, data);
     const running = operations.filter((item) => item.kind === "running").length;
+    const waiting = operations.filter((item) => item.kind === "wait").length;
     if (!offline) {
       status.textContent = label;
       status.title = "Lectura de las " + reading + " · Se consulta cada 5 segundos";
-      brief.textContent =
-        "Global · " +
-        running +
-        (running === 1 ? " operación" : " operaciones") +
-        " en curso · " +
-        label;
+      const briefParts = [
+        "Global",
+        running + (running === 1 ? " operación" : " operaciones") + " en curso",
+      ];
+      if (waiting) briefParts.push(waiting + " en espera");
+      if (capacity.limit != null) briefParts.push(capacity.used + "/" + capacity.limit + " turnos");
+      briefParts.push(label);
+      brief.textContent = briefParts.join(" · ");
     }
     updateLog(operations);
     if (overview()) {
@@ -303,21 +409,42 @@
       for (const [repo, { primary, more }] of activityBoard.rows) {
         const [first, ...others] = projects.get(repo) ?? [];
         if (!first) continue;
-        primary.replaceChildren(
-          activityLine(first),
-          ...(others.length ? [span("live-extra", others.length + " más")] : []),
-        );
-        more.replaceChildren(...others.map(activityLine));
+        const primaryEntries = activityEntries([first]);
+        if (others.length) {
+          const extraText = others.length + " más";
+          primaryEntries.push({
+            key: "__extra__",
+            create: () => span("live-extra", extraText),
+            update: (node) => {
+              if (node.textContent !== extraText) node.textContent = extraText;
+            },
+          });
+        }
+        reconcileKeyed(primary, primaryEntries);
+        reconcileKeyed(more, activityEntries(others));
       }
       const general = operations.filter((op) => !projects.has(op.repo));
       const worker = $("worker-operations");
       worker.hidden = !general.length || !!$("repo").value;
-      worker.replaceChildren(...general.map(activityLine));
+      reconcileKeyed(worker, activityEntries(general));
     }
   };
   activityBoard.refresh = () => {
     if (last || offline) render();
   };
+
+  function syncLogPausedBanner(scrolled) {
+    const banner = $("live-log-paused");
+    if (!banner) return;
+    banner.hidden = !scrolled;
+    if (!scrolled) return;
+    const buffered = (last?.events ?? []).filter((e) => !renderedEventKeys.has(eventKey(e))).length;
+    const label = $("live-log-paused-text");
+    const text = buffered
+      ? "Pausado · " + buffered + (buffered === 1 ? " evento nuevo" : " eventos nuevos")
+      : "Pausado";
+    if (label && label.textContent !== text) label.textContent = text;
+  }
 
   // Keep the log live at the top, but leave the reader's position intact
   // while they inspect older events.
@@ -325,11 +452,14 @@
     const log = $("live-log");
     if (!log?.isConnected || !$("detail").open) return;
     const stamp = clock.format(last.now) + " ART";
-    const scrolled = log.closest(".dialog-body").scrollTop > 0;
+    const body = log.closest(".dialog-body");
+    const scrolled = (body?.scrollTop ?? 0) > 0;
     if (!scrolled) log.dataset.stamp = stamp;
     $("log-summary").textContent =
       (offline ? "Sin conexión · " : "") + "Todos los proyectos · " + log.dataset.stamp;
+    syncLogPausedBanner(scrolled);
     if (scrolled) return;
+    renderedEventKeys = new Set((last.events ?? []).map(eventKey));
     const events = last.events.map((e) => {
       const parts = e.description.split(" · ");
       const tag = parts.length > 1 ? parts.shift() : "Evento";
@@ -361,9 +491,29 @@
     trigger.onclick = () => {
       const summary = div("log-summary", offline ? "Sin conexión al worker." : "Conectando…");
       summary.id = "log-summary";
+      const pausedText = span("live-log-paused-text", "Pausado");
+      pausedText.id = "live-log-paused-text";
+      const resume = el("button", "text-link", "Ir al inicio");
+      resume.id = "live-log-resume";
+      resume.type = "button";
+      const pausedBanner = div("live-log-paused flex", pausedText, resume);
+      pausedBanner.id = "live-log-paused";
+      pausedBanner.hidden = true;
       const log = div("");
       log.id = "live-log";
-      showDetail("Registro del worker", summary, log);
+      showDetail("Registro del worker", summary, pausedBanner, log);
+      const body = log.closest?.(".dialog-body");
+      resume.onclick = () => {
+        if (body) body.scrollTop = 0;
+        pausedBanner.hidden = true;
+        if (last) updateLog(groupActivity(last, data).operations);
+      };
+      body?.addEventListener?.("scroll", () => {
+        if (!log.isConnected) return;
+        const scrolled = body.scrollTop > 0;
+        syncLogPausedBanner(scrolled);
+        if (!scrolled && last) updateLog(groupActivity(last, data).operations);
+      });
       if (last) updateLog(groupActivity(last, data).operations);
     };
 
