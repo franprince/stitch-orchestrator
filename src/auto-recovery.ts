@@ -4,9 +4,10 @@ import { isOpenDevelopPR } from "./ci";
 import { retryWait } from "./ci-retry";
 import { mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
-import { pcWait } from "./pc-ci";
+import { approvedBatch, pcWait } from "./pc-ci";
 import { fullName } from "./queue";
-import { inspectionOnly, primaryTier } from "./review-model";
+import { integrationPrefix } from "./review/claude";
+import { inspectionOnly, primaryTier } from "./review/review-model";
 import { oid } from "./review-patch";
 import {
   blockedReview,
@@ -240,8 +241,7 @@ export const baseChangedDuringCI =
 
 export function approvedOriginalCI(b: Batch, sha: string) {
   return (
-    b.reviewVerdict === "ok" &&
-    !!b.session &&
+    approvedBatch(b) &&
     !!b.direct?.ci &&
     !b.direct.ci.pending &&
     b.items.length === 1 &&
@@ -370,7 +370,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
       isOpenDevelopPR(p, fullName(b.repo), prior.pr) &&
       !p.auto_merge &&
       !p.labels?.some(rejectionLabel) &&
-      p.head.ref === "claude/stitch-" + prior.id &&
+      p.head.ref === integrationPrefix + prior.id &&
       p.head.sha === prior.head
     );
   }
@@ -381,7 +381,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
     isOpenDevelopPR(p, fullName(b.repo), b.pr) &&
     (b.direct
       ? p.head.ref === b.direct.branch && !p.auto_merge && !p.labels?.some(rejectionLabel)
-      : p.head.ref === "claude/stitch-" + b.id && p.head.sha === b.head) &&
+      : p.head.ref === integrationPrefix + b.id && p.head.sha === b.head) &&
     !(await changesRequested(api, b.pr))
   );
 }

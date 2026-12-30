@@ -5,10 +5,10 @@ import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
-import { codexBot, codexSummary } from "./github-review";
 import { waitingOnPC } from "./pc-ci";
 import { type Repo, slug } from "./queue";
-import { primaryTier, thresholds } from "./review-model";
+import { codexBot, codexSummary } from "./review/github-review";
+import { primaryTier, thresholds } from "./review/review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
 import type { Batch } from "./worker";
 
@@ -239,6 +239,7 @@ export function batchSummaries(history: Batch[]) {
     verdict: reviewVerdict(batch),
     cli: batch.primaryReviews !== undefined && !batch.cloud,
     cloud: !!batch.cloud,
+    ...(batch.selected && { selected: true, selectionReviewer: batch.selectionReviewer }),
     integrationSent: !!batch.session,
     items: batch.items.map((item) => {
       const primary = primarySummary(batch, item.pr);

@@ -148,9 +148,17 @@ Chromium confirmed zero current rows with six Loop waits and two other candidate
 
 - [x] Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.
 
+## One live project overview
+
+- [x] Combine current operations and waits by project and show timing and reasons (30).
+- [x] Simplify controls and preserve routes, global capacity, events and scoped actions (31).
+- [x] Cover mixed activity, disconnects, focus and narrow layouts. Update operator guidance and run local checks (32).
+
+Verified locally with Bun 1.4.5, the frozen install, Biome, typecheck, 1,472 Bun tests and 107 offline PC tests. In Chromium, checked the demo at 16 widths from 320 to 1440 px. Verified project scope and actions, keyboard navigation, the worker log, map search and URL restoration, PR filters and disclosures. Simulated a failed activity poll and recovery with a row open and focused. Also verified that a parallel review occupies a second turn on the same project row. Production rollout is separate.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
-- [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `BookmarkGroup.description(pr)` (`src/bookmark-group.ts`).
+- [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `ProjectBatch.description(pr)` (`src/project-batch.ts`).
 - [x] Render **Respaldo en PC y lotes** in **Estado del servicio** and the inline billing-window callout in **Configuración → Proyectos → CI de pull requests** (`src/ui/panel.js`), including an in-dialog timer (`schedulePcStatusRefresh` / `clearPcStatusTimer`) that updates queue age, the 5-minute warning transition, billing expiry, and batching/solo countdowns while the dialog stays open and cleans up on close or replacement.
 - [x] Update `README.md`, `tools/pc-ci/README.md`, `src/page.ts` dashboard `#help`, and Chōwa specifications (`specs/2026-12-24-dashboard-overview/` and `specs/2026-12-23-managed-ci/`) while keeping `tools/pc-ci/` host scripts and systemd units untouched.
 - [x] Verify unit, snapshot, and live-timer regression tests, strict Biome and TypeScript checks, and local preview rendering (distinct from production rollout, which remains a separate manual step after CI and merge to `develop`).

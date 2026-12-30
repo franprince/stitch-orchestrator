@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { inspectSource, reviewable, sourceScope } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { classify, Metrics, summarize } from "./metrics";
-import { prepareReview } from "./primary-review";
 import { fullName, Queue } from "./queue";
-import { integrationReview } from "./review-model";
+import { prepareReview } from "./review/primary-review";
+import { integrationReview } from "./review/review-model";
 import { route } from "./review-patch";
 import { type Batch, resultError } from "./worker";
 

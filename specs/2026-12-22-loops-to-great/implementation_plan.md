@@ -147,3 +147,11 @@ Distinguish verified holds from pending and uncertain responses without returnin
 ## Independent PR review and evidence renewal
 
 Use shared claim validity and current task evidence in the review, dashboard and planner. Limit the concurrent path to read-only offers. Preserve all result checks in normal processing. Reconstruct prior test edits even without new checks and carry the original coverage requirement without reissuing a stale diagnosis.
+
+## Consistent project imports
+
+Use the existing registry as the authority for verified membership, integration and runner capabilities. Share workspace verification between migration, refresh and selection. Recheck live CI and project identity at dispatch. Preserve group ownership on refresh and exclude read-only projects from writes. Test offline with SQLite and simulated Stitch and GitHub responses. Exercise the dashboard, worker and PC queue through their public interfaces, then run the repository checks. Deployment stays separate.
+
+## Shared project and review workflow
+
+Resolve review, selection and opinion through the review module. Keep provider credentials, transports and receipts there. Build dashboard options from its public catalog. Verify the binding before each admitted publication.

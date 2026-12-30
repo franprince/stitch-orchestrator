@@ -5,6 +5,7 @@ import {
   queryBatches,
   queryPRs,
 } from "../dashboard-query";
+import { options } from "../review/providers";
 
 const repo = "nihongo-renshuu";
 
@@ -82,6 +83,7 @@ export function sampleSnapshot(overrides: Record<string, any> = {}) {
   );
   return {
     _allRows: baseRows,
+    reviewProviders: options,
     _allBatches: baseBatches,
     rowsTotal: initialPRs.total,
     unmergedTotal: initialPRs.unmergedTotal,

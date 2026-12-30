@@ -7,13 +7,13 @@ import { type DependencyFile, diagnosis, failureKey } from "./dependency-diagnos
 import { sensitivePatch } from "./eligibility";
 import { type API, changesRequested, dependencyAPI } from "./github";
 import { ownRepo } from "./loop-api";
-import { fingerprint, LoopEffects, pcOfferCutoff } from "./loop-effects";
 import { projectName } from "./onboard";
 import { rotateProjects } from "./project-planner";
 import { verifiedProjects } from "./project-registry";
 import { fullName } from "./queue";
 import { ReviewControls } from "./quota";
 import { pcReviewBlocked } from "./repo-turns";
+import { fingerprint, LoopEffects, pcOfferCutoff } from "./review/receipts";
 import { oid, type Patch } from "./review-patch";
 import { rejectionLabel } from "./review-report";
 

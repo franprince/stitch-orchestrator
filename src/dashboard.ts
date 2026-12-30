@@ -28,14 +28,12 @@ import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
-import { firstPendingOffer, routineActivity } from "./loop-effects";
 import { loopBatches } from "./loop-map";
 import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
 import { orchestratorJobs } from "./orchestrator-ci";
-import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import {
   BillingRouteCache,
@@ -49,10 +47,13 @@ import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor } from "./processing";
 import { occupiedSlots, projectUsage } from "./project-planner";
 import type { Repo } from "./queue";
-import { parseNonNegativeInt, supportsDirectPC } from "./quota";
+import { directPCProjects, parseNonNegativeInt } from "./quota";
 import { formatKnownBatchReason, type OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
+import { loopCandidate, OrchestratorReviews } from "./review/orchestrator-reviews";
+import { defaults, options } from "./review/providers";
+import { firstPendingOffer, routineActivity } from "./review/receipts";
 import { oid } from "./review-patch";
 import { preliminaryWith } from "./review-report";
 import {
@@ -403,6 +404,14 @@ export class Dashboard {
     this.totalChangesStmt = worker.q.db.query<{ changes: number }, []>(
       "SELECT total_changes() AS changes",
     );
+  }
+  // All verified imports participate. GitHub write tools still require their
+  // own grants (conflict edits, release retries and manual sessions).
+  get participants() {
+    return this.loopApps?.unified ? [...this.loopApps.projects.keys()] : this.batchRepos;
+  }
+  private canConfigure(repo: string) {
+    return this.loopApps?.unified ? this.loopApps.writable(repo) : this.worker.routineReady(repo);
   }
   loopTargetsDeps(): LoopTargetsDeps {
     return {
@@ -914,11 +923,11 @@ export class Dashboard {
     const { worker, loops } = this;
     const action = form.get("action");
     if (action === "project" || action === "reviewers") {
-      const ready = (repo: string) => worker.routineReady(repo);
+      const ready = (repo: string) => this.canConfigure(repo);
       const result =
         action === "reviewers"
           ? worker.controls.changeReviewers(form, (loops?.repos ?? []).filter(ready))
-          : worker.controls.changeProject(form, this.scopes, this.batchRepos, ready);
+          : worker.controls.changeProject(form, this.scopes, this.participants, ready);
       if (result === action) {
         this.wake();
         loops?.wake();
@@ -942,7 +951,7 @@ export class Dashboard {
           if (!settings || !validLoopLimit(raw)) return "invalid";
           if (form.get("loopRevision") !== String(settings.revision)) return "stale";
         }
-        const result = worker.controls.change(form, this.batchRepos, this.scopes);
+        const result = worker.controls.change(form, this.participants, this.scopes);
         if (result === "invalid" || result === "stale") return result;
         if (
           loops &&
@@ -1040,7 +1049,7 @@ export class Dashboard {
     const controlState = this.worker.controls.read();
     const usage = this.worker.turns.planner ? projectUsage(this.worker.q.db) : undefined;
     const quota = {
-      ...this.worker.budget(this.batchRepos, controlState),
+      ...this.worker.budget(this.participants, controlState),
       ...(usage && {
         activeRepos: usage.active.map((p) => p.repo),
         usedTurns: occupiedSlots(usage) - usage.reserved.length,
@@ -1062,7 +1071,7 @@ export class Dashboard {
     };
     const { processing, turns } = processingFor({
       history,
-      batchRepos: this.batchRepos,
+      batchRepos: this.participants,
       credit: this.loops?.budget.usage(),
       policies: controlState.projects,
       quota,
@@ -1178,7 +1187,7 @@ export class Dashboard {
       rows.sort((a, b) => b.updated.localeCompare(a.updated));
     }
     // Attach display-only links after the worker's turn and processing calculations.
-    const loop = loopBatches(this.worker.q.db, rows, this.batchRepos);
+    const loop = this.loops || this.loopApps ? loopBatches(this.worker.q.db, rows) : [];
     if (loop.length) {
       batches.push(...loop);
       batches.sort((a, b) => b.started - a.started);
@@ -1259,12 +1268,16 @@ export class Dashboard {
       undefined,
       { byPR, byBatch },
     );
-    const ready = new Set(prRepos.filter((repo) => this.worker.routineReady(repo)));
+    const ready = new Set(prRepos.filter((repo) => this.canConfigure(repo)));
     const activity = ready.size ? routineActivity(this.worker.q.db) : undefined;
+    const direct = directPCProjects(this.loopApps?.unified ? this.worker.q.db : undefined);
     const projectSettings = prRepos.map((repo) => ({
       repo,
-      ci: policies?.[repo]?.ci ?? "auto",
-      ...(supportsDirectPC(repo) && { directPC: true }),
+      ci:
+        policies?.[repo]?.ci === "pc" && !direct.has(repo)
+          ? "auto"
+          : (policies?.[repo]?.ci ?? "auto"),
+      ...(direct.has(repo) && { directPC: true }),
       workflows:
         repo === ownRepo
           ? orchestratorJobs.map(([file, job]) => ({ file, jobs: [job] }))
@@ -1273,9 +1286,9 @@ export class Dashboard {
             : [],
       routine: ready.has(repo)
         ? {
-            reviewer: policies?.[repo]?.reviewer ?? "claude",
-            selection: policies?.[repo]?.selection ?? "claude",
-            opinion: policies?.[repo]?.opinion ?? "claude",
+            reviewer: policies?.[repo]?.reviewer ?? defaults.reviewer,
+            selection: policies?.[repo]?.selection ?? defaults.selection,
+            opinion: policies?.[repo]?.opinion ?? defaults.opinion,
             limit: policies?.[repo]?.claudeLimit,
             usage: activity?.get(repo),
           }
@@ -1306,6 +1319,7 @@ export class Dashboard {
     return {
       prRepos,
       projectSettings,
+      reviewProviders: ready.size ? options : undefined,
       rows: initialPRs.items,
       rowsTotal: initialPRs.total,
       unmergedTotal: initialPRs.unmergedTotal,
@@ -1327,7 +1341,7 @@ export class Dashboard {
       summary: computeSummary(prRepos, rows, batches, latest),
       processingCounts: computeProcessingCounts(prRepos, rows, batches),
       charts: computeCharts(prRepos, rows),
-      batchRepos: this.batchRepos,
+      batchRepos: this.participants,
       selectors,
       quota,
       stopped,

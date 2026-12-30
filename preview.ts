@@ -9,9 +9,10 @@ import { GitHubLogin } from "./src/oauth";
 import { dashboardPage, errorPage, loginPage } from "./src/page";
 import { pcWait } from "./src/pc-ci";
 import { pcQueueKey } from "./src/pc-status";
+import { ensureBatchState } from "./src/project-evidence";
 import { fullName, Queue, type Repo, targets } from "./src/queue";
 import { Releases } from "./src/releases";
-import { classifyReview } from "./src/review-model";
+import { classifyReview } from "./src/review/review-model";
 import { blockedReview, classifyPR } from "./src/review-report";
 import { assetPolicy } from "./src/ui/frame";
 import { type Batch, Worker } from "./src/worker";
@@ -70,10 +71,9 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   now - 35 * minute,
   null,
 ]);
-queue.db.run(
-  "CREATE TABLE IF NOT EXISTS bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)",
-);
-queue.db.run("INSERT OR REPLACE INTO bookmark_groups VALUES(?,?)", [
+ensureBatchState(queue.db);
+queue.db.run("INSERT OR REPLACE INTO project_batch_state VALUES(?,?,?)", [
+  "bookmark-save",
   "bookmark-save",
   JSON.stringify({
     waiting: {
@@ -474,7 +474,7 @@ for (let d = 0; d < 14; d++) {
       now - (13 - d) * day - 1200 * minute,
       i < open ? "OPEN" : "CLOSED",
       i >= open,
-      i < modified,
+      modified > i,
       i >= open && i < open + rejected,
       n % 5 ? "develop" : "main",
       i < open && n % 5 ? { status: "eligible", source: "preliminary" } : undefined,

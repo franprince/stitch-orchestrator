@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { maxBatchSize } from "../src/batch-limits";
 import { ApprovedWorker } from "../src/fixtures/approved-worker";
 import { Queue } from "../src/queue";
-import { dispatch } from "../src/routine";
+import { dispatch } from "../src/review/routine";
 import {
   batchInstructions,
   checkRoutine,

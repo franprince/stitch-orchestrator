@@ -179,3 +179,16 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 - [x] Exercise exact expiry, renewal, no duplicate inference, read-only dispatch and withdrawn edits with and without functional tests.
 
 Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
+## Consistent project imports
+
+- [x] Verify identical capabilities for migrated, new and reimported projects across restarts.
+- [x] Verify safe removal and recovery for paused or conflicting registrations.
+- [x] Exercise consistent project selection, CI and runner policy across the worker, panel and PC.
+- [x] Update operator guidance and run the offline checks.
+
+Verified locally on develop `f7311e8e` with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 1,470 Bun tests and 107 offline PC tests. The import scenarios use simulated Stitch and GitHub responses. Deploy the worker, dashboard, PC agent and routing timer together during a separate rollout.
+
+## Shared project and review workflow
+
+- [x] Verify import, removal, reimport and restart, a fresh PC review without remote credentials, and switching providers during an outstanding review.

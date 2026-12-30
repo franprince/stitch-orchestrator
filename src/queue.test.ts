@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loopBudget } from "./loop-budget";
 import { collect, openDatabase, type Pull, Queue, SQLITE_BUSY_TIMEOUT_MS } from "./queue";
-import { dispatch, fireRoutine } from "./routine";
+import { dispatch, fireRoutine } from "./review/routine";
 
 const repo = "nihongo-renshuu";
 const sha = "a".repeat(40);

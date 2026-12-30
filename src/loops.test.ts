@@ -17,13 +17,13 @@ import {
 import { LoopApps } from "./loop-apps";
 import { type LoopAutomation, LoopDecisions } from "./loop-automation";
 import { LoopCycle } from "./loop-cycle";
-import { LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { pcReviewBlocked } from "./repo-turns";
+import { LoopEffects } from "./review/receipts";
 import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
 
@@ -1155,7 +1155,7 @@ test("parked PR recoveries allow unrelated task selection while active and uncon
     },
   ];
   membership.api.workspaceBranch = async () => "develop";
-  await membership.migrate([repo]);
+  await membership.migrate();
   loops.turns.planner = { db, limit: () => 4 };
   for (const lock of [
     make(23, "checking"),
@@ -3207,7 +3207,7 @@ test("independent Loop checks fill the configured project capacity", async () =>
     google.read = async (workspace) => ({ workspace, tasks: [], goals: [], solutions: [] });
     const loops = new Loops(db, repos, google, () => false, metrics, 4, undefined, {
       repos,
-      cycle: { google, batches: repos },
+      cycle: { google, writer: (r) => repos.includes(r) },
     });
     loops.parallelProjects = () => capacity;
     let busy = 0;
@@ -3242,7 +3242,7 @@ test("Loop reviews rotate across restarts when a direct claim follows a full sub
   const boot = () =>
     new Loops(db, repos, google, (r) => r === paused, metrics, 4, undefined, {
       repos,
-      cycle: { google, batches: [] },
+      cycle: { google, writer: undefined },
     });
   const starts: string[] = [];
   const claimed: string[] = [];
@@ -3713,7 +3713,7 @@ test("removing an app with a pending review stops Stitch/GitHub actions for it a
       request: reviewRequest,
       cycle: {
         env,
-        batches: [],
+        writer: undefined,
         client,
         google,
         request: reviewRequest,
@@ -3884,7 +3884,7 @@ test("removing an app whose review throws does not crash on the deleted board or
       repos,
       env,
       request: reviewRequest,
-      cycle: { env, batches: [], client, google, request: reviewRequest },
+      cycle: { env, writer: undefined, client, google, request: reviewRequest },
     },
   );
 
@@ -4147,7 +4147,7 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
       cycle: {
         google,
         env: {},
-        batches: [repo],
+        writer: (r) => r === repo,
         client: () => async () => {
           throw Error("No GitHub response");
         },
@@ -4518,7 +4518,7 @@ test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance w
         google,
         env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
         request: reviewRequest,
-        batches: [],
+        writer: undefined,
       },
     },
   );
@@ -4833,7 +4833,7 @@ test("Loops.automate verifies multiple options and goals concurrently in a singl
         cycle: {
           google,
           env: {},
-          batches: [repo],
+          writer: (r) => r === repo,
           client: () => async () => {
             throw Error("No GitHub response");
           },
@@ -5028,7 +5028,7 @@ test("parallel automatic verification preserves 429 backoff and pauses when anot
         cycle: {
           google,
           env: {},
-          batches: repos,
+          writer: (r) => repos.includes(r),
           client: () => async () => {
             throw Error("No GitHub response");
           },

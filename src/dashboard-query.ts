@@ -2,6 +2,7 @@ import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import type { Provider } from "./review/providers";
 import {
   canUnblock,
   discardedSource,
@@ -50,7 +51,7 @@ type ProcessingCounts = {
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   loop?: {
     kind: "individual" | "group";
-    reviewer?: "codex" | "claude";
+    reviewer?: Provider;
     detail: string;
     merge?: string;
   };
@@ -175,17 +176,19 @@ function matchesReview(
   filters: { model: string; verdict: string; level: string },
   enabledRepos?: ReadonlySet<string>,
 ): boolean {
-  const reviewer = b?.loop
-    ? b.loop.reviewer
-    : b?.astra
-      ? "astra"
-      : fixingCI(b)
-        ? "opus"
-        : !b && hasCodex(item)
-          ? "codex"
-          : b?.cli || b?.cloud
-            ? item?.primary?.model
-            : b?.review?.model;
+  const reviewer = b?.selected
+    ? b.selectionReviewer
+    : b?.loop
+      ? b.loop.reviewer
+      : b?.astra
+        ? "astra"
+        : fixingCI(b)
+          ? "opus"
+          : !b && hasCodex(item)
+            ? "codex"
+            : b?.cli || b?.cloud
+              ? item?.primary?.model
+              : b?.review?.model;
   if (filters.model && (reviewer || "unknown") !== filters.model) return false;
   if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict) return false;
   return (

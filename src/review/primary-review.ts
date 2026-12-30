@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { examplePath, redactedExamplePatch } from "./eligibility";
+import { examplePath, redactedExamplePatch } from "../eligibility";
+import { type Patch, route, type Source } from "../review-patch";
 import { runCLI } from "./review-cli";
 import { defaults } from "./review-model";
-import { type Patch, route, type Source } from "./review-patch";
 
 export type ReviewCall = (
   model: "haiku" | "codex" | "opus" | "sonnet",

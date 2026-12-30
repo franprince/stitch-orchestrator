@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { reviewable } from "../src/candidate";
-import { runCLI } from "../src/review-cli";
+import { runCLI } from "../src/review/review-cli";
 import { git, gitDiff } from "./git-diff";
 
 export {
@@ -8,7 +8,7 @@ export {
   codexResult,
   reviewer,
   subscription,
-} from "../src/review-cli";
+} from "../src/review/review-cli";
 
 const sha = /^[a-f0-9]{40}$/;
 const usage =

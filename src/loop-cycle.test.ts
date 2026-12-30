@@ -1,9 +1,7 @@
 import { expect, test } from "bun:test";
-import { AstraScope } from "./astra-scope";
-import { BookmarkGroup } from "./bookmark-group";
 import { inspectSource } from "./candidate";
-import { claimCodex, completeCodex } from "./codex-queue";
 import { sensitivePatch } from "./eligibility";
+import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError, selectionAPI } from "./github";
 import {
   type Board,
@@ -19,17 +17,20 @@ import { LoopBudget, loopBudget } from "./loop-budget";
 import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
-import { fingerprint, LoopEffects, routineActivity } from "./loop-effects";
 import { LoopReview } from "./loop-review";
-import { confirmRoutine, routineReview, triggerRoutine } from "./loop-routine";
-import { selectWithRoutine } from "./loop-selection";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
-import { prepareReview } from "./primary-review";
+import { ProjectBatch } from "./project-batch";
 import { occupiedSlots, projectUsage, recordTasks } from "./project-planner";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
+import { AstraScope } from "./review/astra-scope";
+import { claimCodex, completeCodex } from "./review/codex-queue";
+import { prepareReview } from "./review/primary-review";
+import { fingerprint, LoopEffects, routineActivity } from "./review/receipts";
+import { selectWithRoutine } from "./review/selection";
+import { confirmRoutine, routineReview, triggerRoutine } from "./review/sessions";
 import { fromGitHub } from "./review-patch";
 import { remoteReviewTimeout } from "./review-report";
 import { stitchBackoffUntil } from "./stitch";
@@ -217,7 +218,7 @@ function fixture() {
     });
   }) as typeof fetch;
   const env = { OPENAI_API_KEY: "test" };
-  const cycle: CycleConfig = { env, batches: [], request, client: () => api, google };
+  const cycle: CycleConfig = { env, writer: undefined, request, client: () => api, google };
   const history: Batch[] = [];
   const selection = { client: api };
   const boot = () =>
@@ -515,7 +516,7 @@ test("a repair needs fresh executable coverage even after approval, a restart an
 
 test("routine handoff cannot use prose as a regression check or lose the requirement after approval", async () => {
   const s = reviewFixture("repair");
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   await s.loops.tick();
   s.sign("verified");
   await s.boot().tick();
@@ -692,7 +693,7 @@ test("changed head, changed base, and pause during review invalidate approval", 
 
 test("a fresh Loop admission wakes the batch worker once after releasing the project", async () => {
   const s = fixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   const wakes: boolean[] = [];
   s.loops.onBatchReady = () => {
     const release = s.loops.turns.claim(repo, "batch");
@@ -706,7 +707,7 @@ test("a fresh Loop admission wakes the batch worker once after releasing the pro
 
 test("a verified configured batch needs an approval for its precise head and base before admission", async () => {
   const s = fixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
   await s.loops.tick();
   expect(s.events).toEqual(["loop_review"]);
@@ -1139,7 +1140,7 @@ test("a dismissed insight can retire a previously rejected PR while waiting for 
 
 test("a changed task association invalidates a batch approval even at the same head", async () => {
   const s = fixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   await s.loops.tick();
   expect(s.loops.allowsReview(repo, 8, head, base)).toBeTrue();
   s.task.updated++;
@@ -1154,7 +1155,7 @@ test("a changed task association invalidates a batch approval even at the same h
 
 test("an approved Loop review supplies scope once across restarts, never across changed revisions", async () => {
   const s = reviewFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   s.cycle.env = {
     STITCH_LOOP_OPUS_REPOS: repo,
     SAMPLE_APP_OPUS_ROUTINE_ID: "trig_shared",
@@ -1406,7 +1407,7 @@ test("an interrupted machine assessment returns to the routine, while active and
     "changed",
   ] as const) {
     const s = reviewFixture(mode === "repair" || mode === "obsolete" ? mode : "approve");
-    s.cycle.batches = [repo];
+    s.cycle.writer = (r) => r === repo;
     let valid = true;
     s.cycle.currentHold = () => valid;
     s.cycle.resume = () => {
@@ -1468,7 +1469,7 @@ function reviewBatch(state: string): Batch {
 
 test("a second timeout on a resumed head cannot manufacture a repair or another review", async () => {
   const s = reviewFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   s.cycle.currentHold = () => true;
   s.cycle.resume = () => {
     s.events.push("resume");
@@ -1509,7 +1510,7 @@ test("a second timeout on a resumed head cannot manufacture a repair or another 
 
 test("a queued CI retry can regain exact admission on restart without repeating its review", async () => {
   const s = reviewFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   await s.loops.tick();
   s.sign("verified");
   await s.loops.tick();
@@ -1539,7 +1540,7 @@ test("a new head queued after manual review may earn admission without giving Lo
     const s = reviewFixture(
       mode === "repair" || mode === "obsolete" || mode === "wait" ? mode : "approve",
     );
-    s.cycle.batches = [repo];
+    s.cycle.writer = (r) => r === repo;
     const prior = mode === "same" ? head : "4".repeat(40);
     const b = reviewBatch("recovering");
     b.manual = true;
@@ -1569,7 +1570,7 @@ test("a new head queued after manual review may earn admission without giving Lo
 test("queued recovery requests one verified repair on the original task without taking over integration", async () => {
   for (const verdict of ["approve", "repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
-    s.cycle.batches = [repo];
+    s.cycle.writer = (r) => r === repo;
     const b = reviewBatch("recovering");
     b.reviewVerdict = "blocked";
     b.base_sha = "f".repeat(40);
@@ -1612,7 +1613,7 @@ function splitRepairFixture(verdict: "repair" | "approve" | "obsolete" | "wait")
   const sibling = { ...reviewBatch("done"), id: "other", items: [b.items[1]] };
   worker.save(sibling, "done");
   s.history.push(sibling, b);
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   s.cycle.currentHold = (batch, num) => worker.currentLoopHold(batch, num);
   return { ...s, worker, b };
 }
@@ -1711,7 +1712,7 @@ test("a split timeout respects the reservation, task, capacity and ambiguous rep
 test("Codex can reconsider a queued sibling without treating a past batch block as live feedback", async () => {
   const s = overflowFixture();
   setPolicy(new ReviewControls(s.db), "codex");
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   const b = reviewBatch("recovering");
   b.reviewVerdict = "blocked";
   b.items.push({ ...b.items[0], pr: 9 });
@@ -1749,7 +1750,7 @@ test("Codex can reconsider a queued sibling without treating a past batch block 
 test("a retry reservation never authorizes independent Loop repairs or closure", async () => {
   for (const verdict of ["repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
-    s.cycle.batches = [repo];
+    s.cycle.writer = (r) => r === repo;
     s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
     await s.loops.tick();
     s.sign("verified");
@@ -1762,7 +1763,7 @@ test("a retry reservation never authorizes independent Loop repairs or closure",
 
 test("a superseded integration without a replacement cannot churn reviews on every new base", async () => {
   const s = reviewFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   await s.loops.tick();
   s.sign("verified");
   await s.loops.tick();
@@ -1834,7 +1835,7 @@ test("an inspection cannot be approved by a routine, even with zero API credit",
 
 function parallelFixture(count: number) {
   const s = reviewFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   const sessions = new Map<number, { id: string; branch: string; base_sha: string }>();
   const replies = new Map<number, string>();
   const fired: number[] = [];
@@ -1934,7 +1935,7 @@ test("serial approvals can be handed off together before develop moves", async (
 
 test("a direct retry without admission leaves a base refresh available for another PR", async () => {
   const s = reviewFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   await s.loops.tick();
   s.sign("verified");
   await s.loops.tick();
@@ -1960,7 +1961,7 @@ test("a direct retry without admission leaves a base refresh available for anoth
 
 test("an active batch postpones both base refreshes and material findings", async () => {
   const s = reviewFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   await s.loops.tick();
   s.sign("verified");
   await s.loops.tick();
@@ -1996,7 +1997,7 @@ test("a correlated empty result never earns approval or a second fire and frees 
 
 test("completion prose cannot cause a second fire but material findings can", async () => {
   const s = reviewFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   s.task.outcome = "Resumen inicial";
   await s.loops.tick();
   s.sign("verified");
@@ -2017,7 +2018,7 @@ test("completion prose cannot cause a second fire but material findings can", as
 test("hourly limits defer new claims and still allow collection and reuse of existing answers", async () => {
   for (const local of [true, false]) {
     const s = reviewFixture();
-    s.cycle.batches = [repo];
+    s.cycle.writer = (r) => r === repo;
     await s.loops.tick();
     const insert = s.db.prepare(
       "INSERT INTO loop_effects VALUES(?,?,'routine-scope',?,?,1,'sent',?)",
@@ -2563,7 +2564,7 @@ test("malformed, unsafe and missing replies never release a Codex reservation", 
 
 test("a Codex approval covers scope once but never gives an independent opinion on Codex", async () => {
   const s = overflowFixture();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   await s.loops.tick();
   const job = (await s.take())!;
   expect(completeCodex(s.db, { ...job, review: approval })).toBeTrue();
@@ -3059,7 +3060,7 @@ test("a completed routine with a sent same-head request can return to managed CI
 
 test("a busy PC can still verify a completed job, and its fresh confirmation gets the next review slot", async () => {
   const s = parallelFixture(7);
-  s.cycle.batches = [];
+  s.cycle.writer = undefined;
   const target = { repo, pr: 14, head, base, branch: "stitch/test" };
   const proof = { run: 44, job: 89, original: { run: 43, attempt: 1, checkIds: [88] } };
   requestChecks(s.db, target, proof);
@@ -3813,7 +3814,7 @@ test("screened source requests one safe reduction without sending the patch or a
       return previous(path, method, data);
     };
     if (mode === "reserved") {
-      s.cycle.batches = [repo];
+      s.cycle.writer = (r) => r === repo;
       s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
     }
     if (mode === "lost") {
@@ -3897,7 +3898,7 @@ test("a stalled task without a PR gets one status request in the same task and r
 test("a stranded original needs both a fresh approval and a verified integration before handoff", async () => {
   for (const mode of ["ready", "blocked", "repair", "obsolete"] as const) {
     const s = reviewFixture(mode === "repair" || mode === "obsolete" ? mode : "approve");
-    s.cycle.batches = [repo];
+    s.cycle.writer = (r) => r === repo;
     const b = { ...reviewBatch("superseded"), pr: 9, reviewVerdict: "ok" as const };
     s.history.push(b);
     s.cycle.resumeStranded = async (batch, num, sha, tip, current) => {
@@ -3932,7 +3933,7 @@ test("a confirmed terminal repair response without a commit gets one clarificati
     "shared",
   ]) {
     const s = reviewFixture();
-    s.cycle.batches = [repo];
+    s.cycle.writer = (r) => r === repo;
     const prior = Date.now() - 3600000;
     const key = fingerprint(repo, "fix", "w/t", fingerprint(8, head));
     s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,?,NULL)", [
@@ -4378,6 +4379,7 @@ function loopProviders(db: Parameters<typeof routineActivity>[0], provider = "co
 }
 test("Codex selects the exact alternative across restarts without Claude, even during cooldown", async () => {
   const s = selectionFixture();
+  s.cycle.env = {};
   loopProviders(s.db);
   loopBudget(s.db).limitRoutine(undefined, Date.now() + 3600000);
   s.board.solutions.push({ ...s.board.solutions[0], key: "k2", id: "b", title: "Second" });
@@ -5044,7 +5046,7 @@ test("LoopCycle.advance revalidates cached reviewContext on currentHold changes 
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_review",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
   };
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   s.cycle.resume = () => true;
   let holdDropValid = true;
   let holdRiseValid = false;
@@ -5524,7 +5526,7 @@ test("LoopCycle.finish runs multi-insight resolves concurrently, stops on failur
 test("a confirmed timeout renews only Loop admission against current develop", async () => {
   for (const verdict of ["approve", "repair", "obsolete", "wait"] as const) {
     const s = reviewFixture(verdict);
-    s.cycle.batches = [repo];
+    s.cycle.writer = (r) => r === repo;
     const b = reviewBatch("waiting");
     b.base_sha = "f".repeat(40);
     b.items.push({ ...b.items[0], pr: 9 });
@@ -5555,13 +5557,14 @@ test("a confirmed timeout renews only Loop admission against current develop", a
 test("Bookmark Save visits a synchronized head before unseen completed tasks after restart", async () => {
   const s = parallelFixture(7);
   const project = "bookmark-save";
+  registeredProject(s.db, project, s.board.workspace);
   const effects = new LoopEffects(s.db);
   await effects.once(project, "loop-update-branch", "w/pr/14", "update", async () =>
     "c".repeat(40),
   );
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
-    batches: [],
+    writer: undefined,
     env: {
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
@@ -5584,6 +5587,7 @@ test("Bookmark Save visits a synchronized head before unseen completed tasks aft
 function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder" | "missing-evidence") {
   const s = reviewFixture(scenario === "reminder" ? "approve" : "wait");
   const project = "bookmark-save";
+  registeredProject(s.db, project, s.board.workspace);
   const old = Date.now() - 3600000;
   const source = { private: true, full_name: "franprince/" + project };
   const pull = {
@@ -5650,7 +5654,7 @@ function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder" | "
     const original = s.cycle.client!(project, 8, head);
     const cycle = new LoopCycle(s.db, {
       ...s.cycle,
-      batches: [],
+      writer: undefined,
       env: {
         BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
         BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
@@ -5934,7 +5938,7 @@ test("a confirmed same-head reminder needs newly recognized evidence for the dia
 
 test("a full Stitch queue defers a recovery repair until capacity returns", async () => {
   const s = reviewFixture("repair");
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   s.cycle.currentHold = () => true;
   const b = reviewBatch("recovering");
   b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
@@ -5960,7 +5964,7 @@ test("a full Stitch queue defers a recovery repair until capacity returns", asyn
 test("automatic selection waits for room in the project's next batch", async () => {
   const s = fixture();
   s.add();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   s.cycle.batchSize = () => 1;
   s.board.tasks.push({
     ...s.task,
@@ -5981,7 +5985,7 @@ test("automatic selection waits for room in the project's next batch", async () 
 test("a completed task still occupies batch space while its PR is open", async () => {
   const s = fixture();
   s.add();
-  s.cycle.batches = [repo];
+  s.cycle.writer = (r) => r === repo;
   s.cycle.batchSize = () => 1;
   s.board.tasks.push({ ...s.task, id: "other", assessment: "busy", insights: [], goals: [] });
   await s.loops.tick();
@@ -5995,11 +5999,12 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
   const s = parallelFixture(7);
   const project = "bookmark-save",
     effects = new LoopEffects(s.db);
+  registeredProject(s.db, project, s.board.workspace);
   const now = Date.now();
-  const group = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+  const group = new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
   group.individual(8, head);
   await group.advance(new Map([[8, head]]));
-  s.db.run("UPDATE bookmark_groups SET data=?", [
+  s.db.run("UPDATE project_batch_state SET data=?", [
     JSON.stringify({
       since: now,
       separate: [{ pr: 8, sha: head }],
@@ -6024,7 +6029,7 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
   }
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
-    batches: [],
+    writer: undefined,
     env: {
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
@@ -6092,7 +6097,7 @@ test("a review ref with no commit message cannot authenticate a session or consu
 test("only a recent confirmed completion may keep an individual Bookmark turn while Stitch responds", async () => {
   for (const mode of ["live", "expired", "unknown", "changed", "other", "shared", "missing"]) {
     const s = stalledBookmark("response");
-    const group = new BookmarkGroup(s.db, s.effects, "w", 4, () => true);
+    const group = new ProjectBatch(s.db, s.effects, "bookmark-save", "w", 4, () => true);
     group.individual(8, head);
     await group.advance(new Map([[8, head]]));
     s.task.state = "ACTIVE";
@@ -6113,7 +6118,7 @@ test("only a recent confirmed completion may keep an individual Bookmark turn wh
     }
     await s.next();
     await s.next();
-    const restarted = new BookmarkGroup(s.db, s.effects, "w", 4, () => true);
+    const restarted = new ProjectBatch(s.db, s.effects, "bookmark-save", "w", 4, () => true);
     expect(restarted.solo(8, head)).toBe(mode === "live");
     expect(s.pr.merged).toBeFalse();
     expect(s.messages).toEqual([]);
@@ -6138,7 +6143,7 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
       old = "1".repeat(40),
       previous = "2".repeat(40);
     const effects = new LoopEffects(s.db);
-    const group = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    const group = new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
     let refresh: ((previous: string) => Promise<boolean>) | undefined;
     group.offer = (o) => {
       refresh = o.refresh;
@@ -6188,7 +6193,7 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
     };
     const review = new LoopReview(s.db, effects, {
       ...s.cycle,
-      batches: [],
+      writer: undefined,
       client: () => client,
       env: {
         BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
@@ -6228,6 +6233,7 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
 function bookmarkCodexRotation() {
   const s = parallelFixture(10);
   const project = "bookmark-save";
+  registeredProject(s.db, project, s.board.workspace);
   const effects = new LoopEffects(s.db);
   const start = Date.now() - 20000;
   const insert = (pr: number, verdict?: string, sha = head, extra = {}) => {
@@ -6254,7 +6260,7 @@ function bookmarkCodexRotation() {
   };
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
-    batches: [],
+    writer: undefined,
     batchSize: () => 4,
     env: {
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
@@ -6309,8 +6315,9 @@ test("a reserved individual defers new work only in its own workspace until expi
     s.add();
     const now = Date.now();
     const workspace = mode === "other" ? "other" : s.board.workspace;
-    new BookmarkGroup(s.db, new LoopEffects(s.db), workspace, 4, () => true);
-    s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+    new ProjectBatch(s.db, new LoopEffects(s.db), repo, workspace, 4, () => true);
+    s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      repo,
       workspace,
       JSON.stringify({
         since: now,
@@ -6328,7 +6335,7 @@ test("a reserved individual defers new work only in its own workspace until expi
     if (mode === "review" || mode === "individual") {
       expect(s.events).toEqual([]);
       s.db.run(
-        "UPDATE bookmark_groups SET data=json_remove(json_set(data,'$.since',0),'$.separate[0].reviewUntil')",
+        "UPDATE project_batch_state SET data=json_remove(json_set(data,'$.since',0),'$.separate[0].reviewUntil')",
       );
       await s.boot().tick();
     }
@@ -6340,9 +6347,10 @@ test("a freshly reviewed individual keeps its handoff ahead of a different repai
   for (const mode of ["ready", "billing", "missing", "unrelated", "expired"]) {
     const { s, effects, insert, tick, review } = bookmarkCodexRotation();
     const now = Date.now();
-    new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
     const selected = { pr: 8, sha: head, reviewUntil: now + (mode === "expired" ? -1000 : 60000) };
-    s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+    s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      "bookmark-save",
       "w",
       JSON.stringify({ since: now, separate: [selected] }),
     ]);
@@ -6368,7 +6376,10 @@ test("a freshly reviewed individual keeps its handoff ahead of a different repai
     const approved = mode === "ready" || mode === "billing";
     await tick(approved ? 1 : 2);
     expect(s.messages, mode).toHaveLength(approved ? 0 : 1);
-    expect(new BookmarkGroup(s.db, effects, "w", 4, () => true).solo(8, head), mode).toBe(approved);
+    expect(
+      new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true).solo(8, head),
+      mode,
+    ).toBe(approved);
     expect(s.pr.merged).toBeFalse();
   }
 });
@@ -6376,10 +6387,11 @@ test("a freshly reviewed individual keeps its handoff ahead of a different repai
 test("an unrelated repair cannot discard a ready single source or verified individual check", async () => {
   for (const mode of ["ready", "billing", "early", "new-base", "missing", "lost"]) {
     const { s, effects, insert, tick, review } = bookmarkCodexRotation();
-    new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
     if (mode !== "billing" && mode !== "lost") {
       const since = Date.now() - (mode === "early" ? 1 : 20) * 60000;
-      s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+      s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+        "bookmark-save",
         "w",
         JSON.stringify({ waiting: { member: { pr: 8, sha: head }, since, base } }),
       ]);
@@ -6400,7 +6412,7 @@ test("an unrelated repair cannot discard a ready single source or verified indiv
     const ready = mode === "ready" || mode === "billing";
     await tick(ready ? 1 : 2);
     expect(s.messages, mode).toHaveLength(ready ? 0 : 1);
-    const after = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+    const after = new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
     expect(after.solo(8, head), mode).toBe(ready);
     if (mode === "lost") expect(after.priority(8, head)).toBeTrue();
     expect(s.pr.merged).toBeFalse();
@@ -6421,7 +6433,7 @@ test("a compatible group reaches selection before an unrelated repair can take t
       insert(12, "approve", sha(12));
     }
     if (mode === "reserved") {
-      const group = new BookmarkGroup(s.db, effects, "w", 4, () => true);
+      const group = new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
       group.individual(9, sha(9));
       await group.advance(new Map([[9, sha(9)]]));
     }
@@ -6491,7 +6503,7 @@ test("Bookmark Save collects delivered Codex decisions before losing their base 
 
 test("Bookmark Save checks only the fixed group until its combined CI releases the repository", async () => {
   const { s, effects, insert, tick } = bookmarkCodexRotation();
-  new BookmarkGroup(s.db, effects, "w", 4, () => true);
+  new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
   // Replay only the selection phase with a persisted group and no publisher.
   s.board.readOnly = true;
   const members = [16, 17].map((pr) => ({ pr, sha: head }));
@@ -6502,13 +6514,17 @@ test("Bookmark Save checks only the fixed group until its combined CI releases t
     pr: 18,
     created: Date.now(),
   };
-  s.db.run("INSERT INTO bookmark_groups VALUES(?,?)", ["w", JSON.stringify({ active })]);
+  s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    "bookmark-save",
+    "w",
+    JSON.stringify({ active }),
+  ]);
   insert(8, "repair");
   insert(9, "repair");
   for (const pr of [12, 13, 14, 15, 16, 17]) insert(pr, "approve");
   expect(await tick(2)).toEqual([16, 17]);
   expect(await tick(2)).toEqual([16, 17]);
-  s.db.run("DELETE FROM bookmark_groups WHERE workspace='w'");
+  s.db.run("DELETE FROM project_batch_state WHERE workspace='w'");
   expect((await tick()).slice(0, 2)).toEqual([12, 13]);
   expect(s.fired).toEqual([]);
   expect(s.messages).toEqual([]);
@@ -6531,7 +6547,7 @@ async function independentFixture(limit = 4) {
     },
   ];
   apps.api.workspaceBranch = async () => "develop";
-  await apps.migrate([repo]);
+  await apps.migrate();
   s.loops.turns.planner = { db: s.db, limit: () => limit };
   const controls = new ReviewControls(s.db);
   const settings = controls.read();
@@ -6568,6 +6584,8 @@ test("one independent PC review can use a spare turn while the project's writer 
   expect(s.pr.merged).toBeFalse();
   expect(await s.take()).toBeNull();
   s.board.tasks.pop();
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
   await s.boot().tick();
   expect(s.pr.merged).toBeTrue();
 });
@@ -6659,11 +6677,10 @@ test("a withdrawn test edit stops driving correction requests, including stored 
   }
 });
 
-test("every registered mode allows only a static review beside an independent task", async () => {
-  for (const mode of ["individual", "group", "protected", "batch"]) {
+test("every registered project allows only a static review beside an independent task", async () => {
+  for (const mode of ["scoped", "batch"]) {
     const s = await independentFixture();
-    s.db.run("UPDATE project_registry SET mode=?", [mode]);
-    s.cycle.batches = mode === "batch" ? [repo] : [];
+    s.cycle.writer = () => mode === "batch";
     s.board.tasks[1].pr = undefined;
     await s.loops.tick();
     const job = await s.take();
@@ -6708,4 +6725,80 @@ test("the PC atomically rechecks the deadline and independent task after GitHub 
     expect(job, race).toBeNull();
     expect(s.pr.merged).toBeFalse();
   }
+});
+
+async function importProject(db: Queue["db"], name: string, workspace: string) {
+  const apps = new LoopApps(
+    db,
+    [name],
+    () => workspace,
+    () => false,
+    "test",
+  );
+  apps.api.workspaces = async () => [
+    {
+      name: "workspaces/" + workspace,
+      repositories: [{ url: "franprince/" + name, config: { baseBranch: "develop" } }],
+    },
+  ];
+  apps.api.workspaceBranch = async () => "develop";
+  await apps.migrate();
+  return apps;
+}
+
+test("an approved source waits for the same batch selection window before worker admission", async () => {
+  const s = reviewFixture();
+  await importProject(s.db, repo, s.board.workspace);
+  s.cycle.writer = (r) => r === repo;
+  s.cycle.batchSize = () => 4;
+  await s.loops.tick();
+  s.sign("verified");
+  const waiting = s.boot();
+  await waiting.tick();
+  expect(waiting.allowsReview(repo, 8, head, base)).toBeFalse();
+  expect(s.pr.merged).toBeFalse();
+  s.cycle.batchSize = () => 1;
+  const selected = s.boot();
+  await selected.tick();
+  expect(selected.allowsReview(repo, 8, head, base)).toBeTrue();
+  expect(selected.allowsReview(repo, 8, head, "c".repeat(40))).toBeFalse();
+  expect(s.events).toHaveLength(1);
+});
+
+test("selecting a PC reviewer needs no other provider and cannot bypass batch admission or CI", async () => {
+  const s = overflowFixture();
+  await importProject(s.db, repo, s.board.workspace);
+  s.cycle.env = {};
+  s.cycle.writer = (r) => r === repo;
+  s.cycle.batchSize = () => 1;
+  const controls = new ReviewControls(s.db);
+  const choose = (reviewer: string) =>
+    controls.changeProject(
+      new URLSearchParams({
+        action: "project",
+        repo,
+        reviewer,
+        ci: "auto",
+        claudeLimit: "",
+        batchLimit: "",
+        revision: String(controls.read().revision),
+      }),
+      [repo],
+      [repo],
+      () => true,
+    );
+  expect(choose("codex")).toBe("project");
+  const loop = s.boot();
+  await loop.tick();
+  expect(loop.pendingReview(repo, 8, head)).toBe("codex-queued");
+  expect(loop.allowsReview(repo, 8, head, base)).toBeFalse();
+  const job = await s.take();
+  expect(job?.purpose).toBe("review");
+  expect(choose("claude")).toBe("project");
+  expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+  await loop.tick();
+  expect(loop.allowsReview(repo, 8, head, base)).toBeTrue();
+  expect(loop.allowsReview(repo, 8, head, "d".repeat(40))).toBeFalse();
+  expect(s.pr.merged).toBeFalse();
+  expect(s.events).toEqual([]);
 });

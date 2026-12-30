@@ -36,27 +36,27 @@ async function fixture() {
     return apps;
   };
   const apps = boot(names.slice(0, 4));
-  await apps.migrate(names.slice(0, 4));
+  await apps.migrate();
   return { apps, db, catalog, boot, q };
 }
 test("four old projects, self and one saved import become six unique verified imports", async () => {
   const { apps, db, boot, catalog } = await fixture();
   expect(new Set(apps.repos)).toEqual(new Set(names));
   expect(projects(db, [])).toEqual(new Set(names));
-  expect(apps.native).toEqual(names.slice(0, 4));
+  expect(new Set(apps.projects.keys())).toEqual(new Set(names));
   const restart = boot();
-  await restart.migrate([]);
-  expect(restart.native).toEqual(names.slice(0, 4));
+  await restart.migrate();
+  expect(new Set(restart.projects.keys())).toEqual(new Set(names));
   expect(db.query("select repo from loop_imports").all()).toHaveLength(6);
   expect(restart.removeSelected([names[0], names[4]], () => true)).toBe("removed");
   const again = boot(names.slice(0, 4));
-  await again.migrate(names.slice(0, 4));
+  await again.migrate();
   expect(projects(db, names)).toEqual(new Set([names[1], names[2], names[3], names[5]]));
   const picks = (await again.list()).filter((a) => a.key).map((a) => a.key!);
   expect(await again.importSelected(picks, () => true)).toBe("imported");
   expect(projects(db, [])).toEqual(new Set([...names, extra]));
   catalog.push({ ...catalog[2], name: "workspaces/conflict" });
-  await again.migrate([]);
+  await again.migrate();
   expect(projects(db, []).has(names[2])).toBe(false);
   expect(projects(db, []).size).toBe(6);
 });
@@ -88,13 +88,13 @@ test("39 candidates, two tasks on one project and three other starts use four di
   expect(reserveProject(db, names[3], "batch", 4)).toBeFunction();
 });
 
-import { claimCodex, completeCodex } from "./codex-queue";
 import { Dashboard } from "./dashboard";
-import { LoopEffects } from "./loop-effects";
 import { GitHubLogin } from "./oauth";
 import { recordTasks } from "./project-planner";
 import { Releases } from "./releases";
 import { RepoTurns } from "./repo-turns";
+import { claimCodex, completeCodex } from "./review/codex-queue";
+import { LoopEffects } from "./review/receipts";
 import { Worker } from "./worker";
 
 test("PC pickup scans past twelve blocked offers, shares the last turn with timers and reports actual work", async () => {
@@ -106,7 +106,7 @@ test("PC pickup scans past twelve blocked offers, shares the last turn with time
     apps.repos,
     [],
     new GitHubLogin({ client: "", key: "", owner: "" }),
-    apps.native,
+    [...apps.projects.keys()],
   );
   panel.loopApps = apps;
   worker.turns.planner = { db, limit: () => 4 };

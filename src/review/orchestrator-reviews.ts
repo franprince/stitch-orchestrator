@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { reviewSchema } from "./astra-review";
-import { inspectSource, writablePR } from "./candidate";
+import { inspectSource, writablePR } from "../candidate";
 import {
   type API,
   GitHubError,
@@ -9,22 +8,25 @@ import {
   mergeOrchestratorPR,
   orchestratorReviewAPI,
   refreshOrchestratorPR,
-} from "./github";
+} from "../github";
+import { ownRepo } from "../loop-api";
+import { loopBudget } from "../loop-budget";
+import { loopFallback } from "../managed-ci";
+import type { Row } from "../metrics";
+import { ModelHTTPError } from "../openai-responses";
+import { onlyBrowserGlobals, orchestratorCI } from "../orchestrator-ci";
+import type { ReviewControls } from "../quota";
+import { fromGitHub, oid } from "../review-patch";
+import type { Worker } from "../worker";
+import { escalationModel, loopModelAvailable, loopOpinion } from "./api";
+import { reviewSchema } from "./astra-review";
+import { usesReviewRoutine } from "./claude";
 import { githubFeedback, postCodexReview } from "./github-review";
-import { ownRepo } from "./loop-api";
-import { loopBudget } from "./loop-budget";
-import { LoopEffects } from "./loop-effects";
-import { escalationModel, loopModelAvailable, loopOpinion } from "./loop-model";
-import { routineReview, usesReviewRoutine } from "./loop-routine";
-import { loopFallback } from "./managed-ci";
-import type { Row } from "./metrics";
-import { ModelHTTPError } from "./openai-responses";
-import { onlyBrowserGlobals, orchestratorCI } from "./orchestrator-ci";
 import { decision, prepareReview, primaryInstructions } from "./primary-review";
-import type { ReviewControls } from "./quota";
+import { sessionLabel } from "./providers";
+import { LoopEffects } from "./receipts";
 import { inspectionOnly } from "./review-model";
-import { fromGitHub, oid } from "./review-patch";
-import type { Worker } from "./worker";
+import { routineReview } from "./sessions";
 
 type OrchestratorReviewReceipt = {
   sha: string;
@@ -375,7 +377,7 @@ export class OrchestratorReviews {
         return "waiting";
       if (!existing) {
         if (
-          this.controls.read().projects?.[ownRepo]?.opinion === "codex" ||
+          this.controls.read().projects?.[ownRepo]?.opinion ||
           usesReviewRoutine(ownRepo, this.env)
         ) {
           const { sha256 } = prepareReview(await fromGitHub(api, ownRepo, base, source.item));
@@ -400,7 +402,7 @@ export class OrchestratorReviews {
             sha,
             base,
             feedback.digest,
-            codex ? "Codex · PC" : "Claude · rutina",
+            sessionLabel(!!codex),
             vote.verdict === "approve" ? "ok" : "uncertain",
           ]);
           return "evaluated";

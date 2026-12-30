@@ -4,7 +4,7 @@ import {
   type ReviewInput,
   sizeReasons,
   thresholds,
-} from "./review-model";
+} from "./review/review-model";
 import type { Batch } from "./worker";
 
 export const blockedReview = "Claude bloqueó el lote durante la revisión.";

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
-import { collectMs, separateMs } from "./bookmark-group";
 import { type API, billingVariableAPI, GitHubError, githubRetryAt } from "./github";
+import { collectMs, separateMs } from "./project-batch";
+import { hasTable } from "./schema";
 
 export const billingRepo = "bookmark-save";
 const activeLoopPCWindowMs = 180_000;
@@ -230,13 +231,23 @@ type StoredGroupState = {
   since?: number;
 };
 
-export function bookmarkGroupStatus(db: Database, workspace: string): BookmarkGroupSnapshot | null {
+export function bookmarkGroupStatus(
+  db: Database,
+  workspace: string,
+  repo = billingRepo,
+): BookmarkGroupSnapshot | null {
   if (!workspace) return null;
   let row: { data: string } | null;
   try {
-    row = db
-      .query<{ data: string }, [string]>("SELECT data FROM bookmark_groups WHERE workspace=?")
-      .get(workspace);
+    row = hasTable(db, "project_batch_state")
+      ? db
+          .query<{ data: string }, [string, string]>(
+            "SELECT data FROM project_batch_state WHERE repo=? AND workspace=?",
+          )
+          .get(repo, workspace)
+      : db
+          .query<{ data: string }, [string]>("SELECT data FROM bookmark_groups WHERE workspace=?")
+          .get(workspace);
   } catch {
     return null;
   }
