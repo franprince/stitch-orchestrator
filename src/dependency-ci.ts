@@ -1,12 +1,10 @@
 import {
   attemptJobsPath,
-  checks,
-  inferredCI,
+  ciRequirements,
   matchesRunPR,
   prRunsPath,
   runJobsPath,
   unrelatedWorkflow,
-  workflows,
 } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
@@ -57,12 +55,13 @@ export async function dependencyCI(
   x: Dependency,
   previous?: PCRequest,
   floor: RetryCursor[] = [],
+  policy = ciRequirements(x.repo),
 ): Promise<Gate> {
   const { repo, pr, head, base, branch } = x;
   const required = new Map<string, readonly string[]>();
   if (repo === ownRepo) {
     for (const [path, name] of orchestratorJobs) required.set(".github/workflows/" + path, [name]);
-  } else if (workflows[repo]) required.set(".github/workflows/" + workflows[repo], checks[repo]);
+  } else if (policy) required.set(".github/workflows/" + policy.workflow, policy.jobs);
   let replacement: { run: number; job: number } | undefined;
   const failures: FailedJob[] = [];
   let thermal: PCRequest["thermal"];
@@ -91,7 +90,7 @@ export async function dependencyCI(
     projectProfile(repo).fallback === "discover" && repo !== ownRepo && latest.has(managedWorkflow);
   const workflow = managed ? await trustedWorkflow(api, base, head) : undefined;
   if (managed && !workflow) return blocked;
-  if (inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
+  if (policy?.inferred && !latest.has(".github/workflows/ci.yml")) required.clear();
   const custom = !managed && !projectProfile(repo).releaseRunner;
   for (const path of required.keys()) if (!latest.has(path)) return blocked;
   for (const cursor of floor) {

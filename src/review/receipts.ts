@@ -186,6 +186,7 @@ export class LoopEffects {
         {
           pr: number;
           sha: string;
+          receipt: string;
           id: string | null;
           created: number;
           pending: number;
@@ -195,7 +196,7 @@ export class LoopEffects {
         [string, number, number]
       >(
         `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha,
-          json_extract(result,'$.id') id, created,
+          e.id receipt, json_extract(result,'$.id') id, created,
           json_extract(result,'$.provider') IS 'codex' pcResult,
           json_extract(result,'$.vote.verdict')='approve' approved,
           (json_extract(result,'$.provider') IS NOT 'codex' AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending

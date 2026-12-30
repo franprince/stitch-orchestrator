@@ -56,6 +56,8 @@ export type LoopTask = {
   updated: number;
   pr?: number;
   ambiguousPR?: boolean;
+  // Extra same-repository links count toward the backlog only. They never authorize a write.
+  otherPRs?: number[];
   remoteArchived?: boolean;
   progress?: string;
   outcome?: string;
@@ -239,6 +241,7 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
   const names = repoAliases(repo);
   let pr: number | undefined;
   let ambiguousPR = false;
+  const otherPRs = new Set<number>();
   const artifacts = records(t.artifacts);
   for (const artifact of artifacts) {
     if (!artifact.pullRequest) continue;
@@ -250,14 +253,13 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
     const m = artifact.pullRequest.url?.match(
       /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)$/,
     );
-    if (
-      m &&
-      names.includes(m[1]) &&
-      Number.isSafeInteger(Number(m[2])) &&
-      (!pr || pr === Number(m[2]))
-    )
-      pr = Number(m[2]);
-    else ambiguousPR = true;
+    if (m && names.includes(m[1]) && Number.isSafeInteger(Number(m[2]))) {
+      const num = Number(m[2]);
+      if (pr && pr !== num) {
+        otherPRs.add(num);
+        ambiguousPR = true;
+      } else pr = num;
+    } else ambiguousPR = true;
   }
   return {
     id: id(t.name, base + "/tasks"),
@@ -269,6 +271,7 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
     updated: Date.parse(t.updateTime) || 0,
     pr,
     ambiguousPR: ambiguousPR || undefined,
+    ...(otherPRs.size && { otherPRs: [...otherPRs] }),
     ...(t.archived === true && { remoteArchived: true }),
     ...taskOutcome(artifacts),
   };

@@ -14,7 +14,7 @@ import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
-import { occupiedSlots, projectUsage } from "./project-planner";
+import { projectUsage } from "./project-planner";
 import { projectProfile } from "./project-profiles";
 import { registrations, verifiedProjects } from "./project-registry";
 import { Queue, type Repo, targets } from "./queue";
@@ -435,17 +435,15 @@ if (cmd === "refresh-release") {
           );
           if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
           const budget = worker.budget(panel.participants);
-          let usedTurns = budget.activeRepos.length;
           if (panel.loopApps) {
             const usage = projectUsage(worker.q.db);
-            usedTurns = occupiedSlots(usage) - usage.reserved.length;
             budget.activeRepos = usage.active.map((p) => p.repo);
             console.log("Planner projects", JSON.stringify(usage));
           }
           delay = worker.delayMs(panel.participants, releasePending, budget);
           worker.activity.record(
             "Ciclo terminado · " +
-              usedTurns +
+              budget.activeRepos.length +
               "/" +
               budget.parallelBatches +
               " turnos en uso · Próximo ciclo previsto en " +

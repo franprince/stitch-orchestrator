@@ -579,15 +579,6 @@ dialog .processing-info {
   font-size: 10px;
   font-weight: 650;
 }
-@media (min-width: 691px) {
-  .board-head {
-    flex-wrap: nowrap;
-  }
-  #overview-title,
-  .board-head [data-log] {
-    flex-shrink: 0;
-  }
-}
 #live-status,
 #live-brief {
   min-width: 0;
@@ -599,16 +590,14 @@ dialog .processing-info {
 #live-compact button {
   flex-shrink: 0;
 }
-#global-limits .capacity-note {
-  min-height: 3em;
-}
 .live-primary {
-  height: 65px;
+  grid-column: 1 / -1;
+  height: 42px;
   overflow: hidden;
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  font-size: 13px;
+  gap: 6px;
+  font-size: 12px;
   min-width: 0;
 }
 .live-line {
@@ -644,8 +633,11 @@ dialog .processing-info {
 }
 .live-primary .live-line {
   min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 6px;
 }
 .live-primary strong {
+  font-size: 13px;
   display: block;
   white-space: nowrap;
   overflow: hidden;
@@ -656,16 +648,10 @@ dialog .processing-info {
   vertical-align: -3px;
 }
 .live-primary .live-description {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  white-space: nowrap;
   overflow: hidden;
-}
-.board-row[open] .live-primary {
-  display: none;
-}
-.board-row[open] .project-head > .icon {
-  grid-column: -2;
+  text-overflow: ellipsis;
+  font-size: 12px;
 }
 .live-line .live-time {
   grid-area: 1 / 2;
@@ -680,7 +666,7 @@ dialog .processing-info {
   padding: 3px 7px;
 }
 .live-more {
-  height: 9rem;
+  max-height: 9rem;
   overflow-y: auto;
   scrollbar-gutter: stable;
 }
@@ -712,15 +698,12 @@ dialog .processing-info {
 #detail:has(.live-records) {
   width: min(760px, 100% - 28px);
 }
-@media (min-width: 1001px) and (max-width: 1160px), (max-width: 790px) {
+@media (max-width: 790px) {
   .live-line {
     grid-template-columns: minmax(0, 1fr);
     gap: 3px;
   }
-  .live-primary {
-    height: 84px;
-  }
-  .live-line .live-time {
+  :is(.live-more, .live-record) .live-line .live-time {
     grid-area: auto;
     padding-left: 23px;
   }
@@ -729,7 +712,10 @@ dialog .processing-info {
   #live-compact {
     flex-wrap: wrap;
   }
-  #live-status,
+  #live-status {
+    flex-basis: 100%;
+    order: 1;
+  }
   #live-brief {
     order: 1;
     flex-basis: 100%;

@@ -181,3 +181,20 @@ test("wireLoopCoordination connects dashboard, worker, loops, and loopApps expli
   await loops.refreshGitHub?.();
   expect(refreshedWith).toEqual([repo]);
 });
+
+test("a project offers eligible sources to the worker by creation date, then PR number", () => {
+  const targets = createLoopTargets(
+    makeDeps({
+      automaticPRs: () => new Set([101, 102, 103, 104]),
+      metrics: {
+        openPullRows: () => [
+          makeRow({ num: 101, createdAt: "2026-12-04T00:00:00Z" }),
+          makeRow({ num: 103, createdAt: "2026-12-02T00:00:00Z" }),
+          makeRow({ num: 102, createdAt: "2026-12-02T00:00:00Z" }),
+          makeRow({ num: 104, createdAt: "2026-12-01T00:00:00Z", draft: true }),
+        ],
+      },
+    }),
+  );
+  expect(targets(repo).map((r) => r.num)).toEqual([102, 103, 101]);
+});

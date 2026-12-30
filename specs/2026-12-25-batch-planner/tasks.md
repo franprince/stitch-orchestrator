@@ -69,3 +69,36 @@ Local verification covered the worker and planner with Bun, type checking, Biome
 - [x] Recover a revised original after failed CI and both obsolete backend holds.
 - [x] Verify path classification, backend inspection limits and the exact CI matrix.
 - [x] Run all local checks and update operator help. Verify deployed recovery separately.
+
+## PR capacity
+
+- [x] Separate task ownership from PR turns in the planner and transactional claims (11, 14).
+- [x] Verify dispatch with simulated providers, concurrent claims and independent review limits locally.
+
+On Bun 1.4.5 the frozen install, Biome, typecheck, 1,536 Bun tests and 110 offline PC tests passed. Four projects started PR work while two others ran Loop tasks. The PC could take an independent review with one turn available and refused it when another PR used the last turn during preflight. No production rollout.
+
+## Oldest actionable PR in each project
+
+- [x] Verify ordering with reversed updates, a new SHA, restarts, competing approvals and bounded visits (17).
+- [x] Verify a protected handoff and a passive wait yield while active work keeps its turn (18).
+- [x] Check independent automatic task limits and dashboard reporting (19).
+- [x] Specify how holds behave after a new commit and how the task threshold interacts with group size and Loop capacity (18–19).
+- [x] Run local checks, document operator behavior and keep production rollout separate.
+
+Verified locally with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 1,546 Bun tests and 110 offline PC tests. Tests used simulated GitHub and Stitch responses and in-memory SQLite. Covered a protected revision across restart, a new head, a blocked PR returning while its successor collects a batch, running and skipped checks, and the oldest PR in the project detail. No production rollout.
+
+## Finishing approved PRs
+
+- [x] Verify oldest-first approval and CI resumption with multiple imports and stale evidence (20).
+- [x] Test passive synchronization, active updates and exact retry deadlines across restart (21).
+- [x] Test individual handoff and group fairness, update operator help and run local checks (22).
+
+Verified locally against develop at 4ab7a876 with Bun 1.4.5, strict Biome, TypeScript, 1,562 Bun tests and 110 PC tests. The local run included HTTP listeners and headless Chrome. Production verification requires the released worker and actual GitHub merge events.
+
+- [x] Reproduce the edited summary outside the ten most recent comments. Test pagination, changed heads, duplicate summaries, truncation and scoped GitHub reads (23).
+
+Verified with 1,564 Bun tests and 110 PC tests, strict Biome and TypeScript. A read-only GitHub comparison on 2026-12-30 found the clean bot summary for #156 at 5bab7eb among 59 comments. The last ten comments omitted it. The same check did not find a current summary for #169 at 25d1633.
+
+- [x] Verify optional rollup denial, error isolation and complete inventory retry in tests (24).
+
+Verified strict Biome, TypeScript, 1,565 Bun tests and 110 PC tests. Isolated in-memory reads against production GitHub confirmed that only statusCheckRollup was forbidden for Asaichi and Bookmark Save. The query without that hint succeeded in both projects. Check the full inventory again after the new worker starts.

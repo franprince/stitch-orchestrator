@@ -214,6 +214,15 @@ test("loopCI fetches unrelated workflows and run jobs in 2 waves with bounded co
   expect(waveSizes).toEqual([4, 8]);
   expect(maxActive).toBe(8);
 
+  // A job in another green workflow cannot satisfy the configured one.
+  const configured = (job: string) =>
+    loopCI(twoWaveApi, "imported", 52, sha, base, branch, undefined, false, {
+      IMPORTED_CI_WORKFLOW: "ci-1.yml",
+      IMPORTED_CI_JOBS: job,
+    });
+  expect(await configured("verify-11")).toBe("blocked");
+  expect(await configured("verify-10")).toBe("passed");
+
   // Bounded concurrency caps in-flight Wave 2 requests when there are >8 items.
   const manyUnrelated = Array.from({ length: 6 }, (_, i) => `.github/workflows/u-${i}.yml`);
   const manyRuns = Array.from({ length: 6 }, (_, i) =>
@@ -682,8 +691,8 @@ test("CI gate control modules stay free of memoization and speculative concurren
   expect(nativeExports).toEqual(["nativeRequest", "nativeResult", "pushOnly"]);
 
   const loopCISource = await Bun.file(new URL("./loop-ci.ts", import.meta.url)).text();
-  expect(loopCISource).toContain(
-    "dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous)",
+  expect(loopCISource.replace(/\s/g, "")).toContain(
+    "dependencyCI(api,{repo,pr:num,head,base,branch},fallback.previous,[],policy",
   );
 
   const trustedCISection = gateSources["managed-ci.ts"].match(
@@ -954,5 +963,68 @@ test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", asyn
   job.steps[0].name = "Install media test dependencies";
   saved().save(pc);
   expect(await inspect()).toBe("installation");
+  db.close();
+});
+
+test("an active check keeps a PR turn, a skipped or missing check only blocks that merge", async () => {
+  const db = new Database(":memory:");
+  try {
+    for (const status of ["in_progress", "queued", "completed", "missing", "other-head"]) {
+      const checks =
+        status === "missing"
+          ? []
+          : [
+              {
+                head_sha: status === "other-head" ? base : sha,
+                status: status === "other-head" ? "in_progress" : status,
+                conclusion: status === "completed" ? "skipped" : null,
+              },
+            ];
+      const api: LoopPullAPI = async (path) => {
+        if (path.startsWith("actions/workflows"))
+          return { total_count: 1, workflows: [{ path: ".github/workflows/check.yml" }] };
+        if (path.includes("check-runs")) return { total_count: checks.length, check_runs: checks };
+        if (path.includes("statuses")) return [];
+        return { total_count: 0, workflow_runs: [] };
+      };
+      let retained = false;
+      expect(
+        await loopCI(api, "imported", 52, sha, base, branch, {
+          ...loopFallback(db, "imported", 52, branch, sha, base),
+          onPending: () => {
+            retained = true;
+          },
+        }),
+      ).toBe("blocked");
+      expect(retained).toBe(status === "in_progress" || status === "queued");
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("an independent pending status retains the turn regardless of failure order", async () => {
+  const db = new Database(":memory:");
+  const failure = { context: "unit", state: "failure" };
+  const running = { context: "integration", state: "pending" };
+  for (const statuses of [
+    [failure, running],
+    [running, failure],
+    [failure, { ...running, state: "success" }, running],
+  ]) {
+    const api: LoopPullAPI = async (path) =>
+      path.includes("/statuses?")
+        ? statuses
+        : { total_count: 0, check_runs: [], workflows: [], workflow_runs: [] };
+    let retained = false;
+    const result = await loopCI(api, "imported", 52, sha, base, branch, {
+      ...loopFallback(db, "imported", 52, branch, sha, base),
+      onPending: () => {
+        retained = true;
+      },
+    });
+    expect(result).toBe("blocked");
+    expect(retained).toBe(statuses.length === 2);
+  }
   db.close();
 });
