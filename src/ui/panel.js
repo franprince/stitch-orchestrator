@@ -2766,6 +2766,7 @@ function showDetail(title, ...content) {
     detailContent.classList?.toggle("dialog-shell", false);
     detailContent.replaceChildren(body, ...footerItems);
   }
+  if (typeof clearDetachedBillingTimer === "function") clearDetachedBillingTimer(detailContent);
   if (!detail.open) detail.showModal();
   detail.scrollTop = 0;
   const scroller = detailContent.querySelector?.(".dialog-body");
@@ -5437,14 +5438,6 @@ function projectControls(initialRepo) {
     if (!mutation.isLocked()) mutation.setIdle("");
   };
   let active;
-  let billingTimer = 0;
-  let billingCloseBound = false;
-  const clearBillingTimer = () => {
-    if (billingTimer) {
-      clearTimeout(billingTimer);
-      billingTimer = 0;
-    }
-  };
   let limitFields = [];
   let isDirty = () => false;
   const confirmMessage = () =>
@@ -5692,20 +5685,10 @@ function projectControls(initialRepo) {
         billingCallout.update(now);
         const remainingMin = Math.max(1, Math.ceil(remainingMs / 60000));
         const nextBoundaryMs = remainingMs - (remainingMin - 1) * 60000;
+        billingTimerOwner = form;
         billingTimer = setTimeout(scheduleBillingTick, Math.max(1, nextBoundaryMs) + 250);
       };
       scheduleBillingTick();
-      if (!billingCloseBound) {
-        billingCloseBound = true;
-        $("detail")?.addEventListener?.(
-          "close",
-          () => {
-            billingCloseBound = false;
-            clearBillingTimer();
-          },
-          { once: true },
-        );
-      }
     }
     if (Object.hasOwn(data.quota.counts, repo)) {
       const links = [];
@@ -5802,6 +5785,26 @@ function clearPcStatusTimer() {
   if (pcStatusTimer) {
     clearTimeout(pcStatusTimer);
     pcStatusTimer = 0;
+  }
+}
+let billingTimer = 0;
+let billingTimerOwner = null;
+function clearBillingTimer() {
+  if (billingTimer) {
+    clearTimeout(billingTimer);
+    billingTimer = 0;
+  }
+  billingTimerOwner = null;
+}
+function isDescendant(parent, node) {
+  for (let cur = node; cur; cur = cur.parentNode) {
+    if (cur === parent) return true;
+  }
+  return false;
+}
+function clearDetachedBillingTimer(container) {
+  if (billingTimerOwner && !isDescendant(container, billingTimerOwner)) {
+    clearBillingTimer();
   }
 }
 function activeBillingRoute(repo, now = Date.now()) {
@@ -7212,6 +7215,7 @@ for (const dialog of document.querySelectorAll("dialog")) {
     if (dialog.id === "detail") {
       abortReleaseNotes();
       clearPcStatusTimer();
+      clearBillingTimer();
       restoreDetailFocus();
     }
     if (pendingRefresh && !document.hidden && !document.querySelector("dialog[open]")) {
@@ -7228,9 +7232,11 @@ $("detail").addEventListener?.("cancel", (event) => {
     event.preventDefault();
   }
 });
+$("detail").addEventListener?.("close", clearBillingTimer);
 $("detail").onclose = () => {
   setDetailBeforeClose(null);
   clearPcStatusTimer();
+  clearBillingTimer();
   detailSeq++;
   if (detailAbort) {
     detailAbort.abort();

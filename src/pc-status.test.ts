@@ -669,6 +669,7 @@ test("panel.js billing callout updates remaining minutes while open, removes aft
     addEventListener: (event: string, fn: () => void, opts?: { once?: boolean }) => void;
     dispatchEvent: (event: string) => void;
     focus: () => void;
+    showModal: () => void;
     closest: (selector: string) => FakeNode | null;
     querySelector: (selector: string) => FakeNode | null;
     querySelectorAll: (selector: string) => FakeNode[];
@@ -796,6 +797,9 @@ test("panel.js billing callout updates remaining minutes while open, removes aft
         for (const entry of list) entry.fn();
       },
       focus() {},
+      showModal() {
+        this.open = true;
+      },
       closest() {
         return null;
       },
@@ -958,7 +962,7 @@ test("panel.js billing callout updates remaining minutes while open, removes aft
       processingSource,
       reasonsSource,
       panelSource,
-      "return { projectControls };",
+      "return { projectControls, showDetail };",
     ].join("\n"),
   );
 
@@ -1040,7 +1044,10 @@ test("panel.js billing callout updates remaining minutes while open, removes aft
     () => ({ open() {} }),
     () => ({ open() {} }),
     () => ({}),
-  ) as { projectControls: (initialRepo: string) => { form: FakeNode } };
+  ) as {
+    projectControls: (initialRepo: string) => { form: FakeNode };
+    showDetail: (title: string, ...content: FakeNode[]) => void;
+  };
   const { form: form2 } = env2.projectControls("bookmark-save");
   expect(timers.size).toBe(1);
   // Switching to another project must clear the previous project's billing timer.
@@ -1058,6 +1065,49 @@ test("panel.js billing callout updates remaining minutes while open, removes aft
   }
   expect(timers.size).toBe(1);
   getEl("detail").dispatchEvent("close");
+  expect(timers.size).toBe(0);
+
+  // 6. Mounting settings in #detail keeps its billing timer alive while open,
+  // and replacing #detail content without closing the dialog cancels it.
+  const detailEl = getEl("detail");
+  const { form: form3 } = env2.projectControls("bookmark-save");
+  env2.showDetail("Configuración", form3);
+  expect(detailEl.open).toBe(true);
+  expect(timers.size).toBe(1);
+  const callout3 = form3.querySelector(".github-limit-callout");
+  expect(callout3).not.toBeNull();
+  expect(textOf(callout3 as FakeNode)).toContain("quedan 5 min");
+  advanceTime(61_000);
+  expect(textOf(callout3 as FakeNode)).toContain("quedan 4 min");
+
+  // Replace #detail content without closing #detail (e.g. navigating to model selector).
+  env2.showDetail("Selector de modelos", makeElement("", "p"));
+  expect(detailEl.open).toBe(true);
+  expect(timers.size).toBe(0);
+  // Advancing time must not update the detached form's callout.
+  advanceTime(61_000);
+  expect(textOf(callout3 as FakeNode)).toContain("quedan 4 min");
+
+  // 7. Replacing #detail with a fresh settings form leaves only the new form's timer active.
+  const { form: form4 } = env2.projectControls("bookmark-save");
+  env2.showDetail("Configuración", form4);
+  expect(timers.size).toBe(1);
+  const callout4 = form4.querySelector(".github-limit-callout");
+  expect(callout4).not.toBeNull();
+  expect(textOf(callout4 as FakeNode)).toContain("quedan 3 min");
+
+  const { form: form5 } = env2.projectControls("bookmark-save");
+  env2.showDetail("Configuración", form5);
+  expect(timers.size).toBe(1);
+  const callout5 = form5.querySelector(".github-limit-callout");
+  expect(callout5).not.toBeNull();
+  expect(textOf(callout5 as FakeNode)).toContain("quedan 3 min");
+
+  advanceTime(61_000);
+  expect(textOf(callout5 as FakeNode)).toContain("quedan 2 min");
+  expect(textOf(callout4 as FakeNode)).toContain("quedan 3 min");
+
+  detailEl.dispatchEvent("close");
   expect(timers.size).toBe(0);
 });
 
