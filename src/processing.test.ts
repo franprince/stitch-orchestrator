@@ -1186,7 +1186,6 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
 
   // Subsequent advanceLoopPRs ticks must not re-advance or auto-merge handed-off commits.
   const approvedReview = (num: number, head = sha(num)) => ({
-    updatedAt: new Date(now).toISOString(),
     reviewDecision: "APPROVED",
     reviews: {
       totalCount: 1,

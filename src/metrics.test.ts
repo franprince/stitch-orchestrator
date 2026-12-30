@@ -346,11 +346,13 @@ test("incremental sync refreshes older open PRs when conflict status changes wit
   const openPR1 = makePR(41, {
     updatedAt: olderUpdated,
     headRefOid: "sha-41",
+    baseRefOid: "base-develop",
     mergeable: "MERGEABLE",
   });
   const openPR2 = makePR(42, {
     updatedAt: olderUpdated,
     headRefOid: "sha-42",
+    baseRefOid: "base-develop",
     mergeable: "MERGEABLE",
   });
 
@@ -395,6 +397,7 @@ test("incremental sync refreshes older open PRs when conflict status changes wit
         makePR(41, {
           updatedAt: olderUpdated,
           headRefOid: "sha-41",
+          baseRefOid: "base-develop",
           mergeable: "CONFLICTING",
         }),
         openPR2,
@@ -2013,4 +2016,75 @@ test("preserves concurrent singlePRQuery MERGED response when an earlier singleP
   expect(mergedRow.state).toBe("MERGED");
   expect(mergedRow.sha).toBe("sha-52-v2");
   expect(mergedRow.updated).toBe(mergedUpdated);
+});
+
+test("lightweight open-PR scan does not take conflict-only shortcut when baseRefOid is missing", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 900_000).toISOString();
+
+  const prWithoutBaseSha = (overrides: Record<string, unknown> = {}) => {
+    const pr = makePR(61, {
+      updatedAt: olderUpdated,
+      headRefOid: "sha-61-v1",
+      baseRefName: "develop",
+      mergeable: "MERGEABLE",
+      ...overrides,
+    });
+    delete (pr as { baseRefOid?: string }).baseRefOid;
+    return pr;
+  };
+
+  await metrics.sync(repo, (async () =>
+    pageResponse([prWithoutBaseSha()], false, null)) as unknown as typeof fetch);
+  expect(metrics.pullRows(repo, 61)[0].baseSha).toBeUndefined();
+  expect(metrics.pullRows(repo, 61)[0].reviewDecision).toBeNull();
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+
+  const singleFetched: number[] = [];
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query OpenPRConflicts")) {
+      return pageResponse(
+        [
+          {
+            number: 61,
+            state: "OPEN",
+            updatedAt: olderUpdated,
+            headRefName: "stitch/pr-61",
+            headRefOid: "sha-61-v1",
+            baseRefName: "develop",
+            isCrossRepository: false,
+            mergeable: "MERGEABLE",
+          },
+        ],
+        false,
+        null,
+      );
+    }
+    if (body.query.includes("query PR(")) {
+      singleFetched.push(body.variables.num);
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: prWithoutBaseSha({
+              reviewDecision: "APPROVED",
+              reviews: { totalCount: 1 },
+            }),
+          },
+        },
+      });
+    }
+    return pageResponse(
+      [makePR(900, { state: "MERGED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+      true,
+      "c-stale",
+    );
+  }) as unknown as typeof fetch);
+
+  expect(singleFetched).toEqual([61]);
+  const updated = metrics.pullRows(repo, 61)[0];
+  expect(updated.reviewDecision).toBe("APPROVED");
+  expect(updated.reviewed).toBeTrue();
 });

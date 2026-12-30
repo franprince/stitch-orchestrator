@@ -738,6 +738,8 @@ export class Metrics {
               previous &&
               previous.state === "OPEN" &&
               previous.sha === p.headRefOid &&
+              typeof p.baseRefOid === "string" &&
+              p.baseRefOid.length > 0 &&
               previous.baseSha === p.baseRefOid &&
               previous.base === p.baseRefName &&
               previous.updated === p.updatedAt
