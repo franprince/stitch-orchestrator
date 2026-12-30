@@ -9,7 +9,10 @@ export type ReviewCall = (
   input: string,
 ) => Promise<{ model: string; durationMs: number; review: string }>;
 
-export function reviewMode(repo: string, env: Record<string, string | undefined>) {
+export function reviewMode(
+  repo: string,
+  env: Record<string, string | undefined>,
+): "github" | "codex" | "routine" {
   const key = repo.toUpperCase().replaceAll("-", "_") + "_REVIEW_MODE";
   const mode = env[key] ?? "routine";
   if (mode !== "codex" && mode !== "github" && mode !== "routine")

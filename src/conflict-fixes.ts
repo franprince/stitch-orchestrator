@@ -5,8 +5,8 @@ import {
   prepareConflict,
   type Target,
 } from "./conflict-merge";
-import type { Family } from "./conflict-model";
 import { type API, conflictAPI } from "./github";
+import type { Family } from "./review/conflict-model";
 import type { Worker } from "./worker";
 
 type Job = {

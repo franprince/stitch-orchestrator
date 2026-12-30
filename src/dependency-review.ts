@@ -13,9 +13,10 @@ import { verifiedProjects } from "./project-registry";
 import { fullName } from "./queue";
 import { ReviewControls } from "./quota";
 import { pcReviewBlocked } from "./repo-turns";
+import { workstationProvider } from "./review/contract";
 import { fingerprint, LoopEffects, pcOfferCutoff } from "./review/receipts";
+import { rejectionLabel } from "./review/review-report";
 import { oid, type Patch } from "./review-patch";
-import { rejectionLabel } from "./review-report";
 
 export type Dependency = { repo: string; pr: number; branch: string; base: string; head: string };
 export const subject = (x: Dependency) => x.repo + "/" + x.pr;
@@ -249,7 +250,7 @@ export function offer(db: Database, x: Dependency, patch: string, failure?: Fail
     failure: failure?.attempt,
     signature: failure?.signature,
     offered: Date.now(),
-    provider: "codex",
+    provider: workstationProvider,
     purpose: failure ? "dependency-ci" : "dependabot",
   });
   // Only unsent proposals can be refreshed. A rebase that preserves the

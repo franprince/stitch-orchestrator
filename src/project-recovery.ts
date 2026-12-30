@@ -14,6 +14,7 @@ import {
 import { loopFallback } from "./managed-ci";
 import type { Row } from "./metrics";
 import { fullName } from "./queue";
+import { feedbackField } from "./review/contract";
 import { githubFeedback } from "./review/github-review";
 import { fingerprint, type LoopEffects, nextRetryAt } from "./review/receipts";
 import { routineVote } from "./review/sessions";
@@ -52,7 +53,7 @@ export function projectRecovery(
     row.rejected ||
     row.reviewDecision === "CHANGES_REQUESTED" ||
     row.reviewDecision === "REVIEW_REQUIRED" ||
-    (row.codexReview && !["APPROVED", "CLEAN"].includes(row.codexReview)) ||
+    (row[feedbackField] && !["APPROVED", "CLEAN"].includes(row[feedbackField])) ||
     !soleLoopTask(board, t) ||
     !["FAILED", "COMPLETED"].includes(t.state) ||
     !(t.updated > 0 && now - t.updated >= 15 * 60000)

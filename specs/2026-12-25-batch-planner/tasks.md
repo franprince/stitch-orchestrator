@@ -45,3 +45,7 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 ## Shared project and review workflow
 
 - [x] Verify migration twice, workspace reuse, equal turns, stale evidence rejection, interrupted collection, actual batch display and publication without a second model session.
+
+## Independent integration checks
+
+- [x] Verify the same gate on two arbitrary project names, invalid modes, mandatory checks and both exact runner selectors. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.

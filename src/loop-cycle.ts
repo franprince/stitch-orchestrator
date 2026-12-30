@@ -13,7 +13,6 @@ import {
   soleLoopTask,
   terminal,
 } from "./loop-api";
-import { loopBudget } from "./loop-budget";
 import { freshChecks, pendingChecks } from "./loop-checks";
 import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
@@ -26,6 +25,7 @@ import { runningRoutine } from "./repo-turns";
 import { waitingForResult } from "./review";
 import { EmptyReviewMessage } from "./review/cloud-review";
 import { reviewStatus } from "./review/github-review";
+import { loopBudget } from "./review/loop-budget";
 import { delay, fingerprint, LoopEffects, nextRetryAt, reviewSlots } from "./review/receipts";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
