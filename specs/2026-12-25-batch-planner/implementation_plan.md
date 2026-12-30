@@ -58,4 +58,8 @@ Separate project ownership from PR capacity in project-planner.ts. Keep task-onl
 
 ## Oldest actionable PR in each project
 
-For criterion 17, collect createdAt in Metrics. Order visits, PC offers and approved candidates within the existing scheduler. Keep the existing REST jobs ordered by creation. For 18, reconcile the final review decision with SQLite selection and admission state, preserving independent ownership. Distinguish passive outcomes from protected work in LoopReview. For 19, count open sources in the existing advice inventory, guard task dispatch and explain the limit and age in the dashboard. Use in-memory SQLite fixtures and simulated GitHub responses before running CI parity locally.
+For criterion 17, collect createdAt in Metrics. Order visits, PC offers and approved candidates within the existing scheduler. Keep the existing REST jobs ordered by creation.
+
+For [18](spec.md#holds-and-individual-selections), reconcile the individual selection and admission in SQLite. Check the operator hold by PR number and the review decision by head. Exercise restart, a new head, an expired wait and an unrelated candidate while preserving independent claims.
+
+For [19](spec.md#automatic-task-starts), count linked open sources in the advice inventory before automatic dispatch. Exercise a duplicate link, a draft, a closed PR, a custom threshold, zero and a full Loop queue. Vary batch size independently. Show the wait and PR age in the dashboard. Use in-memory SQLite fixtures and simulated GitHub responses.
