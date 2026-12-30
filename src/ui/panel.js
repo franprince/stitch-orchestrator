@@ -5789,14 +5789,21 @@ function nextPcStatusTickMs(now = Date.now()) {
     consider(remainingMs - (remainingMin - 1) * 60000);
   }
   if (group?.separate?.members?.length && !group.active) {
-    const deadline =
-      typeof group.separate.reviewUntil === "number"
-        ? group.separate.reviewUntil
-        : group.separate.until;
-    if (typeof deadline === "number" && deadline > now) {
-      const remainingMs = deadline - now;
-      const remainingMin = Math.ceil(remainingMs / 60000);
-      consider(remainingMs - (remainingMin - 1) * 60000);
+    const reviewUntil = group.separate.reviewUntil;
+    if (typeof reviewUntil === "number") {
+      if (reviewUntil > now) {
+        const remainingMs = reviewUntil - now;
+        const remainingMin = Math.ceil(remainingMs / 60000);
+        consider(remainingMs - (remainingMin - 1) * 60000);
+      }
+    } else if (typeof group.separate.until === "number") {
+      if (group.separate.until > now) {
+        const remainingMs = group.separate.until - now;
+        const remainingMin = Math.ceil(remainingMs / 60000);
+        consider(remainingMs - (remainingMin - 1) * 60000);
+      } else if (group.separate.until === now) {
+        consider(1);
+      }
     }
   }
   return Number.isFinite(next) ? next : 0;
@@ -5870,20 +5877,23 @@ function pcStatusSection(now = Date.now()) {
     if (!group.active) {
       const reviewUntil = group.separate.reviewUntil;
       if (typeof reviewUntil === "number") {
-        const remaining = Math.max(0, Math.ceil((reviewUntil - now) / 60000));
         const reviewText =
-          remaining > 0
-            ? "#" + first + " · revisión pendiente · quedan " + remaining + " min"
-            : "#" + first + " · revisión pendiente";
+          now >= reviewUntil
+            ? "#" + first + " · revisión pendiente · turno individual vencido"
+            : "#" +
+              first +
+              " · revisión pendiente · quedan " +
+              Math.ceil((reviewUntil - now) / 60000) +
+              " min";
         separateValue = queuedList ? reviewText + " · en cola: " + queuedList : reviewText;
       } else {
-        const remaining = group.separate.until
-          ? Math.max(0, Math.ceil((group.separate.until - now) / 60000))
-          : 0;
+        const until = group.separate.until;
         const activeText =
-          remaining > 0
-            ? "#" + first + " · quedan " + remaining + " min de ventana"
-            : "#" + first + " · en curso";
+          typeof until !== "number" || now > until
+            ? "#" + first + " · ventana vencida"
+            : now < until
+              ? "#" + first + " · quedan " + Math.ceil((until - now) / 60000) + " min de ventana"
+              : "#" + first + " · en curso";
         separateValue = queuedList ? activeText + " · en cola: " + queuedList : activeText;
       }
     } else {

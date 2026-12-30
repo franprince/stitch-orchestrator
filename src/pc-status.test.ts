@@ -8,10 +8,13 @@ import { GitHubLogin } from "./oauth";
 import { dashboardPage } from "./page";
 import {
   BillingRouteCache,
+  billingRepo,
   bookmarkGroupStatus,
   parseBillingVariable,
   pcQueueStatus,
 } from "./pc-status";
+import { hasIndividualTurn, separateMs } from "./project-batch";
+import { ensureBatchState } from "./project-evidence";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
@@ -1963,6 +1966,118 @@ test("healthDetail refreshes PC status queue wait, 5-minute warning, billing exp
   expect(pendingBeforeClose).toBeGreaterThan(0);
   detailDialog?.close();
   expect(h.timers.size).toBe(0);
+});
+
+test("healthDetail updates open dialog when 45-minute solo fallback and 15-minute review turn expire before the next worker cycle", async () => {
+  const flushTimers = (timers: Map<number, { due: number; fn: () => void }>) => {
+    const entries = [...timers.entries()];
+    for (const [id, entry] of entries) {
+      timers.delete(id);
+      entry.fn();
+    }
+  };
+
+  // 1. 45-minute solo fallback: active before and at the exact 45-minute boundary,
+  //    then transitions to expired in the open dialog once exceeded (before the next worker cycle).
+  const { db: soloDb } = new Queue();
+  ensureBatchState(soloDb);
+  const soloSince = Date.UTC(2026, 11, 29, 15, 0, 0);
+  const soloUntil = soloSince + separateMs;
+  soloDb.run("INSERT INTO project_batch_state(repo,workspace,data) VALUES(?,?,?)", [
+    billingRepo,
+    "ws-1",
+    JSON.stringify({
+      separate: [
+        { pr: 142, sha: "a".repeat(40) },
+        { pr: 145, sha: "b".repeat(40) },
+      ],
+      since: soloSince,
+    }),
+  ]);
+  const soloGroup = bookmarkGroupStatus(soloDb, "ws-1", billingRepo);
+  const soloStart = soloUntil - 30_000;
+  expect(hasIndividualTurn(soloDb, billingRepo, "ws-1", soloStart)).toBeTrue();
+
+  const soloDialog = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: soloGroup,
+    },
+    soloStart,
+  );
+  soloDialog.api.healthDetail();
+  const soloContent = soloDialog.elements.get("detail-content");
+  expect(soloDialog.fieldValue(soloContent, "Respaldo individual")).toBe(
+    "#142 · quedan 1 min de ventana · en cola: #145",
+  );
+  expect(soloDialog.timers.size).toBeGreaterThan(0);
+
+  // At the exact 45-minute boundary, allocation still considers the solo turn active
+  // and the open dialog keeps a timer scheduled to observe expiration.
+  soloDialog.advanceNow(30_000);
+  expect(hasIndividualTurn(soloDb, billingRepo, "ws-1", soloUntil)).toBeTrue();
+  flushTimers(soloDialog.timers);
+  expect(soloDialog.fieldValue(soloContent, "Respaldo individual")).toBe(
+    "#142 · en curso · en cola: #145",
+  );
+  expect(soloDialog.timers.size).toBeGreaterThan(0);
+
+  // Once 45 minutes are exceeded (before the next worker cycle), allocation treats the turn
+  // as expired and the open dialog updates from "en curso" to "ventana vencida".
+  soloDialog.advanceNow(1_000);
+  expect(hasIndividualTurn(soloDb, billingRepo, "ws-1", soloUntil + 1_000)).toBeFalse();
+  flushTimers(soloDialog.timers);
+  expect(soloDialog.fieldValue(soloContent, "Respaldo individual")).toBe(
+    "#142 · ventana vencida · en cola: #145",
+  );
+  expect(soloDialog.timers.size).toBe(0);
+
+  // 2. 15-minute pending-review turn: active before reviewUntil, then transitions to expired
+  //    in the open dialog at reviewUntil (before the next worker cycle).
+  const { db: reviewDb } = new Queue();
+  ensureBatchState(reviewDb);
+  const reviewSince = Date.UTC(2026, 11, 29, 16, 0, 0);
+  const reviewUntil = reviewSince + 15 * 60_000;
+  reviewDb.run("INSERT INTO project_batch_state(repo,workspace,data) VALUES(?,?,?)", [
+    billingRepo,
+    "ws-1",
+    JSON.stringify({
+      separate: [
+        { pr: 142, sha: "a".repeat(40), reviewUntil },
+        { pr: 145, sha: "b".repeat(40) },
+      ],
+      since: reviewSince,
+    }),
+  ]);
+  const reviewGroup = bookmarkGroupStatus(reviewDb, "ws-1", billingRepo);
+  const reviewStart = reviewUntil - 30_000;
+  expect(hasIndividualTurn(reviewDb, billingRepo, "ws-1", reviewStart)).toBeTrue();
+
+  const reviewDialog = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: reviewGroup,
+    },
+    reviewStart,
+  );
+  reviewDialog.api.healthDetail();
+  const reviewContent = reviewDialog.elements.get("detail-content");
+  expect(reviewDialog.fieldValue(reviewContent, "Respaldo individual")).toBe(
+    "#142 · revisión pendiente · quedan 1 min · en cola: #145",
+  );
+  expect(reviewDialog.timers.size).toBeGreaterThan(0);
+
+  // At reviewUntil (before the next worker cycle), allocation already treats the review turn
+  // as expired and the open dialog reports the expired individual turn.
+  reviewDialog.advanceNow(30_000);
+  expect(hasIndividualTurn(reviewDb, billingRepo, "ws-1", reviewUntil)).toBeFalse();
+  flushTimers(reviewDialog.timers);
+  expect(reviewDialog.fieldValue(reviewContent, "Respaldo individual")).toBe(
+    "#142 · revisión pendiente · turno individual vencido · en cola: #145",
+  );
+  expect(reviewDialog.timers.size).toBe(0);
 });
 
 test("#help documents Respaldo en PC y lotes in default view and STITCH_PC_BILLING / Cola en PC in collapsed details", () => {
