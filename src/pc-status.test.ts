@@ -32,7 +32,7 @@ test("parseBillingVariable validates format, positive integers, and expiry", () 
 });
 
 test("billingVariableAPI restricts reads strictly to STITCH_PC_BILLING", () => {
-  const api = billingVariableAPI();
+  const api = billingVariableAPI("bookmark-save");
   expect(() => api("actions/variables/OTHER", "GET")).toThrow("Invalid billing variable read");
   expect(() => api("actions/variables/STITCH_PC_BILLING", "DELETE")).toThrow(
     "Invalid billing variable read",

@@ -659,9 +659,9 @@ export function batchPublisher(repo: string, id: string, request = fetch): API {
   };
 }
 
-// Read-only Actions variable lookup for Bookmark Save's 1-hour direct PC billing window.
-export function billingVariableAPI(request = fetch): API {
-  const api = repository("bookmark-save", request, true);
+// Read-only Actions variable lookup for a repository's 1-hour direct PC billing window.
+export function billingVariableAPI(repo: Repo, request = fetch): API {
+  const api = repository(repo, request, true);
   return (path, method = "GET", body) => {
     if (method !== "GET" || body || path !== "actions/variables/STITCH_PC_BILLING")
       throw Error("Invalid billing variable read");

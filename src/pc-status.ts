@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { type API, billingVariableAPI, GitHubError, githubRetryAt } from "./github";
 import { collectMs, separateMs } from "./project-batch";
+import { controlProject, deploymentProjects } from "./project-profiles";
 import { hasTable } from "./schema";
 
-export const billingRepo = "bookmark-save";
+export const billingRepo = deploymentProjects.find((repo) => repo !== controlProject) ?? "";
 const activeLoopPCWindowMs = 180_000;
 
 type BillingRoute = {
@@ -67,7 +68,7 @@ export function parseBillingVariable(value: unknown, now = Date.now()): BillingR
 export class BillingRouteCache {
   private cached: BillingRoute | null = null;
   constructor(
-    private client: () => API = () => billingVariableAPI(),
+    private client: () => API = () => billingVariableAPI(billingRepo),
     private retryAt: () => number = githubRetryAt,
   ) {}
   set(route: BillingRoute | null) {

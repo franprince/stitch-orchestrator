@@ -469,7 +469,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       </div>
     </div>
   </div>
-</dialog>`;
+</dialog>`.replace(/^\s+/gm, "");
 
 export function dashboardPage(
   data: DashboardSnapshot,
