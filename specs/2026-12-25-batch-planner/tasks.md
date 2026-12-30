@@ -132,3 +132,7 @@ Verified on e516fdd9 with Bun 1.4.5. Strict Biome, TypeScript, 1,601 Bun tests a
 - [x] Run the complete local checks and verify the operator guide and dashboard help.
 
 Verified locally on the change rebased onto f3805594 with Bun 1.4.5. Biome, TypeScript, 1,605 Bun tests and 112 PC tests passed. The regression failed on e516fdd9 with three reserved projects. The tests use simulated GitHub and reviewer responses. Production rollout is separate.
+
+- [x] Verify one-shot priority after the PC offer deadline, including unchanged and unavailable develop metadata (32).
+
+Verified on 283b1991. Reproduced an expired offer falling behind untouched PRs. The regression passes for three project configurations. Strict Biome, TypeScript, 1,606 Bun tests and 112 PC tests passed before rollout.
