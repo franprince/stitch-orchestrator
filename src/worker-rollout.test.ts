@@ -11,6 +11,7 @@ import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { pcReviewBlocked } from "./repo-turns";
 import { integrationPrefix } from "./review/contract";
+import { rolloutPhase } from "./rollout-guard";
 import { Worker } from "./worker";
 import { serveRollout, WorkerRollout } from "./worker-rollout";
 
@@ -107,6 +108,29 @@ test("draining keeps PC reviews for work in flight and refuses other projects", 
   expect(lock()).toBe("locked");
   db.run("UPDATE dependency_prs SET updated=?", [now]);
   expect(pcReviewBlocked(db, "garden")).toBeTrue();
+});
+
+test("PC admission and the dashboard use the same five-minute cutoff", () => {
+  const { gate, clock, db, stage } = setup();
+  stage();
+  gate.decide(head, "drain");
+  clock.now += 5 * minute;
+  expect(rolloutPhase(db, clock.now)).toBe("draining");
+  expect(gate.draining).toBeTrue();
+  clock.now++;
+  expect(rolloutPhase(db, clock.now)).toBe("offline");
+  expect(gate.draining).toBeFalse();
+});
+
+test("the socket rejects malformed arguments without changing the reservation", () => {
+  const { gate, stage, lock } = setup();
+  stage();
+  expect(() => gate.command(["stage", next, live, "0x1"])).toThrow();
+  expect(() => gate.command(["clear", live, token])).toThrow();
+  expect(() => gate.command(["lock", head, live])).toThrow();
+  expect(lock()).toBe("locked");
+  expect(() => gate.command(["done", head, token, "extra"])).toThrow();
+  expect(gate.locked).toBeTrue();
 });
 
 test("closed admissions reopen after an hour without a reservation", () => {

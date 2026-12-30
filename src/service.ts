@@ -122,13 +122,14 @@ if (cmd === "refresh-release") {
           panel.metrics.refreshingNow ||
           !!panel.loops?.busy ||
           worker.activity.snapshot().running.length > 0 ||
-          worker.controls.stopped("*") ||
-          panel.participants.some((repo) => !!worker.projectCIWait(repo)),
+          worker.controls.stopped("*"),
+        Date.now,
+        () => panel.participants.filter((repo) => worker.projectCIWait(repo)),
       )
     : undefined;
   const locked = () => !!rollout?.locked;
   const draining = () => !!rollout?.draining;
-  worker.draining = draining;
+  worker.draining = releases.draining = draining;
   panel.rollout = rollout;
   panel.role = role;
   panel.configured = configured;
@@ -260,7 +261,8 @@ if (cmd === "refresh-release") {
       if (!draining()) return false;
       if (flow === "dependency") return !dependencies.busy(repo);
       if (flow === "release") return !releases.listActive([repo]).some((x) => x.state !== "queued");
-      if (flow === "batch") return !worker.findActive().some((b) => b.repo === repo);
+      if (flow === "batch")
+        return !worker.projectCIWait(repo) && !worker.findActive().some((b) => b.repo === repo);
       // Keep collecting existing Loop work without starting another project.
       return !rollout.snapshot()?.projects.includes(repo);
     };

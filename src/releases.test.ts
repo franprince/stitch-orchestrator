@@ -73,6 +73,36 @@ test("a blocked release turn still queues the nightly inside its window", async 
   await scheduler.tick([repo], new Date(+date + 2 * 3600000));
   expect(scheduler.list().map((x) => [x.version, x.state])).toEqual([[x.version, "skipped"]]);
 });
+test("a nightly deferred across restart receives its full timeout on admission", async () => {
+  const db = new Queue().db;
+  const scheduler = new Releases(db);
+  const policy = new URLSearchParams({
+    revision: "0",
+    timeoutMinutes: "15",
+    retries: "4",
+    retryMinutes: "1",
+    mode: "scheduled",
+    time: "23:00",
+    days: "1,2,3,4,5,6,0",
+  });
+  expect(scheduler.policies.change(repo, policy)).toBe("saved");
+  scheduler.draining = () => true;
+  await scheduler.tick([repo], date);
+  expect(scheduler.list()[0].state).toBe("queued");
+  let reads = 0;
+  const resumed = new Releases(db, () => async (path, method) => {
+    if (method) throw Error("unexpected write");
+    reads++;
+    return path.startsWith("branches/") ? { commit: { sha: "same" } } : { ahead_by: 0 };
+  });
+  const admission = new Date(+date + 20 * 60000);
+  await resumed.tick([repo], admission);
+  expect(reads).toBeGreaterThan(0);
+  expect(resumed.list()).toMatchObject([
+    { version: x.version, state: "skipped", start: +admission },
+  ]);
+});
+
 test("manual override queues immediately and uses the same CI gate", async () => {
   const writes: any[] = [];
   const now = new Date(+date - 600000);

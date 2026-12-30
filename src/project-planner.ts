@@ -1,10 +1,15 @@
 import type { Database } from "bun:sqlite";
 import { type Board, type LoopTask, occupiesTurn, ownRepo, soleLoopTask } from "./loop-api";
-import { activeProjectBatch, runningBotReview, runningRoutine } from "./project-evidence";
+import {
+  activeDependencySql,
+  activeProjectBatch,
+  runningBotReview,
+  runningRoutine,
+} from "./project-evidence";
 import { verifiedProjects } from "./project-registry";
 import { feedbackField, reviewMessages } from "./review/contract";
 import { fingerprint } from "./review/receipts";
-import { rolloutLocked } from "./rollout-guard";
+import { rolloutPhase } from "./rollout-guard";
 import { activeSql, hasTable } from "./schema";
 
 export type ProjectWork = {
@@ -47,15 +52,7 @@ function claimedGroups(db: Database, now: number) {
   );
 }
 
-// Only active and reserved PR work consumes global capacity. Other work
-// still owns the project and must be checked again at pickup.
-export function projectUsage(db: Database, now = Date.now(), claims?: Set<string>) {
-  const active: ProjectWork[] = [],
-    reserved: string[] = [],
-    background: BackgroundWork[] = [],
-    locked: string[] = [];
-  const usage = { active, reserved, background, locked };
-  if (!hasTable(db, "project_registry")) return usage;
+function projectEvidence(db: Database, now: number, claims?: Set<string>) {
   const tables = new Set(
     db
       .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
@@ -63,14 +60,6 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
       .map((r) => r.name),
   );
   claims ??= tables.has("pc_group_claims") ? claimedGroups(db, now) : new Set<string>();
-  const paused = new Set(
-    tables.has("pauses")
-      ? db
-          .query<{ scope: string }, []>("SELECT scope FROM pauses WHERE ended IS NULL")
-          .all()
-          .map((r) => r.scope)
-      : [],
-  );
   const batches = new Map(
     tables.has("batches")
       ? db
@@ -81,7 +70,38 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
           .map((b) => [b.repo, b])
       : [],
   );
-  const unbound = new Set(claims);
+  const releases = new Map(
+    tables.has("releases")
+      ? db
+          .query<{ repo: string; state: string }, []>(
+            "SELECT repo,json_extract(data,'$.state') state FROM releases WHERE state IN ('creating','checking','merging','monitoring')",
+          )
+          .all()
+          .map((r) => [r.repo, r])
+      : [],
+  );
+  return { tables, batches, claims, releases };
+}
+
+// Only active and reserved PR work consumes global capacity. Other work
+// still owns the project and must be checked again at pickup.
+export function projectUsage(db: Database, now = Date.now(), claims?: Set<string>) {
+  const active: ProjectWork[] = [],
+    reserved: string[] = [],
+    background: BackgroundWork[] = [],
+    locked: string[] = [];
+  const usage = { active, reserved, background, locked };
+  if (!hasTable(db, "project_registry")) return usage;
+  const { tables, batches, releases, claims: held } = projectEvidence(db, now, claims);
+  const paused = new Set(
+    tables.has("pauses")
+      ? db
+          .query<{ scope: string }, []>("SELECT scope FROM pauses WHERE ended IS NULL")
+          .all()
+          .map((r) => r.scope)
+      : [],
+  );
+  const unbound = new Set(held);
   for (const entry of entries(db)) {
     const { repo, tasks, task_pr, observed } = entry;
     unbound.delete(repo);
@@ -140,22 +160,16 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
           .get(repo, group.pr, group.head, group.base, "stitch/integration-" + group.id);
       if (queued && !(entry.ci_pr === group.pr && entry.ci_at && entry.ci_at > now - 180000)) {
         locked.push(repo);
-        if (claims.has(repo) || (entry.lease > now && entry.flow !== "task")) reserved.push(repo);
+        if (held.has(repo) || (entry.lease > now && entry.flow !== "task")) reserved.push(repo);
       } else add("Integración conjunta", group.pr);
       continue;
     }
-    if (claims.has(repo)) {
+    if (held.has(repo)) {
       reserved.push(repo);
       locked.push(repo);
       continue;
     }
-    const release =
-      tables.has("releases") &&
-      db
-        .query<{ state: string }, [string]>(
-          "SELECT json_extract(data,'$.state') state FROM releases WHERE repo=? AND state IN ('creating','checking','merging','monitoring') LIMIT 1",
-        )
-        .get(repo);
+    const release = releases.get(repo);
     if (release) {
       if (release.state === "monitoring")
         background.push({ repo, flow: "release", stage: "Publicación" });
@@ -271,30 +285,16 @@ export function groupOffers(db: Database) {
 // The planner omits paused projects and separates PR turns from background work.
 // An update has to wait for both, including PC jobs claimed on another connection.
 export function busyProjects(db: Database, now: number) {
-  const usage = projectUsage(db, now);
-  const busy = new Set([
-    ...usage.reserved,
-    ...usage.locked,
-    ...usage.active.map((p) => p.repo),
-    ...usage.background.map((p) => p.repo),
-  ]);
+  const { tables, batches, claims, releases } = projectEvidence(db, now);
+  const busy = new Set([...claims, ...batches.keys(), ...releases.keys()]);
   const collect = (table: string, query: string, ...params: number[]) => {
-    if (hasTable(db, table))
+    if (tables.has(table))
       for (const row of db.query<{ repo: string }, number[]>(query).all(...params))
         busy.add(row.repo);
   };
   collect(
-    "batches",
-    `SELECT json_extract(data,'$.repo') repo FROM batches WHERE json_extract(data,'$.state') IN (${activeSql})`,
-  );
-  collect(
-    "releases",
-    "SELECT repo FROM releases WHERE json_extract(data,'$.state') IN ('creating','checking','merging','monitoring')",
-  );
-  collect("pc_group_claims", "SELECT repo FROM pc_group_claims WHERE expires>?", now);
-  collect(
     "dependency_prs",
-    "SELECT repo FROM dependency_prs WHERE status IN ('sync','review','waiting','diagnosing') AND updated>?",
+    `SELECT repo FROM dependency_prs WHERE ${activeDependencySql}`,
     now - 180000,
   );
   collect(
@@ -303,19 +303,26 @@ export function busyProjects(db: Database, now: number) {
     now - 180000,
   );
   collect("loop_orders", "SELECT repo FROM loop_orders WHERE state='UNKNOWN'");
-  collect(
-    "project_registry",
-    "SELECT repo FROM project_registry WHERE lease>? OR (status!='removed' AND (tasks>0 OR (ci_pr IS NOT NULL AND ci_at>?)))",
-    now,
-    now - 180000,
-  );
-  if (hasTable(db, "project_registry")) {
-    for (const { repo } of db
-      .query<{ repo: string }, []>("SELECT repo FROM project_registry")
-      .all())
-      if (runningRoutine(db, repo) || activeProjectBatch(db, repo)) busy.add(repo);
+  if (tables.has("project_registry")) {
+    for (const entry of db
+      .query<Entry & { status: string }, []>("SELECT * FROM project_registry")
+      .all()) {
+      const { repo, lease, tasks, ci_pr, ci_at, status } = entry;
+      if (busy.has(repo)) continue;
+      if (
+        lease > now ||
+        runningRoutine(db, repo) ||
+        activeProjectBatch(db, repo) ||
+        (status !== "removed" &&
+          (tasks > 0 ||
+            (ci_pr && ci_at && ci_at > now - 180000) ||
+            (tables.has("loop_busy") &&
+              db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))))
+      )
+        busy.add(repo);
+    }
   }
-  return [...busy].sort();
+  return busy;
 }
 
 // Called inside the PC's BEGIN IMMEDIATE, just before replacing the offer.
@@ -327,10 +334,12 @@ export function pcCapacity(
   kind = "",
 ) {
   if (!hasTable(db, "project_registry")) return true;
-  if (rolloutLocked(db)) return false;
+  const now = Date.now();
+  const phase = rolloutPhase(db, now);
+  if (phase === "deploying") return false;
   // A drain waits for the work already running. Its reviews still have to
   // reach the PC, or the worker would wait for a review it refuses to hand out.
-  if (rolloutLocked(db, true) && !busyProjects(db, Date.now()).includes(repo)) return false;
+  if (phase === "draining" && !busyProjects(db, now).has(repo)) return false;
   if (
     offered !== undefined &&
     db.query("SELECT 1 FROM project_registry WHERE repo=? AND removed_at>=?").get(repo, offered)

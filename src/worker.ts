@@ -4066,7 +4066,15 @@ export class Worker {
     try {
       for (const repo of new Set(enabled)) {
         if (this.controls.stopped(repo)) continue;
-        const current = active.get(repo);
+        let current = active.get(repo);
+        if (!current && this.draining()) {
+          // PC checks release the global slot, but still own this project's
+          // turn. Poll only the original, unsuperseded batch during a drain.
+          const wait = this.projectCIWait(repo);
+          if (!wait || !this.hasSlot(repo)) continue;
+          current = this.findById(wait.batchId);
+          if (!current?.pr || Date.now() - (current.recoveryChecked ?? 0) < 60000) continue;
+        }
         if (!current) {
           free.push(repo);
           continue;
@@ -4079,7 +4087,8 @@ export class Worker {
             release();
             // A project advances once per cycle. Request a coalesced follow-up
             // even when every project started this cycle busy.
-            if (!this.findActive().some((b) => b.repo === repo)) this.onWake?.();
+            if (active.has(repo) && !this.findActive().some((b) => b.repo === repo))
+              this.onWake?.();
           })
           .catch((error) => {
             errors.push(error);
@@ -4102,6 +4111,12 @@ export class Worker {
 
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
+      if (b.state === "waiting") {
+        // A still-pending CI read can return without changing the batch.
+        // Persist the same polling interval used by prepareRecoveries.
+        b.recoveryChecked = Date.now();
+        this.save(b, "waiting", b.message, b.reason);
+      }
       await this.activity.run(
         b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
         () => this.step(b, false, participants),

@@ -10,6 +10,7 @@ export type Release = {
   version: string;
   state: string;
   start: number;
+  deferredByRollout?: boolean;
   dev?: string;
   main?: string;
   sha?: string;

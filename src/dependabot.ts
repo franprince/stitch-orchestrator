@@ -17,6 +17,7 @@ import {
 import { type API, dependencyAPI, GitHubError } from "./github";
 import { ownRepo } from "./loop-api";
 import type { PCRequest } from "./pc-ci";
+import { activeDependencySql } from "./project-evidence";
 import { ReviewControls } from "./quota";
 import { DEPENDABOT_REASON_CODES, type DependabotReasonCode } from "./reasons";
 import { RepoTurns } from "./repo-turns";
@@ -231,9 +232,7 @@ export class Dependencies {
   }
   busy(repo: string) {
     return !!this.db
-      .query(
-        "SELECT 1 FROM dependency_prs WHERE repo=? AND status IN ('sync','review','waiting','diagnosing') AND updated>?",
-      )
+      .query(`SELECT 1 FROM dependency_prs WHERE repo=? AND ${activeDependencySql}`)
       .get(repo, Date.now() - 3 * minute);
   }
   async tick(busy: (repo: string) => boolean = () => false) {

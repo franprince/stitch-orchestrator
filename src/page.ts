@@ -304,7 +304,8 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Cuentas y despliegue automático</h4>
-            <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker; para importar una app elegí un repositorio completo. Con el despliegue automático activo, los cambios exclusivos del panel se publican al verificar el merge a <code>develop</code> sin interrumpir las revisiones.</p>
+            <p>GitHub y Loops usan la cuenta del worker. Para importar una app elegí el repositorio completo. El temporizador del panel publica cambios exclusivos de la UI tras verificar el merge a <code>develop</code>.</p>
+            <p>Con el controlador opcional, el worker de proyectos se actualiza al quedar libre. En <strong>Worker → Estado</strong>, <strong>Actualizar al finalizar</strong> frena nuevos trabajos y <strong>Posponer 1 h</strong> permite seguir tomándolos.</p>
           </article>
         </div>
         <div class="help-details-group">

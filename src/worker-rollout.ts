@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { chmodSync } from "node:fs";
 import { busyProjects } from "./project-planner";
 import { controlProject } from "./project-profiles";
+import { candidatePhase, controllerOffline, readCandidate } from "./rollout-guard";
 
 const minute = 60_000;
 const wait = 30 * minute;
@@ -10,48 +11,65 @@ const sha = /^[a-f0-9]{40}$/;
 const token = /^[a-f0-9]{32}$/;
 const socket = "/tmp/stitch-worker-rollout.sock";
 
-type Candidate = {
-  live: string;
-  sha: string;
-  count: number;
-  since: number;
-  seen: number;
-  drain: number;
-  postpone: number;
-  token: string | null;
-  result: string | null;
-};
+type Command =
+  | { action: "stage"; revision: string; live: string; count: number }
+  | { action: "clear"; revision: string }
+  | { action: "lock" | "check" | "abort" | "done" | "reverted"; revision: string; token: string };
+
+function parseCommand(args: string[]): Command {
+  const [action, revision] = args;
+  if (!sha.test(revision)) throw Error("Invalid revision");
+  if (action === "stage" && args.length === 4) {
+    const [, , live, raw] = args;
+    const count = Number(raw);
+    if (
+      sha.test(live) &&
+      live !== revision &&
+      /^[1-9]\d*$/.test(raw) &&
+      Number.isSafeInteger(count)
+    )
+      return { action, revision, live, count };
+  }
+  if (action === "clear" && args.length === 2) return { action, revision };
+  if (
+    args.length === 3 &&
+    token.test(args[2]) &&
+    (action === "check" ||
+      action === "lock" ||
+      action === "abort" ||
+      action === "done" ||
+      action === "reverted")
+  )
+    return { action, revision, token: args[2] };
+  throw Error("Invalid worker command");
+}
 
 export class WorkerRollout {
   constructor(
     private db: Database,
     private working: () => boolean,
     private now = Date.now,
+    private waitingForCI: () => string[] = () => [],
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS worker_rollout(
       id INTEGER PRIMARY KEY CHECK(id=1),live TEXT NOT NULL,sha TEXT NOT NULL,count INTEGER NOT NULL,
       since INTEGER NOT NULL,seen INTEGER NOT NULL,drain INTEGER NOT NULL,postpone INTEGER NOT NULL,
       token TEXT,result TEXT)`);
   }
-  private read() {
-    return this.db.query<Candidate, []>("SELECT * FROM worker_rollout WHERE id=1").get();
+  private projects(now: number) {
+    const busy = busyProjects(this.db, now);
+    for (const repo of this.waitingForCI()) busy.add(repo);
+    return [...busy].sort();
   }
   get locked() {
-    return !!this.read()?.token;
-  }
-  private phase(c: Candidate, now: number) {
-    if (c.result) return c.result;
-    if (c.token) return "deploying";
-    if (c.postpone > now) return "postponed";
-    if (now - c.seen > 5 * minute) return "offline";
-    return now >= c.drain ? "draining" : "pending";
+    return !!readCandidate(this.db)?.token;
   }
   get draining() {
-    const c = this.read();
-    return !!c && this.phase(c, this.now()) === "draining";
+    const c = readCandidate(this.db);
+    return !!c && candidatePhase(c, this.now()) === "draining";
   }
   snapshot() {
-    const c = this.read();
+    const c = readCandidate(this.db);
     if (!c || c.result === "done") return;
     const now = this.now();
     const { sha, live, count, since, postpone, drain } = c;
@@ -62,9 +80,9 @@ export class WorkerRollout {
       since,
       postpone,
       drain,
-      phase: this.phase(c, now),
+      phase: candidatePhase(c, now),
       repo: controlProject,
-      projects: busyProjects(this.db, now),
+      projects: this.projects(now),
     };
   }
   decide(revision: string, action: string) {
@@ -81,34 +99,28 @@ export class WorkerRollout {
 
   // Called synchronously by the serving process. No timer or dashboard request
   // can start between the in-memory idle check and the SQLite reservation.
-  command([action, revision, argument, number]: string[]) {
-    if (!sha.test(revision)) throw Error("Invalid revision");
+  command(args: string[]) {
+    const command = parseCommand(args);
+    const { action, revision } = command;
     return this.db
       .transaction(() => {
         const now = this.now();
-        const c = this.read();
+        const c = readCandidate(this.db);
         if (action === "stage") {
-          const count = Number(number);
-          if (
-            !sha.test(argument) ||
-            argument === revision ||
-            !Number.isSafeInteger(count) ||
-            count < 1 ||
-            c?.token
-          )
-            throw Error("Invalid candidate");
-          if (c?.result && c.sha === revision && c.live === argument) return c.result;
-          const keep = c && !c.result && c.live === argument ? c : null;
+          const { live, count } = command;
+          if (c?.token) throw Error("Deployment active");
+          if (c?.result && c.sha === revision && c.live === live) return c.result;
+          const keep = c && !c.result && c.live === live ? c : null;
           let drain = keep?.drain ?? now + wait;
           if (keep && drain <= now) {
             // The queue stayed open while the controller was away, so the
             // closure starts now. A closure that never reaches a reservation
             // reopens the queue instead of holding it behind stuck work.
-            if (now - keep.seen > 5 * minute) drain = now;
+            if (controllerOffline(keep, now)) drain = now;
             else if (now - drain >= hold) drain = now + wait;
           }
           this.db.run("INSERT OR REPLACE INTO worker_rollout VALUES(1,?,?,?,?,?,?,?,NULL,NULL)", [
-            argument,
+            live,
             revision,
             count,
             keep?.since ?? now,
@@ -123,26 +135,26 @@ export class WorkerRollout {
           this.db.run("DELETE FROM worker_rollout WHERE live=? AND result IS NULL", [revision]);
           return "cleared";
         }
-        if (!c || c.sha !== revision || !token.test(argument)) throw Error("Stale candidate");
+        const { token: reservation } = command;
+        if (!c || c.sha !== revision) throw Error("Stale candidate");
         if (action === "check") {
-          if (c.token !== argument) throw Error("Reservation lost");
+          if (c.token !== reservation) throw Error("Reservation lost");
           return "confirmed";
         }
         if (action === "lock") {
-          if (c.token) return c.token === argument ? "locked" : "busy";
+          if (c.token) return c.token === reservation ? "locked" : "busy";
           if (
             c.result ||
             c.postpone > now ||
-            now - c.seen > 5 * minute ||
+            controllerOffline(c, now) ||
             this.working() ||
-            busyProjects(this.db, now).length
+            this.projects(now).length
           )
             return "busy";
-          this.db.run("UPDATE worker_rollout SET token=? WHERE id=1", [argument]);
+          this.db.run("UPDATE worker_rollout SET token=? WHERE id=1", [reservation]);
           return "locked";
         }
-        if (!["abort", "done", "reverted"].includes(action)) throw Error("Invalid result");
-        if (c.token !== argument) {
+        if (c.token !== reservation) {
           if (!c.token && (c.result === action || (action === "abort" && !c.result))) return action;
           throw Error("Wrong deployment");
         }

@@ -375,6 +375,7 @@ export class Releases {
       version,
       state: "queued",
       start: now.getTime(),
+      ...(this.draining() && version.startsWith("nightly-") && { deferredByRollout: true }),
       onlyPR,
       policy: { timeoutMinutes, retries, retryMinutes },
     };
@@ -679,6 +680,16 @@ export class Releases {
   }
   async step(x: Release, now: number, concurrency = this.concurrency, limit?: Limiter) {
     if (this.controls.stopped(x.repo)) return;
+    if (x.state === "queued") {
+      if (this.draining()) return;
+      // Keep the scheduled version through a restart. Start the timeout once,
+      // before the first GitHub read, so retries cannot reset the clock.
+      if (x.deferredByRollout) {
+        delete x.deferredByRollout;
+        x.start = now;
+        this.save(x, "queued");
+      }
+    }
     const policy = x.policy ?? defaultPolicy;
     if (this.controls.elapsed(x.repo, x.start, now) > policy.timeoutMinutes * 60000) {
       delete x.retryAt;
@@ -1052,6 +1063,7 @@ export class Releases {
       options?.shouldStop,
     );
   }
+  draining = () => false;
   async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
     const uniqueRepos = [...new Set(repos)];
     for (const r of uniqueRepos) {
