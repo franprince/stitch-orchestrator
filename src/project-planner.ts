@@ -1,9 +1,16 @@
 import type { Database } from "bun:sqlite";
 import { type Board, type LoopTask, occupiesTurn, ownRepo, soleLoopTask } from "./loop-api";
-import { activeProjectBatch, runningRoutine } from "./project-evidence";
+import {
+  activeDependencySql,
+  activeProjectBatch,
+  dependencyCutoff,
+  runningBotReview,
+  runningRoutine,
+} from "./project-evidence";
 import { verifiedProjects } from "./project-registry";
 import { feedbackField, reviewMessages } from "./review/contract";
 import { fingerprint } from "./review/receipts";
+import { rolloutPhase } from "./rollout-guard";
 import { activeSql, hasTable } from "./schema";
 
 export type ProjectWork = {
@@ -37,29 +44,23 @@ export function taskRoutine(kind: string) {
   return kind === "routine-selection" || kind === "review";
 }
 
-// Only active and reserved PR work consumes global capacity. Other work
-// still owns the project and must be checked again at pickup.
-export function projectUsage(db: Database, now = Date.now()) {
-  const active: ProjectWork[] = [],
-    reserved: string[] = [],
-    background: BackgroundWork[] = [],
-    locked: string[] = [];
-  const usage = { active, reserved, background, locked };
-  if (!hasTable(db, "project_registry")) return usage;
+function claimedGroups(db: Database, now: number) {
+  return new Set(
+    db
+      .query<{ repo: string }, [number]>("SELECT repo FROM pc_group_claims WHERE expires>?")
+      .all(now)
+      .map((row) => row.repo),
+  );
+}
+
+function projectEvidence(db: Database, now: number, claims?: Set<string>) {
   const tables = new Set(
     db
       .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
       .all()
       .map((r) => r.name),
   );
-  const paused = new Set(
-    tables.has("pauses")
-      ? db
-          .query<{ scope: string }, []>("SELECT scope FROM pauses WHERE ended IS NULL")
-          .all()
-          .map((r) => r.scope)
-      : [],
-  );
+  claims ??= tables.has("pc_group_claims") ? claimedGroups(db, now) : new Set<string>();
   const batches = new Map(
     tables.has("batches")
       ? db
@@ -70,8 +71,41 @@ export function projectUsage(db: Database, now = Date.now()) {
           .map((b) => [b.repo, b])
       : [],
   );
+  const releases = new Map(
+    tables.has("releases")
+      ? db
+          .query<{ repo: string; state: string }, []>(
+            "SELECT repo,json_extract(data,'$.state') state FROM releases WHERE state IN ('creating','checking','merging','monitoring')",
+          )
+          .all()
+          .map((r) => [r.repo, r])
+      : [],
+  );
+  return { tables, batches, claims, releases };
+}
+
+// Only active and reserved PR work consumes global capacity. Other work
+// still owns the project and must be checked again at pickup.
+export function projectUsage(db: Database, now = Date.now(), claims?: Set<string>) {
+  const active: ProjectWork[] = [],
+    reserved: string[] = [],
+    background: BackgroundWork[] = [],
+    locked: string[] = [];
+  const usage = { active, reserved, background, locked };
+  if (!hasTable(db, "project_registry")) return usage;
+  const { tables, batches, releases, claims: held } = projectEvidence(db, now, claims);
+  const paused = new Set(
+    tables.has("pauses")
+      ? db
+          .query<{ scope: string }, []>("SELECT scope FROM pauses WHERE ended IS NULL")
+          .all()
+          .map((r) => r.scope)
+      : [],
+  );
+  const unbound = new Set(held);
   for (const entry of entries(db)) {
     const { repo, tasks, task_pr, observed } = entry;
+    unbound.delete(repo);
     if (paused.has("*") || paused.has(repo)) continue;
     const batch = batches.get(repo);
     const add = (stage: string, pr?: number | null) =>
@@ -127,17 +161,16 @@ export function projectUsage(db: Database, now = Date.now()) {
           .get(repo, group.pr, group.head, group.base, "stitch/integration-" + group.id);
       if (queued && !(entry.ci_pr === group.pr && entry.ci_at && entry.ci_at > now - 180000)) {
         locked.push(repo);
-        if (entry.lease > now && entry.flow !== "task") reserved.push(repo);
+        if (held.has(repo) || (entry.lease > now && entry.flow !== "task")) reserved.push(repo);
       } else add("Integración conjunta", group.pr);
       continue;
     }
-    const release =
-      tables.has("releases") &&
-      db
-        .query<{ state: string }, [string]>(
-          "SELECT json_extract(data,'$.state') state FROM releases WHERE repo=? AND state IN ('creating','checking','merging','monitoring') LIMIT 1",
-        )
-        .get(repo);
+    if (held.has(repo)) {
+      reserved.push(repo);
+      locked.push(repo);
+      continue;
+    }
+    const release = releases.get(repo);
     if (release) {
       if (release.state === "monitoring")
         background.push({ repo, flow: "release", stage: "Publicación" });
@@ -146,6 +179,11 @@ export function projectUsage(db: Database, now = Date.now()) {
     }
     if (entry.ci_pr && entry.ci_at && entry.ci_at > now - 180000) {
       add("CI", entry.ci_pr);
+      continue;
+    }
+    const bot = repo === ownRepo ? runningBotReview(db, now) : undefined;
+    if (bot !== undefined) {
+      add(reviewMessages.feedbackTitle, bot);
       continue;
     }
     const review =
@@ -177,6 +215,8 @@ export function projectUsage(db: Database, now = Date.now()) {
     )
       locked.push(repo);
   }
+  // Removing an import revokes new offers but cannot cancel a dispatched VM.
+  reserved.push(...unbound);
   return usage;
 }
 
@@ -203,7 +243,12 @@ function available(
   )
     return false;
   const usage = projectUsage(db);
-  if (flow !== "loop" && usage.locked.includes(repo) && activeProjectBatch(db, repo)) return false;
+  if (
+    flow !== "loop" &&
+    usage.locked.includes(repo) &&
+    (usage.reserved.includes(repo) || activeProjectBatch(db, repo))
+  )
+    return false;
   if (usage.reserved.includes(repo) || usage.active.some((a) => a.repo === repo))
     return !pc && flow !== "task";
   const work = usage.background.find((a) => a.repo === repo);
@@ -225,14 +270,69 @@ function prLimit(db: Database) {
 
 // Recheck free turns on each PC poll. Active groups already own their turn.
 export function groupOffers(db: Database) {
-  const usage = projectUsage(db);
+  const now = Date.now();
+  const claims = hasTable(db, "pc_group_claims") ? claimedGroups(db, now) : new Set<string>();
+  const usage = projectUsage(db, now, claims);
   let free = prLimit(db) - occupiedSlots(usage);
   return (repo: string) => {
+    if (claims.has(repo)) return false;
     if (!usage.locked.includes(repo)) return true;
     if (usage.reserved.includes(repo) || free <= 0) return false;
     free--;
     return true;
   };
+}
+
+// The planner omits paused projects and separates PR turns from background work.
+// An update has to wait for both, including PC jobs claimed on another connection.
+export function busyProjects(db: Database, now: number) {
+  const { tables, batches, claims, releases } = projectEvidence(db, now);
+  const busy = new Set([...claims, ...batches.keys(), ...releases.keys()]);
+  const collect = (table: string, query: string, ...params: number[]) => {
+    if (tables.has(table))
+      for (const row of db.query<{ repo: string }, number[]>(query).all(...params))
+        busy.add(row.repo);
+  };
+  collect(
+    "dependency_prs",
+    `SELECT repo FROM dependency_prs WHERE ${activeDependencySql}`,
+    dependencyCutoff(now),
+  );
+  collect(
+    "loop_pc",
+    "SELECT repo FROM loop_pc WHERE updated>? AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)",
+    now - 180000,
+  );
+  // An accepted task can precede its board entry. Only an explicit removal
+  // or a different binding retires that evidence. Keep uncertain sends.
+  collect(
+    "loop_orders",
+    tables.has("project_registry")
+      ? `SELECT o.repo FROM loop_orders o LEFT JOIN project_registry r USING(repo)
+         WHERE o.state='UNKNOWN' OR (o.state='ACCEPTED' AND
+           (r.repo IS NULL OR (r.status!='removed' AND (r.workspace='' OR r.workspace=o.workspace))))`
+      : "SELECT repo FROM loop_orders WHERE state IN ('ACCEPTED','UNKNOWN')",
+  );
+  if (tables.has("project_registry")) {
+    for (const entry of db
+      .query<Entry & { status: string }, []>("SELECT * FROM project_registry")
+      .all()) {
+      const { repo, lease, tasks, ci_pr, ci_at, status } = entry;
+      if (busy.has(repo)) continue;
+      if (
+        lease > now ||
+        runningRoutine(db, repo) ||
+        activeProjectBatch(db, repo) ||
+        (status !== "removed" &&
+          (tasks > 0 ||
+            (ci_pr && ci_at && ci_at > now - 180000) ||
+            (tables.has("loop_busy") &&
+              db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))))
+      )
+        busy.add(repo);
+    }
+  }
+  return busy;
 }
 
 // Called inside the PC's BEGIN IMMEDIATE, just before replacing the offer.
@@ -244,6 +344,12 @@ export function pcCapacity(
   kind = "",
 ) {
   if (!hasTable(db, "project_registry")) return true;
+  const now = Date.now();
+  const phase = rolloutPhase(db, now);
+  if (phase === "deploying") return false;
+  // A drain waits for the work already running. Its reviews still have to
+  // reach the PC, or the worker would wait for a review it refuses to hand out.
+  if (phase === "draining" && !busyProjects(db, now).has(repo)) return false;
   if (
     offered !== undefined &&
     db.query("SELECT 1 FROM project_registry WHERE repo=? AND removed_at>=?").get(repo, offered)
@@ -252,9 +358,21 @@ export function pcCapacity(
   return available(db, repo, prLimit(db), taskRoutine(kind) ? "task" : "review", { independent });
 }
 
-export function reserveProject(db: Database, repo: string, flow: string, limit: number) {
+export function reserveProject(
+  db: Database,
+  repo: string,
+  flow: string,
+  limit: number,
+  fromScan = false,
+) {
   return db
     .transaction(() => {
+      if (
+        fromScan &&
+        (runningRoutine(db, repo) ||
+          (hasTable(db, "pc_group_claims") && claimedGroups(db, Date.now()).has(repo)))
+      )
+        return;
       if (!available(db, repo, limit, flow)) return;
       const until = Date.now() + 180000;
       db.run("UPDATE project_registry SET lease=?,flow=? WHERE repo=?", [until, flow, repo]);

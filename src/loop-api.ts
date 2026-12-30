@@ -56,7 +56,7 @@ export type LoopTask = {
   updated: number;
   pr?: number;
   ambiguousPR?: boolean;
-  // Extra same-repository links count toward the backlog only. They never authorize a write.
+  // Secondary links count for both backlog and ambiguity, never for write authorization.
   otherPRs?: number[];
   remoteArchived?: boolean;
   progress?: string;
@@ -67,6 +67,7 @@ export const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
 export const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 export type Board = {
   workspace: string;
+  baseBranch?: string;
   readOnly?: boolean;
   etags?: Map<string, string>;
   activeInsights?: WaitingInsight[];
@@ -75,6 +76,14 @@ export type Board = {
   solutions: Solution[];
   tasks: LoopTask[];
 };
+export function linkedPRs(task: LoopTask) {
+  return task.pr ? [task.pr, ...(task.otherPRs ?? [])] : [];
+}
+
+export function linksPR(task: LoopTask, pr: number | undefined) {
+  return pr !== undefined && (task.pr === pr || !!task.otherPRs?.includes(pr));
+}
+
 export function soleLoopTask(board: Board, t: LoopTask) {
   return !!(
     t.pr &&
@@ -87,7 +96,7 @@ export function soleLoopTask(board: Board, t: LoopTask) {
     !board.tasks.some(
       (o) =>
         o.id !== t.id &&
-        (o.pr === t.pr || (!o.remoteArchived && o.insights.some((k) => t.insights.includes(k)))),
+        (linksPR(o, t.pr) || (!o.remoteArchived && o.insights.some((k) => t.insights.includes(k)))),
     )
   );
 }
@@ -462,8 +471,8 @@ export class StitchLoops implements LoopAPI {
   }
 
   private async verify(repo: string, workspace: string, allowReadOnly = false) {
-    if ((await this.workspaceBranch(repo, workspace)) === "develop") return true;
-    if (allowReadOnly) return false;
+    const branch = await this.workspaceBranch(repo, workspace);
+    if (branch === "develop" || allowReadOnly) return branch;
     if (repo === ownRepo) this.ownWorkspace = "";
     throw new WrongProject();
   }
@@ -605,6 +614,7 @@ export class StitchLoops implements LoopAPI {
         if (!covered.has(key)) waiting.push(entry);
       }
     }
+    const baseBranch = verifyRes.value;
     return {
       workspace,
       goals,
@@ -613,7 +623,8 @@ export class StitchLoops implements LoopAPI {
       solutions,
       tasks,
       etags,
-      ...((!verifyRes.value || access?.writable === false) && { readOnly: true }),
+      ...(baseBranch && { baseBranch }),
+      ...((baseBranch !== "develop" || access?.writable === false) && { readOnly: true }),
     };
   }
 

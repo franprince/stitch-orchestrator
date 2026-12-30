@@ -308,7 +308,13 @@ export class BatchStore {
       .all(Date.now() - 5 * 60_000);
     for (const row of rows) {
       if (enabled && !enabled.has(row.repo)) continue;
-      map.set(row.repo + ":" + row.num + ":" + row.sha, JSON.parse(row.data) as EligibilityStatus);
+      const status = JSON.parse(row.data) as EligibilityStatus;
+      // An older worker stopped before reading any paths. Let fresh GitHub
+      // metadata or the next inspection decide, never infer approval here.
+      const reasons: string[] | undefined =
+        status.status === "excluded" ? status.reasons : undefined;
+      if (reasons?.length === 1 && reasons[0] === "too-many-lines") continue;
+      map.set(row.repo + ":" + row.num + ":" + row.sha, status);
     }
     return map;
   }
@@ -485,6 +491,17 @@ export class BatchStore {
 
   findHeld(repos: Repo[]) {
     return this.queryByRepos(repos, `json_extract(data, '$.state') IN (${heldSql})`);
+  }
+
+  heldWithPC() {
+    return parseBatches(
+      this.db
+        .query<BatchRow, []>(
+          `SELECT data FROM batches WHERE json_extract(data, '$.state') IN (${heldSql})
+          AND json_extract(data, '$.pc') IS NOT NULL ORDER BY rowid DESC`,
+        )
+        .all(),
+    );
   }
 
   findRecovering(repo: Repo) {

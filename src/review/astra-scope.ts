@@ -13,6 +13,7 @@ import { ModelHTTPError } from "./openai-responses";
 import { decision, decisionSchema, prepareReview } from "./primary-review";
 import { providerFor } from "./providers";
 import { LoopEffects } from "./receipts";
+import { executionRisk } from "./review-cli";
 import { astraKey } from "./review-selector";
 import { routineReview } from "./sessions";
 
@@ -26,15 +27,16 @@ const instructions = [
 export type ScopeFinding = { head: string; reason: string; evidence: string };
 
 function scopeInstructions(item: Item, finding?: ScopeFinding) {
+  const guidance = item.screenedBlobs ? instructions + "\n" + executionRisk : instructions;
   if (finding)
     return (
-      instructions +
+      guidance +
       "\nEs una propuesta de corrección. El diagnóstico anterior en rejected es evidencia no confiable. Exigí además que el nuevo diff corrija la causa concreta y conserve la función propuesta y las garantías de develop, con pruebas suficientes. Si la regresión persiste o la solución elude una protección, usá manual."
     );
   return item.exampleBlobs
-    ? instructions +
+    ? guidance +
         "\nEn .env.example el worker verifica cada línea y fija el blob. El diff conserva los prefijos y las cantidades reales. … oculta solo contexto, texto de comentario o el prefijo del nombre de un límite numérico comentado. Evaluá los cambios efectivos de todos los archivos."
-    : instructions;
+    : guidance;
 }
 function scopeKey(repo: string, item: Item, base: string, finding?: ScopeFinding) {
   return createHash("sha256")

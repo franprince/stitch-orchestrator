@@ -71,3 +71,29 @@ Follow-up authorized by Fran. Relate the latest review receipt and GitHub check 
 For criterion 23, cover the observed 59-comment discussion and the next page for long-lived PRs. Read bounded comment pages, validate identity and reject incomplete evidence at the writer. Keep the existing review timeout for genuinely unanswered requests.
 
 For criterion 24, isolate the exact FORBIDDEN field path, retry the same page without the rollup and remember that capability per project for 15 minutes. Reuse the ordinary review and required-job paths.
+
+## Individual review and grouped line limits
+
+Fran authorized the single-PR exemption and retained the multi-PR limit. Remove source exclusions in REST, GraphQL and patch routing. Apply the budget to multi-source planning and commit validation, with separate errors for unverifiable totals (25). Share the isolation rule between ordinary work, Loop and retries. Preserve the configured worker delay, report individual processing in the panel and retire size-only recovery in [managed CI](../2026-12-23-managed-ci/spec.md#recover-stalled-tasks) (26).
+
+## Protected paths and change risk
+
+Fran authorized risk-based review of noncritical paths. Separate path integrity and critical exclusions from changes requiring a patch. Share hunk validation with review preparation, check metadata structurally and screen script effects before the normal scope review (27). Let inventory report pending evidence, verify the source and immutable comparison, and check blob identity in both integration paths. Cover incomplete evidence, mixed PRs, concurrent edits and substitutions (28).
+
+## Finishing after develop advances
+
+Fran authorized prioritizing completion in all projects. Observe the repository ref during inventory, independently of each PR's base. Treat a changed tip and a superseded PC offer as one-shot scheduling hints in LoopCycle (29). Use the exact newly created review receipt to defer unrelated repair dispatch during this pass, including after a selected branch changes head. Keep the writer and review authorization paths intact (30). Cover multiple imports, stale offers, denial of optional metadata, alternating bases, blocked work, repair ordering and live checks.
+
+## Loop discovery and project turns
+
+Keep a local project lock while checking linked PRs. Recheck the current snapshot and claim SQLite capacity when sending an effect, committing a new group or requesting individual fallback CI. Preserve existing receipt replay and the PC pickup transaction. Release temporary capacity on every exit. Exercise a competing PC claim, a limit reduction and four simultaneous projects. Update operator and dashboard guidance, then verify the worker and UI together.
+
+The first rollout exposed offers that expired during a PC reconnect with no further base change. Apply the existing PC deadline to the same completion priority (32). Distinguish expiry from a superseded base. Do not key priority on the renewal timestamp. Preserve the current-head filter and exercise invalid, live, manual and repeated offers in the planner.
+
+## PC pickup after a worker rollout
+
+Fran authorized a 15-second retry for an unavailable queue (33). Separate the PC reviewer's retry decision from the last message logged by concurrent reviews. Test failed pickup, recovery and long pauses with simulated responses. Update the operator guide. After merge, replace the standalone reviewer between jobs and verify the service. The worker image excludes the PC tools.
+
+## Completed reviews without a verdict
+
+For criterion 34, distinguish the terminal response inside the existing bot and commit checks. Leave the public state unknown and preserve the evidence digest. Use the passive hold path to release the selection while keeping all merge gates. Test the persisted selection after a tick with completed, running, malformed, incomplete and cached running reviews.

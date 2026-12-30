@@ -1,6 +1,7 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
 const depActiveBtn = $("dependabot-active");
+const depActiveLabel = $("dependabot-active-label");
 const failedMapButton = $("map-failed");
 const listSort = $("list-sort");
 const listPaging = $("list-paging");
@@ -194,7 +195,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
+    "El reintento tiene prioridad hasta que el worker confirme el fallo y compruebe que solo falta la aprobación de Loop o de alcance. Entonces pueden avanzar otros PRs del proyecto.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -814,7 +815,7 @@ function reason(r) {
     return cell;
   }
   if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
-    const wait = waitInfo(r.eligibility);
+    const wait = waitInfo(r.eligibility, r.preliminary);
     const cell = div(
       "eligibility-cell",
       badge(["En espera", "blue"]),
@@ -2163,15 +2164,46 @@ function syncListToolbar(groups, integrated, unassigned) {
   $("pr-filter").hidden = groups;
   const repo = $("repo").value;
   if (depActiveBtn) {
-    const deferred = data.dependabot?.deferredRepos || [];
-    const matching = repo ? deferred.filter((r) => r === repo) : deferred;
-    const showDep = (overview() || groups) && matching.length > 0;
+    const dep = data.dependabot || { active: [], recent: [], deferredRepos: [] };
+    const deferred = (dep.deferredRepos || []).filter((r) => !repo || r === repo);
+    const activeItems = (dep.active || []).filter((r) => !repo || r.repo === repo);
+    const attentionItems = (dep.recent || []).filter(
+      (r) => (r.status === "blocked" || r.status === "unresolved") && (!repo || r.repo === repo),
+    );
+    const hasAttention = attentionItems.length > 0;
+    const showDep = deferred.length > 0 || hasAttention;
     depActiveBtn.hidden = !showDep;
+    depActiveBtn.classList.toggle("attention", hasAttention);
     if (showDep) {
-      depActiveBtn.title =
-        "Dependabot activo en " +
-        matching.join(", ") +
-        ". Abrí Estado del servicio para ver el detalle.";
+      if (hasAttention) {
+        if (depActiveLabel) {
+          depActiveLabel.textContent =
+            "Dependabot · " +
+            attentionItems.length +
+            " " +
+            plural(attentionItems.length, "alerta", "alertas");
+        }
+        const parts = [
+          attentionItems.length +
+            " " +
+            plural(attentionItems.length, "PR requiere", "PRs requieren") +
+            " atención manual",
+        ];
+        if (activeItems.length > 0) {
+          parts.push(activeItems.length + " " + plural(activeItems.length, "activo", "activos"));
+        }
+        if (deferred.length > 0) {
+          parts.push("difiere lotes en " + deferred.join(", "));
+        }
+        depActiveBtn.title =
+          "Dependabot: " + parts.join(" · ") + ". Abrí Estado del servicio para ver el detalle.";
+      } else {
+        if (depActiveLabel) depActiveLabel.textContent = "Dependabot activo";
+        depActiveBtn.title =
+          "Dependabot activo en " +
+          deferred.join(", ") +
+          ". Abrí Estado del servicio para ver el detalle.";
+      }
     }
   }
   modelEl.parentElement.hidden = verdictEl.parentElement.hidden = loose;
@@ -3835,7 +3867,11 @@ function renderPRDetail(detail, options = {}) {
       );
     } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
       content.push(
-        el("p", "", "Sin integración para este commit. " + waitInfo(r.eligibility).detail),
+        el(
+          "p",
+          "",
+          "Sin integración para este commit. " + waitInfo(r.eligibility, r.preliminary).detail,
+        ),
       );
     } else if (!r.processing || r.processing.status === "eligible") {
       content.push(el("p", "", "Sin integración para este commit. " + batchRule()));
@@ -5103,7 +5139,7 @@ const dependabotStates = {
   waiting: ["Esperando CI", "purple"],
   diagnosing: ["Diagnosticando", "purple"],
   repair: ["Reparando", "orange"],
-  unresolved: ["Sin resolver", "muted"],
+  unresolved: ["Sin resolver", "orange"],
   blocked: ["Bloqueado", "pink"],
   closed: ["Cerrado", "muted"],
   merged: ["Integrado", "green"],
@@ -5121,6 +5157,12 @@ function dependabotSection(expand = false) {
   const activeRows = Array.isArray(dep.active) ? dep.active : [];
   const recentRows = Array.isArray(dep.recent) ? dep.recent : [];
   const deferredRepos = Array.isArray(dep.deferredRepos) ? dep.deferredRepos : [];
+  const attentionRows = recentRows.filter(
+    (r) => r.status === "blocked" || r.status === "unresolved",
+  );
+  const otherRecentRows = recentRows.filter(
+    (r) => r.status !== "blocked" && r.status !== "unresolved",
+  );
   const summaryParts = [];
   if (activeRows.length) {
     summaryParts.push(activeRows.length + " " + plural(activeRows.length, "activo", "activos"));
@@ -5130,6 +5172,13 @@ function dependabotSection(expand = false) {
       deferredRepos.length +
         " " +
         plural(deferredRepos.length, "proyecto diferido", "proyectos diferidos"),
+    );
+  }
+  if (attentionRows.length) {
+    summaryParts.push(
+      attentionRows.length +
+        " " +
+        plural(attentionRows.length, "requiere atención", "requieren atención"),
     );
   }
   if (!summaryParts.length) {
@@ -5147,7 +5196,9 @@ function dependabotSection(expand = false) {
     const meta = [branchLabel, row.updated ? "actualizado " + ago(row.updated) : ""]
       .filter(Boolean)
       .join(" · ");
-    return div(
+    const reasonText =
+      row.status === "blocked" || row.status === "unresolved" ? formatDependabotReason(row) : "";
+    const rowEl = div(
       "dependabot-row",
       div(
         "dependabot-row-head flex",
@@ -5155,9 +5206,12 @@ function dependabotSection(expand = false) {
         ...badges,
       ),
       ...(meta ? [el("p", "dependabot-meta muted", meta)] : []),
+      ...(reasonText ? [el("p", "dependabot-reason", reasonText)] : []),
     );
+    if (row.status) rowEl.dataset.status = row.status;
+    return rowEl;
   };
-  const items = [...activeRows, ...recentRows].map(renderRow);
+  const items = [...activeRows, ...attentionRows, ...otherRecentRows].map(renderRow);
   const content = [
     el(
       "p",
@@ -5179,7 +5233,7 @@ function dependabotSection(expand = false) {
   ];
   const group = settingsGroup("Mantenimiento de Dependabot", summaryParts.join(" · "), ...content);
   group.className = "settings-group dependabot-group";
-  if (expand || activeRows.length) group.open = true;
+  if (expand || activeRows.length || attentionRows.length) group.open = true;
   return group;
 }
 const loopRoles = [
@@ -5625,6 +5679,81 @@ function projectControls(initialRepo) {
   };
 }
 
+function rolloutStatus(update) {
+  const { sha, live, count, phase, projects } = update;
+  const label = {
+    pending: "Actualización pendiente",
+    postponed: "Actualización postergada",
+    draining: "Terminando el trabajo activo",
+    deploying: "Actualizando el worker",
+    offline: "Esperando al controlador",
+    reverted: "Se restauró la versión anterior",
+  };
+  const detail = {
+    pending: "Si sigue ocupado, dejará de tomar trabajo a partir de " + date(update.drain) + ".",
+    postponed: "El worker sigue tomando trabajo hasta " + date(update.postpone) + ".",
+    draining:
+      "Se actualizará cuando terminen las operaciones en curso. Para reintentar una release, volvé a solicitarlo cuando se reabra la cola. Si pasa una hora, vuelve a tomar trabajo durante 30 minutos.",
+    deploying: "La cola se reanudará después de verificar la versión.",
+    offline: "Hace más de cinco minutos que la PC no confirma la versión. La cola sigue activa.",
+    reverted: "Falló la actualización. Revisá el registro del controlador.",
+  };
+  const form = workerForm("rollout-controls", "/dashboard/rollout");
+  form.append(
+    Object.assign(el("input"), { type: "hidden", name: "sha", value: sha }),
+    el("h3", "", label[phase]),
+    el(
+      "p",
+      "",
+      count +
+        " " +
+        plural(count, "merge", "merges") +
+        " · " +
+        sha.slice(0, 7) +
+        " · " +
+        date(update.since),
+    ),
+    el("p", "muted", detail[phase]),
+  );
+  if (projects.length && phase !== "reverted")
+    form.append(el("p", "", "Esperando a " + projects.join(", ")));
+  const controls = div("flex rollout-actions");
+  if (phase !== "deploying" && phase !== "reverted") {
+    for (const [action, text] of [
+      ["drain", "Actualizar al finalizar"],
+      ["postpone", "Posponer 1 h"],
+    ]) {
+      if (
+        (action === "drain" && phase === "draining") ||
+        (action === "postpone" && phase === "postponed")
+      )
+        continue;
+      controls.append(
+        Object.assign(el("button", "text-link", text), {
+          name: "action",
+          value: action,
+          type: "submit",
+        }),
+      );
+    }
+  }
+  controls.append(
+    githubLink(
+      update.repo,
+      "/compare/" + live + "..." + sha,
+      "text-link",
+      "Ver cambios",
+      icon("external"),
+    ),
+  );
+  form.append(controls);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (event.submitter) void submitMutation(form, event.submitter, "worker");
+  };
+  return form;
+}
+
 function healthDetail(options = {}) {
   const {
     feedback = null,
@@ -5648,6 +5777,7 @@ function healthDetail(options = {}) {
     retryAt > 0 && workerLabel === "Límite de GitHub" ? span("orange", workerLabel) : workerLabel;
   const statusPanel = [
     fields(["Worker", workerValue], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.rollout ? [rolloutStatus(data.rollout)] : []),
     ...(data.selectors?.length
       ? [
           div(
@@ -5920,7 +6050,13 @@ function showStatus(repos = visibleRepos()) {
                   ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
                   : onboardingAlert
                     ? "Revisar importación"
-                    : "Worker activo";
+                    : data.rollout
+                      ? data.rollout.phase === "reverted"
+                        ? "Actualización revertida"
+                        : "Actualización del worker"
+                      : data.workerRole === "maintainer"
+                        ? "Maintainer activo"
+                        : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
     "limited",
@@ -6052,6 +6188,8 @@ function notice(message, bad = false, action = null) {
 }
 function workerFeedback(result, fallback = "") {
   const messages = {
+    drain: "El worker se actualizará al terminar el trabajo en curso.",
+    postpone: "Actualización postergada una hora.",
     reviewers: "Proveedores de Loops guardados en todos los proyectos compatibles.",
     project: "Configuración del proyecto guardada. Se aplica a los próximos pedidos.",
     save:
@@ -6289,8 +6427,8 @@ async function submitMutation(form, submitter, kind) {
       return;
     }
     const message =
-      workerFeedback(payload?.result)?.message ||
       payload?.error ||
+      workerFeedback(payload?.result)?.message ||
       "No se pudo crear la release. Intentá de nuevo.";
     if (currentModal() && modalMutation) {
       dispatchModalError(result.outcome, message);

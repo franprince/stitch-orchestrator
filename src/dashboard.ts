@@ -36,7 +36,8 @@ import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
-import { displayReservation, processingFor } from "./processing";
+import { displayReservation, processingFor, projectRetry } from "./processing";
+import { runningBotReview } from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
@@ -72,6 +73,8 @@ import {
 } from "./review/review-requests";
 import { oid } from "./review-patch";
 import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "./worker";
+import type { WorkerRole } from "./worker-role";
+import type { WorkerRollout } from "./worker-rollout";
 
 const origin = DASHBOARD_ORIGIN;
 const random = () => randomBytes(32).toString("hex");
@@ -213,7 +216,7 @@ function batchProgress(
   return turns.flatMap<BatchProgress>((turn) => {
     const { repo, eligible } = turn;
     const batches = projects.get(repo) ?? [];
-    const pending = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
+    const pending = projectRetry(batches, worker);
     const reserved = reservations(batches, repo);
     const { owner: project, loopWait } = displayReservation(reserved, worker);
     const owner = pending ?? project;
@@ -363,6 +366,8 @@ export class Dashboard {
   sessions = new Map<string, Session>();
   lastTick = 0;
   configured = true;
+  rollout?: WorkerRollout;
+  role: WorkerRole = "combined";
   wake = () => {};
   deploymentSource?: () => string;
   postMerge = new PostMergeChecks();
@@ -769,6 +774,8 @@ export class Dashboard {
   }
   private loopRevision = 0;
   reviewOwner() {
+    const bot = runningBotReview(this.worker.q.db, Date.now());
+    if (bot !== undefined) return bot;
     const receipts = this.protectedReviews.allReceipts();
     return this.metrics.rowsForRepos([ownRepo]).find((row) => {
       if (row.state !== "OPEN") return false;
@@ -1415,6 +1422,7 @@ export class Dashboard {
     // Deployments and post-merge checks are independent of the SQLite snapshot and its query cache.
     return {
       ...this.stateVersionInfo(),
+      rollout: this.rollout?.snapshot(),
       deployments: directDeployments(this.scopes, this.deploymentSource),
       postMerge: this.postMerge.snapshot(this.scopes),
       dependabot: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos),
@@ -1443,6 +1451,8 @@ export class Dashboard {
             }
           : project,
       ),
+      workerRole: this.role === "combined" ? undefined : this.role,
+      rollout: state.rollout,
       githubOwner: GITHUB_OWNER,
       repoSlugs: REPO_SLUGS,
       releaseRunner: this.scopes.includes(releaseRunner) ? releaseRunner : undefined,
@@ -1634,17 +1644,14 @@ export class Dashboard {
         this.metrics.merges.list(this.scopes, u.searchParams),
       );
     }
-    if (req.method === "GET" && path === "/dashboard/batches") {
+    if (req.method === "GET" && (path === "/dashboard/batches" || path === "/dashboard/prs")) {
       if (!session) return respond("", 401);
-      const version = this.stateVersion();
-      const etag = weakEtag(path, version, u.search);
-      return conditionalJson(etag, () => this.listBatches(u.searchParams));
-    }
-    if (req.method === "GET" && path === "/dashboard/prs") {
-      if (!session) return respond("", 401);
-      const version = this.stateVersion();
-      const etag = weakEtag(path, version, u.search);
-      return conditionalJson(etag, () => this.listPRs(u.searchParams));
+      const etag = weakEtag(path, this.stateVersion(), u.search);
+      return conditionalJson(etag, () =>
+        path === "/dashboard/batches"
+          ? this.listBatches(u.searchParams)
+          : this.listPRs(u.searchParams),
+      );
     }
     if (req.method === "GET" && path === "/dashboard/batch") {
       if (!session) return respond("", 401);
@@ -1670,6 +1677,7 @@ export class Dashboard {
         const etag = weakEtag(
           path,
           state.version,
+          JSON.stringify(state.rollout ?? null),
           JSON.stringify(state.deployments ?? null),
           JSON.stringify(state.postMerge),
           JSON.stringify(state.dependabot),
@@ -1937,6 +1945,17 @@ export class Dashboard {
         return respond(errorPage(...options.fallback.errorPage), status);
       return respond(options.fallback.text, status);
     };
+    if (path === "/dashboard/rollout") {
+      if (!this.rollout) return respond("", 404);
+      const action = form.get("action") ?? "";
+      const saved = this.rollout.decide(form.get("sha") ?? "", action);
+      if (saved) session.csrf = random();
+      return mutationResponse({
+        payload: { result: saved ? action : "stale" },
+        status: saved ? 200 : 409,
+        fallback: { redirect: "/dashboard" },
+      });
+    }
     if (path === "/dashboard/worker") {
       const result = this.changeWorker(form);
       if (result === "invalid")
@@ -2084,6 +2103,15 @@ export class Dashboard {
       });
     const version = "manual-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
     const retry = form.get("retry");
+    if (retry !== null && this.rollout?.draining) {
+      const error =
+        "El worker está terminando el trabajo activo. Volvé a intentarlo cuando se reabra la cola.";
+      return mutationResponse({
+        status: 409,
+        payload: { result: "blocked", error },
+        fallback: { errorPage: ["Reintento bloqueado", "No se inició el reintento", error] },
+      });
+    }
     const ok =
       retry === null ? this.releases.enqueue(repo, version) : this.releases.retry(repo, retry);
     if (ok) this.wake();

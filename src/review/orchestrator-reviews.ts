@@ -68,8 +68,8 @@ type PreflightResult =
 function feedbackWait(feedback: Feedback) {
   if (feedback.requested || feedback.verdict === "block" || feedback.summary?.state === "UNKNOWN")
     return "blocked";
+  if (feedback.summary?.state === "RUNNING") return "waiting";
   if (feedback.verdict === "pending") return "review_pending";
-  if (feedback.summary?.state === "FINDINGS") return "blocked";
 }
 
 // Codex mentions have no batch, integration candidate or recovery path.
@@ -90,6 +90,9 @@ export class OrchestratorReviews {
       num INTEGER, sha TEXT, requested INTEGER NOT NULL, comment_id INTEGER,
       PRIMARY KEY(num,sha)
     );
+    CREATE TABLE IF NOT EXISTS orchestrator_running(
+      num INTEGER PRIMARY KEY, sha TEXT NOT NULL, observed INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS orchestrator_opinions(
       num INTEGER, sha TEXT, base TEXT, digest TEXT, model TEXT, verdict TEXT,
       PRIMARY KEY(num,sha,base)
@@ -100,6 +103,20 @@ export class OrchestratorReviews {
     CREATE TABLE IF NOT EXISTS orchestrator_refreshes(
       num INTEGER, sha TEXT, base TEXT, requested INTEGER, PRIMARY KEY(num,sha)
     )`);
+  }
+
+  private async feedback(api: API, num: number, sha: string) {
+    const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
+    // REST may see the running bot before the next dashboard sync. This is
+    // evidence of activity only, never a dispatch receipt or an approval.
+    if (feedback.summary?.state === "RUNNING")
+      this.db.run("INSERT OR REPLACE INTO orchestrator_running VALUES(?,?,?)", [
+        num,
+        sha,
+        Date.now(),
+      ]);
+    else this.db.run("DELETE FROM orchestrator_running WHERE num=? AND sha=?", [num, sha]);
+    return feedback;
   }
 
   private paused() {
@@ -184,7 +201,7 @@ export class OrchestratorReviews {
   ) {
     if (githubRetryAt()) return "rate_limited";
     try {
-      const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
+      const feedback = await this.feedback(api, num, sha);
       const expected = action === "merge" ? "ok" : undefined;
       if (feedback.requested || (automatic && automatic.digest !== feedback.digest)) return "stale";
       if (feedback.verdict !== expected) {
@@ -302,7 +319,7 @@ export class OrchestratorReviews {
         return "waiting";
       return "refreshing";
     }
-    const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
+    const feedback = await this.feedback(api, num, sha);
     const wait = feedbackWait(feedback);
     if (wait) return wait;
     const [pr, develop] = await Promise.all([api("pulls/" + num), api("branches/develop")]);
@@ -370,7 +387,7 @@ export class OrchestratorReviews {
     if (allowed !== "allow") return allowed === "manual" ? "sensitive" : allowed;
     if (pr.base.sha !== base) return this.refresh(api, row, base, current);
     if (action?.status === "ready") return (await this.send(num, sha, current)).result;
-    const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
+    const feedback = await this.feedback(api, num, sha);
     const wait = feedbackWait(feedback);
     if (wait) return wait;
     const existing = this.opinion(num, sha, base);

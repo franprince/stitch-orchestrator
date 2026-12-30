@@ -181,6 +181,16 @@ describe("ruleset payload generation and diffing", () => {
     });
   });
 
+  test("split and inline protection options validate the same values", () => {
+    expect(parseCliArgs(["--repo=org/project", "--required-approvals=0"])).toEqual(
+      parseCliArgs(["--repo", "org/project", "--required-approvals", "0"]),
+    );
+    for (const arg of ["--repo", "--required-approvals"]) {
+      for (const args of [[arg], [arg + "="], [arg, "-1"], [arg + "=-1"]])
+        expect(() => parseCliArgs(args)).toThrow(arg + " requires");
+    }
+  });
+
   test("supports overriding required_approving_review_count via CLI flag", () => {
     const parsed = parseCliArgs(["--apply", "--required-approvals", "1"]);
     expect(parsed.apply).toBe(true);

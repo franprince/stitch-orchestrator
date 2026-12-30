@@ -1,10 +1,14 @@
 import { batchBranch } from "./pc-ci";
+import { dependencyCutoff } from "./project-evidence";
 import { groupOffers } from "./project-planner";
 import { projectProfile, releaseRunner } from "./project-profiles";
-// Read-only by default. A negative receipt can only end a live inspection.
+import { rolloutLocked } from "./rollout-guard";
+import { owns, storedRole } from "./worker-role";
+// Read-only polling. Only a fresh combined request can claim a PR turn.
 // Never send patches, tokens or routine details to the runner host.
 
 import type { Database } from "bun:sqlite";
+import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { actionsRunUrl, checks, workflows } from "./ci";
@@ -20,6 +24,7 @@ import { directPCProjects, projectPolicies } from "./quota";
 import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
 import { activeProjectBatch } from "./repo-turns";
+import { fingerprint } from "./review/receipts";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
@@ -52,7 +57,8 @@ export function runnerRouting(db: Database, enabled: string[]) {
   const direct = directPCProjects(db);
   const eligible = activeProjects(db, enabled, true).filter((repo) => direct.has(repo));
   const policies = projectPolicies(db);
-  const routes = knownRoutes(db);
+  const role = storedRole(db);
+  const routes = knownRoutes(db)?.filter((r) => owns(role, r));
   return {
     ...(routes && { billingManaged: routes.map(fullName) }),
     billingRouting: eligible.map(fullName),
@@ -97,9 +103,11 @@ export function requests(
   const repos = members?.map((m) => m.repo) ?? [...projects(db, registered)];
   const byName = new Map(repos.map((repo) => [fullName(repo), repo]));
   let offerGroup: ReturnType<typeof groupOffers> | undefined;
-  return candidates(db, enabled, publish, registered).filter((item) => {
+  const offers: (ReturnType<typeof candidates>[number] & { groupOffer?: string })[] = [];
+  if (rolloutLocked(db)) return offers;
+  for (const item of candidates(db, enabled, publish, registered)) {
     const project = byName.get(item.repo);
-    if (members && !project) return false;
+    if (members && !project) continue;
     const group = project ? activeProjectBatch(db, project) : undefined;
     if (
       group &&
@@ -108,15 +116,65 @@ export function requests(
         item.base !== group.base ||
         item.branch !== "stitch/integration-" + group.id)
     )
-      return false;
-    if (seen.has(item.repo)) return false;
+      continue;
+    if (seen.has(item.repo)) continue;
     if (group && project) {
       offerGroup ??= groupOffers(db);
-      if (!offerGroup(project)) return false;
-    }
+      if (!offerGroup(project)) continue;
+      const binding = members?.find((m) => m.repo === project);
+      offers.push({
+        ...item,
+        groupOffer: fingerprint(item, binding?.workspace, binding?.removed_at),
+      });
+    } else offers.push(item);
     seen.add(item.repo);
-    return true;
-  });
+  }
+  return offers;
+}
+
+// The read-only offer is not a reservation. Recompute the complete request,
+// membership, pauses and capacity under the worker's SQLite write lock.
+export function claimGroup(db: Database, id: string, enabled: string[]) {
+  return db
+    .transaction(() => {
+      if (rolloutLocked(db)) return null;
+      const registered = verifiedProjects(db)?.map((m) => m.repo) ?? enabled;
+      const target = requests(db, registered).find((item) => item.groupOffer === id);
+      const repo = target && registered.find((r) => fullName(r) === target.repo);
+      if (!repo) return null;
+      db.run(
+        "CREATE TABLE IF NOT EXISTS pc_group_claims(repo TEXT PRIMARY KEY, token TEXT UNIQUE, expires INTEGER)",
+      );
+      // The agent waits up to 65 minutes for QEMU. Bound abandoned claims
+      // across agent crashes and never let an old release clear a later claim.
+      const token = randomBytes(32).toString("hex");
+      db.run("INSERT OR REPLACE INTO pc_group_claims VALUES(?,?,?)", [
+        repo,
+        token,
+        Date.now() + 70 * 60_000,
+      ]);
+      return token;
+    })
+    .immediate();
+}
+
+export function releaseGroup(db: Database, token: string) {
+  if (!hasTable(db, "pc_group_claims")) return false;
+  return db
+    .transaction(() => {
+      if (rolloutLocked(db)) return false;
+      const released = db
+        .query<{ repo: string }, [string]>(
+          "DELETE FROM pc_group_claims WHERE token=? RETURNING repo",
+        )
+        .get(token);
+      if (!released) return false;
+      // Notify the worker on the same commit that makes this turn available.
+      if (hasTable(db, "project_registry"))
+        db.run("UPDATE project_registry SET completed=completed+1 WHERE repo=?", [released.repo]);
+      return true;
+    })
+    .immediate();
 }
 
 function candidates(db: Database, enabled: string[], publish: string[] = [], registered = enabled) {
@@ -174,7 +232,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
             condition +
             "pc IS NOT NULL AND updated>? ORDER BY updated DESC LIMIT 12",
         )
-        .all(project, Date.now() - 180000);
+        .all(project, dependency ? dependencyCutoff(Date.now()) : Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
         const request = JSON.parse(pc);
         const { run, attempt, checkIds, custom, inactive, direct, thermal } = request;
@@ -236,6 +294,7 @@ function eligibleLatestRelease(
   repo = releaseRunner,
 ): Release | undefined {
   if (
+    rolloutLocked(db) ||
     GITHUB_OWNER !== DEFAULT_GITHUB_OWNER ||
     !enabled.includes(repo) ||
     !publish.includes(repo) ||
@@ -379,6 +438,23 @@ export function productionRequest(
   };
 }
 
+export function snapshot(
+  db: Database,
+  enabled: string[],
+  active: string[] = enabled,
+  releases: string[] = [],
+) {
+  return db.transaction(() => ({
+    ...managedQueue(db, enabled, releases),
+    requests: requests(
+      db,
+      enabled.filter((r) => active.includes(r)),
+      enabled.filter((r) => releases.includes(r)),
+      enabled,
+    ),
+  }))();
+}
+
 export function declineThermal(db: Database, enabled: string[], id: string) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid thermal inspection");
   return db
@@ -401,16 +477,39 @@ export function declineThermal(db: Database, enabled: string[], id: string) {
     .immediate();
 }
 
+function managedQueue(db: Database, enabled: string[], releases: string[]) {
+  // A reserved volume is temporarily unavailable. Do not revoke billing
+  // routes, reset production backoff or advertise work from a partial read.
+  if (rolloutLocked(db)) return { unavailable: true, fallback: [] };
+  const managed = managedProjects(db, enabled);
+  return {
+    ...runnerRouting(db, enabled),
+    loopChecks: pendingChecks(db, managed),
+    projects: managed.map(fullName),
+    production: productionRequest(db, enabled, releases),
+    releaseRecovery: disconnectRequest(db, enabled, releases),
+    fallback: activeProjects(db, enabled).map(fullName),
+  };
+}
+
 if (import.meta.main) {
-  const declining = process.argv[2] === "decline-thermal";
+  const mode = process.argv[2];
+  const declining = mode === "decline-thermal";
+  const pickup = mode === "claim-group" || mode === "release-group";
   const db = openDatabase(
     (process.env.DATA_DIR ?? "./data") + "/queue.sqlite",
-    declining ? { readwrite: true, create: false } : { readonly: true },
+    declining || pickup ? { readwrite: true, create: false } : { readonly: true },
   );
   try {
     const members = verifiedProjects(db);
     const enabled = members?.map((m) => m.repo) ?? (process.env.ENABLED_REPOS ?? "").split(",");
-    if (declining) {
+    if (pickup) {
+      const id = process.argv[3];
+      if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid group request");
+      console.log(
+        JSON.stringify(mode === "claim-group" ? claimGroup(db, id, enabled) : releaseGroup(db, id)),
+      );
+    } else if (declining) {
       if (!declineThermal(db, enabled, process.argv[3])) throw Error("Expired thermal inspection");
     } else {
       const active =
@@ -418,21 +517,16 @@ if (import.meta.main) {
       const releases = (process.env.RELEASE_REPOS ?? "").split(",");
       console.log(
         JSON.stringify(
-          process.argv[2] === "managed"
-            ? {
-                ...runnerRouting(db, enabled),
-                loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-                projects: managedProjects(db, enabled).map(fullName),
-                production: productionRequest(db, enabled, releases),
-                releaseRecovery: disconnectRequest(db, enabled, releases),
-                fallback: activeProjects(db, enabled).map(fullName),
-              }
-            : requests(
-                db,
-                enabled.filter((r) => active.includes(r)),
-                enabled.filter((r) => releases.includes(r)),
-                enabled,
-              ),
+          mode === "snapshot"
+            ? snapshot(db, enabled, active, releases)
+            : mode === "managed"
+              ? db.transaction(() => managedQueue(db, enabled, releases))()
+              : requests(
+                  db,
+                  enabled.filter((r) => active.includes(r)),
+                  enabled.filter((r) => releases.includes(r)),
+                  enabled,
+                ).filter((item) => mode === "offers" || !item.groupOffer),
         ),
       );
     }

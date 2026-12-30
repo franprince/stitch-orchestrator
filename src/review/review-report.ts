@@ -3,6 +3,7 @@ import type { Batch } from "../worker";
 import {
   classifyReview,
   defaults,
+  exceedsGroupSize,
   type ReviewInput,
   sizeReasons,
   thresholds,
@@ -32,7 +33,14 @@ export function classifyPR(item: ReviewInput, selector = defaults) {
 
 function classification(lines: number, files: number, reasons: string[], selector = defaults) {
   const level = reasons.includes("backend") ? "backend" : reasons.length ? "complex" : "standard";
-  return { level, reasons, lines, files, thresholds: thresholds(selector) };
+  return {
+    level,
+    reasons,
+    lines,
+    files,
+    thresholds: thresholds(selector),
+    ...(exceedsGroupSize(files, lines) && { individual: true }),
+  };
 }
 
 // Reapply the current size limits without retaining the GitHub file list.

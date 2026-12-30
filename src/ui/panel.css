@@ -278,8 +278,19 @@ main.wrap:has(.hero.overview) {
   gap: 6px;
   font-size: 12px;
 }
-.board-head a {
+.board-head-actions {
   margin-left: auto;
+  gap: 8px;
+}
+#live-toggle {
+  min-height: 36px;
+  gap: 6px;
+  color: var(--purple);
+  font-weight: 560;
+  white-space: nowrap;
+}
+#live-toggle[aria-expanded="true"] .icon {
+  transform: rotate(180deg);
 }
 .project-head[aria-expanded="true"] > .icon {
   transform: rotate(180deg);
@@ -851,10 +862,19 @@ main.wrap:has(.hero.overview) {
   }
   .board-head .quiet {
     margin-left: -6px;
-    min-width: 24px;
-    min-height: 30px;
-    width: 24px;
-    height: 30px;
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
+  .board-head .text-link,
+  .board-head [data-log] {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  #live-toggle {
+    min-height: 44px;
+    min-width: 44px;
   }
   #global-limits {
     gap: 3px 10px;
@@ -2887,6 +2907,20 @@ dialog .settings-note {
   background: var(--orange);
   flex: none;
 }
+.dependabot-chip.attention {
+  color: var(--pink);
+  border-color: color-mix(in srgb, var(--pink) 34%, var(--border));
+  background: color-mix(in srgb, var(--pink) 12%, var(--inset));
+}
+.dependabot-chip.attention:hover,
+.dependabot-chip.attention:focus-visible {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--pink) 55%, var(--border));
+  background: color-mix(in srgb, var(--pink) 18%, var(--inset));
+}
+.dependabot-chip.attention .dot {
+  background: var(--pink);
+}
 .dependabot-group {
   margin-top: 14px;
 }
@@ -2909,6 +2943,12 @@ dialog .settings-note {
   border-radius: 10px;
   background: var(--inset);
   border: 1px solid var(--border);
+}
+.dependabot-row[data-status="blocked"] {
+  border-color: color-mix(in srgb, var(--pink) 30%, var(--border));
+}
+.dependabot-row[data-status="unresolved"] {
+  border-color: color-mix(in srgb, var(--orange) 30%, var(--border));
 }
 .dependabot-row-head {
   gap: 8px;
@@ -2933,6 +2973,12 @@ dialog .settings-note {
 .dependabot-meta {
   margin: 4px 0 0;
   font-size: 12px;
+}
+.dependabot-reason {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
 }
 .dependabot-empty {
   margin: 4px 0 0;
@@ -5266,4 +5312,14 @@ dialog .selector-consent:has(input:disabled) {
       content: "↑";
     }
   }
+}
+
+.rollout-controls {
+  border-inline-start: 3px solid currentColor;
+  padding-inline-start: 1rem;
+  overflow-wrap: anywhere;
+}
+.rollout-actions {
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
 }

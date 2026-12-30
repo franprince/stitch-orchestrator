@@ -15,6 +15,7 @@ import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { LoopEffects } from "./review/receipts";
 import { Worker } from "./worker";
+import { bindRole, workerRole } from "./worker-role";
 
 const allow = () => true;
 const original = "bookmark-save";
@@ -616,4 +617,44 @@ test("the picker keeps all existing imports on changed workspaces, lost authoriz
   workspaces[1].repositories[0].config.baseBranch = "main";
   expect(await apps.selectRepositories(change, allow)).toBe("stale");
   expect([...apps.projects.keys()]).toEqual([original]);
+});
+
+test("split workers keep exclusive verified imports through discovery, selection and restart", async () => {
+  for (const role of ["projects", "maintainer"] as const) {
+    const { q, boot, workspaces } = catalog();
+    workspaces.push({
+      name: "workspaces/ws-" + ownRepo,
+      repositories: [{ url: fullName(ownRepo), config: { baseBranch: "develop" } }],
+    });
+    const seeds = role === "projects" ? [original] : [];
+    const before = boot([]);
+    const rejected = role === "projects" ? ownRepo : extra;
+    const key = (await before.list()).find((p) => p.repo === rejected)?.key;
+    bindRole(q.db, role, seeds);
+    const apps = boot(seeds);
+    await apps.migrate();
+    expect(apps.repos).toEqual(role === "projects" ? [original] : [ownRepo]);
+    expect((await apps.list()).map((p) => p.repo)).not.toContain(rejected);
+    if (key) expect(await apps.importSelected([key], allow)).toBe("stale");
+    const again = boot([]);
+    await again.migrate();
+    expect([...again.projects.keys()]).toEqual(apps.repos);
+    expect(again.writable(rejected)).toBe(false);
+    expect(() => bindRole(q.db, "combined", [])).toThrow("volume");
+    expect(() => bindRole(q.db, role === "projects" ? "maintainer" : "projects", [])).toThrow(
+      "volume",
+    );
+  }
+});
+
+test("splitting requires explicit removal of old imports and rejects mixed permissions", async () => {
+  const { q, boot } = catalog();
+  const apps = boot();
+  await apps.migrate();
+  expect(() => bindRole(q.db, "projects", [])).toThrow("out-of-role");
+  expect(apps.removeSelected([ownRepo], allow)).toBe("removed");
+  expect(() => bindRole(q.db, "maintainer", [original])).toThrow("out-of-role");
+  bindRole(q.db, "projects", [original]);
+  expect(() => workerRole("project")).toThrow();
+  expect(workerRole()).toBe("combined");
 });

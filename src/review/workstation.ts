@@ -19,6 +19,7 @@ import { openDatabase } from "../queue";
 import { ReviewControls } from "../quota";
 import { pcReviewBlocked } from "../repo-turns";
 import { fromGitHub, oid } from "../review-patch";
+import { rolloutLocked } from "../rollout-guard";
 import { hasTable } from "../schema";
 import type { CodexOffer } from "./codex";
 import { githubFeedback } from "./github-review";
@@ -36,6 +37,7 @@ type Offer = {
   kind: string;
   created: number;
   result: string;
+  review?: CodexOffer;
 };
 const latest = `rowid=(SELECT rowid FROM loop_effects
   WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
@@ -70,7 +72,8 @@ export async function claimCodex(
   >();
   for (const [index, row] of rows.entries()) {
     if (row.kind !== "routine-review") continue;
-    const { pr, createdAt } = JSON.parse(row.result) as CodexOffer;
+    row.review = JSON.parse(row.result) as CodexOffer;
+    const { pr, createdAt } = row.review;
     const list = reviews.get(row.repo) ?? [];
     list.push({ index, row, num: pr, createdAt });
     reviews.set(row.repo, list);
@@ -117,7 +120,7 @@ export async function claimCodex(
     const { repo, id } = row;
     if (full && !taskRoutine(row.kind)) continue;
     if (!readySnapshot(repo, row.kind)) continue;
-    const candidate = JSON.parse(row.result);
+    const candidate = row.review ?? JSON.parse(row.result);
     const identity =
       row.kind === "routine-review" &&
       candidate.purpose === "review" &&
@@ -168,7 +171,7 @@ export async function claimCodex(
         })
         .immediate();
     if (taskRoutine(row.kind)) {
-      const { purpose, input, count } = JSON.parse(row.result);
+      const { purpose, input, count } = candidate;
       const selection = row.kind === "routine-selection";
       if (
         !input ||
@@ -188,7 +191,7 @@ export async function claimCodex(
         return { id, claim, purpose, change: input };
       continue;
     }
-    const task: CodexOffer = JSON.parse(row.result);
+    const task: CodexOffer = candidate;
     const { pr, sha, base, patch, purpose, context } = task;
     if (
       row.subject !== repo + "/" + pr ||
@@ -305,6 +308,7 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
         }
       }
       if (task[field]) return JSON.stringify(task[field]) === JSON.stringify(vote);
+      if (rolloutLocked(db)) return false;
       const result = JSON.stringify({ ...task, ...(vote ? { [field]: vote } : { failed: true }) });
       if (hasTable(db, "project_registry"))
         db.run(

@@ -5,6 +5,7 @@ import {
   autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
+  canYieldRetry,
   failedOriginal,
   groupableRecovery,
   integrationReady,
@@ -291,6 +292,7 @@ type OpenPRs = {
 };
 
 const branch = (b: Batch) => integrationPrefix + b.id;
+const loopApprovalWait = "Falta la aprobación de Loop para el commit y la base actuales.";
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
 // Earlier versions stopped an approved selection before the first write
 // merely because one path looked like backend code. Only that checkpoint
@@ -389,7 +391,7 @@ export class Worker {
       {
         status: "eligible",
         ...(independent && { waitingForLoop: true }),
-        reason: "Falta la aprobación de Loop para el commit y la base actuales.",
+        reason: loopApprovalWait,
       },
       source,
     );
@@ -426,16 +428,21 @@ export class Worker {
     return { ...budget, activeRepos };
   }
 
-  private deferredRetryAt(b: Batch, now: number): number | undefined {
-    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+  private deferredDispatch(b: Batch, now?: number) {
     const dispatchUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
     if (
-      dispatchUntil > now &&
+      dispatchUntil > (now ?? Date.now()) &&
       (b.dispatchRejected ||
         b.dispatchRetryAt !== undefined ||
         (!b.session && b.primaryReviews?.length === b.items.length))
     )
       return dispatchUntil;
+  }
+
+  private deferredRetryAt(b: Batch, now: number): number | undefined {
+    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+    const dispatchUntil = this.deferredDispatch(b, now);
+    if (dispatchUntil !== undefined) return dispatchUntil;
     if (b.cloud && b.cloud.phase === "review" && !b.reviewFix && b.cloud.jobs.length) {
       const reviewed = b.primaryReviews ?? [];
       const unfinished = b.cloud.jobs.filter(
@@ -483,6 +490,7 @@ export class Worker {
   }
 
   private canLaunch(repo: Repo, participants: Repo[], maxItems?: number) {
+    if (this.draining()) return false;
     const latest = this.budget(participants);
     return (
       this.hasSlot(repo, latest) &&
@@ -532,7 +540,7 @@ export class Worker {
   ) {
     const result = this.scope(api, repo, item, base);
     if (result === "allow") {
-      if (item.exampleBlobs)
+      if (item.exampleBlobs || item.screenedBlobs)
         this.recordEligibility(repo, item.pr, item.head_sha, {
           status: "eligible",
           source: "worker",
@@ -2374,6 +2382,7 @@ export class Worker {
       !this.repairEnabled(repo, item)
     )
       return;
+    if (this.draining()) return;
     const repairSession = this.reviews.session(repo);
     if (this.routineCoolingDown(repo, repairSession.id)) return;
     const b: Batch = {
@@ -2538,7 +2547,7 @@ export class Worker {
     this.verifiedScopeRepairs.delete(input);
     const { [assessmentTarget]: targetId, resumeRepair, automaticReview, expired, ...plan } = input;
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
-    if (this.controls.stopped(plan.repo)) return;
+    if (this.draining() || this.controls.stopped(plan.repo)) return;
     if (
       !plan.manual &&
       plan.items.some(
@@ -3337,14 +3346,7 @@ export class Worker {
           "hold",
           "Publicación interrumpida. Verificá el lote antes de reintentar.",
         );
-      const deferredUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
-      if (
-        deferredUntil > Date.now() &&
-        (b.dispatchRejected ||
-          b.dispatchRetryAt !== undefined ||
-          (!b.session && b.primaryReviews?.length === b.items.length))
-      )
-        return;
+      if (this.deferredDispatch(b) !== undefined) return;
       if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b[assessmentField] && !b[assessmentField].proposal)
         return this.pauseResolution(b, reviewMessages.unconfirmedAssessment);
@@ -3602,7 +3604,11 @@ export class Worker {
       }
       // Admission and scope can expire while waiting for CI. Leave the
       // original retryable until launch reserves its replacement atomically.
-      if (b.state !== "retryQueued")
+      // The gate already returns pause/pc for a live or unconfirmed
+      // fallback. A confirmed failure supersedes the old refusal receipt.
+      const staleReceipt = b.direct && b.pc;
+      if (staleReceipt) delete b.pc;
+      if (b.state !== "retryQueued" || staleReceipt)
         this.save(b, "retryQueued", reviewMessages.waitingForRepair, {
           code: "ci_retry_queued",
           ...(ciDetail ? { params: { detail: ciDetail } } : {}),
@@ -4045,6 +4051,14 @@ export class Worker {
     });
     return ticket;
   }
+  draining = () => false;
+  private recoveryDue(b: Batch) {
+    return Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000;
+  }
+  private recordRecoveryCheck(b: Batch) {
+    b.recoveryChecked = Date.now();
+    this.save(b, "waiting", b.message, b.reason);
+  }
   tick(enabled: Repo[], participants = enabled) {
     this.running ??= this.run(enabled, participants).finally(() => {
       this.running = undefined;
@@ -4061,7 +4075,15 @@ export class Worker {
     try {
       for (const repo of new Set(enabled)) {
         if (this.controls.stopped(repo)) continue;
-        const current = active.get(repo);
+        let current = active.get(repo);
+        if (!current && this.draining()) {
+          // PC checks release the global slot, but still own this project's
+          // turn. Poll only the original, unsuperseded batch during a drain.
+          const wait = this.projectCIWait(repo);
+          if (!wait || !this.hasSlot(repo)) continue;
+          current = this.findById(wait.batchId);
+          if (!current?.pr || !this.recoveryDue(current)) continue;
+        }
         if (!current) {
           free.push(repo);
           continue;
@@ -4074,7 +4096,8 @@ export class Worker {
             release();
             // A project advances once per cycle. Request a coalesced follow-up
             // even when every project started this cycle busy.
-            if (!this.findActive().some((b) => b.repo === repo)) this.onWake?.();
+            if (active.has(repo) && !this.findActive().some((b) => b.repo === repo))
+              this.onWake?.();
           })
           .catch((error) => {
             errors.push(error);
@@ -4084,7 +4107,7 @@ export class Worker {
           });
         checks.add(check);
       }
-      if (free.length) {
+      if (free.length && !this.draining()) {
         await this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
           this.schedule(free, participants, checks),
         );
@@ -4097,6 +4120,7 @@ export class Worker {
 
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
+      if (b.state === "waiting") this.recordRecoveryCheck(b);
       await this.activity.run(
         b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
         () => this.step(b, false, participants),
@@ -4241,7 +4265,7 @@ export class Worker {
     await this.resumeReviewed(enabled);
     await this.reconcileHolds(enabled);
     const waitingCandidates = this.findWaiting(enabled).filter(
-      (b) => recheckExisting(b) && Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000,
+      (b) => recheckExisting(b) && this.recoveryDue(b),
     );
     let waiting: Batch[] = [];
     if (waitingCandidates.length) {
@@ -4256,8 +4280,7 @@ export class Worker {
     for (const b of waiting) {
       if (checked.has(b.repo) || !this.hasSlot(b.repo) || this.controls.stopped(b.repo)) continue;
       checked.add(b.repo);
-      b.recoveryChecked = Date.now();
-      this.save(b, "waiting", b.message, b.reason);
+      this.recordRecoveryCheck(b);
       try {
         if (!b.pr) {
           const api = this.client(b.repo);
@@ -4320,7 +4343,7 @@ export class Worker {
     const planning = new Map<Repo, Promise<void>>();
     const errors: unknown[] = [];
     try {
-      while (queue.size) {
+      while (queue.size && !this.draining()) {
         const budget = this.budget(participants);
         // Once launch persists its reservation it already counts in both limits,
         // even if the remote acknowledgement is still in flight.
@@ -4389,6 +4412,12 @@ export class Worker {
     }
   }
 
+  // A catalog outage can revoke write access without ending an admitted check.
+  waitingForPC() {
+    const held = this.store.heldWithPC();
+    return [...new Set(held.map((b) => b.repo))].filter((repo) => this.projectCIWait(repo, held));
+  }
+
   // A PC check frees the global slot but protects this project's develop
   // tip for up to two hours. The dashboard uses the same pause-aware clock.
   projectCIWait(r: Repo, history = this.findHeld([r]), hasNewerBatch?: NewerBatchLookup) {
@@ -4426,16 +4455,16 @@ export class Worker {
       if (pending.state !== "retryQueued" || !pending.pr)
         return this.dispatchRecovery(pending, participants);
       const result = await this.step(pending, true, participants);
-      if (
-        result !== "awaitingAdmission" ||
-        !pending.direct ||
-        pending.items.length !== 1 ||
-        pending.pr !== pending.items[0].pr ||
-        pending.direct.ci?.pending ||
-        pending.pc ||
-        this.evaluating(r)
-      )
-        return;
+      if (result !== "awaitingAdmission" || !canYieldRetry(pending) || this.evaluating(r)) return;
+      // Publish the actual decision for this pass only. Scope already supplied
+      // its own reason. Otherwise the confirmed failure is waiting for Loop.
+      const source = { repo: r, num: pending.pr, sha: pending.head! };
+      const note = this.planningNote(source) ?? {
+        status: "eligible",
+        waitingForLoop: true,
+        reason: loopApprovalWait,
+      };
+      this.note(r, { ...note, yieldedRetry: pending.id }, source);
     }
     if (expired && !this.requests.pending(r).some((x) => expired.items.some((i) => i.pr === x.num)))
       return this.dispatchRecovery(expired, participants);
