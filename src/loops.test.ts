@@ -4653,8 +4653,10 @@ test("settings revision drift during run() review pass aborts further review act
     return [];
   };
 
-  const reviewRequest = (async () =>
-    Response.json({
+  let reviewCalls = 0;
+  const reviewRequest = (async () => {
+    reviewCalls++;
+    return Response.json({
       status: "completed",
       model: "gpt-6.3-astra",
       output: [
@@ -4674,7 +4676,8 @@ test("settings revision drift during run() review pass aborts further review act
           ],
         },
       ],
-    })) as unknown as typeof fetch;
+    });
+  }) as unknown as typeof fetch;
 
   const env = { OPENAI_API_KEY: "test" };
   loops = new Loops(
@@ -4689,12 +4692,18 @@ test("settings revision drift during run() review pass aborts further review act
       repos: [repo],
       env,
       request: reviewRequest,
-      cycle: { env, batches: [], client, google, request: reviewRequest },
+      cycle: { env, writer: undefined, client, google, request: reviewRequest },
     },
   );
 
+  const initialRevision = loops.settings().revision;
   await loops.tick();
+  expect(reviewCalls).toBe(0);
+  expect(loops.settings().revision).toBe(initialRevision + 1);
   expect(events).toEqual(["readTask"]);
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_effects WHERE kind='repair'").all(),
+  ).toEqual([]);
 });
 
 test("syncAt staleness during automate() aborts preflight before starting work", async () => {
