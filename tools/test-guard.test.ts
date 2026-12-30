@@ -1,17 +1,29 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import ts from "typescript";
+import { bunFetches } from "./bun-fetch";
 
 const root = join(import.meta.dir, "..");
-const scan = (pattern: string) =>
-  ["src", "tools"].flatMap((dir) =>
-    [...new Bun.Glob(dir + pattern).scanSync({ cwd: root })].map((path) =>
-      path.replaceAll("\\", "/"),
-    ),
-  );
-const testDirs = [".", ...new Set(scan("/**/*.test.ts").map((path) => dirname(path)))].sort();
+const scan = (pattern: string, cwd = root) =>
+  [...new Bun.Glob(pattern).scanSync({ cwd })]
+    .map((path) => path.replaceAll("\\", "/"))
+    .filter((path) => !path.split("/").includes("node_modules"));
+const extensions = "{js,jsx,ts,tsx,cjs,mjs,cts,mts}";
+// The names that `bun test` picks up.
+const findTestDirs = (cwd?: string) => [
+  ...new Set(scan(`**/*{.,_}{test,spec}.${extensions}`, cwd).map((path) => dirname(path))),
+];
+const testDirs = [...new Set([".", ...findTestDirs()])].sort();
 
 // Fixtures run in a copy of the guard and its configuration, away from the
 // repository's .env. The .env here holds dummies only.
@@ -24,10 +36,17 @@ const dummies = [
 let sandbox: string;
 beforeAll(() => {
   sandbox = mkdtempSync(join(tmpdir(), "test-guard-"));
-  for (const path of ["tools/test-guard.ts", ...testDirs.map((dir) => join(dir, "bunfig.toml"))]) {
+  for (const path of [
+    "tools/test-guard.ts",
+    "tools/bun-fetch.ts",
+    ...testDirs.map((dir) => join(dir, "bunfig.toml")),
+  ]) {
+    // The next test reports a missing configuration by name.
+    if (!existsSync(join(root, path))) continue;
     mkdirSync(dirname(join(sandbox, path)), { recursive: true });
     cpSync(join(root, path), join(sandbox, path));
   }
+  symlinkSync(join(root, "node_modules"), join(sandbox, "node_modules"), "junction");
   for (const dir of testDirs)
     writeFileSync(join(sandbox, dir, ".env"), dummies.map((name) => name + "=dummy\n").join(""));
 });
@@ -55,6 +74,24 @@ function run(body: string, dir = ".", env: Record<string, string> = {}) {
 
 // The .invalid domain never resolves, so a broken guard still reaches nobody.
 const outside = "https://outside.invalid/private-path";
+
+test("every directory with tests has a bunfig.toml", () => {
+  expect(testDirs.filter((dir) => !existsSync(join(root, dir, "bunfig.toml")))).toEqual([]);
+});
+
+test("directory discovery covers every test name and location that Bun runs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "test-dirs-"));
+  try {
+    const paths = ["src/a.spec.ts", "docs/deep/b_test.js", "e2e/c_spec.tsx", "d.test.mts"];
+    for (const path of [...paths, "node_modules/x/e.test.ts", "lib/plain.ts"]) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), "");
+    }
+    expect(findTestDirs(dir).sort()).toEqual([".", "docs/deep", "e2e", "src"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test.each(testDirs)(
   "bun test started in %s blocks outside fetches and drops .env credentials",
@@ -91,6 +128,39 @@ test("an outside fetch started after the test still fails the run", () => {
   expect(output).toContain("Blocked: https://outside.invalid");
 });
 
+test("Bun.fetch is rejected before the file that uses it runs", () => {
+  // The aborted signal keeps a broken guard from sending anything.
+  const call = `Bun.fetch("${outside}", { signal: AbortSignal.abort() }).catch(() => {});`;
+  const direct = run(`console.log("test ran"); await ${call}`);
+  expect(direct.code).not.toBe(0);
+  expect(direct.output).toContain("fixture.test.ts:2 uses Bun's own fetch");
+  expect(direct.output).not.toContain("test ran");
+
+  const helper = join(sandbox, "helper.ts");
+  writeFileSync(helper, `console.log("helper ran");\n${call}\nexport {};\n`);
+  try {
+    const swallowed = run(`await import("./helper").catch(() => {});`);
+    expect(swallowed.code).not.toBe(0);
+    expect(swallowed.output).toContain("helper.ts:2");
+    expect(swallowed.output).not.toContain("helper ran");
+  } finally {
+    rmSync(helper);
+  }
+});
+
+test("Bun.fetch in a JavaScript file stops the run", () => {
+  const helper = join(sandbox, "helper.js");
+  writeFileSync(helper, `Bun.fetch("${outside}", { signal: AbortSignal.abort() });\n`);
+  try {
+    const { code, output } = run(`console.log("test ran");`);
+    expect(code).not.toBe(0);
+    expect(output).toContain("helper.js:1 uses Bun's own fetch");
+    expect(output).not.toContain("test ran");
+  } finally {
+    rmSync(helper);
+  }
+});
+
 test("local requests still work", () => {
   const { code, output } = run(`
     const server = Bun.serve({ port: 0, fetch: () => new Response("ok") });
@@ -102,69 +172,6 @@ test("local requests still work", () => {
   expect(output).toContain("1 pass");
   expect(code).toBe(0);
 });
-
-// Bun.fetch is read-only, so the guard cannot wrap it. Report every way to get
-// it, from the Bun global or the "bun" module, so code uses the global fetch.
-function bunFetches(path: string, text: string) {
-  if (!text.includes("fetch") || !/\bBun\b|["'`]bun["'`]/.test(text)) return [];
-  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
-  const aliases = new Set(["Bun"]);
-  const found: string[] = [];
-  const isText = (node: ts.Node | undefined, value: string) =>
-    !!node && (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === value;
-  const unwrap = (node: ts.Expression): ts.Expression =>
-    ts.isParenthesizedExpression(node) ||
-    ts.isAsExpression(node) ||
-    ts.isNonNullExpression(node) ||
-    ts.isSatisfiesExpression(node) ||
-    ts.isAwaitExpression(node)
-      ? unwrap(node.expression)
-      : node;
-  const isBun = (raw: ts.Expression): boolean => {
-    const node = unwrap(raw);
-    if (ts.isIdentifier(node)) return aliases.has(node.text);
-    if (ts.isPropertyAccessExpression(node)) return node.name.text === "Bun";
-    if (ts.isElementAccessExpression(node)) return isText(node.argumentExpression, "Bun");
-    return (
-      ts.isCallExpression(node) &&
-      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        isText(node.expression, "require")) &&
-      isText(node.arguments[0], "bun")
-    );
-  };
-  const report = (node: ts.Node) =>
-    found.push(path + ":" + (source.getLineAndCharacterOfPosition(node.getStart()).line + 1));
-  const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node) && isText(node.moduleSpecifier, "bun")) {
-      const clause = node.importClause;
-      if (clause?.name) aliases.add(clause.name.text);
-      const bindings = clause?.namedBindings;
-      if (bindings && ts.isNamespaceImport(bindings)) aliases.add(bindings.name.text);
-      if (bindings && ts.isNamedImports(bindings))
-        for (const item of bindings.elements)
-          if (isText(item.propertyName ?? item.name, "fetch")) report(item);
-    } else if (ts.isExportDeclaration(node) && isText(node.moduleSpecifier, "bun")) {
-      const clause = node.exportClause;
-      if (!clause || !ts.isNamedExports(clause)) report(node);
-      else
-        for (const item of clause.elements)
-          if (isText(item.propertyName ?? item.name, "fetch")) report(item);
-    } else if (ts.isVariableDeclaration(node) && node.initializer && isBun(node.initializer)) {
-      if (ts.isIdentifier(node.name)) aliases.add(node.name.text);
-      else
-        for (const item of node.name.elements)
-          if (ts.isBindingElement(item) && isText(item.propertyName ?? item.name, "fetch"))
-            report(item);
-    } else if (ts.isPropertyAccessExpression(node)) {
-      if (node.name.text === "fetch" && isBun(node.expression)) report(node);
-    } else if (ts.isElementAccessExpression(node)) {
-      if (isText(node.argumentExpression, "fetch") && isBun(node.expression)) report(node);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  return found;
-}
 
 test.each([
   "Bun.fetch(url);",
@@ -189,7 +196,7 @@ test("the static check allows the global fetch and Bun.serve handlers", () => {
 });
 
 test("repository code uses only the global fetch", () => {
-  const files = ["preview.ts", ...scan("/**/*.ts")];
+  const files = scan(`**/*.${extensions}`);
   expect(files.length).toBeGreaterThan(100);
   expect(files.flatMap((path) => bunFetches(path, readFileSync(join(root, path), "utf8")))).toEqual(
     [],
