@@ -12,6 +12,6 @@
 10. Use the lock time and the project schedule to queue a missed nightly in the same transaction that releases the worker. Test restart, duplicate acknowledgements and disabled schedules.
 11. Verify the image on every refresh, validate the replica and token after selection and persist the verified rollback before unlocking. Simulate cache eviction, replica replacement and interrupted acknowledgements. Update operator guidance and run CI parity checks.
 12. Integrate the consolidated queue read from #228. Apply the reservation in both snapshot and managed modes and verify independent fallback and routing for split workers.
-13. Exercise Loop submission, delayed Codex replies and worker reservations with SQLite and a missing catalog. Share dependency activity rules.
+13. Exercise Loop submission, delayed Codex replies, expired group claims and worker reservations with SQLite and a missing catalog. Share dependency activity rules.
 14. Exercise worker and UI timers together with persisted attempts, simulated remote probes and a manual image replacement. Reconcile stale SQLite state.
 15. Test cancellation evidence and reruns during download, verify setup and recovery docs, run both suites and smoke tests, and review the published PR.

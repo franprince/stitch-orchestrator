@@ -22,6 +22,11 @@ VISUAL = {"src/page.ts"} | {"src/ui/" + name for name in (
 EXTRA = {"README.md", "src/dashboard.test.ts", "src/dashboard-ui.test.ts"}
 BUILD = {"Dockerfile.ui", ".dockerignore", "deploy/dokploy-ui.yml", RELEASE,
          "src/dashboard-http.ts", "src/dashboard-ui.ts", "src/page.ts"}
+UI_DIRECTORIES = {"src/ui", "src/review/ui"}
+
+
+def ui_input(path):
+    return path in BUILD or any(path.startswith(folder + "/") for folder in UI_DIRECTORIES)
 
 
 def require(ok, message):
@@ -81,7 +86,7 @@ class History:
 
     def latest_ui(self, tip):
         # A later backend-only merge must neither suppress nor replace a pending UI release.
-        paths = sorted(BUILD | {"src/ui","src/review/ui"})
+        paths = sorted(BUILD | UI_DIRECTORIES)
         sha = self.git("log", "--first-parent", "-1", "--format=%H", tip, "--", *paths).strip()
         require(SHA.fullmatch(sha), "Missing UI history")
         require(not self.git("diff", "--name-only", sha, tip, "--", *paths), "UI inputs changed")
@@ -91,7 +96,7 @@ class History:
         parents = self.git("show", "-s", "--format=%P", sha).split()
         paths = set(self.git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha)
                     .rstrip("\0").split("\0"))
-        if pending and not (paths & BUILD or any(p.startswith(("src/ui/","src/review/ui/")) for p in paths)):
+        if pending and not any(map(ui_input, paths)):
             return True
 
         def globals_only():

@@ -7,7 +7,7 @@ import { Dependencies } from "./dependabot";
 import { registeredProject } from "./fixtures/project";
 import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { GitHubLogin } from "./oauth";
-import { productionRequest, snapshot } from "./pc-queue";
+import { productionRequest, releaseGroup, snapshot } from "./pc-queue";
 import { reserveProject } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
@@ -136,6 +136,19 @@ test("a delayed Codex reply cannot write during a reservation and can retry afte
   expect(lock()).toBe("locked");
   expect(completeCodex(db, answer)).toBeTrue();
   expect(db.query("SELECT completed FROM project_registry").get()).toEqual({ completed: 1 });
+});
+
+test("an expired group claim cannot wake a reserved worker", () => {
+  const { db, gate, stage, lock } = setup();
+  registeredProject(db, "garden");
+  db.run("CREATE TABLE pc_group_claims(repo TEXT PRIMARY KEY,token TEXT UNIQUE,expires INTEGER)");
+  db.run("INSERT INTO pc_group_claims VALUES('garden','expired',0)");
+  stage();
+  expect(lock()).toBe("locked");
+  expect(releaseGroup(db, "expired")).toBeFalse();
+  expect(db.query("SELECT completed FROM project_registry").get()).toEqual({ completed: 0 });
+  gate.command(["abort", head, token]);
+  expect(releaseGroup(db, "expired")).toBeTrue();
 });
 
 test("a reservation suspends managed production and rejects late Loop receipts until release", () => {

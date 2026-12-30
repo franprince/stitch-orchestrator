@@ -1,4 +1,5 @@
 import { batchBranch } from "./pc-ci";
+import { dependencyCutoff } from "./project-evidence";
 import { groupOffers } from "./project-planner";
 import { projectProfile, releaseRunner } from "./project-profiles";
 import { rolloutLocked } from "./rollout-guard";
@@ -161,6 +162,7 @@ export function releaseGroup(db: Database, token: string) {
   if (!hasTable(db, "pc_group_claims")) return false;
   return db
     .transaction(() => {
+      if (rolloutLocked(db)) return false;
       const released = db
         .query<{ repo: string }, [string]>(
           "DELETE FROM pc_group_claims WHERE token=? RETURNING repo",
@@ -230,7 +232,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
             condition +
             "pc IS NOT NULL AND updated>? ORDER BY updated DESC LIMIT 12",
         )
-        .all(project, Date.now() - 180000);
+        .all(project, dependency ? dependencyCutoff(Date.now()) : Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
         const request = JSON.parse(pc);
         const { run, attempt, checkIds, custom, inactive, direct, thermal } = request;

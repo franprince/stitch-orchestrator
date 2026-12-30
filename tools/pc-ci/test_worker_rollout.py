@@ -583,6 +583,24 @@ class Rollout(unittest.TestCase):
         self.assertEqual(self.site.calls, ["lock", "select", "deploy", "select", "deploy", "reverted"])
         self.assertEqual(self.read()["phase"], "reverted")
 
+    def test_recovery_rechecks_dokploy_after_probes_before_resuming_work(self):
+        for phase in ("reserve", "select", "accept", "accept_rollback"):
+            with self.subTest(phase=phase):
+                site = Site()
+                site.digest = NEW if phase == "accept" else OLD
+                attempt = dict(self.state, phase=phase, token="e" * 32)
+                self.path.write_text(json.dumps(attempt))
+                inspect = site.inspect
+
+                def changed(digest):
+                    site.rows.insert(0, dict(deploymentId="manual", status="running"))
+                    return inspect(digest)
+
+                with patch.object(site, "inspect", changed), self.assertRaisesRegex(ValueError, "manual"):
+                    worker.run(site, self.root, True)
+                self.assertEqual(site.calls, [])
+                self.assertEqual(self.read(), attempt)
+
     def test_invalid_journal_cannot_restore_or_release_a_worker(self):
         attempt = dict(self.state, phase="restore", token="f" * 32, candidate=HEAD)
         for invalid in (dict(phase="unknown"), dict(token="foreign"), dict(sha="not-a-revision"),

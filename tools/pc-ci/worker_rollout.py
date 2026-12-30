@@ -80,7 +80,7 @@ def candidate(history, live, tip):
         parents = history.git("show", "-s", "--format=%P", sha).split()
         require(source.merged(sha, parents), "Unverified develop merge " + sha)
         paths = history.git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha).split("\0")
-        ui = any(p in source.BUILD or p.startswith(("src/ui/", "src/review/ui/")) for p in paths)
+        ui = any(map(source.ui_input, paths))
         backend = any(backend_input(p) for p in paths)
         if (ui and backend) or "src/dashboard-http.ts" in paths or source.RELEASE in paths:
             return None  # Mixed contracts and changes to publication need manual coordination.
@@ -210,6 +210,7 @@ def recover(site, path, state: WorkerAttempt):
         site.check(digest, previous)
         container, revision = site.inspect(digest)
         require(revision == state["live" if restored else "sha"], "Worker changed after verification")
+        site.check(digest, previous)
         finish(site, path, state, container, "reverted" if restored else "done")
         return
     if state["phase"] in {"reserve", "select"}:
@@ -220,6 +221,7 @@ def recover(site, path, state: WorkerAttempt):
         # Abort only on the original image and revision, with the same token.
         container, revision, _ = site.replica(old)
         require(revision == state["live"], "Worker changed before abort")
+        site.check(old, previous)
         finish(site, path, state, container, "abort")
         return
     if state["phase"] == "deploy":

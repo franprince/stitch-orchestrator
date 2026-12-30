@@ -19,8 +19,8 @@ Fran approved the proposed maintainer, project worker, external deployment contr
 10. Close managed PC offers and late acknowledgements during a reservation. Recheck admission after planning and before each new dependency PR. Preserve ongoing work. Alternate successful CI pickups between the two workers when both have ready requests.
 11. Recover a missed nightly window on release, including after a restart. Keep the existing single active release per repository and coalesce a multi-day outage to the latest scheduled version.
 12. Verify the cached image before refreshing a candidate. Recheck the serving replica and reservation immediately before dispatch. Reconcile a lost rollback acknowledgement without deploying again or requiring the released token.
-13. Recheck manual and automatic Loop admission after validation. Preserve pending PC work across catalog outages and reject late Codex writes during a reservation. Use one freshness rule for dependency work.
-14. Enforce one container per volume. Validate stored attempts, serialize recovery across timers, and verify the selected target after remote probes. Retire stale candidates after manual updates.
+13. Recheck manual and automatic Loop admission after validation. Preserve pending PC work across catalog outages and reject late Codex and expired group writes during a reservation. Use one freshness rule for dependency work.
+14. Enforce one container per volume. Validate stored attempts, serialize recovery across timers, and verify the selected target after remote probes before dispatch and recovery acknowledgements. Retire stale candidates after manual updates.
 15. Inspect partial job results on cancellation and revalidate every skipped merge before dispatch. Document the correct manual targets and queue modes.
 
 ## Spec refinement
