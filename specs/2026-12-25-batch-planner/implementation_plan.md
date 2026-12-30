@@ -47,3 +47,11 @@ Read verified bindings in persisted turn order. Revalidate the current workspace
 ## Unpublished selections and turn refill
 
 Use the batch store and normal worker recovery pass to reconcile previously unpublished selections. Verify GitHub branch and PR history and guard the exact local attempt in the write transaction. Fence GitHub publication before the ref write. Keep branch synchronization behind live approval and a durable effect. Exercise worker scheduling with the SQLite project planner enabled, including a finishing check and temporary claims. Verify locally, then inspect the deployed planner and recovery records separately.
+
+## Automatic progress after review
+
+Use the existing recovery pass and transaction guards for old holds. Filter project ownership consistently in the worker, Loop and dashboard. Check failed originals against live GitHub before returning to selection. Match the workflow matrix as data without evaluating expressions. Exercise the planner with SQLite and mocked GitHub, then verify production independently with worker receipts and GitHub jobs.
+
+## PR capacity
+
+Separate project ownership from PR capacity in project-planner.ts. Keep task-only claims local, retain PR leases and recheck both kinds of work at PC pickup. Test full capacity, pause and resume, pending sends and an independent review beside a task with the limit set to one.

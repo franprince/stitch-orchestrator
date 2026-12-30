@@ -10,8 +10,10 @@ export type ProjectWork = {
   repo: string;
   stage: string;
   pr?: number;
+};
+type BackgroundWork = ProjectWork & {
+  flow: "task" | "release";
   tasks?: number;
-  reviewPR?: number;
   stale?: boolean;
 };
 type Entry = {
@@ -31,12 +33,19 @@ const entries = (db: Database) =>
     )
     .all();
 
-// Reconstruct ownership from the same receipts used at pickup. Never turn
-// a queued offer, a polling callback or an uncertain send into activity.
+export function taskRoutine(kind: string) {
+  return kind === "routine-selection" || kind === "review";
+}
+
+// Only active and reserved PR work consumes global capacity. Other work
+// still owns the project and must be checked again at pickup.
 export function projectUsage(db: Database, now = Date.now()) {
   const active: ProjectWork[] = [],
-    reserved: string[] = [];
-  if (!hasTable(db, "project_registry")) return { active, reserved };
+    reserved: string[] = [],
+    background: BackgroundWork[] = [],
+    locked: string[] = [];
+  const usage = { active, reserved, background, locked };
+  if (!hasTable(db, "project_registry")) return usage;
   const tables = new Set(
     db
       .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
@@ -67,39 +76,39 @@ export function projectUsage(db: Database, now = Date.now()) {
     const batch = batches.get(repo);
     const add = (stage: string, pr?: number | null) =>
       active.push({ repo, stage, pr: pr ?? undefined });
+    if (tasks > 0) {
+      background.push({
+        repo,
+        flow: "task",
+        stage: tasks === 1 ? "Tarea de Stitch" : tasks + " tareas de Stitch",
+        tasks,
+        pr: task_pr ?? undefined,
+        stale: observed < now - 180000,
+      });
+    }
+    // A task can link to a PR without preparing it. Look for independent
+    // evidence of review, integration or CI even when the task is active.
     if (batch) {
       if (batch.state === "awaiting" && !batch.session) reserved.push(repo);
       else add(batch.state === "checking" ? "CI" : "Integración", batch.pr);
       continue;
     }
     const job = runningRoutine(db, repo);
-    if (tasks > 0) {
-      const reviewPR =
-        (job?.state === "sent" && job.kind === "routine-review" && job.pr) || undefined;
-      active.push({
-        repo,
-        stage: tasks === 1 ? "Tarea de Stitch" : tasks + " tareas de Stitch",
-        tasks,
-        reviewPR,
-        pr: task_pr ?? undefined,
-        stale: observed < now - 180000,
-      });
-      continue;
-    }
+    const taskJob = job && taskRoutine(job.kind);
     if (job?.state === "sent") {
-      add(
-        job.kind === "routine-selection"
-          ? "Selección de tarea"
-          : job.kind.includes("dependency")
-            ? "Dependabot"
-            : job.kind === "routine-scope"
-              ? "Verificación de alcance"
-              : job.kind === "routine-opinion"
-                ? "Segunda opinión"
-                : "Revisión",
-        job.pr,
-      );
-      continue;
+      if (taskJob) {
+        background.push({
+          repo,
+          flow: "task",
+          stage: job.kind === "routine-selection" ? "Selección de tarea" : "Revisión de tarea",
+        });
+      } else {
+        if (job.kind.includes("dependency")) add("Dependabot", job.pr);
+        else if (job.kind === "routine-scope") add("Verificación de alcance", job.pr);
+        else if (job.kind === "routine-opinion") add("Segunda opinión", job.pr);
+        else add(tasks ? reviewMessages.feedbackTitle : "Revisión", job.pr);
+        continue;
+      }
     }
     const group = activeProjectBatch(db, repo);
     if (group) {
@@ -109,12 +118,14 @@ export function projectUsage(db: Database, now = Date.now()) {
     const release =
       tables.has("releases") &&
       db
-        .query(
-          "SELECT 1 FROM releases WHERE repo=? AND json_extract(data,'$.state') IN ('creating','checking','merging','monitoring') LIMIT 1",
+        .query<{ state: string }, [string]>(
+          "SELECT json_extract(data,'$.state') state FROM releases WHERE repo=? AND state IN ('creating','checking','merging','monitoring') LIMIT 1",
         )
         .get(repo);
     if (release) {
-      add("Publicación");
+      if (release.state === "monitoring")
+        background.push({ repo, flow: "release", stage: "Publicación" });
+      else add("Publicación");
       continue;
     }
     if (entry.ci_pr && entry.ci_at && entry.ci_at > now - 180000) {
@@ -137,24 +148,33 @@ export function projectUsage(db: Database, now = Date.now()) {
       add(reviewMessages.feedbackTitle, review.num);
       continue;
     }
-    if (
+    if ((entry.lease > now && entry.flow !== "task") || (job && !taskJob) || review)
+      reserved.push(repo);
+    else if (
       entry.lease > now ||
-      job ||
-      review ||
+      job?.state === "unknown" ||
       (tables.has("loop_orders") &&
         db.query("SELECT 1 FROM loop_orders WHERE repo=? AND state='UNKNOWN' LIMIT 1").get(repo)) ||
-      (tables.has("loop_busy") && db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))
+      (!tasks &&
+        tables.has("loop_busy") &&
+        db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))
     )
-      reserved.push(repo);
+      locked.push(repo);
   }
-  return { active, reserved };
+  return usage;
 }
 
 export function occupiedSlots(usage: ReturnType<typeof projectUsage>) {
-  return usage.active.reduce((n, p) => n + (p.reviewPR ? 2 : 1), usage.reserved.length);
+  return usage.active.length + usage.reserved.length;
 }
 
-function available(db: Database, repo: string, limit: number, pc: boolean, independent = false) {
+function available(
+  db: Database,
+  repo: string,
+  limit: number,
+  flow: string,
+  pc?: { independent: boolean },
+) {
   const entry = db
     .query<{ lease: number }, [string]>(
       "SELECT lease FROM project_registry JOIN loop_imports USING(repo,workspace) WHERE repo=? AND status='ready'",
@@ -167,14 +187,26 @@ function available(db: Database, repo: string, limit: number, pc: boolean, indep
   )
     return false;
   const usage = projectUsage(db);
-  const work = usage.active.find((a) => a.repo === repo);
-  if (usage.reserved.includes(repo)) return !pc;
-  if (work && !(pc && independent && work.tasks === 1 && !work.stale && !work.reviewPR)) return !pc;
-  return occupiedSlots(usage) < limit;
+  if (usage.reserved.includes(repo) || usage.active.some((a) => a.repo === repo))
+    return !pc && flow !== "task";
+  const work = usage.background.find((a) => a.repo === repo);
+  if (work?.flow === "release") return !pc && flow === "release";
+  if (pc) {
+    if (usage.locked.includes(repo)) return false;
+    if (work && !(pc.independent && work.tasks === 1 && !work.stale)) return false;
+  } else if (flow !== "loop" && flow !== "task" && (work || usage.locked.includes(repo)))
+    return false;
+  return flow === "task" || occupiedSlots(usage) < limit;
 }
 
 // Called inside the PC's BEGIN IMMEDIATE, just before replacing the offer.
-export function pcCapacity(db: Database, repo: string, offered?: number, independent = false) {
+export function pcCapacity(
+  db: Database,
+  repo: string,
+  offered?: number,
+  independent = false,
+  kind = "",
+) {
   if (!hasTable(db, "project_registry")) return true;
   if (
     offered !== undefined &&
@@ -188,15 +220,15 @@ export function pcCapacity(db: Database, repo: string, offered?: number, indepen
     db,
     repo,
     controls ? (JSON.parse(controls.data).parallelBatches ?? 4) : 4,
-    true,
-    independent,
+    taskRoutine(kind) ? "task" : "review",
+    { independent },
   );
 }
 
 export function reserveProject(db: Database, repo: string, flow: string, limit: number) {
   return db
     .transaction(() => {
-      if (!available(db, repo, limit, false)) return;
+      if (!available(db, repo, limit, flow)) return;
       const until = Date.now() + 180000;
       db.run("UPDATE project_registry SET lease=?,flow=? WHERE repo=?", [until, flow, repo]);
       return () => {

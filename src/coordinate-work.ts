@@ -2,6 +2,8 @@ import {
   approvedOriginalCI,
   baseChangedDuringCI,
   passiveReservation,
+  projectOwner,
+  reservations,
   resultTimedOut,
 } from "./auto-recovery";
 import type { Dependencies } from "./dependabot";
@@ -52,7 +54,9 @@ export function coordinateWork(
 ) {
   if (loops) loops.turns = worker.turns;
   releases.turns = dependencies.turns = worker.turns;
-  worker.turns.blocked = (repo, flow) => {
+  worker.turns.blocked = (repo, requested) => {
+    // Task-only work has the same project owner as Loop's PR processing.
+    const flow = requested === "task" ? "loop" : requested;
     const batch = worker.findActive().some((b) => b.repo === repo) || !!worker.projectCIWait(repo);
     if (batch) return flow !== "batch";
     if (worker.evaluating(repo)) return true;
@@ -77,6 +81,7 @@ export function coordinateWork(
               (b.state === "recovering" ||
                 b.state === "waiting" ||
                 (b.state === "hold" && b.selected)) &&
+              !!projectOwner(reservations([b], repo)) &&
               (flow !== "release" || !releaseCanPass(worker, b)),
           ))
     )

@@ -36,7 +36,7 @@ import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor } from "./processing";
-import { occupiedSlots, projectUsage } from "./project-planner";
+import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
 import { directPCProjects, parseNonNegativeInt } from "./quota";
@@ -229,7 +229,7 @@ function batchProgress(
     if (turn.status === "blocked" && turn.reason)
       return [{ ...base, reason: turn.reason, blocked: true }];
     if (turn.status === "active")
-      return [{ ...base, reason: turn.reason || "El proyecto ya tiene un lote activo." }];
+      return [{ ...base, reason: turn.reason || "El proyecto ya tiene una integración en curso." }];
     if (turn.status === "pc" || turn.status === "full") return [{ ...base, reason: turn.reason! }];
     if (!owner && waiting.size) {
       const others = candidates.filter((r) => !waiting.has(r.num));
@@ -298,11 +298,11 @@ function batchProgress(
         owner.state === "retryQueued"
           ? "Falló el CI. La corrección está en cola."
           : owner.state === "requeued"
-            ? "Otra revisión del lote está en cola."
+            ? "Hay otra revisión en cola."
             : owner.state === "observing"
               ? "En observación. Falta una decisión manual."
               : formatKnownBatchReason(owner) ||
-                "El lote anterior reserva el proyecto. Falta confirmar el estado actual del PR.";
+                "La integración anterior reserva el proyecto. Falta confirmar el estado actual del PR.";
       return [
         {
           ...base,
@@ -314,7 +314,7 @@ function batchProgress(
     }
     const reason =
       turn.status === "planning"
-        ? "El worker evalúa el próximo lote."
+        ? "El worker evalúa los próximos PRs."
         : turn.reason ||
           (candidates.length === 1
             ? "El PR #" + candidates[0].num + " espera la próxima evaluación del worker."
@@ -1058,7 +1058,7 @@ export class Dashboard {
       ...this.worker.budget(this.participants, controlState),
       ...(usage && {
         activeRepos: usage.active.map((p) => p.repo),
-        usedTurns: occupiedSlots(usage) - usage.reserved.length,
+        usedTurns: usage.active.length,
         reservedRepos: usage.reserved,
       }),
     };
@@ -1167,11 +1167,7 @@ export class Dashboard {
         const work = running.get(repo);
         if (work) {
           turn.status = "active";
-          turn.reason =
-            work.stage +
-            (work.pr ? " · #" + work.pr : "") +
-            (work.reviewPR ? reviewMessages.feedbackActivity + work.reviewPR : "") +
-            (work.stale ? " · Última lectura sin actualizar" : "");
+          turn.reason = work.stage + (work.pr ? " · #" + work.pr : "");
           if (
             !history.some(
               (b) =>
@@ -1334,6 +1330,7 @@ export class Dashboard {
       prRepos,
       projectSettings,
       reviewProviders: ready.size ? options : undefined,
+      merges: this.metrics.merges.list(prRepos),
       rows: initialPRs.items,
       rowsTotal: initialPRs.total,
       unmergedTotal: initialPRs.unmergedTotal,
@@ -1592,6 +1589,12 @@ export class Dashboard {
       const notes = this.releases.notes(repo, version);
       if (!notes) return respond("", 404);
       return json(notes);
+    }
+    if (req.method === "GET" && path === "/dashboard/merges") {
+      if (!session) return respond("", 401);
+      return conditionalJson(weakEtag(path, this.stateVersion(), u.search), () =>
+        this.metrics.merges.list(this.scopes, u.searchParams),
+      );
     }
     if (req.method === "GET" && path === "/dashboard/batches") {
       if (!session) return respond("", 401);
@@ -1947,7 +1950,9 @@ export class Dashboard {
         const res =
           form.get("retry") === "timeout" && !proof
             ? await this.worker.activity.run(
-                batch.repo + " · Reintentar lote " + batch.id.slice(0, 7),
+                batch.repo +
+                  " · Reintentar integración de " +
+                  batch.items.map((i) => "#" + i.pr).join(", "),
                 () =>
                   this.worker.retryTimeout(
                     id,
@@ -1958,7 +1963,9 @@ export class Dashboard {
                   ),
               )
             : await this.worker.activity.run(
-                batch.repo + " · Recuperar lote " + batch.id.slice(0, 7),
+                batch.repo +
+                  " · Recuperar integración de " +
+                  batch.items.map((i) => "#" + i.pr).join(", "),
                 () => this.worker.recover(batch, proof, authorized),
               );
         code = res.code;

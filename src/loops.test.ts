@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Dashboard } from "./dashboard";
+import { registeredProject } from "./fixtures/project";
 import { advisorFor } from "./loop-advisor";
 import {
   type Board,
@@ -1118,6 +1119,22 @@ function automaticExample(
   };
   return { ...app, requests, discarded, config };
 }
+
+test("manual and automatic Loop starts use their own capacity while another project runs CI", async () => {
+  for (const automatic of [false, true]) {
+    const { db, loops, started } = automatic ? automaticExample() : example();
+    registeredProject(db, repo);
+    registeredProject(db, "other-project", "other");
+    db.run("UPDATE project_registry SET ci_pr=2,ci_at=? WHERE repo='other-project'", [Date.now()]);
+    loops.turns.planner = { db, limit: () => 1 };
+    await loops.tick();
+    if (!automatic) {
+      expect(loops.change(requestPicks("key-c"))).toBe("queued");
+      await loops.tick();
+    }
+    expect(started).toEqual([automatic ? "a" : "c"]);
+  }
+});
 
 test("parked PR recoveries allow unrelated task selection while active and unconfirmed work still blocks it", async () => {
   const make = (pr: number, state: string): Batch => ({

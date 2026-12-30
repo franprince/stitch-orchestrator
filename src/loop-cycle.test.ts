@@ -6458,7 +6458,7 @@ function bookmarkCodexRotation() {
     return { action: "hold", note: "Need current base and checks" };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
-  const tick = async (expected = 4) => {
+  const tick = async (expected = 4, history: Batch[] = []) => {
     visited.length = 0;
     let claims = 0;
     await cycle.advance({
@@ -6466,7 +6466,7 @@ function bookmarkCodexRotation() {
       rows,
       board: s.board,
       tasks: s.board.tasks,
-      history: [],
+      history,
       claimReview: () => ++claims <= 4,
       current: () => true,
     });
@@ -6475,6 +6475,34 @@ function bookmarkCodexRotation() {
   };
   return { s, effects, project, insert, tick, rows, review };
 }
+
+test("a manual PR releases a saved individual turn without releasing its reservation", async () => {
+  const { s, effects, project, tick } = bookmarkCodexRotation();
+  const group = new ProjectBatch(s.db, effects, project, "w", 4, () => true);
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  expect(group.solo(8, head)).toBeTrue();
+  const held: Batch = {
+    id: "manual",
+    repo: project,
+    base_sha: base,
+    started: Date.now(),
+    attempt: 1,
+    state: "observing",
+    items: [{ pr: 8, head_sha: head, paths: ["src/item.ts"] }],
+    recovery: [
+      {
+        pr: 8,
+        sha: head,
+        status: "observing",
+        reason: "En observación hasta que lo retomes desde el panel.",
+      },
+    ],
+  };
+  expect(await tick(4, [held])).not.toContain(8);
+  expect(new ProjectBatch(s.db, effects, project, "w", 4, () => true).solo(8, head)).toBeFalse();
+  expect(held.recovery?.[0].status).toBe("observing");
+});
 
 test("sending task feedback holds the project until the next successful board read", async () => {
   const s = fixture();
@@ -6748,17 +6776,19 @@ async function independentFixture(limit = 4) {
   return { ...s, working };
 }
 
-test("one independent PC review can use a spare turn while the project's writer stays exclusive", async () => {
-  const s = await independentFixture();
+test("one independent PC review can use the only turn while the project's writer stays exclusive", async () => {
+  const s = await independentFixture(1);
   await s.loops.tick();
-  expect(projectUsage(s.db).active).toMatchObject([{ repo, tasks: 1, pr: 9 }]);
+  expect(projectUsage(s.db).background).toMatchObject([{ repo, tasks: 1, pr: 9 }]);
+  expect(occupiedSlots(projectUsage(s.db))).toBe(0);
   expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
   const job = await s.take();
   expect(job?.change.pr).toBe(8);
-  expect(projectUsage(s.db).active[0].reviewPR).toBe(8);
-  expect(occupiedSlots(projectUsage(s.db))).toBe(2);
+  expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 8 }]);
+  expect(occupiedSlots(projectUsage(s.db))).toBe(1);
   expect(await s.take()).toBeNull();
   expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+  expect(occupiedSlots(projectUsage(s.db))).toBe(0);
   expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-result");
   await s.boot().tick();
   expect(s.events).toEqual([]);
@@ -6787,6 +6817,12 @@ test("a parallel PC claim refuses stale, ambiguous, shared and over-capacity wor
     if (mode === "uncertain") s.working.ambiguousPR = true;
     if (mode === "same") s.working.pr = 8;
     await s.loops.tick();
+    if (mode === "full") {
+      registeredProject(s.db, "other-project", "other");
+      s.db.run("UPDATE project_registry SET ci_pr=2,ci_at=? WHERE repo='other-project'", [
+        Date.now(),
+      ]);
+    }
     if (mode === "stale") s.db.run("UPDATE project_registry SET observed=0");
     if (mode === "pause") s.db.run("UPDATE review_controls SET data=json_set(data,'$.paused',1)");
     if (mode === "policy")
@@ -6897,8 +6933,13 @@ test("the PC atomically rechecks the deadline and independent task after GitHub 
           s.working.pr = 8;
           recordTasks(s.db, repo, s.board.tasks, s.board);
         }
-        if (race === "capacity")
+        if (race === "capacity") {
+          registeredProject(s.db, "other-project", "other");
+          s.db.run("UPDATE project_registry SET ci_pr=2,ci_at=? WHERE repo='other-project'", [
+            Date.now(),
+          ]);
           s.db.run("UPDATE review_controls SET data=json_set(data,'$.parallelBatches',1)");
+        }
       }
       return s.api(path, method, body);
     });
