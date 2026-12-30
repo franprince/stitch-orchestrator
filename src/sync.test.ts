@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type API, githubCli } from "./github";
 import { builtins, fullName, type Pull, Queue, type Repo } from "./queue";
-import { dispatch } from "./routine";
+import { dispatch } from "./review/routine";
 import { createSyncer, DEFAULT_SYNC_CONCURRENCY, parseSyncConcurrency } from "./sync";
 
 const allRepos = Object.keys(builtins) as Repo[];

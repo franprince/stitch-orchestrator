@@ -152,6 +152,10 @@ Use shared claim validity and current task evidence in the review, dashboard and
 
 Use the existing registry as the authority for verified membership, integration and runner capabilities. Share workspace verification between migration, refresh and selection. Recheck live CI and project identity at dispatch. Preserve group ownership on refresh and exclude read-only projects from writes. Test offline with SQLite and simulated Stitch and GitHub responses. Exercise the dashboard, worker and PC queue through their public interfaces, then run the repository checks. Deployment stays separate.
 
+## Shared project and review workflow
+
+Resolve review, selection and opinion through the review module. Keep provider credentials, transports and receipts there. Build dashboard options from its public catalog. Verify the binding before each admitted publication.
+
 ## Read-only inspection and base-branch advice
 
 - 50. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, keep `readOnly: true` whenever `baseBranch !== "develop"` or the project registration denies writes (`access?.writable === false`), match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.

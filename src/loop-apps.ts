@@ -5,17 +5,15 @@ import type { API } from "./github";
 import { ownRepo, StitchLoops, WrongProject } from "./loop-api";
 import { managedProject } from "./managed-ci";
 import { projectName } from "./onboard";
-import { activeBookmarkGroup } from "./project-evidence";
 import {
   addProjects,
   bindings,
-  type Integration,
   initializeRegistry,
   type ProjectImport,
+  projectMap,
   refreshProjects,
   registrations,
   removeProjects,
-  verifiedProjects,
 } from "./project-registry";
 import { fullName } from "./queue";
 
@@ -36,54 +34,43 @@ function project(url: unknown) {
 // The first migration pins identities. Configuration is never a second source of membership.
 export class LoopApps {
   readonly repos: string[];
-  readonly native: string[] = [];
+  private directory = new Map<string, { workspace: string; workflow_sha?: string | null }>();
+  get projects(): ReadonlyMap<string, { workspace: string; workflow_sha?: string | null }> {
+    return this.directory;
+  }
   private managed = false;
   private revision = 0;
   onChange?: () => void;
   private reload() {
     const records = registrations(this.db)!;
     this.saved.clear();
-    this.writers.clear();
-    for (const record of verifiedProjects(this.db)!) this.writers.add(record.repo);
+    this.directory = projectMap(this.db)!;
     for (const r of records)
       if (r.status === "ready" || r.status === "readonly") this.saved.set(r.repo, r.workspace);
     this.repos.splice(0, this.repos.length, ...this.saved.keys());
-    this.native.splice(
-      0,
-      this.native.length,
-      ...records.filter((r) => this.writers.has(r.repo) && r.mode === "batch").map((r) => r.repo),
-    );
     this.onChange?.();
   }
 
-  private async resolve(
-    app: Workspace,
-    previous?: Integration,
-    restoring = false,
-  ): Promise<ProjectImport | undefined> {
+  private async resolve(app: Workspace, restoring = false): Promise<ProjectImport | undefined> {
     const { repo, workspace, branch } = app;
     if (
       (await this.api.workspaceBranch(repo, workspace, restoring ? "catalog" : "project")) !==
       branch
     )
       return;
-    const fixed = repo === ownRepo ? "protected" : previous === "batch" ? "batch" : undefined;
-    const fallback = fixed ?? "individual";
     const readonly = {
       repo,
       workspace,
-      mode: previous ?? fallback,
       direct: false,
       status: "readonly",
     } as const;
     if (branch !== "develop") return readonly;
     try {
-      const workflow = this.github && (await managedProject(this.github(repo), repo, !fixed));
-      const reconcile = previous === "group" && activeBookmarkGroup(this.db, repo);
+      const workflow = this.github && (await managedProject(this.github(repo), repo));
       return {
         repo,
         workspace,
-        mode: workflow || reconcile ? "group" : fallback,
+        workflow_sha: workflow?.sha,
         direct: !!workflow?.direct,
         status: "ready",
       } as const;
@@ -92,9 +79,9 @@ export class LoopApps {
     }
   }
 
-  async migrate(native: string[]) {
+  async migrate() {
     const db = this.db;
-    initializeRegistry(db, [...this.enabled, ownRepo], native, this.configured);
+    initializeRegistry(db, [...this.enabled, ownRepo], this.configured);
     this.managed = true;
     const revision = ++this.revision;
     if (this.stopped("*")) return this.reload();
@@ -111,7 +98,7 @@ export class LoopApps {
       const app = catalog.find((a) => a.repo === r.repo);
       if (!app || app.ambiguous || (r.workspace && app.workspace !== r.workspace)) return;
       try {
-        return await this.resolve(app, r.mode, this.stopped(r.repo));
+        return await this.resolve(app, this.stopped(r.repo));
       } catch {
         // Retry this association at the next refresh. Peers remain eligible.
       }
@@ -127,7 +114,7 @@ export class LoopApps {
     return this.managed;
   }
   writable(repo: string) {
-    return !this.managed || this.writers.has(repo);
+    return !this.managed || this.projects.has(repo);
   }
 
   async verifyWritable(repo: string, workspace: string) {
@@ -144,7 +131,6 @@ export class LoopApps {
 
   readonly api: StitchLoops;
   private saved = new Map<string, string>();
-  private writers = new Set<string>();
   private enabled: Set<string>;
 
   constructor(
@@ -314,9 +300,7 @@ export class LoopApps {
     if (selected.length !== wanted.size) return "stale";
     let matches: (ProjectImport | undefined)[];
     try {
-      matches = await mapWithConcurrency(selected, 4, (app) =>
-        this.resolve(app, app.record?.mode, app.restoring),
-      );
+      matches = await mapWithConcurrency(selected, 4, (app) => this.resolve(app, app.restoring));
       if (!matches.every((app) => app !== undefined)) return "stale";
     } catch (error) {
       if (error instanceof WrongProject) return "stale";

@@ -106,7 +106,11 @@ function fixture() {
       undefined,
       {
         repos: registry.repos,
-        cycle: { google: registry.api, batches: enabled, env: { OPENAI_API_KEY: "test" } },
+        cycle: {
+          google: registry.api,
+          writer: (r) => enabled.includes(r),
+          env: { OPENAI_API_KEY: "test" },
+        },
         env: { OPENAI_API_KEY: "test" },
         request: (async (_url: string) =>
           Response.json({
@@ -373,7 +377,7 @@ test("develop workspace with write access denied by registration stays read-only
   panel.metrics.recordSync("second-app", "ok");
   const loops = new Loops(db, ["second-app"], api, () => false, panel.metrics, 4, undefined, {
     repos: ["second-app"],
-    cycle: { google: api, batches: [], env: { OPENAI_API_KEY: "test" } },
+    cycle: { google: api, writer: () => false, env: { OPENAI_API_KEY: "test" } },
     env: { OPENAI_API_KEY: "test" },
   });
   await loops.tick();

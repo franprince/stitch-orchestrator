@@ -189,6 +189,10 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 
 Verified locally on develop `f7311e8e` with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 1,470 Bun tests and 107 offline PC tests. The import scenarios use simulated Stitch and GitHub responses. Deploy the worker, dashboard, PC agent and routing timer together during a separate rollout.
 
+## Shared project and review workflow
+
+- [x] Verify import, removal, reimport and restart, a fresh PC review without remote credentials, and switching providers during an outstanding review.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, read-only write blocking when `baseBranch !== "develop"` or registration denies writes, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.

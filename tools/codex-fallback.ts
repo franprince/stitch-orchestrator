@@ -1,4 +1,4 @@
-import { runCLI, subscription } from "../src/review-cli";
+import { runCLI, subscription } from "../src/review/review-cli";
 
 // No PR content, credentials or decisions in argv, service logs or the
 // remote shell. The only inputs to the static reviewer are screened data.

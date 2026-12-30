@@ -222,6 +222,10 @@ A saved import and a new selection with the same capabilities must follow the sa
 
 A missing, ambiguous or changed workspace must remain removable without authorizing work. Removing a paused project must allow explicit reimport with its pause intact. Reject stale selections atomically. No legacy list may restore a removed import.
 
+## Shared project and review workflow
+
+Each verified repository and workspace appears once in the project map. All imports expose the same review settings. A local reviewer must work without credentials for a remote routine. Changing providers leaves a submitted request with its original provider and the same evidence requirements.
+
 ## Read-only inspection and base-branch advice
 
 50. Preserve the resolved workspace `baseBranch` on imported read-only projects whose base branch is empty or not `develop`, or whose registration does not authorize writes. Match advisor PRs against `baseBranch` (defaulting to `develop`) so open and integrated PRs on non-`develop` branches produce `Descartar` or `Revisar` verdicts with PR links. Keep the API advice verdict backward-compatible by emitting only pre-existing verdicts (`suggest`, `review`, `reject`, `stale`), returning `suggest` with the read-only base-branch reason when no conflict or high risk applies, and derive the neutral `Solo lectura` display, ordering, search label, and filter in `src/ui/loops.js` from `project.readOnly`.

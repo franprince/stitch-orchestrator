@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Queue, type Repo, targets } from "./queue";
-import { classifyReview, reviewCredentials } from "./review-model";
+import { classifyReview, reviewCredentials } from "./review/review-model";
 
 const item = { paths: ["src/button.tsx"], lines: 10, pr: 1, head_sha: "one" };
 test("classify combined changes and elevate uncertainty and retries", () => {

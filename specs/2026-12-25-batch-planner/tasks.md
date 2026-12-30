@@ -41,3 +41,7 @@
 - [x] Verify independent pickup across all modes, full capacity, task changes, pause, restart and claims racing with timers.
 
 Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
+## Shared project and review workflow
+
+- [x] Verify migration twice, workspace reuse, equal turns, stale evidence rejection, interrupted collection, actual batch display and publication without a second model session.

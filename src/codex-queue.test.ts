@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
-import { claimCodex } from "./codex-queue";
 import { projects } from "./dependency-review";
 import type { API } from "./github";
-import { githubFeedback } from "./github-review";
 import { ownRepo } from "./loop-api";
 import { LoopApps } from "./loop-apps";
-import { LoopEffects } from "./loop-effects";
-import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
+import { claimCodex } from "./review/codex-queue";
+import { githubFeedback } from "./review/github-review";
+import { prepareReview } from "./review/primary-review";
+import { LoopEffects } from "./review/receipts";
 import { fromGitHub } from "./review-patch";
 import { ensureWorkerSchema } from "./schema";
 

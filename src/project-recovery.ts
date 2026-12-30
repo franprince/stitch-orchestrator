@@ -4,19 +4,19 @@ import { reviewable, writablePR } from "./candidate";
 import { dependencyCI, installationFailure } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
-import { githubFeedback } from "./github-review";
 import { type Board, type LoopTask, soleLoopTask } from "./loop-api";
-import { fingerprint, type LoopEffects, nextRetryAt } from "./loop-effects";
 import {
   originalCoverage,
   type Regression,
   regressionRequest,
   withdrawnTests,
 } from "./loop-regression";
-import { routineVote } from "./loop-routine";
 import { loopFallback } from "./managed-ci";
 import type { Row } from "./metrics";
 import { fullName } from "./queue";
+import { githubFeedback } from "./review/github-review";
+import { fingerprint, type LoopEffects, nextRetryAt } from "./review/receipts";
+import { routineVote } from "./review/sessions";
 import { oid, rejectedCheckFiles } from "./review-patch";
 
 export const recoveryKind = "bookmark-evidence";
@@ -31,14 +31,14 @@ export const projectFailure =
 
 // Only an original task with one live owner may be asked for new evidence.
 // This selects a message, never a review, CI result, branch write or merge.
-export function bookmarkRecovery(
+export function projectRecovery(
   db: Database,
   effects: LoopEffects,
   board: Board,
   t: LoopTask,
   row: Row,
   now = Date.now(),
-  repo = "bookmark-save",
+  repo: string,
 ): Recovery | undefined {
   if (
     board.readOnly ||
