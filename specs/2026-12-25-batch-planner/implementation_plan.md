@@ -93,3 +93,7 @@ The first rollout exposed offers that expired during a PC reconnect with no furt
 ## PC pickup after a worker rollout
 
 Fran authorized a 15-second retry for an unavailable queue (33). Separate the PC reviewer's retry decision from the last message logged by concurrent reviews. Test failed pickup, recovery and long pauses with simulated responses. Update the operator guide. After merge, replace the standalone reviewer between jobs and verify the service. The worker image excludes the PC tools.
+
+## Completed reviews without a verdict
+
+For criterion 34, distinguish the terminal response inside the existing bot and commit checks. Leave the public state unknown and preserve the evidence digest. Use the passive hold path to release the selection while keeping all merge gates. Test the persisted selection after a tick with completed, running, malformed, incomplete and cached running reviews.

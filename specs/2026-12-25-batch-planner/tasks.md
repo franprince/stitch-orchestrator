@@ -144,3 +144,11 @@ Verified on 283b1991. Reproduced an expired offer falling behind untouched PRs. 
 - [x] Run the complete local checks and verify the standalone installation separately from deployment.
 
 Verified locally on 3499e58a with Bun 1.4.5. Both regression cases returned 300 seconds before the change. Simulated zero and two workers both blocked pickup and scheduled the next attempt in 15 seconds. Biome, TypeScript, 1,608 Bun tests including the standalone import and 112 PC tests passed. Live installation is separate.
+
+## Completed reviews without a verdict
+
+- [x] Reproduce a completed review holding the selection and verify passive release without approval (34).
+- [x] Cover live and cached active reviews, invalid commits and incomplete flags. Update operator and dashboard guidance.
+- [x] Verify the full local suite separately from the rollout.
+
+Verified locally on 2fa32971 with Bun 1.4.5. The completed case retained the selection before the fix. All five cases passed after the fix. Biome checks, TypeScript, 1,609 Bun tests and 112 PC tests passed. Production verification is separate.
