@@ -83,3 +83,10 @@ Three projects held four unchanged sources after their selections failed to publ
 - Separate preparation from publication. A failed preflight must yield the project. An approved source behind develop can be synchronized by the existing writer after ancestry and source checks, with a durable receipt and the expected head. Every new commit needs independent review and CI.
 - Let a queued release use the already integrated develop tip during passive source recovery. Protect pending writes, active CI and operator decisions.
 - When a check or unsuccessful plan yields, try remaining projects in the same cycle. Reach four simultaneous turns given four runnable projects. Never bypass the configured limit or count waiting work as running.
+
+## Automatic progress after review
+
+- Manual decisions keep the PR reserved across restarts and head changes. Independent work must proceed. Preserve active CI, open integrations, unconfirmed writes and pauses.
+- Return obsolete unpublished holds to selection. Handle reviewed backend changes through the verified Loop handoff, keeping protected paths and inspection above 1250 production backend lines. A frontend API client alone is not a backend route.
+- After a failed selected original, verify the same PR and branch. Only a new head returns to ordinary admission. Never reuse the failed candidate, approval or CI.
+- Recognize the fixed private/public script matrix during workflow inspection. Require successful jobs and reject unknown dynamic expressions.

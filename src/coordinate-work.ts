@@ -2,6 +2,8 @@ import {
   approvedOriginalCI,
   baseChangedDuringCI,
   passiveReservation,
+  projectOwner,
+  reservations,
   resultTimedOut,
 } from "./auto-recovery";
 import type { Dependencies } from "./dependabot";
@@ -77,6 +79,7 @@ export function coordinateWork(
               (b.state === "recovering" ||
                 b.state === "waiting" ||
                 (b.state === "hold" && b.selected)) &&
+              !!projectOwner(reservations([b], repo)) &&
               (flow !== "release" || !releaseCanPass(worker, b)),
           ))
     )
