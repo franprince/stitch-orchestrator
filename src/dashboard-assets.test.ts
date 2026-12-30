@@ -1034,7 +1034,7 @@ test("live activity uses keyed in-place updates, announces only state transition
     "#live-compact a,\n  #live-compact button,\n  #live-log-resume {\n    min-height: 44px;",
   );
 
-  const script = readFileSync(join(import.meta.dir, "ui", "activity.js"), "utf8");
+  const script = uiText("activity.js");
   const now = Date.UTC(2026, 3, 18, 12, 0, 0);
 
   class FakeNode {
@@ -1078,6 +1078,7 @@ test("live activity uses keyed in-place updates, announces only state transition
         if (item instanceof FakeNode) {
           item.remove();
           item.parentNode = this;
+          item.isConnected = true;
           this.children.push(item);
           this.childNodes.push(item);
         } else if (item != null) {
@@ -1119,7 +1120,10 @@ test("live activity uses keyed in-place updates, announces only state transition
     }
 
     replaceChildren(...items: unknown[]) {
-      for (const c of [...this.children]) c.parentNode = null;
+      for (const c of [...this.children]) {
+        c.parentNode = null;
+        c.isConnected = false;
+      }
       this.children = [];
       this.childNodes = [];
       this._text = "";
@@ -1143,8 +1147,21 @@ test("live activity uses keyed in-place updates, announces only state transition
       this.listeners.set(event, list);
     }
 
+    removeEventListener(event: string, fn: () => void) {
+      const list = this.listeners.get(event);
+      if (!list) return;
+      this.listeners.set(
+        event,
+        list.filter((item) => item !== fn),
+      );
+    }
+
+    listenerCount(event: string) {
+      return (this.listeners.get(event) ?? []).length;
+    }
+
     dispatch(event: string) {
-      for (const fn of this.listeners.get(event) ?? []) fn();
+      for (const fn of [...(this.listeners.get(event) ?? [])]) fn();
     }
 
     closest(selector: string): FakeNode | null {
@@ -1305,10 +1322,32 @@ test("live activity uses keyed in-place updates, announces only state transition
   expect(get("live-log-paused").hidden).toBeTrue();
   expect(get("live-log").textContent).toContain("Segundo evento");
   expect(get("live-log").textContent).toContain("Tercer evento");
+
+  // 5. Reopening the log multiple times keeps only a single scroll listener and cleans up on close
+  const firstLog = get("live-log");
+  logTrigger.onclick?.();
+  const secondLog = get("live-log");
+  logTrigger.onclick?.();
+  const thirdLog = get("live-log");
+  expect(firstLog.isConnected).toBeFalse();
+  expect(secondLog.isConnected).toBeFalse();
+  expect(thirdLog.isConnected).toBeTrue();
+  expect(dialogBody.listenerCount("scroll")).toBe(1);
+
+  dialogBody.scrollTop = 80;
+  dialogBody.dispatch("scroll");
+  expect(get("live-log-paused").hidden).toBeFalse();
+
+  get("detail").open = false;
+  get("detail").dispatch("close");
+  expect(dialogBody.listenerCount("scroll")).toBe(0);
+
+  logTrigger.onclick?.();
+  expect(dialogBody.listenerCount("scroll")).toBe(1);
 });
 
 test("live activity bar collapses and expands while preserving the chosen state across periodic polls", async () => {
-  const script = readFileSync(join(import.meta.dir, "ui", "activity.js"), "utf8");
+  const script = uiText("activity.js");
   const now = Date.UTC(2026, 3, 18, 12, 0, 0);
 
   class ToggleNode {

@@ -549,6 +549,24 @@
       ),
     );
   }
+  let logScrollBody = null;
+  function detachLogScroll() {
+    logScrollBody?.removeEventListener?.("scroll", handleLogScroll);
+    logScrollBody = null;
+  }
+  function handleLogScroll() {
+    const log = $("live-log");
+    const body = logScrollBody;
+    if (!log?.isConnected || !body || !$("detail")?.open) {
+      detachLogScroll();
+      return;
+    }
+    const scrolled = body.scrollTop > 0;
+    syncLogPausedBanner(scrolled);
+    if (!scrolled && last) updateLog(groupActivity(last, data).operations);
+  }
+  $("detail")?.addEventListener?.("close", detachLogScroll);
+
   for (const trigger of document.querySelectorAll("[data-log]"))
     trigger.onclick = () => {
       const summary = div("log-summary", offline ? "Sin conexión al worker." : "Conectando…");
@@ -570,12 +588,13 @@
         pausedBanner.hidden = true;
         if (last) updateLog(groupActivity(last, data).operations);
       };
-      body?.addEventListener?.("scroll", () => {
-        if (!log.isConnected) return;
-        const scrolled = body.scrollTop > 0;
-        syncLogPausedBanner(scrolled);
-        if (!scrolled && last) updateLog(groupActivity(last, data).operations);
-      });
+      if (logScrollBody !== body) {
+        detachLogScroll();
+        if (body) {
+          logScrollBody = body;
+          body.addEventListener?.("scroll", handleLogScroll);
+        }
+      }
       if (last) updateLog(groupActivity(last, data).operations);
     };
 
