@@ -47,7 +47,7 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
       <h2>Loops por proyecto</h2>
       <p id="loop-capacity"></p>
       <p id="loop-metric"></p>
-      <button type="button" id="loop-import" class="btn" aria-haspopup="dialog" hidden>${icon("dashboard")}Gestionar apps</button>
+      <button type="button" id="loop-import" class="btn" aria-haspopup="dialog" hidden>${icon("dashboard")}Elegir repositorios</button>
     </div>
     <div id="loop-groups"></div>
     <select id="loop-select" aria-label="Loop"></select>
@@ -294,7 +294,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
-            <p>En <strong>Loops → Gestionar apps</strong> podés importar o quitar proyectos sin reiniciar. Las revisiones manuales y los reintentos respetan la configuración del proyecto. Un cambio de revisor se aplica a los pedidos nuevos. El panel, el worker y la PC comparten la selección. Si una app figura <strong>Sin verificar</strong>, revisá su workspace. Si está en <strong>Solo lectura</strong>, revisá la rama develop y los permisos de GitHub. Al volver a importar se conserva la pausa.</p>
+            <p>En <strong>Loops → Elegir repositorios</strong> buscá y marcá proyectos de Stitch. Para quitarlos, desmarcalos y confirmá. Conservás el historial. Las revisiones manuales y los reintentos respetan la configuración del proyecto. Un cambio de revisor se aplica a los pedidos nuevos. El panel, el worker y la PC comparten la selección. Si una app figura <strong>Sin verificar</strong>, revisá su workspace. Si está en <strong>Solo lectura</strong>, revisá la rama develop y los permisos de GitHub. Al volver a importar se conserva la pausa.</p>
             ${reviewHelp.settings}
           </article>
           <article class="help-card" data-help-item>

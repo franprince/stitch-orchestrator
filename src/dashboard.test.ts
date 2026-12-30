@@ -8454,7 +8454,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   await login();
   const page = await (await send("")).text();
   expect(page).toContain('id="loop-import"');
-  expect(page).toContain("Gestionar apps");
+  expect(page).toContain("Elegir repositorios");
 
   const importedRepo = "bookmark-save";
   const baseSnapshot = {
@@ -8540,7 +8540,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   await get("loop-import").onclick();
 
   const text = allText(dialog());
-  expect(text).toContain("Gestionar apps de Loops");
+  expect(text).toContain("Elegir repositorios de Loops");
   expect(text).toContain(
     "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
   );
@@ -28891,3 +28891,8 @@ test("active work without a batch opens the matching task, publication or PR", (
     }
   }
 });
+
+import { exercisePicker } from "./fixtures/loop-picker";
+
+test("Loops picker filters repositories, retains edits and confirms removals", () =>
+  exercisePicker(createPanelHarness));

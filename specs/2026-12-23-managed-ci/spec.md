@@ -79,3 +79,9 @@ A current approval for the same PR, head and base may use the five minutes alrea
 ## Independent PR review and evidence renewal
 
 A confirmed Stitch task may yield spare capacity for read-only review of a different, independently verified Loop PR. Exclude shared work, expired observations, unconfirmed sends and competing writes. Preserve every CI gate and the project writer.
+
+## Integration gate
+
+Use the same [IntegrationGate](../../src/integration-ci.ts) for equivalent integrations. Accept the batch, pull request, scoped API, repair state, owner and checkpoint. Return a pause, a PC request, a block with a reason, or the CI result. Only fresh successful required jobs qualify. Recheck inputs, branch protections and authorizations before merging.
+
+An unknown repository uses the default Actions gate, `ci.yml` and `Verify` unless configured otherwise. The reviewed workflow determines managed PC eligibility. A pinned fallback, direct execution, release verification or preparation privilege requires its own authorization. A missing required job or a skipped job cannot establish success.

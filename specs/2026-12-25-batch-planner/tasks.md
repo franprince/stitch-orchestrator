@@ -49,3 +49,8 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 ## Independent integration checks
 
 - [x] Verify the same gate on two arbitrary project names, invalid modes, mandatory checks and both exact runner selectors. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.
+
+## Project identity and capabilities
+
+- [x] Verify turn allocation, restart, removal and equivalent scheduling for unrelated imports.
+- [x] Check that a profile alone grants neither a project turn nor release authority.
