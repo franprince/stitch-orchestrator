@@ -244,7 +244,6 @@ async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefe
     }
     if (job.task) {
       const reply = await routineResult(ctx.api, b, job, job.task);
-      if (!reply) return { reply };
       return { reply };
     }
     return {};
