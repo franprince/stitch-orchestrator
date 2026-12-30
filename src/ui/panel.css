@@ -278,8 +278,19 @@ main.wrap:has(.hero.overview) {
   gap: 6px;
   font-size: 12px;
 }
-.board-head a {
+.board-head-actions {
   margin-left: auto;
+  gap: 8px;
+}
+#live-toggle {
+  min-height: 36px;
+  gap: 6px;
+  color: var(--purple);
+  font-weight: 560;
+  white-space: nowrap;
+}
+#live-toggle[aria-expanded="true"] .icon {
+  transform: rotate(180deg);
 }
 .project-head[aria-expanded="true"] > .icon {
   transform: rotate(180deg);
@@ -851,10 +862,19 @@ main.wrap:has(.hero.overview) {
   }
   .board-head .quiet {
     margin-left: -6px;
-    min-width: 24px;
-    min-height: 30px;
-    width: 24px;
-    height: 30px;
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
+  .board-head .text-link,
+  .board-head [data-log] {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  #live-toggle {
+    min-height: 44px;
+    min-width: 44px;
   }
   #global-limits {
     gap: 3px 10px;
