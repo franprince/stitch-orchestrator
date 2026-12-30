@@ -129,6 +129,16 @@ function preliminaryEligibility(p: any): EligibilityStatus | undefined {
   });
 }
 
+function hasCompleteAssessment(row: Row): boolean {
+  if (row.scope === undefined || row.eligibility === undefined) return false;
+  if (row.eligibility.status === "waiting" && row.eligibility.reason === "incomplete-files")
+    return false;
+  if (row.preliminary !== undefined) return true;
+  return (
+    row.eligibility.status === "excluded" && row.eligibility.reasons.includes("too-many-files")
+  );
+}
+
 function reconcilePreliminaryConflict(
   prev: Row["preliminary"],
   conflict: boolean,
@@ -756,7 +766,8 @@ export class Metrics {
               p.baseRefOid.length > 0 &&
               previous.baseSha === p.baseRefOid &&
               previous.base === p.baseRefName &&
-              previous.updated === p.updatedAt
+              previous.updated === p.updatedAt &&
+              hasCompleteAssessment(previous)
             ) {
               conflictPatches.set(p.number, {
                 conflict: p.mergeable === "CONFLICTING",
@@ -855,9 +866,8 @@ export class Metrics {
           typeof p.baseRefOid === "string" &&
           p.baseRefOid.length > 0 &&
           previous.baseSha === p.baseRefOid &&
+          hasCompleteAssessment(previous) &&
           previous.preliminary !== undefined &&
-          previous.scope !== undefined &&
-          previous.eligibility !== undefined &&
           previous.preliminary.files === files.totalCount &&
           previous.preliminary.lines === p.additions + p.deletions
         ) {

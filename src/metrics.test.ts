@@ -2092,3 +2092,198 @@ test("lightweight open-PR scan does not take conflict-only shortcut when baseRef
   expect(updated.reviewDecision).toBe("APPROVED");
   expect(updated.reviewed).toBeTrue();
 });
+
+test("lightweight open-PR scan retries older PRs with incomplete file pagination instead of taking conflict-only shortcut", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 900_000).toISOString();
+  const firstPage = Array.from({ length: 100 }, (_, i) => ({
+    path: `src/page1-${i}.ts`,
+    changeType: "MODIFIED",
+  }));
+  const secondPage = Array.from({ length: 20 }, (_, i) => ({
+    path: `src/page2-${i}.ts`,
+    changeType: "MODIFIED",
+  }));
+
+  const makePaginatedPR = (num: number, totalCount: number, additions = 120) =>
+    makePR(num, {
+      updatedAt: olderUpdated,
+      headRefOid: `sha-${num}-v1`,
+      baseRefName: "develop",
+      baseRefOid: "base-v1",
+      additions,
+      deletions: 0,
+      mergeable: "MERGEABLE",
+      files: {
+        totalCount,
+        pageInfo: { hasNextPage: true, endCursor: `cur-${num}` },
+        nodes: firstPage.map((f) => ({ ...f })),
+      },
+    });
+
+  // Poll 1: PR #71 (120 files) and PR #72 (120 files, too-many-lines) hit an
+  // empty moreFiles response and persist incomplete assessments; PR #73 (350
+  // files) is excluded for too-many-files and intentionally skips moreFiles.
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query Files(")) {
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              headRefOid: `sha-${body.variables.num}-v1`,
+              baseRefOid: "base-v1",
+              files: {
+                totalCount: 120,
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
+            },
+          },
+        },
+      });
+    }
+    return pageResponse(
+      [makePaginatedPR(71, 120), makePaginatedPR(72, 120, 5000), makePaginatedPR(73, 350)],
+      false,
+      null,
+    );
+  }) as unknown as typeof fetch);
+
+  expect(metrics.pullRows(repo, 71)[0].preliminary).toBeUndefined();
+  expect(metrics.pullRows(repo, 71)[0].eligibility).toEqual({
+    status: "waiting",
+    reason: "incomplete-files",
+    source: "preliminary",
+  });
+  expect(metrics.pullRows(repo, 72)[0].preliminary).toBeUndefined();
+  expect(metrics.pullRows(repo, 72)[0].eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-lines"],
+  });
+  expect(metrics.pullRows(repo, 73)[0].preliminary).toBeUndefined();
+  expect(metrics.pullRows(repo, 73)[0].eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-files"],
+  });
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+
+  // Poll 2: SHAs and updatedAt are unchanged, but file pages are now available.
+  // PRs #71 and #72 must retry via singlePRQuery + moreFiles; PR #73 stays on
+  // the lightweight conflict-only path.
+  const singleFetchedPoll2: number[] = [];
+  const moreFilesPoll2: number[] = [];
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query OpenPRConflicts")) {
+      return pageResponse(
+        [71, 72, 73].map((num) => ({
+          number: num,
+          state: "OPEN",
+          updatedAt: olderUpdated,
+          headRefName: `stitch/pr-${num}`,
+          headRefOid: `sha-${num}-v1`,
+          baseRefName: "develop",
+          baseRefOid: "base-v1",
+          isCrossRepository: false,
+          mergeable: num === 73 ? "CONFLICTING" : "MERGEABLE",
+        })),
+        false,
+        null,
+      );
+    }
+    if (body.query.includes("query PR(")) {
+      singleFetchedPoll2.push(body.variables.num);
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: makePaginatedPR(
+              body.variables.num,
+              120,
+              body.variables.num === 72 ? 5000 : 120,
+            ),
+          },
+        },
+      });
+    }
+    if (body.query.includes("query Files(")) {
+      moreFilesPoll2.push(body.variables.num);
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              headRefOid: `sha-${body.variables.num}-v1`,
+              baseRefOid: "base-v1",
+              files: {
+                totalCount: 120,
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: secondPage.map((f) => ({ ...f })),
+              },
+            },
+          },
+        },
+      });
+    }
+    return pageResponse(
+      [makePR(900, { state: "MERGED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+      true,
+      "c-stale",
+    );
+  }) as unknown as typeof fetch);
+
+  expect(singleFetchedPoll2.sort((a, b) => a - b)).toEqual([71, 72]);
+  expect(moreFilesPoll2.sort((a, b) => a - b)).toEqual([71, 72]);
+
+  const recovered71 = metrics.pullRows(repo, 71)[0];
+  expect(recovered71.preliminary?.files).toBe(120);
+  expect(recovered71.scope).toEqual({ status: "ok" });
+  expect(recovered71.eligibility).toEqual({ status: "eligible", source: "preliminary" });
+
+  const recovered72 = metrics.pullRows(repo, 72)[0];
+  expect(recovered72.preliminary?.files).toBe(120);
+  expect(recovered72.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-lines"],
+  });
+
+  const patched73 = metrics.pullRows(repo, 73)[0];
+  expect(patched73.conflict).toBeTrue();
+  expect(patched73.preliminary).toBeUndefined();
+
+  // Poll 3: once assessments are complete, all three take the lightweight path.
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  let singleCallsPoll3 = 0;
+  let moreFilesCallsPoll3 = 0;
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.query.includes("query OpenPRConflicts")) {
+      return pageResponse(
+        [71, 72, 73].map((num) => ({
+          number: num,
+          state: "OPEN",
+          updatedAt: olderUpdated,
+          headRefName: `stitch/pr-${num}`,
+          headRefOid: `sha-${num}-v1`,
+          baseRefName: "develop",
+          baseRefOid: "base-v1",
+          isCrossRepository: false,
+          mergeable: num === 73 ? "CONFLICTING" : "MERGEABLE",
+        })),
+        false,
+        null,
+      );
+    }
+    if (body.query.includes("query PR(")) singleCallsPoll3++;
+    if (body.query.includes("query Files(")) moreFilesCallsPoll3++;
+    return pageResponse(
+      [makePR(900, { state: "MERGED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+      true,
+      "c-stale",
+    );
+  }) as unknown as typeof fetch);
+
+  expect(singleCallsPoll3).toBe(0);
+  expect(moreFilesCallsPoll3).toBe(0);
+});
