@@ -5,6 +5,7 @@ export const groupedSourceFiles = 30;
 export const filePageSize = 100;
 // Larger backends can be reviewed individually, with manual inspection.
 export const maxAutoMergeLines = 1250;
+// Aggregate budget for combining multiple PRs, including the result commit.
 export const maxBatchLines = 2500;
 // Result validation reads the commit's file list in one GitHub response.
 export const maxBatchFiles = 300;

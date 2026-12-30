@@ -219,3 +219,75 @@ test("a malformed or interrupted history page never advances the cursor", async 
   );
   expect(history.list(["repo"])).toMatchObject({ total: 1, pending: [] });
 });
+
+test("initial sync rejects incomplete merge evidence and retries from the beginning", async () => {
+  for (const problem of ["missing", "repeated", "timestamp"]) {
+    const metrics = new Metrics(new Database(":memory:"));
+    const request = (async () =>
+      problem === "timestamp"
+        ? page([{ ...merged(1), mergedAt: null }])
+        : Response.json({
+            data: {
+              repository: {
+                pullRequests: {
+                  nodes: [merged(1)],
+                  pageInfo: {
+                    hasNextPage: true,
+                    endCursor: problem === "missing" ? null : "stuck",
+                  },
+                },
+              },
+            },
+          })) as unknown as typeof fetch;
+    await expect(metrics.sync("repo", request)).rejects.toThrow(/cursor|Incomplete/);
+    expect(metrics.merges.list(["repo"])).toMatchObject({ total: 0, pending: ["repo"] });
+    expect(metrics.syncStatuses()[0].state).toBe("error");
+    await metrics.sync("repo", (async () =>
+      page([merged(1), merged(2)])) as unknown as typeof fetch);
+    expect(metrics.merges.list(["repo"])).toMatchObject({ total: 2, pending: [] });
+  }
+});
+
+test("a cursor cycle cannot complete initial history or advance a restarted backfill", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const keys = ["A", "B", "A", null];
+  let calls = 0;
+  await expect(
+    metrics.sync("repo", (async () => page([merged(1)], keys[calls++])) as unknown as typeof fetch),
+  ).rejects.toThrow("cursor");
+  expect(calls).toBe(3);
+  expect(metrics.merges.list(["repo"])).toMatchObject({ total: 0, pending: ["repo"] });
+  const backfill = (cursor: string | null, n: number) =>
+    new MergeHistory(db).backfill(
+      "repo",
+      async () => ({ nodes: [merged(n)], pageInfo: { hasNextPage: !!cursor, endCursor: cursor } }),
+      () => false,
+    );
+  await backfill("A", 1);
+  await backfill("B", 2);
+  await expect(backfill("A", 3)).rejects.toThrow("cursor");
+  expect(metrics.merges.list(["repo"])).toMatchObject({ total: 2, pending: ["repo"] });
+  await backfill(null, 3);
+  expect(metrics.merges.list(["repo"])).toMatchObject({ total: 3, pending: [] });
+});
+
+test("a resumed pre-upgrade cursor participates in cycle detection across restarts", async () => {
+  const db = new Database(":memory:");
+  db.run(`CREATE TABLE github_merge_history(repo TEXT PRIMARY KEY, cursor TEXT);
+          INSERT INTO github_merge_history VALUES('repo','A')`);
+  const resume = (after: string, next: string | null, num: number) =>
+    new MergeHistory(db).backfill(
+      "repo",
+      async (cursor) => {
+        expect(cursor).toBe(after);
+        return { nodes: [merged(num)], pageInfo: { hasNextPage: !!next, endCursor: next } };
+      },
+      () => false,
+    );
+  await resume("A", "B", 1);
+  await expect(resume("B", "A", 2)).rejects.toThrow("Repeated GitHub merge cursor");
+  expect(new MergeHistory(db).list(["repo"])).toMatchObject({ total: 1, pending: ["repo"] });
+  await resume("B", null, 3);
+  expect(new MergeHistory(db).list(["repo"])).toMatchObject({ total: 2, pending: [] });
+});

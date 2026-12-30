@@ -3,10 +3,16 @@ import { activeSql, hasTable } from "./schema";
 
 // A single worker replica runs independent timers. Claim synchronously before
 // the first await. Persisted workflow state protects work between callbacks.
-type Workflow = "batch" | "loop" | "dependency" | "release" | "repair" | "review";
+type Workflow = "batch" | "loop" | "dependency" | "release" | "repair" | "review" | "task";
 
 export class RepoTurns {
-  private owners = new Set<string>();
+  private owners = new Map<
+    string,
+    {
+      current?: () => boolean;
+      effect?: { release: () => void; pending: number; flow: "loop" | "task" };
+    }
+  >();
   blocked = (_repo: string, _flow: Workflow) => false;
 
   planner?: {
@@ -15,19 +21,53 @@ export class RepoTurns {
     elapsed?: (repo: string, since: number) => number;
   };
   private waiting = new Set<() => void>();
-  async acquire(repo: string, flow: Workflow, current: () => boolean) {
+  async acquire(repo: string, request: Workflow | "scan", current: () => boolean) {
+    const flow = request === "scan" ? "loop" : request;
     while (current()) {
-      const done = this.claim(repo, flow);
+      const done = this.enter(repo, flow, request === "scan" ? current : undefined);
       if (done || !this.planner || !this.owners.size || this.blocked(repo, flow)) return done;
       await new Promise<void>((wake) => this.waiting.add(wake));
     }
   }
+
+  // The worker keeps its local mutex during discovery. The PC can take a
+  // queued offer right up to the transaction that authorizes a real send.
+  reserveLoop(repo: string, flow: "task" | "loop") {
+    const owner = this.owners.get(repo);
+    if (!this.planner) return () => {};
+    if (!owner) return;
+    if (!owner.current) return () => {}; // Already leased by a task-only pass.
+    if (!owner.current() || this.blocked(repo, flow)) return;
+    // One operation can update several insights concurrently.
+    if (!owner.effect) {
+      const { db, limit } = this.planner;
+      const release = reserveProject(db, repo, flow, limit(), true);
+      if (!release) return;
+      owner.effect = { release, pending: 0, flow };
+    }
+    const effect = owner.effect;
+    if (flow !== effect.flow || (flow !== "task" && effect.pending)) return;
+    effect.pending++;
+    return () => {
+      if (--effect.pending === 0) {
+        effect.release();
+        delete owner.effect;
+      }
+    };
+  }
+
   claim(repo: string, flow: Workflow) {
+    return this.enter(repo, flow);
+  }
+
+  private enter(repo: string, flow: Workflow, current?: () => boolean) {
     if (this.owners.has(repo) || this.blocked(repo, flow)) return;
-    const release =
-      this.planner && reserveProject(this.planner.db, repo, flow, this.planner.limit());
-    if (this.planner && !release) return;
-    this.owners.add(repo);
+    let release: (() => void) | undefined;
+    if (!current && this.planner) {
+      release = reserveProject(this.planner.db, repo, flow, this.planner.limit());
+      if (!release) return;
+    }
+    this.owners.set(repo, { current });
     return () => {
       if (!this.owners.delete(repo)) return;
       release?.();
@@ -50,9 +90,10 @@ export function pcReviewBlocked(
   pr?: number,
   offered?: number,
   identity?: string,
+  kind?: string,
 ) {
   const independent = !!(pr && identity && independentReview(db, repo, pr, identity));
-  if (!pcCapacity(db, repo, offered, independent)) return true;
+  if (!pcCapacity(db, repo, offered, independent, kind)) return true;
   const group = activeProjectBatch(db, repo);
   if (group && (independent || !group.members.some((m) => m.pr === pr))) return true;
   if (

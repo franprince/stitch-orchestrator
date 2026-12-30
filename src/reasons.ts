@@ -14,6 +14,7 @@ export type BatchReasonCode =
   | "incomplete_patch"
   | "missing_files"
   | "missing_files_unverified"
+  | "invalid_diff_size"
   | "diff_too_large"
   | "verified_test_changed"
   | "requeued_develop_advanced"
@@ -52,6 +53,7 @@ export const BATCH_REASON_CODES: readonly BatchReasonCode[] = [
   "incomplete_patch",
   "missing_files",
   "missing_files_unverified",
+  "invalid_diff_size",
   "diff_too_large",
   "verified_test_changed",
   "requeued_develop_advanced",

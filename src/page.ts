@@ -291,7 +291,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad por proyecto y panel</h4>
-            <p>En <strong>Resumen</strong>, abrí una tarjeta para consultar la actividad del proyecto y sus accesos. Los contadores abren las colas de Stitch. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
+            <p>En <strong>Resumen</strong>, elegí una tarjeta para ver la actividad del proyecto y sus accesos debajo de todas las tarjetas. Elegí otra para cambiar el detalle o volvé a pulsar la misma para cerrarlo. Los contadores abren las colas de Stitch. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
@@ -313,9 +313,9 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <p>En la PC, <code>python3 ~/.local/share/stitch-ci/timings.py --actions</code> muestra los tiempos por job y las pausas del monitor.</p>
             <div class="help-details-body">
               <p>Con el monitor activo, la PC espera un minuto seguido por debajo de 76 °C antes de iniciar cada VM. Ajusta la VM entre 2 y 6 GiB según la memoria libre, espera para iniciarla si hay menos de 4 GiB disponibles y pausa el trabajo a los 80 °C. En PRs y lotes de Loop con CI administrado, si solo fallan pruebas de Vitest por timeout durante una pausa térmica comprobada, Stitch puede repetir el CI una vez. Espera un minuto por debajo de 76 °C y exige que el nuevo intento pase. Si la PC descarta el reintento, Stitch procesa el fallo en el ciclo siguiente. Si falta información, espera hasta diez minutos desde el fallo.</p>
-              <p>Todos los proyectos usan el mismo planificador. Elegí los proveedores en Configuración. Si pasan cinco minutos sin otro PR compatible, Loop puede elegir el PR individual. Si otra tarea interrumpe la espera, conserva el tiempo para el mismo PR, commit y base. Vuelve a verificar la aprobación y elige el lote o el PR listo antes de iniciar otra corrección. Mientras se valida el lote, solo se comprueban sus integrantes. Los demás PRs y correcciones esperan. Antes de integrar vuelve a comprobar la tarea, el commit, la base y el CI. El worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. Una vez aprobado, conserva el turno para CI antes de iniciar otra tarea. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
-              <p>Cuando se retira una edición ajena en una prueba, Loop verifica el cambio y sigue pidiendo cobertura funcional de la tarea original.</p>
-              <p>Si un PR supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Si la tarea terminó y la revisión quedó en espera, puede recordar una vez la prueba pedida en un commit anterior tras comprobar que todavía falta. Al retomar una espera guardada verifica también la entrega del pedido original. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
+              <p>Todos los proyectos usan el mismo planificador. Elegí los proveedores en Configuración. Loop agrupa hasta cuatro PRs compatibles. Espera cinco minutos por otro PR solo si puede agruparlos. Conserva el tiempo si otra tarea interrumpe la espera y siguen vigentes el PR, el commit y la base. Antes de otra corrección, verifica la aprobación y selecciona el lote o el PR individual listo. Durante el CI solo comprueba los integrantes del lote. El plazo es de una hora desde la última espera confirmada de la PC y de 24 horas en total.</p>
+              <p>Si Stitch actualiza el PR individual con develop, reserva su turno hasta 15 minutos para la nueva revisión. El commit requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante una hora para PRs de Loop, salvo en <strong>Solo GitHub</strong>.</p>
+              <p>Si falta evidencia en una tarea fallida o sigue pendiente una prueba tras la aclaración, el worker puede pedir cambios a la tarea original después de 15 minutos. Comprueba la entrega del pedido anterior y registra cada envío por commit. Si la tarea terminó con la revisión en espera, puede recordar una vez una prueba pendiente. Si se retira una edición ajena en pruebas, verifica la reversión y exige cobertura de la tarea original. Un fallo al instalar dependencias impide integrar hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
               <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
               <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta el resultado. Puede actualizar la rama aprobada con develop si el proyecto cumple los requisitos. El nuevo commit requiere revisión y CI. Si la preparación falla antes de publicar, el proyecto cede el turno y el mismo commit espera cinco minutos. Un envío sin confirmar conserva la reserva.</p>
@@ -350,7 +350,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <summary><span>Detalles técnicos: reintentos y límites de API</span>${icon("next")}</summary>
             <div class="help-details-body">
               ${reviewHelp.sync}
-              <p>Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora) y pausa sondeos, inicios, políticas y feedback; si se limita el descarte de una sugerencia, solo espera esa sugerencia y el plazo sobrevive a reinicios. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos.</p>
+              <p>Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora) y pausa sondeos, inicios, políticas y feedback; si se limita el descarte de una sugerencia, solo espera esa sugerencia y el plazo sobrevive a reinicios. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos; desde los avisos o el historial de descartes podés reintentar el descarte u ocultar el aviso.</p>
               <p>Al revisar una prueba, Loop distingue los mensajes de error que debe comprobar y las entradas nuevas aunque se repita el resultado esperado. El revisor comprueba que la prueba detecte el defecto y el CI sigue siendo obligatorio.</p>
               <p>Cuando se retira una edición ajena en pruebas, Loop comprueba la reversión y exige cobertura nueva de la tarea original. Si persiste un problema de regresión o de archivos protegidos sin un nuevo commit, el worker puede pedir una sola aclaración tras 15 minutos; tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización.</p>
             </div>
@@ -387,7 +387,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         </div>
         <ol class="steps">
           <li data-help-item>${icon("layers")}<strong>Selección de PRs</strong>
-            <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>; si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
+            <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>; si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores.</p>
             ${reviewHelp.history}
             <a class="text-link" href="#procesamiento" id="technical-history">Ver diagnóstico de integraciones ${icon("arrow")}</a>
           </li>
@@ -472,7 +472,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       </div>
     </div>
   </div>
-</dialog>`;
+</dialog>`.replace(/\n[ \t]+/g, "\n");
 
 export function dashboardPage(
   data: DashboardSnapshot,

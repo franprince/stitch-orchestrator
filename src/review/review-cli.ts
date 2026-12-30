@@ -2,6 +2,10 @@ import { mkdtemp, open, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// This module also ships with the standalone PC reviewer. Keep its imports self-contained.
+export const executionRisk =
+  "Evaluá qué ejecuta el cambio, también en scripts y pruebas. No apruebes si altera comandos de instalación, permisos, acceso a secretos, despliegues o controles de CI. Distinguí esos efectos de cambios descriptivos o datos sintéticos.";
+
 const AUTH_CACHE_TTL_MS = 60_000;
 const authCache = new Map<string, number>();
 const authInFlight = new Map<string, Promise<void>>();

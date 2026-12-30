@@ -149,7 +149,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
     draft: false,
     title: "Archive",
     changed_files: 3,
-    additions: 1300,
+    additions: 2274,
     deletions: 260,
     base: { ref: "develop" },
     head: { ref: "stitch/change", sha, repo: { full_name: fullName(repo) } },
@@ -171,7 +171,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
           message: "Stitch-Result: id ok\nClaude-Session: https://claude.ai/code/session_123",
         },
         parents: [{ sha: "base" }],
-        stats: { total: 1560 },
+        stats: { total: 2534 },
         files,
       };
     throw Error(path);
@@ -791,7 +791,7 @@ test("large UI and test changes get their own review without swallowing another 
     if (change === "files") {
       pulls[0].paths = Array.from({ length: 46 }, (_, i) => "tests/server/suite" + i + ".test.ts");
       pulls[0].changed_files = 46;
-    } else pulls[0].additions = 1350;
+    } else pulls[0].additions = 2534;
     const plan = await worker.plan(repo);
     expect(plan?.items.map((i) => i.pr)).toEqual([1]);
     await worker.launch(plan!);
@@ -1082,13 +1082,31 @@ test("a deferred Astra head does not strand an older admitted direct recovery", 
   }
 });
 
+test("four PR projects start while Loop tasks own two other projects", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  for (const repo of [...repos, "first", "second"])
+    registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET tasks=1 WHERE repo='first'");
+  db.run("UPDATE project_registry SET tasks=2,task_pr=4 WHERE repo='second'");
+  worker.turns.planner = { db, limit: () => 4 };
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(4);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos].sort());
+});
+
 test("a temporary planner claim cannot hide the fourth runnable project", async () => {
   const { worker, configure, dispatched } = projects();
   const { db } = worker.q;
   configure("limit=0&parallelBatches=4");
   const peer = "bookmark-save";
   for (const repo of [...repos, peer]) registeredProject(db, repo, "ws-" + repo, false);
-  db.run("UPDATE project_registry SET tasks=1 WHERE repo=?", [peer]);
+  db.run("UPDATE project_registry SET ci_pr=1,ci_at=? WHERE repo=?", [Date.now(), peer]);
   worker.turns.planner = { db, limit: () => 4 };
   const plan = worker.plan.bind(worker);
   const slow = Promise.withResolvers<void>();

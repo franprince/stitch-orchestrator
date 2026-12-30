@@ -1187,7 +1187,7 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
           pullRequests: {
             pageInfo: { hasNextPage: false },
             nodes: [
-              mkNode(101, sha("a"), [{ path: "package.json", changeType: "MODIFIED" }], 1, 10),
+              mkNode(101, sha("a"), [{ path: ".npmrc", changeType: "MODIFIED" }], 1, 10),
               mkNode(
                 102,
                 sha("b"),
@@ -1272,7 +1272,7 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
     .join("\n");
   const serialized = JSON.stringify(snap) + "\n" + rawMetrics;
   for (const path of [
-    "package.json",
+    ".npmrc",
     ".github/workflows/ci.yml",
     "src/migrations/001.sql",
     "src/clean.ts",
@@ -1284,19 +1284,22 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
 test("dashboard UI renders eligibility badges, blocker details without 1h wait text, and eligibility filter", async () => {
   const { panel, send, login } = setup();
   const db = panel.worker.q.db;
+  const openPR = {
+    repo,
+    base: "develop",
+    state: "OPEN",
+    draft: false,
+    reviewed: false,
+    modified: false,
+    rejected: false,
+  };
   const rows = [
     {
-      repo,
+      ...openPR,
       num: 201,
       title: "Touches restricted file",
       sha: "a".repeat(40),
-      base: "develop",
       updated: "2026-12-17T10:00:00Z",
-      state: "OPEN",
-      draft: false,
-      reviewed: false,
-      modified: false,
-      rejected: false,
       eligibility: {
         status: "excluded",
         reasons: ["restricted-paths"],
@@ -1307,20 +1310,14 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       },
     },
     {
-      repo,
+      ...openPR,
       num: 202,
       title: "Too large and renamed",
       sha: "b".repeat(40),
-      base: "develop",
       updated: "2026-12-17T10:01:00Z",
-      state: "OPEN",
-      draft: false,
-      reviewed: false,
-      modified: false,
-      rejected: false,
       eligibility: {
         status: "excluded",
-        reasons: ["too-many-files", "too-many-lines", "renamed-files"],
+        reasons: ["too-many-files", "renamed-files"],
         files: 305,
         lines: 2700,
         renamed: 2,
@@ -1328,17 +1325,11 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       },
     },
     {
-      repo,
+      ...openPR,
       num: 203,
       title: "Waiting solo PR",
       sha: "c".repeat(40),
-      base: "develop",
       updated: "2026-12-17T10:02:00Z",
-      state: "OPEN",
-      draft: false,
-      reviewed: false,
-      modified: false,
-      rejected: false,
       eligibility: {
         status: "waiting",
         reason: "solo-wait",
@@ -1347,17 +1338,11 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       },
     },
     {
-      repo,
+      ...openPR,
       num: 204,
       title: "Blocked by integration PR",
       sha: "d".repeat(40),
-      base: "develop",
       updated: "2026-12-17T10:03:00Z",
-      state: "OPEN",
-      draft: false,
-      reviewed: false,
-      modified: false,
-      rejected: false,
       eligibility: {
         status: "waiting",
         reason: "integrating",
@@ -1530,7 +1515,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   api.prDetail(r202);
   const detail202 = getEl("detail-content").textContent;
   expect(detail202).toContain("299 archivos");
-  expect(detail202).toContain("2500 líneas");
+  expect(detail202).not.toContain("2500 líneas");
   expect(detail202).toContain("renombrados");
   expect(detail202).not.toContain("después de una hora");
 
@@ -1587,7 +1572,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   assertWaitState(
     { status: "waiting", source: "worker", reason: "batch-capacity" },
     "Sin lugar en este ciclo",
-    "Este PR es apto. Espera al próximo ciclo porque se alcanzó el límite de PRs.",
+    "Este PR es apto. No entra en el lote actual y queda para otro ciclo.",
   );
   assertWaitState(
     { status: "waiting", source: "worker", reason: "reserved" },
@@ -1610,8 +1595,30 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   const soloCell = api.reason({ ...r203, eligibility: soloPositive });
   expect(soloCell.textContent).toContain("En espera · faltan 7 min");
   expect(soloCell.title).toBe(
-    "Este PR es apto para agrupación. Está en espera (faltan 7 min) por si aparece otro PR compatible antes de revisarlo solo.",
+    "Este PR está en espera (faltan 7 min) por si aparece otro PR compatible antes de revisarlo solo.",
   );
+  const large = {
+    ...r203,
+    preliminary: {
+      level: "complex",
+      reasons: ["large-diff"],
+      individual: true,
+      lines: 2534,
+      files: 4,
+    },
+  };
+  expect(api.reason({ ...large, eligibility: soloPositive }).title).toContain(
+    "plazo de revisión individual",
+  );
+  for (const eligibility of [
+    { status: "eligible", source: "preliminary" },
+    { status: "waiting", reason: "batch-capacity", source: "worker" },
+  ]) {
+    const row = { ...large, eligibility };
+    expect(api.reason(row).textContent).toContain("Revisión individual");
+    api.prDetail(row);
+    expect(getEl("detail-content").textContent).toContain("2534 líneas");
+  }
   api.prDetail({ ...r203, eligibility: soloPositive });
   expect(getEl("detail-content").textContent).toContain(
     `Sin integración para este commit. ${soloCell.title}`,
@@ -1636,16 +1643,12 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
     "Apto · próximo ciclo",
     "Este PR es apto para agrupación automática. Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
   );
-  assertWaitState(
-    { status: "waiting", source: "worker", reason: "unknown-reason" },
-    "En espera",
-    "Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
-  );
-  assertWaitState(
-    { status: "waiting", source: "worker", reason: "toString" },
-    "En espera",
-    "Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
-  );
+  for (const reason of ["unknown-reason", "toString"])
+    assertWaitState(
+      { status: "waiting", source: "worker", reason },
+      "En espera",
+      "Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
+    );
   api.data.quota = { ...prevQuota, batchSize: 1, singleMinutes: 0 };
   assertWaitState(
     { status: "eligible", source: "worker" },
@@ -4121,15 +4124,18 @@ test("bulk actions overlap queues while open worker integrations stay read-only"
   }
 });
 
-test("a parallel review uses its own dashboard turn without counting another project", () => {
+test("a parallel review uses one turn and keeps Loop tasks in their own meter", () => {
   const sample = sampleSnapshot();
   const h = createPanelHarness({
     ...sample,
-    quota: { ...sample.quota, activeRepos: [repo], usedTurns: 2 },
+    quota: { ...sample.quota, activeRepos: [repo], usedTurns: 1 },
+    loopCapacity: { active: 3, limit: 10, projects: {} },
     turns: [{ repo, status: "active", eligible: 1, reason: "Codex revisa #8" }],
   });
-  expect(collectText(h.elements.get("global-limits"))).toContain("Turnos de proyecto2/2");
-  expect(h.elements.get("turn-free").textContent).toContain("Sin turnos libres");
+  const limits = collectText(h.elements.get("global-limits"));
+  expect(limits).toContain("Turnos de proyecto1/2");
+  expect(limits).toContain("Tareas de Loop3/10");
+  expect(h.elements.get("turn-free").textContent).toContain("1 turno libre");
 });
 
 test("Resumen links off-page PC checks, Loop status, direct deployments and global limits", () => {
@@ -4139,6 +4145,13 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   const h = createPanelHarness({
     ...sample,
     currentBatches: [],
+    oldestPR: {
+      [repo]: {
+        num: 156,
+        createdAt: new Date(at - 3 * 86400000).toISOString(),
+        reason: "Requiere revisión manual.",
+      },
+    },
     turnBatches: { "batch-1": sample._allBatches[0] },
     turns: [{ repo, status: "pc", batchId: "batch-1", pcUntil: at + 120000 }],
     loopRepos: [repo],
@@ -4155,6 +4168,7 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   const get = (id: string) => h.elements.get(id);
   const board = get("project-board");
   const text = collectText(board);
+  expect(text).toContain("Más antiguo · #156 · abierto hace 3 días · Requiere revisión manual.");
   expect(text).toContain("Óptimos 1/3");
   expect(text).toContain("1 bloqueado · 1 tarea en curso");
   expect(text).toContain("CI en PC · no ocupa turno");
@@ -7986,7 +8000,16 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
     commits: { totalCount: 1 },
   };
   const pullRequests = {
-    nodes: [pr, { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" }],
+    nodes: [
+      pr,
+      {
+        ...pr,
+        number: 25,
+        state: "MERGED",
+        mergedAt: "2026-12-17T18:00:00Z",
+        updatedAt: "2026-12-17T18:00:00Z",
+      },
+    ],
     pageInfo: { hasNextPage: false },
   };
   const request = async () => Response.json({ data: { repository: { pullRequests } } });
@@ -8419,27 +8442,31 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
   expect(get("loop-import").hidden).toBeFalse();
   await get("loop-import").onclick();
   for (const attempt of [1, 2]) {
-    const [pick, other] = dialog().querySelectorAll("input");
-    expect(dialog().querySelectorAll("input")).toHaveLength(2);
+    const d = dialog();
+    const inp = d.querySelectorAll("input");
+    const [pick, other] = inp;
+    expect(inp).toHaveLength(2);
     expect(other.disabled).toBeFalse();
-    expect(allText(dialog())).toContain("Configuradas en el servidor (1)");
-    expect(allText(dialog())).toContain("Configurada en el servidor");
-    const [, retry, submit] = dialog().querySelectorAll("button");
+    expect(allText(d)).toContain("Configuradas en el servidor (1)");
+    expect(allText(d)).toContain("Configurada en el servidor");
+    const [, retry, submit] = d.querySelectorAll("button");
     expect(submit.disabled).toBeTrue();
     pick.checked = true;
     pick.onchange();
     expect(submit.disabled).toBeFalse();
     await submit.onclick();
-    expect(submissions.at(-1)?.getAll("pick")).toEqual(["pick-" + attempt]);
-    expect(submissions.at(-1)?.get("confirm")).toBe("import:1");
-    expect(submissions.at(-1)?.get("csrf")).toBe(snapshot.csrf);
+    const s = submissions.at(-1);
+    expect(s?.getAll("pick")).toEqual(["pick-" + attempt]);
+    expect(s?.get("confirm")).toBe("import:1");
+    expect(s?.get("csrf")).toBe(snapshot.csrf);
     if (attempt === 1) {
       expect(retry.hidden).toBeFalse();
       await retry.onclick();
     }
   }
   expect(get("detail").open).toBeFalse();
-  expect(get("loop-list").querySelectorAll("input")[0].disabled).toBeTrue();
+  expect(get("loop-list").querySelectorAll("input")).toEqual([]);
+  expect(allText(get("loop-list"))).toContain("Ver detalle");
   expect(get("repo").children.some((o: { value: string }) => o.value === "new-app")).toBeTrue();
 });
 
@@ -28752,21 +28779,46 @@ test("panel.css stacks full-width .picker above #loop-settings at max-width: 600
 test("Resumen keeps all GitHub merges separate from technical and PR queries", () =>
   exerciseMergeOverview(createPanelHarness));
 
-test("the project overview keeps disclosures across refresh and scopes totals to one project", async () => {
+test("one project detail follows all cards, survives refresh and respects the project filter", async () => {
   const initial = sampleSnapshot();
   const h = createPanelHarness(initial);
   const get = (id: string) => h.elements.get(id);
-  const rows = () => get("project-board").children;
-  expect(rows().length).toBe(initial.prRepos.length);
-  expect(rows()[0].tagName).toBe("DETAILS");
-  expect(rows()[0].open).toBeFalse();
-  rows()[0].open = true;
+  const board = get("project-board");
+  const cards = () => board.children[0].children;
+  const panels = () => board.children.slice(1);
+  const selected = (index: number) => {
+    expect(board.children[0].className).toBe("project-cards");
+    expect(panels().filter((p: any) => !p.hidden)).toHaveLength(index < 0 ? 0 : 1);
+    for (const [i, card] of cards().entries()) {
+      expect(card.getAttribute("aria-controls")).toBe(panels()[i].id);
+      expect(card.getAttribute("aria-expanded")).toBe(String(i === index));
+      expect(panels()[i].hidden).toBe(i !== index);
+    }
+  };
+  expect(cards()).toHaveLength(initial.prRepos.length);
+  selected(-1);
+  cards()[1].click();
+  selected(1);
+  cards()[0].click();
+  selected(0);
+  panels()[0].children[1].scrollTop = 24;
   await h.api.refresh();
-  expect(rows()[0].open).toBeTrue();
+  selected(0);
+  expect(panels()[0].children[1].scrollTop).toBe(24);
+  panels()[0].onkeydown({ key: "Escape" });
+  selected(-1);
+  expect(h.document.activeElement).toBe(cards()[0]);
+  cards()[1].click();
+  panels()[1].children[0].lastElementChild.click();
+  selected(-1);
+  expect(h.document.activeElement).toBe(cards()[1]);
   get("repo").value = initial.prRepos[0];
   h.api.display();
-  expect(rows()).toHaveLength(1);
-  expect(rows()[0].open).toBeTrue();
+  expect(cards()).toHaveLength(1);
+  selected(0);
+  cards()[0].click();
+  h.api.display();
+  selected(-1);
   expect(collectNodes(get("project-board"), (el) => el.dataset?.status)).toHaveLength(0);
   const counts = collectNodes(get("pr-overview"), (el) => !!el.dataset?.status);
   expect(counts).toHaveLength(4);

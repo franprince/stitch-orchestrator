@@ -565,7 +565,7 @@ test("a comment without findings can escalate once, never overriding a negative 
 });
 
 test("only globals changes for browser scripts are automatic in biome.json", async () => {
-  for (const change of ["globals", "linter", "files", "other"]) {
+  for (const change of ["globals", "review-ui", "linter", "files", "other"]) {
     const { manual, state, file } = automatic();
     file.filename = "biome.json";
     const api = manual.client(num);
@@ -577,11 +577,13 @@ test("only globals changes for browser scripts are automatic in biome.json", asy
         overrides: [
           {
             includes: [
-              change === "other"
-                ? "src/worker.ts"
-                : head && change === "files"
-                  ? "src/ui/selector.js"
-                  : "src/ui/loops.js",
+              change === "review-ui"
+                ? "src/review/ui/actions.js"
+                : change === "other"
+                  ? "src/worker.ts"
+                  : head && change === "files"
+                    ? "src/ui/selector.js"
+                    : "src/ui/loops.js",
             ],
             javascript: { globals: head ? ["newHelper"] : ["oldHelper"] },
           },
@@ -594,7 +596,9 @@ test("only globals changes for browser scripts are automatic in biome.json", asy
       };
     };
     await manual.advance(linked, authorized, allowScope);
-    expect(state.writes).toEqual(change === "globals" ? [[num, sha]] : []);
+    expect(state.writes).toEqual(
+      change === "globals" || change === "review-ui" ? [[num, sha]] : [],
+    );
   }
 });
 
@@ -1145,5 +1149,51 @@ test("automatic merge re-reads feedback after CI and aborts when an objection ar
       result: "stale",
       writes: [],
     });
+  }
+});
+
+test("required review is a temporary wait until approval on the same SHA", async () => {
+  const { manual, state } = automatic();
+  expect(
+    await manual.advance({ ...linked, reviewDecision: "REVIEW_REQUIRED" }, () => true, allowScope),
+  ).toBe("review_pending");
+  expect(state.writes).toEqual([]);
+  await manual.advance({ ...linked, reviewDecision: "APPROVED" }, () => true, allowScope);
+  expect(state.writes).toEqual([[num, sha]]);
+});
+
+test("a refresh slot occupied by another PR yields, while the same head waits for its write", async () => {
+  const { manual, state, controls } = automatic();
+  state.pull.base = { ref: "develop", sha: other };
+  const db = new Queue().db;
+  const boot = () => new OrchestratorReviews(db, controls, manual.client, manual.mergePull);
+  const first = boot();
+  const now = Date.now();
+  db.run("INSERT INTO orchestrator_refreshes VALUES(?,?,?,?)", [num + 1, sha, other, now]);
+  expect(first.nextRefreshAt()).toBe(now + 300000);
+  expect(await first.advance(linked, authorized, allowScope)).toBe("refreshing");
+  db.run("UPDATE orchestrator_refreshes SET num=?", [num]);
+  expect(await boot().advance(linked, authorized, allowScope)).toBe("waiting");
+  expect(state.writes).toEqual([]);
+});
+
+test("a live bot review retains the turn even before GraphQL reports it", async () => {
+  for (const codexReview of ["CLEAN", "RUNNING"] as const) {
+    const { manual, state, ok } = automatic();
+    state.reviews = [];
+    state.comments = [
+      {
+        id: 100,
+        user: ok.user,
+        body:
+          "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+          JSON.stringify({ code_review: { commit_sha: sha, status: "running" } }) +
+          " -->\n",
+      },
+    ];
+    expect(await manual.advance({ ...linked, codexReview }, authorized, allowScope)).toBe(
+      "waiting",
+    );
+    expect(state.writes).toEqual([]);
   }
 });
