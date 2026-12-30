@@ -1,6 +1,9 @@
 import { batchBranch } from "./pc-ci";
+import { dependencyCutoff } from "./project-evidence";
 import { groupOffers } from "./project-planner";
 import { projectProfile, releaseRunner } from "./project-profiles";
+import { rolloutLocked } from "./rollout-guard";
+import { owns, storedRole } from "./worker-role";
 // Read-only polling. Only a fresh combined request can claim a PR turn.
 // Never send patches, tokens or routine details to the runner host.
 
@@ -54,7 +57,8 @@ export function runnerRouting(db: Database, enabled: string[]) {
   const direct = directPCProjects(db);
   const eligible = activeProjects(db, enabled, true).filter((repo) => direct.has(repo));
   const policies = projectPolicies(db);
-  const routes = knownRoutes(db);
+  const role = storedRole(db);
+  const routes = knownRoutes(db)?.filter((r) => owns(role, r));
   return {
     ...(routes && { billingManaged: routes.map(fullName) }),
     billingRouting: eligible.map(fullName),
@@ -100,6 +104,7 @@ export function requests(
   const byName = new Map(repos.map((repo) => [fullName(repo), repo]));
   let offerGroup: ReturnType<typeof groupOffers> | undefined;
   const offers: (ReturnType<typeof candidates>[number] & { groupOffer?: string })[] = [];
+  if (rolloutLocked(db)) return offers;
   for (const item of candidates(db, enabled, publish, registered)) {
     const project = byName.get(item.repo);
     if (members && !project) continue;
@@ -132,6 +137,7 @@ export function requests(
 export function claimGroup(db: Database, id: string, enabled: string[]) {
   return db
     .transaction(() => {
+      if (rolloutLocked(db)) return null;
       const registered = verifiedProjects(db)?.map((m) => m.repo) ?? enabled;
       const target = requests(db, registered).find((item) => item.groupOffer === id);
       const repo = target && registered.find((r) => fullName(r) === target.repo);
@@ -156,6 +162,7 @@ export function releaseGroup(db: Database, token: string) {
   if (!hasTable(db, "pc_group_claims")) return false;
   return db
     .transaction(() => {
+      if (rolloutLocked(db)) return false;
       const released = db
         .query<{ repo: string }, [string]>(
           "DELETE FROM pc_group_claims WHERE token=? RETURNING repo",
@@ -225,7 +232,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
             condition +
             "pc IS NOT NULL AND updated>? ORDER BY updated DESC LIMIT 12",
         )
-        .all(project, Date.now() - 180000);
+        .all(project, dependency ? dependencyCutoff(Date.now()) : Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
         const request = JSON.parse(pc);
         const { run, attempt, checkIds, custom, inactive, direct, thermal } = request;
@@ -287,6 +294,7 @@ function eligibleLatestRelease(
   repo = releaseRunner,
 ): Release | undefined {
   if (
+    rolloutLocked(db) ||
     GITHUB_OWNER !== DEFAULT_GITHUB_OWNER ||
     !enabled.includes(repo) ||
     !publish.includes(repo) ||
@@ -436,21 +444,15 @@ export function snapshot(
   active: string[] = enabled,
   releases: string[] = [],
 ) {
-  const managed = managedProjects(db, enabled);
-  return {
-    ...runnerRouting(db, enabled),
-    loopChecks: pendingChecks(db, managed),
-    projects: managed.map(fullName),
-    production: productionRequest(db, enabled, releases),
-    releaseRecovery: disconnectRequest(db, enabled, releases),
-    fallback: activeProjects(db, enabled).map(fullName),
+  return db.transaction(() => ({
+    ...managedQueue(db, enabled, releases),
     requests: requests(
       db,
       enabled.filter((r) => active.includes(r)),
       enabled.filter((r) => releases.includes(r)),
       enabled,
     ),
-  };
+  }))();
 }
 
 export function declineThermal(db: Database, enabled: string[], id: string) {
@@ -473,6 +475,21 @@ export function declineThermal(db: Database, enabled: string[], id: string) {
       );
     })
     .immediate();
+}
+
+function managedQueue(db: Database, enabled: string[], releases: string[]) {
+  // A reserved volume is temporarily unavailable. Do not revoke billing
+  // routes, reset production backoff or advertise work from a partial read.
+  if (rolloutLocked(db)) return { unavailable: true, fallback: [] };
+  const managed = managedProjects(db, enabled);
+  return {
+    ...runnerRouting(db, enabled),
+    loopChecks: pendingChecks(db, managed),
+    projects: managed.map(fullName),
+    production: productionRequest(db, enabled, releases),
+    releaseRecovery: disconnectRequest(db, enabled, releases),
+    fallback: activeProjects(db, enabled).map(fullName),
+  };
 }
 
 if (import.meta.main) {
@@ -503,14 +520,7 @@ if (import.meta.main) {
           mode === "snapshot"
             ? snapshot(db, enabled, active, releases)
             : mode === "managed"
-              ? {
-                  ...runnerRouting(db, enabled),
-                  loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-                  projects: managedProjects(db, enabled).map(fullName),
-                  production: productionRequest(db, enabled, releases),
-                  releaseRecovery: disconnectRequest(db, enabled, releases),
-                  fallback: activeProjects(db, enabled).map(fullName),
-                }
+              ? db.transaction(() => managedQueue(db, enabled, releases))()
               : requests(
                   db,
                   enabled.filter((r) => active.includes(r)),

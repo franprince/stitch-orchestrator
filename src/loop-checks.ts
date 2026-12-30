@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { PCRequest } from "./pc-ci";
 import { fullName, openDatabase } from "./queue";
+import { rolloutLocked } from "./rollout-guard";
 import { hasTable } from "./schema";
 
 type Target = { repo: string; pr: number; branch: string; head: string; base: string };
@@ -81,7 +82,7 @@ export function requestChecks(db: Database, target: Target, check: LoopCheck) {
 }
 
 export function pendingChecks(db: Database, projects: string[]) {
-  if (!initialized(db)) return [];
+  if (!initialized(db) || rolloutLocked(db)) return [];
   const now = Date.now();
   return db
     .query<{ repo: string; id: string; data: string }, [number, number]>(
@@ -94,13 +95,18 @@ export function pendingChecks(db: Database, projects: string[]) {
 
 export function confirmChecks(db: Database, id: string) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid check request");
-  const now = Date.now();
-  return (
-    db.run(
-      "UPDATE loop_checks SET confirmed=? WHERE id=? AND confirmed=0 AND requested>? AND json_extract(data,'$.job') IS NOT NULL",
-      [now, id, now - pickup],
-    ).changes === 1
-  );
+  return db
+    .transaction(() => {
+      if (rolloutLocked(db)) return false;
+      const now = Date.now();
+      return (
+        db.run(
+          "UPDATE loop_checks SET confirmed=? WHERE id=? AND confirmed=0 AND requested>? AND json_extract(data,'$.job') IS NOT NULL",
+          [now, id, now - pickup],
+        ).changes === 1
+      );
+    })
+    .immediate();
 }
 
 if (import.meta.main) {

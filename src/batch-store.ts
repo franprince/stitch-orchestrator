@@ -493,6 +493,17 @@ export class BatchStore {
     return this.queryByRepos(repos, `json_extract(data, '$.state') IN (${heldSql})`);
   }
 
+  heldWithPC() {
+    return parseBatches(
+      this.db
+        .query<BatchRow, []>(
+          `SELECT data FROM batches WHERE json_extract(data, '$.state') IN (${heldSql})
+          AND json_extract(data, '$.pc') IS NOT NULL ORDER BY rowid DESC`,
+        )
+        .all(),
+    );
+  }
+
   findRecovering(repo: Repo) {
     return parseBatches(
       this.db

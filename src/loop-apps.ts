@@ -16,6 +16,7 @@ import {
   removeProjects,
 } from "./project-registry";
 import { fullName } from "./queue";
+import { owns, storedRole } from "./worker-role";
 
 type Workspace = { repo: string; workspace: string; branch: string };
 
@@ -39,6 +40,7 @@ export class LoopApps {
     return this.directory;
   }
   private managed = false;
+  private readonly role;
   private revision = 0;
   onChange?: () => void;
   private reload() {
@@ -81,7 +83,11 @@ export class LoopApps {
 
   async migrate() {
     const db = this.db;
-    initializeRegistry(db, [...this.enabled, ownRepo], this.configured);
+    initializeRegistry(
+      db,
+      [...this.enabled, ownRepo].filter((r) => owns(this.role, r)),
+      this.configured,
+    );
     this.managed = true;
     const revision = ++this.revision;
     if (this.stopped("*")) return this.reload();
@@ -145,12 +151,15 @@ export class LoopApps {
     db.run(`CREATE TABLE IF NOT EXISTS loop_imports (
       repo TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE
     )`);
+    this.role = storedRole(db);
     this.enabled = new Set(enabled);
     this.managed = !!registrations(db);
     this.repos = [];
     if (this.managed) this.reload();
     else {
-      this.repos.push(...new Set([...enabled.filter(configured), ownRepo]));
+      this.repos.push(
+        ...new Set([...enabled.filter(configured), ownRepo].filter((r) => owns(this.role, r))),
+      );
       for (const { repo, workspace } of bindings(db)) {
         if (this.repos.includes(repo) || configured(repo)) continue;
         this.saved.set(repo, workspace);
@@ -190,33 +199,35 @@ export class LoopApps {
     const registry = registrations(this.db, true);
     const records = new Map(registry?.map((r) => [r.repo, r]));
     const owners = new Map(bindings(this.db).map((r) => [r.workspace, r.repo]));
-    return [...Map.groupBy(apps, (a) => a.repo)].map(([repo, matches]) => {
-      const app = matches[0];
-      const owner = owners.get(app.workspace);
-      const ambiguous =
-        matches.length !== 1 ||
-        byId.get(app.workspace)?.length !== 1 ||
-        (owner !== undefined && owner !== repo);
-      const record = records.get(repo);
-      const restoring = record?.status === "removed" && this.stopped(repo);
-      const status = () => {
-        if (registry) {
-          if (record && record.status !== "removed") return "added";
-        } else {
-          if (this.saved.has(repo)) return "added";
-          if (
-            repo === ownRepo ||
-            this.configured(repo) ||
-            this.repos.some((r) => this.configured(r) === app.workspace)
-          )
-            return "configured";
-        }
-        if (ambiguous) return "ambiguous";
-        return this.stopped(repo) && !restoring ? "paused" : "available";
-      };
-      const key = createHash("sha256").update(JSON.stringify(app)).digest("hex");
-      return { ...app, key, status: status(), ambiguous, restoring, record };
-    });
+    return [...Map.groupBy(apps, (a) => a.repo)]
+      .filter(([repo]) => owns(this.role, repo))
+      .map(([repo, matches]) => {
+        const app = matches[0];
+        const owner = owners.get(app.workspace);
+        const ambiguous =
+          matches.length !== 1 ||
+          byId.get(app.workspace)?.length !== 1 ||
+          (owner !== undefined && owner !== repo);
+        const record = records.get(repo);
+        const restoring = record?.status === "removed" && this.stopped(repo);
+        const status = () => {
+          if (registry) {
+            if (record && record.status !== "removed") return "added";
+          } else {
+            if (this.saved.has(repo)) return "added";
+            if (
+              repo === ownRepo ||
+              this.configured(repo) ||
+              this.repos.some((r) => this.configured(r) === app.workspace)
+            )
+              return "configured";
+          }
+          if (ambiguous) return "ambiguous";
+          return this.stopped(repo) && !restoring ? "paused" : "available";
+        };
+        const key = createHash("sha256").update(JSON.stringify(app)).digest("hex");
+        return { ...app, key, status: status(), ambiguous, restoring, record };
+      });
   }
 
   async list() {

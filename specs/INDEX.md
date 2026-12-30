@@ -16,6 +16,7 @@
 | 2026-12-24 | [Independent dashboard](2026-12-24-independent-dashboard/spec.md)   | Done   | Automate verified dashboard-only releases with rollback and keep the worker manual.        |
 | 2026-12-24 | [Bounded repo sync](2026-12-24-bounded-concurrent-sync/spec.md)     | Done   | Bound CLI repository sync concurrency with failure isolation and in-memory write ordering. |
 | 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Resume approvals by age and release completed reviews without a verdict.                   |
+| 2026-12-30 | [Deferred worker](2026-12-30-deferred-worker/spec.md)               | Done   | Isolate orchestrator PRs and replace an idle worker after verification.                    |
 
 ## Outstanding rollout checks
 
@@ -23,6 +24,7 @@
 | ---------------------------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------- |
 | [Release PC CI](2026-12-23-release-pc-ci/tasks.md#rollout) | Pending verification       | Confirm the dispatcher installation, five post-merge job results and matching release record. |
 | [Custom CI](2026-12-24-custom-ci/tasks.md#rollout)         | Pending next image refresh | Build and smoke-test a separate runner image before switching.                                |
+| [Worker](2026-12-30-deferred-worker/tasks.md#rollout)      | Pending installation       | Verify separate registries, initial images, deferred deployment and recovery.                 |
 
 Record live evidence in the linked checklist before updating the rollout status here and in the feature spec. An unlisted feature has no rollout claim in this table.
 

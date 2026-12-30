@@ -190,3 +190,35 @@ test("a concurrent result preserves the correct delay after a failed pickup", as
     expect(delay).toBe(accepted ? 15000 : 300000);
   }
 });
+
+test("split review claims alternate and each completion returns to its own worker", async () => {
+  const claimed: boolean[] = [],
+    completed: boolean[] = [];
+  const slow = Promise.withResolvers<void>();
+  await dispatch(
+    async (cmd, body, maintainer = false) => {
+      if (cmd === "complete") {
+        const id = JSON.parse(body!).id;
+        expect(id).toBe((maintainer ? "b" : "a").repeat(64));
+        completed.push(maintainer);
+        if (maintainer) slow.resolve();
+        return true;
+      }
+      if (claimed.includes(maintainer)) return null;
+      claimed.push(maintainer);
+      return {
+        ...job,
+        id: (maintainer ? "b" : "a").repeat(64),
+        change: maintainer ? "self" : "other",
+      };
+    },
+    async ({ change }) => {
+      if (change === "other") await slow.promise;
+      return { review: "{}", durationMs: 1, model: "codex" };
+    },
+    () => {},
+    true,
+  );
+  expect(claimed).toEqual([false, true]);
+  expect(completed).toEqual([true, false]);
+});
