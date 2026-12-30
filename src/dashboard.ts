@@ -43,7 +43,7 @@ import {
 import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor } from "./processing";
-import { occupiedSlots, projectUsage } from "./project-planner";
+import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
 import { directPCProjects, parseNonNegativeInt } from "./quota";
@@ -1067,7 +1067,7 @@ export class Dashboard {
       ...this.worker.budget(this.participants, controlState),
       ...(usage && {
         activeRepos: usage.active.map((p) => p.repo),
-        usedTurns: occupiedSlots(usage) - usage.reserved.length,
+        usedTurns: usage.active.length,
         reservedRepos: usage.reserved,
       }),
     };
@@ -1176,11 +1176,7 @@ export class Dashboard {
         const work = running.get(repo);
         if (work) {
           turn.status = "active";
-          turn.reason =
-            work.stage +
-            (work.pr ? " · #" + work.pr : "") +
-            (work.reviewPR ? reviewMessages.feedbackActivity + work.reviewPR : "") +
-            (work.stale ? " · Última lectura sin actualizar" : "");
+          turn.reason = work.stage + (work.pr ? " · #" + work.pr : "");
           if (
             !history.some(
               (b) =>

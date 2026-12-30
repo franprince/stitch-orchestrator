@@ -82,7 +82,7 @@ Fran requested unattended decisions, fixes and closure for the configured routin
 
 Fran asked to use more subscription concurrency without duplicate assessments. Production selected one review per project and three per poll. An empty result on Bookmark Save #46 monopolized the project. Existing authorization covers the worker, tested PR, merge and checked deployment.
 
-20. Share a single project turn across Loops, reviews, repairs, CI, dependency updates and releases. Start at most one independent operation per repository at a time. Reconcile existing tasks and sessions without duplicating them. If multiple tasks are already active in the same repository, count their actual task usage and one project turn in total. Keep the global subscription review limit of twelve.
+20. Keep one writer per project across Loops, reviews, repairs, CI, dependency updates and releases. Reconcile existing tasks and sessions without duplicating them. Count active tasks against the Loop limit only. A confirmed independent PR review alongside a task uses one PR turn. Keep the global subscription review limit of twelve.
 21. Resume all matching sessions, including out-of-order completion. Maintain a separate dashboard status for each PR. A missing or invalid reply must never authorize action or cause a repeated fire. Preserve exact evidence, head, base, task and role checks. A changed target or material finding still requires a fresh decision.
 22. Test saturated and partially stalled queues, restarts, independent completions and spending. Check live distinct sessions, receipts, merges and key usage after deployment.
 
@@ -183,7 +183,7 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 
 ## Automatic progress across projects
 
-- Route every import, including Bookmark Save and the orchestrator itself, through the [global batch planner](../2026-12-25-batch-planner/spec.md#one-planner-for-all-projects). Task selection, task execution, review, correction and integration share the same project turn. Loop polling discovers work and submits it to the planner.
+- Route every import, including Bookmark Save and the orchestrator itself, through the [global batch planner](../2026-12-25-batch-planner/spec.md#one-planner-for-all-projects). Task selection, task execution, review, correction and integration share project ownership. Only work on PRs uses global project turns. Loop polling discovers work and submits it to the planner.
 - Offer the next authorized step before an integration approval exists. For example, a completed task can be ready for Codex review while the PR still requires approval. A PC offer becomes active only after confirmed pickup. Preserve the exact task, head, base, evidence and provider checks for each step.
 - On a fresh admission, release the local Loop claim and wake the planner promptly. Transfer or release the project turn once. Rechecking an unchanged approval must not duplicate a dispatch or cause repeated wakes. Test a Stitch review alongside a running Bookmark Save task, including a task without a PR.
 - Rotate the first eligible project on each verification pass, including across restarts and pauses, independently of which provider takes the last slot. Preserve the separate global and project limits.

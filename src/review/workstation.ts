@@ -12,6 +12,7 @@ import {
   occupiedSlots,
   projectUsage,
   rotateProjects,
+  taskRoutine,
 } from "../project-planner";
 import { openDatabase } from "../queue";
 import { ReviewControls } from "../quota";
@@ -83,14 +84,20 @@ export async function claimCodex(
     settings.caps[repo] !== 0 &&
     !controls.stopped(repo);
   const usage = projectUsage(db);
-  const occupied = new Set([...usage.active.map((p) => p.repo), ...usage.reserved]);
-  if (occupiedSlots(usage) >= snapshotSettings.parallelBatches) return null;
+  const occupied = new Set([
+    ...usage.active.map((p) => p.repo),
+    ...usage.background.map((p) => p.repo),
+    ...usage.reserved,
+    ...usage.locked,
+  ]);
+  const full = occupiedSlots(usage) >= snapshotSettings.parallelBatches;
   const developShas = new Map<string, string>();
   // Give idle projects first use of the remaining turns.
   for (const row of rotateProjects(db, rows).sort(
     (a, b) => Number(occupied.has(a.repo)) - Number(occupied.has(b.repo)),
   )) {
     const { repo, id } = row;
+    if (full && !taskRoutine(row.kind)) continue;
     if (!readySnapshot(repo, row.kind)) continue;
     const candidate = JSON.parse(row.result);
     const identity =
@@ -122,6 +129,7 @@ export async function claimCodex(
               candidate.pr,
               row.created,
               settings.projects?.[repo]?.reviewer === "codex" ? identity : undefined,
+              row.kind,
             ) ||
             !ready(repo, row.kind, settings) ||
             !role ||
@@ -141,7 +149,7 @@ export async function claimCodex(
           return claimed;
         })
         .immediate();
-    if (row.kind === "routine-selection" || row.kind === "review") {
+    if (taskRoutine(row.kind)) {
       const { purpose, input, count } = JSON.parse(row.result);
       const selection = row.kind === "routine-selection";
       if (
