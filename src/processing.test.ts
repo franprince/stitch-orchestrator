@@ -2292,3 +2292,37 @@ test("a temporary wait on a new head preserves the previous manual decision acro
   savePRBlock(db, ownRepo, 32, sha(1), undefined, 2);
   expect([...prBlocks(db, ownRepo).keys()]).toEqual(["32:" + sha(2)]);
 });
+
+test("a synchronization cooldown yields until its real deadline while an accepted update keeps ownership", async () => {
+  for (const result of ["refreshing", "updated"] as const) {
+    const { panel, worker } = await linkedPRs([319]);
+    const db = worker.q.db;
+    registeredProject(db, ownRepo);
+    const now = Date.now();
+    const selected = { pr: 319, sha: sha(319) };
+    const waiting = { member: { pr: 156, sha: sha(156) }, since: now, base: sha(1) };
+    db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      ownRepo,
+      "w",
+      JSON.stringify({ separate: [selected], since: now, waiting }),
+    ]);
+    db.run("INSERT INTO orchestrator_refreshes VALUES(?,?,?,?)", [
+      156,
+      sha(2),
+      sha(1),
+      now - 60000,
+    ]);
+    const seen: number[] = [];
+    panel.protectedReviews.advance = async (row) => {
+      seen.push(row.num);
+      return result;
+    };
+    await panel.advanceLoopPRs(now);
+    const state = batchState(db, ownRepo, "w");
+    expect(state?.waiting).toEqual(waiting);
+    expect(state?.separate).toEqual(result === "updated" ? [selected] : []);
+    const block = prBlocks(db, ownRepo).get("319:" + sha(319));
+    expect(block?.retryAt).toBe(now + (result === "updated" ? 30000 : 240000));
+    expect(seen).toEqual([319]);
+  }
+});

@@ -7215,3 +7215,69 @@ test("task admission counts distinct linked PRs including drafts, separately fro
     });
   }
 });
+
+test("dated approvals and finished checks resume once before ordinary rotation in every project", async () => {
+  for (const project of [ownRepo, "bookmark-save", "new-import"]) {
+    const { s, rows, insert, tick } = bookmarkCodexRotation(project);
+    for (const row of rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+    expect(await tick()).toEqual([8, 9, 10, 11]);
+    // The offer predates our last visit. The response arrived afterwards.
+    insert(11, "approve");
+    insert(9, "approve");
+    insert(8, "approve", base);
+    insert(10, "approve", head, { failed: true });
+    expect(await tick()).toEqual([9, 11, 12, 13]);
+    const row = rows.find((r) => r.num === 11)!;
+    row.ciHead = head;
+    expect(await tick()).toEqual([11, 14, 15, 16]);
+    expect((await tick())[0]).toBe(17);
+    expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
+    savePRBlock(
+      s.db,
+      project,
+      11,
+      head,
+      { manual: false, reason: "Cooldown", retryAt: Date.now() - 1 },
+      Date.now(),
+    );
+    expect((await tick())[0]).toBe(11);
+  }
+});
+
+test("a verified solo handoff reaches the writer before unrelated inspections", async () => {
+  const { s, effects, project, review, rows, tick, insert } = bookmarkCodexRotation(ownRepo);
+  for (const row of rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+  const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+  group.individual(9, head);
+  await group.advance(new Map([[9, head]]));
+  insert(8, "approve");
+  const seen: number[] = [];
+  review.inspect = async (_repo, _board, t) => {
+    seen.push(t.pr!);
+    return { action: "handoff", note: "ready", base };
+  };
+  await tick(1);
+  expect(seen).toEqual([9]);
+  expect(s.db.query("SELECT key FROM loop_approvals").values()).toEqual([[project + "/9/" + head]]);
+});
+
+test("an accepted write waits for its poll without inspecting the same revision or dropping the selection", async () => {
+  const { s, effects, project, rows, tick, insert } = bookmarkCodexRotation();
+  for (const row of rows) row.createdAt = "2026-12-12T00:00:00Z";
+  const boot = () => new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+  const group = boot();
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  insert(8, "approve");
+  const block = {
+    reason: "Updating",
+    manual: false,
+    retryAt: Date.now() + 30000,
+    retainTurn: true,
+  };
+  savePRBlock(s.db, project, 8, head, block, Date.now());
+  expect(await tick()).toEqual([9, 10, 11, 12]);
+  expect(boot().solo(8, head)).toBeTrue();
+  savePRBlock(s.db, project, 8, head, { ...block, retryAt: Date.now() - 1 }, Date.now());
+  expect((await tick())[0]).toBe(8);
+});

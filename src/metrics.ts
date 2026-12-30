@@ -46,7 +46,7 @@ const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after
  pageInfo{hasNextPage endCursor}
  nodes{${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:${filePageSize}){${filePage}}
- commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
+ commits(last:1){totalCount nodes{commit{oid statusCheckRollup{state}}}} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(last:10){nodes{author{__typename login} body}}
  labels(first:30){nodes{name}}}
  }}}`;
@@ -57,6 +57,8 @@ export type Row = {
   sha: string;
   base: string;
   createdAt?: string;
+  // A scheduling hint only. The writer still verifies the required jobs.
+  ciHead?: string;
   updated: string;
   state: string;
   draft: boolean;
@@ -120,6 +122,7 @@ function preliminaryEligibility(p: any): EligibilityStatus | undefined {
 
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
   const feedback = feedbackSummary(p);
+  const commit = p.commits?.nodes?.[0]?.commit;
   const rejected = p.reviewDecision === "CHANGES_REQUESTED" || p.labels.nodes.some(rejectionLabel);
   return {
     repo,
@@ -128,6 +131,10 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     sha: p.headRefOid,
     base: p.baseRefName,
     createdAt: p.createdAt ?? prev?.createdAt,
+    ciHead:
+      commit?.oid === p.headRefOid && commit?.statusCheckRollup?.state === "SUCCESS"
+        ? p.headRefOid
+        : undefined,
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,

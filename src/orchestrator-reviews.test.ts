@@ -1161,3 +1161,18 @@ test("required review is a temporary wait until approval on the same SHA", async
   await manual.advance({ ...linked, reviewDecision: "APPROVED" }, () => true, allowScope);
   expect(state.writes).toEqual([[num, sha]]);
 });
+
+test("a refresh slot occupied by another PR yields, while the same head waits for its write", async () => {
+  const { manual, state, controls } = automatic();
+  state.pull.base = { ref: "develop", sha: other };
+  const db = new Queue().db;
+  const boot = () => new OrchestratorReviews(db, controls, manual.client, manual.mergePull);
+  const first = boot();
+  const now = Date.now();
+  db.run("INSERT INTO orchestrator_refreshes VALUES(?,?,?,?)", [num + 1, sha, other, now]);
+  expect(first.nextRefreshAt()).toBe(now + 300000);
+  expect(await first.advance(linked, authorized, allowScope)).toBe("refreshing");
+  db.run("UPDATE orchestrator_refreshes SET num=?", [num]);
+  expect(await boot().advance(linked, authorized, allowScope)).toBe("waiting");
+  expect(state.writes).toEqual([]);
+});

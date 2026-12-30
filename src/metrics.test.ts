@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { Metrics } from "./metrics";
+import { Metrics, summarize } from "./metrics";
 import type { Repo } from "./queue";
 
 const repo: Repo = "nihongo-renshuu";
@@ -1106,5 +1106,26 @@ test("loopPRStates and loopPRRows batch queries in chunks of 500 per repo with z
   } finally {
     JSON.parse = origParse;
     spy.restore();
+  }
+});
+
+test("a green rollup only hints at readiness on the exact latest head", () => {
+  const pr = makePR(156);
+  for (const [oid, state] of [
+    [pr.headRefOid, "SUCCESS"],
+    [pr.headRefOid, "PENDING"],
+    ["old", "SUCCESS"],
+  ]) {
+    const row = summarize(
+      {
+        ...pr,
+        commits: { totalCount: 1, nodes: [{ commit: { oid, statusCheckRollup: { state } } }] },
+      },
+      repo,
+    );
+    expect(row.ciHead).toBe(
+      oid === pr.headRefOid && state === "SUCCESS" ? pr.headRefOid : undefined,
+    );
+    expect(summarize(pr, repo, row).ciHead).toBeUndefined();
   }
 });
