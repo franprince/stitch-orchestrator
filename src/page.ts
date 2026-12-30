@@ -291,7 +291,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad por proyecto y panel</h4>
-            <p>En <strong>Resumen</strong>, elegí una tarjeta para ver la actividad del proyecto y sus accesos debajo de todas las tarjetas. Elegí otra para cambiar el detalle o volvé a pulsar la misma para cerrarlo. Los contadores abren las colas de Stitch. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
+            <p>En <strong>Resumen</strong>, usá <strong>Mostrar detalle</strong> u <strong>Ocultar detalle</strong> para desplegar o plegar las tarjetas de proyectos (en teléfonos empieza plegada con un resumen en línea y el navegador recuerda tu elección entre visitas). Con el detalle visible, elegí una tarjeta para ver la actividad del proyecto y sus accesos debajo de todas las tarjetas; elegí otra para cambiar el detalle o volvé a pulsar la misma para cerrarlo. Los contadores abren las colas de Stitch. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
@@ -374,7 +374,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad en vivo</h4>
-            <p>La actividad se actualiza cada 5 segundos y la lista de merges cada minuto. Abrí un proyecto para leer todas sus operaciones o <strong>Registro</strong> para ver las generales. Si se pierde la conexión, queda la última lectura.</p>
+            <p>La actividad se actualiza cada 5 segundos y la lista de merges cada minuto. En <strong>Proyectos</strong>, usá <strong>Mostrar detalle</strong> u <strong>Ocultar detalle</strong> para desplegar o plegar las tarjetas (se recuerda en el navegador y empieza plegada en teléfonos). Abrí un proyecto para leer todas sus operaciones o <strong>Registro</strong> para ver las generales; al bajar dentro del registro se muestra el aviso <strong>Pausado</strong> con <strong>Ir al inicio</strong> para retomar las novedades. Si se pierde la conexión, queda la última lectura.</p>
             ${reviewHelp.parallel}
           </article>
           <article class="help-card" data-help-item>
