@@ -6458,7 +6458,7 @@ function bookmarkCodexRotation() {
     return { action: "hold", note: "Need current base and checks" };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
-  const tick = async (expected = 4) => {
+  const tick = async (expected = 4, history: Batch[] = []) => {
     visited.length = 0;
     let claims = 0;
     await cycle.advance({
@@ -6466,7 +6466,7 @@ function bookmarkCodexRotation() {
       rows,
       board: s.board,
       tasks: s.board.tasks,
-      history: [],
+      history,
       claimReview: () => ++claims <= 4,
       current: () => true,
     });
@@ -6475,6 +6475,34 @@ function bookmarkCodexRotation() {
   };
   return { s, effects, project, insert, tick, rows, review };
 }
+
+test("a manual PR releases a saved individual turn without releasing its reservation", async () => {
+  const { s, effects, project, tick } = bookmarkCodexRotation();
+  const group = new ProjectBatch(s.db, effects, project, "w", 4, () => true);
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  expect(group.solo(8, head)).toBeTrue();
+  const held: Batch = {
+    id: "manual",
+    repo: project,
+    base_sha: base,
+    started: Date.now(),
+    attempt: 1,
+    state: "observing",
+    items: [{ pr: 8, head_sha: head, paths: ["src/item.ts"] }],
+    recovery: [
+      {
+        pr: 8,
+        sha: head,
+        status: "observing",
+        reason: "En observación hasta que lo retomes desde el panel.",
+      },
+    ],
+  };
+  expect(await tick(4, [held])).not.toContain(8);
+  expect(new ProjectBatch(s.db, effects, project, "w", 4, () => true).solo(8, head)).toBeFalse();
+  expect(held.recovery?.[0].status).toBe("observing");
+});
 
 test("sending task feedback holds the project until the next successful board read", async () => {
   const s = fixture();

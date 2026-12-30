@@ -1,3 +1,4 @@
+import type { BatchReasonCode } from "../reasons";
 import type { Batch } from "../worker";
 import {
   classifyReview,
@@ -8,6 +9,12 @@ import {
 } from "./review-model";
 
 export const blockedReview = "Claude bloqueó el lote durante la revisión.";
+export const manualReasonCodes = new Set<BatchReasonCode>([
+  "inspection_required",
+  "backend_inspection_required",
+  "recovery_inputs_changed",
+]);
+export const operatorObservation = "En observación hasta que lo retomes desde el panel.";
 export const remoteReviewFailed = "No se pudo verificar la revisión remota. Revisar manualmente.";
 export const remoteReviewTimeout =
   "Sin veredicto remoto verificable después de una hora. Revisar manualmente.";
