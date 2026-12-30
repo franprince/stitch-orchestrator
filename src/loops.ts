@@ -553,13 +553,18 @@ export class Loops {
     };
   }
 
-  private githubFreshness(now: number) {
+  private githubStamps() {
     const stamps = new Map<string, number>();
     for (const row of this.metrics?.stamps() ?? []) {
       if (!this.repos.includes(row.repo)) continue;
       const parsed = Date.parse(row.stamp);
       stamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
     }
+    return stamps;
+  }
+
+  private githubFreshness(now: number) {
+    const stamps = this.githubStamps();
     const errors = new Map<string, string>();
     for (const status of this.metrics?.syncStatuses() ?? []) {
       if (!this.repos.includes(status.repo) || status.state !== "error") continue;
@@ -847,12 +852,7 @@ export class Loops {
   viewVersion(now = Date.now()) {
     const credit = this.budget.usage(now);
     const { dataVersion, totalChanges } = this.dbVersion();
-    const githubStamps = new Map<string, number>();
-    for (const row of this.metrics?.stamps() ?? []) {
-      if (!this.repos.includes(row.repo)) continue;
-      const parsed = Date.parse(row.stamp);
-      githubStamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
-    }
+    const githubStamps = this.githubStamps();
     const repoState = this.repos
       .map((repo) => {
         const snap = this.boards.get(repo);
