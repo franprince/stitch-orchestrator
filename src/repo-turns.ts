@@ -13,6 +13,9 @@ export class RepoTurns {
       effect?: { release: () => void; pending: number; flow: "loop" | "task" };
     }
   >();
+  get busy() {
+    return this.owners.size > 0;
+  }
   blocked = (_repo: string, _flow: Workflow) => false;
 
   planner?: {

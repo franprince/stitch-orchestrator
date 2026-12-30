@@ -5929,6 +5929,80 @@ function pcStatusSection(now = Date.now()) {
     ),
   ];
 }
+function rolloutStatus(update) {
+  const { sha, live, count, phase, projects } = update;
+  const label = {
+    pending: "Actualización pendiente",
+    postponed: "Actualización postergada",
+    draining: "Terminando el trabajo activo",
+    deploying: "Actualizando el worker",
+    offline: "Esperando al controlador",
+    reverted: "Se restauró la versión anterior",
+  };
+  const detail = {
+    pending: "Si sigue ocupado, dejará de tomar trabajo a partir de " + date(update.drain) + ".",
+    postponed: "El worker sigue tomando trabajo hasta " + date(update.postpone) + ".",
+    draining:
+      "Se actualizará cuando terminen las operaciones en curso. Para reintentar una release, volvé a solicitarlo cuando se reabra la cola. Si pasa una hora, vuelve a tomar trabajo durante 30 minutos.",
+    deploying: "La cola se reanudará después de verificar la versión.",
+    offline: "Hace más de cinco minutos que la PC no confirma la versión. La cola sigue activa.",
+    reverted: "Falló la actualización. Revisá el registro del controlador.",
+  };
+  const form = workerForm("rollout-controls", "/dashboard/rollout");
+  form.append(
+    Object.assign(el("input"), { type: "hidden", name: "sha", value: sha }),
+    el("h3", "", label[phase]),
+    el(
+      "p",
+      "",
+      count +
+        " " +
+        plural(count, "merge", "merges") +
+        " · " +
+        sha.slice(0, 7) +
+        " · " +
+        date(update.since),
+    ),
+    el("p", "muted", detail[phase]),
+  );
+  if (projects.length && phase !== "reverted")
+    form.append(el("p", "", "Esperando a " + projects.join(", ")));
+  const controls = div("flex rollout-actions");
+  if (phase !== "deploying" && phase !== "reverted") {
+    for (const [action, text] of [
+      ["drain", "Actualizar al finalizar"],
+      ["postpone", "Posponer 1 h"],
+    ]) {
+      if (
+        (action === "drain" && phase === "draining") ||
+        (action === "postpone" && phase === "postponed")
+      )
+        continue;
+      controls.append(
+        Object.assign(el("button", "text-link", text), {
+          name: "action",
+          value: action,
+          type: "submit",
+        }),
+      );
+    }
+  }
+  controls.append(
+    githubLink(
+      update.repo,
+      "/compare/" + live + "..." + sha,
+      "text-link",
+      "Ver cambios",
+      icon("external"),
+    ),
+  );
+  form.append(controls);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (event.submitter) void submitMutation(form, event.submitter, "worker");
+  };
+  return form;
+}
 function healthDetail(options = {}) {
   const {
     feedback = null,
@@ -5953,6 +6027,7 @@ function healthDetail(options = {}) {
   const pcStatusBox = div("pc-status-section", ...pcStatusSection());
   const statusPanel = [
     fields(["Worker", workerValue], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.rollout ? [rolloutStatus(data.rollout)] : []),
     ...(data.selectors?.length
       ? [
           div(
@@ -6227,7 +6302,13 @@ function showStatus(repos = visibleRepos()) {
                   ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
                   : onboardingAlert
                     ? "Revisar importación"
-                    : "Worker activo";
+                    : data.rollout
+                      ? data.rollout.phase === "reverted"
+                        ? "Actualización revertida"
+                        : "Actualización del worker"
+                      : data.workerRole === "maintainer"
+                        ? "Maintainer activo"
+                        : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
     "limited",
@@ -6359,6 +6440,8 @@ function notice(message, bad = false, action = null) {
 }
 function workerFeedback(result, fallback = "") {
   const messages = {
+    drain: "El worker se actualizará al terminar el trabajo en curso.",
+    postpone: "Actualización postergada una hora.",
     reviewers: "Proveedores de Loops guardados en todos los proyectos compatibles.",
     project: "Configuración del proyecto guardada. Se aplica a los próximos pedidos.",
     save:
@@ -6596,8 +6679,8 @@ async function submitMutation(form, submitter, kind) {
       return;
     }
     const message =
-      workerFeedback(payload?.result)?.message ||
       payload?.error ||
+      workerFeedback(payload?.result)?.message ||
       "No se pudo crear la release. Intentá de nuevo.";
     if (currentModal() && modalMutation) {
       dispatchModalError(result.outcome, message);

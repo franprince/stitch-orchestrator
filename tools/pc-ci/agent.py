@@ -110,9 +110,58 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False, completion=None, ack=None, recover=None, decline=None, group=None, snapshot=False):
+def split_queues(managed, snapshot):
+    results, errors = [], []
+    for maintainer, name in ((False, "Projects"), (True, "Maintainer")):
+        try:
+            value = worker_queue(managed=managed, maintainer=maintainer, snapshot=snapshot)
+            if managed or snapshot:
+                if not isinstance(value, dict) or not isinstance(value.get("fallback", []), list):
+                    raise ValueError("Invalid project directory")
+            if not managed:
+                offers = value.get("requests") if snapshot else value
+                if not isinstance(offers, list) or not all(
+                        isinstance(q, dict) and isinstance(q.get("repo"), str) for q in offers):
+                    raise ValueError("Invalid PC offers")
+            results.append(value)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+            if snapshot:
+                # Let the polling loop fall back to managed and offers. Each
+                # fallback read can still serve one volume if the other fails.
+                raise
+            print(name + " queue unavailable", flush=True)
+            errors.append(exc)
+            results.append({"unavailable": True} if managed else [])
+    if len(errors) == 2:
+        raise errors[0]
+    return results
+
+
+def queue(managed=False, snapshot=False, **operation):
+    if os.environ.get("STITCH_SPLIT_WORKERS") != "1" or operation:
+        return worker_queue(managed=managed, snapshot=snapshot, **operation)
+    # Each volume owns its offers. Only the orchestrator's fallback membership
+    # crosses into the projects directory. Never infer a pause from an outage.
+    control = OWNER + "/" + CONTROL
+    primary, other = split_queues(managed, snapshot)
+    if managed or snapshot:
+        members = [r for r in primary.get("fallback", []) if r != control]
+        if control in other.get("fallback", []):
+            members.append(control)
+        directory = {**primary, "fallback": members}
+        if managed:
+            return directory
+        primary, other = primary["requests"], other["requests"]
+    offers = ([q for q in primary if q["repo"] != control]
+              + [q for q in other if q["repo"] == control and "groupOffer" not in q])
+    return {**directory, "requests": offers} if snapshot else offers
+
+
+def worker_queue(managed=False, completion=None, ack=None, recover=None, decline=None, group=None,
+                 maintainer=False, snapshot=False):
     host = os.environ.get("STITCH_SSH")
-    remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
+    volume = "stitch-maintainer-state" if maintainer else "stitch-orchestrator-state"
+    remote = (f'set -eu; id=$(sudo -n docker ps -q -f volume={volume}); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
               'sudo -n docker exec "$id" bun src/')
     if group is not None:
@@ -494,7 +543,10 @@ def process(q, eligible=None):
     if action == "thermal-declined":
         if decide(q, lambda path: api(repo, path)) != action:
             return False
-        queue(decline=q["thermalId"])
+        if os.environ.get("STITCH_SPLIT_WORKERS") == "1" and repo == OWNER + "/" + CONTROL:
+            worker_queue(decline=q["thermalId"], maintainer=True)
+        else:
+            queue(decline=q["thermalId"])
         return True
     if action == "thermal-retry":
         import thermal
@@ -674,11 +726,12 @@ def process_release(q, recovery=False):
         return False
     if not action:
         return False
-    authorized = q in queue() if recovery else queue(managed=True).get("releaseRecovery") == q
-    if not authorized or not release_current(q, get):
+    if recovery and q not in queue():
+        return False
+    if not release_current(q, get):
         return False
     if action == "recover":
-        return queue(recover=(q["run"], pc))
+        return queue(managed=True).get("releaseRecovery") == q and queue(recover=(q["run"], pc))
     if get("/branches/develop")["commit"]["sha"] != q["releaseDevelop"]:
         return False
     # Another rerun or a newer workflow supersedes our evidence.
@@ -699,9 +752,21 @@ def process_release(q, recovery=False):
         return True
     if (action == "vm" and receipt.is_file() == recovery and latest["run_attempt"] == (2 if recovery else 1)
             and latest["status"] in ("queued", "in_progress") and latest["conclusion"] is None):
+        # A failed release does not keep the worker busy. Re-read its offer
+        # after the final GitHub checks, immediately before starting the VM.
+        if not recovery and queue(managed=True).get("releaseRecovery") != q:
+            return False
         run_vm(repo, "stitch-pc-%d" % pc)
         return True
     return False
+
+
+def production_request():
+    directory = queue(managed=True)
+    # A withdrawn request stops the step. An unreachable worker only delays it.
+    if directory.get("unavailable"):
+        raise OSError("Projects queue unavailable")
+    return directory.get("production")
 
 
 def production_step(q):
@@ -709,7 +774,7 @@ def production_step(q):
     if production.REPO != RELEASE_REPO:
         return False
     return production.process(q, HOME, api, BILLING,
-                              lambda: queue(managed=True).get("production"), run_vm,
+                              production_request, run_vm,
                               lambda request, head, run: queue(completion=(request["merge"], head, run)))
 
 
@@ -840,8 +905,12 @@ def process_loop(request):
     action = loop_check(request, lambda path: api(repo, path))
     if not action:
         return False
-    directory = queue(managed=True)
-    if repo not in projects(directory) or request not in directory.get("loopChecks", []):
+
+    def offered():
+        directory = queue(managed=True)
+        return repo in projects(directory) and request in directory.get("loopChecks", [])
+
+    if not offered():
         return False
     if action == "confirm":
         queue(ack=request["id"])
@@ -854,11 +923,12 @@ def process_loop(request):
     if receipt.exists():
         return False
     label = "stitch-ci"
-    if not any(entry["name"] == label for entry in api(repo, "/labels?per_page=100")):
-        api(repo, "/labels", {"name": label, "color": "2451a4"}, "POST")
+    exists = any(entry["name"] == label for entry in api(repo, "/labels?per_page=100"))
     pr = api(repo, "/pulls/%d" % request["pr"])
-    if not current(request, pr) or pr["mergeable"] is not True:
+    if not current(request, pr) or pr["mergeable"] is not True or not offered():
         return False
+    if not exists:
+        api(repo, "/labels", {"name": label, "color": "2451a4"}, "POST")
     path = "/issues/%d/labels" % request["pr"]
     receipt.touch(exist_ok=False)
     if any(entry["name"] == label for entry in pr["labels"]):
@@ -873,6 +943,9 @@ def main():
     follow_up = False
     next_check = {}
     merged = {}
+    control = OWNER + "/" + CONTROL
+    split = os.environ.get("STITCH_SPLIT_WORKERS") == "1"
+    prefer_maintainer = False
     while True:
         delay = 60
         try:
@@ -913,7 +986,8 @@ def main():
                     next_check["releaseRecovery"] = time.monotonic() + 60
                     print("Release recovery deferred", type(exc).__name__, flush=True)
             release = directory.get("production")
-            if release != previous_production:
+            # An unreachable projects worker is not a pause. Keep the backoff.
+            if release != previous_production and not directory.get("unavailable"):
                 # Paused requests disappear from the live directory.
                 previous_production = release
                 production_due = 0
@@ -953,9 +1027,14 @@ def main():
                     pending = queue()
             if not isinstance(pending, list):
                 raise ValueError("Invalid requests queue response")
+            # A successful CI pickup gives the other volume first choice next
+            # cycle. Keep the order within each volume and skip idle offers.
+            if split and prefer_maintainer:
+                pending.sort(key=lambda q: q["repo"] != control)
             for q in pending:
                 try:
                     if process(q):
+                        prefer_maintainer = q["repo"] != control
                         print("Processed", q["repo"], q["pr"], q["run"], flush=True)
                         delay = 8
                         break

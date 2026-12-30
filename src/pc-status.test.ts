@@ -1351,6 +1351,7 @@ interface HealthFakeNode {
 async function createHealthDetailHarness(
   pcStatus: ReturnType<Dashboard["snapshot"]>["pcStatus"],
   initialNow?: number,
+  rollout?: ReturnType<Dashboard["snapshot"]>["rollout"],
 ) {
   const walk = (root: HealthFakeNode): HealthFakeNode[] => {
     const out: HealthFakeNode[] = [root];
@@ -1587,6 +1588,7 @@ async function createHealthDetailHarness(
   );
   const snapshot = dashboard.snapshot("test-csrf");
   snapshot.pcStatus = pcStatus;
+  if (rollout !== undefined) snapshot.rollout = rollout;
 
   const classificationSource = uiText("classification.js");
   const processingSource = uiText("processing.js");
@@ -2078,6 +2080,79 @@ test("healthDetail updates open dialog when 45-minute solo fallback and 15-minut
     "#142 · revisión pendiente · turno individual vencido · en cola: #145",
   );
   expect(reviewDialog.timers.size).toBe(0);
+});
+
+test("healthDetail renders worker rollout controls together with Respaldo en PC y lotes", async () => {
+  const now = Date.UTC(2026, 11, 30, 15, 0, 0);
+  const h = await createHealthDetailHarness(
+    {
+      billing: {
+        repo: "bookmark-save",
+        runId: 9102,
+        until: now + 25 * 60_000,
+      },
+      queue: {
+        count: 1,
+        oldestSince: now - 6 * 60_000,
+        items: [
+          {
+            repo: "bookmark-save",
+            pr: 340,
+            since: now - 6 * 60_000,
+            updated: now - 10_000,
+            direct: true,
+          },
+        ],
+      },
+      bookmarkGroup: {
+        active: {
+          members: [340, 341],
+          pr: 350,
+          created: now - 4 * 60_000,
+        },
+      },
+    },
+    now,
+    {
+      repo: "stitch-orchestrator",
+      sha: "abcdef1234567890abcdef1234567890abcdef12",
+      live: "1234567890abcdef1234567890abcdef12345678",
+      count: 2,
+      phase: "pending",
+      since: now - 10 * 60_000,
+      drain: now + 20 * 60_000,
+      postpone: 0,
+      projects: ["bookmark-save"],
+    },
+  );
+
+  h.api.healthDetail();
+  const detailContent = h.elements.get("detail-content");
+  const fullText = h.textOf(detailContent);
+
+  // Worker rollout controls section
+  expect(fullText).toContain("Actualización pendiente");
+  expect(fullText).toContain("2 merges · abcdef1");
+  expect(fullText).toContain("Esperando a bookmark-save");
+  expect(fullText).toContain("Actualizar al finalizar");
+  expect(fullText).toContain("Posponer 1 h");
+  expect(fullText).toContain("Ver cambios");
+
+  // PC backup and batching section rendered in the same healthDetail modal
+  expect(fullText).toContain("Respaldo en PC y lotes");
+  expect(h.fieldValue(detailContent, "Ruta por facturación")).toContain(
+    "bookmark-save · Directo en PC hasta",
+  );
+  expect(h.fieldValue(detailContent, "Cola en PC")).toBe(
+    "Esperando runner de PC hace 6 min · sin telemetría directa de la PC",
+  );
+  expect(h.fieldValue(detailContent, "Lote de bookmark-save")).toBe(
+    "Integrando #340, #341 en PR #350",
+  );
+  expect(h.fieldValue(detailContent, "Respaldo individual")).toBe("Sin PRs separados");
+
+  h.elements.get("detail")?.close();
+  expect(h.timers.size).toBe(0);
 });
 
 test("#help documents Respaldo en PC y lotes in default view and STITCH_PC_BILLING / Cola en PC in collapsed details", () => {

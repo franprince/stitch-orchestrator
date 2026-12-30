@@ -157,7 +157,12 @@ export class Loops {
       !!this.cycle?.owner(repo)
     );
   }
+  draining = () => false;
+  get busy() {
+    return !!this.running || !!this.githubSyncing;
+  }
   private canStart(repo: string) {
+    if (this.draining()) return false;
     return (
       !this.occupied(repo) &&
       !hasIndividualTurn(this.db, repo, this.boards.get(repo)?.board.workspace) &&
@@ -1423,7 +1428,7 @@ export class Loops {
           board.solutions = board.solutions.filter((s) => !overlaps(s, item));
           continue;
         }
-        if (active >= this.settings().limit) break;
+        if (this.draining() || active >= this.settings().limit) break;
         // Commit before the network call. A crash or an ambiguous response must
         // never result in a second POST, even after the process restarts.
         const claimed = this.db.run(
@@ -1575,10 +1580,14 @@ export class Loops {
     const order = { workspace: board.workspace, item };
     try {
       const task = await this.api.start(repo, board, item);
-      board.tasks.unshift(task);
-      recordTasks(this.db, repo, board.tasks);
-      dispatched(this.db, repo);
-      if (occupiesTurn(task)) this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+      // A removal during the POST invalidates the board, but the original
+      // workspace still needs its receipt to prevent a duplicate submission.
+      if (this.repos.includes(repo) && this.boards.get(repo) === snapshot) {
+        board.tasks.unshift(task);
+        recordTasks(this.db, repo, board.tasks);
+        dispatched(this.db, repo);
+        if (occupiesTurn(task)) this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+      }
       const active = busy(task);
       this.move(order, active ? "ACCEPTED" : "SEEN");
       return active;
@@ -1777,6 +1786,7 @@ export class Loops {
               verifyGoals(),
               this.verifyOptions(repo, board, options, current),
             ])) ||
+            this.draining() ||
             !current()
           )
             continue;

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check develop for Stitch deferred worker releases
+
+[Timer]
+OnStartupSec=90s
+OnUnitInactiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

@@ -1233,6 +1233,9 @@ export class Metrics {
   }
   // The manual Loops refresh and the timer use the same repository set.
   // Join an existing pass so that an older response cannot overwrite a newer one.
+  get refreshingNow() {
+    return !!this.refreshing;
+  }
   private refreshing?: Promise<void>;
   private stopping = false;
   private pollTimer?: ReturnType<typeof setTimeout>;

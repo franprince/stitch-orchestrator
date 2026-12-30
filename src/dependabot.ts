@@ -17,6 +17,12 @@ import {
 import { type API, dependencyAPI, GitHubError } from "./github";
 import { ownRepo } from "./loop-api";
 import type { PCRequest } from "./pc-ci";
+import {
+  activeDependencySql,
+  dependencyCutoff,
+  runningDependency as running,
+  runningDependencySql,
+} from "./project-evidence";
 import { ReviewControls } from "./quota";
 import { DEPENDABOT_REASON_CODES, type DependabotReasonCode } from "./reasons";
 import { RepoTurns } from "./repo-turns";
@@ -53,7 +59,6 @@ type DependencyStatusSnapshot = {
   deferredRepos: string[];
 };
 const minute = 60000;
-const running = (s: Status) => ["sync", "review", "waiting", "diagnosing"].includes(s);
 const attention = (s: Status) => s === "blocked" || s === "unresolved";
 class PersistenceError extends Error {}
 
@@ -84,7 +89,7 @@ export function dependencyStatus(
       >(
         withReasons
           ? `SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,NULL AS reason FROM dependency_prs p
-             WHERE p.repo IN (${placeholders}) AND p.status IN ('sync','review','waiting','diagnosing')
+             WHERE p.repo IN (${placeholders}) AND p.status IN (${runningDependencySql})
              UNION ALL
              SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,r.reason FROM dependency_prs p
              LEFT JOIN dependency_pr_reasons r ON r.repo=p.repo AND r.pr=p.pr
@@ -92,25 +97,25 @@ export function dependencyStatus(
              UNION ALL
              SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
                SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-               WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
+               WHERE repo IN (${placeholders}) AND status NOT IN (${runningDependencySql},'blocked','unresolved')
                ORDER BY updated DESC LIMIT 10
              )`
           : `SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
-             WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
+             WHERE repo IN (${placeholders}) AND status IN (${runningDependencySql})
              UNION ALL
              SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
              WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
              UNION ALL
              SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
                SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-               WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
+               WHERE repo IN (${placeholders}) AND status NOT IN (${runningDependencySql},'blocked','unresolved')
                ORDER BY updated DESC LIMIT 10
              )`,
       )
       .all(...allowed, ...allowed, ...allowed);
   })();
   if (!rows.length) return { active: [], recent: [], deferredRepos: [] };
-  const cutoff = now - 3 * minute;
+  const cutoff = dependencyCutoff(now);
   const enabledSet = new Set(enabled);
   const batchSet = new Set(batchRepos.filter((r) => r && r !== ownRepo && enabledSet.has(r)));
   const active: DependencyStatusItem[] = [];
@@ -152,6 +157,7 @@ export function dependencyStatus(
 
 export class Dependencies {
   turns = new RepoTurns();
+  draining = () => false;
   private effects: LoopEffects;
   private controls: ReviewControls;
   constructor(
@@ -231,10 +237,8 @@ export class Dependencies {
   }
   busy(repo: string) {
     return !!this.db
-      .query(
-        "SELECT 1 FROM dependency_prs WHERE repo=? AND status IN ('sync','review','waiting','diagnosing') AND updated>?",
-      )
-      .get(repo, Date.now() - 3 * minute);
+      .query(`SELECT 1 FROM dependency_prs WHERE repo=? AND ${activeDependencySql}`)
+      .get(repo, dependencyCutoff(Date.now()));
   }
   async tick(busy: (repo: string) => boolean = () => false) {
     await mapWithConcurrency([...projects(this.db, this.enabled)], 3, async (repo) => {
@@ -279,6 +283,13 @@ export class Dependencies {
     }
     if (running(prior.status)) this.save(prior, "blocked", undefined, "pr_unavailable");
   }
+  // A project turn can outlive its original PR. Only advance that PR while
+  // draining, even if it closes or becomes blocked during this scan.
+  private admitted(old: Row | null) {
+    return (
+      !this.draining() || (old && running(old.status) && old.updated > dependencyCutoff(Date.now()))
+    );
+  }
   private async scan(repo: string, api: API, busy: (repo: string) => boolean) {
     const open = new Map<number, { head: string; branch: string }>();
     for (let page = 1; ; page++) {
@@ -309,6 +320,7 @@ export class Dependencies {
     for (const [pr, ref] of [...open].sort(([a], [b]) => rank(a) - rank(b))) {
       if (busy(repo) || !active(this.controls, repo)) return;
       const old = this.row(repo, pr);
+      if (!this.admitted(old)) continue;
       if (
         old &&
         old.head === ref.head &&
@@ -342,6 +354,7 @@ export class Dependencies {
     const key = subject(x);
     const pull = "pulls/" + pr;
     const evidence = await inspect(api, this.effects, x);
+    if (!this.admitted(old)) return;
     const stop = (reason: DependabotReasonCode) => this.save(x, "blocked", undefined, reason);
     if (!evidence) return stop("invalid_evidence");
     const { patch, p, change, stale } = evidence;

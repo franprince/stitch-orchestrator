@@ -490,6 +490,7 @@ export class Worker {
   }
 
   private canLaunch(repo: Repo, participants: Repo[], maxItems?: number) {
+    if (this.draining()) return false;
     const latest = this.budget(participants);
     return (
       this.hasSlot(repo, latest) &&
@@ -2381,6 +2382,7 @@ export class Worker {
       !this.repairEnabled(repo, item)
     )
       return;
+    if (this.draining()) return;
     const repairSession = this.reviews.session(repo);
     if (this.routineCoolingDown(repo, repairSession.id)) return;
     const b: Batch = {
@@ -2545,7 +2547,7 @@ export class Worker {
     this.verifiedScopeRepairs.delete(input);
     const { [assessmentTarget]: targetId, resumeRepair, automaticReview, expired, ...plan } = input;
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
-    if (this.controls.stopped(plan.repo)) return;
+    if (this.draining() || this.controls.stopped(plan.repo)) return;
     if (
       !plan.manual &&
       plan.items.some(
@@ -4049,6 +4051,14 @@ export class Worker {
     });
     return ticket;
   }
+  draining = () => false;
+  private recoveryDue(b: Batch) {
+    return Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000;
+  }
+  private recordRecoveryCheck(b: Batch) {
+    b.recoveryChecked = Date.now();
+    this.save(b, "waiting", b.message, b.reason);
+  }
   tick(enabled: Repo[], participants = enabled) {
     this.running ??= this.run(enabled, participants).finally(() => {
       this.running = undefined;
@@ -4065,7 +4075,15 @@ export class Worker {
     try {
       for (const repo of new Set(enabled)) {
         if (this.controls.stopped(repo)) continue;
-        const current = active.get(repo);
+        let current = active.get(repo);
+        if (!current && this.draining()) {
+          // PC checks release the global slot, but still own this project's
+          // turn. Poll only the original, unsuperseded batch during a drain.
+          const wait = this.projectCIWait(repo);
+          if (!wait || !this.hasSlot(repo)) continue;
+          current = this.findById(wait.batchId);
+          if (!current?.pr || !this.recoveryDue(current)) continue;
+        }
         if (!current) {
           free.push(repo);
           continue;
@@ -4078,7 +4096,8 @@ export class Worker {
             release();
             // A project advances once per cycle. Request a coalesced follow-up
             // even when every project started this cycle busy.
-            if (!this.findActive().some((b) => b.repo === repo)) this.onWake?.();
+            if (active.has(repo) && !this.findActive().some((b) => b.repo === repo))
+              this.onWake?.();
           })
           .catch((error) => {
             errors.push(error);
@@ -4088,7 +4107,7 @@ export class Worker {
           });
         checks.add(check);
       }
-      if (free.length) {
+      if (free.length && !this.draining()) {
         await this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
           this.schedule(free, participants, checks),
         );
@@ -4101,6 +4120,7 @@ export class Worker {
 
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
+      if (b.state === "waiting") this.recordRecoveryCheck(b);
       await this.activity.run(
         b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
         () => this.step(b, false, participants),
@@ -4245,7 +4265,7 @@ export class Worker {
     await this.resumeReviewed(enabled);
     await this.reconcileHolds(enabled);
     const waitingCandidates = this.findWaiting(enabled).filter(
-      (b) => recheckExisting(b) && Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000,
+      (b) => recheckExisting(b) && this.recoveryDue(b),
     );
     let waiting: Batch[] = [];
     if (waitingCandidates.length) {
@@ -4260,8 +4280,7 @@ export class Worker {
     for (const b of waiting) {
       if (checked.has(b.repo) || !this.hasSlot(b.repo) || this.controls.stopped(b.repo)) continue;
       checked.add(b.repo);
-      b.recoveryChecked = Date.now();
-      this.save(b, "waiting", b.message, b.reason);
+      this.recordRecoveryCheck(b);
       try {
         if (!b.pr) {
           const api = this.client(b.repo);
@@ -4324,7 +4343,7 @@ export class Worker {
     const planning = new Map<Repo, Promise<void>>();
     const errors: unknown[] = [];
     try {
-      while (queue.size) {
+      while (queue.size && !this.draining()) {
         const budget = this.budget(participants);
         // Once launch persists its reservation it already counts in both limits,
         // even if the remote acknowledgement is still in flight.
@@ -4391,6 +4410,12 @@ export class Worker {
     } finally {
       this.planNotes.finishPlanning(repo);
     }
+  }
+
+  // A catalog outage can revoke write access without ending an admitted check.
+  waitingForPC() {
+    const held = this.store.heldWithPC();
+    return [...new Set(held.map((b) => b.repo))].filter((repo) => this.projectCIWait(repo, held));
   }
 
   // A PC check frees the global slot but protects this project's develop

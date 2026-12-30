@@ -226,8 +226,9 @@ def process(q, home, api, billing, live, run_vm, finish):
     if not receipt.exists():
         require(not get("/git/matching-refs/heads/" + branch))
         head = prepare(q, branch, get, write)
-        require(re.fullmatch("[a-f0-9]{40}", head) and live() == q)
+        require(re.fullmatch("[a-f0-9]{40}", head))
         identity(q, get)
+        require(live() == q)
         # Never repeat a ref creation after an ambiguous write.
         with receipt.open("x") as file:
             file.write(head)
@@ -255,8 +256,8 @@ def process(q, home, api, billing, live, run_vm, finish):
         write("/actions/runs/%d/rerun" % target, None)
         return "submitted"
     if action:
-        require(live() == q)
         identity(q, get)
+        require(live() == q)
         if action == "vm":
             run_vm(REPO, target)
         else:
