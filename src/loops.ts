@@ -224,7 +224,10 @@ export class Loops {
   ) {
     api.bindBackoff?.(db);
     this.budget = loopBudget(db);
-    if (automation?.cycle) this.cycle = new LoopCycle(db, automation.cycle);
+    if (automation?.cycle)
+      this.cycle = new LoopCycle(db, automation.cycle, (repo, flow) =>
+        this.turns.reserveLoop(repo, flow),
+      );
     if (automation) this.decisions = new LoopDecisions(db, automation);
     db.run(`
       CREATE TABLE IF NOT EXISTS loop_settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
@@ -1457,15 +1460,11 @@ export class Loops {
           const finished = new Set(
             pulls.filter((r) => r.state === "MERGED" || r.state === "CLOSED").map((r) => r.num),
           );
+          const scan =
+            p.tasks.some((t) => linkedPRs(t).some((pr) => !finished.has(pr))) ||
+            !!activeProjectBatch(this.db, repo);
           const done = this.turns.planner
-            ? await this.turns.acquire(
-                repo,
-                p.tasks.some((t) => linkedPRs(t).some((pr) => !finished.has(pr))) ||
-                  activeProjectBatch(this.db, repo)
-                  ? "loop"
-                  : "task",
-                current,
-              )
+            ? await this.turns.acquire(repo, scan ? "scan" : "task", current)
             : this.turns.claim(repo, "loop");
           if (!done) return;
           let batchReady = false;
@@ -1475,7 +1474,7 @@ export class Loops {
                 if (!this.turns.planner && subscriptions >= reviewSlots.worker) return false;
                 subscriptions++;
               } else {
-                if (reviews >= 3) return false;
+                if (reviews >= (this.turns.planner?.limit() ?? 3)) return false;
                 reviews++;
               }
               return true;

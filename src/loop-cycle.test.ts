@@ -369,6 +369,46 @@ function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "ap
   };
 }
 
+test("Loop admits a real review after discovery and leaves no receipt if another project wins", async () => {
+  const s = reviewFixture();
+  registeredProject(s.db, repo, "w", false);
+  registeredProject(s.db, "peer", "other", false);
+  s.loops.turns.planner = { db: s.db, limit: () => 1 };
+  const original = s.cycle.client!;
+  const readings: number[] = [];
+  let compete = true;
+  s.cycle.client = (...args) => {
+    const api = original(...args);
+    return async (...call) => {
+      readings.push(occupiedSlots(projectUsage(s.db)));
+      if (compete) {
+        compete = false;
+        s.db.run("UPDATE project_registry SET ci_at=?,ci_pr=1 WHERE repo='peer'", [Date.now()]);
+      }
+      return api(...call);
+    };
+  };
+  const during: string[][] = [];
+  const request = s.cycle.request!;
+  s.cycle.request = (async (...args: Parameters<typeof fetch>) => {
+    during.push(projectUsage(s.db).reserved);
+    return request(...args);
+  }) as typeof fetch;
+  await s.loops.tick();
+  expect(readings[0]).toBe(0);
+  expect(during).toEqual([]);
+  expect(s.db.query("SELECT state FROM loop_effects WHERE kind='routine-review'").all()).toEqual(
+    [],
+  );
+  s.db.run("UPDATE project_registry SET ci_at=NULL,ci_pr=NULL WHERE repo='peer'");
+  await s.loops.tick();
+  expect(during).toEqual([[repo]]);
+  expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 8 }]);
+  expect(s.db.query("SELECT lease FROM project_registry WHERE repo=?").get(repo)).toEqual({
+    lease: 0,
+  });
+});
+
 test("Claude routine reviews a Loop PR with zero API credit and requires its exact session, base and CI", async () => {
   const s = reviewFixture();
   await s.loops.tick();
@@ -6798,6 +6838,27 @@ async function independentFixture(limit = 4) {
   return { ...s, working };
 }
 
+test("PC offers can queue at capacity and pickup wins against a concurrent Loop write", async () => {
+  const s = await independentFixture(1);
+  registeredProject(s.db, "peer", "other");
+  s.db.run("UPDATE project_registry SET ci_at=?,ci_pr=1 WHERE repo='peer'", [Date.now()]);
+  await s.loops.tick();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  expect(await s.take()).toBeNull();
+  s.db.run("UPDATE project_registry SET ci_at=NULL,ci_pr=NULL WHERE repo='peer'");
+  const turns = s.loops.turns;
+  const done = await turns.acquire(repo, "scan", () => true);
+  expect(done).toBeFunction();
+  try {
+    const job = await s.take();
+    expect(job?.change.pr).toBe(8);
+    expect(turns.reserveLoop(repo, "loop")).toBeUndefined();
+    expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 8 }]);
+  } finally {
+    done?.();
+  }
+});
+
 test("one independent PC review can use the only turn while the project's writer stays exclusive", async () => {
   const s = await independentFixture(1);
   await s.loops.tick();
@@ -7418,4 +7479,218 @@ test("a matching approval still wakes once on green CI more than an hour after t
   rows.find((r) => r.num === 9)!.ciHead = head;
   expect(await tick()).toEqual([9, 12, 13, 14]);
   expect((await tick())[0]).toBe(15);
+});
+
+test("develop changes wake approved heads once in creation order across imports", async () => {
+  for (const project of [ownRepo, "bookmark-save", "new-import"]) {
+    const { s, rows, insert, tick } = bookmarkCodexRotation(project);
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, 20 - row.num)).toISOString();
+      row.developOid = base;
+    }
+    insert(9, "approve");
+    insert(11, "approve");
+    insert(10, "repair");
+    insert(8, "approve", base);
+    expect(await tick()).toEqual([11, 9, 17, 16]);
+    expect(await tick()).toEqual([15, 14, 13, 12]);
+    for (const row of rows) row.developOid = "c".repeat(40);
+    expect((await tick()).slice(0, 2)).toEqual([11, 9]);
+    expect((await tick())[0]).not.toBe(11);
+    savePRBlock(s.db, project, 11, head, { reason: "Manual", manual: true }, Date.now());
+    for (const row of rows) row.developOid = "d".repeat(40);
+    const next = await tick();
+    expect(next[0]).toBe(9);
+    expect(next).not.toContain(11);
+    expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a superseded unclaimed PC review is reconsidered immediately without replaying a live offer", async () => {
+  const { s, rows, tick, insert } = bookmarkCodexRotation();
+  for (const row of rows) {
+    row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+    row.developOid = base;
+  }
+  expect(await tick()).toEqual([8, 9, 10, 11]);
+  const next = "c".repeat(40);
+  insert(8, undefined, head, { claim: undefined, base: next });
+  insert(9, undefined, base, { claim: undefined });
+  insert(10, undefined, head, { claim: undefined });
+  insert(11, undefined, head, { claim: undefined, failed: true });
+  s.db.run("UPDATE loop_effects SET state='retry' WHERE kind='routine-review'");
+  for (const row of rows) row.developOid = next;
+  expect(await tick()).toEqual([10, 12, 13, 14]);
+  expect((await tick())[0]).toBe(15);
+  expect(s.db.query("SELECT COUNT(*) FROM loop_effects WHERE state='sent'").values()).toEqual([
+    [0],
+  ]);
+  expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
+});
+
+test("a new finishing review delays a repair for one pass only and leaves approved siblings eligible", async () => {
+  for (const mode of ["renew", "updated", "passive", "existing"]) {
+    const { s, rows, tick, insert, effects, project, review } = bookmarkCodexRotation();
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+      row.developOid = "c".repeat(40);
+    }
+    const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+    if (mode === "updated") {
+      group.individual(8, base);
+      await group.advance(new Map([[8, base]]));
+    } else if (mode === "existing") {
+      group.individual(8, head);
+      await group.advance(new Map([[8, head]]));
+      insert(8, undefined, head, { claim: undefined, base: "c".repeat(40) });
+      s.db.run("UPDATE loop_effects SET state='retry' WHERE id='receipt8'");
+    } else insert(8, "approve");
+    insert(9, "approve");
+    insert(10, "repair");
+    const visited: number[] = [];
+    review.inspect = async (_repo, _board, t) => {
+      visited.push(t.pr!);
+      if (t.pr === 10)
+        return { action: "repair", note: "regression", verified: true, revision: "repair" };
+      if (
+        t.pr === 8 &&
+        (mode === "renew" || mode === "updated") &&
+        !effects.resumableReview(project, 8, head)?.queued
+      ) {
+        s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'retry',?)", [
+          "fresh",
+          project,
+          "routine-review",
+          project + "/8",
+          Date.now(),
+          JSON.stringify({
+            pr: 8,
+            sha: head,
+            base: "c".repeat(40),
+            provider: "codex",
+            purpose: "review",
+            autonomous: true,
+          }),
+        ]);
+      }
+      return { action: "hold", queued: t.pr === 8, note: "waiting" };
+    };
+    const fresh = mode === "renew" || mode === "updated";
+    await tick(fresh ? 2 : 3);
+    expect(visited, mode).toEqual(fresh ? [8, 9] : [8, 9, 10]);
+    expect(s.messages, mode).toHaveLength(fresh ? 0 : 1);
+    if (fresh) {
+      await tick(1);
+      expect(s.messages, mode).toHaveLength(1);
+    }
+  }
+});
+
+test("a returning PC review must approve the current develop before the individual merge", async () => {
+  const s = await independentFixture();
+  const tip = (sha: string) => {
+    s.pr.base.sha = sha;
+    s.db.run(
+      "UPDATE metrics SET data=json_set(data,'$.createdAt','2026-12-01T00:00:00Z','$.developOid',?) WHERE num=8",
+      [sha],
+    );
+  };
+  tip(base);
+  await s.loops.tick();
+  const old = await s.take();
+  expect(old?.change.base_sha).toBe(base);
+  expect(completeCodex(s.db, { ...old!, review: approval })).toBeTrue();
+  tip("d".repeat(40));
+  await s.loops.tick();
+  const effects = new LoopEffects(s.db);
+  expect(effects.resumableReview(repo, 8, head)?.base).toBe(s.pr.base.sha);
+  tip("e".repeat(40));
+  expect(await s.take()).toBeNull();
+  await s.loops.tick();
+  const fresh = await s.take();
+  expect(fresh?.change.base_sha).toBe(s.pr.base.sha);
+  expect(s.pr.merged).toBeFalse();
+  expect(completeCodex(s.db, { ...fresh!, review: approval })).toBeTrue();
+  await s.loops.tick();
+  expect(s.pr.merged).toBeFalse();
+  s.board.tasks.pop();
+  await s.loops.tick();
+  s.control.ci = true;
+  await s.loops.tick();
+  expect(s.pr.merged).toBeFalse();
+  expect(s.loops.pendingReview(repo, 8, head)).toMatchObject({
+    reason: "CI pendiente, omitido o sin verificar.",
+  });
+  // A passive CI hold released the individual selection. First select again,
+  // then verify and merge the exact approved revision.
+  s.control.ci = false;
+  await s.loops.tick();
+  expect(s.pr.merged).toBeFalse();
+  await s.loops.tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.events).toHaveLength(1);
+  expect(s.events[0]).toContain("merge ");
+});
+
+test("expired PC offers return once by age even without another develop change", async () => {
+  for (const project of [ownRepo, "bookmark-save", "new-import"]) {
+    const { s, rows, tick, insert } = bookmarkCodexRotation(project);
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+      row.developOid = project === "new-import" ? undefined : base;
+    }
+    expect(await tick()).toEqual([8, 9, 10, 11]);
+    for (const n of [11, 10, 9, 8]) insert(n, undefined, head, { claim: undefined });
+    s.db.run("UPDATE loop_effects SET state='retry' WHERE kind='routine-review'");
+    expect(await tick()).toEqual([12, 13, 14, 15]);
+    const expire = () =>
+      s.db.run("UPDATE loop_effects SET created=? WHERE kind='routine-review' AND id!='receipt9'", [
+        Date.now() - 300000,
+      ]);
+    expire();
+    savePRBlock(s.db, project, 10, head, { reason: "Manual", manual: true }, Date.now());
+    expect(await tick()).toEqual([8, 11, 16, 17]);
+    expire();
+    expect((await tick()).slice(0, 2)).toEqual([9, 12]);
+    expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
+    expect(s.events).toEqual([]);
+  }
+});
+
+test("only a completed review without a verdict yields its individual turn without approving", async () => {
+  for (const mode of ["completed", "running", "malformed", "partial", "cached-running"]) {
+    const s = await independentFixture();
+    s.board.tasks.pop();
+    const effects = new LoopEffects(s.db);
+    const batch = () => new ProjectBatch(s.db, effects, repo, s.board.workspace, 1, () => true);
+    const group = batch();
+    group.individual(8, head);
+    await group.advance(new Map([[8, head]]));
+    expect(batch().solo(8, head)).toBeTrue();
+    const code_review = {
+      commit_sha: mode === "malformed" ? head.slice(0, 7) : head,
+      status: mode === "running" ? "running" : "completed",
+      has_any_findings: null,
+      has_unresolved_findings: mode === "partial" ? undefined : null,
+    };
+    const comment = {
+      id: 1,
+      user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+      body:
+        "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+        JSON.stringify({ code_review }) +
+        " -->",
+    };
+    if (mode === "cached-running")
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','RUNNING') WHERE num=8");
+    const client = s.cycle.client!(repo, 8, head);
+    s.cycle.client = () => async (path, method, data) =>
+      path === "issues/8/comments?per_page=100" ? [comment] : client(path, method, data);
+    await s.boot().tick();
+    expect(batch().solo(8, head), mode).toBe(mode !== "completed");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.events).toEqual([]);
+    expect(await s.take()).toBeNull();
+  }
 });

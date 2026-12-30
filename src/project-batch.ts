@@ -221,6 +221,11 @@ export class ProjectBatch {
   get integrating() {
     return !!this.state.active;
   }
+  // A changed head can earn prompt inspection, never the old head's admission.
+  replacingIndividual(pr: number, sha: string) {
+    const first = this.state.separate?.[0];
+    return !this.integrating && first?.pr === pr && first.sha !== sha;
+  }
   priority(pr: number, sha: string) {
     const { active, waiting, separate } = this.state;
     const match = (m: Member) => m.pr === pr && m.sha === sha;
@@ -459,10 +464,17 @@ export class ProjectBatch {
       }
       const members = chosen.map(member);
       const id = fingerprint(this.workspace, first.base, members).slice(0, 32);
-      state.active = { members, id, base: first.base, created: this.now };
-      delete state.waiting;
-      this.save();
+      if (
+        !this.effects.commit(this.repo, () => {
+          state.active = { members, id, base: first.base, created: this.now };
+          delete state.waiting;
+          this.save();
+          return true;
+        })
+      )
+        return;
     }
+    if (!state.active) return;
     const g = state.active;
     const api = this.publisher(this.repo, g.id);
     const branch = "stitch/integration-" + g.id;
