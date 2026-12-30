@@ -142,7 +142,7 @@ test("the first incremental sync after upgrade discovers older open links outsid
     return pageResponse([extra], false, null);
   }) as typeof fetch);
   expect(calls).toEqual([false, true]);
-  expect([...metrics.otherOpenPRs(repo)]).toEqual([71]);
+  expect(metrics.otherOpenPRs(repo)).toEqual(new Set([71]));
   expect(metrics.rows()).toEqual([]);
 });
 
@@ -2127,23 +2127,26 @@ test("lightweight open-PR scan retries older PRs with incomplete file pagination
     changeType: "MODIFIED",
   }));
 
-  const makePaginatedPR = (num: number, totalCount: number, additions = 120) =>
+  const makePaginatedPR = (num: number, totalCount: number, renamed = false) =>
     makePR(num, {
       updatedAt: olderUpdated,
       headRefOid: `sha-${num}-v1`,
       baseRefName: "develop",
       baseRefOid: "base-v1",
-      additions,
+      additions: 120,
       deletions: 0,
       mergeable: "MERGEABLE",
       files: {
         totalCount,
         pageInfo: { hasNextPage: true, endCursor: `cur-${num}` },
-        nodes: firstPage.map((f) => ({ ...f })),
+        nodes: firstPage.map((f, i) => ({
+          ...f,
+          ...(renamed && i === 0 ? { changeType: "RENAMED" } : {}),
+        })),
       },
     });
 
-  // Poll 1: PR #71 (120 files) and PR #72 (120 files, too-many-lines) hit an
+  // Poll 1: PR #71 (120 files) and PR #72 (120 files, renamed-files) hit an
   // empty moreFiles response and persist incomplete assessments; PR #73 (350
   // files) is excluded for too-many-files and intentionally skips moreFiles.
   await metrics.sync(repo, (async (_url: any, init: any) => {
@@ -2166,7 +2169,7 @@ test("lightweight open-PR scan retries older PRs with incomplete file pagination
       });
     }
     return pageResponse(
-      [makePaginatedPR(71, 120), makePaginatedPR(72, 120, 5000), makePaginatedPR(73, 350)],
+      [makePaginatedPR(71, 120), makePaginatedPR(72, 120, true), makePaginatedPR(73, 350)],
       false,
       null,
     );
@@ -2181,7 +2184,7 @@ test("lightweight open-PR scan retries older PRs with incomplete file pagination
   expect(metrics.pullRows(repo, 72)[0].preliminary).toBeUndefined();
   expect(metrics.pullRows(repo, 72)[0].eligibility).toMatchObject({
     status: "excluded",
-    reasons: ["too-many-lines"],
+    reasons: ["renamed-files"],
   });
   expect(metrics.pullRows(repo, 73)[0].preliminary).toBeUndefined();
   expect(metrics.pullRows(repo, 73)[0].eligibility).toMatchObject({
@@ -2220,11 +2223,7 @@ test("lightweight open-PR scan retries older PRs with incomplete file pagination
       return Response.json({
         data: {
           repository: {
-            pullRequest: makePaginatedPR(
-              body.variables.num,
-              120,
-              body.variables.num === 72 ? 5000 : 120,
-            ),
+            pullRequest: makePaginatedPR(body.variables.num, 120, body.variables.num === 72),
           },
         },
       });
@@ -2266,7 +2265,7 @@ test("lightweight open-PR scan retries older PRs with incomplete file pagination
   expect(recovered72.preliminary?.files).toBe(120);
   expect(recovered72.eligibility).toMatchObject({
     status: "excluded",
-    reasons: ["too-many-lines"],
+    reasons: ["renamed-files"],
   });
 
   const patched73 = metrics.pullRows(repo, 73)[0];

@@ -155,6 +155,7 @@ function preliminaryEligibility(p: any): EligibilityStatus | undefined {
     lines,
     files: validNodes?.map((f) => ({
       path: f.path,
+      change: { filename: f.path, status: f.changeType?.toLowerCase() },
       renamed: f.changeType === "RENAMED",
     })),
     complete,
@@ -192,6 +193,7 @@ function reconcilePreliminaryConflict(
     lines: prev.lines,
     files: prev.files,
     thresholds: prev.thresholds,
+    ...(prev.individual && { individual: true }),
   };
 }
 
@@ -224,6 +226,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
               status: f?.changeType?.toLowerCase(),
               previous_filename: f?.changeType === "RENAMED",
             })) ?? [],
+            "preliminary",
           )
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
@@ -284,12 +287,26 @@ export function classify(rows: Row[], history: Batch[], planning?: Map<string, E
       (eligibility?.source === "worker" &&
         (eligibility.status === "eligible" ||
           (eligibility.status === "waiting" &&
-            !["reserved", "integrating", "incomplete-files"].includes(eligibility.reason))));
+            !["reserved", "integrating", "incomplete-files", "patch-review"].includes(
+              eligibility.reason,
+            ))));
     return {
       ...r,
       ...(r.scope?.status === "sensitive" &&
         r.scope.templateOnly &&
         inspected && { scope: { status: "ok" as const } }),
+      ...(r.eligibility?.status === "waiting" &&
+        r.eligibility.reason === "patch-review" &&
+        eligibility?.status === "excluded" &&
+        eligibility.source === "worker" &&
+        eligibility.reasons.includes("restricted-paths") && {
+          scope: {
+            status: "sensitive" as const,
+            reason:
+              eligibility.restriction ??
+              "El parche afecta una protección o no se pudo verificar su alcance.",
+          },
+        }),
       conflict: !integrated && r.state === "OPEN" && r.conflict === true,
       preliminary: b ? undefined : r.preliminary,
       eligibility,
@@ -401,24 +418,21 @@ function sanitizeSyncError(error: unknown): string {
 function primarySummary(batch: Batch, pr: number) {
   const result = batch.primaryReviews?.find((v) => v.pr === pr);
   const job = batch.cloud?.jobs.find((j) => j.pr === pr);
-  if (!result && job)
-    return {
-      model: job.reviewer,
-      tier: primaryTier(job.reasons),
-      thresholds: thresholds(batch.selector),
-      reasons: job.reasons,
-      verdict: batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
-      validation: job.validating ? ("pending" as const) : undefined,
-    };
-  if (!result) return;
+  const source = result ?? job;
+  if (!source) return;
   // Never expose paths, free-form model output or prompts in the dashboard.
-  return {
-    model: result.reviewer,
-    tier: primaryTier(result.reasons),
+  const summary = {
+    model: source.reviewer,
+    tier: primaryTier(source.reasons),
     thresholds: thresholds(batch.selector),
-    reasons: result.reasons,
-    verdict: result.verdict,
-    validation: result.validation?.verdict,
+    reasons: source.reasons,
+  };
+  if (result)
+    return { ...summary, verdict: result.verdict, validation: result.validation?.verdict };
+  return {
+    ...summary,
+    verdict: batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
+    validation: job?.validating ? ("pending" as const) : undefined,
   };
 }
 const repoSyncConcurrency = 4;
@@ -481,14 +495,11 @@ export class Metrics {
   }
   // Count valid links outside the worker's branch scope without making
   // their contents available for review, integration or dashboard actions.
-  private otherInventory(repo: Repo) {
+  otherOpenPRs(repo: Repo) {
     const row = this.db
       .query<{ nums: string }, [string]>("SELECT nums FROM loop_other_pulls WHERE repo=?")
       .get(repo);
     return row ? new Set<number>(JSON.parse(row.nums)) : undefined;
-  }
-  otherOpenPRs(repo: Repo) {
-    return this.otherInventory(repo) ?? new Set<number>();
   }
 
   openPullRows(repo: Repo, nums?: Iterable<number>): Row[] {
@@ -728,7 +739,7 @@ export class Metrics {
     const merged: MergedPull[] = [];
     const seenCursors = new Set<string>();
     const other = new Set<number>();
-    const knownOther = this.otherInventory(repo);
+    const knownOther = this.otherOpenPRs(repo);
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
       // Pausing is an overlay. Keep the last real attempt and its outcome.

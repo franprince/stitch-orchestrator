@@ -71,3 +71,11 @@ Follow-up authorized by Fran. Relate the latest review receipt and GitHub check 
 For criterion 23, cover the observed 59-comment discussion and the next page for long-lived PRs. Read bounded comment pages, validate identity and reject incomplete evidence at the writer. Keep the existing review timeout for genuinely unanswered requests.
 
 For criterion 24, isolate the exact FORBIDDEN field path, retry the same page without the rollup and remember that capability per project for 15 minutes. Reuse the ordinary review and required-job paths.
+
+## Individual review and grouped line limits
+
+Fran authorized the single-PR exemption and retained the multi-PR limit. Remove source exclusions in REST, GraphQL and patch routing. Apply the budget to multi-source planning and commit validation, with separate errors for unverifiable totals (25). Share the isolation rule between ordinary work, Loop and retries. Preserve the configured worker delay, report individual processing in the panel and retire size-only recovery in [managed CI](../2026-12-23-managed-ci/spec.md#recover-stalled-tasks) (26).
+
+## Protected paths and change risk
+
+Fran authorized risk-based review of noncritical paths. Separate path integrity and critical exclusions from changes requiring a patch. Share hunk validation with review preparation, check metadata structurally and screen script effects before the normal scope review (27). Let inventory report pending evidence, verify the source and immutable comparison, and check blob identity in both integration paths. Cover incomplete evidence, mixed PRs, concurrent edits and substitutions (28).
