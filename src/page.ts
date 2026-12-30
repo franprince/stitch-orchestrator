@@ -85,7 +85,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     <div class="flex workspace-heading">
       <h2 id="heading" tabindex="-1">Merges en GitHub</h2><span class="section-count" id="merge-count" hidden></span>
       <button class="quiet" data-help data-help-topic="lotes" aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
-      <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
+      <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span id="dependabot-active-label">Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Diagnóstico de integraciones" hidden>
       <button id="groups">Intentos</button>
@@ -350,7 +350,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <summary><span>Detalles técnicos: reintentos y límites de API</span>${icon("next")}</summary>
             <div class="help-details-body">
               ${reviewHelp.sync}
-              <p>Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora) y pausa sondeos, inicios, políticas y feedback; si se limita el descarte de una sugerencia, solo espera esa sugerencia y el plazo sobrevive a reinicios. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos.</p>
+              <p>Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora) y pausa sondeos, inicios, políticas y feedback; si se limita el descarte de una sugerencia, solo espera esa sugerencia y el plazo sobrevive a reinicios. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos; desde los avisos o el historial de descartes podés reintentar el descarte u ocultar el aviso.</p>
               <p>Al revisar una prueba, Loop distingue los mensajes de error que debe comprobar y las entradas nuevas aunque se repita el resultado esperado. El revisor comprueba que la prueba detecte el defecto y el CI sigue siendo obligatorio.</p>
               <p>Cuando se retira una edición ajena en pruebas, Loop comprueba la reversión y exige cobertura nueva de la tarea original. Si persiste un problema de regresión o de archivos protegidos sin un nuevo commit, el worker puede pedir una sola aclaración tras 15 minutos; tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización.</p>
             </div>
@@ -472,7 +472,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       </div>
     </div>
   </div>
-</dialog>`;
+</dialog>`.replace(/\n[ \t]+/g, "\n");
 
 export function dashboardPage(
   data: DashboardSnapshot,

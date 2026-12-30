@@ -391,12 +391,12 @@ export class LoopReview {
         changedWorkflow = additions[0].sha;
       return earlierBase(ancestry, target);
     };
-    if (
-      feedback.summary?.state === "RUNNING" ||
-      feedback.summary?.state === "UNKNOWN" ||
-      reviewStatus(row).pending
-    )
+    if (feedback.summary?.state === "RUNNING" || reviewStatus(row).pending)
       return retain("Esperando la revisión de GitHub.");
+    if (feedback.summary?.state === "UNKNOWN")
+      return feedback.summary.completedWithoutVerdict
+        ? hold("La revisión de GitHub terminó sin un veredicto verificable. Falta nueva evidencia.")
+        : retain("Esperando la revisión de GitHub.");
     if (!taskValid) return hold("Cambió la tarea o el PR.");
     const [baseResult, proposalResult] = await Promise.allSettled([
       target !== base && !protectedPR ? verifyBase() : Promise.resolve(true),

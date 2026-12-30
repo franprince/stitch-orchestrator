@@ -10,7 +10,7 @@ import { defaults } from "./review-model";
 
 // GraphQL returns Bot.login without the REST [bot] suffix. Do not trust
 // display names, ordinary issue comments or text in the PR description.
-export function codexBot(login: unknown, type: unknown) {
+function codexBot(login: unknown, type: unknown) {
   return (
     type === "Bot" &&
     (login === "chatgpt-codex-connector[bot]" || login === "chatgpt-codex-connector")
@@ -20,26 +20,42 @@ export function codexBot(login: unknown, type: unknown) {
 // Codex posts a mutable issue comment even when no formal review is
 // submitted. Only accept the observed, versioned code_review header from
 // the GitHub App. Its receipt and its reactions do not bind a full SHA.
-export function codexSummary(body: unknown, head: string) {
+function summaryDetails(
+  body: unknown,
+  head: string,
+):
+  | {
+      state: "UNKNOWN" | "RUNNING" | "CLEAN" | "FINDINGS";
+      completedWithoutVerdict?: boolean;
+    }
+  | undefined {
   if (typeof body !== "string" || !body.startsWith("<!-- codex-pull-request-review-summary -->"))
     return;
   const header =
     /^<!-- codex-pull-request-review-summary -->\r?\n<!-- codex-review-state:v1 (\{[^\r\n]+\}) -->(?:\r?\n|$)/.exec(
       body,
     );
-  if (!header || !oid.test(head)) return "UNKNOWN";
+  if (!header || !oid.test(head)) return { state: "UNKNOWN" };
   try {
     const code = JSON.parse(header[1]).code_review;
-    if (!code || !oid.test(code.commit_sha)) return "UNKNOWN";
+    if (!code || !oid.test(code.commit_sha)) return { state: "UNKNOWN" };
     if (code.commit_sha !== head) return;
-    if (code.status === "running") return "RUNNING";
-    if (code.status !== "completed") return "UNKNOWN";
-    if (code.has_any_findings === false && code.has_unresolved_findings === false) return "CLEAN";
-    if (code.has_any_findings === true) return "FINDINGS";
-    return "UNKNOWN";
+    if (code.status === "running") return { state: "RUNNING" };
+    if (code.status !== "completed") return { state: "UNKNOWN" };
+    // The completed state ends the wait for the bot, but null is not a verdict.
+    if (code.has_any_findings === null && code.has_unresolved_findings === null)
+      return { state: "UNKNOWN", completedWithoutVerdict: true };
+    if (code.has_any_findings === false && code.has_unresolved_findings === false)
+      return { state: "CLEAN" };
+    if (code.has_any_findings === true) return { state: "FINDINGS" };
+    return { state: "UNKNOWN" };
   } catch {
-    return "UNKNOWN";
+    return { state: "UNKNOWN" };
   }
+}
+
+function codexSummary(body: unknown, head: string) {
+  return summaryDetails(body, head)?.state;
 }
 
 function page(data: any, allowFull = false): any[] {
@@ -79,7 +95,7 @@ export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha
     .filter((c) => codexBot(c.user.login, c.user.type))
     .map((c) => ({
       id: c.id as number,
-      state: codexSummary(c.body, item.head_sha),
+      ...summaryDetails(c.body, item.head_sha),
     }))
     .filter((c) => c.state);
   if (summaries.length > 1) throw Error("Resúmenes de Codex ambiguos");
@@ -106,7 +122,7 @@ export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha
   const digest = createHash("sha256")
     .update(
       JSON.stringify([
-        summary,
+        summary && { id: summary.id, state: summary.state },
         reviews.map((r) => [r.id, r.state, r.body, r.submitted_at]),
         notes.map((n) => [n.id, n.path, n.body, n.updated_at]),
       ]),
