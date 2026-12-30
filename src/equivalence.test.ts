@@ -39,6 +39,13 @@ test("only rename a local function and both Bun lifecycle references", async () 
       ),
     ).toBeFalse();
 });
+test("type-only Bun hooks cannot prove a reset rename", async () => {
+  for (const clause of ["import type { afterEach", "import { type afterEach"]) {
+    const change = (text: string) => text.replace("import { afterEach", clause);
+    expect(await sameReset(path, change(source), change(base))).toBeFalse();
+  }
+});
+
 async function run(
   opts: {
     text?: string;

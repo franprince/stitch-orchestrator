@@ -6,7 +6,7 @@ Fran approved the revised [spec](spec.md) and implementation after the Chōwa re
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | 1–3        | Use the live Loop registry in the service. Remove the secondary mode switch. Persist a shared model request ledger and rolling limit. Preflight task selection and rotate projects.                                                                                    | Import, restart, settings, stale alternatives, quota, rate limit and pause tests                             |
 | 3, 5–6     | Extend the Google client with health, generation, assessment, messaging, resolution and archival. Reconcile durable operation receipts against fresh remote reads. Evaluate drain per goal.                                                                            | Offline v2alpha contract, ambiguous delivery, Great, regression, independent goals and synchronization tests |
-| 4–5        | Review exact Loop artifacts and change evidence. Keep existing batch and orchestrator gates. Use a restricted PR client for other selected apps. Verify workflows and actual jobs or positively confirm absence. Request targeted repairs and re-review new revisions. | Fixture PR lifecycle, altered head, obsolete work, conflicting reviews, missing and skipped CI tests         |
+| 4–5        | Review submitted Loop artifacts. Use a scoped PR client. Enforce the integration gate for worker candidates. Restrict proof of absent CI to eligible direct Loop merges under criterion 15. Check required jobs. Request targeted repairs and re-review new revisions. | Fixture PR lifecycle, altered head, obsolete work, conflicting reviews, missing and skipped CI tests         |
 | 1–8        | Show progress, waits, provider quotas and usage in the private dashboard and document billing and rollout.                                                                                                                                                             | Dashboard tests, frozen install, strict Biome, TypeScript, Bun and Python CI tests                           |
 
 Run all lifecycle simulations with isolated SQLite databases and stubbed transports. Never send a test to a live model, modify a production workspace or publish a deployment during verification.
@@ -105,3 +105,70 @@ Use the existing LoopEffects transaction and Codex queue. Validate proposals bef
 ## Recovery from stalled reviews
 
 Pin the handoff to the current revision using a separate durable PC receipt. Handle late replies before transferring. Prioritize CI completion and manual refreshes through the normal Loop scheduler without erasing earlier requests.
+
+## Interactive preemption of background Loops inference
+
+Scope an automation-phase `AbortController` around `LoopCycle.advance()` and `Loops.automate()` inside `Loops.run()`, and track active Stitch inventory syncs (`syncing`) separately from `running` so `syncProjects()` wakes the next tick during automation or manual dispatch while preserving in-flight Stitch sync coalescing. Abort `automationAbort` on `requestSync()` and accepted manual mutations (`queued`, `saved`, `retried`, `cancelled`). Thread optional `AbortSignal` through `LoopCycle`, `LoopReview`, `LoopDecisions`, `LoopSelection`, `LoopRoutine`, `triggerRoutine()`, `loopOpinion()`, `createOpenAIResponse()`, `createAnthropicMessage()`, `LoopEffects.once()`, and `fireRoutine()`. Roll back uncommitted `loop_effects` (`unknown`) and `loop_decisions` (`result IS NULL`) claims only when `isAbortError(error, signal)` confirms `signal?.aborted`, leaving real 180s/30s timeouts unconfirmed and keeping `loop_model_calls` metering intact. In `fireRoutine()`, check `signal?.throwIfAborted()` only before sending `POST` so an already-sent routine trigger completes within its 30-second timeout. Verify with offline unit and integration tests covering stalled direct API calls, pre-aborted and in-flight routine triggers, manual start preemption, clean retry recovery, and full local CI gates.
+
+## Automatic progress across projects
+
+Use the worker parallelism setting for independent Loop verification. Keep review budgets, freshness and ownership checks. Use local project claims for task selection and submission, and reserve global turns for PR work. Signal a new batch handoff only after the Loop turn ends.
+
+Persist the first current project before concurrent Loop visits. In LoopCycle use the existing per-source recovery guard to separate historical verdicts from live findings. Exercise both review providers, mixed budgets, missing approvals, siblings, pauses and restart. Check processing summaries against the individual PR reasons and run repository gates.
+
+Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix receipt and regression checks, and reserve capacity before sending. Apply remaining batch space only to legacy writers without the shared planner. For shared planning, check [automatic task starts](../2026-12-25-batch-planner/spec.md#automatic-task-starts) against project backlog and available Loop slots independently of group size.
+
+## Shared repository turn
+
+Share repository claims across service timers and dashboard actions. Consult persisted sessions and PC checks before admission. Keep compatible PR grouping in the batch planner. Verify concurrent claims, restart, recovery and cross-project progress.
+
+Compare the test paths of a pinned rejected change and the reviewed proposal. Include only verified, withdrawn modifications in the review evidence, separate from new assertions. Keep the diagnosis and hashes intact. Teach the static reviewers how to evaluate a withdrawn test edit while rejecting weakened controls. Run unit, integration and PC verification, then check production receipts separately.
+
+Use the existing syntax tree to pair literal action arguments with subsequent assertions in the same test. Compare concrete values rather than table order, case labels or the parameter's name. Keep this evidence separate from the assertion-only hashes. Reconstruct historical keys before crediting a new input, then require fresh review and CI.
+
+Persist the detector version with each diagnosis. Exercise the same-head recheck with a sibling test, unrelated files, known inputs and missing acknowledgements.
+
+Version the Python check baseline and rebuild older keys from the screened rejected patch before crediting a message assertion. Preserve the exception and call key even when a message is present. Accept a conservative literal subset of match without executing Python or constructing a regex from the proposal.
+
+## Shared project turns
+
+Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
+
+## Independent task selection
+
+Reproduce the production case with queued and waiting PR repairs. Keep each PR reservation in place and distinguish it from a live project claim before task selection.
+
+## Pending regression evidence on a completed task
+
+In the grouped integration path, recognize a missing control independently of the wait reason. Revalidate ownership, source and base before using the one-shot repair receipt. Never forward the wait verdict as a diagnosis. Exercise a signed return, unsigned response, ordinary wait, shared task, changed source, pause, time window and restart.
+
+Distinguish verified holds from pending and uncertain responses without returning a reusable verdict. Check the original repair receipt, completed task chronology and fresh comparison before sending the existing first reminder. Exercise a stored wait across restart and unrelated base change, missing and uncertain receipts, and a task that predates delivery.
+
+## Independent PR review and evidence renewal
+
+Use shared claim validity and current task evidence in the review, dashboard and planner. Limit the concurrent path to read-only offers. Preserve all result checks in normal processing. Reconstruct prior test edits even without new checks and carry the original coverage requirement without reissuing a stale diagnosis.
+
+## Consistent project imports
+
+Use the existing registry as the authority for verified membership, integration and runner capabilities. Share workspace verification between migration, refresh and selection. Recheck live CI and project identity at dispatch. Preserve group ownership on refresh and exclude read-only projects from writes. Test offline with SQLite and simulated Stitch and GitHub responses. Exercise the dashboard, worker and PC queue through their public interfaces, then run the repository checks. Deployment stays separate.
+
+## Shared project and review workflow
+
+Resolve review, selection and opinion through the review module. Keep provider credentials, transports and receipts there. Build dashboard options from its public catalog. Verify the binding before each admitted publication.
+
+## Review module boundary
+
+Keep provider identifiers, wire formats, commands and user-facing labels in the review module. Package its dashboard assets separately. Share the operator project catalog with the PC.
+
+## Repository picker
+
+[LoopApps](../../src/loop-apps.ts) owns discovery, validation and publication of the project map. The authenticated GET on `/dashboard/loops/apps` returns candidates and an opaque `version` derived from repository, binding, status and removal time. Planner turns and job progress do not invalidate a draft. The browser keeps a draft independent of its search filter.
+
+POST `action=select` sends the version, opaque `pick` values for additions, `repo` keys for removals and confirmation counts. Validate remotely before taking a SQLite write lock. Recheck authorization and membership inside one immediate transaction. Publish once after commit and clear removed projects from the Loop view. Keep the earlier single-action endpoints for clients opened before the upgrade.
+
+Exercise a mixed edit through the dashboard, expired authorization during validation, stale and duplicate rows, a filtered removal and restart. Use local fixtures for selection tests. Confirm production membership with read-only queries after deployment.
+
+## Read-only inspection and base-branch advice
+
+- 50. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, keep `readOnly: true` whenever `baseBranch !== "develop"` or the project registration denies writes (`access?.writable === false`), match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.
+- 51. Replace disabled row checkboxes and `Iniciar` buttons with `Ver detalle` on read-only pending rows, open the read-only `Detalle de solución` modal in `src/ui/loops.js`, surface `Solo lectura` sidebar badges, multi-project capacity counts and a consolidated read-only alert, and keep `README.md` and `advisorHelp()` aligned with the advisor and panel.

@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { PCRequest } from "./pc-ci";
 import { fullName, openDatabase } from "./queue";
+import { rolloutLocked } from "./rollout-guard";
+import { hasTable } from "./schema";
 
 type Target = { repo: string; pr: number; branch: string; head: string; base: string };
 export type LoopCheck = { refresh: number } | { original: PCRequest; run: number; job: number };
@@ -9,6 +11,39 @@ const lifetime = 180_000;
 // Only reading an already completed job may wait behind a long VM run.
 // This window never authorizes a label write or extends a confirmation.
 const pickup = 30 * 60_000;
+
+// A negative thermal decision only ends the wait for this failed job.
+// Keep it independent of positive check receipts and worker poll writes.
+export function thermalId({ repo, pr, branch, head, base }: Target, pc: PCRequest) {
+  const { run, attempt, checkIds, direct, thermal } = pc;
+  if (!thermal) throw Error("Missing thermal inspection");
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        fullName(repo),
+        pr,
+        branch,
+        head,
+        base,
+        run,
+        attempt,
+        checkIds,
+        direct === true,
+        thermal.run,
+        thermal.job,
+        thermal.until,
+      ]),
+    )
+    .digest("hex");
+}
+
+export function thermalDeclined(db: Database, id: string) {
+  return (
+    hasTable(db, "loop_thermal_declines") &&
+    !!db.query("SELECT 1 FROM loop_thermal_declines WHERE id=? AND until>?").get(id, Date.now())
+  );
+}
+
 function initialized(db: Database) {
   return db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_checks'").get();
 }
@@ -47,7 +82,7 @@ export function requestChecks(db: Database, target: Target, check: LoopCheck) {
 }
 
 export function pendingChecks(db: Database, projects: string[]) {
-  if (!initialized(db)) return [];
+  if (!initialized(db) || rolloutLocked(db)) return [];
   const now = Date.now();
   return db
     .query<{ repo: string; id: string; data: string }, [number, number]>(
@@ -60,13 +95,18 @@ export function pendingChecks(db: Database, projects: string[]) {
 
 export function confirmChecks(db: Database, id: string) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid check request");
-  const now = Date.now();
-  return (
-    db.run(
-      "UPDATE loop_checks SET confirmed=? WHERE id=? AND confirmed=0 AND requested>? AND json_extract(data,'$.job') IS NOT NULL",
-      [now, id, now - pickup],
-    ).changes === 1
-  );
+  return db
+    .transaction(() => {
+      if (rolloutLocked(db)) return false;
+      const now = Date.now();
+      return (
+        db.run(
+          "UPDATE loop_checks SET confirmed=? WHERE id=? AND confirmed=0 AND requested>? AND json_extract(data,'$.job') IS NOT NULL",
+          [now, id, now - pickup],
+        ).changes === 1
+      );
+    })
+    .immediate();
 }
 
 if (import.meta.main) {

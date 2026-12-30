@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { batchSummaries, classify, Metrics, summarize } from "./metrics";
 import { Queue } from "./queue";
-import { classifyReview } from "./review-model";
-import { blockedReview, classifyPR, reviewVerdict } from "./review-report";
+import { classifyReview } from "./review/review-model";
+import { blockedReview, classifyPR, reviewVerdict } from "./review/review-report";
 import { type Batch, Worker } from "./worker";
 
 const item = { pr: 42, head_sha: "src", paths: ["src/button.ts"], lines: 214 };
@@ -83,12 +83,15 @@ test("GitHub sync records the worker's scope decision without retaining file nam
   };
   expect(scope("src/components/game/session-summary-card.tsx")?.status).toBe("ok");
   expect(scope("src/server/auth/validate.ts")?.status).toBe("ok");
-  expect(scope("scripts/check-fonts.ts")?.reason).toContain("scripts");
+  expect(scope("scripts/check-fonts.ts")?.status).toBe("ok");
+  expect(scope(".github/workflows/check.yml")?.status).toBe("sensitive");
   expect(scope("src/ui.ts", 10, "RENAMED")?.reason).toContain("renombrado");
   expect(scope("src/ui.ts", 1350)?.status).toBe("ok");
   expect(scope("src/server/db.ts", 1350)?.status).toBe("inspection");
   expect(scope("src/server/importer/backup.ts")?.status).toBe("ok");
-  expect(scope("src/server/db.ts", 2501)?.reason).toContain("2500");
+  expect(scope("src/server/db.ts", 2534)?.status).toBe("inspection");
+  expect(scope("src/ui.ts", 2534)?.status).toBe("ok");
+  expect(scope("scripts/check.ts", 2534)?.status).toBe("ok");
   expect(
     summarize({ ...pr, files: { totalCount: 300, nodes: [] } }, batch.repo).scope?.reason,
   ).toMatch(/300.*299/);

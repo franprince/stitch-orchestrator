@@ -2,9 +2,10 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { dependencyCI } from "./dependency-ci";
 import { type LoopPullAPI, loopPullAPI } from "./github";
+import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
-import { loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
-import { nativeRequest } from "./native-ci";
+import { canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
+import { nativeRequest, pushOnly } from "./native-ci";
 
 const token = process.env.GITHUB_TOKEN;
 afterEach(() => {
@@ -143,19 +144,20 @@ test("a refused check read cannot hide workflows, runs, independent checks, or o
   }
 });
 
+const makeRun = (id: number, path: string, conclusion = "success", status = "completed") => ({
+  id,
+  path,
+  event: "pull_request",
+  head_sha: sha,
+  head_branch: branch,
+  head_repository: { full_name: "franprince/imported" },
+  status,
+  conclusion,
+  pull_requests: [{ number: 52, base: { ref: "develop", sha: base }, head: { sha } }],
+});
+
 test("loopCI fetches unrelated workflows and run jobs in 2 waves with bounded concurrency and exact precedence", async () => {
   const b64 = (text: string) => Buffer.from(text).toString("base64");
-  const makeRun = (id: number, path: string, conclusion = "success", status = "completed") => ({
-    id,
-    path,
-    event: "pull_request",
-    head_sha: sha,
-    head_branch: branch,
-    head_repository: { full_name: "franprince/imported" },
-    status,
-    conclusion,
-    pull_requests: [{ number: 52, base: { ref: "develop", sha: base }, head: { sha } }],
-  });
   const makeJob = (runId: number, conclusion = "success") => ({
     run_id: runId,
     head_sha: sha,
@@ -212,6 +214,15 @@ test("loopCI fetches unrelated workflows and run jobs in 2 waves with bounded co
   expect(waves).toBe(2);
   expect(waveSizes).toEqual([4, 8]);
   expect(maxActive).toBe(8);
+
+  // A job in another green workflow cannot satisfy the configured one.
+  const configured = (job: string) =>
+    loopCI(twoWaveApi, "imported", 52, sha, base, branch, undefined, false, {
+      IMPORTED_CI_WORKFLOW: "ci-1.yml",
+      IMPORTED_CI_JOBS: job,
+    });
+  expect(await configured("verify-11")).toBe("blocked");
+  expect(await configured("verify-10")).toBe("passed");
 
   // Bounded concurrency caps in-flight Wave 2 requests when there are >8 items.
   const manyUnrelated = Array.from({ length: 6 }, (_, i) => `.github/workflows/u-${i}.yml`);
@@ -681,9 +692,21 @@ test("CI gate control modules stay free of memoization and speculative concurren
   expect(nativeExports).toEqual(["nativeRequest", "nativeResult", "pushOnly"]);
 
   const loopCISource = await Bun.file(new URL("./loop-ci.ts", import.meta.url)).text();
-  expect(loopCISource).toContain(
-    "dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous)",
+  expect(loopCISource.replace(/\s/g, "")).toContain(
+    "dependencyCI(api,{repo,pr:num,head,base,branch},fallback.previous,[],policy",
   );
+
+  const trustedCISection = gateSources["managed-ci.ts"].match(
+    /export async function trustedCI[\s\S]*?\n\}/,
+  )?.[0];
+  expect(trustedCISection).toBeDefined();
+  expect(trustedCISection).not.toMatch(/\bPromise\.all\b/);
+
+  const definitionSection = gateSources["native-ci.ts"].match(
+    /async function definition[\s\S]*?\n\}/,
+  )?.[0];
+  expect(definitionSection).toBeDefined();
+  expect(definitionSection).not.toMatch(/\bPromise\.all\b/);
 
   // 2. trustedCI must not speculatively read head when base fails trust validation.
   const trustedCalls: string[] = [];
@@ -798,4 +821,271 @@ test("CI gate control modules stay free of memoization and speculative concurren
     await dependencyCI(missingWorkflowShortCircuitApi, { repo, pr, head: sha, base, branch }),
   ).toEqual({ state: "blocked" });
   expect(missingReads).toEqual([`contents/.github/workflows/missing-a.yml?ref=${base}`]);
+
+  // 5. pushOnly / definition must not speculatively read head when base fails validation.
+  const pushOnlyCalls: string[] = [];
+  const invalidBaseWorkflowApi: LoopPullAPI = async (path: string) => {
+    pushOnlyCalls.push(path);
+    if (path === `contents/.github/workflows/ci.yml?ref=${base}`) {
+      return {
+        type: "dir",
+      };
+    }
+    throw Error(`Unexpected speculative read: ${path}`);
+  };
+  expect(
+    await pushOnly(
+      invalidBaseWorkflowApi,
+      { repo, pr, head: sha, base, branch },
+      ".github/workflows/ci.yml",
+      "Publish",
+    ),
+  ).toBe(false);
+  expect(pushOnlyCalls).toEqual([`contents/.github/workflows/ci.yml?ref=${base}`]);
+});
+
+test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", async (repo) => {
+  const subject = { repo, head: sha, base, branch, pr: 17 };
+  const yaml = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
+  const run = {
+    id: 87,
+    head_sha: sha,
+    head_branch: branch,
+    event: "pull_request",
+    head_repository: { full_name: "franprince/" + repo, private: true },
+    actor: { login: "google-labs-stitch[bot]", id: 315546542 },
+    run_attempt: 1,
+    path: managedWorkflow,
+    pull_requests: [{ number: 17, head: { sha }, base: { sha: base, ref: "develop" } }],
+    status: "queued",
+    conclusion: "",
+  };
+  const job = {
+    id: 97,
+    run_id: 87,
+    run_attempt: 1,
+    head_sha: sha,
+    name: "Stitch verify",
+    labels: ["stitch-direct-87"],
+    runner_id: null as number | null,
+    status: "queued",
+    conclusion: "",
+    steps: [] as {
+      name: string;
+      conclusion: string;
+      started_at?: string;
+      completed_at?: string;
+    }[],
+  };
+  const api: LoopPullAPI = async (path) => {
+    if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
+    if (path.startsWith("actions/workflows?"))
+      return { total_count: 1, workflows: [{ path: managedWorkflow, state: "active" }] };
+    if (path.startsWith("commits/")) return [];
+    if (path.startsWith("actions/runs/87/")) return { total_count: 1, jobs: [job] };
+    if (path.startsWith("contents/" + managedWorkflow))
+      return {
+        type: "file",
+        encoding: "base64",
+        sha: base,
+        content: Buffer.from(yaml).toString("base64"),
+      };
+    throw Error(path);
+  };
+  expect(await canUpgradeCI(api, subject, sha, base)).toBeTrue();
+  expect(await canUpgradeCI(api, subject, sha, sha)).toBeFalse();
+  expect(
+    await canUpgradeCI(
+      async (path) =>
+        path.endsWith("?ref=" + sha) ? { ...(await api(path)), content: "YmFk" } : api(path),
+      subject,
+      sha,
+      base,
+    ),
+  ).toBeFalse();
+  const db = new Database(":memory:");
+  const saved = () => loopFallback(db, repo, 17, branch, sha, base);
+  const inspect = () => loopCI(api, repo, 17, sha, base, branch, saved());
+  const pc = { run: 87, attempt: 1, checkIds: [97], direct: true as const };
+  expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc });
+  run.status = "pending";
+  expect(await dependencyCI(api, subject)).toMatchObject({ state: "waiting", pc });
+  let waits = 0;
+  const pending = () =>
+    loopCI(api, repo, 17, sha, base, branch, { ...saved(), onPCWait: () => waits++ });
+  expect(await pending()).toBe("blocked");
+  expect(waits).toBe(1);
+  job.status = "in_progress";
+  expect(await pending()).toBe("blocked");
+  expect(waits).toBe(1);
+  job.status = run.status = "queued";
+  expect(await dependencyCI(api, { ...subject, pr: 18 })).toEqual({ state: "blocked" });
+  expect(await dependencyCI(api, { ...subject, base: sha })).toEqual({ state: "blocked" });
+  run.actor.id = 1;
+  expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc: undefined });
+  run.actor.id = 315546542;
+  job.labels = ["ubuntu-24.04"];
+  expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc: undefined });
+  job.labels = ["stitch-direct-87"];
+  expect(await inspect()).toBe("blocked");
+  expect(saved().previous).toEqual(pc);
+  run.status = job.status = "in_progress";
+  job.runner_id = 33;
+  expect(await inspect()).toBe("blocked");
+  expect(saved().previous).toEqual(pc);
+  expect(await dependencyCI(api, subject, pc)).toEqual({ state: "waiting", pc });
+  run.status = job.status = "completed";
+  run.conclusion = job.conclusion = "success";
+  expect(await dependencyCI(api, subject, pc)).toEqual({ state: "blocked" });
+  job.steps = [{ name: "Run project checks", conclusion: "success" }];
+  expect(await dependencyCI(api, subject)).toEqual({ state: "blocked" });
+  expect(await dependencyCI(api, subject, { ...pc, checkIds: [99] })).toEqual({
+    state: "blocked",
+  });
+  expect(await dependencyCI(api, subject, pc)).toEqual({
+    state: "passed",
+    replacement: { run: 87, job: 97 },
+  });
+  expect(await inspect()).toBe("blocked");
+  const [request] = pendingChecks(db, [repo]);
+  expect(request).toMatchObject({ original: pc, run: 87, job: 97 });
+  expect(confirmChecks(db, request.id)).toBeTrue();
+  expect(await inspect()).toBe("passed");
+  run.conclusion = job.conclusion = "failure";
+  job.steps = [
+    {
+      name: "Run project checks",
+      conclusion: "failure",
+      started_at: "2026-12-28T16:01:20Z",
+      completed_at: "2026-12-28T16:03:20Z",
+    },
+  ];
+  expect((await dependencyCI(api, subject, pc)).state).toBe("failed");
+  job.steps[0].name = "Install media test dependencies";
+  saved().save(pc);
+  expect(await inspect()).toBe("installation");
+  db.close();
+});
+
+test("an active check keeps a PR turn, a skipped or missing check only blocks that merge", async () => {
+  const db = new Database(":memory:");
+  try {
+    for (const status of ["in_progress", "queued", "completed", "missing", "other-head"]) {
+      const checks =
+        status === "missing"
+          ? []
+          : [
+              {
+                head_sha: status === "other-head" ? base : sha,
+                status: status === "other-head" ? "in_progress" : status,
+                conclusion: status === "completed" ? "skipped" : null,
+              },
+            ];
+      const api: LoopPullAPI = async (path) => {
+        if (path.startsWith("actions/workflows"))
+          return { total_count: 1, workflows: [{ path: ".github/workflows/check.yml" }] };
+        if (path.includes("check-runs")) return { total_count: checks.length, check_runs: checks };
+        if (path.includes("statuses")) return [];
+        return { total_count: 0, workflow_runs: [] };
+      };
+      let retained = false;
+      expect(
+        await loopCI(api, "imported", 52, sha, base, branch, {
+          ...loopFallback(db, "imported", 52, branch, sha, base),
+          onPending: () => {
+            retained = true;
+          },
+        }),
+      ).toBe("blocked");
+      expect(retained).toBe(status === "in_progress" || status === "queued");
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("an independent pending status retains the turn regardless of failure order", async () => {
+  const db = new Database(":memory:");
+  const failure = { context: "unit", state: "failure" };
+  const running = { context: "integration", state: "pending" };
+  for (const statuses of [
+    [failure, running],
+    [running, failure],
+    [failure, { ...running, state: "success" }, running],
+  ]) {
+    const api: LoopPullAPI = async (path) =>
+      path.includes("/statuses?")
+        ? statuses
+        : { total_count: 0, check_runs: [], workflows: [], workflow_runs: [] };
+    let retained = false;
+    const result = await loopCI(api, "imported", 52, sha, base, branch, {
+      ...loopFallback(db, "imported", 52, branch, sha, base),
+      onPending: () => {
+        retained = true;
+      },
+    });
+    expect(result).toBe("blocked");
+    expect(retained).toBe(statuses.length === 2);
+  }
+  db.close();
+});
+
+test("managed CI retains pending external statuses even when the required run is missing", async () => {
+  const db = new Database(":memory:");
+  for (const status of ["pending", "success"]) {
+    const api: LoopPullAPI = async (path) => {
+      if (path.includes("/statuses?"))
+        return [
+          { context: "unit", state: "failure" },
+          { context: "integration", state: status },
+          { context: "integration", state: "pending" },
+        ];
+      if (path.startsWith("actions/workflows?"))
+        return { total_count: 1, workflows: [{ path: managedWorkflow, state: "active" }] };
+      return { total_count: 0, check_runs: [], workflow_runs: [] };
+    };
+    let retained = false;
+    expect(
+      await loopCI(api, "imported", 52, sha, base, branch, {
+        ...loopFallback(db, "imported", 52, branch, sha, base),
+        onPending: () => {
+          retained = true;
+        },
+      }),
+    ).toBe("blocked");
+    expect(retained).toBe(status === "pending");
+  }
+  db.close();
+});
+
+test("a failed status cannot hide a matching live workflow behind a newer check", async () => {
+  for (const path of [managedWorkflow, ".github/workflows/unit.yml"]) {
+    const active = makeRun(11, path, "", "in_progress");
+    for (const newer of [makeRun(12, ".github/workflows/lint.yml"), makeRun(12, path)]) {
+      const db = new Database(":memory:");
+      const api: LoopPullAPI = async (url) => {
+        if (url.startsWith("actions/workflows?")) return { total_count: 1, workflows: [{ path }] };
+        if (url.startsWith("actions/runs?"))
+          return { total_count: 2, workflow_runs: [newer, active] };
+        if (url.includes("/statuses?")) return [{ context: "external", state: "failure" }];
+        return { total_count: 0, check_runs: [] };
+      };
+      let retained = false;
+      let executing = false;
+      expect(
+        await loopCI(api, "imported", 52, sha, base, branch, {
+          ...loopFallback(db, "imported", 52, branch, sha, base),
+          observe: (running) => {
+            executing = running;
+          },
+          onPending: () => {
+            retained = true;
+          },
+        }),
+      ).toBe("blocked");
+      expect(retained).toBe(newer.path !== path);
+      expect(executing).toBe(newer.path !== path);
+      db.close();
+    }
+  }
 });

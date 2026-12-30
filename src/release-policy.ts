@@ -22,7 +22,7 @@ const local = new Intl.DateTimeFormat("en-US", {
   minute: "2-digit",
   second: "2-digit",
 });
-function windows(now: Date, p: Policy) {
+function windows(now: Date, p: Policy, lookbackDays = 1) {
   if (!p.scheduled) return [];
   const parts = Object.fromEntries(
     local.formatToParts(now).map((part) => [part.type, Number(part.value)]),
@@ -35,7 +35,7 @@ function windows(now: Date, p: Policy) {
       ((parts.hour * 60 + parts.minute) * 60 + parts.second) * 1000);
   const [h, m] = p.time.split(":").map(Number);
   const result = [];
-  for (let i = -1; i <= 7; i++) {
+  for (let i = -lookbackDays; i <= 7; i++) {
     const date = new Date(midnight + i * day);
     if (!p.days.includes(date.getUTCDay())) continue;
     const start = +date + offset + (h * 60 + m) * minute;
@@ -44,9 +44,13 @@ function windows(now: Date, p: Policy) {
   return result;
 }
 
-export function nightly(now: Date, p = defaultPolicy) {
+export function nightly(now: Date, p = defaultPolicy, since = +now) {
+  // Only one release can publish a repository's current develop. A week
+  // covers the latest eligible window even after a longer interruption.
   return (
-    windows(now, p).find((x) => x.start <= +now && +now < x.start + 60 * minute)?.version ?? null
+    windows(now, p, since < +now ? 7 : 1).findLast(
+      (x) => x.start <= +now && since < x.start + 60 * minute,
+    )?.version ?? null
   );
 }
 

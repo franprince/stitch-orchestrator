@@ -7,7 +7,7 @@ import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import { blockedReview } from "./review-report";
+import { blockedReview } from "./review/review-report";
 import type { Batch } from "./worker";
 
 const repo = "spoty-stats";

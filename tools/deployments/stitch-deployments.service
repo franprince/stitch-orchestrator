@@ -1,5 +1,5 @@
 [Unit]
-Description=Collect Stitch and Bookmark Save production deployment status
+Description=Collect configured application production deployment status
 After=docker.service
 
 [Service]

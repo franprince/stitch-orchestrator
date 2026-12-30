@@ -1,5 +1,31 @@
 import { expect, test } from "bun:test";
-import { poll } from "./codex-fallback";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { dispatch, poll, runCycle } from "./codex-fallback";
+
+test("the PC reviewer loads with just the three files installed by the operator", () => {
+  const root = mkdtempSync(join(tmpdir(), "stitch-pc-review-"));
+  try {
+    for (const path of [
+      "tools/codex-fallback.ts",
+      "src/review/tools/fallback.ts",
+      "src/review/review-cli.ts",
+    ]) {
+      const target = join(root, path);
+      mkdirSync(dirname(target), { recursive: true });
+      copyFileSync(join(import.meta.dir, "..", path), target);
+    }
+    // Import without invoking main, so the test never claims a live review.
+    const result = Bun.spawnSync(
+      [process.execPath, "--no-env-file", "-e", 'await import("./tools/codex-fallback.ts")'],
+      { cwd: root, stderr: "pipe" },
+    );
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 const job = {
   id: "a".repeat(64),
@@ -87,4 +113,112 @@ test("PC accepts each Loop role and sends only the evidence to the CLI", async (
     );
     expect(status).toBe("confirmed");
   }
+});
+
+test("rolling PC dispatch fills four slots and replaces a fast review before a slow one ends", async () => {
+  const slow = Promise.withResolvers<void>();
+  let claims = 0,
+    active = 0,
+    peak = 0,
+    confirmed = 0;
+  const started: number[] = [];
+  await dispatch(
+    async (cmd) => {
+      if (cmd === "complete") {
+        confirmed++;
+        return true;
+      }
+      if (claims === 5) return null;
+      const n = ++claims;
+      return { ...job, id: n.toString().padStart(64, "0"), change: { n } };
+    },
+    async ({ change }) => {
+      const { n } = change as { n: number };
+      started.push(n);
+      peak = Math.max(peak, ++active);
+      if (n === 5) slow.resolve();
+      if (n !== 4) await slow.promise;
+      active--;
+      return { review: "{}", durationMs: 1, model: "codex" };
+    },
+    () => {},
+  );
+  expect(started).toEqual([1, 2, 3, 4, 5]);
+  expect(peak).toBe(4);
+  expect(confirmed).toBe(5);
+});
+
+test("a failed pickup retries at the idle interval without claiming a review", async () => {
+  const reports: string[] = [];
+  const report = (status: string) => reports.push(status);
+  let attempts = 0;
+  const pickup = async () => {
+    if (++attempts === 1) throw Error("Worker rollout");
+    return null;
+  };
+  expect(await runCycle(report, true, pickup)).toBe(15000);
+  expect(attempts).toBe(1);
+  expect(await runCycle(report, true, pickup)).toBe(15000);
+  expect(reports).toEqual(["queue unavailable", "idle"]);
+  expect(await runCycle(report, false, pickup)).toBe(300000);
+  expect(attempts).toBe(2);
+});
+
+test("a concurrent result preserves the correct delay after a failed pickup", async () => {
+  for (const accepted of [true, false]) {
+    const reports: string[] = [];
+    const pickupFailed = Promise.withResolvers<void>();
+    let pickups = 0;
+    const delay = await runCycle(
+      (status) => {
+        reports.push(status);
+        if (status === "queue unavailable") pickupFailed.resolve();
+      },
+      true,
+      async (command) => {
+        if (command === "complete") return accepted;
+        if (++pickups === 1) return job;
+        if (pickups === 2) throw Error("Worker rollout");
+        return null;
+      },
+      async () => {
+        await pickupFailed.promise;
+        return { model: "codex", durationMs: 1, review: "{}" };
+      },
+    );
+    expect(reports).toEqual(["queue unavailable", accepted ? "confirmed" : "held"]);
+    expect(delay).toBe(accepted ? 15000 : 300000);
+  }
+});
+
+test("split review claims alternate and each completion returns to its own worker", async () => {
+  const claimed: boolean[] = [],
+    completed: boolean[] = [];
+  const slow = Promise.withResolvers<void>();
+  await dispatch(
+    async (cmd, body, maintainer = false) => {
+      if (cmd === "complete") {
+        const id = JSON.parse(body!).id;
+        expect(id).toBe((maintainer ? "b" : "a").repeat(64));
+        completed.push(maintainer);
+        if (maintainer) slow.resolve();
+        return true;
+      }
+      if (claimed.includes(maintainer)) return null;
+      claimed.push(maintainer);
+      return {
+        ...job,
+        id: (maintainer ? "b" : "a").repeat(64),
+        change: maintainer ? "self" : "other",
+      };
+    },
+    async ({ change }) => {
+      if (change === "other") await slow.promise;
+      return { review: "{}", durationMs: 1, model: "codex" };
+    },
+    () => {},
+    true,
+  );
+  expect(claimed).toEqual([false, true]);
+  expect(completed).toEqual([true, false]);
 });

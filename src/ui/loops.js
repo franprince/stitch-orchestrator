@@ -21,6 +21,7 @@ function createLoopPanel() {
     SENT: ["Descartada", "muted"],
     REFUSED: ["Rechazada", "pink"],
     UNKNOWN: ["Sin confirmar", "orange"],
+    ACKNOWLEDGED: ["Aviso oculto", "muted"],
   };
   const dismissalState = (d) => dismissalStates[d.state] || ["Estado pendiente", "muted"];
   const risk = {
@@ -39,16 +40,18 @@ function createLoopPanel() {
     const [label, color] = scopeInfo(value);
     return span("badge " + color + " loop-scope", label);
   };
+  function stitchExternalLink(href, className, label) {
+    if (!href) return null;
+    const a = externalLink(href, label, icon("external"));
+    a.className = className;
+    return a;
+  }
   function stitchGoalUrl(repo, goalId) {
     if (!goalId) return "";
     return "https://stitch.google.com/loop/" + githubPath(repo) + "/loops/" + goalId;
   }
   function stitchGoalLink(repo, goalId, className, label) {
-    const href = stitchGoalUrl(repo, goalId);
-    if (!href) return null;
-    const a = externalLink(href, label, icon("external"));
-    a.className = className;
-    return a;
+    return stitchExternalLink(stitchGoalUrl(repo, goalId), className, label);
   }
   function goalHealthInfo(health) {
     if (typeof health !== "number") return null;
@@ -98,23 +101,40 @@ function createLoopPanel() {
     return stitchGoalUrl(repo, goalId) + "/insights/" + insightId;
   }
   function stitchInsightLink(repo, goalId, insightId, className, label) {
-    const href = stitchInsightUrl(repo, goalId, insightId);
-    if (!href) return null;
-    const a = externalLink(href, label, icon("external"));
-    a.className = className;
-    return a;
+    return stitchExternalLink(stitchInsightUrl(repo, goalId, insightId), className, label);
   }
   const verdicts = {
     suggest: ["Sugerida", "green", "check"],
+    readonly: ["Solo lectura", "muted", "info"],
     review: ["Revisar", "orange", "warning"],
     stale: ["Sin verificar", "muted", "clock"],
     reject: ["Descartar", "pink", "reject"],
     waiting: ["Sin solución", "muted", "clock"],
   };
   const order = Object.keys(verdicts);
-  const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3 };
-  const adviceOrder = (a, b) =>
-    error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
+  const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3, readonly: 4 };
+  const adviceVerdict = (p, s) => {
+    const raw = s?.advice?.verdict;
+    return p?.readOnly && raw === "suggest" ? "readonly" : raw;
+  };
+  const adviceOrder = (pA, a, pB, b) =>
+    error ? 0 : order.indexOf(adviceVerdict(pA, a)) - order.indexOf(adviceVerdict(pB, b));
+  async function postLoopMutation(body, { onStale, onSuccess }) {
+    const r = await postForm("/dashboard/loops", body, {
+      timeoutMs: 15000,
+      staleStatuses: [400, 409],
+    });
+    if (r.reloaded) return;
+    boardEtag = null;
+    if (r.stale) {
+      onStale?.();
+      return;
+    }
+    board = r.data.board;
+    saving = false;
+    onSuccess?.(r.data);
+    if (location.hash === "#loops") display();
+  }
   async function retryConsultation(p, s, btn) {
     if (saving || !board) return;
     saving = true;
@@ -136,24 +156,18 @@ function createLoopPanel() {
         pick: s.key,
         confirm: "retry:" + s.key,
       });
-      const r = await postForm("/dashboard/loops", body, {
-        timeoutMs: 15000,
-        staleStatuses: [400, 409],
+      await postLoopMutation(body, {
+        onStale() {
+          needsRefresh = true;
+          loopNotice(
+            "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
+            true,
+          );
+        },
+        onSuccess() {
+          loopNotice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
+        },
       });
-      if (r.reloaded) return;
-      if (r.stale) {
-        boardEtag = null;
-        needsRefresh = true;
-        loopNotice(
-          "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
-          true,
-        );
-      } else {
-        boardEtag = null;
-        board = r.data.board;
-        loopNotice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
-        if (location.hash === "#loops") display();
-      }
     } catch {
       restoreButton();
       loopNotice(
@@ -168,10 +182,112 @@ function createLoopPanel() {
       restoreButton();
     }
   }
+  async function mutateDismissal(action, p, d, btn, { closeDetail = false, siblings = [] } = {}) {
+    if (saving || !board || !p.ready || p.readOnly) return;
+    saving = true;
+    let needsRefresh = false;
+    const isRetry = action === "retry_dismissal";
+    const controls = siblings.length ? siblings : btn ? [btn] : [];
+    const restoreControls = () => {
+      for (const control of controls) {
+        if (!control?.isConnected) continue;
+        control.disabled = !p.ready || !!p.readOnly || !!error;
+      }
+      if (btn?.isConnected) {
+        if (isRetry) btn.replaceChildren(icon("refresh"), "Reintentar descarte");
+        else btn.replaceChildren("Ocultar aviso");
+      }
+    };
+    for (const control of controls) {
+      if (control) control.disabled = true;
+    }
+    if (btn) {
+      if (isRetry) btn.replaceChildren(icon("refresh"), "Reintentando…");
+      else btn.replaceChildren("Ocultando…");
+    }
+    try {
+      const body = new URLSearchParams({
+        action,
+        revision: String(board.revision),
+        repo: p.repo,
+        insight: d.insight,
+        confirm: action + ":" + p.repo + ":" + d.insight,
+      });
+      await postLoopMutation(body, {
+        onStale() {
+          needsRefresh = true;
+          loopNotice(
+            "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
+            true,
+          );
+        },
+        onSuccess() {
+          if (closeDetail) $("detail")?.close?.();
+          loopNotice(
+            isRetry
+              ? "Descarte reencolado para " + p.repo + ". El worker volverá a intentarlo."
+              : "Aviso de descarte ocultado para " + p.repo + ".",
+          );
+        },
+      });
+    } catch {
+      restoreControls();
+      loopNotice(
+        "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
+        true,
+      );
+    } finally {
+      saving = false;
+    }
+    if (needsRefresh) {
+      await refresh();
+      restoreControls();
+    }
+  }
+  function dismissalRecoveryButtons(p, d, { detail = false } = {}) {
+    if (d.state !== "REFUSED" && d.state !== "UNKNOWN") return [];
+    const labelTitle = d.title || d.insight;
+    const keyPrefix = detail ? "loop-detail-dismissal-" : "loop-dismissal-";
+    const disabled = saving || !p.ready || !!p.readOnly || !!error;
+    const retryBtn = button(
+      detail ? "btn loop-dismissal-retry flex" : "loop-alert-dismissal-retry flex",
+      "Reintentar descarte de " + labelTitle,
+      () =>
+        mutateDismissal("retry_dismissal", p, d, retryBtn, {
+          closeDetail: detail,
+          siblings: [retryBtn, clearBtn],
+        }),
+      icon("refresh"),
+      "Reintentar descarte",
+    );
+    retryBtn.type = "button";
+    retryBtn.disabled = disabled;
+    retryBtn.dataset.focusKey = keyPrefix + "retry:" + p.repo + ":" + d.insight;
+    retryBtn.dataset.focusFallback =
+      keyPrefix + "clear:" + p.repo + ":" + d.insight + (detail ? "" : ",loop-tab:0,loop-search");
+    const clearBtn = button(
+      detail ? "text-link loop-dismissal-clear" : "text-link loop-alert-dismissal-clear",
+      "Ocultar aviso de " + labelTitle,
+      () =>
+        mutateDismissal("clear_dismissal", p, d, clearBtn, {
+          closeDetail: detail,
+          siblings: [retryBtn, clearBtn],
+        }),
+      "Ocultar aviso",
+    );
+    clearBtn.type = "button";
+    clearBtn.disabled = disabled;
+    clearBtn.dataset.focusKey = keyPrefix + "clear:" + p.repo + ":" + d.insight;
+    if (!detail) clearBtn.dataset.focusFallback = "loop-tab:0,loop-search";
+    return [retryBtn, clearBtn];
+  }
   function recommendation(p, s, allowRetry = false) {
-    const { verdict, reason, pr } = s.advice;
+    const { reason, pr } = s.advice;
+    const key = adviceVerdict(p, s);
     const [label, color, symbol] =
-      s.sharedGoalPR && s.automatic ? ["Mismo objetivo", "muted", "info"] : verdicts[verdict];
+      s.sharedGoalPR && s.automatic
+        ? ["Mismo objetivo", "muted", "info"]
+        : (key && verdicts[key]) || verdicts.review;
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
     if (s.automatic) {
@@ -197,6 +313,8 @@ function createLoopPanel() {
     return note;
   }
   const tabs = ["Pendientes", "En curso", "Por revisar", "Historial"];
+  const tabKeys = ["pending", "active", "review", "history"];
+  const historyViews = ["tasks", "archived", "dismissed"];
   const metrics = [
     "Sugerencias pendientes",
     "Tareas en curso",
@@ -222,11 +340,13 @@ function createLoopPanel() {
   let loop = "",
     verdict = "",
     tab,
+    tabExplicit = false,
     page = 0,
     historyView = "tasks",
     staleExpanded = false,
     staleRefreshBtn = null,
-    staleRefreshLabel = null;
+    staleRefreshLabel = null,
+    reviewSyncBtn = null;
   const picks = new Map();
   let visibleKeys = new Set();
   const goals = (p, s) => p.goals.filter((g) => (s.goals || []).includes(g.id));
@@ -241,7 +361,7 @@ function createLoopPanel() {
     if (info?.rejected) return ["Cambios pedidos", "pink"];
     if (info?.waitingOnPC || ["checking", "merging", "closing"].includes(info?.batchStage))
       return ["Validando CI", "blue"];
-    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+    if (info?.batchStage === "awaiting" || info?.[loopReview.feedbackField] === "RUNNING")
       return ["En revisión", "purple"];
     return ["Listo para revisar", "green"];
   };
@@ -255,7 +375,7 @@ function createLoopPanel() {
     if (info?.waitingOnPC) return "CI de respaldo en curso";
     if (["checking", "merging", "closing"].includes(info?.batchStage))
       return "Checks de CI en curso";
-    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+    if (info?.batchStage === "awaiting" || info?.[loopReview.feedbackField] === "RUNNING")
       return "Revisión automática en curso";
     return "Abierto hacia " + base;
   };
@@ -307,18 +427,31 @@ function createLoopPanel() {
   function cooldownSeconds() {
     return cooldownRemainingMs > 0 ? Math.ceil(cooldownRemainingMs / 1000) : 0;
   }
-  function syncStaleRefreshControl() {
-    if (!staleRefreshBtn?.isConnected) return;
+  function syncRefreshControls() {
     const seconds = cooldownSeconds();
-    staleRefreshBtn.disabled = syncing || seconds > 0;
-    if (syncing) staleRefreshBtn.setAttribute("aria-busy", "true");
-    else staleRefreshBtn.removeAttribute("aria-busy");
-    if (staleRefreshLabel) {
-      staleRefreshLabel.replaceChildren(syncing ? "Actualizando…" : "Actualizar");
+    if (staleRefreshBtn?.isConnected) {
+      staleRefreshBtn.disabled = syncing || seconds > 0;
+      if (syncing) staleRefreshBtn.setAttribute("aria-busy", "true");
+      else staleRefreshBtn.removeAttribute("aria-busy");
+      if (staleRefreshLabel) {
+        staleRefreshLabel.replaceChildren(syncing ? "Actualizando…" : "Actualizar");
+      }
+      staleRefreshBtn.setAttribute(
+        "aria-label",
+        syncing ? "Actualizando loops" : "Actualizar loops",
+      );
+      staleRefreshBtn.title =
+        seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "Actualizar loops";
     }
-    staleRefreshBtn.setAttribute("aria-label", syncing ? "Actualizando loops" : "Actualizar loops");
-    staleRefreshBtn.title =
-      seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "Actualizar loops";
+    if (reviewSyncBtn?.isConnected) {
+      const label = syncing ? "Sincronizando…" : "Sincronizar ahora";
+      reviewSyncBtn.disabled = syncing || seconds > 0;
+      if (syncing) reviewSyncBtn.setAttribute("aria-busy", "true");
+      else reviewSyncBtn.removeAttribute("aria-busy");
+      reviewSyncBtn.replaceChildren(label);
+      reviewSyncBtn.setAttribute("aria-label", label);
+      reviewSyncBtn.title = seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "";
+    }
   }
   function applyRefreshCooldown() {
     const seconds = cooldownSeconds();
@@ -330,7 +463,7 @@ function createLoopPanel() {
       btn.disabled = false;
       if (location.hash === "#loops") btn.title = "Actualizar loops";
     }
-    syncStaleRefreshControl();
+    syncRefreshControls();
   }
   function clearCooldown({ dismissNotice = false } = {}) {
     clearTimeout(cooldownTimer);
@@ -345,7 +478,7 @@ function createLoopPanel() {
     } else {
       cooldownNotice = false;
     }
-    syncStaleRefreshControl();
+    syncRefreshControls();
   }
   function startCooldown(ms) {
     clearTimeout(cooldownTimer);
@@ -405,11 +538,13 @@ function createLoopPanel() {
       staleExpanded = false;
       staleRefreshBtn = null;
       staleRefreshLabel = null;
+      reviewSyncBtn = null;
     } else if (location.hash !== "#loops") {
       syncPoll = null;
       staleExpanded = false;
       staleRefreshBtn = null;
       staleRefreshLabel = null;
+      reviewSyncBtn = null;
       clearPoll();
       clearCooldown();
       clearLoopNotice();
@@ -418,10 +553,61 @@ function createLoopPanel() {
     loop = "";
     verdict = "";
     tab = undefined;
+    tabExplicit = false;
     historyView = "tasks";
     picks.clear();
     $("loop-search").value = "";
     $("loop-search-clear").hidden = true;
+  }
+
+  function serializeUrl(next) {
+    const set = (k, v) => {
+      if (v) next.set(k, v);
+    };
+    set("loop", loop);
+    const includeHistoryTab = tab === 3 && historyView !== "tasks";
+    const tabIndex = includeHistoryTab ? 3 : tabExplicit ? tab : undefined;
+    if (tabIndex !== undefined && tabKeys[tabIndex]) {
+      next.set("tab", tabKeys[tabIndex]);
+    }
+    if ((tab === undefined || tab === 0) && verdict && Object.hasOwn(verdicts, verdict)) {
+      next.set("advice", verdict);
+    }
+    if (tab === 3 && historyView !== "tasks" && historyViews.includes(historyView)) {
+      next.set("history", historyView);
+    }
+    set("q", $("loop-search").value.trim());
+    if (page > 0) next.set("page", String(page));
+  }
+
+  function hydrateUrl(urlParams) {
+    const loopParam = (urlParams.get("loop") || "").trim();
+    if (loopParam) loop = loopParam;
+    const tabParam = urlParams.get("tab");
+    const tabIdx = tabParam ? tabKeys.indexOf(tabParam) : -1;
+    if (tabIdx >= 0) {
+      tab = tabIdx;
+      tabExplicit = true;
+    }
+    const adviceParam = urlParams.get("advice");
+    if ((tab === undefined || tab === 0) && adviceParam && Object.hasOwn(verdicts, adviceParam)) {
+      verdict = adviceParam;
+      if (tab === undefined) tab = 0;
+    }
+    const historyParam = urlParams.get("history");
+    if (tab === 3 && historyParam && historyViews.includes(historyParam)) {
+      historyView = historyParam;
+    }
+    const q = (urlParams.get("q") || "").trim();
+    if (q) {
+      $("loop-search").value = q;
+      $("loop-search-clear").hidden = false;
+    }
+    const rawPage = urlParams.get("page") || "";
+    if (/^\d+$/.test(rawPage)) {
+      const parsed = Number.parseInt(rawPage, 10);
+      if (Number.isSafeInteger(parsed) && parsed > 0) page = parsed;
+    }
   }
 
   function clearPoll() {
@@ -440,15 +626,14 @@ function createLoopPanel() {
       () => {
         pollScheduled = false;
         timer = undefined;
-        if (
-          location.hash === "#loops" &&
-          !document.hidden &&
-          !document.querySelector("dialog[open]")
-        ) {
-          void load().then((changed) => {
-            if (changed !== false) display();
-          });
+        if (location.hash !== "#loops" || document.hidden) return;
+        if (document.querySelector("dialog[open]")) {
+          schedulePoll();
+          return;
         }
+        void load().then((changed) => {
+          if (changed !== false) display();
+        });
       },
       pending || syncPoll ? 4000 : 20_000,
     );
@@ -554,6 +739,7 @@ function createLoopPanel() {
 
   async function sync() {
     if (syncing) return loading;
+    if (cooldownSeconds() > 0) return;
     return runBoardRequest(
       async (isCurrent) => {
         const r = await postForm("/dashboard/loops", { action: "sync" }, { timeoutMs: 15000 });
@@ -587,15 +773,163 @@ function createLoopPanel() {
           boardEtag = null;
           syncing = true;
           $("refresh").setAttribute("aria-busy", "true");
-          syncStaleRefreshControl();
+          syncRefreshControls();
         },
         onFinally() {
           syncing = false;
           $("refresh").removeAttribute("aria-busy");
-          syncStaleRefreshControl();
+          syncRefreshControls();
         },
       },
     );
+  }
+
+  // Filter the view independently from the draft. The server receives only
+  // changed bindings and validates the membership version before committing.
+  function repositoryPicker(apps, version, list, save, feedback, submitCatalog) {
+    const search = Object.assign(el("input", "loop-repo-search"), {
+      type: "search",
+      value: "",
+      placeholder: "Buscar repositorio de GitHub",
+    });
+    search.setAttribute("aria-label", "Buscar repositorio de GitHub");
+    const count = span("muted");
+    count.setAttribute("role", "status");
+    const all = button("btn", "", null, "Marcar visibles");
+    all.id = "loop-picker-all";
+    const empty = el("p", "muted");
+    const group = div("loop-app-group");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Repositorios de Loops");
+    list.append(search, div("loop-repo-tools flex", count, all), group, empty);
+    save.id = "loop-picker-save";
+    save.hidden = false;
+    let confirming = false;
+    const entries = apps.map((app) => {
+      const name = githubRepo(app.repo);
+      const included = app.status === "added";
+      const available = app.status === "available" && !!app.key;
+      const input = Object.assign(el("input"), {
+        type: "checkbox",
+        value: app.repo,
+        checked: included,
+        disabled: !included && !available,
+      });
+      const branch = app.branch ? "Rama " + app.branch : "Sin rama base";
+      const description = app.conflict
+        ? "Sin verificar · Revisá el workspace en Stitch"
+        : app.status === "ambiguous"
+          ? "Hay más de un workspace asociado"
+          : app.status === "paused"
+            ? "Proyecto en pausa"
+            : !included && !available
+              ? "No disponible"
+              : app.readOnly || app.branch !== "develop"
+                ? branch + " · Solo lectura"
+                : branch;
+      const badge = el("small", "loop-app-badge");
+      const row = el(
+        "label",
+        "loop-app",
+        input,
+        div("loop-app-info", span("loop-app-name", name), el("small", "", description)),
+        badge,
+      );
+      group.append(row);
+      input.onchange = update;
+      return { app, input, row, badge, included, name };
+    });
+    function changes() {
+      const changed = entries.filter((e) => !e.input.disabled && e.included !== e.input.checked);
+      return { add: changed.filter((e) => !e.included), remove: changed.filter((e) => e.included) };
+    }
+    const visible = () => entries.filter((e) => !e.row.hidden && !e.input.disabled);
+    function update() {
+      confirming = false;
+      const term = search.value.trim().toLowerCase();
+      for (const entry of entries) {
+        const { app, input, row, badge, included, name } = entry;
+        row.hidden = ![app.repo, name].some((n) => n.toLowerCase().includes(term));
+        badge.textContent = input.disabled
+          ? "No disponible"
+          : included
+            ? input.checked
+              ? "En Loops"
+              : "Quitar"
+            : input.checked
+              ? "Agregar"
+              : "Disponible";
+        row.classList.toggle("loop-repo-removing", included && !input.checked);
+      }
+      const rows = visible();
+      all.disabled = !rows.length;
+      all.textContent =
+        rows.length && rows.every((e) => e.input.checked)
+          ? "Desmarcar visibles"
+          : "Marcar visibles";
+      empty.hidden = entries.some((e) => !e.row.hidden);
+      empty.textContent = entries.length
+        ? "No hay repositorios que coincidan."
+        : "No hay repositorios vinculados. Conectá un repositorio de GitHub a un workspace de Stitch.";
+      const { add, remove } = changes();
+      const edits = add.length + remove.length;
+      count.textContent =
+        entries.filter((e) => e.input.checked).length + " de " + entries.length + " seleccionados";
+      save.disabled = !edits || edits > 50;
+      save.textContent = edits ? "Guardar cambios (" + edits + ")" : "Guardar selección";
+      feedback.textContent = edits > 50 ? "Hacé hasta 50 cambios por vez." : "";
+    }
+    all.onclick = () => {
+      const entries = visible();
+      const check = entries.some((e) => !e.input.checked);
+      for (const entry of entries) entry.input.checked = check;
+      update();
+    };
+    search.oninput = update;
+    save.onclick = async () => {
+      if (save.disabled || saving) return;
+      const { add, remove } = changes();
+      if (remove.length && !confirming) {
+        confirming = true;
+        feedback.textContent =
+          "Se quitarán del planificador y del panel: " +
+          remove.map((e) => e.name).join(", ") +
+          ". Se conservan el historial y los workspaces de Stitch.";
+        save.textContent = "Confirmar cambios";
+        return;
+      }
+      const body = new URLSearchParams({
+        action: "select",
+        version,
+        confirm: "select:" + add.length + ":" + remove.length,
+      });
+      for (const { app } of add) body.append("pick", app.key);
+      const removed = new Set(remove.map((e) => e.app.repo));
+      for (const repo of removed) body.append("repo", repo);
+      await submitCatalog(
+        body,
+        save,
+        "Guardando…",
+        "No se pudo confirmar la selección. Volvé a consultar los repositorios.",
+        () => {
+          for (const repo of removed) expanded.delete(repo);
+          for (const { app } of add) expanded.add(app.repo);
+          for (const [key, { p }] of picks) if (removed.has(p.repo)) picks.delete(key);
+          if (removed.has($("repo").value)) $("repo").value = "";
+          if (location.hash === "#loops") {
+            if (!picks.size) reset();
+            else if (removed.has(loop.split("/")[0])) {
+              loop = "";
+              page = 0;
+            }
+            invalidate();
+            loopNotice("Selección guardada. Sincronizando Loops…", false, null, { sync: true });
+          }
+        },
+      );
+    };
+    update();
+    search.focus({ preventScroll: true });
   }
 
   async function importApps() {
@@ -615,7 +949,7 @@ function createLoopPanel() {
       div("dialog-body", status, list),
       div("loop-modal-footer", feedback, div("dialog-actions flex", cancel, retry, submit)),
     );
-    showDetail("Gestionar apps de Loops", content);
+    showDetail("Elegir repositorios de Loops", content);
     const current = () => content.isConnected && $("detail").open;
     const selected = new Set();
     let available = [];
@@ -645,10 +979,11 @@ function createLoopPanel() {
       submit.disabled = retry.disabled = cancel.disabled = true;
       setListDisabled(true);
     };
-    let apps;
+    let apps, version;
     try {
       const res = await fetchDashboard(path, { signal: AbortSignal.timeout(20000) });
       if (!res) return;
+      if (res.status === 412) return failed("Cambió el catálogo. Volvé a consultar las apps.");
       if (res.status === 409) {
         status.textContent = "Reanudá el orquestador para consultar Stitch.";
         submit.hidden = true;
@@ -659,7 +994,7 @@ function createLoopPanel() {
         return;
       }
       if (!res.ok) throw Error();
-      ({ apps } = await res.json());
+      ({ apps, version } = await res.json());
     } catch {
       if (!current()) return;
       status.textContent = "";
@@ -677,7 +1012,7 @@ function createLoopPanel() {
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
     );
     status.textContent = available.length
-      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      ? "Las apps seleccionadas comparten el planificador de integraciones y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
       : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
     submit.hidden = !available.length;
     if (!available.length) cancel.textContent = "Cerrar";
@@ -730,6 +1065,13 @@ function createLoopPanel() {
       await refresh();
     };
 
+    if (version) {
+      status.textContent =
+        "Elegí los repositorios de GitHub vinculados a Loops. Los proyectos habilitados pueden consumir créditos, iniciar tareas e integrar PRs aprobados en develop.";
+      repositoryPicker(apps, version, list, submit, feedback, submitCatalog);
+      return;
+    }
+
     let activeConfirm = null;
     const removeApp = (app, confirmBtn, closeConfirm, removeBtn) => {
       const restoreConfirm = () => {
@@ -769,9 +1111,15 @@ function createLoopPanel() {
     if (imported.length) {
       const rows = imported.map((app) => {
         const name = githubRepo(app.repo);
-        const meta = app.branch
-          ? "Importada desde el panel · Rama " + app.branch
-          : "Importada desde el panel";
+        const meta = app.conflict
+          ? "Sin verificar · Revisá el workspace en Stitch o quitá la asociación"
+          : app.readOnly
+            ? app.branch === "develop"
+              ? "Solo lectura · Revisá el acceso y los workflows de GitHub"
+              : "Solo lectura · Configurá develop en Stitch"
+            : app.branch
+              ? "Importada · Rama " + app.branch
+              : "Importada";
         const removeBtn = button("btn loop-app-remove", "", null, "Quitar");
         const row = div(
           "loop-app loop-app-imported",
@@ -784,7 +1132,7 @@ function createLoopPanel() {
           const note = el(
             "small",
             "loop-app-confirm-note",
-            "¿Quitar del panel? No modifica Stitch.",
+            "¿Quitar del planificador y del panel? Se conserva el historial y el workspace de Stitch.",
           );
           const closeConfirm = (focusBack, { force = false } = {}) => {
             if (saving && !force) return;
@@ -984,36 +1332,30 @@ function createLoopPanel() {
         }
         setState("submitting");
         send.textContent = "Enviando…";
-        const r = await postForm("/dashboard/loops", body, {
-          timeoutMs: 15000,
-          staleStatuses: [400, 409],
+        await postLoopMutation(body, {
+          onStale() {
+            enterStaleRecovery();
+            if (!isCurrent()) loopNotice(feedback.textContent, true);
+          },
+          onSuccess(result) {
+            picks.clear();
+            if (isCurrent()) $("detail").close();
+            if (action === "start") {
+              tab = 1;
+              tabExplicit = true;
+              page = 0;
+            }
+            loopNotice(
+              {
+                queued: "Solicitud en cola. Se validará de nuevo antes de enviarla a Stitch.",
+                saved: "Configuración de Loops guardada.",
+                cancelled: "Se quitó la tarea de la cola local.",
+                archived: "Tareas archivadas. Podés restaurarlas desde el historial.",
+                restored: "Tareas restauradas en el historial.",
+              }[result.result],
+            );
+          },
         });
-        if (r.reloaded) return;
-        if (r.stale) {
-          boardEtag = null;
-          enterStaleRecovery();
-          if (!isCurrent()) loopNotice(feedback.textContent, true);
-          return;
-        }
-        const result = r.data;
-        boardEtag = null;
-        board = result.board;
-        picks.clear();
-        if (isCurrent()) $("detail").close();
-        if (action === "start") {
-          tab = 1;
-          page = 0;
-        }
-        loopNotice(
-          {
-            queued: "Solicitud en cola. Se validará de nuevo antes de enviarla a Stitch.",
-            saved: "Configuración de Loops guardada.",
-            cancelled: "Se quitó la tarea de la cola local.",
-            archived: "Tareas archivadas. Podés restaurarlas desde el historial.",
-            restored: "Tareas restauradas en el historial.",
-          }[result.result],
-        );
-        if (location.hash === "#loops") display();
       } catch {
         enterRecovery(
           "error",
@@ -1029,7 +1371,111 @@ function createLoopPanel() {
   }
 
   function confirm(rows) {
-    const ordered = [...rows].sort(
+    const readOnlyMode = rows.length > 0 && rows.every(({ p }) => p.readOnly);
+    const activeRows = readOnlyMode ? rows : rows.filter(({ p }) => !p.readOnly);
+    if (!activeRows.length) return;
+    function detailTitle() {
+      const first = $("detail-content").children[0];
+      return first?.id === "detail-title" ? first : $("detail-title") || null;
+    }
+    function choiceCard(rowData, { readOnly, onChange, onRemove } = {}) {
+      const { p, options, selected } = rowData;
+      const select = el("select");
+      if (!readOnly) select.name = "pick";
+      select.setAttribute("aria-label", "Solución para " + selected.problem);
+      const summary = el("p", "loop-choice-summary");
+      const meta = div("flex loop-choice-meta");
+      const advice = div("loop-choice-advice");
+      const links = div("flex loop-choice-links");
+      for (const s of options) select.add(new Option(s.title, s.key));
+      select.value = selected.key;
+      const removeBtn = readOnly
+        ? null
+        : button(
+            "text-link loop-choice-remove",
+            "Quitar " + selected.problem,
+            () => onRemove?.(),
+            "Quitar",
+          );
+      if (removeBtn) removeBtn.type = "button";
+      const header = div(
+        "loop-choice-head flex",
+        div(
+          "loop-choice-title",
+          span("muted", p.repo + " · " + description(p, selected)),
+          el("strong", "", selected.problem),
+        ),
+        ...(removeBtn ? [removeBtn] : []),
+      );
+      const card = div("loop-choice", header, select, meta, summary, advice, links);
+      select.onchange = () => {
+        if (saving) return;
+        const s = options[select.selectedIndex] || selected;
+        summary.textContent = s.summary;
+        advice.replaceChildren(recommendation(p, s));
+        meta.replaceChildren(
+          badge(risk[s.risk] || ["Riesgo sin evaluar", "muted"]),
+          scopePill(s.size),
+          span("muted", "Opción " + (select.selectedIndex + 1) + " de " + options.length),
+        );
+        const insightIds = s.insights || [];
+        const goalId = s.goals?.[0];
+        const stitchLinks = insightIds
+          .map((insightId, idx) =>
+            stitchInsightLink(
+              p.repo,
+              goalId,
+              insightId,
+              "text-link loop-choice-link",
+              insightIds.length > 1
+                ? "Ver sugerencia " + (idx + 1) + " en Stitch"
+                : "Ver sugerencia en Stitch",
+            ),
+          )
+          .filter(Boolean);
+        links.hidden = !stitchLinks.length;
+        links.replaceChildren(...stitchLinks);
+        onChange?.(s);
+      };
+      select.onchange();
+      return { card, removeBtn };
+    }
+    if (readOnlyMode) {
+      const target = activeRows[0].p;
+      const noticeCopy =
+        target.baseBranch && target.baseBranch !== "develop"
+          ? el(
+              "p",
+              "loop-readonly-note muted",
+              "Este proyecto apunta a ",
+              el("strong", "", target.baseBranch),
+              ". Configurá ",
+              el("strong", "", "develop"),
+              " como rama base en Stitch para iniciar tareas.",
+            )
+          : el(
+              "p",
+              "loop-readonly-note muted",
+              "Este proyecto está en modo solo lectura. Revisá la rama ",
+              el("strong", "", "develop"),
+              " en Stitch y el acceso a GitHub en Elegir repositorios para iniciar tareas.",
+            );
+      const cards = activeRows.map((rowData) => choiceCard(rowData, { readOnly: true }).card);
+      const closeBtn = button("btn", "Cerrar", () => $("detail").close(), "Cerrar");
+      closeBtn.type = "button";
+      const footer = div("loop-modal-footer", div("dialog-actions flex", closeBtn));
+      showDetail(
+        "Detalle de solución",
+        div("loop-form loop-readonly-modal", div("dialog-body", noticeCopy, ...cards), footer),
+      );
+      const heading = detailTitle();
+      if (heading) {
+        heading.className = "loop-readonly-heading flex";
+        heading.append(span("badge muted loop-readonly-badge", "Solo lectura"));
+      }
+      return;
+    }
+    const ordered = [...activeRows].sort(
       (a, b) =>
         (riskOrder[a.selected.advice?.verdict] ?? 3) - (riskOrder[b.selected.advice?.verdict] ?? 3),
     );
@@ -1044,10 +1490,6 @@ function createLoopPanel() {
     const entries = [];
     let form;
     const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
-    function detailTitle() {
-      const first = $("detail-content").children[0];
-      return first?.id === "detail-title" ? first : $("detail-title") || null;
-    }
 
     function updateModal() {
       if (saving) return;
@@ -1059,7 +1501,7 @@ function createLoopPanel() {
       }
       const nextTitle = modalTitle(count);
       confirmInput.value = String(count);
-      const heading = detailTitle(true);
+      const heading = detailTitle();
       if (heading) heading.textContent = nextTitle;
       form?.setSubmitLabel?.(nextTitle);
       let rejectCount = 0;
@@ -1146,7 +1588,7 @@ function createLoopPanel() {
       updateModal();
       if (entries.length) {
         display();
-        const nextFocus = entries[0].removeBtn || detailTitle(false);
+        const nextFocus = entries[0].removeBtn || detailTitle();
         nextFocus?.focus?.({ preventScroll: true });
       }
     }
@@ -1161,74 +1603,25 @@ function createLoopPanel() {
       warning,
     ];
     for (const rowData of ordered) {
-      const { p, options, selected } = rowData;
-      const select = el("select");
-      select.name = "pick";
-      select.setAttribute("aria-label", "Solución para " + selected.problem);
-      const summary = el("p", "loop-choice-summary");
-      const meta = div("flex loop-choice-meta");
-      const advice = div("loop-choice-advice");
-      const links = div("flex loop-choice-links");
-      for (const s of options) select.add(new Option(s.title, s.key));
-      select.value = selected.key;
+      const { selected } = rowData;
       const entry = {
         pickKey: rowData.t ? rowData.t.key : selected.key,
         current: selected,
         card: null,
         removeBtn: null,
       };
-      const removeBtn = button(
-        "text-link loop-choice-remove",
-        "Quitar " + selected.problem,
-        () => removeEntries((item) => item === entry),
-        "Quitar",
-      );
-      removeBtn.type = "button";
-      entry.removeBtn = removeBtn;
-      const header = div(
-        "loop-choice-head flex",
-        div(
-          "loop-choice-title",
-          span("muted", p.repo + " · " + description(p, selected)),
-          el("strong", "", selected.problem),
-        ),
-        removeBtn,
-      );
-      const card = div("loop-choice", header, select, meta, summary, advice, links);
-      entry.card = card;
-      select.onchange = () => {
-        if (saving) return;
-        const s = options[select.selectedIndex] || selected;
-        entry.current = s;
-        summary.textContent = s.summary;
-        advice.replaceChildren(recommendation(p, s));
-        meta.replaceChildren(
-          badge(risk[s.risk] || ["Riesgo sin evaluar", "muted"]),
-          scopePill(s.size),
-          span("muted", "Opción " + (select.selectedIndex + 1) + " de " + options.length),
-        );
-        const insightIds = s.insights || [];
-        const goalId = s.goals?.[0];
-        const stitchLinks = insightIds
-          .map((insightId, idx) =>
-            stitchInsightLink(
-              p.repo,
-              goalId,
-              insightId,
-              "text-link loop-choice-link",
-              insightIds.length > 1
-                ? "Ver sugerencia " + (idx + 1) + " en Stitch"
-                : "Ver sugerencia en Stitch",
-            ),
-          )
-          .filter(Boolean);
-        links.hidden = !stitchLinks.length;
-        links.replaceChildren(...stitchLinks);
-        if (form) updateModal();
-      };
-      select.onchange();
+      const built = choiceCard(rowData, {
+        readOnly: false,
+        onChange: (s) => {
+          entry.current = s;
+          if (form) updateModal();
+        },
+        onRemove: () => removeEntries((item) => item === entry),
+      });
+      entry.card = built.card;
+      entry.removeBtn = built.removeBtn;
       entries.push(entry);
-      fields.push(card);
+      fields.push(built.card);
     }
     const title = modalTitle(entries.length);
     // The hidden confirmation field tracks removals in this form.
@@ -1330,6 +1723,19 @@ function createLoopPanel() {
       body.push(
         el("p", "", "Stitch rechazó el descarte automático. Revisá la sugerencia en Stitch."),
       );
+    }
+    if (d.state === "ACKNOWLEDGED") {
+      body.push(
+        el(
+          "p",
+          "",
+          "El aviso de este descarte fue ocultado. El worker no volverá a intentarlo automáticamente.",
+        ),
+      );
+    }
+    const recovery = dismissalRecoveryButtons(p, d, { detail: true });
+    if (recovery.length) {
+      body.push(div("loop-dismissal-actions flex", ...recovery));
     }
     const stitchLink = stitchInsightLink(
       p.repo,
@@ -1438,7 +1844,9 @@ function createLoopPanel() {
     const title = button("loop-name", name, show, name);
     title.dataset.focusKey = "loop-row:" + rowId;
     title.dataset.focusFallback = "loop-search";
-    if (pending) {
+    const readOnly = !!p.readOnly;
+    if (pending) title.disabled = !p.ready || !!error;
+    if (pending && !readOnly) {
       const pick = Object.assign(el("input"), {
         type: "checkbox",
         checked: picks.has(t.key) || (!!error && options.some((o) => picks.has(o.key))),
@@ -1446,7 +1854,7 @@ function createLoopPanel() {
       pick.setAttribute("aria-label", "Seleccionar " + name);
       pick.dataset.focusKey = "loop-pick:" + rowId;
       pick.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
-      pick.disabled = title.disabled = !p.ready || !!p.readOnly || !!error;
+      pick.disabled = title.disabled;
       pick.onchange = () => {
         if (pick.checked && picks.size >= 50) {
           pick.checked = false;
@@ -1459,10 +1867,7 @@ function createLoopPanel() {
       };
       line.append(pick);
       line.classList.add("can-pick");
-    } else
-      line.append(
-        span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
-      );
+    } else line.append(span("project-icon " + p.repo, icon(p.repo)));
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
     if (pending || dismissed || t.state === "AWAITING_SOLUTION") {
       const stitchLink = stitchInsightLink(
@@ -1490,16 +1895,18 @@ function createLoopPanel() {
         ),
       );
       if (!error) info.append(recommendation(p, t, true));
-      const start = button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
-      start.disabled = title.disabled;
-      start.dataset.focusKey = "loop-start:" + rowId;
-      start.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
+      const actionBtn = readOnly
+        ? button("btn", "Ver detalle de " + name, show, "Ver detalle")
+        : button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
+      actionBtn.disabled = title.disabled;
+      actionBtn.dataset.focusKey = (readOnly ? "loop-detail:" : "loop-start:") + rowId;
+      actionBtn.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
       const badges = div(
         "loop-badges flex",
         scopePill(t.size),
         badge(risk[t.risk] || ["Sin evaluar", "muted"]),
       );
-      line.append(info, badges, start);
+      line.append(info, badges, actionBtn);
     } else if (dismissed) {
       if (t.reason) info.append(span("loop-solution", t.reason));
       const more = button("quiet", "Detalles de " + name, show, icon("next"));
@@ -1546,18 +1953,14 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia develop. Los modelos deciden qué iniciar y descartar. Podés pausar el proyecto desde Configuración.",
+        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia la rama base del proyecto (develop por defecto). Los modelos deciden qué iniciar y descartar. Podés pausar el proyecto desde Configuración.",
       ),
       el(
         "p",
         "",
         "Sugerida · No se detectó trabajo en curso para ese objetivo ni coincidencias de título. El riesgo es bajo o medio.",
       ),
-      el(
-        "p",
-        "",
-        "Revisar · Un PR del mismo objetivo aporta contexto. El agente decide si iniciar, descartar o esperar. Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
-      ),
+      el("p", "", loopReview.selectionHelp),
       el(
         "p",
         "",
@@ -1571,7 +1974,12 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Cada sugerencia se cuenta una vez. Podés comparar las alternativas al confirmar. Las que figuran sin solución se pueden iniciar cuando Stitch publique una opción disponible.",
+        "Solo lectura · El proyecto no usa develop como rama base en Stitch o el registro no habilita escritura en GitHub (revisá el acceso en Elegir repositorios). Podés revisar las soluciones y coincidencias de PRs en su rama base, pero no iniciar tareas.",
+      ),
+      el(
+        "p",
+        "",
+        "Cada sugerencia se cuenta una vez. Podés comparar las alternativas al confirmar o desde Ver detalle en proyectos de solo lectura. Las que figuran sin solución se pueden iniciar cuando Stitch publique una opción disponible.",
       ),
     );
   }
@@ -1580,14 +1988,18 @@ function createLoopPanel() {
     const filters = div("loop-filters flex");
     filters.setAttribute("role", "group");
     filters.setAttribute("aria-label", "Filtrar por recomendación");
-    const present = new Set(items.map(({ t }) => t.advice.verdict));
+    const present = new Set(items.map(({ p, t }) => adviceVerdict(p, t)));
     for (const key of [
       "",
-      ...order.filter((k) => !["stale", "waiting"].includes(k) || present.has(k) || verdict === k),
+      ...order.filter(
+        (k) => !["stale", "readonly", "waiting"].includes(k) || present.has(k) || verdict === k,
+      ),
     ]) {
       const [label, color] = key ? verdicts[key] : ["Todas", "purple"];
       const name = key === "suggest" ? "Sugeridas" : label;
-      const count = key ? items.filter(({ t }) => t.advice.verdict === key).length : items.length;
+      const count = key
+        ? items.filter(({ p, t }) => adviceVerdict(p, t) === key).length
+        : items.length;
       const b = button(
         color,
         name + " (" + count + ")",
@@ -1614,7 +2026,7 @@ function createLoopPanel() {
     help.dataset.focusKey = "loop-advisor-help";
     help.dataset.focusFallback = "loop-tab:0,loop-search";
     $("loop-advisor").replaceChildren(help, filters);
-    return verdict ? items.filter(({ t }) => t.advice.verdict === verdict) : items;
+    return verdict ? items.filter(({ p, t }) => adviceVerdict(p, t) === verdict) : items;
   }
 
   function catalog(projects, counts) {
@@ -1637,15 +2049,16 @@ function createLoopPanel() {
       const blockedCount = p.goals.filter((g) => g.blocked).length;
       const group = el("details", "loop-group" + (projectCount === 0 ? " is-empty" : ""));
       const opt = Object.assign(el("optgroup"), {
-        label: p.repo + " (" + projectCount + ")",
+        label: p.repo + (p.readOnly ? " · Solo lectura" : "") + " (" + projectCount + ")",
       });
       const key = p.repo;
       const active = p.goals.some((g) => loop === p.repo + "/" + g.id);
       const header = el(
         "summary",
         "",
-        span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
+        span("project-icon " + p.repo, icon(p.repo)),
         Object.assign(span("loop-group-name", p.repo), { title: p.repo }),
+        ...(p.readOnly ? [span("badge muted loop-readonly-pill", "Solo lectura")] : []),
         ...(blockedCount
           ? [
               span(
@@ -1807,6 +2220,7 @@ function createLoopPanel() {
         pending: queued,
       };
       const automated = projects.filter((p) => board.automation?.[p.repo]?.enabled).length;
+      const readOnlyCount = projects.filter((p) => p.readOnly).length;
       $("loop-capacity").textContent =
         board.active +
         " en curso · Límite " +
@@ -1820,7 +2234,12 @@ function createLoopPanel() {
             : automated
               ? " · Inicio automático"
               : " · Esperando configuración"
-          : " · Inicio automático en " + automated + " proyectos");
+          : " · Inicio automático en " +
+            automated +
+            " proyectos" +
+            (readOnlyCount ? " · " + readOnlyCount + " en solo lectura" : ""));
+      $("loop-capacity").title =
+        "En proyectos con integración automática, las tareas en curso o pendientes y los PRs abiertos de Loop a develop cuentan para la próxima integración. Las correcciones verificadas reutilizan la rama original.";
       const globalAlerts = [];
       const urgentGoalAlerts = [];
       const projectAlerts = [];
@@ -1839,20 +2258,12 @@ function createLoopPanel() {
             (credit.nextAt
               ? " Próxima consulta a partir de " + date(credit.nextAt).replace(/\.$/, "") + "."
               : "") +
-            " Las etapas con Claude usan su cupo de suscripción. Codex usa ChatGPT en la PC.",
+            loopReview.stages,
         );
         globalAlerts.push(warning);
       }
-      if (board.claudeRetryAt > Date.now())
-        globalAlerts.push(
-          el(
-            "p",
-            "",
-            "Cupo de Claude agotado. Las nuevas rutinas de Claude esperan hasta " +
-              date(board.claudeRetryAt) +
-              ".",
-          ),
-        );
+      if (board[loopReview.retryField] > Date.now())
+        globalAlerts.push(el("p", "", loopReview.quota + date(board[loopReview.retryField]) + "."));
       if (board.stitchRetryAt > Date.now())
         globalAlerts.push(
           el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),
@@ -1868,6 +2279,7 @@ function createLoopPanel() {
               ". Stitch sigue sincronizando.",
           ),
         );
+      const readOnlyProjects = [];
       for (const p of projects) {
         if (p.paused) {
           projectAlerts.push(el("p", "", p.repo + " · En pausa"));
@@ -1903,15 +2315,7 @@ function createLoopPanel() {
         }
         const stitchStale = !p.error && Boolean(p.at && Date.now() - p.at > 6 * 60_000);
         if (p.error) projectAlerts.push(el("p", "", p.repo + " · " + p.error));
-        if (p.readOnly)
-          projectAlerts.push(
-            el(
-              "p",
-              "",
-              p.repo +
-                " · Solo lectura. Configurá develop como rama base en Stitch para iniciar tareas.",
-            ),
-          );
+        if (p.readOnly) readOnlyProjects.push(p);
         const githubStale = !p.githubError && Boolean(p.githubStale);
         if (p.githubError) {
           const detail =
@@ -1927,11 +2331,12 @@ function createLoopPanel() {
           });
         }
         for (const d of p.dismissalErrors || []) {
-          const alert = el(
-            "p",
-            "loop-alert-dismissal",
-            p.repo + " · " + (d.title || d.insight) + " · " + d.error,
+          const copy = span(
+            "loop-alert-copy flex",
+            icon("warning"),
+            span("", p.repo + " · " + (d.title || d.insight) + " · " + d.error),
           );
+          const actions = span("loop-alert-actions flex", ...dismissalRecoveryButtons(p, d));
           const stitchLink = stitchInsightLink(
             p.repo,
             d.goals?.[0],
@@ -1939,9 +2344,27 @@ function createLoopPanel() {
             "loop-stitch-link",
             "Ver en Stitch",
           );
-          if (stitchLink) alert.append(" ", stitchLink);
+          if (stitchLink) actions.append(stitchLink);
+          const alert = el("p", "loop-alert-dismissal flex", copy, actions);
           projectAlerts.push(alert);
         }
+      }
+      if (readOnlyProjects.length) {
+        const names = readOnlyProjects.map((p) => p.repo).join(", ");
+        const branchNote =
+          readOnlyProjects.length === 1 && readOnlyProjects[0].baseBranch
+            ? " · rama " + readOnlyProjects[0].baseBranch
+            : "";
+        projectAlerts.push(
+          el(
+            "p",
+            "loop-alert-readonly",
+            "Solo lectura (" +
+              names +
+              branchNote +
+              "). Revisá la rama develop en Stitch y el acceso a GitHub en Elegir repositorios para iniciar tareas.",
+          ),
+        );
       }
       staleRefreshBtn = null;
       staleRefreshLabel = null;
@@ -2052,7 +2475,7 @@ function createLoopPanel() {
         ...(staleSummary ? [staleSummary] : []),
         ...goalStatuses,
       );
-      syncStaleRefreshControl();
+      syncRefreshControls();
       const groups = new Map();
       const lists = tabs.map(() => []);
       const archived = [];
@@ -2118,7 +2541,7 @@ function createLoopPanel() {
         group.options.sort(
           (a, b) =>
             (b.automatic ? 1 : 0) - (a.automatic ? 1 : 0) ||
-            adviceOrder(a, b) ||
+            adviceOrder(group.p, a, group.p, b) ||
             (a.rank ?? 999) - (b.rank ?? 999),
         );
         group.t = group.options[0];
@@ -2156,6 +2579,7 @@ function createLoopPanel() {
             "",
             () => {
               tab = i;
+              tabExplicit = true;
               page = 0;
               verdict = "";
               historyView = "tasks";
@@ -2189,7 +2613,7 @@ function createLoopPanel() {
                   t.pr && "#" + t.pr,
                   ...(!error && t.advice
                     ? [
-                        verdicts[t.advice.verdict]?.[0],
+                        verdicts[adviceVerdict(p, t)]?.[0],
                         t.advice.reason,
                         t.advice.pr && "#" + t.advice.pr,
                       ]
@@ -2203,6 +2627,7 @@ function createLoopPanel() {
             .toLowerCase()
             .includes(query),
       );
+      reviewSyncBtn = null;
       const reviewBanner = $("loop-review-banner");
       if (reviewBanner) {
         const staleRepos = activeProjects.filter((p) => p.githubStale || p.githubError);
@@ -2220,10 +2645,13 @@ function createLoopPanel() {
           const syncBtn = button(
             "text-link loop-review-sync",
             syncing ? "Sincronizando…" : "Sincronizar ahora",
-            () => void sync().then(display),
+            () => {
+              if (syncing || cooldownSeconds() > 0) return;
+              void refresh({ manual: true });
+            },
             syncing ? "Sincronizando…" : "Sincronizar ahora",
           );
-          syncBtn.disabled = syncing;
+          syncBtn.type = "button";
           syncBtn.dataset.focusKey = "loop-review-sync";
           syncBtn.dataset.focusFallback = "loop-tab:2,loop-search";
           reviewBanner.replaceChildren(
@@ -2234,6 +2662,8 @@ function createLoopPanel() {
             ),
             syncBtn,
           );
+          reviewSyncBtn = syncBtn;
+          syncRefreshControls();
         } else {
           reviewBanner.replaceChildren();
         }
@@ -2242,7 +2672,7 @@ function createLoopPanel() {
       const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
       items.sort(
         (a, b) =>
-          (index === 0 && adviceOrder(a.t, b.t)) ||
+          (index === 0 && adviceOrder(a.p, a.t, b.p, b.t)) ||
           (b.t.updated ?? b.t.created ?? 0) - (a.t.updated ?? a.t.created ?? 0),
       );
       const history = $("loop-history");
@@ -2318,6 +2748,7 @@ function createLoopPanel() {
       }
       const pages = Math.max(1, Math.ceil(items.length / size));
       page = Math.min(page, pages - 1);
+      if (typeof syncUrl === "function") syncUrl();
       $("loop-count").textContent =
         items.length +
         (index === 0 || isDismissed
@@ -2398,8 +2829,20 @@ function createLoopPanel() {
     display();
     $("loop-search").focus();
   };
+  function activeSettingsRepo() {
+    if (location.hash === "#loops" && loop) {
+      const match = (board?.projects || []).find(
+        (p) => loop === p.repo || loop.startsWith(p.repo + "/"),
+      );
+      if (match) return match.repo;
+    }
+    return $("repo").value;
+  }
   $("loop-settings").onclick = () =>
-    healthDetail({ tab: data.projectSettings?.length ? "projects" : "limits" });
+    healthDetail({
+      tab: data.projectSettings?.length ? "projects" : "limits",
+      repo: activeSettingsRepo(),
+    });
   $("loop-import").onclick = importApps;
   $("loop-prev").onclick = () => {
     page--;
@@ -2415,6 +2858,8 @@ function createLoopPanel() {
     sync,
     reset,
     invalidate,
+    serializeUrl,
+    hydrateUrl,
     polling: () => pollScheduled || Boolean(loading),
   };
 }

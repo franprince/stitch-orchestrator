@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ApiQuotas } from "./api-quotas";
+import { ApiQuotas } from "./review/api-quotas";
 
 test("a model refusal without rate headers reports only status and never assumes a balance", () => {
   const q = new ApiQuotas();

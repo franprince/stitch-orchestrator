@@ -82,6 +82,8 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
     stats: { total: 5 },
   };
   expect(resultError(batch(), c)).toBeUndefined();
+  expect(resultError(batch(), { ...c, stats: { total: 2500 } })).toBeUndefined();
+  expect(resultError(batch(), { ...c, stats: { total: 2501 } })).toContain("2500");
   expect(resultError(batch(), { ...c, parents: [{ sha: "wrong" }] })).toBeString();
   expect(resultError(batch(), { ...c, files: c.files.slice(1) })).toBeString();
   expect(
@@ -213,6 +215,10 @@ test("failed check schedules one reconstruction, second failure stops", async ()
   w.loopAdmission = () => false;
   await w.step(b);
   expect(w.findById(b.id)?.state).toBe("retryQueued");
+  expect(w.findById(b.id)?.reason).toEqual({
+    code: "ci_retry_queued",
+    params: { detail: "Verify" },
+  });
   expect(w.supersededPRs(repo).has(3)).toBeFalse();
   expect(calls).toHaveLength(0);
   w.loopAdmission = () => true;
@@ -609,7 +615,7 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
     evaluateEligibility({
       fileCount: 2,
       lines: 120,
-      files: [{ path: "src/a.ts" }, { path: "package.json" }],
+      files: [{ path: "src/a.ts" }, { path: ".npmrc" }],
       complete: true,
       source: "preliminary",
     }),
@@ -647,29 +653,27 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
       source: "worker",
     }),
   ).toEqual({
-    status: "excluded",
-    reasons: ["too-many-lines"],
-    files: 4,
-    lines: 2501,
+    status: "waiting",
+    reason: "incomplete-files",
     source: "worker",
   });
 
-  // Large non-backend PRs up to 2500 lines are eligible for isolated Opus review
+  // Eligibility is independent of the budget for combining PRs.
   expect(
     evaluateEligibility({
       fileCount: 2,
-      lines: 1251,
+      lines: 2534,
       files: [{ path: "src/ui.ts" }, { path: "src/view.ts" }],
       complete: true,
       source: "worker",
     }),
   ).toEqual({ status: "eligible", source: "worker" });
 
-  // Backend PRs are allowed up to 2500 lines
+  // Backend inspection is decided separately from eligibility.
   expect(
     evaluateEligibility({
       fileCount: 2,
-      lines: 1400,
+      lines: 5000,
       files: [{ path: "src/server/api.ts" }, { path: "src/view.ts" }],
       complete: true,
       source: "worker",
@@ -726,7 +730,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
     },
   });
 
-  // 1. Exclusions (restricted-paths, too-many-files, too-many-lines, renamed-files) + solo-wait
+  // 1. Exclusions, incomplete file data and solo-wait
   const q1 = new Queue();
   const w1 = new ApprovedWorker(q1, () => async (path) => {
     if (path.startsWith("pulls?state=open")) {
@@ -746,7 +750,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 10,
         deletions: 2,
       };
-    if (path.startsWith("pulls/10/files")) return [{ filename: "package.json", patch: "+" }];
+    if (path.startsWith("pulls/10/files")) return [{ filename: ".npmrc", patch: "+" }];
     if (path === "pulls/11")
       return {
         ...openPull(11, sha("b"), old),
@@ -763,6 +767,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 2000,
         deletions: 600,
       };
+    if (path.startsWith("pulls/12/files")) return [{ filename: "src/only-one.ts", patch: "+" }];
     if (path === "pulls/14")
       return {
         ...openPull(14, sha("e"), old),
@@ -801,9 +806,8 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
     source: "worker",
   });
   expect(map1.get(`${repo}:12:${sha("c")}`)).toMatchObject({
-    status: "excluded",
-    reasons: ["too-many-lines"],
-    lines: 2600,
+    status: "waiting",
+    reason: "incomplete-files",
     source: "worker",
   });
   expect(map1.get(`${repo}:14:${sha("e")}`)).toMatchObject({
@@ -1203,4 +1207,184 @@ test("repo-filtered batch queries filter by state, deduplicate repos, and preser
     "ss-wait",
     "nr-wait",
   ]);
+});
+
+test("Worker.dispatch enforces batchSize on ordinary plans and timeoutRetry, while allowing proof-backed retries", async () => {
+  const baseSha = "b".repeat(40);
+  const sha1 = "1".repeat(40);
+  const sha2 = "2".repeat(40);
+  const proofSource = "c".repeat(40);
+  const proofBase = "d".repeat(40);
+  const dispatchKey = "dispatch" as const;
+
+  const makePull = (num: number, headSha: string) => ({
+    number: num,
+    title: `PR #${num}`,
+    body: "",
+    state: "open",
+    draft: false,
+    merged: false,
+    mergeable: true,
+    mergeable_state: "clean",
+    auto_merge: null,
+    labels: [],
+    created_at: `2026-01-01T00:00:0${num}Z`,
+    changed_files: 2,
+    additions: 10,
+    deletions: 0,
+    base: { ref: "develop", sha: baseSha, repo: { full_name: "franprince/" + repo } },
+    head: { ref: `stitch/pr-${num}`, sha: headSha, repo: { full_name: "franprince/" + repo } },
+  });
+
+  const makeWorker = (
+    api: (path: string) => Promise<unknown>,
+    launched: { items: { pr: number }[]; recoveredFrom?: string }[],
+  ) => {
+    class DispatchWorker extends ApprovedWorker {
+      override async launch(plan: Parameters<ApprovedWorker["launch"]>[0]) {
+        launched.push({ items: plan.items, recoveredFrom: plan.recoveredFrom });
+        return null as unknown as Awaited<ReturnType<ApprovedWorker["launch"]>>;
+      }
+    }
+    const w = new DispatchWorker(new Queue(":memory:"), () => api);
+    w.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(w.controls.read().revision),
+        limit: "6",
+        batchSize: "2",
+      }),
+      [repo],
+    );
+    return w;
+  };
+
+  // 1. Ordinary plan shrinks batchSize mid-preflight -> blocked before launch
+  {
+    const launched: { items: { pr: number }[]; recoveredFrom?: string }[] = [];
+    const pulls = [makePull(1, sha1), makePull(2, sha2)];
+    let w!: ReturnType<typeof makeWorker>;
+    let shrunk = false;
+    w = makeWorker(async (path) => {
+      if (path.startsWith("pulls?state=open")) return pulls;
+      if (path === "branches/develop") return { commit: { sha: baseSha } };
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+      if (path.includes("/reviews?")) return [];
+      if (path === "pulls/1") return pulls[0];
+      if (path === "pulls/2") {
+        if (!shrunk) {
+          shrunk = true;
+          w.controls.change(
+            new URLSearchParams({
+              action: "save",
+              revision: String(w.controls.read().revision),
+              limit: "6",
+              batchSize: "1",
+            }),
+            [repo],
+          );
+        }
+        return pulls[1];
+      }
+      if (path.startsWith("pulls/1/files?")) return [{ filename: "src/a.ts", patch: "+" }];
+      if (path.startsWith("pulls/2/files?")) return [{ filename: "src/b.ts", patch: "+" }];
+      throw Error(`Unexpected path: ${path}`);
+    }, launched);
+
+    await w[dispatchKey](repo, [repo]);
+    expect(launched).toHaveLength(0);
+  }
+
+  // 2. timeoutRetry with 2 items is blocked when batchSize is 1
+  {
+    const launched: { items: { pr: number }[]; recoveredFrom?: string }[] = [];
+    const pulls = [makePull(1, sha1), makePull(2, sha2)];
+    const w = makeWorker(async (path) => {
+      if (path.startsWith("pulls?state=open")) return pulls;
+      if (path === "branches/develop") return { commit: { sha: baseSha } };
+      if (path.startsWith("git/matching-refs/")) return [];
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+      if (path.includes("/reviews?")) return [];
+      if (path === "pulls/1") return pulls[0];
+      if (path === "pulls/2") return pulls[1];
+      if (path.startsWith("pulls/1/files?")) return [{ filename: "src/a.ts", patch: "+" }];
+      if (path.startsWith("pulls/2/files?")) return [{ filename: "src/b.ts", patch: "+" }];
+      throw Error(`Unexpected path: ${path}`);
+    }, launched);
+    w.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(w.controls.read().revision),
+        limit: "6",
+        batchSize: "1",
+      }),
+      [repo],
+    );
+    w.save(
+      {
+        ...batch(),
+        id: "timeout-retry-2",
+        base_sha: baseSha,
+        state: "requeued",
+        pr: undefined,
+        head: undefined,
+        timeoutRetry: true,
+        items: [
+          { pr: 1, head_sha: sha1, paths: ["src/a.ts"] },
+          { pr: 2, head_sha: sha2, paths: ["src/b.ts"] },
+        ],
+      },
+      "requeued",
+    );
+
+    await w[dispatchKey](repo, [repo]);
+    expect(launched).toHaveLength(0);
+  }
+
+  // 3. Proof-backed non-timeout retry with 2 items still launches when batchSize is 1
+  {
+    const launched: { items: { pr: number }[]; recoveredFrom?: string }[] = [];
+    const pulls = [makePull(1, sha1), makePull(2, sha2)];
+    const w = makeWorker(async (path) => {
+      if (path.startsWith("pulls?state=open")) return pulls;
+      if (path === "branches/develop") return { commit: { sha: baseSha } };
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+      if (path.includes("/reviews?")) return [];
+      if (path === "pulls/1") return pulls[0];
+      if (path === "pulls/2") return pulls[1];
+      if (path === `contents/src/a.test.ts?ref=${sha1}`) return { type: "file", sha: proofSource };
+      if (path === `contents/src/a.test.ts?ref=${baseSha}`) return { type: "file", sha: proofBase };
+      throw Error(`Unexpected path: ${path}`);
+    }, launched);
+    w.controls.change(
+      new URLSearchParams({
+        action: "save",
+        revision: String(w.controls.read().revision),
+        limit: "6",
+        batchSize: "1",
+      }),
+      [repo],
+    );
+    w.save(
+      {
+        ...batch(),
+        id: "proof-retry-2",
+        base_sha: baseSha,
+        state: "requeued",
+        pr: undefined,
+        head: undefined,
+        proof: { path: "src/a.test.ts", source: proofSource, base: proofBase },
+        items: [
+          { pr: 1, head_sha: sha1, paths: ["src/a.ts", "src/a.test.ts"] },
+          { pr: 2, head_sha: sha2, paths: ["src/b.ts"] },
+        ],
+      },
+      "requeued",
+    );
+
+    await w[dispatchKey](repo, [repo]);
+    expect(launched).toHaveLength(1);
+    expect(launched[0]?.recoveredFrom).toBe("proof-retry-2");
+    expect(launched[0]?.items.map((i) => i.pr)).toEqual([1, 2]);
+  }
 });

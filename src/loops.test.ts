@@ -1,9 +1,11 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Dashboard } from "./dashboard";
+import { registeredProject } from "./fixtures/project";
+import { advisorFor } from "./loop-advisor";
 import {
   type Board,
   type LoopAPI,
@@ -14,14 +16,20 @@ import {
   StitchLoops,
   WrongProject,
 } from "./loop-api";
-import type { LoopAutomation } from "./loop-automation";
+import { LoopApps } from "./loop-apps";
+import { type LoopAutomation, LoopDecisions } from "./loop-automation";
+import { LoopCycle } from "./loop-cycle";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
+import { projectUsage } from "./project-planner";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
+import { pcReviewBlocked } from "./repo-turns";
+import { LoopEffects } from "./review/receipts";
 import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
+import { WorkerRollout } from "./worker-rollout";
 
 const ws = "workspaces/w";
 const loopsInternal = {
@@ -507,8 +515,11 @@ test("active Stitch tasks above the saved limit drain before the next local subm
   expect(started).toEqual([]);
   source.tasks[4].state = "COMPLETED";
   await loops.tick();
+  expect(started).toEqual([]);
+  for (const t of source.tasks) t.state = "COMPLETED";
+  await loops.tick();
   expect(started).toEqual(["a"]);
-  expect(loops.capacity()).toMatchObject({ active: 5, pending: 1 });
+  expect(loops.capacity()).toMatchObject({ active: 1, pending: 1 });
 });
 
 test("a changed or externally assigned solution and a pause during preflight prevent submission", async () => {
@@ -906,7 +917,7 @@ test("Loops.run() dispatches in a single snapshot pass and enforces live limit c
   // run() uses single-pass snapshot without repeated view(false) calls.
   expect(viewCalls).toBeLessThanOrEqual(1);
   // 2 orders started before the live limit drop to 2 took effect during the 3rd order's check().
-  expect(started).toEqual(["r1-s1", "r1-s2"]);
+  expect(started).toEqual(["r1-s1", "r2-s1"]);
   expect(origView(false).active).toBe(2);
   expect(loops.capacity()).toMatchObject({ active: 2, pending: 3, limit: 2 });
 });
@@ -1076,8 +1087,40 @@ const discardVote = {
   choice: 0,
   reason: "Ya existe un cambio con el mismo título.",
 };
+test("a drain during final manual validation leaves the order queued until admission resumes", async () => {
+  const { loops, api, started } = example();
+  await loops.tick();
+  expect(loops.change(requestPicks("key-a"))).toBe("queued");
+  api.check = async () => {
+    loops.draining = () => true;
+    return true;
+  };
+  await loops.tick();
+  expect(started).toEqual([]);
+  api.check = async () => true;
+  loops.draining = () => false;
+  await loops.tick();
+  expect(started).toEqual(["a"]);
+});
+
+test("a drain during final automatic validation leaves the solution available", async () => {
+  const { loops, api, started, source } = automaticExample();
+  source.solutions = [solution("a")];
+  let checks = 0;
+  api.check = async () => {
+    if (++checks === 2) loops.draining = () => true;
+    return true;
+  };
+  await loops.tick();
+  expect(started).toEqual([]);
+  loops.draining = () => false;
+  await loops.tick();
+  expect(started).toEqual(["a"]);
+});
+
 function automaticExample(
   answer: unknown = { action: "start", choice: 1, reason: "Alcance acotado." },
+  history: Batch[] = [],
 ) {
   const requests: RequestInit[] = [];
   const config: LoopAutomation = {
@@ -1100,8 +1143,9 @@ function automaticExample(
       });
     }) as typeof fetch,
   };
-  const app = example([], config);
+  const app = example(history, config);
   app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.db.run("INSERT OR REPLACE INTO loop_other_pulls VALUES(?,'[]')", [repo]);
   app.source.solutions = [solution("a")];
   const discarded: { id: string; reason: string }[] = [];
   app.api.dismiss = async (_repo, _board, id, reason) => {
@@ -1109,6 +1153,81 @@ function automaticExample(
   };
   return { ...app, requests, discarded, config };
 }
+
+test("manual and automatic Loop starts use their own capacity while another project runs CI", async () => {
+  for (const automatic of [false, true]) {
+    const { db, loops, started } = automatic ? automaticExample() : example();
+    registeredProject(db, repo);
+    registeredProject(db, "other-project", "other");
+    db.run("UPDATE project_registry SET ci_pr=2,ci_at=? WHERE repo='other-project'", [Date.now()]);
+    loops.turns.planner = { db, limit: () => 1 };
+    await loops.tick();
+    if (!automatic) {
+      expect(loops.change(requestPicks("key-c"))).toBe("queued");
+      await loops.tick();
+    }
+    expect(started).toEqual([automatic ? "a" : "c"]);
+  }
+});
+
+test("parked PR recoveries allow unrelated task selection while active and unconfirmed work still blocks it", async () => {
+  const make = (pr: number, state: string): Batch => ({
+    id: "batch-" + pr,
+    repo,
+    base_sha: "b".repeat(40),
+    items: [{ pr, head_sha: "a".repeat(40), paths: ["src/a.ts"], lines: 5 }],
+    attempt: 1,
+    started: Date.now() - 3600000,
+    state,
+    recovery: [
+      {
+        pr,
+        sha: "a".repeat(40),
+        status: state === "waiting" ? "waiting" : "queued",
+        reason: "Requires fresh evidence",
+      },
+    ],
+  });
+  const history: Batch[] = [
+    make(451, "recovering"),
+    { ...make(424, "waiting"), publishingSince: Date.now() - 24 * 3600000 },
+  ];
+  const { db, loops, started, requests } = automaticExample(undefined, history);
+  const membership = new LoopApps(
+    db,
+    [repo],
+    () => "w",
+    () => false,
+    "test",
+  );
+  membership.api.workspaces = async () => [
+    {
+      name: "workspaces/w",
+      repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+    },
+  ];
+  membership.api.workspaceBranch = async () => "develop";
+  await membership.migrate();
+  loops.turns.planner = { db, limit: () => 4 };
+  for (const lock of [
+    make(23, "checking"),
+    make(24, "retryQueued"),
+    { ...make(25, "recovering"), localDispatchPending: true },
+    { ...make(26, "waiting"), publishingSince: Date.now() },
+  ]) {
+    history.push(lock);
+    await loops.tick();
+    expect(requests).toHaveLength(0);
+    history.pop();
+  }
+  await loops.tick();
+  expect(requests).toHaveLength(1);
+  expect(started).toEqual(["a"]);
+  expect(history.map((b) => b.state)).toEqual(["recovering", "waiting"]);
+  expect(db.query("SELECT tasks FROM project_registry WHERE repo=?").get(repo)).toEqual({
+    tasks: 1,
+  });
+});
 
 test("automatic starts use the best suggested alternative, share capacity and avoid repeating an uncertain POST", async () => {
   const { loops, db, source, api, restart, requests } = automaticExample();
@@ -1216,7 +1335,7 @@ test("Astra chooses only among Revisar alternatives and does not change PR revie
     reason: "Independiente.",
   });
   source.solutions = [solution("a"), solution("b", "a"), solution("c", "a")];
-  source.tasks = [{ ...task("old"), title: "Proposal a" }];
+  source.tasks = [{ ...task("old", "BLOCKED"), title: "Proposal a" }];
   await loops.tick();
   expect(requests).toHaveLength(1);
   const request = JSON.parse(String(requests[0].body));
@@ -1287,6 +1406,7 @@ test("a useful stronger opinion teaches only that workspace, goal, risk and scop
   }) as typeof fetch;
   await s.restart().tick();
   expect(s.started).toEqual(["a"]);
+  s.source.tasks = [task("a", "COMPLETED")];
   s.source.solutions = [{ ...solution("b"), risk: "HIGH" }];
   const next = s.restart();
   await next.tick();
@@ -1295,6 +1415,7 @@ test("a useful stronger opinion teaches only that workspace, goal, risk and scop
     "Según el historial",
   );
   expect(fable).toBe(2);
+  s.source.tasks.push(task("b", "COMPLETED"));
   for (const other of [{ risk: "CRITICAL" }, { size: "LARGE" }, { goals: ["different"] }]) {
     s.source.solutions = [{ ...solution("c" + s.requests.length), risk: "HIGH", ...other }];
     await s.restart().tick();
@@ -1342,7 +1463,7 @@ test("a lost receipt cannot trigger a dismissal or teach a preference after a ch
     s.source.solutions[0].risk = "HIGH";
     await s.loops.tick();
     s.db.run("UPDATE loop_decisions SET result=?", [result]);
-    s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
     await s.restart().tick();
     s.source.tasks = [task("different")];
     await s.restart().tick();
@@ -1361,7 +1482,7 @@ test("Stitch receives one discard reason per insight, including Astra decisions 
   });
   source.solutions = [solution("a"), solution("b", "a"), { ...solution("c"), risk: "HIGH" }];
   source.tasks = ["a", "b"].map((id) => ({
-    ...task("other-" + id),
+    ...task("other-" + id, "COMPLETED"),
     goals: ["other"],
     title: "Proposal " + id,
   }));
@@ -1376,7 +1497,7 @@ test("Stitch receives one discard reason per insight, including Astra decisions 
   expect(discarded).toHaveLength(2);
   const mixed = automaticExample();
   mixed.source.solutions.push(solution("b", "a"));
-  mixed.source.tasks = [source.tasks[0]];
+  mixed.source.tasks = [{ ...source.tasks[0], state: "BLOCKED" }];
   await mixed.loops.tick();
   expect(mixed.started).toEqual(["b"]);
   expect(mixed.discarded).toEqual([]);
@@ -1459,7 +1580,7 @@ test("an unconfirmed dismissal cannot turn into an automatic start after restart
     choice: 0,
     reason: "Trabajo duplicado.",
   });
-  source.tasks = [task("other")];
+  source.tasks = [task("other", "COMPLETED")];
   let sent = 0;
   api.dismiss = async () => {
     sent++;
@@ -1477,7 +1598,7 @@ test("an unconfirmed dismissal cannot turn into an automatic start after restart
 
 test("a rate-limited dismissal rechecks all alternatives before retrying", async () => {
   const { db, loops, source, api, restart } = automaticExample(discardVote);
-  source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   let sends = 0,
     checks = 0;
   api.check = async () => ++checks !== 3;
@@ -1500,7 +1621,7 @@ test("a rate-limited dismissal rechecks all alternatives before retrying", async
 test("a rejected option cannot discard a shared insight from a wider proposal", async () => {
   const { loops, source, discarded } = automaticExample(discardVote);
   source.solutions.push({ ...solution("b"), insights: ["a", "b"], risk: "HIGH" });
-  source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   await loops.tick();
   expect(discarded).toEqual([]);
   expect(loops.view().projects[0].solutions[0].automatic).toContain("comparte");
@@ -1512,7 +1633,7 @@ test("a second doubt waits for a new solution and does not rebill as tasks chang
     choice: 0,
     reason: "Requiere decisión.",
   });
-  source.tasks = [task("other")];
+  source.tasks = [task("other", "COMPLETED")];
   await loops.tick();
   source.tasks[0].state = "BLOCKED";
   await loops.tick();
@@ -1526,14 +1647,14 @@ test("a second doubt waits for a new solution and does not rebill as tasks chang
   expect(started).toEqual([]);
 });
 
-test("nine same-goal suggestions fill five slots through model decisions without starting a duplicate title", async () => {
+test("nine same-goal suggestions only occupy one repository slot", async () => {
   const { loops, source, requests, started } = automaticExample();
   source.solutions = Array.from({ length: 9 }, (_, index) => solution(String(index)));
   source.solutions[1].title = "  proposal  0   ";
   for (let i = 0; i < 7; i++) await loops.tick();
-  expect(started).toEqual(["0", "2", "3", "4", "5"]);
-  expect(requests).toHaveLength(6);
-  expect(loops.capacity()).toMatchObject({ active: 5, pending: 0 });
+  expect(started).toEqual(["0"]);
+  expect(requests).toHaveLength(1);
+  expect(loops.capacity()).toMatchObject({ active: 1, pending: 0 });
 });
 
 test("a manual alternative picked during automatic preflight wins the reservation", async () => {
@@ -1582,7 +1703,7 @@ test("the orchestrator automates alongside configured batch projects", async () 
 test("a review pause disables new starts, paid decisions and discards together", async () => {
   const { loops, source, started, requests, discarded, config } = automaticExample();
   source.solutions.push(solution("b"), { ...solution("c"), risk: "HIGH" });
-  source.tasks = [{ ...task("other"), goals: ["other"], title: "Proposal b" }];
+  source.tasks = [{ ...task("other", "BLOCKED"), goals: ["other"], title: "Proposal b" }];
   config.ready = () => false;
   await loops.tick();
   expect(loops.view().projects[0].solutions.map((s) => s.advice.verdict)).toEqual([
@@ -1598,7 +1719,7 @@ test("a review pause disables new starts, paid decisions and discards together",
 test("a GitHub sync that fails during preflight prevents both automatic starts and dismissals", async () => {
   for (const rejecting of [true, false]) {
     const { loops, db, api, source, started, discarded } = automaticExample();
-    if (rejecting) source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    if (rejecting) source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
     api.check = async () => {
       new Metrics(db).recordSync(repo, "error");
       return true;
@@ -1782,7 +1903,7 @@ test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board
     ];
     s.source.solutions = [failing, healthy];
     s.source.tasks = [
-      { ...task("dup", "ACTIVE"), title: "Proposal a", goals: ["goal"] },
+      { ...task("dup", "COMPLETED"), title: "Proposal a", goals: ["goal"] },
       { ...task("done", "COMPLETED"), pr: 42, title: "Completed work", goals: ["goal3"] },
     ];
     s.api.dismiss = async () => {
@@ -1826,7 +1947,7 @@ test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board
 test("successful dismissal removes suggestion only after SENT and exposes title, goals, reason, and state in Loops.view()", async () => {
   const s = automaticExample(discardVote);
   s.source.solutions = [{ ...solution("a"), problem: "Redundant card fix", goals: ["goal"] }];
-  s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
   let presentDuringDismiss = false;
   s.api.dismiss = async (_repo, board, insight) => {
     presentDuringDismiss = board.solutions.some((item) => item.insights.includes(insight));
@@ -2278,6 +2399,20 @@ test("Loops.capacity() uses idx_loop_orders_state_repo_workspace and matches sna
         pending: 1,
       },
     },
+  });
+  const jobs = loops.activeTasks();
+  expect(jobs).toHaveLength(cap.active);
+  expect(jobs.map((j) => j.state).sort()).toEqual(["ACCEPTED", "ACTIVE", "BLOCKED", "UNKNOWN"]);
+  expect(jobs.find((j) => j.repo === "spoty-stats")?.stale).toBeTrue();
+  expect(jobs.find((j) => j.state === "ACCEPTED")?.title).toBe("Proposal unmatched-accepted");
+  insertOrder("asaichi-coffee", "w2", "unseen", "ACCEPTED");
+  insertOrder(repo, "other-workspace", "foreign", "UNKNOWN");
+  const after = loops.activeTasks();
+  expect(after).toHaveLength(cap.active + 1);
+  expect(after.find((j) => j.repo === "asaichi-coffee")).toMatchObject({
+    title: "Proposal unseen",
+    paused: true,
+    stale: true,
   });
   expect(cap.active).toBe(4); // active-board + unmatched-accepted + unknown-order + err-active
   expect(cap.pending).toBe(4); // pending-board + pending-order-1 + pending-order-2 + err-pending
@@ -3110,6 +3245,139 @@ test("automatic pickup rotates across busy projects in a cycle and after restart
   expect(starts).toEqual(["first1", "second1", "third1", "first2"]);
 });
 
+test("three slow Loop scans leave three PC turns free beside one running CI", async () => {
+  const { db } = new Worker(new Queue()).q;
+  const repos = ["one", "two", "three"];
+  const metrics = new Metrics(db);
+  for (const r of [...repos, "ci", "fifth"]) {
+    registeredProject(db, r, r);
+    db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+  }
+  db.run("UPDATE project_registry SET ci_at=?,ci_pr=9 WHERE repo='ci'", [Date.now()]);
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  google.read = async (workspace) => ({
+    workspace,
+    tasks: [{ ...task(workspace, "COMPLETED"), pr: 1 }],
+    goals: [],
+    solutions: [],
+  });
+  const loops = new Loops(db, repos, google, () => false, metrics, 4, undefined, {
+    repos,
+    cycle: { google, writer: () => true },
+  });
+  loops.turns.planner = { db, limit: () => 4 };
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const advance = spyOn(LoopCycle.prototype, "advance").mockImplementation(async () => {
+    if (advance.mock.calls.length === 3) started.resolve();
+    await finish.promise;
+  });
+  const tick = loops.tick();
+  try {
+    await Promise.race([started.promise, tick]);
+    expect(advance).toHaveBeenCalledTimes(3);
+    expect(projectUsage(db).reserved).toEqual([]);
+    for (const r of repos) {
+      expect(loops.turns.claim(r, "batch")).toBeUndefined();
+      expect(pcReviewBlocked(db, r, 1)).toBeFalse();
+      db.run("UPDATE project_registry SET ci_at=?,ci_pr=1 WHERE repo=?", [Date.now(), r]);
+    }
+    expect(
+      projectUsage(db)
+        .active.map((p) => p.repo)
+        .sort(),
+    ).toEqual([...repos, "ci"].sort());
+    expect(pcReviewBlocked(db, "fifth", 1)).toBeTrue();
+  } finally {
+    finish.resolve();
+    await tick;
+    advance.mockRestore();
+  }
+});
+
+test("independent Loop checks fill the configured project capacity", async () => {
+  for (const capacity of [4, 2]) {
+    const { db } = new Queue();
+    const repos = ["one", "two", "three", "four", "five"];
+    const metrics = new Metrics(db);
+    for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+    const google = new StitchLoops(
+      "test",
+      (r) => r,
+      () => false,
+    );
+    google.read = async (workspace) => ({ workspace, tasks: [], goals: [], solutions: [] });
+    const loops = new Loops(db, repos, google, () => false, metrics, 4, undefined, {
+      repos,
+      cycle: { google, writer: (r) => repos.includes(r) },
+    });
+    loops.parallelProjects = () => capacity;
+    let busy = 0;
+    let peak = 0;
+    const advance = spyOn(LoopCycle.prototype, "advance").mockImplementation(async () => {
+      peak = Math.max(peak, ++busy);
+      await Bun.sleep(0);
+      busy--;
+    });
+    try {
+      await loops.tick();
+      expect(peak).toBe(capacity);
+      expect(advance).toHaveBeenCalledTimes(repos.length);
+    } finally {
+      advance.mockRestore();
+    }
+  }
+});
+
+test("Loop reviews rotate across restarts when a direct claim follows a full subscription queue", async () => {
+  const { db } = new Queue();
+  const repos = ["one", "two", "three", "four", "five", "direct"];
+  const metrics = new Metrics(db);
+  for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  google.read = async (workspace) => ({ workspace, tasks: [], goals: [], solutions: [] });
+  let paused = "";
+  const boot = () =>
+    new Loops(db, repos, google, (r) => r === paused, metrics, 4, undefined, {
+      repos,
+      cycle: { google, writer: undefined },
+    });
+  const starts: string[] = [];
+  const claimed: string[] = [];
+  const advance = spyOn(LoopCycle.prototype, "advance").mockImplementation(
+    async ({ repo, claimReview }) => {
+      starts.push(repo);
+      const subscription = repo !== "direct";
+      for (let i = 0; i < (subscription ? 4 : 1); i++)
+        if (claimReview(subscription)) claimed.push(repo);
+    },
+  );
+  try {
+    for (const first of repos) {
+      starts.length = 0;
+      claimed.length = 0;
+      await boot().tick();
+      expect(starts[0]).toBe(first);
+      expect(claimed).toHaveLength(13);
+      expect(claimed).toContain("direct");
+      expect(claimed).toContain(first);
+      expect(starts).not.toContain(paused);
+      // Pausing the previous starting project must not reset the rotation.
+      if (first === "two") paused = first;
+    }
+  } finally {
+    advance.mockRestore();
+  }
+});
+
 test("an explicit Astra 429 can use a configured independent provider on the next authorized selection", async () => {
   const s = automaticExample();
   const calls: string[] = [];
@@ -3158,6 +3426,108 @@ test("a selection HTTP 429 cools down across restart, then rechecks and counts b
   expect(next.capacity().credit).toMatchObject({ used: 2, remaining: 46, errors: 1 });
 });
 
+test("read-only projects match PRs against their workspace baseBranch and keep backward-compatible suggest verdict when clean", async () => {
+  const { loops, source, db } = example();
+  source.readOnly = true;
+  source.baseBranch = "main";
+  source.solutions = [
+    { ...solution("open-main"), title: "Optimizar carga inicial" },
+    { ...solution("closed-main"), title: "Ajustar contraste de botones" },
+    { ...solution("high-risk"), title: "Reescribir capa de datos", risk: "HIGH" },
+    { ...solution("clean"), title: "Mejorar texto de ayuda" },
+  ];
+  const nowIso = new Date().toISOString();
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, nowIso]);
+  const insertPR = (num: number, title: string, state: string, base: string) =>
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      repo,
+      num,
+      JSON.stringify({
+        repo,
+        num,
+        sha: "sha-" + num,
+        title,
+        updated: nowIso,
+        state,
+        base,
+        reviewed: false,
+        modified: false,
+        rejected: false,
+        conflict: false,
+      }),
+    ]);
+  insertPR(48, "Optimizar carga inicial", "OPEN", "main");
+  insertPR(49, "Ajustar contraste de botones", "CLOSED", "main");
+  insertPR(50, "Mejorar texto de ayuda", "OPEN", "develop");
+
+  await loops.tick();
+  const project = loops.view().projects[0];
+  expect(project.readOnly).toBeTrue();
+  expect(project.baseBranch).toBe("main");
+  const allowedVerdicts = new Set(["suggest", "review", "reject", "stale"]);
+  for (const item of project.solutions) {
+    expect(allowedVerdicts.has(item.advice.verdict)).toBeTrue();
+  }
+  const byId = new Map(project.solutions.map((s) => [s.id, s.advice]));
+  expect(byId.get("open-main")).toMatchObject({ verdict: "reject", pr: 48 });
+  expect(byId.get("closed-main")).toMatchObject({ verdict: "review", pr: 49 });
+  expect(byId.get("high-risk")).toMatchObject({ verdict: "review" });
+  expect(byId.get("clean")?.verdict).toBe("suggest");
+  expect(byId.get("clean")?.reason).toContain("main");
+  expect(byId.get("clean")?.reason).toContain("develop");
+});
+
+test("advisorFor only emits pre-existing API verdicts across read-only and writable states", () => {
+  const allowedVerdicts = new Set(["suggest", "review", "reject", "stale"]);
+  const now = Date.now();
+  const baseSolution = solution("clean");
+  const cases = [
+    advisorFor(
+      { paused: true, ready: true, at: now, tasks: [], readOnly: true },
+      [],
+      now,
+    )(baseSolution),
+    advisorFor(
+      { paused: false, ready: false, at: 0, tasks: [], readOnly: true },
+      [],
+      now,
+    )(baseSolution),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true },
+      undefined,
+      now,
+    )(baseSolution),
+    advisorFor({ paused: false, ready: true, at: now, tasks: [] }, [], now)(baseSolution),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true, baseBranch: "main" },
+      [],
+      now,
+    )(baseSolution),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true },
+      [],
+      now,
+    )(baseSolution),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true, baseBranch: "main" },
+      [],
+      now,
+    )({ ...baseSolution, risk: "HIGH" }),
+    advisorFor(
+      { paused: false, ready: true, at: now, tasks: [], readOnly: true, baseBranch: "main" },
+      [],
+      now,
+    )({ ...baseSolution, risk: "" }),
+  ];
+  for (const advice of cases) {
+    expect(allowedVerdicts.has(advice.verdict)).toBeTrue();
+  }
+  expect(cases[4].verdict).toBe("suggest");
+  expect(cases[4].reason).toContain("main");
+  expect(cases[5].verdict).toBe("suggest");
+  expect(cases[5].reason).toContain("develop");
+});
+
 test("removing an app mid-sync does not skip subsequent repositories in the same cycle", async () => {
   const { db } = new Queue();
   const repos = ["alpha", "beta", "gamma"];
@@ -3181,6 +3551,40 @@ test("removing an app mid-sync does not skip subsequent repositories in the same
   expect(synced).toEqual(["alpha", "beta", "gamma"]);
   expect(loops.view().projects.map((p) => p.repo)).toEqual(["beta", "gamma"]);
   expect(loops.view().projects.every((p) => p.ready)).toBe(true);
+});
+
+test("late Loop acceptance keeps the receipt without occupying the replacement workspace", async () => {
+  for (const reimportFirst of [true, false]) {
+    const { loops, db, api } = example();
+    const apps = registeredProject(db, repo);
+    const gate = new WorkerRollout(db, () => loops.busy);
+    const sha = "a".repeat(40);
+    gate.command(["stage", sha, "b".repeat(40), "1"]);
+    const sent = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<LoopTask>();
+    api.start = async () => {
+      sent.resolve();
+      return reply.promise;
+    };
+    await loops.tick();
+    expect(loops.change(requestPicks("key-a"))).toBe("queued");
+    const tick = loops.tick();
+    await sent.promise;
+    expect(apps.removeSelected([repo], () => true)).toBe("removed");
+    loops.forgetRepo(repo);
+    if (reimportFirst) registeredProject(db, repo, "other");
+    reply.resolve(task("a"));
+    await tick;
+    if (!reimportFirst) registeredProject(db, repo, "other");
+    expect(db.query("SELECT workspace,state FROM loop_orders").all()).toEqual([
+      { workspace: "w", state: "ACCEPTED" },
+    ]);
+    expect(db.query("SELECT tasks,last_turn FROM project_registry").get()).toEqual({
+      tasks: 0,
+      last_turn: 0,
+    });
+    expect(gate.command(["lock", sha, "c".repeat(32)])).toBe("locked");
+  }
 });
 
 test("removing and reimporting an app while api.read is pending discards the obsolete sync result and error", async () => {
@@ -3551,7 +3955,7 @@ test("removing an app with a pending review stops Stitch/GitHub actions for it a
       request: reviewRequest,
       cycle: {
         env,
-        batches: [],
+        writer: undefined,
         client,
         google,
         request: reviewRequest,
@@ -3722,7 +4126,7 @@ test("removing an app whose review throws does not crash on the deleted board or
       repos,
       env,
       request: reviewRequest,
-      cycle: { env, batches: [], client, google, request: reviewRequest },
+      cycle: { env, writer: undefined, client, google, request: reviewRequest },
     },
   );
 
@@ -3985,7 +4389,7 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
       cycle: {
         google,
         env: {},
-        batches: [repo],
+        writer: (r) => r === repo,
         client: () => async () => {
           throw Error("No GitHub response");
         },
@@ -4035,6 +4439,963 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
   }
 });
 
+test("requestSync preempts stalled selection loopOpinion, wakes immediately, and leaves no permanent error in loop_decisions", async () => {
+  let stallFirst = true;
+  let startedModel!: () => void;
+  const modelInFlight = new Promise<void>((resolve) => {
+    startedModel = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const answer = { action: "start", choice: 1, reason: "Alcance acotado." };
+  const request = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    if (stallFirst) {
+      stallFirst = false;
+      seenSignal = init?.signal ?? undefined;
+      startedModel();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    }
+    return Response.json({
+      model: "gpt-6.3-astra",
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: JSON.stringify(answer) }],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+    request,
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a")];
+  let reads = 0;
+  const origRead = app.api.read;
+  app.api.read = async (r) => {
+    reads++;
+    return origRead(r);
+  };
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await modelInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(app.loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(reads).toBe(1);
+  expect(app.started).toEqual([]);
+  // No permanent error row was written to loop_decisions.
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(0);
+
+  // Subsequent pass runs a fresh Stitch sync and succeeds without being poisoned.
+  await app.loops.tick();
+  expect(reads).toBe(2);
+  expect(calls).toBe(2);
+  expect(app.started).toEqual(["a"]);
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(1);
+});
+
+test("mutate queuing a manual start preempts stalled loopOpinion and dispatches immediately on the next cycle", async () => {
+  let startedModel!: () => void;
+  const modelInFlight = new Promise<void>((resolve) => {
+    startedModel = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  const request = (async (_url: string, init?: RequestInit) => {
+    seenSignal = init?.signal ?? undefined;
+    startedModel();
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+    request,
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a"), solution("c")];
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await modelInFlight;
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  const { result } = app.loops.mutate(requestPicks("key-c"));
+  expect(result).toBe("queued");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(app.db.query("SELECT * FROM loop_decisions").all()).toHaveLength(0);
+
+  // Next tick dispatches the manual order immediately.
+  app.source.solutions = [solution("c")];
+  await app.loops.tick();
+  expect(app.started).toEqual(["c"]);
+});
+
+test("requestSync during in-flight selection fireRoutine preserves the receipt, avoids duplicate fires, and counts hourly quota", async () => {
+  let startedRoutine!: () => void;
+  const routineInFlight = new Promise<void>((resolve) => {
+    startedRoutine = resolve;
+  });
+  let finishRoutine!: (response: Response) => void;
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const request = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    seenSignal = init?.signal ?? undefined;
+    startedRoutine();
+    return await new Promise<Response>((resolve, reject) => {
+      finishRoutine = resolve;
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const app = example([], {
+    repos: [repo],
+    env: {
+      NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_ID: "trig_select-test",
+      NIHONGO_RENSHUU_LOOP_REVIEW_ROUTINE_TOKEN: "tok-test",
+    },
+    request,
+    selectionClient: () => async (path: string) => {
+      if (path === "branches/develop") return { commit: { sha: "a".repeat(40) } };
+      throw Error("not found");
+    },
+  });
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a")];
+  const effects = new LoopEffects(app.db);
+  const now = Date.now();
+  for (let i = 0; i < 29; i++) {
+    app.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      `prior-select-${i}`,
+      repo,
+      "routine-selection",
+      `prior-${i}`,
+      now - 1000,
+      JSON.stringify({ id: `p${i}`, session: `cse_p${i}`, started: now - 1000 }),
+    ]);
+  }
+  expect(effects.routineDelay(repo, "other-selection", now, true)).toBeUndefined();
+
+  let wakes = 0;
+  app.loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = app.loops.tick();
+  await routineInFlight;
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(app.loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  // Once POST /fire is in flight, caller cancellation must not abort it.
+  expect(seenSignal?.aborted).toBeFalse();
+
+  finishRoutine(Response.json({ claude_code_session_id: "cse_routine-1" }));
+  await firstTick;
+  expect(calls).toBe(1);
+  const saved = app.db
+    .query<{ state: string; result: string }, []>(
+      "SELECT state, result FROM loop_effects WHERE kind='routine-selection' AND id NOT LIKE 'prior-select-%'",
+    )
+    .all();
+  expect(saved).toHaveLength(1);
+  expect(saved[0].state).toBe("sent");
+  expect(JSON.parse(saved[0].result)).toMatchObject({ session: "cse_routine-1" });
+  expect(effects.routineDelay(repo, "other-selection", Date.now(), true)).toMatchObject({
+    limited: true,
+  });
+
+  // Next tick polls the saved session instead of firing a duplicate routine.
+  await app.loops.tick();
+  expect(calls).toBe(1);
+});
+
+test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance without poisoning loop_effects", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+
+  let stallFirst = true;
+  let startedReview!: () => void;
+  const reviewInFlight = new Promise<void>((resolve) => {
+    startedReview = resolve;
+  });
+  let seenSignal: AbortSignal | undefined;
+  let calls = 0;
+  const reviewRequest = (async (_url: string, init?: RequestInit) => {
+    calls++;
+    if (stallFirst) {
+      stallFirst = false;
+      seenSignal = init?.signal ?? undefined;
+      startedReview();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    }
+    return Response.json({
+      model: "gpt-6.3-astra",
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({
+                verdict: "complete",
+                path: "",
+                reason: "Objetivo cumplido sin cambios de codigo.",
+              }),
+            },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const doneTask: LoopTask = {
+    id: "t-done",
+    assessment: "a1",
+    goals: ["goal"],
+    insights: ["i1"],
+    title: "Audit summary",
+    outcome: "Everything verified cleanly.",
+    state: "COMPLETED",
+    updated: 10,
+  };
+  const board: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop", health: 2 }],
+    activeInsights: [{ id: "i1", title: "Audit", goals: ["goal"], updated: 10 }],
+    etags: new Map([["i1", "etag-1"]]),
+    solutions: [],
+    tasks: [doneTask],
+  };
+  let resolved = 0;
+  const google = {
+    read: async () => structuredClone(board),
+    check: async () => true,
+    start: async () => {
+      throw Error("unexpected");
+    },
+    readGoal: async () => ({ id: "goal", title: "Loop", health: 2 }),
+    generation: async () => undefined,
+    generate: async () => {
+      throw Error("unexpected");
+    },
+    assess: async () => {
+      throw Error("unexpected");
+    },
+    insight: async () => ({ state: "ACTIVE", etag: "etag-1" }),
+    resolve: async () => {
+      resolved++;
+    },
+    dismiss: async () => {},
+    readTask: async () => structuredClone(doneTask),
+    message: async () => "",
+    archiveTask: async () => {},
+    workspaceBranch: async () => "develop",
+  };
+  const loops = new Loops(
+    db,
+    [repo],
+    google,
+    () => false,
+    metrics,
+    4,
+    () => [],
+    {
+      repos: [repo],
+      env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+      cycle: {
+        google,
+        env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+        request: reviewRequest,
+        writer: undefined,
+      },
+    },
+  );
+  let wakes = 0;
+  loops.wake = () => {
+    wakes++;
+  };
+
+  const firstTick = loops.tick();
+  await reviewInFlight;
+  expect(seenSignal?.aborted).toBeFalse();
+
+  const t0 = Date.now();
+  expect(loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(1);
+  expect(seenSignal?.aborted).toBeTrue();
+  await firstTick;
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(db.query("SELECT * FROM loop_effects WHERE kind='review'").all()).toHaveLength(0);
+  expect(resolved).toBe(0);
+
+  // Subsequent tick completes the review cleanly.
+  await loops.tick();
+  expect(calls).toBe(2);
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_effects WHERE kind='review'").all(),
+  ).toEqual([{ state: "sent" }]);
+  expect(resolved).toBe(1);
+});
+
+test("settings revision drift during run() review pass aborts further review actions", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const now = new Date().toISOString();
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, now]);
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    8,
+    JSON.stringify({
+      repo,
+      num: 8,
+      title: "Task " + repo,
+      state: "OPEN",
+      base: "develop",
+      sha: head,
+      scope: { status: "ok" },
+      updated: now,
+    }),
+  ]);
+
+  const events: string[] = [];
+  let loops!: Loops;
+  const board: Board = {
+    workspace: "ws-" + repo,
+    goals: [{ id: "goal", title: "Loop", updated: "1" }],
+    solutions: [],
+    activeInsights: [{ id: "ins-1", title: "Insight", goals: ["goal"], updated: 1 }],
+    etags: new Map([["ins-1", "etag-1"]]),
+    tasks: [
+      {
+        id: "task-1",
+        assessment: "ass-1",
+        goals: ["goal"],
+        insights: ["ins-1"],
+        title: "Task " + repo,
+        state: "COMPLETED",
+        updated: 10,
+        pr: 8,
+      },
+    ],
+  };
+
+  const google = {
+    read: async () => board,
+    check: async () => true,
+    start: async (_r: string, _b: Board, s: Solution) => task(s.id),
+    readGoal: async () => ({ id: "goal", title: "Loop", updated: "1" }),
+    readTask: async () => {
+      events.push("readTask");
+      // Drift settings revision mid-review so current() becomes false.
+      loops.saveLimit(4, loops.settings().revision);
+      return board.tasks[0];
+    },
+    workspaceBranch: async () => "develop",
+    generation: async () => undefined,
+    generate: async () => "1",
+    assess: async () => {},
+    insight: async () => ({ state: "ACTIVE", etag: "etag-1" }),
+    resolve: async () => {},
+    dismiss: async () => {},
+    archiveTask: async () => {},
+    message: async () => {
+      events.push("message");
+      return "msg";
+    },
+  };
+
+  const client = () => async (path: string) => {
+    const pr = {
+      number: 8,
+      state: "open",
+      draft: false,
+      merged: false,
+      labels: [],
+      changed_files: 1,
+      additions: 1,
+      deletions: 1,
+      head: { sha: head, ref: "stitch/test", repo: { full_name: "franprince/" + repo } },
+      base: { sha: base, ref: "develop" },
+      mergeable: true,
+      mergeable_state: "clean",
+    };
+    const files = [
+      {
+        filename: "src/calc.ts",
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+        patch: "@@ -1 +1 @@\n-return x;\n+return x+1;",
+      },
+    ];
+    if (path === "pulls/8") return pr;
+    if (path === "branches/develop") return { commit: pr.base };
+    if (path === "pulls/8/files?per_page=100") return files;
+    if (path.startsWith("compare/"))
+      return { base_commit: pr.base, merge_base_commit: pr.base, files };
+    if (path.includes("check-runs?")) return { check_runs: [], total_count: 0 };
+    if (path.startsWith("actions/workflows?")) return { workflows: [], total_count: 0 };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [], total_count: 0 };
+    return [];
+  };
+
+  let reviewCalls = 0;
+  const reviewRequest = (async () => {
+    reviewCalls++;
+    return Response.json({
+      status: "completed",
+      model: "gpt-6.3-astra",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({
+                verdict: "repair",
+                path: "src/calc.ts",
+                reason: "Falta corregir.",
+              }),
+            },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const env = { OPENAI_API_KEY: "test" };
+  loops = new Loops(
+    db,
+    [repo],
+    google,
+    () => false,
+    metrics,
+    4,
+    () => [],
+    {
+      repos: [repo],
+      env,
+      request: reviewRequest,
+      cycle: { env, writer: undefined, client, google, request: reviewRequest },
+    },
+  );
+
+  const initialRevision = loops.settings().revision;
+  await loops.tick();
+  expect(reviewCalls).toBe(0);
+  expect(loops.settings().revision).toBe(initialRevision + 1);
+  expect(events).toEqual(["readTask"]);
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_effects WHERE kind='repair'").all(),
+  ).toEqual([]);
+});
+
+test("syncAt staleness during automate() aborts preflight before starting work", async () => {
+  const { loops, db, api, started } = automaticExample();
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    api.check = async () => {
+      // Advance clock past the 15m Stitch sync freshness window while keeping GitHub fresh.
+      now += 16 * 60_000;
+      db.run("UPDATE fetched SET stamp=?", [new Date(now).toISOString()]);
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("verification errors mark only the live snapshot in run() and automate()", async () => {
+  // 1. Manual order verification failure in Loops.run()
+  {
+    const { db } = new Queue();
+    const source = sample();
+    let failCheck = false;
+    const loops = new Loops(
+      db,
+      [repo],
+      {
+        read: async () => structuredClone(source),
+        check: async () => {
+          if (failCheck) throw new Error("network");
+          return true;
+        },
+        start: async (_r, _b, s) => task(s.id),
+      },
+      () => false,
+    );
+    await loops.tick();
+    expect(loops.change(requestPicks("key-a"))).toBe("queued");
+    failCheck = true;
+    await loops.tick();
+    expect(loops.view().projects[0].error).toBe("No se pudo verificar la solución.");
+  }
+
+  // 2. Selection preflight ("ask") verification failure in Loops.automate()
+  {
+    const { loops, api, source, started, requests } = automaticExample();
+    source.solutions[0].risk = "HIGH";
+    api.check = async () => {
+      throw new Error("preflight failed");
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(loops.view().projects[0].error).toBe("No se pudo verificar la solución.");
+  }
+
+  // 3. Selection execution verification failure in Loops.automate() and stale-snapshot guard
+  {
+    const { loops, api, started } = automaticExample();
+    api.check = async () => {
+      throw new Error("start verification failed");
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+    expect(loops.view().projects[0].error).toBe("No se pudo verificar la solución.");
+  }
+
+  // 4. Forgotten snapshot during verification error does not attach error to a removed repo
+  {
+    const { loops, api, started } = automaticExample();
+    api.check = async () => {
+      loops.forgetRepo(repo);
+      throw new Error("removed mid-check");
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+    expect(loops.view().projects[0].error).toBeUndefined();
+  }
+});
+
+test("GitHub sync error during automate() prevents starting work even while timestamp stays fresh", async () => {
+  // 1. Mid-preflight sync_status error with an unchanged fresh fetched timestamp blocks starting work.
+  {
+    const { loops, db, api, started } = automaticExample();
+    api.check = async () => {
+      db.run("INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)", [
+        repo,
+        "error",
+        new Date().toISOString(),
+        "HTTP 503",
+      ]);
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+  }
+
+  // 2. Explicit !errors.has(repo) guard in automate() blocks starting work even if fresh still contains repo.
+  {
+    const { loops, api, started } = automaticExample();
+    type GithubFreshness = {
+      stamps: Map<string, number>;
+      errors: Map<string, string>;
+      fresh: Set<string>;
+    };
+    const internal = loops as unknown as { githubFreshness(now: number): GithubFreshness };
+    const realFreshness = internal.githubFreshness.bind(loops);
+    let injectError = false;
+    internal.githubFreshness = (now: number) => {
+      const result = realFreshness(now);
+      if (injectError) result.errors.set(repo, "HTTP 503");
+      return result;
+    };
+    api.check = async () => {
+      injectError = true;
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+  }
+});
+
+test("StitchLoops.check verifies workspace before querying assessment, insights, and tasks concurrently", async () => {
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const goals = [{ name: ws + "/goals/g1", title: "Goal 1", updateTime: "2026-01-01T00:00:00Z" }];
+  const insights = [
+    {
+      name: ws + "/insights/i1",
+      title: "Insight 1",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-1",
+    },
+    {
+      name: ws + "/insights/i2",
+      title: "Insight 2",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-2",
+    },
+  ];
+  const assessment = {
+    name: ws + "/assessments/a1",
+    title: "Option 1",
+    insights: [ws + "/insights/i1", ws + "/insights/i2"],
+    spec: { summary: "Summary 1" },
+    solutionSetInfo: { recommendedRank: 1 },
+    comparisonData: { axes: [{ risk: { level: "LOW" } }, { scope: { level: "SMALL" } }] },
+    updateTime: "2026-01-01T00:00:00Z",
+  };
+
+  let gateActive = false;
+  let arrived = 0;
+  let maxInFlight = 0;
+  let inFlight = 0;
+  let releaseGate!: () => void;
+  let gatePromise = Promise.resolve();
+  const resetGate = (expected: number) => {
+    arrived = 0;
+    maxInFlight = 0;
+    inFlight = 0;
+    gateActive = true;
+    gatePromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error(`StitchLoops.check serialized: only ${arrived}/${expected} arrived`)),
+        300,
+      );
+      releaseGate = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  };
+  const waitAtGate = async (expected: number) => {
+    if (!gateActive) return;
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    arrived++;
+    if (arrived === expected) releaseGate();
+    await gatePromise;
+    inFlight--;
+  };
+
+  let recording = false;
+  let requestedPaths: string[] = [];
+  let verifyCompleted = false;
+  let workspaceOverride: Record<string, unknown> | undefined;
+
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "w",
+    () => false,
+    (async (url: string) => {
+      const u = new URL(url);
+      const path = u.pathname.slice("/v2alpha/".length);
+      if (recording) requestedPaths.push(path);
+      if (path === ws) {
+        if (recording) await new Promise((r) => setTimeout(r, 10));
+        if (workspaceOverride) return Response.json(workspaceOverride);
+        verifyCompleted = true;
+        return Response.json(workspace);
+      }
+      if (path === ws + "/goals") return Response.json({ goals });
+      if (path === ws + "/insights") return Response.json({ insights });
+      if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
+      if (path === ws + "/assessments/a1") {
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
+        return Response.json(assessment);
+      }
+      if (path === ws + "/insights/i1") {
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
+        return Response.json(insights[0]);
+      }
+      if (path === ws + "/insights/i2") {
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
+        return Response.json(insights[1]);
+      }
+      if (path === ws + "/tasks") {
+        if (recording) expect(verifyCompleted).toBeTrue();
+        await waitAtGate(4);
+        return Response.json({ tasks: [] });
+      }
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+
+  const board = await client.read(repo);
+  expect(board.solutions).toHaveLength(1);
+  const item = board.solutions[0];
+
+  // Workspace verification must finish first; then assessment, 2 insights, and tasks run concurrently.
+  recording = true;
+  requestedPaths = [];
+  verifyCompleted = false;
+  resetGate(4);
+  expect(await client.check(repo, board, item)).toBeTrue();
+  expect(requestedPaths[0]).toBe(ws);
+  expect(arrived).toBe(4);
+  expect(maxInFlight).toBe(4);
+
+  // Wrong repository must reject with WrongProject and issue zero resource queries.
+  gateActive = false;
+  requestedPaths = [];
+  verifyCompleted = false;
+  workspaceOverride = {
+    name: ws,
+    repositories: [{ url: "franprince/other-repo", config: { baseBranch: "develop" } }],
+  };
+  await expect(client.check(repo, board, item)).rejects.toThrow(WrongProject);
+  expect(requestedPaths).toEqual([ws]);
+
+  // Wrong base branch must also reject with WrongProject and issue zero resource queries.
+  requestedPaths = [];
+  verifyCompleted = false;
+  workspaceOverride = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "main" } }],
+  };
+  await expect(client.check(repo, board, item)).rejects.toThrow(WrongProject);
+  expect(requestedPaths).toEqual([ws]);
+
+  // Invalid workspace ID must delegate to workspaceBranch (no duplicate pre-check in check())
+  // and reject with WrongProject without issuing any network requests.
+  requestedPaths = [];
+  workspaceOverride = undefined;
+  const branchSpy = spyOn(client, "workspaceBranch");
+  try {
+    await expect(client.check(repo, { ...board, workspace: "../bad" }, item)).rejects.toThrow(
+      WrongProject,
+    );
+    expect(branchSpy).toHaveBeenCalledTimes(1);
+    expect(branchSpy).toHaveBeenCalledWith(repo, "../bad");
+    expect(requestedPaths).toEqual([]);
+  } finally {
+    branchSpy.mockRestore();
+  }
+});
+
+test("Loops.automate verifies multiple options and goals concurrently in a single wave across ask, dismiss, and start", async () => {
+  const createBarrier = (expected: number, label: string) => {
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error(`${label} serialized: only ${arrived}/${expected} arrived`)),
+        300,
+      );
+      release = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    return {
+      async arrive() {
+        arrived++;
+        if (arrived === expected) release();
+        await gate;
+      },
+      count: () => arrived,
+    };
+  };
+
+  const makeMultiOptionSetup = (
+    answer: { action: string; choice: number; reason: string },
+    waveSizes: number[],
+  ) => {
+    const db = new Database(":memory:");
+    const metrics = new Metrics(db);
+    db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+    const goals = [
+      { id: "g1", title: "Goal 1", updated: "2026-01-01T00:00:00Z" },
+      { id: "g2", title: "Goal 2", updated: "2026-01-01T00:00:00Z" },
+    ];
+    const options: Solution[] = [1, 2, 3].map((k) => ({
+      ...solution(`a${k}`, "i1"),
+      goals: ["g1", "g2"],
+      rank: k,
+    }));
+    const board: Board = {
+      workspace: "w",
+      goals,
+      solutions: [...options],
+      tasks: [],
+      etags: new Map([["i1", "etag-1"]]),
+    };
+
+    const waves = waveSizes.map((size, idx) => createBarrier(size, `wave-${idx + 1}`));
+    let waveIndex = 0;
+    let currentWaveCount = 0;
+    const arriveAtWave = async () => {
+      const wave = waves[waveIndex];
+      const size = waveSizes[waveIndex];
+      currentWaveCount++;
+      if (currentWaveCount === size) {
+        waveIndex++;
+        currentWaveCount = 0;
+      }
+      await wave.arrive();
+    };
+
+    const dismissed: string[] = [];
+    const started: string[] = [];
+    const google = {
+      read: async () => ({
+        ...board,
+        goals: [...board.goals],
+        solutions: [...board.solutions],
+        tasks: [...board.tasks],
+        etags: new Map(board.etags),
+      }),
+      check: async () => {
+        await arriveAtWave();
+        return true;
+      },
+      start: async (_repo: string, _board: Board, item: Solution) => {
+        started.push(item.id);
+        return task(item.id);
+      },
+      dismiss: async (_repo: string, _board: Board, insight: string) => {
+        dismissed.push(insight);
+      },
+      readGoal: async (_repo: string, _board: Board, key: string) => {
+        await arriveAtWave();
+        return goals.find((g) => g.id === key)!;
+      },
+      generation: async () => undefined,
+      generate: async () => "e",
+      assess: async () => {},
+      insight: async () => {
+        throw Error("unexpected");
+      },
+      resolve: async () => {},
+      readTask: async () => {
+        throw Error("unexpected");
+      },
+      message: async () => {
+        throw Error("unexpected");
+      },
+      archiveTask: async () => {
+        throw Error("unexpected");
+      },
+      workspaceBranch: async () => "develop",
+    };
+
+    const loops = new Loops(
+      db,
+      [repo],
+      google,
+      () => false,
+      metrics,
+      4,
+      () => [],
+      {
+        repos: [repo],
+        env: { OPENAI_API_KEY: "test" },
+        cycle: {
+          google,
+          env: {},
+          writer: (r) => r === repo,
+          client: () => async () => {
+            throw Error("No GitHub response");
+          },
+        },
+        request: (async () =>
+          Response.json({
+            model: "gpt-6.3-astra",
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                status: "completed",
+                role: "assistant",
+                content: [{ type: "output_text", text: JSON.stringify(answer) }],
+              },
+            ],
+          })) as unknown as typeof fetch,
+      },
+    );
+
+    return { loops, waves, dismissed, started };
+  };
+
+  // Direct ask-to-discard: pre-ask wave (3 options + 2 goals = 5) and dismiss wave (3 options + 2 goals = 5).
+  const discardRun = makeMultiOptionSetup(discardVote, [5, 5]);
+  await discardRun.loops.tick();
+  expect(discardRun.waves.map((w) => w.count())).toEqual([5, 5]);
+  expect(discardRun.dismissed).toEqual(["i1"]);
+
+  // Direct ask-to-start: pre-ask wave (3 options + 2 goals = 5) and start wave (1 chosen option + 2 goals = 3).
+  const startRun = makeMultiOptionSetup(
+    { action: "start", choice: 1, reason: "Alcance acotado." },
+    [5, 3],
+  );
+  await startRun.loops.tick();
+  expect(startRun.waves.map((w) => w.count())).toEqual([5, 3]);
+  expect(startRun.started).toEqual(["a1"]);
+});
+
 test("manual orders stay pending when validation hits a 429 or another job starts a cooldown", async () => {
   for (const source of ["validation", "another job"]) {
     const { loops, db, api, started } = example();
@@ -4073,4 +5434,1019 @@ test("automatic validation records Stitch rate limits before the next poll", asy
   expect(checks).toBe(1);
   expect(stitchBackoffUntil(db)).toBeGreaterThan(Date.now());
   expect(started).toEqual([]);
+});
+
+test("parallel automatic verification preserves 429 backoff and pauses when another concurrent query fails first", async () => {
+  const cases = ["within-options", "options-then-goals", "goals-then-options"] as const;
+  for (const mode of cases) {
+    const db = new Database(":memory:");
+    const metrics = new Metrics(db);
+    const repos = ["alpha", "beta"];
+    const now = new Date().toISOString();
+    for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, now]);
+
+    const goals = [
+      { id: "g1", title: "Goal 1", updated: "2026-01-01T00:00:00Z" },
+      { id: "g2", title: "Goal 2", updated: "2026-01-01T00:00:00Z" },
+    ];
+    const makeBoard = (r: string): Board => ({
+      workspace: "ws-" + r,
+      goals: [...goals],
+      solutions: [
+        { ...solution(`${r}-a1`, `${r}-i1`), goals: ["g1", "g2"], rank: 1 },
+        { ...solution(`${r}-a2`, `${r}-i1`), goals: ["g1", "g2"], rank: 2 },
+      ],
+      tasks: [],
+      etags: new Map([[`${r}-i1`, "etag-1"]]),
+    });
+
+    let reads = 0;
+    let alphaChecks = 0;
+    let betaChecks = 0;
+    let alphaGoalReads = 0;
+    let failed500 = 0;
+    let failed429 = 0;
+    let askCalls = 0;
+    const started: string[] = [];
+
+    const google = {
+      read: async (r: string) => {
+        reads++;
+        return makeBoard(r);
+      },
+      check: async (r: string, _board: Board, item: Solution) => {
+        if (r === "beta") {
+          betaChecks++;
+          return true;
+        }
+        alphaChecks++;
+        if (mode === "within-options") {
+          if (item.id === "alpha-a1") {
+            failed500++;
+            throw Error("Stitch 500");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          failed429++;
+          throw new Refused("Stitch 429", 429, 60_000);
+        }
+        if (mode === "options-then-goals") {
+          failed500++;
+          throw Error("Stitch 500");
+        }
+        // mode === "goals-then-options"
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        failed429++;
+        throw new Refused("Stitch 429", 429, 60_000);
+      },
+      start: async (r: string, _board: Board, item: Solution) => {
+        started.push(`${r}:${item.id}`);
+        return task(item.id);
+      },
+      readGoal: async (r: string, _board: Board, key: string) => {
+        if (r === "alpha") {
+          alphaGoalReads++;
+          if (mode === "options-then-goals") {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            failed429++;
+            throw new Refused("Stitch 429", 429, 60_000);
+          }
+          if (mode === "goals-then-options") {
+            failed500++;
+            throw Error("Stitch 500");
+          }
+        }
+        return goals.find((g) => g.id === key)!;
+      },
+      generation: async () => undefined,
+      generate: async () => "e",
+      assess: async () => {},
+      insight: async () => {
+        throw Error("unexpected");
+      },
+      resolve: async () => {},
+      dismiss: async () => {},
+      readTask: async () => {
+        throw Error("unexpected");
+      },
+      message: async () => {
+        throw Error("unexpected");
+      },
+      archiveTask: async () => {
+        throw Error("unexpected");
+      },
+      workspaceBranch: async () => "develop",
+    };
+
+    const loops = new Loops(
+      db,
+      repos,
+      google,
+      () => false,
+      metrics,
+      4,
+      () => [],
+      {
+        repos,
+        env: { OPENAI_API_KEY: "test" },
+        cycle: {
+          google,
+          env: {},
+          writer: (r) => repos.includes(r),
+          client: () => async () => {
+            throw Error("No GitHub response");
+          },
+        },
+        request: (async () => {
+          askCalls++;
+          return Response.json({
+            model: "gpt-6.3-astra",
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                status: "completed",
+                role: "assistant",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({ action: "start", choice: 1, reason: "Ok." }),
+                  },
+                ],
+              },
+            ],
+          });
+        }) as unknown as typeof fetch,
+      },
+    );
+
+    const before = Date.now();
+    await loops.tick();
+    const readsAfterFirstTick = reads;
+    const checksAfterFirstTick = alphaChecks;
+    const goalReadsAfterFirstTick = alphaGoalReads;
+
+    // Both failing queries must have executed, and the 429 backoff must be recorded
+    // even though a 500 failed earlier, halting beta in the same tick and pausing the next poll.
+    expect(readsAfterFirstTick).toBe(repos.length);
+    expect(checksAfterFirstTick).toBeGreaterThan(0);
+    expect(goalReadsAfterFirstTick).toBeGreaterThan(0);
+    expect(failed500).toBeGreaterThan(0);
+    expect(failed429).toBeGreaterThan(0);
+    expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
+    expect(betaChecks).toBe(0);
+    expect(askCalls).toBe(0);
+    expect(started).toEqual([]);
+
+    await loops.tick();
+    expect(reads).toBe(readsAfterFirstTick);
+    expect(alphaChecks).toBe(checksAfterFirstTick);
+    expect(alphaGoalReads).toBe(goalReadsAfterFirstTick);
+    expect(betaChecks).toBe(0);
+  }
+});
+
+test("StitchLoops.check preserves 429 rate limit when another concurrent query fails first with 500", async () => {
+  const db = new Database(":memory:");
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const goals = [{ name: ws + "/goals/g1", title: "Goal 1", updateTime: "2026-01-01T00:00:00Z" }];
+  const insights = [
+    {
+      name: ws + "/insights/i1",
+      title: "Insight 1",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-1",
+    },
+  ];
+  const assessment = {
+    name: ws + "/assessments/a1",
+    title: "Option 1",
+    insights: [ws + "/insights/i1"],
+    spec: { summary: "Summary 1" },
+    solutionSetInfo: { recommendedRank: 1 },
+    comparisonData: { axes: [{ risk: { level: "LOW" } }, { scope: { level: "SMALL" } }] },
+    updateTime: "2026-01-01T00:00:00Z",
+  };
+
+  let failCheck = false;
+  let failed500 = 0;
+  let failed429 = 0;
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "w",
+    () => false,
+    (async (url: string) => {
+      const path = new URL(url).pathname.slice("/v2alpha/".length);
+      if (path === ws) return Response.json(workspace);
+      if (path === ws + "/goals") return Response.json({ goals });
+      if (path === ws + "/insights") return Response.json({ insights });
+      if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
+      if (path === ws + "/assessments/a1") {
+        if (failCheck) {
+          failed500++;
+          return new Response("boom", { status: 500 });
+        }
+        return Response.json(assessment);
+      }
+      if (path === ws + "/insights/i1") return Response.json(insights[0]);
+      if (path === ws + "/tasks") {
+        if (failCheck) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          failed429++;
+          return new Response("limited", { status: 429, headers: { "retry-after": "60" } });
+        }
+        return Response.json({ tasks: [] });
+      }
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+  client.bindBackoff(db);
+
+  const board = await client.read(repo);
+  const item = board.solutions[0];
+
+  failCheck = true;
+  const before = Date.now();
+  let caught: unknown;
+  try {
+    await client.check(repo, board, item);
+  } catch (err) {
+    caught = err;
+  }
+  expect(failed500).toBe(1);
+  expect(failed429).toBe(1);
+  expect(caught).toBeInstanceOf(Refused);
+  expect((caught as Refused).status).toBe(429);
+  expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 60_000);
+});
+
+test("Loops.dismiss runs api.dismiss concurrently with bounded concurrency and stops queued insights on error", async () => {
+  const runMultiDismiss = async (failWith?: { insight: string; error: Error }) => {
+    const s = automaticExample(discardVote);
+    const insightIds = ["i1", "i2", "i3", "i4", "i5"];
+    s.source.solutions = [
+      {
+        ...solution("a", "i1"),
+        insights: insightIds,
+        problem: "Multi-insight discard",
+        goals: ["goal"],
+      },
+    ];
+    s.source.etags = new Map(insightIds.map((id) => [id, `etag-${id}`]));
+    s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const attempted: string[] = [];
+    const delay = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+    s.api.dismiss = async (_repo, _board, insight) => {
+      attempted.push(insight);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await delay(failWith && insight === failWith.insight ? 5 : 25);
+      try {
+        if (failWith && insight === failWith.insight) throw failWith.error;
+      } finally {
+        inFlight--;
+      }
+    };
+    await s.loops.tick();
+    return { s, attempted, maxInFlight };
+  };
+
+  // All 5 insights dismiss concurrently with concurrency capped at 4 and remove board.solutions.
+  const ok = await runMultiDismiss();
+  expect(ok.maxInFlight).toBe(4);
+  expect(ok.attempted).toHaveLength(5);
+  const okProject = ok.s.loops.view().projects[0];
+  expect(okProject.solutions).toEqual([]);
+  expect(okProject.dismissalErrors).toEqual([]);
+  expect(okProject.dismissals.filter((d) => d.state === "SENT")).toHaveLength(5);
+
+  // HTTP 429 on i2 (with healthy siblings in wave 1) stops queued i5 from being claimed or dismissed
+  // and records RETRY with retry_at in loop_dismissals while finishing healthy siblings as SENT.
+  const limited = await runMultiDismiss({
+    insight: "i2",
+    error: new Refused("Stitch 429", 429, 30_000, Date.now()),
+  });
+  expect(limited.attempted).toHaveLength(4);
+  expect(limited.attempted).not.toContain("i5");
+  const limitedRows = limited.s.db
+    .query<{ insight: string; state: string; retry_at: number }, []>(
+      "SELECT insight, state, retry_at FROM loop_dismissals ORDER BY insight",
+    )
+    .all();
+  expect(limitedRows.map((r) => r.insight)).toEqual(["i1", "i2", "i3", "i4"]);
+  expect(limitedRows.find((r) => r.insight === "i2")?.state).toBe("RETRY");
+  expect(limitedRows.find((r) => r.insight === "i2")?.retry_at).toBeGreaterThan(Date.now());
+  expect(limitedRows.filter((r) => r.state === "SENT").map((r) => r.insight)).toEqual([
+    "i1",
+    "i3",
+    "i4",
+  ]);
+
+  // Refusal across wave 1 preserves board.solutions, stops queued i5, and surfaces dismissalErrors in view().
+  const sRefused = automaticExample(discardVote);
+  const insightIds = ["i1", "i2", "i3", "i4", "i5"];
+  sRefused.source.solutions = [
+    {
+      ...solution("a", "i1"),
+      insights: insightIds,
+      problem: "Multi-insight discard refused",
+      goals: ["goal"],
+    },
+  ];
+  sRefused.source.etags = new Map(insightIds.map((id) => [id, `etag-${id}`]));
+  sRefused.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+  const refusedAttempted: string[] = [];
+  sRefused.api.dismiss = async (_repo, _board, insight) => {
+    refusedAttempted.push(insight);
+    await new Promise((r) => setTimeout(r, insight === "i1" ? 5 : 25));
+    throw new Refused("Stitch 403", 403);
+  };
+  await sRefused.loops.tick();
+  expect(refusedAttempted).toHaveLength(4);
+  expect(refusedAttempted).not.toContain("i5");
+  const refusedProject = sRefused.loops.view().projects[0];
+  expect(refusedProject.solutions).toHaveLength(1);
+  expect(refusedProject.dismissalErrors.find((e) => e.insight === "i1")).toMatchObject({
+    insight: "i1",
+    state: "REFUSED",
+  });
+});
+
+test("StitchLoops.check selects the 429 error with the longest retry deadline across concurrent queries", async () => {
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const goals = [{ name: ws + "/goals/g1", title: "Goal 1", updateTime: "2026-01-01T00:00:00Z" }];
+  const insights = [
+    {
+      name: ws + "/insights/i1",
+      title: "Insight 1",
+      state: "ACTIVE",
+      goals: [ws + "/goals/g1"],
+      updateTime: "2026-01-01T00:00:00Z",
+      etag: "etag-1",
+    },
+  ];
+  const assessment = {
+    name: ws + "/assessments/a1",
+    title: "Option 1",
+    insights: [ws + "/insights/i1"],
+    spec: { summary: "Summary 1" },
+    solutionSetInfo: { recommendedRank: 1 },
+    comparisonData: { axes: [{ risk: { level: "LOW" } }, { scope: { level: "SMALL" } }] },
+    updateTime: "2026-01-01T00:00:00Z",
+  };
+
+  for (const [firstSec, secondSec] of [
+    [30, 120],
+    [120, 30],
+  ] as const) {
+    const db = new Database(":memory:");
+    let failCheck = false;
+    let failed429 = 0;
+    const client = new StitchLoops(
+      "AQ.test",
+      () => "w",
+      () => false,
+      (async (url: string) => {
+        const path = new URL(url).pathname.slice("/v2alpha/".length);
+        if (path === ws) return Response.json(workspace);
+        if (path === ws + "/goals") return Response.json({ goals });
+        if (path === ws + "/insights") return Response.json({ insights });
+        if (path === ws + "/assessments") return Response.json({ assessments: [assessment] });
+        if (path === ws + "/assessments/a1") {
+          if (failCheck) {
+            failed429++;
+            return new Response("limited", {
+              status: 429,
+              headers: { "retry-after": String(firstSec) },
+            });
+          }
+          return Response.json(assessment);
+        }
+        if (path === ws + "/insights/i1") return Response.json(insights[0]);
+        if (path === ws + "/tasks") {
+          if (failCheck) {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            failed429++;
+            return new Response("limited", {
+              status: 429,
+              headers: { "retry-after": String(secondSec) },
+            });
+          }
+          return Response.json({ tasks: [] });
+        }
+        throw Error("Unexpected request: " + path);
+      }) as unknown as typeof fetch,
+    );
+    client.bindBackoff(db);
+
+    const board = await client.read(repo);
+    const item = board.solutions[0];
+
+    failCheck = true;
+    const before = Date.now();
+    let caught: unknown;
+    try {
+      await client.check(repo, board, item);
+    } catch (err) {
+      caught = err;
+    }
+    expect(failed429).toBe(2);
+    expect(caught).toBeInstanceOf(Refused);
+    expect((caught as Refused).status).toBe(429);
+    expect((caught as Refused).retryAfterMs).toBe(120_000);
+    expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 120_000);
+  }
+});
+
+test("Loops.verifyEach and Loops.verifyParallel select the 429 error with the longest retry deadline", async () => {
+  type VerificationHelpers = {
+    verifyEach<T>(
+      items: readonly T[],
+      current: () => boolean,
+      check: (item: T) => Promise<boolean>,
+    ): Promise<boolean>;
+    verifyParallel(checks: readonly Promise<boolean>[]): Promise<boolean>;
+  };
+
+  for (const [firstMs, secondMs] of [
+    [30_000, 120_000],
+    [120_000, 30_000],
+  ] as const) {
+    const now = Date.now();
+    const firstErr = new Refused("Stitch 429 first", 429, firstMs, now);
+    const secondErr = new Refused("Stitch 429 second", 429, secondMs, now + 15);
+    const expected = firstMs > secondMs ? firstErr : secondErr;
+
+    // Loops.verifyEach
+    const eachExample = automaticExample();
+    const eachVerifier = eachExample.loops as unknown as VerificationHelpers;
+    let caughtEach: unknown;
+    try {
+      await eachVerifier.verifyEach(
+        ["first", "second"],
+        () => true,
+        async (item) => {
+          if (item === "first") throw firstErr;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          throw secondErr;
+        },
+      );
+    } catch (err) {
+      caughtEach = err;
+    }
+    expect(caughtEach).toBe(expected);
+    expect(stitchBackoffUntil(eachExample.db, now)).toBeGreaterThanOrEqual(now + 120_000);
+
+    // Loops.verifyParallel
+    const parallelExample = automaticExample();
+    const parallelVerifier = parallelExample.loops as unknown as VerificationHelpers;
+    let caughtParallel: unknown;
+    try {
+      await parallelVerifier.verifyParallel([
+        Promise.reject(firstErr),
+        new Promise<boolean>((_resolve, reject) => {
+          setTimeout(() => reject(secondErr), 15);
+        }),
+      ]);
+    } catch (err) {
+      caughtParallel = err;
+    }
+    expect(caughtParallel).toBe(expected);
+    expect(stitchBackoffUntil(parallelExample.db, now)).toBeGreaterThanOrEqual(now + 120_000);
+  }
+});
+
+test("EXPLAIN QUERY PLAN uses time-window indexes for retryCooldownStmt and claudeLimit cap", () => {
+  const { db } = new Queue();
+  new LoopDecisions(db, { repos: [repo] });
+
+  const retryPlan = db
+    .query<{ detail: string }, [number]>(`
+      EXPLAIN QUERY PLAN
+      SELECT COUNT(*) AS count, MIN(created) AS earliest
+      FROM loop_decisions
+      WHERE (key LIKE 'strong:%' OR result LIKE '%http_429%') AND result IS NOT NULL AND created > ?`)
+    .all(Date.now() - 5 * 60_000)
+    .map((r) => r.detail)
+    .join(" | ");
+  expect(retryPlan).toContain("SEARCH loop_decisions USING INDEX idx_loop_decisions_created");
+  expect(retryPlan).not.toContain("SCAN loop_decisions");
+
+  const claudeLimitPlan = db
+    .query<{ detail: string }, [string, number]>(`
+      EXPLAIN QUERY PLAN
+      SELECT count(*) n
+      FROM loop_effects
+      WHERE repo=? AND created>?
+        AND kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','routine-dependency')
+        AND state IN ('sent','unknown') AND json_extract(result,'$.provider') IS NOT 'codex'`)
+    .all(repo, Date.now() - 5 * 3600_000)
+    .map((r) => r.detail)
+    .join(" | ");
+  expect(claudeLimitPlan).toContain(
+    "SEARCH loop_effects USING INDEX idx_loop_effects_repo_kind_created",
+  );
+  expect(claudeLimitPlan).not.toContain("SCAN loop_effects");
+});
+
+test("retryCooldownKey and routineDelay preserve results on populated and re-initialized databases", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-loop-indexes-"));
+  const dbPath = join(dir, "loop.sqlite");
+  const now = 1_750_000_000_000;
+  const hour = 3600_000;
+  const policy = {
+    claudeLimit: 2,
+    ci: "auto" as const,
+    selection: "claude" as const,
+    opinion: "claude" as const,
+    reviewer: "claude" as const,
+  };
+  const automation: LoopAutomation = { repos: [repo] };
+
+  try {
+    // Simulate an existing pre-index database before the new indexes exist.
+    const legacyDb = new Database(dbPath);
+    legacyDb.run(`
+      CREATE TABLE loop_decisions (
+        key TEXT PRIMARY KEY, repo TEXT NOT NULL, created INTEGER NOT NULL, evidence TEXT NOT NULL, result TEXT
+      );
+      CREATE TABLE loop_effects (
+        id TEXT PRIMARY KEY, repo TEXT NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL,
+        created INTEGER NOT NULL, attempts INTEGER NOT NULL, state TEXT NOT NULL, result TEXT
+      );
+      CREATE INDEX loop_effects_subject ON loop_effects(repo,kind,subject,created);
+      CREATE INDEX loop_effects_kind_created ON loop_effects(kind,created);
+    `);
+
+    const decisionRows: [string, string, number, string, string | null][] = [
+      ["strong:old", repo, now - 6 * 60_000, "e", '{"action":"WAIT"}'],
+      ["strong:null-result", repo, now - 60_000, "e", null],
+      ["normal:ok", repo, now - 60_000, "e", '{"action":"WAIT"}'],
+      ["strong:recent-1", repo, now - 4 * 60_000, "e", '{"action":"WAIT"}'],
+      ["normal:recent-429", repo, now - 2 * 60_000, "e", '{"error":"http_429"}'],
+    ];
+    for (const row of decisionRows) {
+      legacyDb.run("INSERT INTO loop_decisions VALUES(?,?,?,?,?)", row);
+    }
+
+    const effectRows: [string, string, string, string, number, number, string, string | null][] = [
+      // Outside the 5-hour window: must not count toward claudeLimit.
+      ["old-1", repo, "routine-review", `${repo}/1`, now - 5 * hour - 1, 1, "sent", '{"id":"o1"}'],
+      // Different repo inside the 5-hour window: must not count toward repo's claudeLimit.
+      ["other-repo", "other-app", "routine-review", "other-app/1", now - 1000, 1, "sent", "{}"],
+      // Codex provider inside the 5-hour window: must not count toward claudeLimit.
+      [
+        "codex-1",
+        repo,
+        "routine-review",
+        `${repo}/2`,
+        now - 1000,
+        1,
+        "sent",
+        '{"provider":"codex"}',
+      ],
+      // Retry/refused states: must not count toward claudeLimit.
+      ["retry-1", repo, "routine-selection", "s1", now - 1000, 1, "retry", "{}"],
+      ["refused-1", repo, "routine-opinion", "o1", now - 1000, 1, "refused", "{}"],
+      // Two valid Claude claims within the 5-hour window (one sent, one unknown).
+      ["claim-1", repo, "routine-review", `${repo}/3`, now - 4 * hour, 1, "sent", '{"id":"c1"}'],
+      ["claim-2", repo, "routine-selection", "s2", now - 1000, 1, "unknown", null],
+    ];
+    for (const row of effectRows) {
+      legacyDb.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", row);
+    }
+    legacyDb.close();
+
+    // First initialization on the existing database builds both indexes and returns exact outputs.
+    const db1 = new Database(dbPath);
+    const decisions1 = new LoopDecisions(db1, automation);
+    const effects1 = new LoopEffects(db1);
+    const indexes = new Set(
+      db1
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='index'")
+        .all()
+        .map((r) => r.name),
+    );
+    expect(indexes.has("idx_loop_decisions_created")).toBeTrue();
+    expect(indexes.has("idx_loop_effects_repo_kind_created")).toBeTrue();
+    expect(indexes.has("loop_effects_subject")).toBeTrue();
+    expect(indexes.has("loop_effects_kind_created")).toBeTrue();
+
+    const expectedCooldown = `2:${now - 4 * 60_000}`;
+    expect(decisions1.retryCooldownKey(now)).toBe(expectedCooldown);
+    expect(decisions1.retryCooldownKey(now + 10 * 60_000)).toBe("0");
+
+    const capped1 = effects1.routineDelay(repo, "next-subject", now, true, undefined, policy);
+    expect(capped1).toEqual({
+      limited: false,
+      note: "Se alcanzó el límite local de rutinas de Claude de este proyecto en 5 h.",
+    });
+    const uncapped1 = effects1.routineDelay(repo, "next-subject", now, true, undefined, {
+      ...policy,
+      claudeLimit: 3,
+    });
+    expect(uncapped1).toBeUndefined();
+    db1.close();
+
+    // Re-initializing an already-indexed database stays idempotent and returns identical outputs.
+    const db2 = new Database(dbPath);
+    const decisions2 = new LoopDecisions(db2, automation);
+    const effects2 = new LoopEffects(db2);
+    expect(decisions2.retryCooldownKey(now)).toBe(expectedCooldown);
+    expect(decisions2.retryCooldownKey(now + 10 * 60_000)).toBe("0");
+    expect(effects2.routineDelay(repo, "next-subject", now, true, undefined, policy)).toEqual(
+      capped1,
+    );
+    expect(
+      effects2.routineDelay(repo, "next-subject", now, true, undefined, {
+        ...policy,
+        claudeLimit: 3,
+      }),
+    ).toBeUndefined();
+    db2.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("retry_dismissal resets REFUSED and UNKNOWN dismissals to RETRY, clears dismissalErrors, aborts consultations, wakes worker, and re-dismisses to SENT", async () => {
+  for (const tc of [
+    { name: "REFUSED", error: new Refused("Stitch 400", 400), initialState: "REFUSED" },
+    { name: "UNKNOWN", error: new Error("network reset"), initialState: "UNKNOWN" },
+  ] as const) {
+    const s = automaticExample(discardVote);
+    s.source.solutions = [{ ...solution("a"), problem: "Redundant " + tc.name, goals: ["goal"] }];
+    s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+    s.api.dismiss = async () => {
+      throw tc.error;
+    };
+    await s.loops.tick();
+    const before = s.loops.view();
+    expect(before.projects[0].dismissalErrors).toHaveLength(1);
+    expect(before.projects[0].dismissalErrors[0].state).toBe(tc.initialState);
+
+    let wakes = 0;
+    s.loops.wake = () => {
+      wakes++;
+    };
+    const abortController = new AbortController();
+    (s.loops as unknown as { automationAbort?: AbortController }).automationAbort = abortController;
+
+    const form = new URLSearchParams({
+      action: "retry_dismissal",
+      revision: String(before.revision),
+      repo,
+      insight: "a",
+      confirm: `retry_dismissal:${repo}:a`,
+    });
+    const res = s.loops.mutate(form);
+    expect(res.result).toBe("retried");
+    expect(wakes).toBe(1);
+    expect(abortController.signal.aborted).toBeTrue();
+    expect(res.board?.projects[0].dismissalErrors).toEqual([]);
+    const row = s.db
+      .query<{ state: string; retry_at: number }, [string]>(
+        "SELECT state, retry_at FROM loop_dismissals WHERE insight=?",
+      )
+      .get("a");
+    expect(row).toEqual({ state: "RETRY", retry_at: 0 });
+
+    // Next worker pass re-evaluates and completes dismissal when Stitch accepts it.
+    let dismissedCount = 0;
+    s.api.dismiss = async () => {
+      dismissedCount++;
+    };
+    await s.loops.tick();
+    expect(dismissedCount).toBe(1);
+    const after = s.loops.view().projects[0];
+    expect(after.dismissalErrors).toEqual([]);
+    expect(after.solutions).toEqual([]);
+    expect(after.dismissals).toHaveLength(1);
+    expect(after.dismissals[0].state).toBe("SENT");
+  }
+});
+
+test("clear_dismissal marks REFUSED and UNKNOWN dismissals ACKNOWLEDGED, removes alert, preserves history, and keeps LoopDecisions.plan from auto-retrying", async () => {
+  const s = automaticExample(discardVote);
+  s.source.solutions = [{ ...solution("a"), problem: "Permanently refused", goals: ["goal"] }];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+  s.api.dismiss = async () => {
+    throw new Refused("Stitch 400", 400);
+  };
+  await s.loops.tick();
+  const before = s.loops.view();
+  expect(before.projects[0].dismissalErrors).toHaveLength(1);
+  expect(before.projects[0].dismissalErrors[0].state).toBe("REFUSED");
+
+  let wakes = 0;
+  s.loops.wake = () => {
+    wakes++;
+  };
+  const form = new URLSearchParams({
+    action: "clear_dismissal",
+    revision: String(before.revision),
+    repo,
+    insight: "a",
+    confirm: `clear_dismissal:${repo}:a`,
+  });
+  const res = s.loops.mutate(form);
+  expect(res.result).toBe("cleared");
+  expect(wakes).toBe(0);
+  expect(res.board?.projects[0].dismissalErrors).toEqual([]);
+  expect(res.board?.projects[0].dismissals).toHaveLength(1);
+  expect(res.board?.projects[0].dismissals[0]).toMatchObject({
+    insight: "a",
+    state: "ACKNOWLEDGED",
+  });
+
+  // Subsequent ticks do not auto-retry the acknowledged refusal and keep alerts empty.
+  let dismissCalls = 0;
+  s.api.dismiss = async () => {
+    dismissCalls++;
+  };
+  await s.loops.tick();
+  expect(dismissCalls).toBe(0);
+  const after = s.loops.view().projects[0];
+  expect(after.dismissalErrors).toEqual([]);
+  expect(after.dismissals[0].state).toBe("ACKNOWLEDGED");
+  expect(after.solutions[0].automatic).toContain("Aviso de descarte ocultado.");
+});
+
+test("retry_dismissal and clear_dismissal enforce optimistic revision, confirm token, read-only guard, and state checks", async () => {
+  const s = automaticExample(discardVote);
+  s.source.solutions = [{ ...solution("a"), problem: "Refused insight", goals: ["goal"] }];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+  s.api.dismiss = async () => {
+    throw new Refused("Stitch 400", 400);
+  };
+  await s.loops.tick();
+  const rev = String(s.loops.view().revision);
+
+  // Invalid confirm token -> invalid
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "retry_dismissal",
+        revision: rev,
+        repo,
+        insight: "a",
+        confirm: "wrong",
+      }),
+    ).result,
+  ).toBe("invalid");
+
+  // Missing insight -> invalid
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: rev,
+        repo,
+        insight: "",
+        confirm: `clear_dismissal:${repo}:`,
+      }),
+    ).result,
+  ).toBe("invalid");
+
+  // Stale revision -> stale
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "retry_dismissal",
+        revision: String(Number(rev) + 1),
+        repo,
+        insight: "a",
+        confirm: `retry_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+
+  // Read-only project -> stale
+  s.source.readOnly = true;
+  await s.loops.tick();
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: String(s.loops.view().revision),
+        repo,
+        insight: "a",
+        confirm: `clear_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+
+  // Restore writable and clear once; second clear returns stale because row is already ACKNOWLEDGED.
+  s.source.readOnly = false;
+  await s.loops.tick();
+  const latestRev = String(s.loops.view().revision);
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: latestRev,
+        repo,
+        insight: "a",
+        confirm: `clear_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("cleared");
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: latestRev,
+        repo,
+        insight: "a",
+        confirm: `clear_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+});
+
+test("retry_dismissal progresses a retried insight in a multi-insight proposal despite sibling receipts", async () => {
+  const s = automaticExample(discardVote);
+  const multi = {
+    ...solution("a"),
+    insights: ["a", "b"],
+    problem: "Multi-insight duplicate",
+    goals: ["goal"],
+  };
+  s.source.solutions = [multi];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+  const initialDismissed: string[] = [];
+  s.api.dismiss = async (_r, _b, insight) => {
+    initialDismissed.push(insight);
+    throw new Refused("Stitch 403", 403);
+  };
+  await s.loops.tick();
+  expect(initialDismissed.toSorted()).toEqual(["a", "b"]);
+  const before = s.loops.view();
+  expect(before.projects[0].dismissalErrors.map((e) => e.insight).toSorted()).toEqual(["a", "b"]);
+
+  // Retry only insight "a" while sibling "b" remains REFUSED.
+  const retryA = s.loops.mutate(
+    new URLSearchParams({
+      action: "retry_dismissal",
+      revision: String(before.revision),
+      repo,
+      insight: "a",
+      confirm: `retry_dismissal:${repo}:a`,
+    }),
+  );
+  expect(retryA.result).toBe("retried");
+
+  let checked = 0;
+  const origCheck = s.api.check;
+  s.api.check = async (...args) => {
+    checked++;
+    return origCheck(...args);
+  };
+  const retriedInsights: string[] = [];
+  s.api.dismiss = async (_r, _b, insight) => {
+    retriedInsights.push(insight);
+  };
+  await s.loops.tick();
+  expect(checked).toBeGreaterThan(0);
+  expect(retriedInsights).toEqual(["a"]);
+  const statesAfterA = s.db
+    .query<{ insight: string; state: string }, []>(
+      "SELECT insight, state FROM loop_dismissals ORDER BY insight",
+    )
+    .all();
+  expect(statesAfterA).toEqual([
+    { insight: "a", state: "SENT" },
+    { insight: "b", state: "REFUSED" },
+  ]);
+
+  // If Stitch still returns the multi-insight proposal because "b" failed, retrying "b"
+  // must also execute even though sibling "a" is already SENT.
+  s.source.solutions = [multi];
+  await s.loops.tick();
+  const mid = s.loops.view();
+  expect(mid.projects[0].dismissalErrors.map((e) => e.insight)).toEqual(["b"]);
+  const retryB = s.loops.mutate(
+    new URLSearchParams({
+      action: "retry_dismissal",
+      revision: String(mid.revision),
+      repo,
+      insight: "b",
+      confirm: `retry_dismissal:${repo}:b`,
+    }),
+  );
+  expect(retryB.result).toBe("retried");
+
+  retriedInsights.length = 0;
+  await s.loops.tick();
+  expect(retriedInsights).toEqual(["b"]);
+  const statesAfterB = s.db
+    .query<{ insight: string; state: string }, []>(
+      "SELECT insight, state FROM loop_dismissals ORDER BY insight",
+    )
+    .all();
+  expect(statesAfterB).toEqual([
+    { insight: "a", state: "SENT" },
+    { insight: "b", state: "SENT" },
+  ]);
+});
+
+test("in-flight dismissals are hidden from recovery controls and reject retry_dismissal/clear_dismissal until settled", async () => {
+  const s = automaticExample(discardVote);
+  s.source.solutions = [{ ...solution("a"), problem: "Slow dismissal", goals: ["goal"] }];
+  s.source.tasks = [{ ...task("other", "COMPLETED"), title: "Proposal a" }];
+
+  let started!: () => void;
+  const dismissalStarted = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let rejectDismiss!: (err: Error) => void;
+  s.api.dismiss = () => {
+    started();
+    return new Promise<void>((_resolve, reject) => {
+      rejectDismiss = reject;
+    });
+  };
+
+  const tickPromise = s.loops.tick();
+  await dismissalStarted;
+
+  // While api.dismiss() is still running, the UNKNOWN claim must not surface as a failed alert
+  // or accept clear_dismissal / retry_dismissal mutations.
+  const inflight = s.loops.view();
+  expect(inflight.projects[0].dismissalErrors).toEqual([]);
+  expect(inflight.projects[0].dismissals).toEqual([]);
+  expect(inflight.projects[0].solutions[0].automatic).toContain("Descarte en curso.");
+
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "clear_dismissal",
+        revision: String(inflight.revision),
+        repo,
+        insight: "a",
+        confirm: `clear_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+  expect(
+    s.loops.mutate(
+      new URLSearchParams({
+        action: "retry_dismissal",
+        revision: String(inflight.revision),
+        repo,
+        insight: "a",
+        confirm: `retry_dismissal:${repo}:a`,
+      }),
+    ).result,
+  ).toBe("stale");
+
+  // Once the request fails ambiguously (row stays UNKNOWN), view cache invalidates and
+  // the completed UNKNOWN dismissal is exposed and clearable.
+  rejectDismiss(new Error("socket hang up"));
+  await tickPromise;
+
+  const afterFail = s.loops.view();
+  expect(afterFail.projects[0].dismissalErrors).toHaveLength(1);
+  expect(afterFail.projects[0].dismissalErrors[0].state).toBe("UNKNOWN");
+  expect(afterFail.projects[0].dismissals).toHaveLength(1);
+  expect(afterFail.projects[0].dismissals[0].state).toBe("UNKNOWN");
+
+  const cleared = s.loops.mutate(
+    new URLSearchParams({
+      action: "clear_dismissal",
+      revision: String(afterFail.revision),
+      repo,
+      insight: "a",
+      confirm: `clear_dismissal:${repo}:a`,
+    }),
+  );
+  expect(cleared.result).toBe("cleared");
+  expect(cleared.board?.projects[0].dismissalErrors).toEqual([]);
+  expect(cleared.board?.projects[0].dismissals[0].state).toBe("ACKNOWLEDGED");
+});
+
+test("PC offers wait across restarts for every inherited Stitch task in their repo", async () => {
+  const { loops, db, source, restart } = example();
+  source.tasks = [task("a"), task("b")];
+  await loops[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeTrue();
+  expect(pcReviewBlocked(db, "other", 172)).toBeFalse();
+  const next = restart();
+  expect(next.occupied(repo)).toBeTrue();
+  source.tasks[0].state = "COMPLETED";
+  await next[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeTrue();
+  source.tasks[1].state = "COMPLETED";
+  await next[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeFalse();
 });

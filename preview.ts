@@ -1,3 +1,11 @@
+import { feedbackField, feedbackRoute } from "./src/review/contract";
+import {
+  configurePreview,
+  previewCredentials,
+  previewModels,
+  previewReviewer,
+  previewRoutines,
+} from "./src/review/preview";
 // Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
 
 import { sourceScope } from "./src/candidate";
@@ -10,8 +18,8 @@ import { dashboardPage, errorPage, loginPage } from "./src/page";
 import { pcWait } from "./src/pc-ci";
 import { fullName, Queue, type Repo, targets } from "./src/queue";
 import { Releases } from "./src/releases";
-import { classifyReview } from "./src/review-model";
-import { blockedReview, classifyPR } from "./src/review-report";
+import { classifyReview } from "./src/review/review-model";
+import { blockedReview, classifyPR } from "./src/review/review-report";
 import { assetPolicy } from "./src/ui/frame";
 import { type Batch, Worker } from "./src/worker";
 
@@ -20,11 +28,10 @@ const loopRepos = [...repos, ownRepo, "bookmark-save"];
 const queue = new Queue();
 const previewEnv: Record<string, string> = {
   NIHONGO_RENSHUU_REVIEW_MODE: "github",
-  OPENAI_API_KEY: "fixture",
-  ANTHROPIC_API_KEY: "fixture",
+  ...previewCredentials,
 };
 for (const repo of repos) {
-  for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
+  for (const routine of previewRoutines) {
     const key = repo.toUpperCase().replaceAll("-", "_") + "_" + routine + "ROUTINE_";
     previewEnv[key + "ID"] = "trig_preview_" + routine;
     previewEnv[key + "TOKEN"] = "fixture";
@@ -47,6 +54,8 @@ const now = Date.now(),
   day = 1440 * minute;
 queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
   repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_pr_reasons(
+  repo TEXT,pr INTEGER,reason TEXT,PRIMARY KEY(repo,pr))`);
 queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
   "spoty-stats",
   142,
@@ -68,6 +77,27 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   now - 45 * minute,
   now - 35 * minute,
   null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+  "nihongo-renshuu",
+  281,
+  "merge_conflict",
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "dependabot/github_actions/actions/checkout-4",
+  "5".repeat(40),
+  "6".repeat(40),
+  "unresolved",
+  now - 25 * minute,
+  now - 12 * minute,
+  null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "retry_exhausted",
 ]);
 panel.deploymentSource = () =>
   JSON.stringify({
@@ -202,11 +232,12 @@ function addPR(
       num,
       sha: revision,
       title: titles[index][num % titles[index].length],
+      createdAt: new Date(stamp - day).toISOString(),
       updated: new Date(stamp).toISOString(),
       state,
       base,
       reviewed,
-      codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
+      [feedbackField]: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
       scope: sourceScope(1, lines, [{ filename }]),
       preliminary: classifyPR({
@@ -299,12 +330,12 @@ function batch(index: number, first: number, age: number, state: string, count =
       {
         pr: first,
         head_sha: items[0].head_sha,
-        reviewer: "haiku",
+        reviewer: previewReviewer,
         reasons: ["style"],
         sha256: "demo",
         verdict: "manual",
         primary: {
-          model: "haiku",
+          model: previewReviewer,
           durationMs: 100,
           verdict: "uncertain",
           path: "",
@@ -485,6 +516,77 @@ addPR(2, 264, now - 5 * minute, "OPEN", false);
 addPR(0, 270, now - 3 * minute, "OPEN", false);
 addPR(0, 271, now - 4 * minute, "OPEN", false);
 addPR(0, 273, now - 6 * minute, "OPEN", false);
+// GitHub merges include work outside the managed Stitch queues.
+for (const repo of loopRepos) panel.metrics.merges.recordCursor(repo, null);
+for (const [i, num, age, login, branch, base, title] of [
+  [
+    5,
+    209,
+    32,
+    "franprince",
+    "fix/inbox-retry",
+    "develop",
+    "Evitar reintentos duplicados al guardar un enlace",
+  ],
+  [
+    4,
+    398,
+    44,
+    "stitch",
+    "stitch/dashboard-query",
+    "develop",
+    "Extraer filtros y paginación del panel",
+  ],
+  [3, 223, 45, "stitch", "stitch/demo-223", "develop", "Validar nombres de archivo"],
+  [
+    2,
+    141,
+    65,
+    "dependabot[bot]",
+    "dependabot/npm_and_yarn/vite",
+    "main",
+    "Actualizar Vite a la última versión estable",
+  ],
+  [
+    1,
+    318,
+    93,
+    "franprince",
+    "integration/316-317",
+    "develop",
+    "Mejorar el carrito móvil y la vista de productos",
+  ],
+  [
+    0,
+    249,
+    123,
+    "contributor",
+    "fix/audio",
+    "develop",
+    "Corregir la reproducción de los ejercicios de audio",
+  ],
+  [1, 315, 318, "franprince", "develop", "main", "Publicar la nueva carta de temporada"],
+  [5, 198, 444, "stitch", "stitch/bookmarks", "develop", "Filtrar marcadores por colección"],
+  [4, 205, 1440, "franprince", "stitch/demo-205", "develop", "Verificar la rama de integración"],
+  [1, 310, 2395, "stitch", "integration/308-309", "develop", "Ajustar las tarjetas del menú"],
+  [0, 246, 4127, "stitch", "integration/244-245", "develop", "Mejorar la navegación de lecciones"],
+  [2, 242, 5634, "stitch", "integration/240-241", "develop", "Añadir filtros de actividad"],
+] as const) {
+  const mergedAt = new Date(now - age * minute).toISOString();
+  panel.metrics.merges.save(loopRepos[i], [
+    {
+      number: num,
+      title,
+      author: { login },
+      state: "MERGED",
+      baseRefName: base,
+      headRefName: branch,
+      mergedAt,
+      updatedAt: mergedAt,
+      mergeCommit: { oid: sha(loopRepos[i] + num) },
+    },
+  ]);
+}
 panel.onboarding["sample-project"] = {
   status: "ok",
   routinesReady: true,
@@ -507,15 +609,7 @@ panel.conflicts.prepare = async (_, target, family) => ({
   branch: "stitch/demo-" + target.num,
   base: sha("preview-develop"),
   baseTree: sha("preview-tree"),
-  model: {
-    haiku: "claude-haiku-5-5",
-    opus: "claude-opus-5-5",
-    sonnet: "claude-sonnet-5-5",
-    astra: "gpt-6.3-astra",
-    luna: "gpt-6-luna",
-    terra: "gpt-6.1-terra",
-    fable: "claude-fable-5-2",
-  }[family],
+  model: previewModels[family],
   changes: [],
   blocks: [
     {
@@ -539,46 +633,7 @@ panel.conflicts.apply = async (_, target) => {
   );
   return commit;
 };
-panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
-panel.codex.client =
-  (num) =>
-  async (path, method = "GET") => {
-    if (method === "POST") return { id: 1, body: "@codex review" };
-    if (num === 206 && path === "issues/206/comments?per_page=100") {
-      const code_review = {
-        status: "completed",
-        commit_sha: sha(ownRepo + num),
-        has_any_findings: false,
-        has_unresolved_findings: false,
-      };
-      return [
-        {
-          id: 2,
-          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
-          body:
-            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
-            JSON.stringify({ code_review }) +
-            " -->",
-        },
-      ];
-    }
-    if (path !== "pulls/" + num) return [];
-    return {
-      number: num,
-      state: "open",
-      draft: false,
-      merged: false,
-      mergeable: true,
-      mergeable_state: "clean",
-      labels: [],
-      base: { ref: "develop" },
-      head: {
-        ref: "stitch/demo",
-        sha: sha(ownRepo + num),
-        repo: { full_name: "franprince/" + ownRepo },
-      },
-    };
-  };
+configurePreview(panel, sha, ownRepo);
 const fixtures = new Map<string, Board>();
 const examples = [
   [
@@ -797,7 +852,7 @@ const server = Bun.serve({
           },
         );
       }
-      if (pathname === "/dashboard/codex-review" || pathname === "/dashboard/orchestrator-merge") {
+      if (pathname === feedbackRoute || pathname === "/dashboard/orchestrator-merge") {
         const result = await panel.orchestratorAction(
           pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
           form,
@@ -908,11 +963,15 @@ const server = Bun.serve({
         ? Response.json({ result, snapshot: panel.snapshot(csrf) })
         : Response.redirect(origin + "/dashboard?release=" + result, 303);
     }
+    if (pathname === "/dashboard/activity") return Response.json(panel.activitySnapshot());
     if (pathname === "/dashboard/loops") return Response.json(loops.view());
     if (pathname === "/dashboard/release-notes") {
       const q = new URL(req.url).searchParams;
       const notes = panel.releases.notes(q.get("repo") ?? "", q.get("version") ?? "");
       return Response.json(notes, { status: notes ? 200 : 404 });
+    }
+    if (pathname === "/dashboard/merges") {
+      return Response.json(panel.metrics.merges.list(panel.scopes, new URL(req.url).searchParams));
     }
     if (pathname === "/dashboard/batches") {
       return Response.json(panel.listBatches(new URL(req.url).searchParams));

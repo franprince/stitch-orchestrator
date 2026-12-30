@@ -1,3 +1,4 @@
+import { presets } from "./project-profiles";
 export const DEFAULT_GITHUB_OWNER = "franprince";
 export const DEFAULT_DASHBOARD_ORIGIN = "https://stitch.franprince.dev";
 
@@ -41,14 +42,12 @@ export const DASHBOARD_ORIGIN = dashboardOrigin();
 export const OAUTH_CALLBACK_URL = oauthCallbackUrl();
 
 // Keep stable internal keys for SQLite, Dokploy, and routine credentials after a GitHub rename.
-export const REPO_SLUGS: Readonly<Record<string, string>> = {
-  "brave-video-downloader": "video-downloader-plugin",
-};
-
-export const LEGACY_REPO_ALIASES: Readonly<Record<string, readonly string[]>> = {
-  "nihongo-renshuu": ["japanese-practice"],
-};
-
+export const REPO_SLUGS: Readonly<Record<string, string>> = Object.fromEntries(
+  [...presets].filter(([, p]) => p.slug).map(([r, p]) => [r, p.slug!]),
+);
+const LEGACY_REPO_ALIASES: Readonly<Record<string, readonly string[]>> = Object.fromEntries(
+  [...presets].map(([r, p]) => [r, p.aliases ?? []]),
+);
 export function slug(repo: string): string {
   return Object.hasOwn(REPO_SLUGS, repo) ? REPO_SLUGS[repo] : repo;
 }

@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 import { reviewable } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
+import { projectUsage } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
-import { classifyReview, inspectionOnly } from "./review-model";
+import { loopBudget } from "./review/loop-budget";
+import { classifyReview, inspectionOnly } from "./review/review-model";
 import type { Batch } from "./worker";
 
 const repos = ["nihongo-renshuu", "spoty-stats", "asaichi-coffee", "brave-video-downloader"];
@@ -146,7 +149,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
     draft: false,
     title: "Archive",
     changed_files: 3,
-    additions: 1300,
+    additions: 2274,
     deletions: 260,
     base: { ref: "develop" },
     head: { ref: "stitch/change", sha, repo: { full_name: fullName(repo) } },
@@ -168,7 +171,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
           message: "Stitch-Result: id ok\nClaude-Session: https://claude.ai/code/session_123",
         },
         parents: [{ sha: "base" }],
-        stats: { total: 1560 },
+        stats: { total: 2534 },
         files,
       };
     throw Error(path);
@@ -245,6 +248,7 @@ function batchQueue(count: number, repo = repos[0]) {
     () => async (path) => {
       if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
       if (path.startsWith("pulls?")) return pulls;
+      if (path.includes("/reviews?")) return [];
       if (path === "branches/develop") return { commit: { sha: "base" } };
       const p = pulls[Number(path.split("/")[1]) - 1];
       return path.includes("/files?") ? p.paths.map((filename) => ({ filename, patch: "+" })) : p;
@@ -591,6 +595,50 @@ test("four different projects progress together without duplicate ticks or dispa
   expect(dispatched).toHaveLength(4);
 });
 
+test("a finishing check refills its slot in the same cycle and wakes for newly idle projects", async () => {
+  const { worker, configure } = projects();
+  configure("limit=0&parallelBatches=1");
+  await worker.tick(repos);
+  let wakes = 0;
+  worker.onWake = () => {
+    wakes++;
+  };
+  worker.step = async (b) => {
+    await Bun.sleep(0);
+    worker.save(b, "done");
+  };
+  await worker.tick(repos);
+  expect(worker.budget(repos).activeRepos).toEqual([repos[1]]);
+  expect(wakes).toBe(1);
+  await worker.tick([repos[1]]);
+  expect(wakes).toBe(2);
+});
+
+test("a project yielding to Loop releases its turn and the next plan starts while a peer is slow", async () => {
+  const { worker, configure } = projects();
+  configure("limit=0&parallelBatches=2");
+  const plan = worker.plan.bind(worker);
+  const slow = Promise.withResolvers<void>();
+  worker.plan = async (r) => {
+    if (r === repos[0]) await slow.promise;
+    if (r === repos[1]) return;
+    return plan(r);
+  };
+  const tick = worker.tick(repos);
+  await Bun.sleep(0);
+  const active = worker.budget(repos).activeRepos;
+  const released = worker.turns.claim(repos[1], "loop");
+  const busy = worker.turns.claim(repos[0], "loop");
+  slow.resolve();
+  await tick;
+  expect(active).toEqual([repos[2]]);
+  expect(released).toBeDefined();
+  expect(busy).toBeUndefined();
+  expect(worker.turns.claim(repos[1], "loop")).toBeUndefined();
+  released?.();
+  expect(new Set(worker.budget(repos).activeRepos)).toEqual(new Set([repos[0], repos[2]]));
+});
+
 test("a slow routine does not block a second dispatch, even if its reply is lost", async () => {
   const { worker } = projects();
   const calls: string[] = [];
@@ -743,10 +791,358 @@ test("large UI and test changes get their own review without swallowing another 
     if (change === "files") {
       pulls[0].paths = Array.from({ length: 46 }, (_, i) => "tests/server/suite" + i + ".test.ts");
       pulls[0].changed_files = 46;
-    } else pulls[0].additions = 1350;
+    } else pulls[0].additions = 2534;
     const plan = await worker.plan(repo);
     expect(plan?.items.map((i) => i.pr)).toEqual([1]);
     await worker.launch(plan!);
     expect(worker.all()[0].review?.model).toBe("opus");
+  }
+});
+
+test("delayMs returns idleSeconds when active batches only wait on future routine retries", () => {
+  const { worker } = projects();
+  const baseNow = Date.now();
+  const baseBatch = {
+    id: "deferred-1",
+    repo: repos[0],
+    base_sha: "b".repeat(40),
+    items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["app.ts"] }],
+    attempt: 1,
+    started: baseNow,
+    state: "awaiting",
+    dispatchRejected: true,
+    dispatchFailures: 1,
+    dispatchRetryAt: baseNow + 300_000,
+  };
+  worker.save(baseBatch, "awaiting");
+  expect(worker.delayMs(repos)).toBe(120_000);
+
+  // Respect an earlier due retry between busySeconds and idleSeconds.
+  worker.save({ ...baseBatch, dispatchRetryAt: baseNow + 60_000 }, "awaiting");
+  const soon = worker.delayMs(repos);
+  expect(soon).toBeGreaterThanOrEqual(55_000);
+  expect(soon).toBeLessThanOrEqual(60_000);
+
+  // A cloud-review batch whose only unfinished job has a future retryAt also stays idle.
+  worker.save(
+    {
+      id: "deferred-1",
+      repo: repos[0],
+      base_sha: "b".repeat(40),
+      items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["app.ts"] }],
+      attempt: 1,
+      started: baseNow,
+      state: "awaiting",
+      primaryReviews: [],
+      cloud: {
+        phase: "review",
+        jobs: [
+          {
+            pr: 1,
+            head_sha: "a".repeat(40),
+            reviewer: "haiku",
+            reasons: [],
+            sha256: "0".repeat(64),
+            requestCodex: false,
+            feedback: {
+              requested: false,
+              summary: { id: 0, state: undefined },
+              digest: "d",
+              ids: [],
+              comments: [],
+              path: "",
+              verdict: undefined,
+            },
+            retryAt: baseNow + 300_000,
+            failures: 1,
+          },
+        ],
+      },
+    },
+    "awaiting",
+  );
+  expect(worker.delayMs(repos)).toBe(120_000);
+
+  // Another active non-deferred batch still requires busySeconds polling.
+  worker.save(
+    {
+      id: "active-2",
+      repo: repos[1],
+      base_sha: "b".repeat(40),
+      items: [{ pr: 2, head_sha: "c".repeat(40), paths: ["app.ts"] }],
+      attempt: 1,
+      started: baseNow,
+      state: "awaiting",
+      session: "cse_running",
+    },
+    "awaiting",
+  );
+  expect(worker.delayMs(repos)).toBe(30_000);
+});
+
+test("an unfinished batch reserves only its project across restarts until completion", async () => {
+  const { worker, boot, dispatched } = projects();
+  const repo = repos[0];
+  const batch: Batch = {
+    repo,
+    id: "waiting-review",
+    state: "waiting",
+    started: Date.now(),
+    attempt: 1,
+    base_sha: "base",
+    items: [{ pr: 525, paths: ["src/other.ts"], lines: 2, head_sha: "old" }],
+    recoveryChecked: Date.now(),
+    recovery: [{ pr: 525, sha: "old", status: "waiting", reason: "Review pending" }],
+  };
+  worker.save(batch, "waiting", "Review pending");
+  const next = boot();
+  await next.tick([repo, repos[1]]);
+  expect(dispatched).toHaveLength(1);
+  expect(next.all().find((b) => b.state === "awaiting")?.repo).toBe(repos[1]);
+  const waiting = next.all().find((b) => b.id === batch.id)!;
+
+  waiting.started = Date.now() - 86400000;
+  next.save(waiting, "waiting");
+  await boot().tick([repo]);
+  expect(dispatched).toHaveLength(1);
+  next.save(waiting, "done");
+  await boot().tick([repo]);
+  expect(dispatched).toHaveLength(2);
+});
+
+test("terminal PR waits stay isolated while unrelated work starts in the same project", async () => {
+  for (const mode of [
+    "observation",
+    "revision",
+    "split",
+    "operator",
+    "unknown-close",
+    "inspection",
+    "integration",
+    "unsplit",
+    "admission",
+  ]) {
+    const { worker, repo, pulls, calls } = batchQueue(3);
+    pulls[1].additions = 450;
+    const split = mode === "split" || mode === "unsplit";
+    const sha = pulls[0].head.sha;
+    const interrupted = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
+    const state =
+      mode === "inspection"
+        ? "hold"
+        : mode === "admission"
+          ? "recovering"
+          : mode === "revision" || split
+            ? "waiting"
+            : "observing";
+    const b: Batch = {
+      repo,
+      id: "held",
+      state,
+      started: now - 4 * 3600000,
+      attempt: 1,
+      base_sha: "base",
+      items: [
+        {
+          pr: 1,
+          paths: ["src/1.ts"],
+          lines: 1,
+          head_sha: mode === "admission" ? "a".repeat(40) : sha,
+        },
+      ],
+      manual: !split,
+      astra: split ? undefined : { interrupted: true },
+      pr: mode === "integration" ? 89 : undefined,
+      recoveryChecked: Date.now(),
+      recovery: [
+        {
+          pr: 1,
+          sha,
+          status:
+            mode === "inspection"
+              ? "sensitive"
+              : mode === "admission"
+                ? "queued"
+                : state === "observing"
+                  ? "observing"
+                  : "waiting",
+          reason:
+            mode === "unknown-close"
+              ? "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo."
+              : mode === "operator"
+                ? "En observación hasta que lo retomes desde el panel."
+                : mode === "revision"
+                  ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
+                  : interrupted,
+          timeoutRepair: split ? true : undefined,
+        },
+      ],
+    };
+    if (split) {
+      b.session = "cse_expired";
+      b.items.push({ pr: 90, paths: ["src/90.ts"], head_sha: "9".repeat(40) });
+      if (mode === "split")
+        b.recovery!.push({
+          pr: 90,
+          status: "sent",
+          sha: "9".repeat(40),
+          next: "retry",
+          reason: "Enviado",
+        });
+      worker.save(b, state, "No result after 1h", { code: "result_timeout" });
+    } else worker.save(b, state, interrupted);
+    if (mode === "operator") pulls[0].head.sha = "f".repeat(40);
+    worker.loopAdmission = (_, pr) => pr !== 1 || mode === "operator";
+    await worker.tick([repo]);
+    if (["unknown-close", "integration", "unsplit"].includes(mode)) {
+      expect(calls).toHaveLength(0);
+    } else {
+      expect(calls.map((call) => call.items.map((i) => i.pr))).toEqual([[2, 3]]);
+      expect(worker.findById(b.id)?.recovery?.[0].status).toBe(b.recovery![0].status);
+    }
+  }
+});
+
+test("a routine cooldown explains why the project cannot use its turn", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(2);
+  pulls[1].additions = 450;
+  const until = Date.now() + 60000;
+  loopBudget(worker.q.db).limitRoutine(undefined, until);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(0);
+  expect(worker.planningNote(repo)).toMatchObject({
+    status: "blocked",
+    until,
+    reason: expect.stringContaining("Claude"),
+  });
+});
+
+test("a deferred Astra head does not strand an older admitted direct recovery", async () => {
+  for (const mode of [
+    "admitted",
+    "no approval",
+    "branch changed",
+    "pending CI",
+    "owner ready",
+    "owner unconfirmed",
+  ]) {
+    const { worker, repo, pulls, calls } = batchQueue(3);
+    for (const pull of pulls) Object.assign(pull, { merged: false, additions: 450 });
+    for (const pr of [3, 2, 1]) {
+      const pull = pulls[pr - 1];
+      const owner = pr === 1;
+      const batch: Batch = {
+        repo,
+        id: "recovery-" + pr,
+        state: "recovering",
+        started: now - pr * 60000,
+        base_sha: "old",
+        attempt: 1,
+        items: [{ pr, paths: pull.paths, lines: 450, head_sha: "a".repeat(40) }],
+        recoveryChecked: Date.now(),
+        recovery: [{ pr, sha: pull.head.sha, status: "queued", reason: "New head" }],
+        ...(owner
+          ? {
+              manual: true,
+              astra: mode === "owner unconfirmed" ? undefined : { interrupted: true },
+            }
+          : {
+              pr,
+              session: "cse_done",
+              head: "b".repeat(40),
+              reviewVerdict: "ok" as const,
+              direct: {
+                branch: mode === "branch changed" ? "stitch/other" : pull.head.ref,
+                tree: "tree",
+                result: "result",
+                ci: { after: 1, start: now, pending: mode === "pending CI" },
+              },
+            }),
+      };
+      if (owner) worker.save(batch, "recovering", "Resolución de Astra interrumpida.");
+      else worker.save(batch, "recovering", "CI failed twice", { code: "ci_failed_twice" });
+    }
+    // #2 is newer than #3 but has no approval. The first recovery
+    // still has priority whenever Loop has admitted it.
+    worker.loopAdmission = (_, pr, sha, base) =>
+      base === "base" &&
+      sha === pulls[pr - 1].head.sha &&
+      (pr === 1 ? mode === "owner ready" : pr === 3 && mode !== "no approval");
+    await worker.tick([repo]);
+    if (mode === "admitted")
+      expect(
+        worker.planningNote({ repo, num: 2, sha: pulls[1].head.sha })?.waitingForLoop,
+      ).toBeTrue();
+    const expected = mode === "admitted" ? 3 : mode === "owner ready" ? 1 : 0;
+    expect(calls.map((c) => c.items.map((i) => i.pr))).toEqual(expected ? [[expected]] : []);
+    for (const pr of [1, 2, 3])
+      expect(worker.findById("recovery-" + pr)?.recovery?.[0].status).toBe(
+        pr === expected ? "sent" : "queued",
+      );
+  }
+});
+
+test("four PR projects start while Loop tasks own two other projects", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  for (const repo of [...repos, "first", "second"])
+    registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET tasks=1 WHERE repo='first'");
+  db.run("UPDATE project_registry SET tasks=2,task_pr=4 WHERE repo='second'");
+  worker.turns.planner = { db, limit: () => 4 };
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(4);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos].sort());
+});
+
+test("a temporary planner claim cannot hide the fourth runnable project", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  const peer = "bookmark-save";
+  for (const repo of [...repos, peer]) registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET ci_pr=1,ci_at=? WHERE repo=?", [Date.now(), peer]);
+  worker.turns.planner = { db, limit: () => 4 };
+  const plan = worker.plan.bind(worker);
+  const slow = Promise.withResolvers<void>();
+  worker.plan = async (r) => {
+    if (r === repos[0]) return;
+    if (r === repos[1]) await slow.promise;
+    return plan(r);
+  };
+  const tick = worker.tick(repos);
+  await Bun.sleep(0);
+  const before = dispatched.length;
+  slow.resolve();
+  await tick;
+  expect(before).toBe(2);
+  expect(dispatched).toHaveLength(3);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos.slice(1), peer].sort());
+  expect(projectUsage(db).reserved).toEqual([]);
+});
+
+test("frontend API clients do not turn an approved batch into a backend inspection", () => {
+  for (const file of ["apiClient.ts", "apiClient.test.ts", "ApiClient.tsx"]) {
+    const item = { paths: ["apps/frontend/src/lib/" + file], lines: 1251 };
+    expect(classifyReview([item], 1).reasons).not.toContain("backend");
+    expect(inspectionOnly(item)).toBeFalse();
+  }
+  for (const path of [
+    "apps/backend/src/apiClient.ts",
+    "src/api/index.ts",
+    "src/routes.server.ts",
+    "src/server.ts",
+  ]) {
+    expect(inspectionOnly({ paths: [path], lines: 1251 })).toBeTrue();
+    expect(inspectionOnly({ paths: [path], lines: 1250 })).toBeFalse();
   }
 });

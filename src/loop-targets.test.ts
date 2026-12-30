@@ -162,6 +162,17 @@ test("wireLoopCoordination connects dashboard, worker, loops, and loopApps expli
 
   expect(dashboard.loopApps).toBe(loopApps);
   expect(dashboard.loops).toBe(loops);
+  expect(loops.parallelProjects?.()).toBe(4);
+  worker.controls.change(new URLSearchParams("action=save&revision=0&limit=0&parallelBatches=2"), [
+    repo,
+  ]);
+  expect(loops.parallelProjects?.()).toBe(2);
+  let wakes = 0;
+  worker.onWake = () => {
+    wakes++;
+  };
+  loops.onBatchReady?.();
+  expect(wakes).toBe(1);
   expect(worker.loopTargets?.(repo)).toEqual([
     { repo, num: 101, sha: sha1, astraBatch: undefined },
   ]);
@@ -169,4 +180,21 @@ test("wireLoopCoordination connects dashboard, worker, loops, and loopApps expli
   expect(allowedArgs).toEqual([repo, "101", sha1, sha2]);
   await loops.refreshGitHub?.();
   expect(refreshedWith).toEqual([repo]);
+});
+
+test("a project offers eligible sources to the worker by creation date, then PR number", () => {
+  const targets = createLoopTargets(
+    makeDeps({
+      automaticPRs: () => new Set([101, 102, 103, 104]),
+      metrics: {
+        openPullRows: () => [
+          makeRow({ num: 101, createdAt: "2026-12-04T00:00:00Z" }),
+          makeRow({ num: 103, createdAt: "2026-12-02T00:00:00Z" }),
+          makeRow({ num: 102, createdAt: "2026-12-02T00:00:00Z" }),
+          makeRow({ num: 104, createdAt: "2026-12-01T00:00:00Z", draft: true }),
+        ],
+      },
+    }),
+  );
+  expect(targets(repo).map((r) => r.num)).toEqual([102, 103, 101]);
 });

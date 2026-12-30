@@ -4,10 +4,10 @@ import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { inspectConcurrency, maxBatchLines } from "./batch-limits";
 import { applyConflict, ConflictError, prepareConflict } from "./conflict-merge";
-import { type Conflict, ConflictModels } from "./conflict-model";
 import { type API, conflictAPI } from "./github";
 import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
+import { type Conflict, ConflictModels } from "./review/conflict-model";
 
 const MiB = 1024 * 1024;
 const fork = "1".repeat(40),
@@ -275,12 +275,22 @@ test("a lagging PR base must be an ancestor of develop", async () => {
   expect((await prepare()).base).toBe(base);
 });
 
-test("a lagging PR line count cannot bypass the limit on the current comparison", async () => {
+test("a lagging base still requires a valid line count on the current comparison", async () => {
   const { prepare, state, pull } = setup();
   pull.base.sha = "6".repeat(40);
-  state.additions = maxBatchLines;
-  await expect(prepare()).rejects.toThrow("El máximo por lote");
+  state.additions = NaN;
+  await expect(prepare()).rejects.toThrow("Faltan datos");
   expect(state.blocks).toEqual([]);
+  expect(state.writes).toEqual([]);
+});
+
+test("a large individual conflict can be prepared against the current develop", async () => {
+  const { prepare, state, pull } = setup();
+  pull.base.sha = "6".repeat(40);
+  pull.additions = maxBatchLines + 30;
+  state.additions = pull.additions - 1;
+  expect((await prepare()).base).toBe(base);
+  expect(state.blocks).toHaveLength(2);
   expect(state.writes).toEqual([]);
 });
 
@@ -332,7 +342,8 @@ test("conflict diagnostics distinguish incomplete evidence, protected changes an
 
   const large = setup();
   large.pull.additions = maxBatchLines;
-  await expect(large.prepare()).rejects.toThrow(`máximo por lote es ${maxBatchLines}`);
+  large.added.path = "src/server/large.ts";
+  await expect(large.prepare()).rejects.toThrow("inspección antes del merge");
 
   const oversized = setup();
   Object.assign(oversized.source, { size: 2 * MiB + 1 });
@@ -741,5 +752,193 @@ test("async filesystem merge keeps the event loop responsive during multi-file p
     expect(yielded).toBeTrue();
   } finally {
     clearImmediate(turn);
+  }
+});
+
+test("applyConflict() checks pulls/:num after reviews complete and aborts publication if the PR closes during the wait", async () => {
+  const { api, prepare, pull, state } = setup();
+  const proposal = await prepare();
+  let postVerify = false;
+  let reviewsCompleted = false;
+  let prCheckedAfterReviews = false;
+  let markReviewsStarted!: () => void;
+  const reviewsStarted = new Promise<void>((resolve) => {
+    markReviewsStarted = resolve;
+  });
+  let releaseReviews!: () => void;
+  const reviewsGate = new Promise<void>((resolve) => {
+    releaseReviews = resolve;
+  });
+
+  const wrapped: API = async (route, method, body) => {
+    if (route === `compare/${base}...${result}?per_page=1`) {
+      const res = await api(route, method, body);
+      postVerify = true;
+      return res;
+    }
+    if (postVerify && (method === undefined || method === "GET")) {
+      if (route.startsWith("pulls/18/reviews?")) {
+        markReviewsStarted();
+        await reviewsGate;
+        const res = await api(route, method, body);
+        reviewsCompleted = true;
+        return res;
+      }
+      if (route === "pulls/18") {
+        prCheckedAfterReviews = reviewsCompleted;
+        return structuredClone(await api(route, method, body));
+      }
+    }
+    return api(route, method, body);
+  };
+
+  const applyPromise = applyConflict(wrapped, target, proposal);
+  await reviewsStarted;
+  await Bun.sleep(0);
+  pull.state = "closed";
+  releaseReviews();
+
+  await expect(applyPromise).rejects.toThrow("Cambió el PR o develop");
+  expect(prCheckedAfterReviews).toBe(true);
+  expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+});
+
+test("applyConflict() checks current() after verifyCandidate() completes and rejects if develop moves during verification", async () => {
+  const { api, prepare, state } = setup();
+  const proposal = await prepare();
+  let postCommit = false;
+  let verifyFinished = false;
+  let currentStartedBeforeVerifyFinished = false;
+  let currentCallsAfterVerify = 0;
+  let reviewsCompletedAfterVerify = false;
+  let prCompletedAfterVerify = false;
+  let prCheckedAfterReviews = false;
+  let developCheckedAfterBoth = false;
+  const wrapped: API = async (route, method, body) => {
+    if (method === "POST" && route === "git/commits") {
+      const res = await api(route, method, body);
+      postCommit = true;
+      return res;
+    }
+    if (postCommit && route === `compare/${base}...${result}?per_page=1`) {
+      await Bun.sleep(15);
+      state.develop = "7".repeat(40);
+      verifyFinished = true;
+      return api(route, method, body);
+    }
+    if (
+      postCommit &&
+      (method === undefined || method === "GET") &&
+      route.startsWith("pulls/18/reviews?")
+    ) {
+      if (!verifyFinished) currentStartedBeforeVerifyFinished = true;
+      else currentCallsAfterVerify++;
+      const res = await api(route, method, body);
+      reviewsCompletedAfterVerify = true;
+      return res;
+    }
+    if (postCommit && (method === undefined || method === "GET") && route === "pulls/18") {
+      if (!verifyFinished) currentStartedBeforeVerifyFinished = true;
+      else currentCallsAfterVerify++;
+      prCheckedAfterReviews = reviewsCompletedAfterVerify;
+      const res = await api(route, method, body);
+      prCompletedAfterVerify = true;
+      return res;
+    }
+    if (postCommit && (method === undefined || method === "GET") && route === "branches/develop") {
+      if (!verifyFinished) currentStartedBeforeVerifyFinished = true;
+      else currentCallsAfterVerify++;
+      developCheckedAfterBoth = reviewsCompletedAfterVerify && prCompletedAfterVerify;
+      return api(route, method, body);
+    }
+    return api(route, method, body);
+  };
+  await expect(applyConflict(wrapped, target, proposal)).rejects.toThrow("Cambió el PR o develop");
+  expect(currentStartedBeforeVerifyFinished).toBe(false);
+  expect(currentCallsAfterVerify).toBe(3);
+  expect(prCheckedAfterReviews).toBe(true);
+  expect(developCheckedAfterBoth).toBe(true);
+  expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+
+  // When both verifyCandidate() and current() would reject, verifyCandidate()
+  // still takes precedence and prevents branch publication.
+  const dual = setup();
+  const dualProposal = await dual.prepare();
+  dual.state.wrongBlob = true;
+  dual.state.beforeUpdate = () => {
+    dual.state.develop = "7".repeat(40);
+  };
+  let caught: unknown;
+  try {
+    await applyConflict(dual.api, target, dualProposal);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ConflictError);
+  expect((caught as Error).message).toContain(
+    "El modelo no devolvió una solución completa y válida.",
+  );
+  expect(dual.state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+});
+
+test("applyConflict() checks branches/develop after review and PR validations and aborts publication if develop advances during the wait", async () => {
+  for (const delayedRoute of ["pulls/18/reviews?", "pulls/18"] as const) {
+    const { api, prepare, state } = setup();
+    const proposal = await prepare();
+    let postVerify = false;
+    let reviewsCompleted = false;
+    let prCompleted = false;
+    let developCheckedAfterBoth = false;
+    let markDelayedStarted!: () => void;
+    const delayedStarted = new Promise<void>((resolve) => {
+      markDelayedStarted = resolve;
+    });
+    let releaseDelayed!: () => void;
+    const delayedGate = new Promise<void>((resolve) => {
+      releaseDelayed = resolve;
+    });
+
+    const wrapped: API = async (route, method, body) => {
+      if (route === `compare/${base}...${result}?per_page=1`) {
+        const res = await api(route, method, body);
+        postVerify = true;
+        return res;
+      }
+      if (postVerify && (method === undefined || method === "GET")) {
+        if (route.startsWith("pulls/18/reviews?")) {
+          if (delayedRoute === "pulls/18/reviews?") {
+            markDelayedStarted();
+            await delayedGate;
+          }
+          const res = await api(route, method, body);
+          reviewsCompleted = true;
+          return res;
+        }
+        if (route === "pulls/18") {
+          if (delayedRoute === "pulls/18") {
+            markDelayedStarted();
+            await delayedGate;
+          }
+          const res = await api(route, method, body);
+          prCompleted = true;
+          return res;
+        }
+        if (route === "branches/develop") {
+          developCheckedAfterBoth = reviewsCompleted && prCompleted;
+          return api(route, method, body);
+        }
+      }
+      return api(route, method, body);
+    };
+
+    const applyPromise = applyConflict(wrapped, target, proposal);
+    await delayedStarted;
+    await Bun.sleep(0);
+    state.develop = "7".repeat(40);
+    releaseDelayed();
+
+    await expect(applyPromise).rejects.toThrow("Cambió el PR o develop");
+    expect(developCheckedAfterBoth).toBe(true);
+    expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
   }
 });

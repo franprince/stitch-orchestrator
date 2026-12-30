@@ -1,9 +1,22 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mapWithConcurrency } from "./concurrency";
+import type { API } from "./github";
 import { ownRepo, StitchLoops, WrongProject } from "./loop-api";
+import { managedProject } from "./managed-ci";
 import { projectName } from "./onboard";
+import {
+  addProjects,
+  bindings,
+  initializeRegistry,
+  type ProjectImport,
+  projectMap,
+  refreshProjects,
+  registrations,
+  removeProjects,
+} from "./project-registry";
 import { fullName } from "./queue";
+import { owns, storedRole } from "./worker-role";
 
 type Workspace = { repo: string; workspace: string; branch: string };
 
@@ -19,10 +32,109 @@ function project(url: unknown) {
   }
 }
 
-// Import only the Loop association. The worker and release allowlists stay
-// independent, and a deployment's explicit workspace always takes precedence.
+// The first migration pins identities. Configuration is never a second source of membership.
 export class LoopApps {
   readonly repos: string[];
+  private directory = new Map<string, { workspace: string; workflow_sha?: string | null }>();
+  get projects(): ReadonlyMap<string, { workspace: string; workflow_sha?: string | null }> {
+    return this.directory;
+  }
+  private managed = false;
+  private readonly role;
+  private revision = 0;
+  onChange?: () => void;
+  private reload() {
+    const records = registrations(this.db)!;
+    this.saved.clear();
+    this.directory = projectMap(this.db)!;
+    for (const r of records)
+      if (r.status === "ready" || r.status === "readonly") this.saved.set(r.repo, r.workspace);
+    this.repos.splice(0, this.repos.length, ...this.saved.keys());
+    this.onChange?.();
+  }
+
+  private async resolve(app: Workspace, restoring = false): Promise<ProjectImport | undefined> {
+    const { repo, workspace, branch } = app;
+    if (
+      (await this.api.workspaceBranch(repo, workspace, restoring ? "catalog" : "project")) !==
+      branch
+    )
+      return;
+    const readonly = {
+      repo,
+      workspace,
+      direct: false,
+      status: "readonly",
+    } as const;
+    if (branch !== "develop") return readonly;
+    try {
+      const workflow = this.github && (await managedProject(this.github(repo), repo));
+      return {
+        repo,
+        workspace,
+        workflow_sha: workflow?.sha,
+        direct: !!workflow?.direct,
+        status: "ready",
+      } as const;
+    } catch {
+      return readonly;
+    }
+  }
+
+  async migrate() {
+    const db = this.db;
+    initializeRegistry(
+      db,
+      [...this.enabled, ownRepo].filter((r) => owns(this.role, r)),
+      this.configured,
+    );
+    this.managed = true;
+    const revision = ++this.revision;
+    if (this.stopped("*")) return this.reload();
+    // Resolve a pending or conflicting import from catalog metadata even when
+    // paused. It must be visible to the operator before it can be resumed.
+    const records = registrations(db)!.filter(
+      (r) => !this.stopped(r.repo) || r.status === "pending" || r.status === "conflict",
+    );
+    const catalog = await this.candidates().catch(() => {
+      console.warn("Stitch registry unavailable, deferring new work");
+      return [];
+    });
+    const checks = await mapWithConcurrency(records, 4, async (r) => {
+      const app = catalog.find((a) => a.repo === r.repo);
+      if (!app || app.ambiguous || (r.workspace && app.workspace !== r.workspace)) return;
+      try {
+        return await this.resolve(app, this.stopped(r.repo));
+      } catch {
+        // Retry this association at the next refresh. Peers remain eligible.
+      }
+    });
+    if (revision !== this.revision || this.stopped("*")) return;
+    refreshProjects(
+      db,
+      records.map((record, i) => ({ record, project: checks[i] })),
+    );
+    this.reload();
+  }
+  get unified() {
+    return this.managed;
+  }
+  writable(repo: string) {
+    return !this.managed || this.projects.has(repo);
+  }
+
+  async verifyWritable(repo: string, workspace: string) {
+    const current = () =>
+      this.writable(repo) && !this.stopped(repo) && this.workspaceFor(repo) === workspace;
+    if (!current()) return false;
+    try {
+      return (await this.api.workspaceBranch(repo, workspace)) === "develop" && current();
+    } catch (error) {
+      if (error instanceof WrongProject) return false;
+      throw error;
+    }
+  }
+
   readonly api: StitchLoops;
   private saved = new Map<string, string>();
   private enabled: Set<string>;
@@ -34,27 +146,41 @@ export class LoopApps {
     private stopped: (repo: string) => boolean,
     token: string,
     request: typeof fetch = fetch,
+    private github?: (repo: string) => API,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS loop_imports (
       repo TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE
     )`);
+    this.role = storedRole(db);
     this.enabled = new Set(enabled);
-    this.repos = [...new Set([...enabled.filter(configured), ownRepo])];
-    const rows = db
-      .query<{ repo: string; workspace: string }, []>(
-        "SELECT repo,workspace FROM loop_imports ORDER BY rowid",
-      )
-      .all();
-    for (const { repo, workspace } of rows) {
-      if (this.repos.includes(repo) || configured(repo)) continue;
-      this.saved.set(repo, workspace);
-      this.repos.push(repo);
+    this.managed = !!registrations(db);
+    this.repos = [];
+    if (this.managed) this.reload();
+    else {
+      this.repos.push(
+        ...new Set([...enabled.filter(configured), ownRepo].filter((r) => owns(this.role, r))),
+      );
+      for (const { repo, workspace } of bindings(db)) {
+        if (this.repos.includes(repo) || configured(repo)) continue;
+        this.saved.set(repo, workspace);
+        this.repos.push(repo);
+      }
     }
-    this.api = new StitchLoops(token, configured, stopped, request, (repo) => this.saved.get(repo));
+    this.api = new StitchLoops(
+      token,
+      (r) => (this.managed ? "" : configured(r)),
+      stopped,
+      request,
+      (repo) => this.saved.get(repo),
+      (repo) =>
+        this.managed
+          ? { workspace: this.workspaceFor(repo), writable: this.writable(repo) }
+          : undefined,
+    );
   }
 
   workspaceFor(repo: string): string {
-    return this.configured(repo) || this.saved.get(repo) || "";
+    return (!this.managed && this.configured(repo)) || this.saved.get(repo) || "";
   }
 
   private async candidates() {
@@ -70,40 +196,70 @@ export class LoopApps {
       apps.push({ repo, workspace, branch: typeof branch === "string" ? branch : "" });
     }
     const byId = Map.groupBy(apps, (a) => a.workspace);
-    return [...Map.groupBy(apps, (a) => a.repo)].map(([repo, matches]) => {
-      const app = matches[0];
-      const status = this.saved.has(repo)
-        ? "added"
-        : repo === ownRepo || this.configured(repo)
-          ? "configured"
-          : matches.length !== 1 || byId.get(app.workspace)?.length !== 1
-            ? "ambiguous"
-            : this.repos.some(
-                  (r) =>
-                    this.configured(r) === app.workspace || this.saved.get(r) === app.workspace,
-                )
-              ? "configured"
-              : this.stopped(repo)
-                ? "paused"
-                : "available";
-      const key = createHash("sha256").update(JSON.stringify(app)).digest("hex");
-      return { ...app, key, status };
-    });
+    const registry = registrations(this.db, true);
+    const records = new Map(registry?.map((r) => [r.repo, r]));
+    const owners = new Map(bindings(this.db).map((r) => [r.workspace, r.repo]));
+    return [...Map.groupBy(apps, (a) => a.repo)]
+      .filter(([repo]) => owns(this.role, repo))
+      .map(([repo, matches]) => {
+        const app = matches[0];
+        const owner = owners.get(app.workspace);
+        const ambiguous =
+          matches.length !== 1 ||
+          byId.get(app.workspace)?.length !== 1 ||
+          (owner !== undefined && owner !== repo);
+        const record = records.get(repo);
+        const restoring = record?.status === "removed" && this.stopped(repo);
+        const status = () => {
+          if (registry) {
+            if (record && record.status !== "removed") return "added";
+          } else {
+            if (this.saved.has(repo)) return "added";
+            if (
+              repo === ownRepo ||
+              this.configured(repo) ||
+              this.repos.some((r) => this.configured(r) === app.workspace)
+            )
+              return "configured";
+          }
+          if (ambiguous) return "ambiguous";
+          return this.stopped(repo) && !restoring ? "paused" : "available";
+        };
+        const key = createHash("sha256").update(JSON.stringify(app)).digest("hex");
+        return { ...app, key, status: status(), ambiguous, restoring, record };
+      });
   }
 
   async list() {
     const apps = await this.candidates();
     const seen = new Set(apps.map((a) => a.repo));
-    const listed: Array<{ repo: string; branch: string; status: string; key?: string }> = apps.map(
-      ({ repo, branch, key, status }) => ({
+    const listed: Array<{
+      repo: string;
+      branch: string;
+      status: string;
+      key?: string;
+      conflict?: boolean;
+      readOnly?: boolean;
+    }> = apps.map(({ repo, branch, key, status, record, ambiguous, workspace }) => {
+      if (
+        status === "added" &&
+        record &&
+        (record.status === "conflict" ||
+          ambiguous ||
+          (record.workspace && record.workspace !== workspace))
+      )
+        return { repo, branch: "", status, conflict: true };
+      return {
         repo,
         branch,
         status,
+        ...(status === "added" && record?.status === "readonly" && { readOnly: true }),
         ...(status === "available" && { key }),
-      }),
-    );
-    for (const repo of this.saved.keys()) {
-      if (!seen.has(repo)) listed.push({ repo, branch: "", status: "added" });
+      };
+    });
+    for (const repo of registrations(this.db)?.map((r) => r.repo) ?? this.saved.keys()) {
+      if (!seen.has(repo))
+        listed.push({ repo, branch: "", status: "added", ...(this.managed && { conflict: true }) });
     }
     return listed.sort((a, b) => Number(!a.key) - Number(!b.key) || a.repo.localeCompare(b.repo));
   }
@@ -113,6 +269,7 @@ export class LoopApps {
       return "invalid";
     }
     for (const repo of repos) {
+      if (this.managed && repo === ownRepo) continue;
       if (repo === ownRepo) return "invalid";
       try {
         if (projectName(repo) !== repo) return "invalid";
@@ -121,32 +278,71 @@ export class LoopApps {
       }
     }
     if (!authorized()) return "stale";
-    if (repos.some((r) => !this.saved.has(r) || this.configured(r) || r === ownRepo)) {
+    if (!this.managed && repos.some((r) => !this.saved.has(r) || this.configured(r)))
       return "stale";
-    }
-    const now = Date.now();
-    this.db
-      .transaction(() => {
-        const hasPauses = !!this.db
-          .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pauses'")
-          .get();
-        for (const repo of repos) {
-          this.db.run("DELETE FROM loop_imports WHERE repo=?", [repo]);
-          if (hasPauses && !this.enabled.has(repo)) {
-            this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, repo]);
-          }
-        }
-      })
-      .immediate();
+    if (!removeProjects(this.db, repos, this.enabled)) return "stale";
     for (const repo of repos) {
       this.saved.delete(repo);
       const index = this.repos.indexOf(repo);
       if (index !== -1) this.repos.splice(index, 1);
     }
+    if (this.managed) {
+      this.revision++;
+      this.reload();
+    }
     return "removed";
   }
 
-  async importSelected(picks: string[], authorized: () => boolean) {
+  // A membership token deliberately ignores planner turns and job progress.
+  // Never accept a stale edit after a workspace was rebound or re-imported.
+  selectionVersion() {
+    if (!this.managed) return;
+    const rows = registrations(this.db, true)!.map(({ repo, workspace, status, removed_at }) => [
+      repo,
+      workspace,
+      status,
+      removed_at,
+    ]);
+    return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+  }
+
+  async selectRepositories(
+    { picks, remove, version }: { picks: string[]; remove: string[]; version: string },
+    authorized: () => boolean,
+  ) {
+    const count = picks.length + remove.length;
+    if (!this.managed || !count || count > 50 || !version || new Set(remove).size !== remove.length)
+      return "invalid";
+    const current = () => authorized() && !this.stopped("*") && this.selectionVersion() === version;
+    if (!current()) return "stale";
+    const added = picks.length ? await this.prepareImports(picks, current) : [];
+    if (typeof added === "string") return added;
+    // No network calls inside the transaction. Publish a single directory only
+    // after the full edit succeeds, including all queue and pause updates.
+    const stale = new Error("Project selection changed");
+    try {
+      this.db
+        .transaction(() => {
+          if (!current()) throw stale;
+          const members = new Set(registrations(this.db)!.map((r) => r.repo));
+          if (remove.some((r) => !members.has(r))) throw stale;
+          if (added.length && !addProjects(this.db, added)) throw stale;
+          if (remove.length && !removeProjects(this.db, remove, this.enabled)) throw stale;
+        })
+        .immediate();
+    } catch (error) {
+      if (error === stale) return "stale";
+      throw error;
+    }
+    this.revision++;
+    this.reload();
+    return "selected";
+  }
+
+  private async prepareImports(
+    picks: string[],
+    authorized: () => boolean,
+  ): Promise<ProjectImport[] | "invalid" | "stale"> {
     if (
       !picks.length ||
       picks.length > 50 ||
@@ -162,13 +358,10 @@ export class LoopApps {
       (a) => a.status === "available" && wanted.has(a.key),
     );
     if (selected.length !== wanted.size) return "stale";
+    let matches: (ProjectImport | undefined)[];
     try {
-      const matches = await mapWithConcurrency(
-        selected,
-        4,
-        async (a) => (await this.api.workspaceBranch(a.repo, a.workspace)) === a.branch,
-      );
-      if (!matches.every(Boolean)) return "stale";
+      matches = await mapWithConcurrency(selected, 4, (app) => this.resolve(app, app.restoring));
+      if (!matches.every((app) => app !== undefined)) return "stale";
     } catch (error) {
       if (error instanceof WrongProject) return "stale";
       throw error;
@@ -176,18 +369,23 @@ export class LoopApps {
     if (
       !authorized() ||
       this.stopped("*") ||
-      selected.some((a) => this.stopped(a.repo) || this.repos.includes(a.repo))
+      selected.some((a) => this.stopped(a.repo) !== a.restoring || this.repos.includes(a.repo))
     )
       return "stale";
-    this.db
-      .transaction(() => {
-        for (const { repo, workspace } of selected)
-          this.db.run("INSERT INTO loop_imports(repo,workspace) VALUES(?,?)", [repo, workspace]);
-      })
-      .immediate();
-    for (const { repo, workspace } of selected) {
+    return matches;
+  }
+
+  async importSelected(picks: string[], authorized: () => boolean) {
+    const matches = await this.prepareImports(picks, authorized);
+    if (typeof matches === "string") return matches;
+    if (!authorized() || this.stopped("*") || !addProjects(this.db, matches)) return "stale";
+    for (const { repo, workspace } of matches) {
       this.saved.set(repo, workspace);
       this.repos.push(repo);
+    }
+    if (this.managed) {
+      this.revision++;
+      this.reload();
     }
     return "imported";
   }

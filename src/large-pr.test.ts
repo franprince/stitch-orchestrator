@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { inspectSource, reviewable, sourceScope } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { classify, Metrics, summarize } from "./metrics";
-import { prepareReview } from "./primary-review";
 import { fullName, Queue } from "./queue";
-import { integrationReview } from "./review-model";
+import { prepareReview } from "./review/primary-review";
+import { batchExclusion, integrationReview } from "./review/review-model";
 import { route } from "./review-patch";
 import { type Batch, resultError } from "./worker";
 
@@ -30,6 +30,59 @@ const pull = {
   additions: 113,
   deletions: 113,
 };
+
+test("a complete 2534-line PR passes individual review and result validation", async () => {
+  const file = {
+    ...files[0],
+    additions: 2533,
+    patch: "@@ -1 +1,2533 @@\n-before\n" + Array(2533).fill("+after").join("\n"),
+  };
+  const api = async (path: string) =>
+    path.includes("/files")
+      ? [file]
+      : { ...pull, changed_files: 1, additions: file.additions, deletions: file.deletions };
+  const { item } = await inspectSource(api, repo, pull.number, sha);
+  expect(item?.lines).toBe(2534);
+  const source = { repo, base_sha: base, item: item!, files: [file], concurrent: [] };
+  expect(route(source).reasons).toContain("large-diff");
+  expect(() =>
+    route({ ...source, files: [{ ...file, patch: file.patch.slice(0, -7) }] }),
+  ).toThrow();
+  const oversized = { ...file, patch: file.patch.replace("before", "x".repeat(300_000)) };
+  expect(() => route({ ...source, files: [oversized] })).toThrow("Diff demasiado grande");
+  const small = { paths: ["src/other.ts"], lines: 10 };
+  expect(batchExclusion([], item!)).toBeUndefined();
+  for (const [first, next] of [
+    [item!, small],
+    [small, item!],
+  ]) {
+    expect(batchExclusion([first], next)?.reason).toContain("individual");
+  }
+  const batch: Batch = {
+    repo,
+    id: "solo",
+    base_sha: base,
+    state: "awaiting",
+    attempt: 1,
+    started: Date.now(),
+    items: [item!],
+    review: integrationReview({ items: [item!], attempt: 1 }),
+  };
+  expect(batch.review?.model).toBe("opus");
+  const commit = {
+    parents: [{ sha: base }],
+    commit: { message: "Stitch-Result: solo ok" },
+    files: [file],
+    stats: { total: 2534 },
+  };
+  expect(resultError(batch, commit)).toBeUndefined();
+  for (const total of [undefined, null, -1, 1.5, "2534", Number.MAX_SAFE_INTEGER + 1]) {
+    expect(resultError(batch, { ...commit, stats: { total } })).toContain("inválid");
+  }
+  expect(resultError(batch, { ...commit, files: [{ ...file, patch: undefined }] })).toContain(
+    "incompleto",
+  );
+});
 
 test("REST pagination verifies all paths and the head before an isolated large review", async () => {
   for (const variant of ["ok", "missing", "duplicate", "protected", "new head"]) {
@@ -139,6 +192,7 @@ test("a diff can be evaluated without a filename or language exception", () => {
     "tests/visual/capture.py",
     "ui/PaymentReturnLink.test.tsx",
     "lib/AuthModal.vue",
+    "src/auth/login.ts",
     "app/SessionTokens.kt",
     "new dir/商品.rs",
   ]) {
@@ -148,6 +202,10 @@ test("a diff can be evaluated without a filename or language exception", () => {
     "specs/../spec.md",
     "/etc/passwd",
     ".github/workflows/test.yml",
+    "docs/scripts/ejemplo.md",
+    "tests/secrets.test.ts",
+    "web/manifest.json",
+    "web/vite.config.ts",
     "secrets/prod.json",
     "build/Dockerfile",
     "apps/deployment/service.yaml",

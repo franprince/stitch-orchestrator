@@ -187,6 +187,13 @@ test("reviews pinned patches on a divergent base without checking out or exposin
     const second = commit("b.ts", "additional");
     git("switch", "-q", "--detach", fork);
     const base = commit("a.ts", "concurrent");
+    mkdirSync(join(dir, "src/scripts"));
+    const report = commit("scripts/report.ts", "const columns = 3");
+    expect(route(fromGit("nihongo-renshuu", dir, base, 4, report)).reasons).toContain("code");
+    expect(reviewInput(dir, base, ["4:" + report])).toContain("columns");
+    const unsafe = commit("scripts/report.ts", "await fetch(url)");
+    expect(() => fromGit("nihongo-renshuu", dir, base, 4, unsafe)).toThrow();
+    expect(() => reviewInput(dir, base, ["4:" + unsafe])).toThrow();
     const sensitive = commit("credentials.ts", "excluded");
     writeFileSync(join(dir, "src/a.ts"), "uncommitted");
     const input = reviewInput(dir, base, ["1:" + first, "2:" + second]);
