@@ -651,3 +651,40 @@ test("removeSelected preserves dependency_prs records while hiding the removed a
   expect(after.recent.map((item) => item.repo)).toEqual([ownRepo]);
   expect(after.deferredRepos).toEqual(["brave-video-downloader"]);
 });
+
+test("POST picker saves confirmed deltas with the current catalog and session only", async () => {
+  const { registry, panel } = fixture();
+  await registry.migrate();
+  const sid = "e".repeat(64);
+  panel.sessions.set(sid, { csrf: "picker", expires: Date.now() + 60000 });
+  const handle = (form?: Record<string, string>) =>
+    panel.handle(
+      new Request(endpoint, {
+        headers: { cookie: "__Host-stitch=" + sid, origin: new URL(endpoint).origin },
+        method: form ? "POST" : "GET",
+        body: form && new URLSearchParams(form),
+      }),
+    );
+  const { apps, version } = await (await handle()).json();
+  const pick = apps.find((r: { repo: string }) => r.repo === "second-app").key;
+  const fields = {
+    action: "select",
+    repo: ownRepo,
+    pick,
+    csrf: "picker",
+    version,
+    confirm: "select:1:1",
+  };
+  expect(version).toBeString();
+  expect((await handle({ ...fields, confirm: "select:1:0" })).status).toBe(400);
+  expect((await handle({ ...fields, version: "old" })).status).toBe(409);
+  expect((await handle({ ...fields, csrf: "wrong" })).status).toBe(403);
+  expect(registry.repos).toContain(ownRepo);
+  const result = await handle(fields);
+  expect(result.status).toBe(200);
+  const saved = await result.json();
+  expect(saved.result).toBe("selected");
+  expect(saved.csrf).not.toBe("picker");
+  expect(panel.scopes).toContain("second-app");
+  expect(panel.scopes).not.toContain(ownRepo);
+});
