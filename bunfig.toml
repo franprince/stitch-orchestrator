@@ -1,3 +1,3 @@
+# Bun reads only the bunfig.toml of the current directory, so each test directory needs one.
 [test]
-# Applies to every `bun test` run, however it is started.
 preload = ["./tools/test-guard.ts"]
