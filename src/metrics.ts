@@ -349,24 +349,21 @@ function sanitizeSyncError(error: unknown): string {
 function primarySummary(batch: Batch, pr: number) {
   const result = batch.primaryReviews?.find((v) => v.pr === pr);
   const job = batch.cloud?.jobs.find((j) => j.pr === pr);
-  if (!result && job)
-    return {
-      model: job.reviewer,
-      tier: primaryTier(job.reasons),
-      thresholds: thresholds(batch.selector),
-      reasons: job.reasons,
-      verdict: batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
-      validation: job.validating ? ("pending" as const) : undefined,
-    };
-  if (!result) return;
+  const source = result ?? job;
+  if (!source) return;
   // Never expose paths, free-form model output or prompts in the dashboard.
-  return {
-    model: result.reviewer,
-    tier: primaryTier(result.reasons),
+  const summary = {
+    model: source.reviewer,
+    tier: primaryTier(source.reasons),
     thresholds: thresholds(batch.selector),
-    reasons: result.reasons,
-    verdict: result.verdict,
-    validation: result.validation?.verdict,
+    reasons: source.reasons,
+  };
+  if (result)
+    return { ...summary, verdict: result.verdict, validation: result.validation?.verdict };
+  return {
+    ...summary,
+    verdict: batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
+    validation: job?.validating ? ("pending" as const) : undefined,
   };
 }
 const repoSyncConcurrency = 4;
