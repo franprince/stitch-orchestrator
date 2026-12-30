@@ -72,6 +72,26 @@ export type Board = {
   solutions: Solution[];
   tasks: LoopTask[];
 };
+export function soleLoopTask(board: Board, t: LoopTask) {
+  return !!(
+    t.pr &&
+    !board.readOnly &&
+    !t.ambiguousPR &&
+    !t.remoteArchived &&
+    t.assessment &&
+    t.insights.length &&
+    t.insights.every((k) => board.activeInsights?.some((i) => i.id === k)) &&
+    !board.tasks.some(
+      (o) =>
+        o.id !== t.id &&
+        (o.pr === t.pr || (!o.remoteArchived && o.insights.some((k) => t.insights.includes(k)))),
+    )
+  );
+}
+
+export const occupiesTurn = (t: LoopTask) =>
+  !terminal.has(t.state) && !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state);
+
 type CooldownScope = "shared" | "suggestion";
 export interface LoopAPI {
   bindBackoff?(db: Database): void;

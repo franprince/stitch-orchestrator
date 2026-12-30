@@ -333,16 +333,19 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
         (fresh(check?.updated) || fresh(check?.requested));
       const blocked = row.processing?.status === "blocked" || row.processing?.status === "manual";
       const repair = vote?.verdict === "repair";
+      const active = row.processing?.status === "active";
       const waiting = row.processing?.waitingForLoop || repair || vote?.verdict === "wait";
       const state = merge
         ? "done"
         : verifying
           ? "checking"
-          : blocked
-            ? "hold"
-            : waiting || vote?.verdict === "approve"
-              ? "waiting"
-              : "awaiting";
+          : active
+            ? "awaiting"
+            : blocked
+              ? "hold"
+              : waiting || vote?.verdict === "approve"
+                ? "waiting"
+                : "awaiting";
       const detail = merge
         ? "Loop integró este PR en develop."
         : verifying
@@ -375,7 +378,7 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
             kind: "individual",
             reviewer: vote?.reviewer,
             merge: merge?.result,
-            detail: !merge && repair ? "La revisión pidió cambios. " + detail : detail,
+            detail: !merge && repair && !active ? "La revisión pidió cambios. " + detail : detail,
           },
           check,
         ),

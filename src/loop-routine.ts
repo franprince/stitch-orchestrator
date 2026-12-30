@@ -3,7 +3,7 @@ import type { Item } from "./candidate";
 import { routineResult } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
-import { fingerprint, type LoopEffects } from "./loop-effects";
+import { fingerprint, type LoopEffects, pcOfferCutoff } from "./loop-effects";
 import type { RegressionContext } from "./loop-regression";
 import { decision } from "./primary-review";
 import { fullName } from "./queue";
@@ -55,6 +55,8 @@ export function selectionReady(repo: string, env: Env) {
 }
 
 type Review = {
+  identity?: string;
+  pcOnly?: boolean;
   purpose: "review" | "scope" | "opinion";
   repo: string;
   item: Pick<Item, "pr" | "head_sha" | "paths">;
@@ -96,6 +98,7 @@ type RoutineKey = {
 };
 
 type RoutineTrigger = {
+  pcOnly?: boolean;
   key: RoutineKey;
   config: { id: string; token: string };
   request: typeof fetch;
@@ -116,6 +119,7 @@ export async function triggerRoutine(
     payload,
     meta,
     branchPrefix = "claude/review-",
+    pcOnly,
     offer,
     beforeFire,
     signal,
@@ -151,7 +155,7 @@ export async function triggerRoutine(
       if (!session) throw Error("Unconfirmed routine trigger");
       return JSON.stringify({ id, session, started, ...meta });
     },
-    { trigger: config.id, codexOffer: offer },
+    { trigger: config.id, codexOffer: offer, pcOnly },
     signal,
   );
   return { receipt, fired };
@@ -174,6 +178,7 @@ export function confirmRoutine(
 }
 
 export type CodexOffer = {
+  identity?: string;
   provider: "codex";
   purpose: "scope" | "review" | "opinion";
   feedback?: string;
@@ -199,6 +204,8 @@ export async function routineReview(
     purpose,
     evidence,
     legacyEvidence,
+    identity,
+    pcOnly,
     context,
     proof,
     claimRefresh,
@@ -283,6 +290,7 @@ export async function routineReview(
   const opinion = purpose === "opinion" && /^[a-f0-9]{128}$/.test(evidence);
   if (purpose === "scope" || opinion || (purpose === "review" && proof && context)) {
     const candidate: CodexOffer = {
+      identity,
       provider: "codex",
       purpose,
       pr: item.pr,
@@ -304,6 +312,7 @@ export async function routineReview(
   const { receipt, fired } = transfer
     ? { receipt: transfer, fired: false }
     : await triggerRoutine(effects, {
+        pcOnly,
         key: receiptKey,
         config,
         request,
@@ -315,7 +324,9 @@ export async function routineReview(
   if (receipt.state === "aborted") return { note: "Revisión interrumpida. Se volverá a intentar." };
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry" && receipt.result)
-    return { note: "En cola para Codex en la PC.", queued: true };
+    return receipt.created > pcOfferCutoff()
+      ? { note: "En cola para Codex en la PC.", queued: true }
+      : { note: "Venció el plazo de la PC. Se volverá a verificar el PR." };
   if (receipt.state === "retry")
     return { note: "Claude rechazó el envío. Se reintentará automáticamente." };
   if (receipt.state !== "sent" || !receipt.result)

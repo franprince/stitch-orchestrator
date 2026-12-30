@@ -14,6 +14,7 @@ import {
   Refused,
   StitchLoops,
 } from "./loop-api";
+import { LoopApps } from "./loop-apps";
 import { LoopBudget, loopBudget } from "./loop-budget";
 import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
@@ -26,6 +27,7 @@ import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
 import { prepareReview } from "./primary-review";
+import { occupiedSlots, projectUsage, recordTasks } from "./project-planner";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
 import { fromGitHub } from "./review-patch";
@@ -2401,6 +2403,35 @@ function overflowFixture(status = 429) {
   return { ...s, take };
 }
 const approval = JSON.stringify({ verdict: "approve", path: "", reason: "Cambio verificado." });
+
+test("an expired PC offer leaves the visible queue until a verified renewal", async () => {
+  const s = overflowFixture();
+  const controls = new ReviewControls(s.db);
+  const settings = controls.read();
+  settings.projects = { [repo]: { ci: "auto", reviewer: "codex" } };
+  s.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(settings)]);
+  await s.loops.tick();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  s.db.run("UPDATE loop_effects SET created=?, attempts=3 WHERE kind='routine-review'", [
+    Date.now() - 300000,
+  ]);
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-expired");
+  expect(s.loops.activeTasks()).toEqual([]);
+  expect(await s.take()).toBeNull();
+  await s.loops.tick();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  const job = await s.take();
+  expect(job?.purpose).toBe("review");
+  expect(await s.take()).toBeNull();
+  expect(
+    s.db
+      .query(
+        "SELECT count(*) n,max(attempts) attempts FROM loop_effects WHERE kind='routine-review'",
+      )
+      .get(),
+  ).toEqual({ n: 1, attempts: 3 });
+  expect(s.events).toEqual([]);
+});
 
 test("a Claude 429 transfers exactly once across PCs and restarts, pins the verdict and keeps CI", async () => {
   const s = overflowFixture();
@@ -6482,4 +6513,199 @@ test("Bookmark Save checks only the fixed group until its combined CI releases t
   expect(s.fired).toEqual([]);
   expect(s.messages).toEqual([]);
   expect(s.pr.merged).toBeFalse();
+});
+
+async function independentFixture(limit = 4) {
+  const s = overflowFixture();
+  const apps = new LoopApps(
+    s.db,
+    [repo],
+    () => s.board.workspace,
+    () => false,
+    "test",
+  );
+  apps.api.workspaces = async () => [
+    {
+      name: "workspaces/" + s.board.workspace,
+      repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+    },
+  ];
+  apps.api.workspaceBranch = async () => "develop";
+  await apps.migrate([repo]);
+  s.loops.turns.planner = { db: s.db, limit: () => limit };
+  const controls = new ReviewControls(s.db);
+  const settings = controls.read();
+  settings.projects = { [repo]: { ci: "auto", reviewer: "codex" } };
+  settings.parallelBatches = limit;
+  s.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(settings)]);
+  const working = {
+    ...s.task,
+    id: "working",
+    assessment: "different",
+    insights: ["j"],
+    pr: 9,
+    state: "ACTIVE",
+  };
+  s.board.tasks.push(working);
+  s.board.activeInsights!.push({ ...issue, id: "j" });
+  return { ...s, working };
+}
+
+test("one independent PC review can use a spare turn while the project's writer stays exclusive", async () => {
+  const s = await independentFixture();
+  await s.loops.tick();
+  expect(projectUsage(s.db).active).toMatchObject([{ repo, tasks: 1, pr: 9 }]);
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  const job = await s.take();
+  expect(job?.change.pr).toBe(8);
+  expect(projectUsage(s.db).active[0].reviewPR).toBe(8);
+  expect(occupiedSlots(projectUsage(s.db))).toBe(2);
+  expect(await s.take()).toBeNull();
+  expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-result");
+  await s.boot().tick();
+  expect(s.events).toEqual([]);
+  expect(s.pr.merged).toBeFalse();
+  expect(await s.take()).toBeNull();
+  s.board.tasks.pop();
+  await s.boot().tick();
+  expect(s.pr.merged).toBeTrue();
+});
+
+test("a parallel PC claim refuses stale, ambiguous, shared and over-capacity work", async () => {
+  for (const mode of [
+    "stale",
+    "overlap",
+    "uncertain",
+    "same",
+    "full",
+    "changed",
+    "pause",
+    "policy",
+  ]) {
+    const s = await independentFixture(mode === "full" ? 1 : 4);
+    if (mode === "overlap") s.working.insights = ["i"];
+    if (mode === "uncertain") s.working.ambiguousPR = true;
+    if (mode === "same") s.working.pr = 8;
+    await s.loops.tick();
+    if (mode === "stale") s.db.run("UPDATE project_registry SET observed=0");
+    if (mode === "pause") s.db.run("UPDATE review_controls SET data=json_set(data,'$.paused',1)");
+    if (mode === "policy")
+      s.db.run("UPDATE review_controls SET data=json_remove(data,'$.projects')");
+    if (mode === "changed") {
+      s.task.updated++;
+      recordTasks(s.db, repo, s.board.tasks, s.board);
+    }
+    expect(await s.take(), mode).toBeNull();
+    expect(s.events, mode).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a withdrawn test edit stops driving correction requests, including stored follow-ups", async () => {
+  for (const mode of ["ordinary", "reminder", "response"] as const) {
+    const legacy = mode === "ordinary" ? undefined : stalledBookmark(mode);
+    const s = legacy ?? reviewFixture();
+    const project = legacy ? "bookmark-save" : repo;
+    const rejected = "7".repeat(40);
+    const path = "src/filters.test.tsx";
+    const reason = "Exigir una sincronización de filtros en la prueba.";
+    const key = fingerprint(project, "w", "t", "a", 8);
+    s.db.run("INSERT OR REPLACE INTO loop_regressions VALUES(?,?,?)", [
+      key,
+      mode === "response" ? head : rejected,
+      JSON.stringify({
+        head: rejected,
+        path,
+        reason,
+        baseline: ["old-control"],
+        reminded: !!legacy,
+      }),
+    ]);
+    const client = s.cycle.client!(project, 8, head);
+    s.cycle.client = () => async (url, method, body) => {
+      if (url === "compare/" + base + "..." + rejected + "?per_page=1")
+        return {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          files: [
+            {
+              filename: path,
+              status: "modified",
+              additions: 1,
+              deletions: 1,
+              patch: "@@ -1 +1 @@\n-});\n+}, 15000);",
+            },
+          ],
+        };
+      return client(url, method, body);
+    };
+    const next = legacy?.next ?? (() => s.loops.tick());
+    await next();
+    s.sign("verified");
+    await next();
+    await next();
+    expect(s.messages, mode).toHaveLength(1);
+    expect(s.messages[0]).toContain("comportamiento solicitado en la tarea original");
+    expect(s.messages[0]).not.toContain(reason);
+    expect(s.messages[0]).not.toContain(path);
+    expect(s.pr.merged).toBeFalse();
+    const saved = s.db
+      .query<{ data: string }, [string, string]>(
+        "SELECT data FROM loop_regressions WHERE subject=? AND sha=?",
+      )
+      .get(key, head);
+    expect(JSON.parse(saved!.data).baseline).toEqual(["old-control"]);
+  }
+});
+
+test("every registered mode allows only a static review beside an independent task", async () => {
+  for (const mode of ["individual", "group", "protected", "batch"]) {
+    const s = await independentFixture();
+    s.db.run("UPDATE project_registry SET mode=?", [mode]);
+    s.cycle.batches = mode === "batch" ? [repo] : [];
+    s.board.tasks[1].pr = undefined;
+    await s.loops.tick();
+    const job = await s.take();
+    expect(job?.purpose, mode).toBe("review");
+    const review = JSON.stringify({
+      verdict: "repair",
+      path: "src/calc.ts",
+      reason: "Cubrir el caso cero.",
+    });
+    expect(completeCodex(s.db, { ...job!, review })).toBeTrue();
+    await s.loops.tick();
+    expect(s.events).toEqual([]);
+    expect(s.messages).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+    expect(await s.take()).toBeNull();
+  }
+});
+
+test("the PC atomically rechecks the deadline and independent task after GitHub preflight", async () => {
+  for (const race of ["claim", "expiry", "task", "capacity"]) {
+    const s = await independentFixture();
+    await s.loops.tick();
+    let changed = false;
+    const job = await claimCodex(s.db, s.cycle.env!, () => async (path, method, body) => {
+      if (!changed) {
+        changed = true;
+        if (race === "claim") expect((await s.take())?.purpose).toBe("review");
+        if (race === "expiry")
+          s.db.run("UPDATE loop_effects SET created=? WHERE kind='routine-review'", [
+            Date.now() - 300000,
+          ]);
+        if (race === "task") {
+          s.working.pr = 8;
+          recordTasks(s.db, repo, s.board.tasks, s.board);
+        }
+        if (race === "capacity")
+          s.db.run("UPDATE review_controls SET data=json_set(data,'$.parallelBatches',1)");
+      }
+      return s.api(path, method, body);
+    });
+    expect(changed).toBeTrue();
+    expect(job, race).toBeNull();
+    expect(s.pr.merged).toBeFalse();
+  }
 });

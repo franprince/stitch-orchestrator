@@ -5,36 +5,29 @@ import { dependencyCI, installationFailure } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
 import { githubFeedback } from "./github-review";
-import type { Board, LoopTask } from "./loop-api";
+import { type Board, type LoopTask, soleLoopTask } from "./loop-api";
 import { fingerprint, type LoopEffects, nextRetryAt } from "./loop-effects";
-import { type Regression, regressionRequest } from "./loop-regression";
+import {
+  originalCoverage,
+  type Regression,
+  regressionRequest,
+  withdrawnTests,
+} from "./loop-regression";
 import { routineVote } from "./loop-routine";
 import { loopFallback } from "./managed-ci";
 import type { Row } from "./metrics";
 import { fullName } from "./queue";
-import { oid } from "./review-patch";
+import { oid, rejectedCheckFiles } from "./review-patch";
 
 export const recoveryKind = "bookmark-evidence";
-type Recovery = { kind: "size" | "wait" | "regression"; reason?: string; revision: string };
+type Recovery = {
+  kind: "size" | "wait" | "regression";
+  reason?: string;
+  revision: string;
+  diagnosis?: Pick<Regression, "head" | "path">;
+};
 export const projectFailure =
   "Corregí el fallo de las pruebas de CI de este commit. Conservá las pruebas y los controles existentes.";
-
-export function soleBookmarkTask(board: Board, t: LoopTask) {
-  return !!(
-    t.pr &&
-    !board.readOnly &&
-    !t.ambiguousPR &&
-    !t.remoteArchived &&
-    t.assessment &&
-    t.insights.length &&
-    t.insights.every((k) => board.activeInsights?.some((i) => i.id === k)) &&
-    !board.tasks.some(
-      (o) =>
-        o.id !== t.id &&
-        (o.pr === t.pr || (!o.remoteArchived && o.insights.some((k) => t.insights.includes(k)))),
-    )
-  );
-}
 
 // Only an original task with one live owner may be asked for new evidence.
 // This selects a message, never a review, CI result, branch write or merge.
@@ -60,7 +53,7 @@ export function bookmarkRecovery(
     row.reviewDecision === "CHANGES_REQUESTED" ||
     row.reviewDecision === "REVIEW_REQUIRED" ||
     (row.codexReview && !["APPROVED", "CLEAN"].includes(row.codexReview)) ||
-    !soleBookmarkTask(board, t) ||
+    !soleLoopTask(board, t) ||
     !["FAILED", "COMPLETED"].includes(t.state) ||
     !(t.updated > 0 && now - t.updated >= 15 * 60000)
   )
@@ -91,7 +84,7 @@ export function bookmarkRecovery(
       )
       .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), row.sha);
     if (!reg) return;
-    const { reason } = JSON.parse(reg.data) as Regression;
+    const { reason, head, path } = JSON.parse(reg.data) as Regression;
     if (
       !reason ||
       reason.length > 500 ||
@@ -99,7 +92,7 @@ export function bookmarkRecovery(
       /[<>\x60]|https?:|[\r\n]/i.test(reason)
     )
       return;
-    return { kind: "regression", reason, revision };
+    return { kind: "regression", reason, revision, diagnosis: { head, path } };
   }
   const scope = row.eligibility;
   if (
@@ -215,6 +208,15 @@ export async function recoveryMessage(
         : regressionRequest +
           " La respuesta anterior no publicó el control necesario. Contrastá el problema con develop actualizado. Si la corrección ya está en develop, conservá sus pruebas y verificá el comportamiento con un caso específico de la tarea original.";
     let diagnosis = plan.reason;
+    if (
+      plan.diagnosis &&
+      (await withdrawnTests(files, head, plan.diagnosis, (rejected, kind) =>
+        rejectedCheckFiles(api, base, rejected, kind),
+      ))
+    ) {
+      diagnosis = undefined;
+      request = originalCoverage;
+    }
     if (plan.kind === "regression" && plan.reason === projectFailure) {
       const target = { repo, pr, head, base: p.base.sha, branch: p.head.ref };
       const previous = loopFallback(db, repo, pr, target.branch, head, target.base).previous;

@@ -1,22 +1,23 @@
 import type { Database } from "bun:sqlite";
 import { maxAutoMergeLines } from "./batch-limits";
 import type { BookmarkGroup } from "./bookmark-group";
-import { projectFailure, recoveryKind, soleBookmarkTask } from "./bookmark-recovery";
+import { projectFailure, recoveryKind } from "./bookmark-recovery";
 import { inspectSource, writablePR } from "./candidate";
 import { dependencyCI } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
 import { type API, githubRetryAt, loopPullAPI } from "./github";
 import { githubFeedback } from "./github-review";
-import { type Board, type LoopTask, ownRepo } from "./loop-api";
+import { type Board, type LoopTask, ownRepo, soleLoopTask } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import { loopCI } from "./loop-ci";
 import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
-import { type Regression, regressionReview } from "./loop-regression";
+import { originalCoverage, type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
 import { canAdoptCI, canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
 import { decision, decisionSchema, prepareReview } from "./primary-review";
+import { reviewIdentity } from "./project-planner";
 import { integration } from "./project-registry";
 import { builtins, fullName } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
@@ -148,6 +149,7 @@ export class LoopReview {
     {
       recovery,
       priorRegression,
+      reviewOnly,
       claimRefresh,
       group,
       admissionOnly,
@@ -155,6 +157,7 @@ export class LoopReview {
     }: {
       recovery?: string;
       priorRegression?: Regression;
+      reviewOnly?: boolean;
       group?: BookmarkGroup;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
       admissionOnly?: {
@@ -190,6 +193,8 @@ export class LoopReview {
     const pc = this.effects.prefersCodex(repo, "reviewer");
     const protectedPR = repo === ownRepo || integration(this.db, repo) === "protected";
     const routine = row?.state === "OPEN" && (pc || usesReviewRoutine(repo, env));
+    if (reviewOnly && (!pc || !routine || admissionOnly || recovery || inactive))
+      return hold("Esperando el turno del proyecto.");
     if (!routine && !pc) {
       if (!loopModelAvailable(repo, env)) return hold("Falta configurar Astra o Fable.");
       if (!this.budget.usage().remaining) return noVote();
@@ -282,7 +287,7 @@ export class LoopReview {
       !recovery &&
       !row.rejected &&
       row.scope?.status === "ok" &&
-      soleBookmarkTask(board, t) &&
+      soleLoopTask(board, t) &&
       this.effects.receipt(repo, recoveryKind, subject, requestKey);
     const recheck =
       !!reminder &&
@@ -518,6 +523,14 @@ export class LoopReview {
     } = await regressionReview(proposal.files, sha, priorRegression, (rejected, kind) =>
       rejectedCheckFiles(api, base, rejected, kind),
     );
+    // The reviewer retains the historical diagnosis to assess relevance.
+    // A reminder to the writer must not resurrect a verified withdrawn edit.
+    const withdrawn =
+      priorRegression?.path && regression?.withdrawnTests?.includes(priorRegression.path);
+    const outstanding =
+      withdrawn && priorRegression
+        ? { ...priorRegression, path: undefined, reason: originalCoverage }
+        : priorRegression;
     if (recheck && !missedEvidence) return hold("Falta un control nuevo para el defecto original.");
     const finding =
       feedback.verdict === "block" ||
@@ -570,6 +583,8 @@ export class LoopReview {
           return hold(splitWait);
       }
       const result = await routineReview(this.effects, api, env, this.config.request ?? fetch, {
+        identity: reviewIdentity(board, t),
+        pcOnly: reviewOnly,
         repo,
         item,
         base,
@@ -601,6 +616,10 @@ export class LoopReview {
         },
         signal,
       });
+      // A parallel review can only produce an offer or collect a receipt.
+      // The exclusive pass must independently verify it before any effect.
+      if (reviewOnly)
+        return { ...hold(result.note), queued: result.queued, pending: result.pending };
       if (!result.vote) {
         if (!result.verifiedWait || !priorRegression || !group)
           return { ...hold(result.note), pending: result.pending, queued: result.queued };
@@ -659,10 +678,10 @@ export class LoopReview {
     if (
       (vote?.verdict === "wait" || storedWait !== undefined) &&
       !revisit &&
-      priorRegression &&
-      !priorRegression.reminded &&
-      priorRegression.head !== sha &&
-      oid.test(priorRegression.head) &&
+      outstanding &&
+      !outstanding.reminded &&
+      outstanding.head !== sha &&
+      oid.test(outstanding.head) &&
       regression?.checks.length === 0 &&
       routine &&
       group &&
@@ -678,13 +697,13 @@ export class LoopReview {
       t.state === "COMPLETED" &&
       t.updated > 0 &&
       Date.now() - t.updated >= 15 * 60000 &&
-      soleBookmarkTask(board, t)
+      soleLoopTask(board, t)
     )
       return repair(
         "Sigue pendiente una prueba funcional nueva del objetivo original respecto del commit rechazado. Conservá los controles existentes y cubrí un caso concreto de la funcionalidad solicitada. " +
-          priorRegression.reason,
-        { ...priorRegression, reminded: true },
-        { path: priorRegression.path },
+          outstanding.reason,
+        { ...outstanding, reminded: true },
+        { path: outstanding.path },
       );
     if (!vote) return storedWait === undefined ? noVote() : hold(storedWait);
     const disapproved = !!(
@@ -749,34 +768,40 @@ export class LoopReview {
     if (inactive) return hold("La sugerencia ya no está activa. Se espera confirmar el descarte.");
     // An approval alone cannot clear a defect. Apply this before saving
     // reusable routine proofs, handing off to batches or merging directly.
-    if (priorRegression && !regression?.checks.length && !repairOnly && !row.conflict) {
+    if (outstanding && !regression?.checks.length && !repairOnly && !row.conflict) {
+      if (withdrawn && !blocked && !requested && soleLoopTask(board, t)) {
+        // A fresh, in-scope finding remains actionable on its own merits.
+        if (vote.verdict === "repair" && item.paths.includes(vote.path))
+          return repair(vote.reason, await defect(vote.reason, vote.path), { path: vote.path });
+        return repair(originalCoverage, { ...outstanding, reminded: true });
+      }
       // A base sync can change the head without adding a single test. A
       // verified new revision can receive one request under its own fix key.
       if (
-        priorRegression.reminded &&
+        outstanding.reminded &&
         group &&
         !admissionOnly &&
         !revisit &&
         !requested &&
         !row.rejected &&
         !feedback.requested &&
-        soleBookmarkTask(board, t)
+        soleLoopTask(board, t)
       )
         return repair(
           vote.verdict === "repair"
             ? vote.reason
             : "El commit nuevo sigue sin una aserción de regresión nueva o reforzada frente al defecto original. Sincronizá develop sin modificar sus controles y cubrí un caso concreto del comportamiento original. " +
-                priorRegression.reason,
-          priorRegression,
-          { path: vote.verdict === "repair" ? vote.path : priorRegression.path },
+                outstanding.reason,
+          outstanding,
+          { path: vote.verdict === "repair" ? vote.path : outstanding.path },
         );
-      if (priorRegression.reminded)
+      if (outstanding.reminded)
         return hold("Falta un control de regresión nuevo o reforzado para el defecto original.");
       return repair(
         "Falta el control de regresión. Usá una aserción en un archivo de pruebas, una regla de lint con nivel de error o un validador que falle al detectar el problema. " +
-          priorRegression.reason,
-        { ...priorRegression, reminded: true },
-        { path: priorRegression.path },
+          outstanding.reason,
+        { ...outstanding, reminded: true },
+        { path: outstanding.path },
       );
     }
     if (vote.verdict === "repair" || blocked || repairOnly) {
