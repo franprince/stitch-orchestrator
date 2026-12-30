@@ -42,22 +42,40 @@ export function codexSummary(body: unknown, head: string) {
   }
 }
 
-function page(data: any): any[] {
+function page(data: any, allowFull = false): any[] {
   if (
     !Array.isArray(data) ||
-    data.length >= 100 ||
+    data.length > (allowFull ? 100 : 99) ||
     data.some((r) => !Number.isSafeInteger(r?.id) || r.id < 1 || !r.user?.login)
   )
     throw Error("Listado de reviews incompleto");
   return data;
 }
+// The review bot edits a single old comment in place. Read through the
+// first short page, refusing overlaps or a full last page at our read limit.
+async function discussion(api: API, pr: number) {
+  const path = "issues/" + pr + "/comments?per_page=100";
+  const comments = [];
+  const ids = new Set<number>();
+  for (let n = 1; n <= 3; n++) {
+    const rows = page(await api(n === 1 ? path : path + "&page=" + n), n < 3);
+    for (const row of rows) {
+      if (ids.has(row.id)) throw Error("Comentarios de GitHub duplicados");
+      ids.add(row.id);
+      comments.push(row);
+    }
+    if (rows.length < 100) break;
+  }
+  return comments;
+}
+
 export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha">) {
   const path = "pulls/" + item.pr;
   const [issueComments, rawReviews] = await Promise.all([
-    api("issues/" + item.pr + "/comments?per_page=100"),
+    discussion(api, item.pr),
     api(path + "/reviews?per_page=100"),
   ]);
-  const summaries = page(issueComments)
+  const summaries = issueComments
     .filter((c) => codexBot(c.user.login, c.user.type))
     .map((c) => ({
       id: c.id as number,

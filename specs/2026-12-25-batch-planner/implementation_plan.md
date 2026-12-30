@@ -58,4 +58,16 @@ Separate project ownership from PR capacity in project-planner.ts. Keep task-onl
 
 ## Oldest actionable PR in each project
 
-For criterion 17, collect createdAt in Metrics. Order visits, PC offers and approved candidates within the existing scheduler. Keep the existing REST jobs ordered by creation. For 18, reconcile the final review decision with SQLite selection and admission state, preserving independent ownership. Distinguish passive outcomes from protected work in LoopReview. For 19, count open sources in the existing advice inventory, guard task dispatch and explain the limit and age in the dashboard. Use in-memory SQLite fixtures and simulated GitHub responses before running CI parity locally.
+For criterion 17, collect createdAt in Metrics. Order visits, PC offers and approved candidates within the existing scheduler. Keep the existing REST jobs ordered by creation.
+
+For [18](spec.md#holds-and-individual-selections), reconcile the individual selection and admission in SQLite. Check the operator hold by PR number and the review decision by head. Exercise restart, a new head, an expired wait and an unrelated candidate while preserving independent claims.
+
+For [19](spec.md#automatic-task-starts), count linked open sources in the advice inventory before automatic dispatch. Exercise a duplicate link, a draft, a closed PR, a custom threshold, zero and a full Loop queue. Vary batch size independently. Show the wait and PR age in the dashboard. Use in-memory SQLite fixtures and simulated GitHub responses.
+
+## Finishing approved PRs
+
+Follow-up authorized by Fran. Relate the latest review receipt and GitHub check summary to each current task and head in LoopCycle (20). Consume scheduling hints only on inspection. Split passive synchronization delays from accepted updates at the protected writer, using the existing durable block and admission transaction (21). Finish individual selections promptly and keep the group collection window (22). Verify through simulated reviews, SQLite restarts and CI transitions, then compare production merges against the pre-deployment inventory.
+
+For criterion 23, cover the observed 59-comment discussion and the next page for long-lived PRs. Read bounded comment pages, validate identity and reject incomplete evidence at the writer. Keep the existing review timeout for genuinely unanswered requests.
+
+For criterion 24, isolate the exact FORBIDDEN field path, retry the same page without the rollup and remember that capability per project for 15 minutes. Reuse the ordinary review and required-job paths.

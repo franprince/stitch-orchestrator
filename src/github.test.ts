@@ -288,6 +288,8 @@ test("orchestratorReviewAPI and loopPullAPI share PR read rules while enforcing 
     "pulls/8",
     "branches/develop",
     "issues/8/comments?per_page=100",
+    "issues/8/comments?per_page=100&page=2",
+    "issues/8/comments?per_page=100&page=3",
     "pulls/8/reviews?per_page=100",
     "pulls/8/comments?per_page=100",
     reviewRef,
@@ -318,6 +320,9 @@ test("orchestratorReviewAPI and loopPullAPI share PR read rules while enforcing 
   const rejectedInBoth: Array<[string, string]> = [
     ["pulls/9", "GET"],
     ["issues/9/comments?per_page=100", "GET"],
+    ["issues/9/comments?per_page=100&page=2", "GET"],
+    ["issues/8/comments?per_page=100&page=4", "GET"],
+    ["issues/8/comments?per_page=100&page=2", "POST"],
     ["pulls/9/files?per_page=100", "GET"],
     ["pulls/8/files?per_page=100&page=1", "GET"],
     ["pulls/8/files?per_page=100&page=4", "GET"],

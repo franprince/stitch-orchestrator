@@ -1151,3 +1151,49 @@ test("automatic merge re-reads feedback after CI and aborts when an objection ar
     });
   }
 });
+
+test("required review is a temporary wait until approval on the same SHA", async () => {
+  const { manual, state } = automatic();
+  expect(
+    await manual.advance({ ...linked, reviewDecision: "REVIEW_REQUIRED" }, () => true, allowScope),
+  ).toBe("review_pending");
+  expect(state.writes).toEqual([]);
+  await manual.advance({ ...linked, reviewDecision: "APPROVED" }, () => true, allowScope);
+  expect(state.writes).toEqual([[num, sha]]);
+});
+
+test("a refresh slot occupied by another PR yields, while the same head waits for its write", async () => {
+  const { manual, state, controls } = automatic();
+  state.pull.base = { ref: "develop", sha: other };
+  const db = new Queue().db;
+  const boot = () => new OrchestratorReviews(db, controls, manual.client, manual.mergePull);
+  const first = boot();
+  const now = Date.now();
+  db.run("INSERT INTO orchestrator_refreshes VALUES(?,?,?,?)", [num + 1, sha, other, now]);
+  expect(first.nextRefreshAt()).toBe(now + 300000);
+  expect(await first.advance(linked, authorized, allowScope)).toBe("refreshing");
+  db.run("UPDATE orchestrator_refreshes SET num=?", [num]);
+  expect(await boot().advance(linked, authorized, allowScope)).toBe("waiting");
+  expect(state.writes).toEqual([]);
+});
+
+test("a live bot review retains the turn even before GraphQL reports it", async () => {
+  for (const codexReview of ["CLEAN", "RUNNING"] as const) {
+    const { manual, state, ok } = automatic();
+    state.reviews = [];
+    state.comments = [
+      {
+        id: 100,
+        user: ok.user,
+        body:
+          "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+          JSON.stringify({ code_review: { commit_sha: sha, status: "running" } }) +
+          " -->\n",
+      },
+    ];
+    expect(await manual.advance({ ...linked, codexReview }, authorized, allowScope)).toBe(
+      "waiting",
+    );
+    expect(state.writes).toEqual([]);
+  }
+});

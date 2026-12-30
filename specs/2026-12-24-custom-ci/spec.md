@@ -1,5 +1,9 @@
 # PC fallback for existing PR workflows
 
+Status — Done
+
+Rollout — [Pending next image refresh](tasks.md#rollout)
+
 Fran authorized implementation, merge, deployment and verification across the managed registry including new imports. Keep private billing recovery on the PC and preserve GitHub as the first runner. Use existing PR jobs and required checks. Preserve manual production publication and existing review and API budgets. No arbitrary account scans or execution of a checkout on the host.
 
 1. Discover compatible Ubuntu workflows on develop, preserving names, steps, conditions, dependencies and deployment jobs. Adapt only the PR trigger and runner selection through a verified setup PR. Exclude privileged or ambiguous configurations.

@@ -90,3 +90,4 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 
 - [x] Verify equivalent profiles under unrelated names, skipped jobs, stale inputs and replacement gate decisions.
 - [x] Run offline PC dispatcher and worker tests. Exercise installation profiles independently of repository membership.
+- [x] Document the default worker gate and the separate direct Loop exception for newly imported projects.
