@@ -37,11 +37,62 @@ type Status =
   | "merged";
 type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
 const reasonCodes = new Set<string>(DEPENDABOT_REASON_CODES);
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+function isRefusal(value: unknown): value is { run: number; attempt: number; checkIds: number[] } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    isPositiveInt(record.run) &&
+    isPositiveInt(record.attempt) &&
+    Array.isArray(record.checkIds) &&
+    record.checkIds.length > 0 &&
+    record.checkIds.every(isPositiveInt)
+  );
+}
 function parsePC(raw: string | null | undefined): { pc?: PCRequest; invalid?: true } {
   if (raw == null) return {};
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { invalid: true };
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRefusal(parsed)) return { invalid: true };
+    const record = parsed as Record<string, unknown>;
+    if (
+      record.custom !== undefined &&
+      (!Array.isArray(record.custom) ||
+        !record.custom.length ||
+        !record.custom.every((item) => {
+          if (!isRefusal(item)) return false;
+          const flow = item as Record<string, unknown>;
+          return (
+            typeof flow.workflow === "string" &&
+            flow.workflow.length > 0 &&
+            Array.isArray(flow.jobs) &&
+            flow.jobs.length > 0 &&
+            flow.jobs.every((job) => typeof job === "string" && job.length > 0)
+          );
+        }))
+    ) {
+      return { invalid: true };
+    }
+    if (record.direct !== undefined && record.direct !== true) return { invalid: true };
+    if (record.inactive !== undefined && typeof record.inactive !== "boolean") {
+      return { invalid: true };
+    }
+    if (record.thermal !== undefined) {
+      if (!record.thermal || typeof record.thermal !== "object" || Array.isArray(record.thermal)) {
+        return { invalid: true };
+      }
+      const thermal = record.thermal as Record<string, unknown>;
+      if (
+        !isPositiveInt(thermal.run) ||
+        !isPositiveInt(thermal.job) ||
+        typeof thermal.until !== "number" ||
+        !Number.isFinite(thermal.until)
+      ) {
+        return { invalid: true };
+      }
+    }
     return { pc: parsed as PCRequest };
   } catch {
     return { invalid: true };

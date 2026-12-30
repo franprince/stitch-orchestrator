@@ -2430,8 +2430,20 @@ test("Dependencies recording and displaying failure reasons does not alter CI ev
   }
 });
 
-test("Dependencies blocks empty-string and corrupt PC evidence without merging or dispatching, even after retry", async () => {
-  const corruptValues = ["", "{corrupt-json:SECRET_PC_TOKEN_123", JSON.stringify([1, 2])];
+test("Dependencies blocks empty-string, corrupt, and incomplete PC evidence without querying CI, merging, or dispatching, even after retry", async () => {
+  const corruptValues = [
+    "",
+    "{corrupt-json:SECRET_PC_TOKEN_123",
+    JSON.stringify([1, 2]),
+    JSON.stringify({}),
+    JSON.stringify({ run: 42 }),
+    JSON.stringify({ run: 42, attempt: 1 }),
+    JSON.stringify({ run: 42, attempt: 1, checkIds: [] }),
+    JSON.stringify({ run: 0, attempt: 1, checkIds: [60] }),
+    JSON.stringify({ run: 42, attempt: 1, checkIds: ["60"] }),
+    JSON.stringify({ run: 42, attempt: 1, checkIds: [60], custom: [] }),
+    JSON.stringify({ run: 42, attempt: 1, checkIds: [60], thermal: { run: 42 } }),
+  ];
   const expectBlockedPCAlert = (f: ReturnType<typeof fixture>, rawPC: string) => {
     const item = dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12);
     expect(item).toMatchObject({
@@ -2445,8 +2457,20 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
     expect(message).not.toContain("archivos permitidos");
     if (rawPC) expect(message).not.toContain(rawPC);
   };
+  const trackedWorker = (f: ReturnType<typeof fixture>) => {
+    const ciReads: string[] = [];
+    const worker = new Dependencies(f.db, [store], (r) =>
+      r === store
+        ? async (path, method, body) => {
+            if (path.startsWith("actions/") || path.includes("/jobs?")) ciReads.push(path);
+            return f.api(path, method, body);
+          }
+        : async () => [],
+    );
+    return { worker, ciReads };
+  };
 
-  // 1. Passing CI must stay blocked and never merge, even after cooldown retry.
+  // 1. Passing CI must stay blocked before querying CI and never merge, even after cooldown retry.
   for (const rawPC of corruptValues) {
     const f = fixture();
     await f.vote("approve");
@@ -2461,9 +2485,11 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
       0,
       rawPC,
     ]);
+    const { worker, ciReads } = trackedWorker(f);
 
-    await f.worker.tick();
+    await worker.tick();
 
+    expect(ciReads).toEqual([]);
     expect(f.writes).toEqual([]);
     expect(requests(f.db, [store])).toEqual([]);
     expect(
@@ -2476,8 +2502,9 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
     expectBlockedPCAlert(f, rawPC);
 
     f.expire();
-    await f.worker.tick();
+    await worker.tick();
 
+    expect(ciReads).toEqual([]);
     expect(f.writes).toEqual([]);
     expect(requests(f.db, [store])).toEqual([]);
     expect(
@@ -2490,7 +2517,7 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
     expectBlockedPCAlert(f, rawPC);
   }
 
-  // 2. Unstarted failing CI must stay blocked and never dispatch a PC request, even after retry.
+  // 2. Unstarted failing CI must stay blocked before querying CI and never dispatch a PC request, even after retry.
   for (const rawPC of corruptValues) {
     const f = fixture();
     f.run.conclusion = "failure";
@@ -2511,9 +2538,11 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
       0,
       rawPC,
     ]);
+    const { worker, ciReads } = trackedWorker(f);
 
-    await f.worker.tick();
+    await worker.tick();
 
+    expect(ciReads).toEqual([]);
     expect(f.writes).toEqual([]);
     expect(requests(f.db, [store])).toEqual([]);
     expect(
@@ -2526,8 +2555,9 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
     expectBlockedPCAlert(f, rawPC);
 
     f.expire();
-    await f.worker.tick();
+    await worker.tick();
 
+    expect(ciReads).toEqual([]);
     expect(f.writes).toEqual([]);
     expect(requests(f.db, [store])).toEqual([]);
     expect(
