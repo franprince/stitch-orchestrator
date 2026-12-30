@@ -114,7 +114,7 @@
       const detail =
         b.prs.length === 1
           ? ["PR " + numbers(b), batch?.items[0]?.title].filter(Boolean).join(" · ")
-          : "Lote · " + numbers(b);
+          : "PRs " + numbers(b);
       add(b, title, detail, "Hace " + age(b.started));
     }
     for (const t of loops) {
@@ -124,7 +124,7 @@
         { ...t, stale },
         status(t),
         t.title,
-        t.updated ? "Actualizado hace " + age(t.updated) : "",
+        t.updated ? "Hace " + age(t.updated) : "",
         waiting,
         "loops",
       );
@@ -148,7 +148,7 @@
         d,
         "Dependabot · " + (dependabotStates[d.status]?.[0] ?? d.status),
         "PR #" + d.pr,
-        "Actualizado hace " + age(d.updated),
+        "Hace " + age(d.updated),
         ["waiting", "blocked", "unresolved"].includes(d.status),
       );
     for (const work of usage?.active ?? []) {

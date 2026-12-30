@@ -4018,8 +4018,9 @@ export class Worker {
 
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
-      await this.activity.run(b.repo + " · Verificar lote " + b.id.slice(0, 7), () =>
-        this.step(b, false, participants),
+      await this.activity.run(
+        b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
+        () => this.step(b, false, participants),
       );
     } catch (error) {
       if (!(error instanceof CIReadUnavailable)) throw error;
@@ -4288,7 +4289,7 @@ export class Worker {
   private async planProject(repo: Repo, participants: Repo[], expired?: Batch) {
     this.planNotes.startPlanning(repo);
     try {
-      await this.activity.run(repo + " · Evaluar PRs y preparar el próximo lote", () =>
+      await this.activity.run(repo + " · Evaluar PRs para la próxima integración", () =>
         this.dispatch(repo, participants, expired),
       );
     } catch (error) {
@@ -4296,7 +4297,8 @@ export class Worker {
       if (this.budget(participants).activeRepos.includes(repo)) throw error;
       this.note(repo, {
         status: "blocked",
-        reason: "El worker no pudo preparar el lote. Volverá a intentarlo en el próximo ciclo.",
+        reason:
+          "El worker no pudo preparar la integración. Volverá a intentarlo en el próximo ciclo.",
       });
       console.warn(
         "Cannot prepare batch",

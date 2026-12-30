@@ -350,7 +350,7 @@ function unblockDialog(rows) {
       pickerCooldown.replaceChildren();
     }
     panel.replaceChildren(picker);
-    showDetail("Desbloquear en lote", panel);
+    showDetail("Desbloquear PRs", panel);
   }
 
   next.onclick = () => {

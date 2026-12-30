@@ -76,14 +76,14 @@ export function previousAttempt(batch: Batch, row: Pull): Processing {
   if (code) {
     const reason = formatBatchReason(batch);
     if (manualReasonCodes.has(code)) return manual(recovery?.reason || reason);
-    return blocked(reason || recovery?.reason || "El lote anterior sigue en espera.");
+    return blocked(reason || recovery?.reason || "La integración anterior sigue en espera.");
   }
   if (/manual|inspección/i.test(message)) return manual(recovery?.reason ?? message);
   return blocked(
     formatKnownBatchReason({ message }) ||
       recovery?.reason ||
       message ||
-      "El lote anterior sigue en espera.",
+      "La integración anterior sigue en espera.",
   );
 }
 

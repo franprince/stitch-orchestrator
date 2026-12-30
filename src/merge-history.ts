@@ -1,0 +1,150 @@
+import type { Database } from "bun:sqlite";
+import type { Repo } from "./queue";
+
+export const mergeFields =
+  "number title state updatedAt mergedAt author{login} baseRefName headRefName mergeCommit{oid}";
+export type MergedPull = {
+  number: number;
+  title: string;
+  state: string;
+  updatedAt: string;
+  mergedAt: string | null;
+  author?: { login: string } | null;
+  baseRefName: string;
+  headRefName: string;
+  mergeCommit?: { oid: string } | null;
+};
+type Entry = {
+  repo: string;
+  num: number;
+  title: string;
+  author: string | null;
+  base: string;
+  branch: string;
+  merged: number;
+  sha: string | null;
+};
+type Page = { nodes: MergedPull[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
+
+// Read-only GitHub history has a wider scope than the PRs that Stitch may process.
+// A source closed after a combined merge is not itself a GitHub merge.
+export class MergeHistory {
+  constructor(private db: Database) {
+    db.run(`
+      CREATE TABLE IF NOT EXISTS github_merges(
+        repo TEXT NOT NULL, num INTEGER NOT NULL, title TEXT NOT NULL, author TEXT,
+        base TEXT NOT NULL, branch TEXT NOT NULL, merged INTEGER NOT NULL, sha TEXT,
+        updated INTEGER NOT NULL, PRIMARY KEY(repo,num)
+      );
+      CREATE INDEX IF NOT EXISTS idx_github_merges_time ON github_merges(merged DESC,repo,num DESC);
+      CREATE INDEX IF NOT EXISTS idx_github_merges_repo ON github_merges(repo,merged DESC,num DESC);
+      CREATE TABLE IF NOT EXISTS github_merge_history(repo TEXT PRIMARY KEY, cursor TEXT);
+    `);
+  }
+
+  save(repo: Repo, pulls: Iterable<MergedPull>) {
+    const insert = this.db.query(`INSERT INTO github_merges VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(repo,num) DO UPDATE SET title=excluded.title, author=excluded.author,
+        base=excluded.base, branch=excluded.branch, merged=excluded.merged, sha=excluded.sha, updated=excluded.updated
+      WHERE excluded.updated > github_merges.updated`);
+    for (const p of pulls) {
+      if (p.state !== "MERGED" || !p.mergedAt) continue;
+      const merged = Date.parse(p.mergedAt);
+      if (!Number.isFinite(merged)) continue;
+      insert.run(
+        repo,
+        p.number,
+        p.title,
+        p.author?.login ?? null,
+        p.baseRefName,
+        p.headRefName,
+        merged,
+        p.mergeCommit?.oid ?? null,
+        Date.parse(p.updatedAt),
+      );
+    }
+  }
+
+  recordCursor(repo: Repo, cursor: string | null) {
+    this.db.run("INSERT OR REPLACE INTO github_merge_history VALUES(?,?)", [repo, cursor]);
+  }
+
+  // Existing databases have an incremental cutoff but no history. Read one light
+  // page per refresh, with stable creation order so later comments don't move PRs.
+  async backfill(
+    repo: Repo,
+    read: (cursor: string | null) => Promise<Page>,
+    stopped: () => boolean,
+  ) {
+    const progress = this.db
+      .query<{ cursor: string | null }, [string]>(
+        "SELECT cursor FROM github_merge_history WHERE repo=?",
+      )
+      .get(repo);
+    if (progress?.cursor === null || stopped()) return;
+    const { nodes, pageInfo } = await read(progress?.cursor ?? null);
+    if (stopped()) return;
+    if (
+      nodes.some(
+        (p) => p.state !== "MERGED" || !p.mergedAt || !Number.isFinite(Date.parse(p.mergedAt)),
+      )
+    )
+      throw Error("Incomplete GitHub merge page");
+    if (pageInfo.hasNextPage && (!pageInfo.endCursor || pageInfo.endCursor === progress?.cursor))
+      throw Error("Missing GitHub merge cursor");
+    this.db.transaction(() => {
+      this.save(repo, nodes);
+      this.recordCursor(repo, pageInfo.hasNextPage ? pageInfo.endCursor : null);
+    })();
+  }
+
+  list(repos: Repo[], params = new URLSearchParams()) {
+    const requested = params.get("repo");
+    const scope = [...new Set(repos.filter((r) => !requested || r === requested))];
+    const keys = scope.map(() => "?").join(",") || "NULL";
+    const clauses = ["repo IN (" + keys + ")"];
+    const values: (string | number)[] = [...scope];
+    const base = params.get("base");
+    if (base) {
+      clauses.push("base=?");
+      values.push(base);
+    }
+    const q = params.get("q")?.trim();
+    if (q) {
+      if (/^#?\d+$/.test(q)) {
+        clauses.push("num=?");
+        values.push(q.replace(/^#/, ""));
+      } else {
+        clauses.push(
+          "instr(lower(repo||' '||title||' @'||coalesce(author,'')||' '||branch||' '||base||' '||coalesce(sha,'')),lower(?))>0",
+        );
+        values.push(q);
+      }
+    }
+    const where = " FROM github_merges WHERE " + clauses.join(" AND ");
+    const total = this.db
+      .query<{ total: number }, (string | number)[]>("SELECT count(*) total" + where)
+      .get(...values)!.total;
+    const pageSize = 10;
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const n = Number(params.get("page"));
+    const page = Number.isSafeInteger(n) ? Math.max(0, Math.min(n, pages - 1)) : 0;
+    const order = params.get("order") === "old" ? "merged,repo,num" : "merged DESC,repo,num DESC";
+    const items = this.db
+      .query<Entry, (string | number)[]>(
+        "SELECT repo,num,title,author,base,branch,merged,sha" +
+          where +
+          " ORDER BY " +
+          order +
+          " LIMIT ? OFFSET ?",
+      )
+      .all(...values, pageSize, page * pageSize);
+    const complete = this.db
+      .query<{ repo: string }, string[]>(
+        "SELECT repo FROM github_merge_history WHERE cursor IS NULL AND repo IN (" + keys + ")",
+      )
+      .all(...scope);
+    const pending = scope.filter((r) => !complete.some((row) => row.repo === r));
+    return { items, total, page, pageSize, pages, pending };
+  }
+}
