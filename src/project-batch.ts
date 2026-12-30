@@ -273,6 +273,9 @@ export class ProjectBatch {
             "Revisión pendiente tras actualizar · quedan " + remaining + " min de turno individual."
           );
         }
+        if (this.now - (this.state.since ?? 0) > separateMs) {
+          return "Respaldo individual · ventana vencida.";
+        }
         const remaining =
           this.state.since !== undefined
             ? Math.max(0, Math.ceil((this.state.since + separateMs - this.now) / 60000))

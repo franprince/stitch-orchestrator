@@ -12,6 +12,7 @@ import {
   compatible,
   hasIndividualTurn,
   ProjectBatch,
+  separateMs,
 } from "./project-batch";
 import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { publishSelection } from "./project-publication";
@@ -973,6 +974,66 @@ test("description reports an expired individual turn once reviewUntil is reached
   expect(next.description(8)).toBeUndefined();
   expect(next.solo(9, sha(9))).toBeTrue();
   expect(next.description(9)).toBe("Respaldo individual en curso · quedan 45 min de ventana.");
+});
+
+test("description contrasts expired 45-minute solo fallback and 15-minute review turn before the next worker cycle", async () => {
+  const s = fixture();
+  const now = Date.now() - separateMs - 2 * 60_000;
+  s.config.changed = true;
+  await s.tick(2, now);
+  expect(s.boot(now).solo(8, sha(8))).toBeTrue();
+
+  const soloUntil = now + separateMs;
+
+  // Before and at the 45-minute boundary, allocation still considers the solo turn active.
+  expect(hasIndividualTurn(s.db, repo, "w", soloUntil - 1)).toBeTrue();
+  expect(s.boot(soloUntil - 1).description(8)).toBe(
+    "Respaldo individual en curso · quedan 1 min de ventana.",
+  );
+  expect(hasIndividualTurn(s.db, repo, "w", soloUntil)).toBeTrue();
+  expect(s.boot(soloUntil).description(8)).toBe("Respaldo individual en curso.");
+
+  // Once 45 minutes are exceeded (before the next worker cycle), allocation already treats the turn as expired.
+  for (const at of [soloUntil + 1, soloUntil + 60_000]) {
+    expect(hasIndividualTurn(s.db, repo, "w", at)).toBeFalse();
+    const expired = s.boot(at);
+    expect(expired.description(8)).toBe("Respaldo individual · ventana vencida.");
+    expect(expired.description(9)).toBe("En cola de respaldo individual (puesto 2).");
+  }
+
+  // Next worker cycle drops expired PR #8 and hands solo fallback to PR #9.
+  const handoffAt = soloUntil + 1;
+  await s.tick(0, handoffAt);
+  const handoff = s.boot(handoffAt);
+  expect(handoff.description(8)).toBeUndefined();
+  expect(handoff.solo(9, sha(9))).toBeTrue();
+  expect(hasIndividualTurn(s.db, repo, "w", handoffAt)).toBeTrue();
+  expect(handoff.description(9)).toBe("Respaldo individual en curso · quedan 45 min de ventana.");
+
+  // Contrast with a 15-minute pending-review turn on PR #9 after an update receipt.
+  const effects = new LoopEffects(s.db);
+  const receipt = await effects.once(repo, "loop-update-branch", "w/pr/9", "update", async () =>
+    sha(9),
+  );
+  if (receipt.state !== "sent") throw Error("expected sent receipt");
+  const reviewUntil = receipt.created + 15 * 60_000;
+  s.heads.set(9, sha(39));
+  await s.tick(0, receipt.created + 60_000);
+
+  expect(hasIndividualTurn(s.db, repo, "w", reviewUntil - 1)).toBeTrue();
+  expect(s.boot(reviewUntil - 1).description(9)).toBe(
+    "Revisión pendiente tras actualizar · quedan 1 min de turno individual.",
+  );
+
+  // At reviewUntil (before the next worker cycle), allocation already treats the review turn as expired.
+  expect(hasIndividualTurn(s.db, repo, "w", reviewUntil)).toBeFalse();
+  expect(s.boot(reviewUntil).description(9)).toBe(
+    "Revisión pendiente tras actualizar · turno individual vencido.",
+  );
+
+  // Next worker cycle drops the expired review turn.
+  await s.tick(0, reviewUntil);
+  expect(s.boot(reviewUntil).description(9)).toBeUndefined();
 });
 
 test("an outdated GitHub test merge refreshes only selected stale sources and cannot create an integration", async () => {
