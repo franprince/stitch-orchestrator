@@ -2429,3 +2429,148 @@ test("denied develop metadata is optional and never supplies partial PR data", a
   expect(calls).toEqual([true, false]);
   expect(metrics.rows().map((r) => [r.num, r.developOid])).toEqual([[8, undefined]]);
 });
+
+test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILURE and back without revision or updatedAt changes", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+  const headSha = "sha-ci-21";
+  const prWithRollup = (state: string) => ({
+    ...makePR(21, {
+      updatedAt: olderUpdated,
+      headRefOid: headSha,
+      baseRefName: "develop",
+      baseRefOid: "base-dev-21",
+      mergeable: "MERGEABLE",
+    }),
+    commits: {
+      totalCount: 1,
+      nodes: [{ commit: { oid: headSha, statusCheckRollup: { state } } }],
+    },
+  });
+
+  // Initial sync caches PR #21 with a green CI rollup (ciHead = headSha).
+  await metrics.sync(repo, (async () =>
+    pageResponse([prWithRollup("SUCCESS")], false, null)) as unknown as typeof fetch);
+  expect(metrics.pullRows(repo, 21)[0].ciHead).toBe(headSha);
+
+  const runLightweightRollup = async (state: string) => {
+    db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+    const queries: string[] = [];
+    await metrics.sync(repo, (async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      queries.push(body.query);
+      if (body.query.includes("query OpenPRConflicts")) {
+        return pageResponse(
+          [
+            {
+              number: 21,
+              state: "OPEN",
+              updatedAt: olderUpdated,
+              headRefName: "stitch/pr-21",
+              headRefOid: headSha,
+              baseRefName: "develop",
+              baseRefOid: "base-dev-21",
+              isCrossRepository: false,
+              mergeable: "MERGEABLE",
+              ...(body.query.includes("statusCheckRollup") && {
+                commits: {
+                  nodes: [{ commit: { oid: headSha, statusCheckRollup: { state } } }],
+                },
+              }),
+            },
+          ],
+          false,
+          null,
+        );
+      }
+      return pageResponse(
+        [makePR(900, { state: "CLOSED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+        true,
+        "c-stale",
+      );
+    }) as typeof fetch);
+    return queries;
+  };
+
+  // CI changes from SUCCESS to FAILURE with the exact same revision and updatedAt.
+  const failQueries = await runLightweightRollup("FAILURE");
+  expect(failQueries).toHaveLength(2);
+  expect(failQueries[1]).toContain("query OpenPRConflicts");
+  expect(failQueries[1]).toContain("statusCheckRollup");
+  expect(metrics.pullRows(repo, 21)[0].ciHead).toBeUndefined();
+  const storedAfterFailure = db
+    .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
+    .get(repo, 21)?.data;
+  expect(storedAfterFailure).toBe(JSON.stringify(summarize(prWithRollup("FAILURE"), repo)));
+
+  // CI recovers from FAILURE back to SUCCESS with the exact same revision and updatedAt.
+  const passQueries = await runLightweightRollup("SUCCESS");
+  expect(passQueries).toHaveLength(2);
+  expect(passQueries[1]).toContain("query OpenPRConflicts");
+  expect(metrics.pullRows(repo, 21)[0].ciHead).toBe(headSha);
+  const storedAfterSuccess = db
+    .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
+    .get(repo, 21)?.data;
+  expect(storedAfterSuccess).toBe(JSON.stringify(summarize(prWithRollup("SUCCESS"), repo)));
+
+  // If statusCheckRollup is denied during OpenPRConflicts, retry without rollup and discard stale ciHead.
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  const openConflictHints: boolean[] = [];
+  await metrics.sync(repo, (async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (body.query.includes("query OpenPRConflicts")) {
+      const hasRollup = body.query.includes("statusCheckRollup");
+      openConflictHints.push(hasRollup);
+      if (hasRollup) {
+        return Response.json({
+          errors: [
+            {
+              type: "FORBIDDEN",
+              path: [
+                "repository",
+                "pullRequests",
+                "nodes",
+                0,
+                "commits",
+                "nodes",
+                0,
+                "commit",
+                "statusCheckRollup",
+              ],
+            },
+          ],
+          data: {
+            repository: {
+              pullRequests: { nodes: [prWithRollup("SUCCESS")], pageInfo: { hasNextPage: false } },
+            },
+          },
+        });
+      }
+      return pageResponse(
+        [
+          {
+            number: 21,
+            state: "OPEN",
+            updatedAt: olderUpdated,
+            headRefName: "stitch/pr-21",
+            headRefOid: headSha,
+            baseRefName: "develop",
+            baseRefOid: "base-dev-21",
+            isCrossRepository: false,
+            mergeable: "MERGEABLE",
+          },
+        ],
+        false,
+        null,
+      );
+    }
+    return pageResponse(
+      [makePR(900, { state: "CLOSED", updatedAt: new Date(baseTime - 600_000).toISOString() })],
+      true,
+      "c-stale",
+    );
+  }) as typeof fetch);
+  expect(openConflictHints).toEqual([true, false]);
+  expect(metrics.pullRows(repo, 21)[0].ciHead).toBeUndefined();
+});

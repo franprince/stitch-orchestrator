@@ -30,13 +30,14 @@ const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
 const openConflictsQuery = (
+  includeRollup: boolean,
   includeDevelop: boolean,
 ) => `query OpenPRConflicts($repo:String!,$first:Int!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  ${includeDevelop ? developRef : ""}
  pullRequests(first:$first,after:$after,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{number state updatedAt headRefName headRefOid baseRefName baseRefOid isCrossRepository mergeable}
+ nodes{number state updatedAt headRefName headRefOid baseRefName baseRefOid isCrossRepository mergeable${includeRollup ? ` commits(last:1){${rollup}}` : ""}}
  }}}`;
 const singlePRQuery = (includeRollup: boolean) => `query PR($repo:String!,$num:Int!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
@@ -222,9 +223,15 @@ function reconcilePreliminaryConflict(
   };
 }
 
+function ciHead(p: any): string | undefined {
+  const commit = p.commits?.nodes?.[0]?.commit;
+  return commit?.oid === p.headRefOid && commit?.statusCheckRollup?.state === "SUCCESS"
+    ? p.headRefOid
+    : undefined;
+}
+
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
   const feedback = feedbackSummary(p);
-  const commit = p.commits?.nodes?.[0]?.commit;
   const rejected = p.reviewDecision === "CHANGES_REQUESTED" || p.labels.nodes.some(rejectionLabel);
   return {
     repo,
@@ -234,10 +241,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     base: p.baseRefName,
     baseSha: p.baseRefOid,
     createdAt: p.createdAt ?? prev?.createdAt,
-    ciHead:
-      commit?.oid === p.headRefOid && commit?.statusCheckRollup?.state === "SUCCESS"
-        ? p.headRefOid
-        : undefined,
+    ciHead: ciHead(p),
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
@@ -765,7 +769,10 @@ export class Metrics {
     const start = new Date().toISOString();
     let after: string | null = null;
     const pending = new Map<number, any>();
-    const conflictPatches = new Map<number, { conflict: boolean; sha: string; baseSha?: string }>();
+    const conflictPatches = new Map<
+      number,
+      { conflict: boolean; ciHead: string | undefined; sha: string; baseSha?: string }
+    >();
     const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
     const merged: MergedPull[] = [];
     const seenCursors = new Set<string>();
@@ -869,7 +876,10 @@ export class Metrics {
         const variables = { first: openConflictsPageSize, after: cursor };
         for (;;) {
           try {
-            const page = await graphql(openConflictsQuery(includeDevelop), variables);
+            const page = await graphql(
+              openConflictsQuery(includeRollup, includeDevelop),
+              variables,
+            );
             const tip = page.develop?.target?.oid;
             developOid =
               includeDevelop && typeof tip === "string" && /^[a-f0-9]{40}$/.test(tip)
@@ -877,9 +887,15 @@ export class Metrics {
                 : undefined;
             return page.pullRequests;
           } catch (error) {
-            if (!(error instanceof HintDenied) || !error.develop || stopped(repo)) throw error;
-            includeDevelop = false;
-            this.developRetry.set(repo, Date.now() + 15 * 60_000);
+            if (!(error instanceof HintDenied) || stopped(repo)) throw error;
+            if (error.rollup) {
+              includeRollup = false;
+              this.rollupRetry.set(repo, Date.now() + 15 * 60_000);
+            }
+            if (error.develop) {
+              includeDevelop = false;
+              this.developRetry.set(repo, Date.now() + 15 * 60_000);
+            }
           }
         }
       };
@@ -912,8 +928,19 @@ export class Metrics {
                 queued.baseRefName === p.baseRefName &&
                 queued.updatedAt === p.updatedAt
               ) {
-                if (queued.mergeable !== p.mergeable) {
-                  pending.set(p.number, { ...queued, mergeable: p.mergeable });
+                const mergeableChanged = queued.mergeable !== p.mergeable;
+                const rollupChanged = ciHead(queued) !== ciHead(p);
+                if (mergeableChanged || rollupChanged) {
+                  pending.set(p.number, {
+                    ...queued,
+                    mergeable: p.mergeable,
+                    ...(rollupChanged && {
+                      commits: {
+                        ...queued.commits,
+                        nodes: p.commits?.nodes,
+                      },
+                    }),
+                  });
                 }
               } else {
                 driftedNums.add(p.number);
@@ -936,6 +963,7 @@ export class Metrics {
             ) {
               conflictPatches.set(p.number, {
                 conflict: p.mergeable === "CONFLICTING",
+                ciHead: ciHead(p),
                 sha: p.headRefOid,
                 baseSha: p.baseRefOid,
               });
@@ -1167,9 +1195,26 @@ export class Metrics {
           )
             continue;
           const row: Row = {
-            ...previous,
+            repo: previous.repo,
+            num: previous.num,
+            title: previous.title,
+            sha: previous.sha,
+            base: previous.base,
+            baseSha: previous.baseSha,
+            createdAt: previous.createdAt,
+            ciHead: patch.ciHead,
+            updated: previous.updated,
+            state: previous.state,
+            draft: previous.draft,
+            scope: previous.scope,
             conflict: patch.conflict,
             preliminary: reconcilePreliminaryConflict(previous.preliminary, patch.conflict),
+            eligibility: previous.eligibility,
+            reviewDecision: previous.reviewDecision,
+            [feedbackField]: previous[feedbackField],
+            reviewed: previous.reviewed,
+            modified: previous.modified,
+            rejected: previous.rejected,
           };
           if (row.base === "develop") row.developOid = developOid;
           const next = JSON.stringify(row);
