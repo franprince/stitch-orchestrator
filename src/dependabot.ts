@@ -417,7 +417,7 @@ export class Dependencies {
     if (p.mergeable === false) return stop("merge_conflict");
     if (p.mergeable !== true) return stop("merge_blocked");
     const priorPC = old?.head === head && old.base === base ? parsePC(old.pc) : {};
-    if (priorPC.invalid) return stop("invalid_evidence");
+    if (priorPC.invalid) return stop("invalid_pc_evidence");
     const prior = priorPC.pc;
     const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
     if (gate.state === "failed") {

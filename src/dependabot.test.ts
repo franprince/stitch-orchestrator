@@ -2431,7 +2431,20 @@ test("Dependencies recording and displaying failure reasons does not alter CI ev
 });
 
 test("Dependencies blocks empty-string and corrupt PC evidence without merging or dispatching, even after retry", async () => {
-  const corruptValues = ["", "{corrupt-json", JSON.stringify([1, 2])];
+  const corruptValues = ["", "{corrupt-json:SECRET_PC_TOKEN_123", JSON.stringify([1, 2])];
+  const expectBlockedPCAlert = (f: ReturnType<typeof fixture>, rawPC: string) => {
+    const item = dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12);
+    expect(item).toMatchObject({
+      status: "blocked",
+      reason: "invalid_pc_evidence",
+    });
+    const message = formatDependabotReason(item!);
+    expect(message).toContain("respaldo de CI en PC");
+    expect(message).not.toContain("elegibilidad");
+    expect(message).not.toContain("firmas");
+    expect(message).not.toContain("archivos permitidos");
+    if (rawPC) expect(message).not.toContain(rawPC);
+  };
 
   // 1. Passing CI must stay blocked and never merge, even after cooldown retry.
   for (const rawPC of corruptValues) {
@@ -2460,10 +2473,7 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
         )
         .get(store, 12),
     ).toEqual({ status: "blocked", pc: rawPC });
-    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
-      status: "blocked",
-      reason: "invalid_evidence",
-    });
+    expectBlockedPCAlert(f, rawPC);
 
     f.expire();
     await f.worker.tick();
@@ -2477,10 +2487,7 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
         )
         .get(store, 12),
     ).toEqual({ status: "blocked", pc: rawPC });
-    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
-      status: "blocked",
-      reason: "invalid_evidence",
-    });
+    expectBlockedPCAlert(f, rawPC);
   }
 
   // 2. Unstarted failing CI must stay blocked and never dispatch a PC request, even after retry.
@@ -2516,10 +2523,7 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
         )
         .get(store, 12),
     ).toEqual({ status: "blocked", pc: rawPC });
-    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
-      status: "blocked",
-      reason: "invalid_evidence",
-    });
+    expectBlockedPCAlert(f, rawPC);
 
     f.expire();
     await f.worker.tick();
@@ -2533,10 +2537,7 @@ test("Dependencies blocks empty-string and corrupt PC evidence without merging o
         )
         .get(store, 12),
     ).toEqual({ status: "blocked", pc: rawPC });
-    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
-      status: "blocked",
-      reason: "invalid_evidence",
-    });
+    expectBlockedPCAlert(f, rawPC);
   }
 });
 

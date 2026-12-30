@@ -342,6 +342,8 @@ const dependabotReasons = {
     "El PR dejó de estar abierto o elegible mientras estaba en curso. Verificá su estado, etiquetas o revisores en GitHub.",
   invalid_evidence:
     "El PR no pasó las validaciones de elegibilidad, firmas o archivos permitidos. Revisá los commits, comentarios y el diff en GitHub.",
+  invalid_pc_evidence:
+    "La evidencia guardada del respaldo de CI en PC está corrupta o es inválida. Inspeccioná el estado guardado del PR y los checks en GitHub antes de destrabarlo.",
   github_error:
     "GitHub devolvió un error al consultar o actualizar el PR. Esperá el próximo ciclo o revisá el PR en GitHub.",
 };

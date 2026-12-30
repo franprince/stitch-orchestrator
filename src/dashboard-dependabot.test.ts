@@ -402,3 +402,63 @@ test("Dependabot toolbar chip surfaces blocked/unresolved alerts across Mapa de 
   expect(detailText).toContain("conflictos con develop");
   expect(detailText).toContain("Se agotaron los reintentos automáticos de CI");
 });
+
+test("Dependabot panel displays dedicated PC evidence error without attributing to PR eligibility or exposing corrupt data", () => {
+  const now = Date.now();
+  const corruptPayload = "{corrupt-pc-secret-42";
+  const worker = new Worker(new Queue());
+  worker.q.db.run(
+    `CREATE TABLE IF NOT EXISTS dependency_prs(
+      repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`,
+  );
+  worker.q.db.run(
+    `CREATE TABLE IF NOT EXISTS dependency_pr_reasons(
+      repo TEXT,pr INTEGER,reason TEXT,PRIMARY KEY(repo,pr))`,
+  );
+  worker.q.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    repo,
+    290,
+    "dependabot/npm_and_yarn/esbuild-0.25.0",
+    "a".repeat(40),
+    "b".repeat(40),
+    "blocked",
+    now - 600_000,
+    now - 60_000,
+    corruptPayload,
+  ]);
+  worker.q.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+    repo,
+    290,
+    "invalid_pc_evidence",
+  ]);
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    [repo],
+    [repo],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  const snapshot = panel.snapshot("csrf-pc-corrupt-test");
+  expect(JSON.stringify(snapshot)).not.toContain(corruptPayload);
+
+  const h = createDependabotPanelHarness(snapshot);
+  const chip = h.elements.get("dependabot-active");
+  expect(chip.hidden).toBeFalse();
+  expect(chip.classList.contains("attention")).toBeTrue();
+  h.elements.get("worker").onclick();
+
+  const detailContent = h.elements.get("detail-content");
+  const depGroup = collectNodes(
+    detailContent,
+    (n) => typeof n.className === "string" && n.className.includes("dependabot-group"),
+  )[0];
+  expect(depGroup).toBeDefined();
+  expect(depGroup.open).toBeTrue();
+
+  const detailText = collectText(detailContent);
+  expect(detailText).toContain("respaldo de CI en PC");
+  expect(detailText).not.toContain("elegibilidad");
+  expect(detailText).not.toContain("firmas");
+  expect(detailText).not.toContain("archivos permitidos");
+  expect(detailText).not.toContain(corruptPayload);
+});
