@@ -588,6 +588,26 @@ export function dependencyAPI(repo: string, request = fetch): API {
   };
 }
 
+// Discovery may inspect a new import without granting a batch or PR writer.
+export function projectAPI(repo: string): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, fetch, true);
+  return (path, method = "GET", body) => {
+    if (
+      method !== "GET" ||
+      body ||
+      !(
+        path === "" ||
+        path === "branches/develop" ||
+        path === "actions/workflows?per_page=100" ||
+        /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path)
+      )
+    )
+      throw Error("Invalid project read");
+    return api(path);
+  };
+}
+
 // Dashboard reads include the orchestrator and imported projects without granting a writer.
 export function postMergeAPI(repo: string, request = fetch): API {
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");

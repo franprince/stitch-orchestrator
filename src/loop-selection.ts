@@ -1,7 +1,7 @@
 import { routineCommit } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, selectionAPI } from "./github";
-import { isAbortError, type LoopEffects, nextRetryAt } from "./loop-effects";
+import { isAbortError, type LoopEffects, nextRetryAt, pcOfferCutoff } from "./loop-effects";
 import { confirmRoutine, routineCredentials, triggerRoutine } from "./loop-routine";
 import { oid } from "./review-patch";
 
@@ -98,9 +98,10 @@ export function selectionPlan(
   const codex = effects.prefersCodex(repo, "selection");
   if (prior?.state === "retry" && now < nextRetryAt(prior))
     return {
-      reason: prior.result
-        ? "En cola para Codex en la PC."
-        : "Se reintentará la selección automáticamente.",
+      reason:
+        prior.result && prior.created > pcOfferCutoff(now)
+          ? "En cola para Codex en la PC."
+          : "Se reintentará la selección automáticamente.",
     };
   if (!safeSelection(input))
     return { reason: "Contexto sensible o demasiado extenso para seleccionar." };
@@ -109,7 +110,7 @@ export function selectionPlan(
   const lastAsked = effects.latest(repo, kind, key)?.created;
   return {
     selection: { revision, poll: false, lastAsked },
-    reason: codex ? "En cola para Codex en la PC." : "En cola para la rutina de Claude.",
+    reason: codex ? "Pendiente de envío a Codex en la PC." : "En cola para la rutina de Claude.",
   };
 }
 

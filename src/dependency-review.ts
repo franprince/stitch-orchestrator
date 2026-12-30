@@ -7,7 +7,7 @@ import { type DependencyFile, diagnosis, failureKey } from "./dependency-diagnos
 import { sensitivePatch } from "./eligibility";
 import { type API, changesRequested, dependencyAPI } from "./github";
 import { ownRepo } from "./loop-api";
-import { fingerprint, LoopEffects } from "./loop-effects";
+import { fingerprint, LoopEffects, pcOfferCutoff } from "./loop-effects";
 import { projectName } from "./onboard";
 import { rotateProjects } from "./project-planner";
 import { verifiedProjects } from "./project-registry";
@@ -267,7 +267,7 @@ export async function claimDependency(db: Database, enabled: string[], client = 
     .query<{ id: string; result: string; repo: string; created: number }, [number]>(
       "SELECT id,result,repo,created FROM loop_effects WHERE kind IN ('dependency-review','dependency-diagnosis') AND state='retry' AND created>? ORDER BY rowid",
     )
-    .all(Date.now() - 300000);
+    .all(pcOfferCutoff());
   if (!rows.length) return null;
   const controls = new ReviewControls(db);
   const effects = new LoopEffects(db);
@@ -323,10 +323,11 @@ export async function claimDependency(db: Database, enabled: string[], client = 
           .transaction(
             () =>
               ready() &&
+              row.created > pcOfferCutoff() &&
               !pcReviewBlocked(db, x.repo, undefined, row.created) &&
               db.run(
-                "UPDATE loop_effects SET state='sent',result=? WHERE id=? AND state='retry' AND result=?",
-                [result, row.id, row.result],
+                "UPDATE loop_effects SET state='sent',result=? WHERE id=? AND state='retry' AND result=? AND created=?",
+                [result, row.id, row.result, row.created],
               ).changes === 1,
           )
           .immediate()

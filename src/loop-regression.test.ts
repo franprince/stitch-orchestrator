@@ -268,6 +268,7 @@ test("withdrawn test edits are review context, never new regression checks", asy
     reason: prior.reason,
     path: issue.filename,
     checks: [],
+    withdrawnTests: [issue.filename, related.filename],
   });
   for (const result of [
     await regressionReview([newCheck], "b", prior),
