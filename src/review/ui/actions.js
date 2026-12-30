@@ -112,7 +112,7 @@ function confirmReview(r) {
       "",
       codex
         ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
-        : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
+        : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada intento de integración consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
     ),
     ...(retryAt > 0 && !codex ? [githubRestQueuedNote(retryAt)] : []),
     ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo)

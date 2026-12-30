@@ -85,6 +85,7 @@ export function sampleSnapshot(overrides: Record<string, any> = {}) {
   );
   return {
     _allRows: baseRows,
+    merges: { items: [], total: 0, pending: [], page: 0, pages: 1, pageSize: 10 },
     reviewProviders: options,
     _allBatches: baseBatches,
     rowsTotal: initialPRs.total,

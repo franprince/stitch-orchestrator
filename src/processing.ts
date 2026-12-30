@@ -66,7 +66,7 @@ type Context = {
 };
 
 const activeReasons: Record<string, string> = {
-  awaiting: "El lote está en revisión.",
+  awaiting: "El PR está en revisión.",
   checking: "Se comprueban el CI y las condiciones de merge.",
   merging: "Se está integrando en develop.",
   closing: "Se confirma el merge y el cierre de los PRs.",
@@ -255,7 +255,7 @@ export function processingFor({
           reason: "Loop verifica el cambio, la revisión y el CI antes de integrar en develop.",
         }
       );
-    if (!project) return manual("Este proyecto tiene los lotes automáticos desactivados.");
+    if (!project) return manual("La integración automática está desactivada para este proyecto.");
     if (row.resolution?.status === "closing") return manual("Verificando el cierre en GitHub.");
     const idle = project.held.get(row.num);
     if (
@@ -341,10 +341,18 @@ export function processingFor({
     if (note?.waitingForLoop) return waitingForLoop(note.reason);
     if (note?.status === "blocked") return note;
     if (active)
-      return eligible("Espera a que termine el lote " + active.id.slice(0, 7) + " del proyecto.");
+      return eligible(
+        "Espera a que termine la integración de " +
+          active.items.map((i) => "#" + i.pr).join(", ") +
+          ".",
+      );
     const owner = project.retry;
     if (owner && !owner.items.some((i) => i.pr === row.num))
-      return eligible("Espera a que termine el lote " + owner.id.slice(0, 7) + " del proyecto.");
+      return eligible(
+        "Espera a que termine la integración de " +
+          owner.items.map((i) => "#" + i.pr).join(", ") +
+          ".",
+      );
     if (!queued && note?.until)
       return {
         status: "eligible",
@@ -370,17 +378,17 @@ export function processingFor({
       return eligible(
         individual
           ? "Revisión individual en cola. El worker verificará el commit antes de enviarlo."
-          : "Revisión en cola. El worker comprobará si puede compartir lote con otros PRs.",
+          : "Revisión en cola. El worker comprobará si puede revisarse junto con otros PRs.",
       );
     }
     if (batch?.state === "retryQueued") return eligible("Falló el CI. La corrección está en cola.");
-    if (batch?.state === "requeued") return eligible("El lote está en cola para otra revisión.");
+    if (batch?.state === "requeued") return eligible("El PR está en cola para otra revisión.");
     if (!scope) return blocked("Faltan datos de archivos. Esperando la sincronización de GitHub.");
     if (note) return eligible(note.reason);
     return eligible(
       row.conflict
         ? "Admite revisión con conflictos. El merge requiere resolverlos."
-        : "Puede entrar en el próximo lote compatible.",
+        : "El PR está listo para la próxima revisión.",
     );
   }
 
@@ -431,7 +439,7 @@ export function processingFor({
           ...base,
           status: "waiting",
           batchId: retry.id,
-          reason: "El proyecto queda reservado hasta que termine este lote.",
+          reason: "El proyecto queda reservado hasta que termine la integración.",
         };
       if (!candidates.length) return { ...base, status: "idle" };
       if (loop.length === candidates.length)

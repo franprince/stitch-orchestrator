@@ -4,6 +4,7 @@ import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
+import { type MergedPull, MergeHistory, mergeFields } from "./merge-history";
 import { waitingOnPC } from "./pc-ci";
 import { type Repo, slug } from "./queue";
 import { apiQuotas } from "./review/api-quotas";
@@ -17,11 +18,33 @@ const filePage = "totalCount pageInfo{hasNextPage endCursor} nodes{path changeTy
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
+const mergeQuery = `query Merges($repo:String!,$after:String){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
+ pullRequests(first:100,after:$after,states:[MERGED],orderBy:{field:CREATED_AT,direction:DESC}){
+ pageInfo{hasNextPage endCursor} nodes{${mergeFields}}
+ }}}`;
+
+// Keep the compact history fields only. A full sync can span thousands of PRs
+// with file lists, comments and reviews that the dashboard will never process.
+function mergeMetadata(p: MergedPull): MergedPull {
+  return {
+    number: p.number,
+    title: p.title,
+    state: p.state,
+    updatedAt: p.updatedAt,
+    mergedAt: p.mergedAt,
+    author: p.author,
+    baseRefName: p.baseRefName,
+    headRefName: p.headRefName,
+    mergeCommit: p.mergeCommit,
+  };
+}
+
 const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{number title state updatedAt headRefName headRefOid baseRefName baseRefOid reviewDecision isDraft isCrossRepository
+ nodes{${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:${filePageSize}){${filePage}}
  commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(last:10){nodes{author{__typename login} body}}
@@ -33,6 +56,7 @@ export type Row = {
   title: string;
   sha: string;
   base: string;
+  createdAt?: string;
   updated: string;
   state: string;
   draft: boolean;
@@ -46,6 +70,18 @@ export type Row = {
   modified: boolean;
   rejected: boolean;
 };
+// GitHub's creation timestamp survives a synchronize, push or reopen.
+// Legacy snapshots have only the repository-local PR number.
+export function oldestPullFirst(
+  a: Pick<Row, "num" | "createdAt">,
+  b: Pick<Row, "num" | "createdAt">,
+) {
+  const time = (r: typeof a) => {
+    const value = Date.parse(r.createdAt ?? "");
+    return Number.isFinite(value) ? value : Infinity;
+  };
+  return time(a) - time(b) || a.num - b.num;
+}
 // GraphQL has file metadata but not the patch that the worker validates.
 // Retain the preliminary assessment only, never the file list in metrics.
 function preliminary(p: any) {
@@ -91,6 +127,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     title: p.title,
     sha: p.headRefOid,
     base: p.baseRefName,
+    createdAt: p.createdAt ?? prev?.createdAt,
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
@@ -307,7 +344,9 @@ const loopPRChunkSize = 500;
 
 export class Metrics {
   activity?: import("./activity").Activity;
+  readonly merges: MergeHistory;
   constructor(public db: Database) {
+    this.merges = new MergeHistory(db);
     db.run(`
       CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
       CREATE INDEX IF NOT EXISTS idx_metrics_repo_updated
@@ -537,6 +576,36 @@ export class Metrics {
       [state, new Date().toISOString(), row.repo, row.num, row.sha],
     );
   }
+  private async graphql(repo: Repo, request: typeof fetch, document: string, variables: object) {
+    const res: Response = await request("https://api.github.com/graphql", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + process.env.GITHUB_TOKEN,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        query: document,
+        variables: { repo: slug(repo), ...variables },
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30000),
+    });
+    apiQuotas.observe("GitHub GraphQL", res);
+    if (!res.ok) throw Error("GitHub metrics " + res.status);
+    const json = await res.json();
+    // A missing nested PR or file does not imply missing repository access.
+    if (
+      json.data?.repository === null &&
+      Array.isArray(json.errors) &&
+      json.errors.some(
+        (e: { type?: string; path?: unknown[] }) =>
+          e?.type === "NOT_FOUND" && e.path?.length === 1 && e.path[0] === "repository",
+      )
+    )
+      throw Error("GitHub repository not found");
+    if (json.errors?.length || !json.data?.repository) throw Error("GraphQL metrics unavailable");
+    return json.data.repository;
+  }
   async sync(
     repo: Repo,
     request: typeof fetch = fetch,
@@ -548,6 +617,7 @@ export class Metrics {
     const start = new Date().toISOString();
     let after: string | null = null;
     const pending = new Map<number, any>();
+    const merged: MergedPull[] = [];
     let openOnly = false;
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
@@ -555,36 +625,8 @@ export class Metrics {
       console.log("Dashboard sync paused", repo);
       return true;
     };
-    const graphql = async (document: string, variables: object) => {
-      const res: Response = await request("https://api.github.com/graphql", {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer " + process.env.GITHUB_TOKEN,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          query: document,
-          variables: { repo: slug(repo), ...variables },
-        }),
-        redirect: "error",
-        signal: AbortSignal.timeout(30000),
-      });
-      apiQuotas.observe("GitHub GraphQL", res);
-      if (!res.ok) throw Error("GitHub metrics " + res.status);
-      const json = await res.json();
-      // A missing nested PR or file does not imply missing repository access.
-      if (
-        json.data?.repository === null &&
-        Array.isArray(json.errors) &&
-        json.errors.some(
-          (e: { type?: string; path?: unknown[] }) =>
-            e?.type === "NOT_FOUND" && e.path?.length === 1 && e.path[0] === "repository",
-        )
-      )
-        throw Error("GitHub repository not found");
-      if (json.errors?.length || !json.data?.repository) throw Error("GraphQL metrics unavailable");
-      return json.data.repository;
-    };
+    const graphql = (document: string, variables: object) =>
+      this.graphql(repo, request, document, variables);
     try {
       for (;;) {
         if (pauseIfStopped()) return;
@@ -609,6 +651,7 @@ export class Metrics {
               break;
             }
           }
+          if (p.state === "MERGED") merged.push(mergeMetadata(p));
           if (!p.isCrossRepository && p.headRefName.startsWith("stitch/")) pending.set(p.number, p);
         }
         after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
@@ -681,6 +724,8 @@ export class Metrics {
       const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
       let written = 0;
       this.db.transaction(() => {
+        this.merges.save(repo, merged);
+        if (!prev) this.merges.recordCursor(repo, null);
         for (const p of pending.values()) {
           const existing = old.get(repo, p.number) as { data: string } | null;
           const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
@@ -727,6 +772,16 @@ export class Metrics {
         await this.sync(r, request, stopped);
       } catch (error) {
         console.error("Dashboard sync failed", r, sanitizeSyncError(error));
+        return;
+      }
+      try {
+        await this.merges.backfill(
+          r,
+          async (after) => (await this.graphql(r, request, mergeQuery, { after })).pullRequests,
+          () => this.stopping || stopped(r),
+        );
+      } catch (error) {
+        console.error("Dashboard merge history pending", r, sanitizeSyncError(error));
       }
     })
       .then(() => undefined)

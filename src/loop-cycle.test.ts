@@ -9,6 +9,7 @@ import {
   type Goal,
   type LoopAPI,
   type LoopTask,
+  ownRepo,
   Refused,
   StitchLoops,
 } from "./loop-api";
@@ -20,6 +21,7 @@ import { LoopReview } from "./loop-review";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
+import { savePRBlock } from "./pr-blocks";
 import { ProjectBatch } from "./project-batch";
 import { occupiedSlots, projectUsage, recordTasks } from "./project-planner";
 import { Queue } from "./queue";
@@ -4447,6 +4449,187 @@ test("Codex handles tasks without PRs without direct model calls", async () => {
   expect(s.loops.capacity().credit.used).toBe(0);
 });
 
+test("LoopCycle.regenerateGoals guards unknown and sent receipts identically with and without generation", async () => {
+  const s = fixture();
+  const goals: Goal[] = [
+    { id: "no-gen-unknown", title: "No gen unknown", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "no-gen-sent", title: "No gen sent", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "gen-unknown", title: "Gen unknown", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "gen-sent", title: "Gen sent", health: 2, updated: "2026-12-24T00:00:00Z" },
+  ];
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  const now = Date.now();
+  const insertReceipt = (goalId: string, revision: string, state: "unknown" | "sent") => {
+    const subject = `${s.board.workspace}/${goalId}`;
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+      fingerprint(repo, "generate", subject, revision),
+      repo,
+      "generate",
+      subject,
+      now,
+      1,
+      state,
+      state === "sent" ? "exec-next" : null,
+    ]);
+  };
+  insertReceipt("no-gen-unknown", "initial", "unknown");
+  insertReceipt("no-gen-sent", "initial", "sent");
+  insertReceipt("gen-unknown", "exec-u", "unknown");
+  insertReceipt("gen-sent", "exec-s", "sent");
+
+  let readCalls = 0;
+  let generateCalls = 0;
+  s.google.read = async () => {
+    readCalls++;
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    if (id === "gen-unknown") return { executionId: "exec-u", state: "COMPLETED" };
+    if (id === "gen-sent") return { executionId: "exec-s", state: "COMPLETED" };
+    return undefined;
+  };
+  s.google.generate = async () => {
+    generateCalls++;
+    return "unexpected";
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  expect(readCalls).toBe(0);
+  expect(generateCalls).toBe(0);
+  expect(goals.find((g) => g.id === "no-gen-unknown")).toMatchObject({
+    progress: "Envío sin confirmar. Esperando a Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "no-gen-sent")).toMatchObject({
+    progress: "Esperando la sincronización con Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "gen-unknown")).toMatchObject({
+    progress: "Envío sin confirmar. Esperando a Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "gen-sent")).toMatchObject({
+    progress: "Esperando la sincronización con Stitch.",
+    progressTone: "info",
+  });
+});
+
+test("LoopCycle.regenerateGoals preserves prior.created exponential backoff when generation has no active receipt or retry receipt", async () => {
+  for (const mode of ["absent", "retry"] as const) {
+    const s = fixture();
+    const goal: Goal = {
+      id: `g-${mode}`,
+      title: `Backoff ${mode}`,
+      health: 2,
+      updated: "2026-12-24T00:00:00Z",
+    };
+    s.board.tasks = [];
+    s.board.activeInsights = [];
+    s.board.waiting = [];
+    s.board.goals = [goal];
+
+    const subject = `${s.board.workspace}/${goal.id}`;
+    const now = Date.now();
+    // Prior sent receipt from an earlier execution drives exponential backoff via prior.created.
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+      fingerprint(repo, "generate", subject, "exec-old"),
+      repo,
+      "generate",
+      subject,
+      now - 10_000,
+      1,
+      "sent",
+      "exec-new",
+    ]);
+    if (mode === "retry") {
+      // A newer retry receipt on the current execution does not short-circuit the receipt guard,
+      // and prior.created still enforces backoff.
+      s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+        fingerprint(repo, "generate", subject, "exec-new"),
+        repo,
+        "generate",
+        subject,
+        now - 5_000,
+        1,
+        "retry",
+        null,
+      ]);
+    }
+    s.db.run("INSERT INTO loop_streaks VALUES(?,?,?,?)", [
+      subject,
+      fingerprint(goal.health, []),
+      1,
+      "exec-new",
+    ]);
+
+    let readCalls = 0;
+    let generateCalls = 0;
+    s.google.read = async () => {
+      readCalls++;
+      return structuredClone(s.board);
+    };
+    s.google.generation = async () => ({ executionId: "exec-new", state: "COMPLETED" });
+    s.google.generate = async () => {
+      generateCalls++;
+      return "exec-after-backoff";
+    };
+
+    const cycle = new LoopCycle(s.db, s.cycle);
+    await cycle.advance({
+      claimReview: () => true,
+      repo,
+      board: s.board,
+      tasks: [],
+      rows: [],
+      history: [],
+      current: () => true,
+    });
+
+    expect(readCalls).toBe(0);
+    expect(generateCalls).toBe(0);
+    expect(goal).toMatchObject({
+      progress: "Esperando el próximo análisis.",
+      progressTone: "info",
+    });
+
+    // Once prior.created is older than delay(1) (5 minutes), regeneration proceeds.
+    s.db.run("UPDATE loop_effects SET created=? WHERE kind='generate' AND subject=?", [
+      now - 301_000,
+      subject,
+    ]);
+    await cycle.advance({
+      claimReview: () => true,
+      repo,
+      board: s.board,
+      tasks: [],
+      rows: [],
+      history: [],
+      current: () => true,
+    });
+
+    expect(readCalls).toBe(1);
+    expect(generateCalls).toBe(1);
+    expect(goal).toMatchObject({
+      progress: "Nuevo análisis solicitado.",
+      progressTone: "info",
+    });
+  }
+});
+
 test("LoopReview.inspect holds revisit when any disapproval condition holds, before wait/complete", async () => {
   for (const mode of ["repair", "wait", "blocked", "repairOnly", "missingRegression"] as const) {
     const s = reviewFixture(mode === "repair" || mode === "wait" ? mode : "approve");
@@ -6045,7 +6228,7 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
   review.inspect = async (_repo, _board, task) => {
     seen.push(task.pr!);
     if (task.pr === 11) throw Error("unconfirmed");
-    return { action: "hold", note: "waiting" };
+    return { action: "hold", note: "waiting", pending: true };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
   const next = async () => {
@@ -6230,9 +6413,8 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
   }
 });
 
-function bookmarkCodexRotation() {
+function bookmarkCodexRotation(project = "bookmark-save") {
   const s = parallelFixture(10);
-  const project = "bookmark-save";
   registeredProject(s.db, project, s.board.workspace);
   const effects = new LoopEffects(s.db);
   const start = Date.now() - 20000;
@@ -6277,7 +6459,7 @@ function bookmarkCodexRotation() {
     return { action: "hold", note: "Need current base and checks" };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
-  const tick = async (expected = 4) => {
+  const tick = async (expected = 4, history: Batch[] = []) => {
     visited.length = 0;
     let claims = 0;
     await cycle.advance({
@@ -6285,7 +6467,7 @@ function bookmarkCodexRotation() {
       rows,
       board: s.board,
       tasks: s.board.tasks,
-      history: [],
+      history,
       claimReview: () => ++claims <= 4,
       current: () => true,
     });
@@ -6294,6 +6476,34 @@ function bookmarkCodexRotation() {
   };
   return { s, effects, project, insert, tick, rows, review };
 }
+
+test("a manual PR releases a saved individual turn without releasing its reservation", async () => {
+  const { s, effects, project, tick } = bookmarkCodexRotation();
+  const group = new ProjectBatch(s.db, effects, project, "w", 4, () => true);
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  expect(group.solo(8, head)).toBeTrue();
+  const held: Batch = {
+    id: "manual",
+    repo: project,
+    base_sha: base,
+    started: Date.now(),
+    attempt: 1,
+    state: "observing",
+    items: [{ pr: 8, head_sha: head, paths: ["src/item.ts"] }],
+    recovery: [
+      {
+        pr: 8,
+        sha: head,
+        status: "observing",
+        reason: "En observación hasta que lo retomes desde el panel.",
+      },
+    ],
+  };
+  expect(await tick(4, [held])).not.toContain(8);
+  expect(new ProjectBatch(s.db, effects, project, "w", 4, () => true).solo(8, head)).toBeFalse();
+  expect(held.recovery?.[0].status).toBe("observing");
+});
 
 test("sending task feedback holds the project until the next successful board read", async () => {
   const s = fixture();
@@ -6567,17 +6777,19 @@ async function independentFixture(limit = 4) {
   return { ...s, working };
 }
 
-test("one independent PC review can use a spare turn while the project's writer stays exclusive", async () => {
-  const s = await independentFixture();
+test("one independent PC review can use the only turn while the project's writer stays exclusive", async () => {
+  const s = await independentFixture(1);
   await s.loops.tick();
-  expect(projectUsage(s.db).active).toMatchObject([{ repo, tasks: 1, pr: 9 }]);
+  expect(projectUsage(s.db).background).toMatchObject([{ repo, tasks: 1, pr: 9 }]);
+  expect(occupiedSlots(projectUsage(s.db))).toBe(0);
   expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
   const job = await s.take();
   expect(job?.change.pr).toBe(8);
-  expect(projectUsage(s.db).active[0].reviewPR).toBe(8);
-  expect(occupiedSlots(projectUsage(s.db))).toBe(2);
+  expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 8 }]);
+  expect(occupiedSlots(projectUsage(s.db))).toBe(1);
   expect(await s.take()).toBeNull();
   expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+  expect(occupiedSlots(projectUsage(s.db))).toBe(0);
   expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-result");
   await s.boot().tick();
   expect(s.events).toEqual([]);
@@ -6606,6 +6818,12 @@ test("a parallel PC claim refuses stale, ambiguous, shared and over-capacity wor
     if (mode === "uncertain") s.working.ambiguousPR = true;
     if (mode === "same") s.working.pr = 8;
     await s.loops.tick();
+    if (mode === "full") {
+      registeredProject(s.db, "other-project", "other");
+      s.db.run("UPDATE project_registry SET ci_pr=2,ci_at=? WHERE repo='other-project'", [
+        Date.now(),
+      ]);
+    }
     if (mode === "stale") s.db.run("UPDATE project_registry SET observed=0");
     if (mode === "pause") s.db.run("UPDATE review_controls SET data=json_set(data,'$.paused',1)");
     if (mode === "policy")
@@ -6716,8 +6934,13 @@ test("the PC atomically rechecks the deadline and independent task after GitHub 
           s.working.pr = 8;
           recordTasks(s.db, repo, s.board.tasks, s.board);
         }
-        if (race === "capacity")
+        if (race === "capacity") {
+          registeredProject(s.db, "other-project", "other");
+          s.db.run("UPDATE project_registry SET ci_pr=2,ci_at=? WHERE repo='other-project'", [
+            Date.now(),
+          ]);
           s.db.run("UPDATE review_controls SET data=json_set(data,'$.parallelBatches',1)");
+        }
       }
       return s.api(path, method, body);
     });
@@ -6801,4 +7024,83 @@ test("selecting a PC reviewer needs no other provider and cannot bypass batch ad
   expect(loop.allowsReview(repo, 8, head, "d".repeat(40))).toBeFalse();
   expect(s.pr.merged).toBeFalse();
   expect(s.events).toEqual([]);
+});
+
+test("oldest open PRs get the first pass, then untouched sources advance through passive waits", async () => {
+  for (const name of [ownRepo, "bookmark-save", "new-import"]) {
+    const { s, rows, tick, project } = bookmarkCodexRotation(name);
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, 20 - row.num)).toISOString();
+      row.updated = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+    }
+    savePRBlock(s.db, project, 17, head, { reason: "Manual", manual: true }, Date.now());
+    expect(await tick()).toEqual([16, 15, 14, 13]);
+    expect(await tick()).toEqual([12, 11, 10, 9]);
+    rows.find((r) => r.num === 17)!.sha = base;
+    expect((await tick()).slice(0, 2)).toEqual([17, 8]);
+  }
+});
+
+test("a passive individual yields to the next approved PR in the same turn", async () => {
+  for (const queued of [true, false]) {
+    const { s, project, review, effects, tick } = bookmarkCodexRotation();
+    const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+    group.individual(8, head);
+    await group.advance(new Map([[8, head]]));
+    const visited: number[] = [];
+    review.inspect = async (_repo, _board, t, _row, _prior, _current, _verified, { group }) => {
+      visited.push(t.pr!);
+      if (t.pr === 9) group!.individual(9, head);
+      return { action: "hold", note: "Esperando evidencia.", queued: t.pr === 8 && queued };
+    };
+    await tick(2);
+    expect(visited).toEqual([8, 9]);
+    const next = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+    expect(next.solo(8, head)).toBeFalse();
+    expect(next.solo(9, head)).toBeTrue();
+  }
+});
+test("the open PR limit defers automatic task creation and resumes after the backlog drains", async () => {
+  for (const limit of [undefined, "1", "0", "invalid"]) {
+    const s = fixture();
+    s.add();
+    if (limit !== undefined) s.cycle.env!.LOOP_OPEN_PR_LIMIT = limit;
+    const n = limit === "1" || limit === "0" ? 1 : 10;
+    for (let i = 0; i < n; i++) {
+      const pr = i + 8;
+      s.board.tasks.push({
+        ...s.task,
+        pr,
+        id: "task" + pr,
+        assessment: "other" + pr,
+        insights: [],
+        goals: [],
+      });
+      if (i)
+        s.db.run(
+          "INSERT INTO metrics SELECT repo,?,json_set(data,'$.num',?) FROM metrics WHERE num=8",
+          [pr, pr],
+        );
+    }
+    s.control.verdict = "wait";
+    await s.loops.tick();
+    expect(s.events.includes("start")).toBe(limit === "0");
+    if (limit !== "0") {
+      expect(s.loops.view().projects[0].solutions[0].automatic).toContain("PRs abiertos");
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.state','CLOSED') WHERE num=8");
+      await s.loops.tick();
+      expect(s.events).toContain("start");
+    }
+  }
+});
+
+test("a temporary block lets another PR advance and expires for the same revision", async () => {
+  const { s, rows, tick, project } = bookmarkCodexRotation();
+  for (const row of rows) row.createdAt = "2026-12-10T00:00:00Z";
+  const now = Date.now();
+  const block = { reason: "Retry", manual: false, retryAt: now + 60000 };
+  savePRBlock(s.db, project, 8, head, block, now);
+  expect(await tick()).toEqual([9, 10, 11, 12]);
+  savePRBlock(s.db, project, 8, head, { ...block, retryAt: now - 1 }, now);
+  expect(await tick()).toEqual([8, 13, 14, 15]);
 });

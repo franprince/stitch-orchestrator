@@ -84,8 +84,11 @@ type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
 type CategoryChart = {
   total: number;
   counts: number[];
+  history: number[];
 };
-type RepoCharts = Record<CategoryKey, CategoryChart>;
+type RepoCharts = Record<CategoryKey, CategoryChart> & {
+  period: { since: string | null; daysPerPoint: number };
+};
 type BatchLinkStub = {
   id: string;
   pr?: number;
@@ -113,11 +116,46 @@ function parsePage(raw: string | null): number {
   return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
+function parseBoolParam(raw: string | null): boolean {
+  return raw === "1" || raw === "true";
+}
+
 function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
   if (!raw || !/^\d+$/.test(raw)) return fallback;
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < 1) return fallback;
   return Math.min(n, max);
+}
+
+function parseReviewFilters(params: URLSearchParams) {
+  const query = (params.get("q") ?? "").trim().toLowerCase();
+  return {
+    repo: params.get("repo") ?? "",
+    level: params.get("level") ?? "",
+    model: params.get("model") ?? "",
+    verdict: params.get("verdict") ?? "",
+    order: params.get("order") ?? "",
+    query,
+    requestedPage: parsePage(params.get("page")),
+    numericQuery: /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null,
+  };
+}
+
+function paginateItems<T>(
+  items: readonly T[],
+  requestedPage: number,
+  pageSize: number,
+  total = items.length,
+) {
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, pages - 1);
+  const start = page * pageSize;
+  return {
+    items: items.slice(start, start + pageSize),
+    total,
+    page,
+    pages,
+  };
 }
 
 function isExcludedDiscardedClosedPR(
@@ -275,7 +313,7 @@ export function computeSummary(
           if (!r.batchId) bucket.unassigned++;
         }
       }
-      if (r.integrated) bucket.integrated++;
+      if (r.integrated && !r.integration) bucket.integrated++;
     }
   }
   for (const b of latest ?? latestBatches(batches)) {
@@ -323,37 +361,52 @@ export function computeCharts(
   rows: ClassifiedRow[],
   now = Date.now(),
 ): Record<string, RepoCharts> {
-  const days = Array.from({ length: 14 }, (_, i) => DAY_FORMAT.format(now - (13 - i) * 86_400_000));
-  const dayIndex = new Map(days.map((d, i) => [d, i]));
+  // Use calendar dates in Buenos Aires, including updates close to midnight UTC.
+  const day = 86_400_000;
+  const today = Date.parse(dayKey(now));
+  const sources = rows
+    .filter((r) => !r.integration)
+    .map((row) => {
+      const stamp = Date.parse(row.updated);
+      const date = Number.isFinite(stamp) ? Date.parse(dayKey(stamp)) : NaN;
+      return { row, age: date <= today ? (today - date) / day : -1 };
+    });
+  const byRepo = Map.groupBy(sources, ({ row }) => row.repo);
 
-  const emptyRepo = (): RepoCharts => ({
-    open: { total: 0, counts: Array(14).fill(0) },
-    reviewed: { total: 0, counts: Array(14).fill(0) },
-    modified: { total: 0, counts: Array(14).fill(0) },
-    rejected: { total: 0, counts: Array(14).fill(0) },
-  });
-
-  const result: Record<string, RepoCharts> = { "": emptyRepo() };
-  for (const repo of repos) result[repo] = emptyRepo();
-
-  const cutoff = now - 15 * 86_400_000;
-  for (const r of rows) {
-    let bucket = -1;
-    if (r.updated) {
-      const ts = Date.parse(r.updated);
-      if (Number.isFinite(ts) && ts >= cutoff) {
-        bucket = dayIndex.get(DAY_FORMAT.format(ts)) ?? -1;
+  function chartsFor(scope: typeof sources): RepoCharts {
+    const oldest = scope.reduce((max, { age }) => Math.max(max, age), -1);
+    // Bound the payload even for years of activity. All four curves share one axis.
+    const daysPerPoint = Math.max(1, Math.ceil((oldest + 1) / 28));
+    const points = Math.ceil((oldest + 1) / daysPerPoint);
+    const since = oldest < 0 ? null : new Date(today - oldest * day).toISOString().slice(0, 10);
+    const empty = (): CategoryChart => ({
+      total: 0,
+      counts: Array(14).fill(0),
+      history: Array(points).fill(0),
+    });
+    const charts = {
+      period: { since, daysPerPoint },
+      open: empty(),
+      reviewed: empty(),
+      modified: empty(),
+      rejected: empty(),
+    };
+    for (const { row, age } of scope) {
+      for (const cat of CATEGORIES) {
+        if (!matchesCategory(row, cat)) continue;
+        const chart = charts[cat];
+        chart.total++;
+        if (age < 0) continue;
+        chart.history[Math.floor((oldest - age) / daysPerPoint)]++;
+        // Older dashboard tabs still expect 14 daily counts ending today.
+        if (age < 14) chart.counts[13 - age]++;
       }
     }
-    const targets = [result[""], result[r.repo]].filter(Boolean);
-    for (const cat of CATEGORIES) {
-      if (!matchesCategory(r, cat)) continue;
-      for (const target of targets) {
-        target[cat].total++;
-        if (bucket >= 0) target[cat].counts[bucket]++;
-      }
-    }
+    return charts;
   }
+
+  const result: Record<string, RepoCharts> = { "": chartsFor(sources) };
+  for (const repo of repos) result[repo] = chartsFor(byRepo.get(repo) ?? []);
   return result;
 }
 
@@ -384,13 +437,9 @@ export function queryBatches(
 ) {
   const byPR = indexes?.byPR ?? indexRows(rows);
   const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
-  const repo = params.get("repo") ?? "";
+  const { repo, level, model, verdict, order, query, requestedPage, numericQuery } =
+    parseReviewFilters(params);
   const stage = params.get("stage") ?? "";
-  const level = params.get("level") ?? "";
-  const model = params.get("model") ?? "";
-  const verdict = params.get("verdict") ?? "";
-  const query = (params.get("q") ?? "").trim().toLowerCase();
-  const order = params.get("order") ?? "";
   const mode = params.get("map");
   const overview = mode === "overview";
   const failures = mode === "failed";
@@ -399,11 +448,8 @@ export function queryBatches(
   const pageSize = projectMap
     ? Math.max(4, indexes?.work ? (indexes.projectMap?.length ?? 0) + indexes.work.length : 0)
     : parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
-  const requestedPage = parsePage(params.get("page"));
-  const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
-  const latestParam = params.get("latest") ?? "";
-  const latestOnly = latestParam === "1" || latestParam === "true";
+  const latestOnly = parseBoolParam(params.get("latest"));
   const historyMode =
     !latestOnly ||
     stage === "superseded" ||
@@ -511,11 +557,18 @@ export function queryBatches(
         )
       : undefined;
   // Only the result list is paginated. Keep active projects visible on every page.
-  const total = filtered.length + (projectMap ? (work?.length ?? 0) : 0);
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  const page = Math.min(requestedPage, pages - 1);
-  const start = page * pageSize;
-  const items = filtered.slice(start, start + pageSize).map((b) => enrichBatch(b, byPR));
+  const {
+    items: pageItems,
+    total,
+    page,
+    pages,
+  } = paginateItems(
+    filtered,
+    requestedPage,
+    pageSize,
+    filtered.length + (projectMap ? (work?.length ?? 0) : 0),
+  );
+  const items = pageItems.map((b) => enrichBatch(b, byPR));
 
   return {
     ...(work && { work }),
@@ -543,24 +596,17 @@ export function queryPRs(
 ) {
   const byBatch = indexes?.byBatch ?? indexBatches(batches);
 
-  const repo = params.get("repo") ?? "";
+  const { repo, level, model, verdict, order, query, requestedPage, numericQuery } =
+    parseReviewFilters(params);
   const category = params.get("category") ?? "";
-  const looseParam = params.get("loose") ?? "";
-  const loose = looseParam === "1" || looseParam === "true";
+  const loose = parseBoolParam(params.get("loose"));
   const integratedParam = params.get("integrated") ?? "";
   const state = params.get("state") ?? "";
   const eligibility = params.get("eligibility") ?? "";
   const review = params.get("review") ?? "";
   const base = params.get("base") ?? "";
-  const level = params.get("level") ?? "";
-  const model = params.get("model") ?? "";
-  const verdict = params.get("verdict") ?? "";
   const processing = params.get("processing") ?? "";
-  const query = (params.get("q") ?? "").trim().toLowerCase();
-  const order = params.get("order") ?? "";
   const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_PR_PAGE_SIZE);
-  const requestedPage = parsePage(params.get("page"));
-  const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
   const filtered = rows.filter((r) => {
     if (repo && r.repo !== repo) return false;
@@ -624,8 +670,7 @@ export function queryPRs(
     if (r.integrated) merged.push(r);
     else unmerged.push(r);
   }
-  const hideDiscardedParam = params.get("hideDiscarded") ?? "";
-  const hideDiscarded = hideDiscardedParam === "1" || hideDiscardedParam === "true";
+  const hideDiscarded = parseBoolParam(params.get("hideDiscarded"));
   const visibleUnmerged =
     hideDiscarded && processing !== "closed" && state !== "closed"
       ? unmerged.filter((r) => !isExcludedDiscardedClosedPR(r, byBatch))
@@ -633,7 +678,7 @@ export function queryPRs(
   const unmergedTotal = visibleUnmerged.length;
   const integratedTotal = merged.length;
 
-  const isIntegratedList = integratedParam === "1" || integratedParam === "true";
+  const isIntegratedList = parseBoolParam(integratedParam);
   const isUnmergedList = integratedParam === "0" || integratedParam === "false";
   const scoped = isIntegratedList ? merged : isUnmergedList ? visibleUnmerged : filtered;
 
@@ -656,11 +701,7 @@ export function queryPRs(
 
   const unblockTargets = isIntegratedList ? [] : results.filter(canUnblock);
 
-  const total = results.length;
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  const page = Math.min(requestedPage, pages - 1);
-  const start = page * pageSize;
-  const items = results.slice(start, start + pageSize);
+  const { items, total, page, pages } = paginateItems(results, requestedPage, pageSize);
 
   const byPR = indexes?.byPR ?? indexRows(rows);
   const linkedBatches: Record<string, BatchSummary> = {};

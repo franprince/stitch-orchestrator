@@ -3,6 +3,7 @@ import { inspectConcurrency } from "../batch-limits";
 import { createLimiter, mapWithConcurrency } from "../concurrency";
 import type { API } from "../github";
 import { fullName } from "../queue";
+import type { BatchReason } from "../reasons";
 import { fromGitHub, oid, type Source } from "../review-patch";
 import type { Batch } from "../worker";
 import { reviewAstra } from "./astra-review";
@@ -11,7 +12,19 @@ import type { LoopBudget } from "./loop-budget";
 import { ModelHTTPError } from "./openai-responses";
 import { decision, type PrimaryReview, prepareReview } from "./primary-review";
 import { astraKey, independentRoutine } from "./review-selector";
-import { fireRoutine, isRejected } from "./routine";
+import { fireRoutine, isRejected, routineLimited } from "./routine";
+
+export const MAX_ROUTINE_DISPATCH_RETRIES = 5;
+const INITIAL_ROUTINE_BACKOFF_MINUTES = 2;
+const MAX_ROUTINE_BACKOFF_MINUTES = 30;
+
+export function routineDispatchRetryAt(failures: number, now = Date.now(), providerRetryAt = 0) {
+  const backoffMinutes = Math.min(
+    MAX_ROUTINE_BACKOFF_MINUTES,
+    INITIAL_ROUTINE_BACKOFF_MINUTES * 2 ** Math.max(0, failures - 1),
+  );
+  return Math.max(providerRetryAt, now + backoffMinutes * 60_000);
+}
 
 type Settings = Record<string, string | undefined>;
 type Task = { id: string; session: string; started: number };
@@ -24,6 +37,7 @@ type Prefetch = {
 };
 type Job = CloudPlan & {
   retryAt?: number;
+  failures?: number;
   commentId?: number;
   task?: Task;
   primary?: PrimaryReview["primary"];
@@ -40,6 +54,7 @@ export type CloudBatch = Batch & {
 type Context = {
   budget: LoopBudget;
   deferRoutine: (until: number) => void;
+  hold?: (message: string, reason?: BatchReason) => void;
   api: API;
   request: typeof fetch;
   env: Settings;
@@ -174,12 +189,44 @@ async function send(
     await fn();
   } catch (error) {
     if (!isRejected(error)) throw error;
-    // Only defer this job. Other jobs may still have results to collect.
-    if (error.retryAt) {
-      job.retryAt = error.retryAt;
-      ctx.deferRoutine(error.retryAt);
-    }
     console.warn("Review dispatch rejected", b.repo, b.id, error.message);
+    b.cloud.phase = "review";
+    if (!routineLimited(error)) {
+      delete job.retryAt;
+      delete job.failures;
+      if (ctx.hold) {
+        ctx.hold(
+          "Claude rechazó el envío (" +
+            error.message +
+            "). Revisá credenciales o configuración de la rutina.",
+          { code: "routine_dispatch_rejected", params: { detail: error.message } },
+        );
+        return;
+      }
+      ctx.save();
+      throw error;
+    }
+    const failures = (job.failures ?? 0) + 1;
+    if (failures > MAX_ROUTINE_DISPATCH_RETRIES) {
+      delete job.retryAt;
+      job.failures = failures;
+      if (ctx.hold) {
+        ctx.hold("Se agotaron los reintentos de rutina (" + error.message + ").", {
+          code: "routine_retry_exhausted",
+          params: { detail: error.message },
+        });
+        return;
+      }
+      ctx.save();
+      throw error;
+    }
+    // Only defer this job. Other jobs may still have results to collect.
+    const retryAt = routineDispatchRetryAt(failures, Date.now(), error.retryAt);
+    job.failures = failures;
+    job.retryAt = retryAt;
+    ctx.deferRoutine(retryAt);
+    ctx.save();
+    return;
   }
   b.cloud.phase = "review";
   ctx.save();
@@ -267,6 +314,8 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
       if (!job.task) {
         await send(ctx, b, item, job, async () => {
           job.task = await fire(ctx, b, job, false);
+          delete job.retryAt;
+          delete job.failures;
         });
         return;
       }
@@ -307,6 +356,8 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
     if (!job.validating) {
       await send(ctx, b, item, job, async () => {
         job.validating = await fire(ctx, b, job, true);
+        delete job.retryAt;
+        delete job.failures;
       });
       return;
     }
@@ -385,11 +436,13 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
     b.cloud.jobs = jobs;
     ctx.save();
   }
+  const now = Date.now();
   const pending = b.cloud.jobs.filter(
     (job) =>
-      (!job.retryAt || job.retryAt <= Date.now()) &&
+      (!job.retryAt || job.retryAt <= now) &&
       !b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
   );
+  if (!pending.length) return b.items.length === b.primaryReviews.length;
   if (initialized) {
     for (const job of pending) {
       if (ctx.stopped?.()) throw Error("Revisión interrumpida");

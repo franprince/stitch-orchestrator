@@ -63,9 +63,14 @@
     const projects = new Map(repos.map((repo) => [repo, []]));
     const operations = [];
     const reserved = new Set(usage?.reserved);
-    const used =
-      usage?.active.reduce((n, p) => n + (p.reviewPR ? 2 : 1), 0) ??
-      new Set(batches.filter((b) => !b.paused).map((b) => b.repo)).size;
+    const workItems = [...(usage?.active ?? []), ...(usage?.background ?? [])];
+    // Older planners combined tasks and a possible PR review in one row.
+    const used = usage
+      ? usage.background
+        ? usage.active.length
+        : usage.active.filter((w) => w.reviewPR || (!w.tasks && w.stage !== "Selección de tarea"))
+            .length
+      : new Set(batches.filter((b) => !b.paused).map((b) => b.repo)).size;
     const numbers = (b) =>
       b.prs.map((n) => "#" + n).join(", ") + (b.pr && !b.prs.includes(b.pr) ? " → #" + b.pr : "");
     const status = (t) => activityStages[t.state] || stages[t.state]?.[0] || t.state;
@@ -114,17 +119,19 @@
       const detail =
         b.prs.length === 1
           ? ["PR " + numbers(b), batch?.items[0]?.title].filter(Boolean).join(" · ")
-          : "Lote · " + numbers(b);
+          : "PRs " + numbers(b);
       add(b, title, detail, "Hace " + age(b.started));
     }
     for (const t of loops) {
       const waiting = t.state !== "ACTIVE" && !reviewInProgress(t.state);
-      const stale = t.stale || usage?.active.some((w) => w.repo === t.repo && w.tasks && w.stale);
+      const stale =
+        t.stale ||
+        (t.state === "ACTIVE" && workItems.some((w) => w.repo === t.repo && w.tasks && w.stale));
       add(
         { ...t, stale },
         status(t),
         t.title,
-        t.updated ? "Actualizado hace " + age(t.updated) : "",
+        t.updated ? "Hace " + age(t.updated) : "",
         waiting,
         "loops",
       );
@@ -148,15 +155,14 @@
         d,
         "Dependabot · " + (dependabotStates[d.status]?.[0] ?? d.status),
         "PR #" + d.pr,
-        "Actualizado hace " + age(d.updated),
+        "Hace " + age(d.updated),
         ["waiting", "blocked", "unresolved"].includes(d.status),
       );
-    for (const work of usage?.active ?? []) {
-      // A reviewer can review a separate PR while a Stitch task owns the first turn.
+    for (const work of workItems) {
       if (work.reviewPR) add({ repo: work.repo }, reviewActivityTitle, "PR #" + work.reviewPR);
-      // A task or batch already reported above is the same turn, not extra work.
+      // Avoid repeating activity already reported by the individual workflow.
       if (
-        batches.some((b) => b.repo === work.repo) ||
+        (!work.tasks && batches.some((b) => b.repo === work.repo)) ||
         (work.tasks && loops.some((t) => t.repo === work.repo && t.state === "ACTIVE")) ||
         (work.stage === "Publicación" && releases.some((r) => r.repo === work.repo)) ||
         (work.stage === "Dependabot" && dependencies.some((d) => d.repo === work.repo)) ||
@@ -164,7 +170,7 @@
           inventory.loopIntegrations?.some((b) => b.repo === work.repo && b.pr === work.pr))
       )
         continue;
-      add(work, work.stage, work.pr ? "PR #" + work.pr : "Turno de proyecto en uso");
+      add(work, work.stage, work.pr ? "PR #" + work.pr : "Actividad del proyecto");
     }
     for (const c of checks)
       for (const job of c.jobs.length ? c.jobs : [c])
