@@ -82,7 +82,10 @@ const localTime = new Intl.DateTimeFormat("es-AR", {
   minute: "2-digit",
   hour12: false,
 });
-const date = (stamp) => (stamp ? localDate.format(new Date(stamp)) : "Sin registro");
+function date(stamp) {
+  const value = new Date(stamp);
+  return stamp && Number.isFinite(value.getTime()) ? localDate.format(value) : "Sin registro";
+}
 const timeOfDay = (stamp) => (stamp ? localTime.format(new Date(stamp)) : "");
 function githubRestRetryAt() {
   return data.githubRetryAt > Date.now() ? data.githubRetryAt : 0;
@@ -138,6 +141,7 @@ function ago(stamp) {
   return "hace " + Math.floor(minutes / 1440) + (minutes < 2880 ? " día" : " días");
 }
 function time(stamp) {
+  if (!stamp || !Number.isFinite(new Date(stamp).getTime())) return span("muted", "Sin registro");
   const t = el("time", "", ago(stamp));
   t.title = date(stamp) + " · Buenos Aires";
   return t;
@@ -308,10 +312,17 @@ function sparkline(counts, name) {
     svg("stop", { offset: 1, "stop-color": "currentColor", "stop-opacity": 0 }),
   );
   const scale = 32 / Math.max(1, ...counts);
-  const points = counts.map((n, i) => [4 + i * 10, 39 - n * scale]);
+  if (counts.length === 1) {
+    chart.append(
+      svg("circle", { cx: 134, cy: 39 - counts[0] * scale, r: 3, fill: "currentColor" }),
+    );
+    return chart;
+  }
+  const step = 130 / (counts.length - 1);
+  const points = counts.map((n, i) => [4 + i * step, 39 - n * scale]);
   const line = points.reduce(
     (d, [x, y], i) =>
-      i ? d + ` C${x - 5} ${points[i - 1][1]} ${x - 5} ${y} ${x} ${y}` : `M${x} ${y}`,
+      i ? d + ` C${x - step / 2} ${points[i - 1][1]} ${x - step / 2} ${y} ${x} ${y}` : `M${x} ${y}`,
     "",
   );
   chart.append(
@@ -330,10 +341,19 @@ function sparkline(counts, name) {
 }
 function metrics() {
   const repoCharts = data.charts?.[$("repo").value];
+  const period = repoCharts?.period;
+  const since = period?.since?.split("-").reverse().join("/");
+  const interval = period?.daysPerPoint > 1 ? "cada " + period.daysPerPoint + " días" : "por día";
+  $("metric-period").textContent = !period
+    ? "Historial completo · Curvas de 14 días"
+    : since
+      ? "Historial completo · " + since + " – hoy"
+      : "Historial completo";
   $("metrics").replaceChildren(
     ...categories.map(([id, label, symbol, color]) => {
-      const entry = repoCharts?.[id] || { total: 0, counts: Array(14).fill(0) };
-      const { total, counts } = entry;
+      const entry = repoCharts?.[id];
+      const total = entry?.total ?? 0;
+      const counts = entry?.history ?? entry?.counts ?? [];
       const card = button(
         "card metric " + color,
         label + " · " + total,
@@ -349,10 +369,12 @@ function metrics() {
         },
         span("metric-label flex", span("tile", icon(symbol)), label),
         el("strong", "", total),
-        sparkline(counts, "chart-" + id),
+        ...(counts.length ? [sparkline(counts, "chart-" + id)] : []),
       );
       card.dataset.filter = id;
-      card.title = label + " por última actualización · 14 días\n" + counts.join(" · ");
+      card.title = counts.length
+        ? label + " por última actualización · " + interval + "\n" + counts.join(" · ")
+        : label + " · Sin fechas registradas";
       return card;
     }),
   );
@@ -6007,7 +6029,7 @@ function display(prefetchedList, keepList = false) {
   $("overview").hidden = !overview();
   $("summary").hidden = !overview() || !choices.length;
   $("live-compact").hidden = overview();
-  $("metric-details").hidden = section() !== "#prs";
+  $("metric-period").hidden = section() !== "#prs";
   $("workspace").hidden = releases || loops || (overview() && !mapOpen);
   syncMapToggle();
   $("loop-panel").hidden = !loops;

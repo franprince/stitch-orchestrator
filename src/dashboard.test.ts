@@ -2032,7 +2032,7 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
 
   await login();
 
-  // Summary and 14-day charts
+  // Summary, full PR history and legacy daily charts
   const snap = await (await send("/data")).json();
   expect(snap.summary[""]).toEqual({
     open: 3,
@@ -4657,65 +4657,54 @@ test("discarded PRs stay out of normal totals and remain accessible in the expli
   expect(chips.closed).toBe(1);
 });
 
-test("metrics() renders server-precomputed Buenos Aires sparklines without client-side Intl.DateTimeFormat calls", () => {
-  const realNow = Date.now;
-  // Pin to 01:30 UTC (22:30 previous day in America/Argentina/Buenos_Aires, UTC-3)
-  // to stress timezone boundary handling near midnight.
-  const fixedNow = Date.parse("2026-12-18T01:30:00Z");
-  Date.now = () => fixedNow;
+test("PR cards show the selected project history on both lists", () => {
+  const snapshot = sampleSnapshot();
+  const h = createPanelHarness(snapshot, { hash: "#prs", manualTimers: true });
+  const get = (id: string) => h.elements.get(id);
+  const cards = get("metrics");
+  expect(cards.hidden).toBeFalse();
+  expect(cards.children.map((card: HTMLElement) => card.getAttribute("aria-label"))).toEqual([
+    "Abiertos · 1",
+    "Revisados · 1",
+    "Modificados · 1",
+    "Rechazados · 0",
+  ]);
+  expect(get("metric-period").textContent).toContain("Historial completo");
+  expect(cards.children[1].title).toContain(snapshot.charts[""].reviewed.history.join(" · "));
+  expect(cards.children[1].title).toContain("2 días");
+  h.location.hash = "#prs-integrados";
+  get("repo").value = repo;
+  h.api.display();
+  expect(cards.hidden).toBeFalse();
+  expect(cards.children[1].getAttribute("aria-label")).toBe("Revisados · 0");
+  expect(cards.children[0].title).toContain("por día");
+  h.location.hash = "#resumen";
+  h.api.display();
+  expect(cards.hidden).toBeTrue();
+  expect(get("metric-period").hidden).toBeTrue();
+});
 
-  const tzFormatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Argentina/Buenos_Aires",
-  });
-  const expectedDays = Array.from({ length: 14 }, (_, i) =>
-    tzFormatter.format(fixedNow - (13 - i) * 86400000),
-  );
-
-  // Build rows spanning: inside window, near UTC midnight boundary of day 0,
-  // just outside window, 200 days old, invalid date, and missing date.
-  const stamps = [
-    "2026-12-18T01:15:00Z", // today in BA (2026-12-17 22:15 ART)
-    "2026-12-04T03:00:01Z", // start of earliest 14-day bucket in BA (2026-12-04 00:00:01 ART)
-    "2026-12-04T02:59:59Z", // 1 second before earliest bucket in BA (2026-12-03 23:59:59 ART)
-    "2026-12-03T12:00:00Z", // 14.5 days ago (within 15-day cutoff, outside 14 buckets)
-    "2026-06-01T12:00:00Z", // ~200 days old (must skip Intl.DateTimeFormat)
-    "not-a-date", // invalid
-    "", // missing
-  ];
-
-  const rows = stamps.map((updated, idx) => ({
-    repo,
-    num: idx + 1,
-    sha: "sha" + idx,
-    title: "PR " + idx,
-    updated,
-    state: "OPEN",
-    base: "develop",
-    reviewed: false,
-    modified: false,
-    rejected: false,
-    integrated: false,
-    draft: false,
-  }));
-
-  const snap = sampleSnapshot({ rows, batches: [] });
-  const h = createPanelHarness(snap, { hash: "#resumen", manualTimers: true });
-
-  try {
-    h.api.metrics();
-  } finally {
-    Date.now = realNow;
+test("PR cards handle empty, undated and single-day history", () => {
+  const source = sampleSnapshot()._allRows[0];
+  const today = new Date().toISOString();
+  for (const updated of [null, "invalid", today]) {
+    const rows = updated ? [{ ...source, updated }] : [];
+    const h = createPanelHarness(sampleSnapshot({ rows }), { hash: "#prs", manualTimers: true });
+    const card = h.elements.get("metrics").children[0];
+    expect(card.getAttribute("aria-label")).toBe("Abiertos · " + rows.length);
+    const dots = collectNodes(card, (n) => n.tagName === "CIRCLE");
+    expect(dots.map((n) => n.getAttribute("cx"))).toEqual(updated === today ? ["134"] : []);
   }
+});
 
-  // Verify exact counts on the "Abiertos" card match reference days.indexOf(day.format(new Date(r.updated))).
-  const expectedCounts = expectedDays.map(() => 0);
-  for (const s of stamps) {
-    if (!s || Number.isNaN(Date.parse(s))) continue;
-    const idx = expectedDays.indexOf(tzFormatter.format(new Date(s)));
-    if (idx >= 0) expectedCounts[idx]++;
-  }
-  const openCard = h.elements.get("metrics").children[0];
-  expect(openCard.title).toContain(expectedCounts.join(" · "));
+test("PR cards distinguish legacy curves from full totals", () => {
+  const counts = [1, ...Array(12).fill(0), 2];
+  const charts = { "": { open: { total: 10, counts } } };
+  const h = createPanelHarness(sampleSnapshot({ charts }), { hash: "#prs", manualTimers: true });
+  expect(h.elements.get("metric-period").textContent).toContain("Curvas de 14 días");
+  const card = h.elements.get("metrics").children[0];
+  expect(card.title).toContain(counts.join(" · "));
+  expect(card.getAttribute("aria-label")).toBe("Abiertos · 10");
 });
 
 test("paginate clamps bounds, ignores in-flight clicks, and displayList manages aria-busy and #unblock stability", async () => {
@@ -25794,15 +25783,15 @@ test("rolling back a failed repo dropdown change restores repo-dependent UI with
   initial.charts = {
     "": {
       ...baseCharts,
-      open: { total: 12, counts: Array(14).fill(0) },
+      open: { ...baseCharts.open, total: 12 },
     },
     [repo]: {
       ...baseCharts,
-      open: { total: 9, counts: Array(14).fill(0) },
+      open: { ...baseCharts.open, total: 9 },
     },
     [extraRepo]: {
       ...baseCharts,
-      open: { total: 3, counts: Array(14).fill(0) },
+      open: { ...baseCharts.open, total: 3 },
     },
   };
 
