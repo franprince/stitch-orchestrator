@@ -30,13 +30,12 @@ Run the exact commands executed by the `Verify` job in `.github/workflows/ci.yml
 ```sh
 bun install --frozen-lockfile --ignore-scripts
 bun run check
-bun run typecheck
-bun test
-bun run test:pc-ci
+bun run --parallel --no-exit-on-error typecheck test test:pc-ci
 ```
 
 - `bun install --frozen-lockfile --ignore-scripts` verifies that `bun.lock` is in sync with `package.json` and installs locked dependencies (including `typescript` required by `src/equivalence.ts`) without executing lifecycle scripts.
 - `bun run check` runs strict Biome linting, formatting, and assist checks (`biome check --error-on-warnings .`) and exits non-zero on any error or warning.
+- The parallel step waits for all three scripts and fails if any script fails. TypeScript uses `noEmit`, so tests can read the same checkout.
 - `bun test` runs the full test suite (`package.json` `"test"` script) and must exit with status `0`.
 - `bun run test:pc-ci` runs `python3 -B -m unittest discover -s tools/pc-ci -v` offline to verify the `tools/pc-ci` fallback dispatcher unit tests. If `PyYAML` is not already available in `python3` (or on PEP 668 systems), provision `tools/pc-ci/requirements.txt` in a temporary virtual environment without modifying the repository tree: `PC_CI_VENV="$(mktemp -d)" && python3 -m venv "$PC_CI_VENV" && "$PC_CI_VENV/bin/python" -m pip install -r tools/pc-ci/requirements.txt && PATH="$PC_CI_VENV/bin:$PATH" bun run test:pc-ci && rm -rf "$PC_CI_VENV"`.
 

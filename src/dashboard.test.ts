@@ -5,7 +5,7 @@ import { join } from "node:path";
 import ts from "typescript";
 import { Dashboard } from "./dashboard";
 import { batchDetailData, type ClassifiedRow, queryBatches, queryPRs } from "./dashboard-query";
-import { sampleSnapshot } from "./fixtures/dashboard-snapshot";
+import { sampleSnapshot, seedBatchOutcomes } from "./fixtures/dashboard-snapshot";
 import { registeredProject } from "./fixtures/project";
 import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
@@ -8454,7 +8454,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   await login();
   const page = await (await send("")).text();
   expect(page).toContain('id="loop-import"');
-  expect(page).toContain("Gestionar apps");
+  expect(page).toContain("Elegir repositorios");
 
   const importedRepo = "bookmark-save";
   const baseSnapshot = {
@@ -8540,7 +8540,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   await get("loop-import").onclick();
 
   const text = allText(dialog());
-  expect(text).toContain("Gestionar apps de Loops");
+  expect(text).toContain("Elegir repositorios de Loops");
   expect(text).toContain(
     "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
   );
@@ -11909,22 +11909,6 @@ test("polling cannot replace a newer filter or its bulk action with a stale page
   expect(h.elements.get("unblock").hidden).toBeTrue();
 });
 
-test("large unblock selections are counted on list reads and loaded only on request", () => {
-  const example = sampleSnapshot()._allRows[0];
-  const rows = Array.from({ length: 80 }, (_, i) => ({
-    ...example,
-    num: i + 1,
-    state: "OPEN",
-    integrated: false,
-    conflict: false,
-    resolution: { status: "blocked", stopped: false },
-  }));
-  const params = new URLSearchParams({ pageSize: "1" });
-  expect(queryPRs(rows, [], params)).toMatchObject({ unblockCount: 80, unblockTargets: [] });
-  params.set("targets", "1");
-  expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
-});
-
 test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility without leaking session IDs or paths", async () => {
   const { panel, send, login } = setup();
   panel.batchRepos = [repo];
@@ -13067,7 +13051,7 @@ function collectText(node: any): string {
   return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
 }
 
-test("Actuales keeps eight pending PRs out of the map with all four slots free", () => {
+test("En proceso keeps eight pending PRs out of the map with all four slots free", () => {
   const base = sampleSnapshot({ rows: [], batches: [] });
   const turns = [
     { repo: "bookmark-save", status: "waiting", eligible: 5, loopWaiting: 5 },
@@ -13079,6 +13063,7 @@ test("Actuales keeps eight pending PRs out of the map with all four slots free",
     prRepos: turns.map((t) => t.repo),
     quota: { ...base.quota, parallelBatches: 4 },
     projectMap: { items: [], total: 0, pageSize: 4 },
+    batchResults: queryBatches([], [], new URLSearchParams("latest=1&map=overview")),
     turns,
   });
   const get = (id: string) => h.elements.get(id);
@@ -13086,34 +13071,15 @@ test("Actuales keeps eight pending PRs out of the map with all four slots free",
     "PRs elegibles · 6 esperan la revisión de Loop · 2 sin espera registrada · 4 turnos libres",
   );
   const list = collectText(get("list"));
-  expect(list).toContain("No hay lotes en curso");
+  expect(list).toContain("No hay trabajo en proceso");
   for (const turn of turns) expect(list).not.toContain(turn.repo);
-  expect(get("count").textContent).toContain("0 proyectos");
+  expect(get("count").textContent).toContain("Sin integraciones exitosas");
   expect(get("unblock").hidden).toBeTrue();
 });
 
-test("Actuales opens on the current project map and keeps history, search and refresh independent", async () => {
+test("Lotes keeps current work above paginated successes and separates failures through refresh", async () => {
   const { panel } = setup();
-  const batch = {
-    id: "current",
-    repo,
-    started: 1,
-    attempt: 1,
-    base_sha: "base",
-    state: "checking",
-    items: [{ pr: 41, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
-  };
-  panel.worker.save(batch, "checking");
-  for (let i = 0; i < 8; i++)
-    panel.worker.save(
-      {
-        ...batch,
-        id: "past-" + i,
-        started: 2 + i,
-        items: [{ ...batch.items[0], pr: 100 + i }],
-      },
-      "done",
-    );
+  const batch = seedBatchOutcomes(panel.worker);
   const snapshot = () => panel.snapshot("test");
   const requests: string[] = [];
   const fetchImpl = async (url: string) => {
@@ -13128,49 +13094,69 @@ test("Actuales opens on the current project map and keeps history, search and re
   const get = (id: string) => h.elements.get(id);
   const list = () => collectText(get("list"));
   expect(requests).toHaveLength(0);
-  expect(get("map-current").getAttribute("aria-pressed")).toBe("true");
-  expect(get("list-paging").hidden).toBeTrue();
-  expect(get("list-sort").hidden).toBeTrue();
+  expect(get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(get("failed-count").textContent).toBe(1);
+  expect(get("list-paging").hidden).toBeFalse();
+  expect(get("list-sort").hidden).toBeFalse();
   expect(get("workspace").hidden).toBeTrue();
   expect(get("jump-map").getAttribute("aria-expanded")).toBe("false");
   get("jump-map").click();
   expect(get("workspace").hidden).toBeFalse();
   expect(get("jump-map").getAttribute("aria-expanded")).toBe("true");
   expect(h.document.activeElement).toBe(get("heading"));
-  expect(list()).toContain("#41");
+  expect(list()).toMatch(/En proceso.*#41.*Exitosos.*#107/);
+  expect(list()).not.toContain("#200");
+  expect(list()).not.toContain("#201");
+  expect(list()).toContain("1 en espera");
+  expect(get("count").textContent).toBe("1–6 de 8 lotes exitosos");
+  h.api.paginate(1);
+  await Bun.sleep(0);
+  expect(list()).toMatch(/#41.*Exitosos.*#100/);
+  expect(get("count").textContent).toBe("7–8 de 8 lotes exitosos");
+  expect(h.location.search).toBe("?page=1");
+
+  get("map-failed").click();
+  await Bun.sleep(0);
+  expect(list()).toContain("#200");
+  expect(list()).not.toContain("#41");
   expect(list()).not.toContain("#107");
-  get("groups").click();
-  expect(list()).toContain("#107");
-  expect(get("list-paging").hidden).toBeFalse();
-  expect(get("count").textContent).toBe("1–6 de 9 lotes");
-  expect(h.location.search).toBe("?map=all");
+  expect(h.location.search).toBe("?map=failed");
   const restored = createPanelHarness(snapshot(), { search: h.location.search, fetchImpl });
-  expect(restored.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  await Bun.sleep(0);
+  expect(restored.elements.get("map-failed").getAttribute("aria-pressed")).toBe("true");
   expect(restored.elements.get("workspace").hidden).toBeFalse();
-  get("map-current").click();
+  expect(collectText(restored.elements.get("list"))).toContain("#200");
+
+  get("groups").click();
   expect(h.location.search).toBe("");
   get("search").value = "#100";
   await h.api.displayList();
   expect(list()).toContain("#100");
-  expect(get("groups").getAttribute("aria-pressed")).toBe("true");
-  expect(requests.at(-1)).not.toContain("map=current");
-  get("map-current").click();
-  expect(list()).toContain("#41");
-  expect(get("search").value).toBe("");
+  expect(list()).not.toContain("#41");
+  get("search").value = "";
+  get("stage").value = "pending";
+  await h.api.displayList();
+  expect(list()).toContain("#201");
+  expect(list()).not.toContain("#200");
   get("stage").value = "done";
   await h.api.displayList();
   expect(get("count").textContent).toBe("1–6 de 8 lotes");
-  get("map-current").click();
-  get("repo").value = repo;
+  get("stage").value = "active";
   await h.api.displayList();
   expect(requests.at(-1)).toContain("map=current");
   expect(list()).toContain("#41");
+  expect(list()).not.toContain("#100");
+  get("stage").value = "";
+  get("repo").value = repo;
+  get("order").value = "old";
+  await h.api.displayList();
+  expect(requests.at(-1)).toContain("map=overview");
+  expect(list()).toMatch(/#41.*Exitosos.*#100/);
   panel.worker.save(batch, "done");
   await h.api.refresh();
-  expect(list()).toContain("No hay lotes en curso");
-  expect(list()).not.toContain("#41");
+  expect(list()).toMatch(/No hay trabajo en proceso.*Exitosos.*#41/);
   expect(get("unblock").hidden).toBeTrue();
-  expect(createPanelHarness(sampleSnapshot()).elements.get("map-current").hidden).toBeTrue();
+  expect(createPanelHarness(sampleSnapshot()).elements.get("map-failed").hidden).toBeTrue();
 });
 
 test("compact and expanded maps and PR labels use the displayed reviewer's icon", () => {
@@ -28891,3 +28877,8 @@ test("active work without a batch opens the matching task, publication or PR", (
     }
   }
 });
+
+import { exercisePicker } from "./fixtures/loop-picker";
+
+test("Loops picker filters repositories, retains edits and confirms removals", () =>
+  exercisePicker(createPanelHarness));

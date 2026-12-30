@@ -18,7 +18,7 @@ async function normalizeReset(path: string, text: string) {
       !ts.isImportDeclaration(s) ||
       !ts.isStringLiteral(s.moduleSpecifier) ||
       s.moduleSpecifier.text !== "bun:test" ||
-      s.importClause?.isTypeOnly
+      s.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword
     )
       continue;
     const names = s.importClause?.namedBindings;

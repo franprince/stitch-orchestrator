@@ -117,3 +117,10 @@ Fran requested a simpler dashboard with a single explanation of what is happenin
 30. Show one expandable row per project in inventory order. Combine the five-second reading and the synchronized project context. Show the actual step, PRs or task, timing when known and a specific reason for a wait. Preserve simultaneous operations and distinguish stale data, pauses, reservations and unconfirmed activity from execution.
 31. Keep global worker capacity and the last 100 events available independently of the project filter. Count a parallel Codex review and a Stitch task as two turns on the same project row when the planner reports both. Separate PR counts and actions by scope. Expose the full batch map, history and PR trends on demand. Preserve existing URLs, scoped actions, keyboard search and detail links.
 32. Poll without collapsing open rows or disrupting keyboard focus. Keep the last good reading on disconnect. Verify mixed states and responsive layouts using the local preview. No rollout or change to scheduling.
+
+## Batch results and stable live updates
+
+Fran requested a combined map and a stable live overview. These requirements replace the separate Actuales and Historial controls in 25–29.
+
+33. In **Lotes**, keep confirmed work above successful integrations on every page. **Fallidos** isolates failed checks, blocks and attempts requiring intervention. Keep passive waits and queued work discoverable without counting them as active or successful. Preserve **Sin lote**, project scope, advanced filters, historical searches, links, detail and bulk action scope.
+34. Keep the five-second activity updates without pushing the project list or map up and down. Show the full text and simultaneous activities on demand. Preserve disclosure, keyboard focus and the last reading on disconnect. Check desktop and phone layouts with changing content.

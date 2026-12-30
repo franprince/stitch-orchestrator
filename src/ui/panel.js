@@ -2,10 +2,10 @@
 const $ = (id) => document.getElementById(id);
 const depActiveBtn = $("dependabot-active");
 const depActiveLabel = $("dependabot-active-label");
-const currentMapButton = $("map-current");
+const failedMapButton = $("map-failed");
 const listSort = $("list-sort");
 const listPaging = $("list-paging");
-const mapFilters = ["search", "order", "stage", "level", "model", "verdict"].map($);
+const mapFilters = ["search", "stage", "level", "model", "verdict"].map($);
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
   node.className = className;
@@ -105,7 +105,10 @@ function githubRateLimitMessage(retryAt, detail) {
     "Intentá de nuevo tras el reinicio."
   );
 }
-function githubRestCallout(retryAt, bodyText) {
+function githubRestCallout(
+  retryAt,
+  bodyText = "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+) {
   const box = div(
     "github-limit-callout",
     el(
@@ -264,7 +267,7 @@ let page = 0;
 let listPages = 1;
 let category = "";
 let loose = false;
-let mapHistory = false;
+let failedMap = false;
 let mapOpen = false;
 let pendingRepo = "";
 let byBatch = new Map();
@@ -517,10 +520,12 @@ function pipeline(batch) {
   );
 }
 function projectWorkRow(work) {
+  const publication = work.stage === "Publicación";
   const detail = work.pr
     ? link(work.repo, work.pr, "PR #" + work.pr, icon("external"))
-    : el("a", "", "Ver tareas de Loop");
-  if (!work.pr) detail.href = "?repo=" + encodeURIComponent(work.repo) + "#loops";
+    : el("a", "", publication ? "Ver releases" : "Ver tareas de Loop");
+  if (!work.pr)
+    detail.href = "?repo=" + encodeURIComponent(work.repo) + (publication ? "#releases" : "#loops");
   return div(
     "batch-row project-work",
     project(
@@ -534,8 +539,60 @@ function projectWorkRow(work) {
     badge(work.stale ? ["Última lectura", "orange"] : ["En curso", "blue"]),
   );
 }
-function batchRow(b) {
-  const state = batchStage(b);
+function overviewRows(result) {
+  const running = [...result.running.map(batchRow), ...(result.work || []).map(projectWorkRow)];
+  const heading = (title, symbol, count) =>
+    el("h3", "batch-section flex", icon(symbol), title, span("section-count", count));
+  const activeHeading = heading("En proceso", "pulse", running.length);
+  if (result.waitingCount) {
+    const waiting = button(
+      "text-link",
+      "Ver lotes en espera y en cola",
+      () => {
+        $("stage").value = "pending";
+        page = 0;
+        displayList();
+        $("heading").focus({ preventScroll: true });
+      },
+      result.waitingCount + " en espera",
+      icon("next"),
+    );
+    waiting.dataset.focusKey = "batch:pending";
+    activeHeading.append(waiting);
+  }
+  return [
+    activeHeading,
+    ...(running.length ? running : [el("p", "batch-empty", "No hay trabajo en proceso.")]),
+    heading("Exitosos", "check", result.total),
+    ...result.items.map(successRow),
+  ];
+}
+
+function successRow(b) {
+  const sources = div("integrated-sources");
+  for (const item of b.items) {
+    const { label } = sourceLabel(item);
+    const source = link(b.repo, item.pr, el("b", "", "#" + item.pr), span("truncate", label));
+    source.title = label;
+    sources.append(source);
+  }
+  const destination = div("integrated-destination flex");
+  if (b.pr && !b.items.some((item) => item.pr === b.pr))
+    destination.append(link(b.repo, b.pr, icon("merge"), "#" + b.pr), icon("arrow"));
+  destination.append(icon("branch"), "develop");
+  const more = batchDetailButton(b);
+  const row = div(
+    "integrated-row",
+    project(b.repo, batchSubtitle(b)),
+    sources,
+    destination,
+    time(b.started),
+    more,
+  );
+  return bindRowClick(row, more);
+}
+
+function batchSubtitle(b) {
   const number = "Lote " + b.id.slice(0, 7);
   const totalItems = b.totalItems ?? b.items.length;
   const suffix =
@@ -550,16 +607,23 @@ function batchRow(b) {
             : b.isolatedFrom || b.items.some((i) => i.parentBatch)
               ? " · Recuperación"
               : "";
+  return span("batch-id", number, suffix);
+}
+function batchDetailButton(b) {
   const more = button(
     "quiet more",
-    "Ampliar mapa · " + number + " de " + b.repo,
+    "Ampliar mapa · Lote " + b.id.slice(0, 7) + " de " + b.repo,
     () => batchDetail(b),
     icon("next"),
   );
   more.title = "Ampliar mapa y ver detalle";
   more.setAttribute("aria-haspopup", "dialog");
   more.dataset.focusKey = "batch:" + b.id;
-  const outcome = div("outcome", badge(state));
+  return more;
+}
+function batchRow(b) {
+  const more = batchDetailButton(b);
+  const outcome = div("outcome", badge(batchStage(b)));
   const key = verdictKey(b);
   const diagnosis =
     !b.scopeRepair &&
@@ -583,13 +647,7 @@ function batchRow(b) {
     outcome.append(holdReason);
   }
   outcome.append(time(b.started));
-  const row = div(
-    "batch-row",
-    project(b.repo, span("batch-id", number, suffix)),
-    pipeline(b),
-    outcome,
-    more,
-  );
+  const row = div("batch-row", project(b.repo, batchSubtitle(b)), pipeline(b), outcome, more);
   return bindRowClick(row, more);
 }
 const prStates = {
@@ -769,17 +827,8 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       div("empty-actions flex", ...actions),
     );
   } else if (groups) {
-    if (currentMap()) {
-      box.append(
-        el("h3", "", "No hay lotes en curso."),
-        button(
-          "text-link",
-          "Ver historial",
-          () => $("groups").click(),
-          "Ver historial",
-          icon("arrow"),
-        ),
-      );
+    if (failedMap) {
+      box.append(icon("check"), el("h3", "", "No hay lotes fallidos."));
       return box;
     }
     const viewUnassigned = unassigned
@@ -947,7 +996,7 @@ function buildViewUrl(activeFilters) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
     if (overview() && loose) next.set("loose", "1");
-    if (groups && mapHistory) next.set("map", "all");
+    if (groups && failedMap) next.set("map", "failed");
     if (!overview()) set("category", category);
     if (!integrated && (!overview() || loose)) set("processing", processingFilter);
     set("q", activeFilters ? activeFilters.q : $("search").value.trim());
@@ -996,7 +1045,8 @@ function hydrateFromUrl(urlParams) {
   setSelectValue("order", urlParams.get("order"));
   const pageParam = Number.parseInt(urlParams.get("page") || "", 10);
   if (Number.isFinite(pageParam) && pageParam > 0) page = pageParam;
-  mapHistory = groups && (urlParams.get("map") === "all" || page > 0);
+  failedMap = groups && Boolean(data.batchResults) && urlParams.get("map") === "failed";
+  if (groups && urlParams.get("map") === "current") $("stage").value = "active";
   if (!overview()) {
     const cat = urlParams.get("category");
     if (cat && categories.some(([k]) => k === cat) && !(integrated && cat === "open"))
@@ -1014,9 +1064,11 @@ function hydrateFromUrl(urlParams) {
   mapOpen =
     overview() &&
     (loose ||
-      mapHistory ||
+      failedMap ||
       mapFilters.some((el) => el.value.trim()) ||
-      urlParams.get("map") === "current");
+      $("order").value !== "" ||
+      page > 0 ||
+      ["all", "overview"].includes(urlParams.get("map")));
 }
 function resetFilters() {
   clearSearchTimer();
@@ -1548,7 +1600,11 @@ function renderProjectBoard(repos) {
     else if (manual)
       sub.append(span("board-warning", " · " + manual + plural(manual, " manual", " manuales")));
     const primary = span("live-primary", turn?.reason || "Consultando actividad…");
-    const more = div("live-more");
+    const more = div("live-more", primary.textContent);
+    more.dataset.focusKey = "board:activity:" + repo;
+    more.tabIndex = 0;
+    more.setAttribute("role", "region");
+    more.setAttribute("aria-label", "Actividad de " + repo);
     const head = el("summary", "project-head", project(repo, sub), primary, icon("down"));
     head.dataset.focusKey = "board:expand:" + repo;
     const row = el(
@@ -1579,6 +1635,10 @@ function renderProjectBoard(repos) {
   );
   activityBoard.scope = scope;
   activityBoard.refresh?.();
+  for (const [repo, { row, more }] of activityBoard.rows) {
+    const offset = previousRows.get(repo)?.more.scrollTop;
+    if (row.open && offset) more.scrollTop = offset;
+  }
 }
 
 function currentSummary() {
@@ -1607,27 +1667,18 @@ function renderSummary() {
   ).hidden = !s.integrations;
   count("open-pr", s.open, "PR abierto", "PRs abiertos");
   count("integrated-pr", s.integrated, "PR integrado", "PRs integrados");
-  for (const [id, stage, n, singular, pluralForm] of [
-    ["on-hold", "hold", s.onHold, "lote en pausa", "lotes en pausa"],
-    ["integrated-batches", "done", s.integratedBatches, "lote integrado", "lotes integrados"],
-  ]) {
-    count(id, n, singular, pluralForm).setAttribute(
-      "aria-pressed",
-      String(!loose && $("stage").value === stage),
-    );
-  }
 }
-// Searching or filtering always reaches the full history. Older workers
-// provide just the paginated list, which cannot identify current projects.
-function currentMap() {
-  return Boolean(
-    data.projectMap && !mapHistory && !page && !mapFilters.some((el) => el.value.trim()),
-  );
+function batchView() {
+  if (failedMap) return "failed";
+  if (data.projectMap && $("stage").value === "active") return "current";
+  if (!data.batchResults) return "";
+  return mapFilters.some((control) => control.value.trim()) ? "results" : "overview";
 }
 function canUseSnapshotList(groups) {
   return (
     !$("repo").value &&
     !loose &&
+    !failedMap &&
     !processingFilter &&
     !$("order").value &&
     (groups || location.hash !== integratedHash) &&
@@ -1643,7 +1694,16 @@ function canUseSnapshotList(groups) {
   );
 }
 function snapshotListPage(groups) {
-  if (groups && currentMap()) return data.projectMap;
+  if (groups && data.batchResults) {
+    const current = data.projectMap;
+    return {
+      ...data.batchResults,
+      running: current.items,
+      work: current.work,
+      unblockTargets: current.unblockTargets,
+      unblockCount: current.unblockCount,
+    };
+  }
   const pageSize = groups ? 6 : 10;
   const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
   const total = groups
@@ -1676,8 +1736,8 @@ function buildListUrl(groups) {
   params.set("page", String(page));
   if (groups) {
     params.set("latest", "1");
-    if (currentMap()) params.set("map", "current");
-    else params.set("pageSize", "6");
+    set("map", batchView());
+    params.set("pageSize", "6");
     set("stage", $("stage").value);
     set("model", $("model").value);
     set("verdict", $("verdict").value);
@@ -1705,6 +1765,10 @@ function renderListPage(groups, result, filtered, unassigned) {
   byBatch = new Map();
   if (groups) {
     for (const b of result.items) byBatch.set(b.id, b);
+    for (const b of result.running || []) byBatch.set(b.id, b);
+    const failures = result.failedCount;
+    $("failed-count").textContent = failures ?? "";
+    $("failed-count").hidden = failures == null;
   } else if (result.batches) {
     for (const [id, b] of Object.entries(result.batches)) byBatch.set(id, b);
   }
@@ -1717,6 +1781,7 @@ function renderListPage(groups, result, filtered, unassigned) {
   $("processing").hidden = integrated || groups;
   if (integrated || groups) $("processing").open = false;
   renderWaitSummary(groups);
+  $("map-waits").hidden = $("wait-summary").hidden;
   const size = result.pageSize || (groups ? 6 : 10);
   const total = result.total;
   const pages = Math.max(1, result.pages || Math.ceil(total / size));
@@ -1805,27 +1870,28 @@ function renderListPage(groups, result, filtered, unassigned) {
           span("", "Estado"),
         )
       : div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
-  const rows = result.items.map(groups ? batchRow : prRow);
-  if (groups && result.work) rows.push(...result.work.map(projectWorkRow));
+  const combined = groups && Boolean(result.running);
+  const current = groups && batchView() === "current";
   const otherCount =
     overview() || processingFilter
       ? 0
       : integrated
         ? (result.unmergedTotal ?? 0)
         : (result.integratedTotal ?? 0);
-  $("list").replaceChildren(
-    ...(total
-      ? [head, ...rows]
-      : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo)]),
-  );
-  const current = groups && currentMap();
-  listPaging.hidden = current;
+  if (combined) {
+    $("list").replaceChildren(...overviewRows(result));
+  } else if (total) {
+    const rows = result.items.map(groups ? batchRow : prRow);
+    if (groups && result.work) rows.push(...result.work.map(projectWorkRow));
+    $("list").replaceChildren(head, ...rows);
+  } else {
+    $("list").replaceChildren(
+      emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo),
+    );
+  }
+  listPaging.hidden = current || (groups && pages <= 1);
   $("count").textContent = current
-    ? total +
-      " " +
-      (result.work
-        ? plural(total, "proyecto en curso", "proyectos en curso")
-        : plural(total, "proyecto con lote vigente", "proyectos con lote vigente"))
+    ? total + " " + plural(total, "proyecto en proceso", "proyectos en proceso")
     : total
       ? start +
         1 +
@@ -1834,8 +1900,14 @@ function renderListPage(groups, result, filtered, unassigned) {
         " de " +
         total +
         " " +
-        (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
-      : "0 resultados";
+        (combined
+          ? plural(total, "lote exitoso", "lotes exitosos")
+          : groups
+            ? plural(total, "lote", "lotes")
+            : plural(total, "PR", "PRs"))
+      : combined
+        ? "Sin integraciones exitosas"
+        : "0 resultados";
   $("page").textContent = page + 1 + " / " + pages;
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
@@ -1883,12 +1955,11 @@ function syncListToolbar(groups, integrated, unassigned) {
   if (overview()) renderSummary();
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
-  $("map-history-links").hidden = !groups;
-  const current = groups && currentMap();
-  listSort.hidden = current;
-  currentMapButton.hidden = !data.projectMap;
-  currentMapButton.setAttribute("aria-pressed", String(current));
-  $("groups").setAttribute("aria-pressed", String(groups && !current));
+  listSort.hidden = groups && batchView() === "current";
+  failedMapButton.hidden = !data.batchResults;
+  $("waiting-stage").hidden = !data.batchResults;
+  failedMapButton.setAttribute("aria-pressed", String(groups && failedMap));
+  $("groups").setAttribute("aria-pressed", String(groups && !failedMap));
   $("loose").setAttribute("aria-pressed", String(loose));
 
   $("batch-filter").hidden = !groups;
@@ -1999,7 +2070,7 @@ function syncListToolbar(groups, integrated, unassigned) {
       page,
       pages: listPages,
       loose,
-      mapHistory,
+      failedMap,
       category,
       processingFilter,
       repo,
@@ -2020,7 +2091,7 @@ async function fetchDashboard(url, init) {
 function applyListState(state) {
   page = state.page;
   loose = state.loose;
-  mapHistory = state.mapHistory;
+  failedMap = state.failedMap;
   category = state.category;
   processingFilter = state.processingFilter;
   $("repo").value = state.repo;
@@ -3395,14 +3466,7 @@ function confirmMerge(r) {
       [reviewDisplay.model, feedbackStates[r[reviewDisplay.feedbackField]]],
       ["Destino", r.base],
     ),
-    ...(retryAt > 0
-      ? [
-          githubRestCallout(
-            retryAt,
-            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-          ),
-        ]
-      : []),
+    ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
     el(
       "p",
       "",
@@ -5468,7 +5532,7 @@ function healthDetail(options = {}) {
       : []),
     dependabotSection(expandDependabot),
     el("h3", "", "Sincronización con GitHub"),
-    ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
+    ...(retryAt > 0 ? [githubRestCallout(retryAt, reviewDisplay.quotaWait)] : []),
     syncStatusList(),
     el(
       "p",
@@ -6131,6 +6195,31 @@ let lastPayload = JSON.stringify(data);
 let lastListPayload = null;
 let refreshing = false;
 let pendingRefresh = false;
+// A refresh can move a running batch to the results list, or insert rows
+// above the one being read. Preserve a visible row that survived the update.
+function captureMapPosition() {
+  const list = $("list");
+  if (!overview() || loose || !mapOpen || list.getBoundingClientRect().top >= 0) return;
+  const visible = [];
+  for (const control of list.querySelectorAll(".more[data-focus-key]")) {
+    const row = control.parentElement;
+    const { top, bottom } = row.getBoundingClientRect();
+    if (bottom <= 0 || top >= window.innerHeight) continue;
+    const anchor = { key: control.dataset.focusKey, top };
+    if (row.contains(document.activeElement)) visible.unshift(anchor);
+    else visible.push(anchor);
+  }
+  return () => {
+    for (const { key, top } of visible) {
+      const row = list.querySelector(`[data-focus-key="${CSS.escape(key)}"]`)?.parentElement;
+      if (!row) continue;
+      const delta = row.getBoundingClientRect().top - top;
+      if (Math.abs(delta) >= 1) window.scrollBy({ top: delta, behavior: "instant" });
+      break;
+    }
+  };
+}
+
 async function refresh({ manual = false, auto = false } = {}) {
   if (document.hidden) return;
   if (document.querySelector("dialog[open]")) {
@@ -6194,6 +6283,7 @@ async function refresh({ manual = false, auto = false } = {}) {
     const resolvedListData = listNotModified ? lastListData : prefetchedData;
     const rawList =
       needList && !listNotModified && resolvedListData ? JSON.stringify(resolvedListData) : null;
+    const restoreMap = auto && groups ? captureMapPosition() : undefined;
     const dataUnchanged = dataNotModified || raw === lastPayload;
     const listUnchanged = !needList || listNotModified || rawList === lastListPayload;
     if (dataUnchanged && listUnchanged) {
@@ -6210,6 +6300,7 @@ async function refresh({ manual = false, auto = false } = {}) {
         if (focused && !focused.isConnected) restoreFocusIfUnfocused(focusTarget);
       }
       if ($("notice").dataset.sync) clearNotice();
+      restoreMap?.();
       return;
     }
     const fresh = dataNotModified ? data : JSON.parse(raw);
@@ -6241,6 +6332,7 @@ async function refresh({ manual = false, auto = false } = {}) {
       restoreFocusIfUnfocused(focusTarget);
     }
     if ($("notice").dataset.sync) clearNotice();
+    restoreMap?.();
   } catch {
     notice(
       location.hash === "#loops"
@@ -6588,11 +6680,12 @@ if (helpTabList) {
   };
 }
 $("notice").querySelector(".dismiss").onclick = clearNotice;
-function mode(unassigned, showHistory = false) {
+function mode(unassigned, showFailed = false) {
   clearSearchTimer();
-  if (loose === unassigned && mapHistory === showHistory) return;
+  if (loose === unassigned && failedMap === showFailed) return;
   loose = unassigned;
-  mapHistory = showHistory;
+  if (failedMap !== showFailed) $("stage").value = "";
+  failedMap = showFailed;
   page = 0;
   category = "";
   processingFilter = "";
@@ -6637,26 +6730,8 @@ $("jump-map").onclick = () => {
   if (mapOpen) showMap(false);
   else jumpToMap();
 };
-function toggleStage(stage) {
-  const selected = !loose && $("stage").value === stage;
-  resetFilters();
-  $("search").value = "";
-  loose = false;
-  if (!selected) $("stage").value = stage;
-  displayList();
-  jumpToMap();
-}
-$("on-hold").onclick = () => toggleStage("hold");
-$("integrated-batches").onclick = () => toggleStage("done");
-currentMapButton.onclick = () => {
-  resetFilters();
-  $("search").value = "";
-  $("order").value = "";
-  loose = false;
-  mapHistory = false;
-  displayList();
-};
-$("groups").onclick = () => mode(false, true);
+failedMapButton.onclick = () => mode(false, true);
+$("groups").onclick = () => mode(false);
 $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
   resetFilters();
@@ -6697,6 +6772,13 @@ $("order").onchange = () => {
 };
 for (const id of filterKeys)
   $(id).onchange = () => {
+    if (
+      id === "stage" &&
+      ["active", "done", "pending", "superseded", "discarded", "recovering", "requeued"].includes(
+        $("stage").value,
+      )
+    )
+      failedMap = false;
     reconcileCategory();
     page = 0;
     displayList();
@@ -6734,7 +6816,7 @@ window.onhashchange = ({ oldURL } = {}) => {
   processingFilter = requestedProcessing;
   requestedProcessing = "";
   loose = false;
-  mapHistory = false;
+  failedMap = false;
   mapOpen = false;
   if (overview() && data.projectMap) $("order").value = "";
   display();
