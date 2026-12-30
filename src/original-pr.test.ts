@@ -1963,30 +1963,38 @@ test("createVerifiedCommit validates sha, tree, parent count, and ordered parent
 });
 
 test("an admitted project selection reaches the existing CI gate without another reviewer", async () => {
-  for (const changed of [false, true]) {
-    const s = sandbox(false, { fromLoop: true });
-    const w = new ApprovedWorker(new Queue(), () => s.api, fetch, {});
-    w.loopSelected = (r, n, sha, live) => r === repo && n === 23 && sha === source && live === base;
-    if (changed) s.config.mergedHead = corrected;
-    await w.launch({
-      repo,
-      base_sha: base,
-      items: [{ pr: 23, branch, head_sha: source, paths: ["src/style.css"], lines: 2 }],
-    });
-    const [b] = w.all();
-    expect(b.state).toBe(changed ? "hold" : "checking");
-    expect(s.writes).toEqual([]);
-    if (!changed) {
-      expect(b.pr).toBe(23);
-      expect(b.head).toBe(source);
-      expect(b.review).toBeUndefined();
-      expect(batchSummaries([b])[0].selected).toBeTrue();
-      expect(approvedBatch(b)).toBeTrue();
-      expect(approvedBatch({ ...b, base_sha: corrected })).toBeFalse();
-      expect(approvedBatch({ ...b, items: [{ ...b.items[0], head_sha: corrected }] })).toBeFalse();
-      await w.step(b);
-      expect(s.writes).toContain("POST issues/23/labels");
-      expect(s.pr.merged).toBeFalse();
+  for (const path of ["src/style.css", "src/server/soundtrack.ts"])
+    for (const changed of [false, true]) {
+      const s = sandbox(false, { fromLoop: true });
+      const w = new ApprovedWorker(new Queue(), () => s.api, fetch, {});
+      w.loopSelected = (r, n, sha, live) =>
+        r === repo && n === 23 && sha === source && live === base;
+      if (changed) s.config.mergedHead = corrected;
+      await w.launch({
+        repo,
+        base_sha: base,
+        items: [{ pr: 23, branch, head_sha: source, paths: [path], lines: 2 }],
+      });
+      const [b] = w.all();
+      expect(b.state).toBe(changed ? "superseded" : "checking");
+      expect(s.writes).toEqual([]);
+      if (changed) {
+        expect(b.selectionProof).toBeUndefined();
+        expect(b.pr).toBeUndefined();
+        expect(w.findHeld([repo])).toEqual([]);
+      } else {
+        expect(b.pr).toBe(23);
+        expect(b.head).toBe(source);
+        expect(b.review).toBeUndefined();
+        expect(batchSummaries([b])[0].selected).toBeTrue();
+        expect(approvedBatch(b)).toBeTrue();
+        expect(approvedBatch({ ...b, base_sha: corrected })).toBeFalse();
+        expect(
+          approvedBatch({ ...b, items: [{ ...b.items[0], head_sha: corrected }] }),
+        ).toBeFalse();
+        await w.step(b);
+        expect(s.writes).toContain("POST issues/23/labels");
+        expect(s.pr.merged).toBeFalse();
+      }
     }
-  }
 });

@@ -2,11 +2,12 @@ import { expect, spyOn, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import type { ClassifiedRow } from "./dashboard-query";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
 import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
-import { ensureBatchState } from "./project-evidence";
+import { batchState, ensureBatchState } from "./project-evidence";
 import { fullName, Queue } from "./queue";
 import { BATCH_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
@@ -408,7 +409,7 @@ test("private snapshot explains the current revision separately from GitHub stat
     status: "active",
     reason: expect.stringContaining("CI"),
   });
-  expect(status(270)?.reason).toContain("batch-2");
+  expect(status(270)?.reason).toContain("integración de #279.");
   await sync([pr(279, "src/new.ts", { headRefOid: sha(900) })]);
   expect(status(279)?.status).not.toBe("active");
 });
@@ -603,7 +604,7 @@ test("queued Loop reviews explain free batch slots and keep manual requests inde
   panel.lastTick++;
 
   worker.requests.enqueue({ repo, num: 1, sha: sha(1) });
-  expect(status(1)?.reason).toContain("batch-4");
+  expect(status(1)?.reason).toContain("integración de #4.");
   expect(snapshot().turns[0]).toMatchObject({ status: "waiting", eligible: 3, loopWaiting: 2 });
   save(1, "checking");
   expect(status(1)?.status).toBe("active");
@@ -873,17 +874,17 @@ test("inspection and the actual failed attempt take precedence over a generic wa
   expect(status(267)?.reason).toContain("versión anterior");
   expect(status(267)?.reason).not.toContain("Claude");
   worker.requests.enqueue({ repo, num: 10, sha: sha(10) });
-  expect(status(10)?.reason).toContain("batch-9");
+  expect(status(10)?.reason).toContain("integración de #9.");
   save(10, "recovering", {
     session: "cse_previous",
     reviewVerdict: "ok",
     message: "Inputs changed",
     recovery: [{ pr: 10, sha: sha(10), status: "queued", reason: "En cola." }],
   });
-  expect(status(10)?.reason).toContain("compartir lote");
+  expect(status(10)?.reason).toContain("revisarse junto");
   await sync([pr(11, undefined, { additions: 1400 })]);
   worker.requests.enqueue({ repo, num: 11, sha: sha(11) });
-  expect(status(11)?.reason).toContain("batch-1");
+  expect(status(11)?.reason).toContain("integración de #10.");
 });
 
 test("live pauses, review budgets and releases explain delays without hiding an active review", async () => {
@@ -1445,8 +1446,72 @@ async function linkedPRs(nums: number[]) {
     ownRepo,
   );
   await panel.loops.tick();
-  return { panel, status };
+  return { panel, status, worker, sync, pr };
 }
+
+test("a protected handoff clears only its exact individual selection and survives a restart", async () => {
+  const { panel, worker, sync, pr } = await linkedPRs([315, 156, 169]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  const now = Date.now();
+  const first = { pr: 315, sha: sha(315) };
+  const waiting = { member: { pr: 156, sha: sha(156) }, since: now, base: sha(1) };
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    ownRepo,
+    "w",
+    JSON.stringify({ separate: [first], since: now, waiting }),
+  ]);
+  db.run(
+    "CREATE TABLE IF NOT EXISTS loop_approvals(key TEXT PRIMARY KEY,base TEXT,task TEXT,at INTEGER)",
+  );
+  for (const n of [315, 156])
+    db.run("INSERT INTO loop_approvals VALUES(?,?,?,?)", [
+      ownRepo + "/" + n + "/" + sha(n),
+      sha(1),
+      "t",
+      now,
+    ]);
+  const visits: number[] = [];
+  panel.protectedReviews.advance = async (row) => {
+    visits.push(row.num);
+    return "protected";
+  };
+  const open = [
+    pr(169, undefined, { createdAt: "2026-12-22T00:00:00Z" }),
+    pr(156, undefined, { createdAt: "2026-12-21T00:00:00Z" }),
+    pr(315, undefined, { createdAt: "2026-12-20T00:00:00Z" }),
+  ];
+  await sync(open, ownRepo);
+  await panel.advanceLoopPRs(now);
+  expect(visits).toEqual([315]);
+  expect(batchState(db, ownRepo, "w")).toMatchObject({ separate: [], waiting });
+  expect(db.query("SELECT key FROM loop_approvals").values()).toEqual([
+    [ownRepo + "/156/" + sha(156)],
+  ]);
+  const restart = new Dashboard(
+    worker,
+    new Releases(db),
+    [ownRepo],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+    [],
+  );
+  restart.loops = panel.loops;
+  restart.lastTick = now;
+  restart.protectedReviews.advance = panel.protectedReviews.advance;
+  await restart.advanceLoopPRs(now + 30000);
+  expect(visits).toEqual([315, 156]);
+  expect(batchState(db, ownRepo, "w")?.waiting).toBeUndefined();
+  expect(restart.prDetail(ownRepo, 315)?.pr.loopManual).toBeTrue();
+  expect(restart.snapshot("").oldestPR[ownRepo]).toMatchObject({
+    num: 315,
+    createdAt: "2026-12-20T00:00:00Z",
+    reason: expect.stringContaining("biome.json"),
+  });
+  await sync([...open.slice(0, 2), { ...open[2], headRefOid: sha(877) }], ownRepo);
+  await restart.advanceLoopPRs(now + 60000);
+  expect(visits).toEqual([315, 156, 315]);
+});
 test("temporary scope and CI waits automatically advance the unchanged Loop head", async () => {
   for (const reason of ["unavailable", "backoff", "checking", "ci_failed"] as const) {
     const { panel, status } = await linkedPRs([22]);
@@ -2088,7 +2153,7 @@ test("Dashboard snapshot and default listPRs exclude persisted open integration 
     integration: true,
     processing: {
       status: "active",
-      reason: "El worker comprueba el CI y la integración del lote.",
+      reason: "El worker comprueba el CI y el estado de la integración.",
     },
   };
   const driftedIntegration: ClassifiedRow = {
@@ -2103,7 +2168,7 @@ test("Dashboard snapshot and default listPRs exclude persisted open integration 
     originBatchId: "batch-old",
     processing: {
       status: "manual",
-      reason: "La integración ya no coincide con el lote registrado.",
+      reason: "La integración ya no coincide con los PRs registrados.",
     },
   };
   worker.q.db.run("INSERT OR REPLACE INTO open_integrations VALUES(?,?)", [
@@ -2170,4 +2235,22 @@ test("the held sibling shows its repair requirement after a partial timeout retr
     ],
   });
   expect(status(4)).toEqual({ status: "blocked", reason: "Loop detectó un defecto." });
+});
+
+test("the final writer yields on CI failure but keeps running checks and uncertain writes reserved", async () => {
+  for (const outcome of ["ci_failed", "checking", "unknown", "updated"] as const) {
+    const { panel, worker } = await linkedPRs([24]);
+    const db = worker.q.db;
+    registeredProject(db, ownRepo);
+    const now = Date.now();
+    const first = { pr: 24, sha: sha(24) };
+    db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      ownRepo,
+      "w",
+      JSON.stringify({ separate: [first], since: now }),
+    ]);
+    panel.protectedReviews.advance = async () => outcome;
+    await panel.advanceLoopPRs(now);
+    expect(batchState(db, ownRepo, "w")?.separate).toEqual(outcome === "ci_failed" ? [] : [first]);
+  }
 });

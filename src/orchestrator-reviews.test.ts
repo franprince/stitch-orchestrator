@@ -565,7 +565,7 @@ test("a comment without findings can escalate once, never overriding a negative 
 });
 
 test("only globals changes for browser scripts are automatic in biome.json", async () => {
-  for (const change of ["globals", "linter", "files", "other"]) {
+  for (const change of ["globals", "review-ui", "linter", "files", "other"]) {
     const { manual, state, file } = automatic();
     file.filename = "biome.json";
     const api = manual.client(num);
@@ -577,11 +577,13 @@ test("only globals changes for browser scripts are automatic in biome.json", asy
         overrides: [
           {
             includes: [
-              change === "other"
-                ? "src/worker.ts"
-                : head && change === "files"
-                  ? "src/ui/selector.js"
-                  : "src/ui/loops.js",
+              change === "review-ui"
+                ? "src/review/ui/actions.js"
+                : change === "other"
+                  ? "src/worker.ts"
+                  : head && change === "files"
+                    ? "src/ui/selector.js"
+                    : "src/ui/loops.js",
             ],
             javascript: { globals: head ? ["newHelper"] : ["oldHelper"] },
           },
@@ -594,7 +596,9 @@ test("only globals changes for browser scripts are automatic in biome.json", asy
       };
     };
     await manual.advance(linked, authorized, allowScope);
-    expect(state.writes).toEqual(change === "globals" ? [[num, sha]] : []);
+    expect(state.writes).toEqual(
+      change === "globals" || change === "review-ui" ? [[num, sha]] : [],
+    );
   }
 });
 

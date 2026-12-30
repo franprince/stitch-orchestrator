@@ -903,7 +903,7 @@ function createLoopPanel() {
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
     );
     status.textContent = available.length
-      ? "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      ? "Las apps seleccionadas comparten el planificador de integraciones y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
       : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
     submit.hidden = !available.length;
     if (!available.length) cancel.textContent = "Cerrar";
@@ -2048,7 +2048,7 @@ function createLoopPanel() {
               : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
       $("loop-capacity").title =
-        "En proyectos con lotes, las tareas en curso o pendientes y los PRs abiertos de Loop a develop ocupan espacio en el próximo lote. Las correcciones verificadas reutilizan la rama original.";
+        "En proyectos con integración automática, las tareas en curso o pendientes y los PRs abiertos de Loop a develop cuentan para la próxima integración. Las correcciones verificadas reutilizan la rama original.";
       const globalAlerts = [];
       const urgentGoalAlerts = [];
       const projectAlerts = [];

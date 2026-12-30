@@ -54,3 +54,34 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 
 - [x] Verify turn allocation, restart, removal and equivalent scheduling for unrelated imports.
 - [x] Check that a profile alone grants neither a project turn nor release authority.
+
+## Unpublished selections and turn refill
+
+- [x] Reproduce held selections and a missed fourth turn with real registry claims.
+- [x] Test guarded recovery, restart, stale base, lost replies and fresh admission.
+- [x] Verify refill without exceeding the cap and run the repository checks.
+
+Local verification covered the worker and planner with Bun, type checking, Biome and the offline PC suite. After deployment, verify recovery of the old selections, release progress and project usage against the configured limit.
+
+## Automatic progress after review
+
+- [x] Test manual decisions alongside independent work while preserving outstanding operations.
+- [x] Recover a revised original after failed CI and both obsolete backend holds.
+- [x] Verify path classification, backend inspection limits and the exact CI matrix.
+- [x] Run all local checks and update operator help. Verify deployed recovery separately.
+
+## PR capacity
+
+- [x] Separate task ownership from PR turns in the planner and transactional claims (11, 14).
+- [x] Verify dispatch with simulated providers, concurrent claims and independent review limits locally.
+
+On Bun 1.4.5 the frozen install, Biome, typecheck, 1,536 Bun tests and 110 offline PC tests passed. Four projects started PR work while two others ran Loop tasks. The PC could take an independent review with one turn available and refused it when another PR used the last turn during preflight. No production rollout.
+
+## Oldest actionable PR in each project
+
+- [x] Verify ordering with reversed updates, a new SHA, restarts, competing approvals and bounded visits (17).
+- [x] Verify a protected handoff and a passive wait yield while active work keeps its turn (18).
+- [x] Check independent automatic task limits and dashboard reporting (19).
+- [x] Run local checks, document operator behavior and keep production rollout separate.
+
+Verified locally with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 1,546 Bun tests and 110 offline PC tests. Tests used simulated GitHub and Stitch responses and in-memory SQLite. Covered a protected revision across restart, a new head, a blocked PR returning while its successor collects a batch, running and skipped checks, and the oldest PR in the project detail. No production rollout.

@@ -8,7 +8,7 @@ export function loginPage(error: boolean, stylesheet = dashboardAssets.commonCss
   return gatePage(
     "Acceso",
     `<h1>Panel privado</h1>
-    <p>Usá tu cuenta autorizada para ver los lotes de Stitch y gestionar releases.</p>
+    <p>Usá tu cuenta autorizada para ver la actividad de los proyectos y gestionar releases.</p>
     ${error ? '<p role="alert">No se pudo verificar el acceso. Volvé a iniciar sesión con la cuenta autorizada.</p>' : ""}
     <a class="btn primary" href="/dashboard/login">Ingresar con GitHub →</a>`,
     '<a href="/">← Estado del servicio</a>',
@@ -83,20 +83,20 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
 const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
     <div class="flex workspace-heading">
-      <h2 id="heading" tabindex="-1">Mapa de lotes</h2>
+      <h2 id="heading" tabindex="-1">Merges en GitHub</h2><span class="section-count" id="merge-count" hidden></span>
       <button class="quiet" data-help data-help-topic="lotes" aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
-    <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="groups">Lotes</button>
+    <div class="switch flex" id="modes" role="group" aria-label="Diagnóstico de integraciones" hidden>
+      <button id="groups">Intentos</button>
       <button id="map-failed" hidden>Fallidos <span id="failed-count"></span></button>
-      <button id="loose">Sin lote <span id="loose-count"></span></button>
+      <button id="loose">Sin asignar <span id="loose-count"></span></button>
     </div>
     <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
       <button id="unmerged">Sin integrar <span id="unmerged-count"></span></button>
       <button id="integrated">Integrados <span id="integrated-count"></span></button>
     </div>
-    <button class="btn" id="unblock" aria-haspopup="dialog" title="Conflictos, bloqueos y revisiones manuales que podés gestionar en todas las páginas" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
+    <button class="btn" id="unblock" aria-haspopup="dialog" title="Conflictos, bloqueos y revisiones manuales que podés gestionar en todas las páginas" hidden>${icon("layers")}Desbloquear PRs <span></span></button>
     <details id="processing" class="menu" hidden>
       <summary class="btn" id="processing-trigger"><span id="processing-title">Procesamiento</span>${icon("down")}</summary>
       <div class="popover" id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
@@ -104,7 +104,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     <div class="flex tools">
       <div class="search flex">
         <label class="search-field flex" for="search">${icon("search")}
-          <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote, proyecto o motivo" aria-keyshortcuts="/" autocomplete="off">
+          <input type="search" id="search" placeholder="Buscar PR o autor" aria-label="Buscar por PR, proyecto, autor o rama" aria-keyshortcuts="/" autocomplete="off">
         </label>
         <kbd>/</kbd>
         <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
@@ -128,7 +128,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <button class="quiet" id="filters-close" type="button" aria-label="Cerrar filtros">${icon("close")}</button>
           </div>
           <div class="filter-sheet-body">
-            <label id="batch-filter">Estado del lote
+            <label id="batch-filter">Estado del intento
             <select id="stage">
               <option value="">Todos</option><option value="active">Con turno activo</option>
               <option id="waiting-stage" value="pending">En espera y en cola</option>
@@ -148,7 +148,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               <select id="state">
                 <option value="">Todos</option><option value="open">Abierto</option>
                 <option value="conflict">Con conflictos</option>
-                <option value="actionable">Con acciones de lote</option>
+                <option value="actionable">Con acciones disponibles</option>
                 <option value="integration">Integraciones del worker</option>
                 <option value="draft">Borrador</option><option value="closed">Cerrado</option>
               </select>
@@ -156,7 +156,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label>Elegibilidad
               <select id="eligibility">
                 <option value="">Todas</option><option value="excluded">Revisión manual</option>
-                <option value="waiting">Esperando lote</option>
+                <option value="waiting">En espera</option>
               </select>
             </label>
             <label>Revisión
@@ -215,6 +215,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     <div id="turns"></div>
   </details>
   <div class="flex" id="filter-bar" hidden><div class="filter-chips flex" id="filter-chips"></div><button class="text-link" id="clear" type="button">Limpiar filtros</button></div>
+  <div id="merge-notice" role="status" hidden></div>
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
@@ -276,7 +277,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <div class="help-tabs" role="tablist" aria-label="Temas de ayuda">
         <button type="button" class="help-tab" role="tab" id="help-tab-resumen" data-topic="resumen" aria-controls="help-panel-resumen" aria-selected="true">Resumen y configuración</button>
         <button type="button" class="help-tab" role="tab" id="help-tab-loops" data-topic="loops" aria-controls="help-panel-loops" aria-selected="false">Loops</button>
-        <button type="button" class="help-tab" role="tab" id="help-tab-lotes" data-topic="lotes" aria-controls="help-panel-lotes" aria-selected="false">Lotes y PRs</button>
+        <button type="button" class="help-tab" role="tab" id="help-tab-lotes" data-topic="lotes" aria-controls="help-panel-lotes" aria-selected="false">PRs e integración</button>
         <button type="button" class="help-tab" role="tab" id="help-tab-metricas" data-topic="metricas" aria-controls="help-panel-metricas" aria-selected="false">Métricas y conteos</button>
       </div>
     </aside>
@@ -290,7 +291,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad por proyecto y panel</h4>
-            <p>En <strong>Resumen → Actividad en vivo</strong> abrí un proyecto para ver qué está haciendo, por qué espera y qué acciones tenés disponibles. Los contadores de <strong>Pull requests</strong> filtran la misma lista. Un PR <strong>con acciones de lote</strong> puede ser elegible o estar bloqueado. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
+            <p>En <strong>Resumen</strong>, elegí una tarjeta para ver la actividad del proyecto y sus accesos debajo de todas las tarjetas. Elegí otra para cambiar el detalle o volvé a pulsar la misma para cerrarlo. Los contadores abren las colas de Stitch. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
@@ -299,11 +300,11 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Post-merge, revisión y publicaciones</h4>
-            <p><strong>Post-merge</strong> muestra el resultado de los checks de la rama publicada y dónde corrieron («Sin ejecutar» indica que el job todavía no arrancó). En <strong>Revisión y CI</strong> abrís el lote en curso y en <strong>Última publicación</strong> consultás la release o el despliegue en Dokploy.</p>
+            <p><strong>Post-merge</strong> muestra el resultado de los checks de la rama publicada y dónde corrieron («Sin ejecutar» indica que el job todavía no arrancó). En <strong>Revisión y CI</strong> consultás el trabajo en curso y en <strong>Última publicación</strong> consultás la release o el despliegue en Dokploy.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Cuentas y despliegue automático</h4>
-            <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker; para importar una app elegí un repositorio completo. Con el despliegue automático activo, los cambios exclusivos del panel se publican al verificar el merge a <code>develop</code> sin interrumpir lotes en curso.</p>
+            <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker; para importar una app elegí un repositorio completo. Con el despliegue automático activo, los cambios exclusivos del panel se publican al verificar el merge a <code>develop</code> sin interrumpir las revisiones.</p>
           </article>
         </div>
         <div class="help-details-group">
@@ -317,7 +318,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
               <p>Si un PR supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Si la tarea terminó y la revisión quedó en espera, puede recordar una vez la prueba pedida en un commit anterior tras comprobar que todavía falta. Al retomar una espera guardada verifica también la entrega del pedido original. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
               <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
-              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta ese resultado. Cuando termina el turno individual, puede actualizar las ramas aprobadas que cumplan los requisitos y pedir una revisión nueva antes del CI del lote.</p>
+              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta el resultado. Puede actualizar la rama aprobada con develop si el proyecto cumple los requisitos. El nuevo commit requiere revisión y CI. Si la preparación falla antes de publicar, el proyecto cede el turno y el mismo commit espera cinco minutos. Un envío sin confirmar conserva la reserva.</p>
               ${reviewHelp.limit}
             </div>
           </details>
@@ -364,30 +365,31 @@ const help = `<dialog id="help" aria-labelledby="guide">
         </div>
       </section>
 
-      <section class="help-panel" id="help-panel-lotes" role="tabpanel" aria-labelledby="help-tab-lotes" data-help-panel="lotes" data-help-label="Lotes y PRs" hidden>
+      <section class="help-panel" id="help-panel-lotes" role="tabpanel" aria-labelledby="help-tab-lotes" data-help-panel="lotes" data-help-label="PRs e integración" hidden>
         <header class="help-panel-head">
-          <span class="help-topic-badge" aria-hidden="true">Lotes y PRs</span>
-          <h3>Lotes y PRs</h3>
+          <span class="help-topic-badge" aria-hidden="true">PRs e integración</span>
+          <h3>PRs e integración</h3>
           <p class="help-lead">Seguí el recorrido de cada PR desde la cola hasta develop y la release a main.</p>
         </header>
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad en vivo</h4>
-            <p>La actividad se actualiza cada 5 segundos y el mapa cada minuto. Abrí un proyecto para leer todas sus operaciones o <strong>Registro</strong> para ver las generales. Si se pierde la conexión, queda la última lectura.</p>
+            <p>La actividad se actualiza cada 5 segundos y la lista de merges cada minuto. Abrí un proyecto para leer todas sus operaciones o <strong>Registro</strong> para ver las generales. Si se pierde la conexión, queda la última lectura.</p>
             ${reviewHelp.parallel}
           </article>
           <article class="help-card" data-help-item>
-            <h4>Mapa de lotes y búsqueda</h4>
-            <p>En <strong>Ver mapa de lotes</strong>, <strong>En proceso</strong> muestra los proyectos trabajando. Abajo quedan los <strong>Exitosos</strong> integrados en develop. Abrí <strong>en espera</strong> para ver la cola. <strong>Fallidos</strong> reúne bloqueos, fallos de CI e intentos que requieren intervención.</p>
+            <h4>Merges en GitHub</h4>
+            <p>Hay una fila por PR fusionado, ordenada por la fecha del merge. Pulsá <kbd>/</kbd> para buscar por título, proyecto, autor, rama o número exacto como <code>#270</code>. Abrí la fila para ver el commit y las ramas. Los PRs cerrados sin merge quedan fuera de este historial.</p>
+            <p>Para revisar pendientes, abrí <strong>Pull requests</strong>. Sus contadores y acciones se limitan a Stitch.</p>
             <p>La PC tiene cinco minutos para tomar una revisión <strong>En cola</strong>. Si vence, Loop verifica el PR antes de reenviarlo. También comprueba el resultado antes de aplicarlo.</p>
-            <p>Abrí el lote para ver el motivo del bloqueo, los PRs afectados o el check fallido, si está disponible. <strong>CI en la PC</strong> espera las pruebas de ese commit.</p>
-            <p>Pulsá <kbd>/</kbd> en Lotes para buscar en todos los intentos disponibles. <strong>Sin lote</strong> incluye PRs aún sin seleccionar.</p>
-            ${reviewHelp.history}
+            <p>Abrí el intento de integración para ver el motivo del bloqueo, los PRs afectados o el check fallido, si está disponible. <strong>CI en la PC</strong> espera las pruebas de ese commit.</p>
           </article>
         </div>
         <ol class="steps">
           <li data-help-item>${icon("layers")}<strong>Selección de PRs</strong>
             <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>; si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
+            ${reviewHelp.history}
+            <a class="text-link" href="#procesamiento" id="technical-history">Ver diagnóstico de integraciones ${icon("arrow")}</a>
           </li>
           <li data-help-item>${icon("workflow")}<strong>Revisión e integración</strong>
             ${reviewHelp.individual}
@@ -416,8 +418,8 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-glossary" data-help-item>
           <h4>Estados del PR en la cola</h4>
           <dl class="guide">
-            <dt>Elegible</dt><dd>Puede entrar en un lote. Puede esperar un turno, otro PR compatible o el plazo individual.</dd>
-            <dt>En curso</dt><dd>El lote está en revisión, CI, merge o cierre. El CI de respaldo en la PC puede continuar mientras otros proyectos usan los turnos disponibles.</dd>
+            <dt>Elegible</dt><dd>Cumple las condiciones para la integración automática. Puede esperar un turno, otro PR compatible o el plazo individual.</dd>
+            <dt>En curso</dt><dd>El PR está en revisión, CI, merge o cierre. El CI de respaldo en la PC puede continuar mientras otros proyectos usan los turnos disponibles.</dd>
             <dt>Bloqueado</dt><dd>Hay una condición pendiente. El motivo indica qué debe cambiar o qué volverá a comprobar el worker.</dd>
             <dt>Manual</dt><dd>Requiere intervención para integrar. Incluye cambios de archivos protegidos, los que necesitan inspección y los PRs del propio orquestador fuera del flujo automático.</dd>
             <dt>Cerrado</dt><dd>Se cerró sin integrar y ya no participa en la cola.</dd>
@@ -449,7 +451,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Integrados, sin integrar y curvas</h4>
-            <p>En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. El resto queda en <strong>Sin integrar</strong>. Tocá una tarjeta para filtrar y volvé a tocarla para quitar el filtro. Un PR puede figurar en varias categorías.</p>
+            <p>En <strong>PRs de Stitch → Integrados</strong> aparecen los PRs de Stitch fusionados en GitHub o integrados junto con otros PRs para el mismo SHA. Para consultar todos los merges, abrí <strong>Resumen → Merges en GitHub</strong>. El resto queda en <strong>Sin integrar</strong>. Tocá una tarjeta para filtrar y volvé a tocarla para quitar el filtro. Un PR puede figurar en varias categorías.</p>
             <p>Las curvas agrupan los PRs de cada categoría por su última actualización en Buenos Aires, desde la más antigua disponible hasta hoy. Si el historial supera los 28 días, cada punto agrupa varios días. Los PRs sin fecha solo cuentan en el total.</p>
           </article>
         </div>
@@ -536,41 +538,31 @@ export function dashboardPage(
     <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
   </div>
   <section id="overview" aria-labelledby="overview-title" hidden>
-    <div class="card" id="live-work">
+    <div id="live-work">
       <div class="board-head flex">
-        <h2 id="overview-title" class="flex"><span class="dot"></span>Actividad en vivo</h2>
+        <h2 id="overview-title" class="flex"><span class="dot"></span>Proyectos</h2>
         <button type="button" class="quiet" data-help data-help-topic="resumen" aria-label="Cómo leer la actividad por proyecto" aria-haspopup="dialog">${icon("info")}</button>
         <span id="live-status" role="status">Conectando…</span>
+        <button id="global-limits" type="button" aria-haspopup="dialog"></button>
+        <a class="text-link" href="/dashboard/ci">Logs de CI ${icon("arrow")}</a>
         <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro<span id="worker-operations" hidden></span></button>
       </div>
       <div id="project-board"></div>
-      <div class="board-foot flex">
-        <button type="button" id="jump-map" class="text-link" aria-expanded="false" aria-controls="workspace">${icon("workflow")}<span id="map-label">Ver mapa de lotes</span>${icon("down")}</button>
-        <a class="text-link" href="/dashboard/ci">Logs de CI ${icon("arrow")}</a>
-      </div>
     </div>
-    <aside class="overview-side" aria-label="Indicadores">
-      <section class="card" id="summary" aria-label="Pull requests" hidden>
-        <div class="summary-title flex">
-          <h2>Pull requests</h2>
-          <button id="open-pr" class="text-link" title="Ver PRs abiertos"></button>
-        </div>
-        <div id="pr-overview"></div>
-        <button id="actionable-pr" class="text-link" title="Ver PRs con acciones disponibles en Desbloquear en lote"></button>
-        <button id="integration-pr" class="text-link" hidden></button>
-        <button id="integrated-pr" class="text-link" title="Ver PRs integrados"></button>
-      </section>
-      <button id="global-limits" class="card" title="Ver límites globales" type="button" aria-haspopup="dialog"></button>
-      <div id="overview-schedule" class="card" hidden>
-        ${rocket}
-        <span>Próxima ventana</span>
-        <strong id="overview-next-release"></strong>
-        <a class="text-link" id="overview-releases-link" href="#releases">Ver releases ${icon("arrow")}</a>
-      </div>
-    </aside>
+    <section class="flex" id="summary" aria-label="Pull requests de Stitch" hidden>
+      <button id="open-pr" class="text-link" title="Ver PRs abiertos de Stitch"></button>
+      <div id="pr-overview"></div>
+      <button id="actionable-pr" class="text-link" title="Ver PRs que podés desbloquear"></button>
+      <button id="integration-pr" class="text-link" hidden></button>
+    </section>
   </section>
   ${loops}
   ${flow}
+  <div id="overview-schedule" class="flex" hidden>
+    ${icon("rocket")}<span>Próxima ventana</span>
+    <strong id="overview-next-release"></strong>
+    <a class="text-link" id="overview-releases-link" href="#releases">Ver releases ${icon("arrow")}</a>
+  </div>
   ${releases}
   <footer class="bottom flex">
     <span>Stitch Orchestrator</span>
