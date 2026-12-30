@@ -47,3 +47,9 @@ For an automatic first attempt without a late result, a current explicit repair 
 ## Manual review and recovery
 
 A manual reassessment keeps the original head, base and project scope. A timeout or lost acknowledgement cannot cause a second dispatch. Review credentials and responses stay inside the review adapter.
+
+## Review adapters and receipts
+
+Resolve reviewer, task selection and second opinion from project settings inside [review](../../src/review/). The worker and dashboard request a role and consume its outcome. Keep provider credentials, API calls, identifiers, polling, wire formats, legacy field names and provider-specific presentation inside this module.
+
+A manual reassessment may override one attempt without altering saved settings. Pending or uncertain work retains the original adapter and evidence. A confirmed refusal may permit a bounded retry only after fresh checks. A changed head, base, task or scope invalidates the earlier authorization. A reviewer cannot grant CI or merge permission.

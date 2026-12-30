@@ -188,8 +188,8 @@ function resolutionDialog(r, confirm) {
           : 0;
     if ((resume || manual) && r.processing?.reason)
       panel.append(el("p", "orange", r.processing.reason));
-    if (retryAt > 0 && action === "discard" && typeof githubManualPrCallout === "function")
-      panel.append(githubManualPrCallout(retryAt));
+    if (retryAt > 0 && action === "discard" && typeof githubRestCallout === "function")
+      panel.append(githubRestCallout(retryAt));
     panel.append(el("p", "", detail));
     if (
       retryAt > 0 &&

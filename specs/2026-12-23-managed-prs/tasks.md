@@ -35,3 +35,8 @@ The three scheduler scenarios cover a ready priority request, a reserved source 
 ## Manual review and recovery
 
 - [x] Exercise manual assessment, timeout, blocked PR, queued repair and cross-project session isolation. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.
+
+## Review adapters and receipts
+
+- [x] Exercise manual and automatic review recovery and persisted ownership.
+- [x] Check that runtime source, browser code, workstation tools, preview and workflows do not embed provider identifiers outside the review module. Compatibility fixtures can exercise existing stored values.

@@ -394,8 +394,8 @@ function unblockDialog(rows) {
       const discard = tasks.filter((t) => t.action === "discard");
       const retryAt = activeGithubRetryAt();
       if (retryAt > 0) {
-        if (discard.length && typeof githubManualPrCallout === "function") {
-          cooldown.append(githubManualPrCallout(retryAt));
+        if (discard.length && typeof githubRestCallout === "function") {
+          cooldown.append(githubRestCallout(retryAt));
         } else if (astra.length && typeof githubRestQueuedNote === "function") {
           cooldown.append(githubRestQueuedNote(retryAt));
         }

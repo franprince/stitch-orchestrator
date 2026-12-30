@@ -614,20 +614,17 @@ function dialogHarness(
     ". " +
     (detailText ? detailText + " " : "") +
     "Intentá de nuevo tras el reinicio.";
-  const githubRestCallout = (retryAt: number, bodyText?: string) => {
-    const box = div(
-      "github-limit-callout",
-      el("p", "github-limit-title", "Límite de consultas REST de GitHub activo hasta " + retryAt),
-      el("p", "github-limit-body", bodyText || ""),
-    );
-    box.setAttribute("role", "status");
-    return box;
-  };
-  const githubManualPrCallout = (retryAt: number) =>
-    githubRestCallout(
-      retryAt,
-      "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-    );
+  const githubRestCallout = new Function(
+    "div",
+    "el",
+    "timeOfDay",
+    "date",
+    "return " +
+      panelSource.slice(
+        panelSource.indexOf("function githubRestCallout("),
+        panelSource.indexOf("function githubRestQueuedNote("),
+      ),
+  )(div, el, String, String);
   const githubRestQueuedNote = (retryAt: number) =>
     el(
       "p",
@@ -663,7 +660,6 @@ function dialogHarness(
     "syncGithubRetryAt",
     "githubRateLimitMessage",
     "githubRestCallout",
-    "githubManualPrCallout",
     "githubRestQueuedNote",
     "refresh",
     `
@@ -694,7 +690,6 @@ function dialogHarness(
     syncGithubRetryAt,
     githubRateLimitMessage,
     githubRestCallout,
-    githubManualPrCallout,
     githubRestQueuedNote,
     () => {
       refreshed++;
