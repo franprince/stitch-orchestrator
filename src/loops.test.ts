@@ -21,6 +21,7 @@ import { LoopCycle } from "./loop-cycle";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
+import { projectUsage } from "./project-planner";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { pcReviewBlocked } from "./repo-turns";
@@ -1111,6 +1112,7 @@ function automaticExample(
   };
   const app = example(history, config);
   app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.db.run("INSERT OR REPLACE INTO loop_other_pulls VALUES(?,'[]')", [repo]);
   app.source.solutions = [solution("a")];
   const discarded: { id: string; reason: string }[] = [];
   app.api.dismiss = async (_repo, _board, id, reason) => {
@@ -3208,6 +3210,60 @@ test("automatic pickup rotates across busy projects in a cycle and after restart
   await boot().tick();
   await boot().tick();
   expect(starts).toEqual(["first1", "second1", "third1", "first2"]);
+});
+
+test("three slow Loop scans leave three PC turns free beside one running CI", async () => {
+  const { db } = new Worker(new Queue()).q;
+  const repos = ["one", "two", "three"];
+  const metrics = new Metrics(db);
+  for (const r of [...repos, "ci", "fifth"]) {
+    registeredProject(db, r, r);
+    db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+  }
+  db.run("UPDATE project_registry SET ci_at=?,ci_pr=9 WHERE repo='ci'", [Date.now()]);
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  google.read = async (workspace) => ({
+    workspace,
+    tasks: [{ ...task(workspace, "COMPLETED"), pr: 1 }],
+    goals: [],
+    solutions: [],
+  });
+  const loops = new Loops(db, repos, google, () => false, metrics, 4, undefined, {
+    repos,
+    cycle: { google, writer: () => true },
+  });
+  loops.turns.planner = { db, limit: () => 4 };
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const advance = spyOn(LoopCycle.prototype, "advance").mockImplementation(async () => {
+    if (advance.mock.calls.length === 3) started.resolve();
+    await finish.promise;
+  });
+  const tick = loops.tick();
+  try {
+    await Promise.race([started.promise, tick]);
+    expect(advance).toHaveBeenCalledTimes(3);
+    expect(projectUsage(db).reserved).toEqual([]);
+    for (const r of repos) {
+      expect(loops.turns.claim(r, "batch")).toBeUndefined();
+      expect(pcReviewBlocked(db, r, 1)).toBeFalse();
+      db.run("UPDATE project_registry SET ci_at=?,ci_pr=1 WHERE repo=?", [Date.now(), r]);
+    }
+    expect(
+      projectUsage(db)
+        .active.map((p) => p.repo)
+        .sort(),
+    ).toEqual([...repos, "ci"].sort());
+    expect(pcReviewBlocked(db, "fifth", 1)).toBeTrue();
+  } finally {
+    finish.resolve();
+    await tick;
+    advance.mockRestore();
+  }
 });
 
 test("independent Loop checks fill the configured project capacity", async () => {

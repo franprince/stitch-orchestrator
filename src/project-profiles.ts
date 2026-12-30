@@ -58,7 +58,7 @@ const defaults: Profile = {
 export function projectProfile(repo: string): Readonly<Profile> {
   return registered.get(repo) ?? presets.get(repo) ?? defaults;
 }
-export function configureCI(repo: string, env: Record<string, string | undefined>) {
+export function resolveCI(repo: string, env: Record<string, string | undefined>) {
   const prefix = repo.toUpperCase().replaceAll("-", "_") + "_CI_";
   const base = presets.get(repo) ?? defaults;
   const gate = env[prefix + "GATE"] ?? base.gate;
@@ -71,14 +71,14 @@ export function configureCI(repo: string, env: Record<string, string | undefined
   )
     throw Error("Configuración de CI inválida");
   const configured = { ...base, gate, workflow, jobs } satisfies Profile;
+  const explicit = ["WORKFLOW", "JOBS", "GATE"].some((key) => env[prefix + key] !== undefined);
+  return { ...configured, explicit, inferred: !presets.has(repo) && !explicit };
+}
+
+export function configureCI(repo: string, env: Record<string, string | undefined>) {
+  const configured = resolveCI(repo, env);
   registered.set(repo, configured);
-  return {
-    ...configured,
-    inferred:
-      !presets.has(repo) &&
-      env[prefix + "WORKFLOW"] === undefined &&
-      env[prefix + "JOBS"] === undefined,
-  };
+  return configured;
 }
 
 // The workstation's signed retry protocol has one explicitly enrolled release

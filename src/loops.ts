@@ -9,6 +9,8 @@ import {
   closed,
   type LoopAPI,
   type LoopTask,
+  linkedPRs,
+  linksPR,
   occupiesTurn,
   Refused,
   type Solution,
@@ -222,7 +224,10 @@ export class Loops {
   ) {
     api.bindBackoff?.(db);
     this.budget = loopBudget(db);
-    if (automation?.cycle) this.cycle = new LoopCycle(db, automation.cycle);
+    if (automation?.cycle)
+      this.cycle = new LoopCycle(db, automation.cycle, (repo, flow) =>
+        this.turns.reserveLoop(repo, flow),
+      );
     if (automation) this.decisions = new LoopDecisions(db, automation);
     db.run(`
       CREATE TABLE IF NOT EXISTS loop_settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
@@ -370,12 +375,16 @@ export class Loops {
     if (!snapshot || !this.canAutomate(repo)) return;
     const linked = new Set<number>();
     for (const task of snapshot.board.tasks) {
-      if (!task.pr || task.ambiguousPR) continue;
+      if (
+        !task.pr ||
+        task.ambiguousPR ||
+        snapshot.board.tasks.some((other) => other.id !== task.id && linksPR(other, task.pr))
+      )
+        continue;
       if (
         task.state === "COMPLETED" ||
         (display &&
-          ["ACTIVE", "PENDING", "FAILED", "BLOCKED", "AWAITING_USER_INPUT"].includes(task.state) &&
-          !snapshot.board.tasks.some((other) => other.id !== task.id && other.pr === task.pr))
+          ["ACTIVE", "PENDING", "FAILED", "BLOCKED", "AWAITING_USER_INPUT"].includes(task.state))
       )
         linked.add(task.pr);
     }
@@ -413,7 +422,7 @@ export class Loops {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
     if (!snap || snap.error || !recentSync(snap.at, Date.now())) return false;
-    if (!snap.board.tasks.some((t) => t.pr === num)) return true;
+    if (!snap.board.tasks.some((t) => linksPR(t, num))) return true;
     const project = this.loopPRs(repo);
     return (
       !!project &&
@@ -437,7 +446,7 @@ export class Loops {
     const board = this.boards.get(repo)?.board;
     if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
     if (!this.routineEnabled(repo)) return "api" as const;
-    const task = board.tasks.find((t) => t.pr === num);
+    const task = board.tasks.find((t) => linksPR(t, num));
     if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
     const fallback = this.cycle.reviewState(repo, num, sha);
     if (fallback && !isFinalReview(fallback)) return fallback;
@@ -725,8 +734,13 @@ export class Loops {
           ?.filter((r) => r.base === "develop" && r.state === "OPEN" && !r.integrated)
           .map((r) => [r.num, r.title]),
       );
-      const sources = new Set(p.tasks.flatMap((t) => (t.pr && openPRs.has(t.pr) ? [t.pr] : [])));
-      const draining = limit > 0 && sources.size >= limit;
+      const other = prs && this.metrics?.otherOpenPRs(p.repo);
+      const linked = p.tasks.flatMap(linkedPRs);
+      // Old sync stamps predate the inventory of branches outside the writer.
+      // Wait for the next complete sync if it could affect a task's PR count.
+      const incomplete = !other && linked.length > 0;
+      const sources = new Set(linked.filter((pr) => openPRs.has(pr) || other?.has(pr)));
+      const draining = incomplete || (limit > 0 && sources.size >= limit);
       const solutions = p.solutions.map((s) => {
         const advice = advise(s);
         return {
@@ -824,11 +838,13 @@ export class Loops {
             for (const option of options)
               notes.set(
                 option.key,
-                "Primero se procesan los PRs abiertos de Stitch (" +
-                  sources.size +
-                  "/" +
-                  limit +
-                  ").",
+                incomplete
+                  ? "Esperando la sincronización de los PRs vinculados en GitHub."
+                  : "Primero se procesan los PRs abiertos de Stitch (" +
+                      sources.size +
+                      "/" +
+                      limit +
+                      ").",
               );
             continue;
           }
@@ -1420,13 +1436,17 @@ export class Loops {
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
             started = true;
           }
-          // An existing integration can outlive the tasks in the latest board.
+          // A historical link needs no PR turn. Keep missing evidence and live
+          // integrations on the PR path until their ownership is reconciled.
+          const pulls = rows.get(repo) ?? [];
+          const finished = new Set(
+            pulls.filter((r) => r.state === "MERGED" || r.state === "CLOSED").map((r) => r.num),
+          );
+          const scan =
+            p.tasks.some((t) => linkedPRs(t).some((pr) => !finished.has(pr))) ||
+            !!activeProjectBatch(this.db, repo);
           const done = this.turns.planner
-            ? await this.turns.acquire(
-                repo,
-                p.tasks.some((t) => t.pr) || activeProjectBatch(this.db, repo) ? "loop" : "task",
-                current,
-              )
+            ? await this.turns.acquire(repo, scan ? "scan" : "task", current)
             : this.turns.claim(repo, "loop");
           if (!done) return;
           let batchReady = false;
@@ -1436,7 +1456,7 @@ export class Loops {
                 if (!this.turns.planner && subscriptions >= reviewSlots.worker) return false;
                 subscriptions++;
               } else {
-                if (reviews >= 3) return false;
+                if (reviews >= (this.turns.planner?.limit() ?? 3)) return false;
                 reviews++;
               }
               return true;
@@ -1461,7 +1481,7 @@ export class Loops {
               claimReview,
               board: snapshot.board,
               tasks: p.tasks,
-              rows: rows.get(repo) ?? [],
+              rows: pulls,
               history: history.get(repo) ?? [],
               current,
               signal: abort.signal,
@@ -1575,11 +1595,13 @@ export class Loops {
             .filter((r) => r.base === "develop")
             .map((r) => r.num),
         );
+        for (const pr of this.metrics.otherOpenPRs(repo) ?? []) open.add(pr);
         const branches = new Set<number>();
         let preparing = 0;
         for (const task of tasks) {
-          if (task.pr && open.has(task.pr)) branches.add(task.pr);
-          else if (busy(task) || task.state === "PENDING") preparing++;
+          const linked = linkedPRs(task).filter((pr) => open.has(pr));
+          for (const pr of linked) branches.add(pr);
+          if (!linked.length && (busy(task) || task.state === "PENDING")) preparing++;
         }
         room.set(repo, cycle.batchSize() - branches.size - preparing);
       }

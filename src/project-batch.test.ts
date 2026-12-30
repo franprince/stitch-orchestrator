@@ -4,9 +4,11 @@ import { registeredProject } from "./fixtures/project";
 import { type API, batchPublisher } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { managedWorkflow } from "./managed-ci";
-import { declineThermal, requests } from "./pc-queue";
-import { type Approved, compatible, ProjectBatch } from "./project-batch";
+import { claimGroup, declineThermal, releaseGroup, requests } from "./pc-queue";
+import { type Approved, combinedTree, compatible, ProjectBatch } from "./project-batch";
+import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { publishSelection } from "./project-publication";
+import { removeProjects } from "./project-registry";
 import { fullName, Queue } from "./queue";
 import { ReviewControls } from "./quota";
 import { LoopEffects } from "./review/receipts";
@@ -208,6 +210,31 @@ function fixture() {
   };
   return { db, calls, config, heads, offers, boot, tick, api };
 }
+test("grouped GitHub trees preserve each screened blob before creation", async () => {
+  const { api, offers } = fixture();
+  const item = offers[0].item;
+  const path = "scripts/calc.ts";
+  item.paths = [path];
+  let writes = 0;
+  const changed: API = async (route, method, data) => {
+    if (route === "git/trees") {
+      writes++;
+      return { sha: sha(3) };
+    }
+    const result = await api(route, method, data);
+    if (route === "git/trees/" + sha(28) + "?recursive=1") result.tree[0].path = path;
+    return result;
+  };
+  expect(compatible(offers, 2)).toEqual([offers[1]]);
+  item.screenedBlobs = { [path]: sha(999) };
+  expect(await combinedTree(changed, offers)).toBeUndefined();
+  expect(writes).toBe(0);
+  item.screenedBlobs = { [path]: sha(108) };
+  expect(compatible(offers, 2)).toEqual(offers);
+  expect(await combinedTree(changed, offers)).toBe(sha(3));
+  expect(writes).toBe(1);
+});
+
 test("select compatible reviewed heads first; a restart dispatches the one combined job and merges only after real checks", async () => {
   const s = fixture();
   const [first, second] = s.offers;
@@ -932,20 +959,19 @@ test("CI writers accept the same exact combined tree and reject extra edits or c
   }
 });
 
-test("a newer compatible pair cannot indefinitely bypass an older approved solo source", async () => {
+test("an approved large source needs no collection window and keeps its turn ahead of newer pairs", async () => {
   const s = fixture();
   const older = {
     ...s.offers[0],
     createdAt: "2026-01-01T00:00:00Z",
-    item: { ...s.offers[0].item, pr: 10, head_sha: sha(10), lines: 1900 },
+    item: { ...s.offers[0].item, pr: 10, head_sha: sha(10), lines: 2534 },
   };
   s.heads.set(10, sha(10));
-  for (const now of [1, 300002]) {
-    const group = s.boot(now);
-    for (const o of s.offers) group.offer({ ...o, createdAt: "2026-02-01T00:00:00Z" });
-    group.offer(older);
-    await group.advance(s.heads);
-  }
+  const group = s.boot(1);
+  for (const o of s.offers) group.offer({ ...o, createdAt: "2026-02-01T00:00:00Z" });
+  group.offer(older);
+  expect(group.readyToSelect).toBeTrue();
+  await group.advance(s.heads);
   expect(s.boot().solo(10, sha(10))).toBeTrue();
   expect(s.calls).toEqual([]);
 });
@@ -968,4 +994,96 @@ test("a blocked solo source cannot reclaim its turn while its successor collects
     await next.advance(s.heads);
   }
   expect(s.boot().solo(9, sha(9))).toBeTrue();
+});
+
+test("queued combined PC jobs keep the repository locked without taking a global turn", async () => {
+  const s = fixture();
+  registeredProject(s.db, repo);
+  registeredProject(s.db, "peer", "other");
+  new ReviewControls(s.db);
+  s.db.run("UPDATE review_controls SET data=json_set(data,'$.parallelBatches',1)");
+  await s.tick();
+  await s.tick();
+  const usage = projectUsage(s.db);
+  expect(usage.locked).toContain(repo);
+  expect(occupiedSlots(usage)).toBe(0);
+  expect(reserveProject(s.db, repo, "batch", 1)).toBeUndefined();
+  expect(reserveProject(s.db, repo, "task", 1)).toBeUndefined();
+  const release = reserveProject(s.db, "peer", "batch", 1);
+  expect(release).toBeFunction();
+  expect(reserveProject(s.db, repo, "loop", 1)).toBeUndefined();
+  expect(requests(s.db, [repo])).toEqual([]);
+  release?.();
+  expect(requests(s.db, [repo])).toMatchObject([{ pr: 20 }]);
+  s.db.run("UPDATE loop_pc SET branch='stitch/unrelated' WHERE pr=20");
+  expect(requests(s.db, [repo])).toEqual([]);
+  expect(occupiedSlots(projectUsage(s.db))).toBe(1);
+  s.config.job = "in_progress";
+  await s.tick();
+  expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 20 }]);
+  expect(reserveProject(s.db, "peer", "batch", 1)).toBeUndefined();
+});
+
+async function pickupFixture() {
+  const s = fixture();
+  registeredProject(s.db, repo);
+  registeredProject(s.db, "peer", "other");
+  new ReviewControls(s.db);
+  s.db.run("UPDATE review_controls SET data=json_set(data,'$.parallelBatches',1)");
+  await s.tick();
+  await s.tick();
+  return s;
+}
+
+test("a PC pickup reserves the only turn until completion and rejects stale, duplicate or late pickups", async () => {
+  const s = await pickupFixture();
+  const id = requests(s.db, [repo])[0].groupOffer!;
+  expect(id).toMatch(/^[a-f0-9]{64}$/);
+  const peer = reserveProject(s.db, "peer", "batch", 1);
+  expect(claimGroup(s.db, id, [repo])).toBeNull();
+  peer!();
+  s.db.run("UPDATE loop_pc SET branch='stitch/wrong' WHERE pr=20");
+  expect(claimGroup(s.db, id, [repo])).toBeNull();
+  await s.tick();
+  const token = claimGroup(s.db, id, [repo])!;
+  expect(token).toMatch(/^[a-f0-9]{64}$/);
+  expect(claimGroup(s.db, id, [repo])).toBeNull();
+  expect(requests(s.db, [repo])).toEqual([]);
+  expect(projectUsage(s.db).reserved).toEqual([repo]);
+  expect(reserveProject(s.db, "peer", "batch", 1)).toBeUndefined();
+  expect(releaseGroup(s.db, id)).toBeFalse();
+  s.db.run("UPDATE pc_group_claims SET expires=0");
+  const next = claimGroup(s.db, id, [repo])!;
+  expect(next).toBeTruthy();
+  expect(releaseGroup(s.db, token)).toBeFalse();
+  expect(occupiedSlots(projectUsage(s.db))).toBe(1);
+  s.config.job = "in_progress";
+  await s.tick();
+  expect(occupiedSlots(projectUsage(s.db))).toBe(1);
+  expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 20 }]);
+  expect(releaseGroup(s.db, next)).toBeTrue();
+  expect(reserveProject(s.db, "peer", "batch", 1)).toBeUndefined();
+});
+
+test("removing an import preserves its outstanding VM turn until release", async () => {
+  const { db } = await pickupFixture();
+  const token = claimGroup(db, requests(db, [repo])[0].groupOffer!, [repo])!;
+  expect(removeProjects(db, [repo], new Set())).toBeTrue();
+  expect(projectUsage(db)).toMatchObject({ active: [], reserved: [repo] });
+  expect(reserveProject(db, "peer", "batch", 1)).toBeUndefined();
+  expect(releaseGroup(db, token)).toBeTrue();
+  expect(reserveProject(db, "peer", "batch", 1)).toBeFunction();
+});
+
+test("only a matching VM release signals the worker to refill a turn", async () => {
+  const { db } = await pickupFixture();
+  const id = requests(db, [repo])[0].groupOffer!;
+  const token = claimGroup(db, id, [repo])!;
+  const completed = () =>
+    db.query<{ n: number }, []>("SELECT sum(completed) n FROM project_registry").get()!.n;
+  expect(releaseGroup(db, id)).toBeFalse();
+  expect(completed()).toBe(0);
+  expect(releaseGroup(db, token)).toBeTrue();
+  expect(releaseGroup(db, token)).toBeFalse();
+  expect(completed()).toBe(1);
 });
