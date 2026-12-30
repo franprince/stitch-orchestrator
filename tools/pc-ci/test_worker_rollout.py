@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import agent
 import ui_release as source
@@ -17,6 +17,77 @@ NEW = "sha256:" + "2" * 64
 
 
 class Evidence(unittest.TestCase):
+    @patch("agent.loop_check", return_value="refresh")
+    @patch("agent.current", return_value=True)
+    def test_reservation_during_loop_refresh_prevents_label_dispatch(self, current, check):
+        repo = agent.OWNER + "/garden"
+        q = dict(repo=repo, pr=12, id=HEAD)
+        directory = dict(projects=[repo], loopChecks=[q])
+        with tempfile.TemporaryDirectory() as root, patch("agent.HOME", Path(root)), \
+                patch("agent.queue", side_effect=[directory, dict(unavailable=True)]), \
+                patch("agent.api", side_effect=[[dict(name="stitch-ci")], dict(mergeable=True, labels=[])]) as api:
+            self.assertFalse(agent.process_loop(q))
+            self.assertEqual(api.call_count, 2)
+            self.assertFalse((Path(root) / "dispatched" / ("refresh-" + HEAD)).exists())
+
+    @patch("agent.MANAGED", set())
+    @patch("agent.NATIVE", set())
+    @patch.dict(os.environ, STITCH_SPLIT_WORKERS="1")
+    @patch("agent.postmerge_step", return_value=False)
+    @patch("agent.worker_queue")
+    def test_busy_projects_do_not_starve_the_maintainer_or_block_on_an_idle_offer(self, read, post):
+        control = agent.OWNER + "/" + agent.CONTROL
+        garden = agent.OWNER + "/garden"
+        processed = []
+
+        def offers(managed=False, maintainer=False, snapshot=False):
+            repo = control if maintainer else garden
+            self.assertTrue(snapshot)
+            return dict(fallback=[repo], requests=[dict(repo=repo, pr=1, run=1)])
+
+        def take(q):
+            if len(processed) == 3 and q["repo"] == control:
+                return False
+            processed.append(q["repo"])
+            return True
+
+        read.side_effect = offers
+        with patch("agent.process", side_effect=take), \
+                patch("agent.time.sleep", side_effect=[None] * 4 + [KeyboardInterrupt]), \
+                self.assertRaises(KeyboardInterrupt):
+            agent.main()
+        self.assertEqual(processed, [garden, control, garden, garden, control])
+        self.assertEqual(read.call_count, 10)
+
+    @patch.dict(os.environ, STITCH_SPLIT_WORKERS="1")
+    @patch("agent.worker_queue")
+    def test_split_snapshot_keeps_only_maintainer_offers_while_projects_are_reserved(self, read):
+        control = agent.OWNER + "/" + agent.CONTROL
+        own = dict(repo=control, pr=5)
+        garden = dict(repo=agent.OWNER + "/garden", pr=6)
+        other = dict(fallback=[control, garden["repo"]], requests=[own, garden, dict(own, groupOffer="x")],
+                     production=dict(pr=1), loopChecks=[dict(pr=1)])
+        read.side_effect = [dict(unavailable=True, fallback=[], requests=[]), other]
+        self.assertEqual(agent.queue(snapshot=True), dict(unavailable=True, fallback=[control], requests=[own]))
+        read.side_effect = [dict(fallback=[garden["repo"]], requests=[garden, own]), other]
+        self.assertEqual(agent.queue(snapshot=True),
+                         dict(fallback=[garden["repo"], control], requests=[garden, own]))
+
+    @patch("agent.MANAGED", set())
+    @patch("agent.NATIVE", set())
+    @patch.dict(os.environ, STITCH_SPLIT_WORKERS="1")
+    @patch("agent.postmerge_step", return_value=False)
+    @patch("agent.worker_queue")
+    def test_split_snapshot_fallback_serves_legacy_maintainer_during_projects_outage(self, read, post):
+        control = agent.OWNER + "/" + agent.CONTROL
+        own = dict(repo=control, pr=5, run=42)
+        read.side_effect = [[], OSError(), dict(fallback=[control]), OSError(), [own]]
+        with patch("agent.process", return_value=True) as process, \
+                patch("agent.time.sleep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            agent.main()
+        process.assert_called_once_with(own)
+        self.assertEqual(agent.NATIVE, {control})
+
     @patch.dict(os.environ, STITCH_SPLIT_WORKERS="1")
     @patch("agent.worker_queue")
     def test_partition_even_if_a_volume_returns_a_foreign_offer(self, read):
@@ -188,7 +259,7 @@ class Rollout(unittest.TestCase):
         self.site.busy = False
         worker.run(self.site, self.root, True)
         self.assertEqual(self.site.calls, ["stage", "lock", "stage", "lock", "select", "deploy", "done"])
-        pull.assert_called_once_with(NEW, HEAD)
+        self.assertEqual(pull.call_args_list, [call(NEW, HEAD, cached=False), call(NEW, HEAD, cached=True)])
         self.assertEqual(self.read()["phase"], "done")
 
     @patch("worker_rollout.prefetch")
@@ -209,7 +280,7 @@ class Rollout(unittest.TestCase):
             worker.run(self.site, self.root, True)
             self.assertEqual(tried, [HEAD, "d" * 40, TIP])
             self.assertEqual(self.site.calls, ["stage", "lock", "select", "deploy", "done"])
-            pull.assert_called_once_with(NEW, TIP)
+            pull.assert_called_once_with(NEW, TIP, cached=False)
             self.assertEqual((self.read()["sha"], self.read()["candidate"]), (TIP, HEAD))
             self.path.write_text(json.dumps(dict(self.read(), phase="reverted")))
             self.site.digest = OLD
@@ -242,6 +313,12 @@ class Rollout(unittest.TestCase):
                 worker.run(self.site, self.root, True)
         self.assertEqual(self.site.calls, [])
         self.assertFalse(self.path.exists())
+        self.path.write_text(json.dumps(dict(self.state, phase="waiting")))
+        with self.assertRaisesRegex(ValueError, "revision"):
+            worker.run(self.site, self.root, True)
+        pull.assert_called_with(NEW, HEAD, cached=True)
+        self.assertEqual(self.site.calls, [])
+        self.assertEqual(self.read()["phase"], "waiting")
 
     @patch("worker_rollout.time.sleep")
     @patch("worker_rollout.remote")
@@ -298,6 +375,31 @@ class Rollout(unittest.TestCase):
         self.assertEqual(self.site.calls, ["lock", "select", "select", "abort"])
         self.assertEqual(self.site.digest, OLD)
 
+    @patch("worker_rollout.time.sleep")
+    def test_replica_replaced_during_final_freshness_read_aborts_on_its_successor(self, sleep):
+        def fresh():
+            if self.site.digest == NEW:
+                self.site.inspect = Mock(return_value=("replacement", LIVE))
+            return True
+        with patch.object(self.site, "control", wraps=self.site.control) as control, \
+                self.assertRaisesRegex(ValueError, "replica"):
+            worker.rollout(self.site, self.path, self.state, fresh)
+        control.assert_called_with("replacement", "abort", HEAD, self.state["token"])
+        self.assertEqual(self.site.calls, ["lock", "select", "select", "abort"])
+        self.assertEqual(self.read()["phase"], "aborted")
+
+    def test_lost_token_after_selection_prevents_dispatch(self):
+        control = self.site.control
+
+        def lost(container, action, *args):
+            if action == "check" and container == "before":
+                return "lost"
+            return control(container, action, *args)
+        with patch.object(self.site, "control", lost), self.assertRaisesRegex(ValueError, "reservation"):
+            worker.rollout(self.site, self.path, self.state, lambda: True)
+        self.assertEqual(self.site.calls, ["lock", "select", "select", "abort"])
+        self.assertEqual(self.site.digest, OLD)
+
     def test_failed_read_before_dispatch_releases_the_worker(self):
         check = self.site.check
         failed = []
@@ -340,6 +442,37 @@ class Rollout(unittest.TestCase):
             worker.rollout(self.site, self.path, self.state, lambda: True)
         worker.recover(self.site, self.path, self.read())
         self.assertEqual(self.site.calls, ["lock", "select", "deploy", "done"])
+
+    @patch("worker_rollout.time.sleep")
+    def test_lost_rollback_unlock_replays_only_the_verified_acknowledgement(self, sleep):
+        self.site.failure = True
+        control = self.site.control
+        released = False
+
+        def lost(container, action, *args):
+            nonlocal released
+            if released and action == "check":
+                raise ValueError("Reservation lost")
+            result = control(container, action, *args)
+            if action == "reverted" and not released:
+                released = True
+                raise TimeoutError()
+            return result
+
+        with patch.object(self.site, "control", lost):
+            with self.assertRaises(TimeoutError):
+                worker.rollout(self.site, self.path, self.state, lambda: True)
+            self.assertEqual(self.read()["previous"], self.site.rows[0]["deploymentId"])
+            with patch.object(self.site, "inspect", return_value=("after", TIP)), \
+                    self.assertRaisesRegex(ValueError, "changed"):
+                worker.run(self.site, self.root, True)
+            with patch.object(self.site, "rows", [dict(deploymentId="operator")]), \
+                    self.assertRaisesRegex(ValueError, "manual change"):
+                worker.run(self.site, self.root, True)
+            worker.run(self.site, self.root, True)
+        self.assertEqual(self.read()["phase"], "reverted")
+        self.assertEqual(self.site.calls, ["lock", "select", "deploy", "select", "deploy",
+                                           "reverted", "reverted"])
 
     def test_lost_unlock_cannot_roll_back_a_resumed_worker(self):
         control = self.site.control

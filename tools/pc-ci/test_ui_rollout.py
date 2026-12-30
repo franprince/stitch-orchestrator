@@ -259,6 +259,38 @@ class ProductionBoundary(unittest.TestCase):
 
 class Prefetch(unittest.TestCase):
     @patch.dict("os.environ", STITCH_SSH="target")
+    @patch("ui_release.run")
+    def test_waiting_worker_rechecks_cache_and_pulls_only_if_missing(self, run):
+        # Exercise the remote script with fake Docker and no network.
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "image"
+            pulls = Path(directory) / "pulls"
+
+            def simulate(*args):
+                docker = """
+                sudo() {
+                    case "$3" in
+                      pull) echo pulled >>pulls; echo "$revision" >image ;;
+                      image) cat image ;;
+                      *) exit 1 ;;
+                    esac
+                }
+                """
+                return subprocess.check_output(["sh", "-c", docker + args[-1]], cwd=directory,
+                                               env=dict(revision=SHA), text=True)
+
+            run.side_effect = simulate
+            cache.write_text(SHA)
+            ui.prefetch(NEW, SHA, cached=True)
+            self.assertFalse(pulls.exists())
+            cache.unlink()
+            ui.prefetch(NEW, SHA, cached=True)
+            self.assertEqual(pulls.read_text(), "pulled\n")
+            cache.write_text(LIVE)
+            with self.assertRaisesRegex(ValueError, "revision"):
+                ui.prefetch(NEW, SHA, cached=True)
+
+    @patch.dict("os.environ", STITCH_SSH="target")
     @patch("ui_release.run", return_value=SHA + "\n")
     def test_pinned_vps_pull_and_revision(self, run):
         for invalid in ("latest", NEW + " extra", NEW + "\n"):

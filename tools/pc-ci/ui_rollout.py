@@ -26,12 +26,14 @@ sudo -n docker inspect -f '{{.Config.Image}} {{.State.Health.Status}} {{index .C
 """
 
 
-def prefetch(digest, sha):
+def prefetch(digest, sha, *, cached=False):
     """Use the VPS Docker login for GHCR. Never send credentials to Compose."""
     require(DIGEST.fullmatch(digest) and SHA.fullmatch(sha), "Invalid image reference")
     image = IMAGE + "@" + digest
+    # A pending worker image can be pruned while its projects finish.
+    probe = f"sudo -n docker image inspect {image} >/dev/null 2>&1 || " if cached else ""
     remote = ("set -eu\n"
-              f"sudo -n docker pull {image} >/dev/null\n"
+              f"{probe}sudo -n docker pull {image} >/dev/null\n"
               "sudo -n docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}' "
               + image)
     revision = source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",

@@ -166,13 +166,15 @@ def recover(site, path, state):
     """Before dispatch undo selection. After dispatch only reconcile the recorded title."""
     old, new, previous = state["old"], state["new"], state["previous"]
     title = "Stitch worker " + state["token"]
-    if state["phase"] == "accept":
+    if state["phase"] in {"accept", "accept_rollback"}:
         # A lost acknowledgement may mean the worker already resumed. Never
         # turn a later network error into a rollback over new project work.
-        site.check(new, previous)
-        container, revision = site.inspect(new)
-        require(revision == state["sha"], "Worker changed after verification")
-        finish(site, path, state, container, "done")
+        restored = state["phase"] == "accept_rollback"
+        digest = old if restored else new
+        site.check(digest, previous)
+        container, revision = site.inspect(digest)
+        require(revision == state["live" if restored else "sha"], "Worker changed after verification")
+        finish(site, path, state, container, "reverted" if restored else "done")
         return
     if state["phase"] in {"reserve", "select"}:
         if state["phase"] == "select" and site.config() == new:
@@ -210,6 +212,10 @@ def recover(site, path, state):
     container = healthy(site, old, state["live"], state)
     require(container, "Rollback needs operator verification")
     site.check(old, current)
+    # Once unlocked, the original worker may already be doing useful work.
+    # Persist the verified rollback before the idempotent acknowledgement.
+    state["previous"] = current
+    save(path, state, "accept_rollback")
     finish(site, path, state, container, "reverted")
     raise RuntimeError("Restored previous healthy worker " + old)
 
@@ -231,6 +237,11 @@ def rollout(site, path, state, fresh):
         site.select(state["old"], state["new"], state["previous"])
         require(fresh(), "Superseded before deployment")
         site.check(state["new"], state["previous"])
+        # Selecting the next image does not change the running replica. Swarm
+        # may have replaced it independently while we verified the push.
+        require(site.inspect(state["old"]) == (container, state["live"]), "Worker replica changed")
+        require(site.control(container, "check", state["sha"], state["token"]) == "confirmed",
+                "Unconfirmed reservation before deployment")
     except Exception:
         recover(site, path, state)
         raise
@@ -271,9 +282,9 @@ def run(site, root, apply):
     print("Verified worker candidate", sha, new, change.count)
     if not apply:
         return
-    if last.get("phase") != "waiting" or last.get("new") != new:
-        prefetch(new, sha)
-        require(source.tip() == tip, "Superseded during download")
+    cached = last.get("phase") == "waiting" and last.get("new") == new
+    prefetch(new, sha, cached=cached)
+    require(source.tip() == tip, "Superseded during download")
     staged = site.control(container, "stage", sha, live, str(change.count))
     if staged in {"done", "reverted"}:
         return
