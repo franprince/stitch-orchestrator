@@ -62,3 +62,7 @@ Use the registry to select CI candidates and preserve verified workflow and runn
 ## Group selection after an interruption
 
 Start the collection clock at the first verified compatible offer. Keep it across an interrupted pass and expire it on an available pass without a matching source. Use the same readiness predicate in the review loop and the group selector. Verify exact inputs, stale clocks, overlapping repairs, individual billing, other workspaces and preference for compatible groups.
+
+## Independent PR review and evidence renewal
+
+Apply the shared planner rules for independent reads and keep existing CI and publication guards.

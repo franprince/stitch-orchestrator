@@ -1,12 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { autonomousHold, reservations, splitTimeoutRepair } from "./auto-recovery";
 import { BookmarkGroup } from "./bookmark-group";
-import {
-  bookmarkRecovery,
-  recoveryKind,
-  recoveryMessage,
-  soleBookmarkTask,
-} from "./bookmark-recovery";
+import { bookmarkRecovery, recoveryKind, recoveryMessage } from "./bookmark-recovery";
 import { includesRevision } from "./candidate";
 import { EmptyReviewMessage } from "./cloud-review";
 import { mapWithConcurrency } from "./concurrency";
@@ -18,6 +13,7 @@ import {
   type Goal,
   type LoopTask,
   type StitchLoops,
+  soleLoopTask,
   terminal,
 } from "./loop-api";
 import { loopBudget } from "./loop-budget";
@@ -27,6 +23,7 @@ import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { selectionReady, usesReviewRoutine } from "./loop-routine";
 import { classify, type Row } from "./metrics";
+import { independentReviews } from "./project-planner";
 import { integration } from "./project-registry";
 import { runningRoutine } from "./repo-turns";
 import { hasTable } from "./schema";
@@ -332,8 +329,20 @@ export class LoopCycle {
       : undefined;
     // A group owns its integration PR and every original. Its PC request
     // names the integration PR, which has no standalone Stitch task.
+    // The writer retains exclusive ownership. An unrelated completed PR
+    // may only prepare a read-only PC review against the current snapshot.
+    const peers = new Set(
+      mode &&
+        subscription &&
+        working &&
+        !group?.integrating &&
+        owner === undefined &&
+        this.effects.prefersCodex(repo, "reviewer")
+        ? independentReviews(board).map((t) => t.id)
+        : [],
+    );
     if (group?.integrating) relevant = relevant.filter((t) => t.pr && group.description(t.pr));
-    else if (selected) relevant = [selected];
+    else if (selected) relevant = [selected, ...relevant.filter((t) => peers.has(t.id))];
     else if (owner !== undefined) return;
     // Resume work synchronized since its last visit or restart. This affects
     // scheduling only. The new commit still needs an independent review.
@@ -396,7 +405,7 @@ export class LoopCycle {
     // Give at most one stuck task an evidence request per cycle. Never
     // displace a live PC confirmation or a selected group member.
     const recovery = (() => {
-      if (!group || group.integrating || board.readOnly) return;
+      if (!group || group.integrating || board.readOnly || working) return;
       for (const t of relevant.slice().sort((a, b) => seen(a) - seen(b))) {
         const row = t.pr ? rows.get(t.pr) : undefined;
         if (
@@ -413,6 +422,7 @@ export class LoopCycle {
     })();
     const revisitAfter = Date.now() - 3 * 60000;
     const priority = (t: LoopTask) => {
+      if (peers.size) return t === working ? 5 : 0;
       const sha = t.pr && rows.get(t.pr)?.sha;
       if (t.pr && sha) {
         if (this.requested.get(repo + "/" + t.pr) === sha) return 4;
@@ -752,6 +762,21 @@ export class LoopCycle {
         continue;
       }
       const { row, stalled } = eligibility;
+      const reviewOnly = peers.has(t.id);
+      if (
+        reviewOnly &&
+        (row?.state !== "OPEN" ||
+          row.integrated ||
+          row.draft ||
+          reserved.has(row.num) ||
+          row.batchId ||
+          stopped(t) ||
+          this.admitted(board, repo, row.num, row.sha) ||
+          ["codex-queued", "codex-running", "codex-result", "codex-unknown"].includes(
+            this.effects.codexState(repo, row.num, row.sha) ?? "",
+          ))
+      )
+        continue;
       if (!mode && checked++ >= checkLimit) {
         waiting(t, "En cola de verificación.");
         continue;
@@ -899,7 +924,7 @@ export class LoopCycle {
           waiting(t, "En cola de revisión.");
           continue;
         }
-        if (row && this.requested.get(repo + "/" + row.num) === row.sha)
+        if (!reviewOnly && row && this.requested.get(repo + "/" + row.num) === row.sha)
           this.requested.delete(repo + "/" + row.num);
         reviewed++;
         // While Claude is running, a single ref read suffices. Once a
@@ -924,10 +949,10 @@ export class LoopCycle {
           }
         }
         const previousBase = row && this.admittedBase(board, repo, row.num, row.sha);
-        if (row) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
+        if (row && !reviewOnly) this.deleteApproved(repo + "/" + row.num + "/" + row.sha);
         // A new inspection invalidates the preceding split decision even if it fails.
         const previous = this.holds.get(repo + "/" + t.id);
-        if (previous) delete previous.repair;
+        if (previous && !reviewOnly) delete previous.repair;
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
         const result = await this.review.inspect(
           repo,
@@ -941,6 +966,7 @@ export class LoopCycle {
           eligible,
           verified,
           {
+            reviewOnly,
             recovery: mustRevise
               ? "El intento anterior quedó bloqueado. Corregí la causa en el PR original con una alternativa segura y pruebas."
               : undefined,
@@ -967,6 +993,10 @@ export class LoopCycle {
           return;
         }
 
+        if (reviewOnly) {
+          if (result.queued || result.pending) break;
+          continue;
+        }
         if (result.pending || result.queued || result.action !== "hold") offered = true;
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
@@ -1125,7 +1155,7 @@ export class LoopCycle {
           )
             continue;
           if (t.state === "COMPLETED" || t.state === "FAILED") heads.set(row.num, row.sha);
-          if (t.state === "ACTIVE" && group.solo(row.num, row.sha) && soleBookmarkTask(board, t)) {
+          if (t.state === "ACTIVE" && group.solo(row.num, row.sha) && soleLoopTask(board, t)) {
             const sent = this.effects.receipt(
               repo,
               "ci-completion",

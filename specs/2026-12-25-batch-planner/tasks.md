@@ -35,3 +35,9 @@
 ## Independent task selection
 
 - [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.
+
+## Independent PR review and evidence renewal
+
+- [x] Verify independent pickup across all modes, full capacity, task changes, pause, restart and claims racing with timers.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
