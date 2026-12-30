@@ -29,6 +29,7 @@ import { pcReviewBlocked } from "./repo-turns";
 import { LoopEffects } from "./review/receipts";
 import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
+import { WorkerRollout } from "./worker-rollout";
 
 const ws = "workspaces/w";
 const loopsInternal = {
@@ -3550,6 +3551,40 @@ test("removing an app mid-sync does not skip subsequent repositories in the same
   expect(synced).toEqual(["alpha", "beta", "gamma"]);
   expect(loops.view().projects.map((p) => p.repo)).toEqual(["beta", "gamma"]);
   expect(loops.view().projects.every((p) => p.ready)).toBe(true);
+});
+
+test("late Loop acceptance keeps the receipt without occupying the replacement workspace", async () => {
+  for (const reimportFirst of [true, false]) {
+    const { loops, db, api } = example();
+    const apps = registeredProject(db, repo);
+    const gate = new WorkerRollout(db, () => loops.busy);
+    const sha = "a".repeat(40);
+    gate.command(["stage", sha, "b".repeat(40), "1"]);
+    const sent = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<LoopTask>();
+    api.start = async () => {
+      sent.resolve();
+      return reply.promise;
+    };
+    await loops.tick();
+    expect(loops.change(requestPicks("key-a"))).toBe("queued");
+    const tick = loops.tick();
+    await sent.promise;
+    expect(apps.removeSelected([repo], () => true)).toBe("removed");
+    loops.forgetRepo(repo);
+    if (reimportFirst) registeredProject(db, repo, "other");
+    reply.resolve(task("a"));
+    await tick;
+    if (!reimportFirst) registeredProject(db, repo, "other");
+    expect(db.query("SELECT workspace,state FROM loop_orders").all()).toEqual([
+      { workspace: "w", state: "ACCEPTED" },
+    ]);
+    expect(db.query("SELECT tasks,last_turn FROM project_registry").get()).toEqual({
+      tasks: 0,
+      last_turn: 0,
+    });
+    expect(gate.command(["lock", sha, "c".repeat(32)])).toBe("locked");
+  }
 });
 
 test("removing and reimporting an app while api.read is pending discards the obsolete sync result and error", async () => {

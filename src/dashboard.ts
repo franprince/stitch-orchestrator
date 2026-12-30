@@ -2103,6 +2103,15 @@ export class Dashboard {
       });
     const version = "manual-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
     const retry = form.get("retry");
+    if (retry !== null && this.rollout?.draining) {
+      const error =
+        "El worker está terminando el trabajo activo. Volvé a intentarlo cuando se reabra la cola.";
+      return mutationResponse({
+        status: 409,
+        payload: { result: "blocked", error },
+        fallback: { errorPage: ["Reintento bloqueado", "No se inició el reintento", error] },
+      });
+    }
     const ok =
       retry === null ? this.releases.enqueue(repo, version) : this.releases.retry(repo, retry);
     if (ok) this.wake();

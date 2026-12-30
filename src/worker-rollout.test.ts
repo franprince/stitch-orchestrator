@@ -469,6 +469,8 @@ test("accepted Loop orders follow their workspace through removal and reimport",
   db.run("UPDATE loop_orders SET state='UNKNOWN'");
   expect(lock()).toBe("busy");
   db.run("UPDATE loop_orders SET state='ACCEPTED'");
+  // A response from an older worker may have left a repo-wide marker.
+  db.run("INSERT INTO loop_busy VALUES('garden')");
   const other = registeredProject(db, "garden", "other");
   expect(lock()).toBe("locked");
   gate.command(["abort", head, token]);
@@ -501,13 +503,13 @@ test("local control socket needs an exact candidate and never exposes the reserv
   }
 });
 
-test("only authenticated current worker update controls can drain or postpone", async () => {
+function rolloutPanel(publish: string[] = []) {
   const { worker, db } = setup();
   const panel = new Dashboard(
     worker,
     new Releases(db),
-    [],
-    [],
+    publish,
+    publish,
     new GitHubLogin({ client: "test", key: "test", owner: "42" }),
   );
   const id = "f".repeat(64);
@@ -527,6 +529,34 @@ test("only authenticated current worker update controls can drain or postpone", 
     );
   const gate = new WorkerRollout(panel.worker.q.db, () => false);
   panel.rollout = gate;
+  return { panel, gate, send, origin, id };
+}
+
+test("release retry explains a drain and stays available after reopening", async () => {
+  const repo = "nihongo-renshuu";
+  const { send, panel, gate, origin, id } = rolloutPanel([repo]);
+  const csrf = "demo";
+  panel.sessions.set(id, { csrf, expires: Date.now() + minute });
+  panel.releases.enqueue(repo, "v1");
+  panel.releases.save(panel.releases.list()[0], "failed");
+  const sha = "a".repeat(40);
+  gate.command(["stage", sha, "b".repeat(40), "1"]);
+  gate.decide(sha, "drain");
+  const retry = { repo, confirm: repo, csrf, retry: "v1" };
+  const post = () => send("/release", retry, origin, { accept: "application/json" });
+  const blocked = await post();
+  expect(blocked.status).toBe(409);
+  expect(await blocked.json()).toMatchObject({
+    result: "blocked",
+    error: expect.stringContaining("cuando se reabra la cola"),
+  });
+  expect(panel.releases.list()[0].state).toBe("failed");
+  gate.decide(sha, "postpone");
+  expect((await post()).status).toBe(200);
+});
+
+test("only authenticated current worker update controls can drain or postpone", async () => {
+  const { panel, gate, send, origin, id } = rolloutPanel();
   const sha = "a".repeat(40);
   gate.command(["stage", sha, "b".repeat(40), "3"]);
   const action = { action: "drain", sha };

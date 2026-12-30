@@ -184,6 +184,10 @@ CONTAINER = re.compile("[a-f0-9]{64}")
 WORKER_RECOVERY = {"reserve", "select", "deploy", "restore", "rollback", "accept", "accept_rollback"}
 
 
+def valid_digest_change(state):
+    return state["old"] != state["new"] and all(DIGEST.fullmatch(state[k]) for k in ("old", "new"))
+
+
 def load_worker_attempt(path) -> Optional[WorkerAttempt]:
     state = read_attempt(path)
     if not state:
@@ -194,8 +198,7 @@ def load_worker_attempt(path) -> Optional[WorkerAttempt]:
             and all(isinstance(state.get(k), str) and state[k] for k in WorkerAttempt.__required_keys__)
             and all(SHA.fullmatch(state[k]) for k in ("live", "sha", "candidate"))
             and state["live"] not in (state["sha"], state["candidate"])
-            and all(DIGEST.fullmatch(state[k]) for k in ("old", "new"))
-            and state["old"] != state["new"] and CONTAINER.fullmatch(state["container"])
+            and valid_digest_change(state) and CONTAINER.fullmatch(state["container"])
             and re.fullmatch("[a-f0-9]{32}", state["token"])
             and ("stalled" not in state or (state["phase"] == "deploy" and state["stalled"] is True)),
             "Invalid worker attempt")
@@ -216,8 +219,7 @@ def load_ui_attempt(path):
             and all(isinstance(state.get(k), str) and state[k]
                     for k in ("previous", "worker", "live", "old", "new", "token"))
             and SHA.fullmatch(state["live"])
-            and all(DIGEST.fullmatch(state[k]) for k in ("old", "new"))
-            and state["old"] != state["new"] and re.fullmatch("[a-f0-9]{16}", state["token"])
+            and valid_digest_change(state) and re.fullmatch("[a-f0-9]{16}", state["token"])
             and re.fullmatch(r"[a-f0-9]{64}:[^\s]+:[0-9]+", state["worker"]),
             "Invalid UI attempt")
     return state

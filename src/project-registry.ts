@@ -133,10 +133,12 @@ function saveProject(db: Database, project: ProjectImport) {
   const { repo, workspace, status, workflow_sha, direct } = project;
   // A board observation belongs to its workspace. Keep leases and CI receipts
   // for the repo, but do not inherit a task count from a retired binding.
-  db.run(
-    "UPDATE project_registry SET tasks=0,task_pr=NULL,observed=0 WHERE repo=? AND workspace<>?",
+  const rebound = db.run(
+    "UPDATE project_registry SET tasks=0,task_pr=NULL,observed=0 WHERE repo=? AND workspace<>? AND workspace<>''",
     [repo, workspace],
   );
+  if (rebound.changes && hasTable(db, "loop_busy"))
+    db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
   db.run(
     `INSERT INTO project_registry(repo,workspace,workflow_sha,status) VALUES(?,?,?,?)
     ON CONFLICT(repo) DO UPDATE SET workspace=excluded.workspace,status=excluded.status,workflow_sha=excluded.workflow_sha`,

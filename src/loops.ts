@@ -1576,10 +1576,14 @@ export class Loops {
     const order = { workspace: board.workspace, item };
     try {
       const task = await this.api.start(repo, board, item);
-      board.tasks.unshift(task);
-      recordTasks(this.db, repo, board.tasks);
-      dispatched(this.db, repo);
-      if (occupiesTurn(task)) this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+      // A removal during the POST invalidates the board, but the original
+      // workspace still needs its receipt to prevent a duplicate submission.
+      if (this.repos.includes(repo) && this.boards.get(repo) === snapshot) {
+        board.tasks.unshift(task);
+        recordTasks(this.db, repo, board.tasks);
+        dispatched(this.db, repo);
+        if (occupiesTurn(task)) this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
+      }
       const active = busy(task);
       this.move(order, active ? "ACCEPTED" : "SEEN");
       return active;

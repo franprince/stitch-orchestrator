@@ -19,6 +19,7 @@
 - [x] 16. Roll back a replica that never starts, keep the timeout of held releases and renew the candidate while newer checks are pending. Test each case and update the guide.
 - [x] 17. Fix the fifth review: accepted Loop orders, retries during a drain, held time behind a refused turn, and the failed-start marker after a Dokploy error or a forged journal.
 - [x] 18. Verify late runner recovery, held releases, removed workspaces, cached heartbeats, both journals and manual recovery instructions.
+- [x] 19. Check the receipt and reservation after a late Loop reply, clear old workspace markers and verify the manual retry error before reopening.
 
 ## Local verification
 
@@ -32,7 +33,7 @@ For the fourth review, Bun 1.4.5 passed the frozen install, Biome, typecheck and
 
 For the fifth review, the same checks passed with 1,687 Bun tests and 167 PC tests. The held-release test now refuses the release turn during the drain, as the service does. New cases cover a manual retry and a runner recovery during a drain, an accepted Loop order before the reservation, a Dokploy failure between two failed-start windows and five forged marker values.
 
-For the follow-up review, Bun 1.4.5 passed the frozen install, Biome, lint, formatting, typecheck and 1,685 tests on the branch. A temporary integration with develop at `7d1861f9` passed 1,695 Bun tests. Both runs passed 169 PC tests. Regression cases cover a drain or expiry during GitHub reads, first hold, workspace removal and reimport, uncertain sends, failed cache checks and invalid journals in either timer. Valid abbreviated UI receipts and legacy worker records remain readable. Both Docker smoke tests passed locally with isolated containers.
+For the follow-up review, Bun 1.4.5 passed the frozen install, Biome, lint, formatting, typecheck and 1,687 tests on the branch. A temporary integration with develop at `7d1861f9` passed 1,697 Bun tests. Both runs passed 169 PC tests. Regression cases cover a drain or expiry during GitHub reads, first hold, workspace removal and reimport before and after the Stitch reply, the retry message during drain, uncertain sends, failed cache checks and invalid journals in either timer. Valid abbreviated UI receipts and legacy worker records remain readable. Both Docker smoke tests passed locally with isolated containers.
 
 Both production Dockerfiles built locally. The offline worker smoke test exercised a busy PC claim, container replacement, reservation continuity and resumed work while the maintainer stayed up. The dashboard smoke test kept a live batch through a failed UI replacement and rollback. A unit test covers the release history trigger after a reserved start. Dokploy requests, health failures and remote history used simulated responses. Production activation remains pending.
 

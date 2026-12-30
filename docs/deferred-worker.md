@@ -54,7 +54,7 @@ Una tarea aceptada por Loops cuenta como activa aunque todavía no figure en su 
 
 Durante el drenaje y la reserva, los reintentos manuales de releases y las recuperaciones de la PC se rechazan incluso si el cierre ocurrió mientras se consultaba GitHub. Podés volver a intentarlo al reabrir la cola. La PC solo recupera una release dentro de su plazo.
 
-Al liberar la reserva, incluso tras una reversión o cancelación, el worker recupera la última publicación nocturna cuyo horario coincidió con la reserva. Respeta los días y horarios de cada proyecto, el modo manual y las pausas. Si transcurrieron varios días, encola una sola versión por proyecto. Una publicación ya en cola conserva su versión. Si una publicación manual, de mantenimiento o nocturna queda en cola sin haber empezado, su tiempo límite no cuenta la espera. Mientras el worker no admite trabajo o está reservado, no acepta reintentos de publicaciones ni la recuperación de un runner desconectado. Repetí el reintento cuando termine la actualización o posponela una hora.
+Al liberar la reserva, incluso tras una reversión o cancelación, el worker recupera la última publicación nocturna cuyo horario coincidió con la reserva. Respeta los días y horarios de cada proyecto, el modo manual y las pausas. Si transcurrieron varios días, encola una sola versión por proyecto. Una publicación ya en cola conserva su versión. Si se encoló durante el cierre, el plazo completo empieza en el primer turno. Si ya estaba en cola, se descuenta la retención hasta ese turno y se conserva el tiempo consumido antes del cierre. Esto se aplica a las publicaciones manuales, de mantenimiento y nocturnas.
 
 ## Recuperación
 

@@ -28,8 +28,8 @@ Fran approved the proposed maintainer, project worker, external deployment contr
 19. A task that Loop accepted counts as work in flight before its board lists it, so it delays the reservation and keeps its project's PC reviews.
 20. A manual release retry and the PC's runner recovery resume past the queue. Refuse both while admissions are closed or the worker is reserved, and leave the release unchanged so it can be retried afterwards.
 
-21. Recheck the release deadline and admission with the current time inside the runner recovery transaction. A manual or scheduled drain during verification leaves the failed release eligible for later recovery.
-22. Keep accepted Loop orders for the current workspace through catalog outages. A removed project or a different workspace cannot hold the deployment on an archived acceptance. Keep uncertain sends and the order history for reconciliation.
+21. Recheck the release deadline and admission with the current time inside the runner recovery transaction. A manual or scheduled drain during verification leaves the failed release unchanged. A manual retry rejected during a drain tells the operator to retry when the queue reopens.
+22. Keep accepted Loop orders for the current workspace through catalog outages. A removed project or a different workspace cannot hold the deployment on an archived acceptance. Keep uncertain sends and the order history for reconciliation. A late acceptance updates the original receipt without writing task counts or occupancy to the replacement workspace.
 23. Verify the cached image before a heartbeat, including while a newer build is pending. Validate both journals before any rollout, including abbreviated UI receipts. Manual intervention and return to combined mode require stopping both installed timers and reconciling both journals.
 
 ## Spec refinement
