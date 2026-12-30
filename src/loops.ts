@@ -553,13 +553,18 @@ export class Loops {
     };
   }
 
-  private githubFreshness(now: number) {
+  private githubStamps() {
     const stamps = new Map<string, number>();
     for (const row of this.metrics?.stamps() ?? []) {
       if (!this.repos.includes(row.repo)) continue;
       const parsed = Date.parse(row.stamp);
       stamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
     }
+    return stamps;
+  }
+
+  private githubFreshness(now: number) {
+    const stamps = this.githubStamps();
     const errors = new Map<string, string>();
     for (const status of this.metrics?.syncStatuses() ?? []) {
       if (!this.repos.includes(status.repo) || status.state !== "error") continue;
@@ -851,12 +856,7 @@ export class Loops {
   viewVersion(now = Date.now()) {
     const credit = this.budget.usage(now);
     const { dataVersion, totalChanges } = this.dbVersion();
-    const githubStamps = new Map<string, number>();
-    for (const row of this.metrics?.stamps() ?? []) {
-      if (!this.repos.includes(row.repo)) continue;
-      const parsed = Date.parse(row.stamp);
-      githubStamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
-    }
+    const githubStamps = this.githubStamps();
     const repoState = this.repos
       .map((repo) => {
         const snap = this.boards.get(repo);
@@ -931,6 +931,14 @@ export class Loops {
   private runChange(form: URLSearchParams, withBoard: boolean) {
     const action = form.get("action");
     const expectedRevision = form.get("revision");
+    function findReadySolution(snap: ReturnType<Loops["snapshot"]>, key: string) {
+      for (const p of snap.projects) {
+        if (!p.ready) continue;
+        const item = p.solutions.find((s) => s.key === key);
+        if (item) return { p, item };
+      }
+      return {};
+    }
     let archivedState:
       | {
           inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">;
@@ -1033,10 +1041,7 @@ export class Loops {
       } else {
         const version = this.dbVersion();
         const snap = this.snapshot(false);
-        const p = snap.projects.find(
-          (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-        );
-        const item = p?.solutions.find((s) => s.key === key);
+        const { p, item } = findReadySolution(snap, key);
         const board = p ? this.boards.get(p.repo)?.board : undefined;
         if (
           expectedRevision !== String(snap.revision) ||
@@ -1107,10 +1112,7 @@ export class Loops {
           const selected: { repo: string; item: Solution }[] = [];
           let validation: "ok" | "stale" | "invalid" = "ok";
           for (const key of picks) {
-            const p = snap.projects.find(
-              (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-            );
-            const item = p?.solutions.find((s) => s.key === key);
+            const { p, item } = findReadySolution(snap, key);
             if (!p || p.readOnly || !item) {
               validation = "stale";
               break;
