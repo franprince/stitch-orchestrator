@@ -98,6 +98,8 @@ systemctl --user enable --now stitch-ui.timer
 journalctl --user -u stitch-ui.service -n 30
 ```
 
+Si también instalaste el [controlador de proyectos](deferred-worker.md), usá el mismo directorio de estado. Ambos temporizadores esperan a que el otro termine de recuperar cualquier despliegue interrumpido. Un cambio del worker todavía en cola permite actualizar el panel.
+
 Para pausar, ejecutá `systemctl --user disable --now stitch-ui.timer` y esperá a que termine el servicio antes de intervenir. El archivo `state/attempt.json` registra el último intento sin credenciales. Una interrupción se concilia por el título `Stitch UI <token>` o `Stitch UI <token> rollback`. El servicio espera hasta diez minutos por consulta de historial y hace hasta veinte comprobaciones de salud. Una reversión verificada deja un error en el diario y evita reintentar ese SHA. Si queda una operación sin confirmar, revisá el historial en Dokploy, los dos digest y la salud de ambos servicios. Solo después de resolverla manualmente, archivá el archivo de intento con el temporizador detenido y verificá que la punta sea segura antes de reactivarlo.
 
 ### Archivos de revisión del panel

@@ -13,12 +13,17 @@
 - [x] 10. Reject managed work during reservations, stop new batches and dependency PRs during drain, and alternate CI pickups.
 - [x] 11. Recover missed nightly windows after a reserved restart.
 - [x] 12. Cover late replica changes, lost rollback acknowledgements and cache eviction. Verify the updated documentation and run local checks.
+- [x] 13. Recheck Loop starts, CI waits, dependency activity and Codex acknowledgements.
+- [x] 14. Verify volume ownership, final target, timer interleaving, journals and manual changes.
+- [x] 15. Revalidate cancelled checks and document the operator procedure. Run local verification before publishing.
 
 ## Local verification
 
-After rebasing on develop with #228, Bun 1.4.5 passed the frozen install, Biome, lint, formatting, typecheck and 1,671 tests. All 154 PC tests passed. Regression cases cover a completed and a pending PC job during drain, the five-minute boundary, a nightly with a 15-minute timeout after a 20-minute wait, failed downloads, mixed workflow outcomes, replica replacement and lost SSH access.
+On develop with #228, Bun 1.4.5 passed the frozen install, Biome, lint, formatting, typecheck and 1,677 tests. All 162 PC tests passed. Regression cases cover a completed and a pending PC job during drain, the five-minute boundary, a nightly with a 15-minute timeout after a 20-minute wait, failed downloads, mixed workflow outcomes, replica replacement and lost SSH access.
 
 The new tests cover a reservation acquired during GitHub reads, late Loop receipts, continuous demand on both CI queues, drain during batch planning and a second dependency PR in the same scan. They verify one snapshot per volume, filtering of foreign requests, and fallback to separate reads for older workers. Simulated restarts cover missed nightly windows, including manual-only and weekly schedules. Controller tests exercise a missing cached image, replacement and token loss after selection, and a lost reply after rollback without a second deployment.
+
+Six more Bun tests cover both Loop submission paths, CI waits during a catalog outage, late Codex answers, dependency expiry and manual replacement. Eight more PC tests cover failed jobs in cancelled runs, reruns during download or selection, interrupted timers in both orders, volume ownership, malformed journals, target drift and removal of stale notices.
 
 Both production Dockerfiles built locally. The offline worker smoke test exercised a busy PC claim, container replacement, reservation continuity and resumed work while the maintainer stayed up. The dashboard smoke test kept a live batch through a failed UI replacement and rollback. A unit test covers the release history trigger after a reserved start. Dokploy requests, health failures and remote history used simulated responses. Production activation remains pending.
 
