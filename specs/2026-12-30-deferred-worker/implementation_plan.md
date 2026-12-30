@@ -11,3 +11,4 @@
 9. Apply the SQLite reservation to managed PC queries and transactions, recheck batch and dependency admission, and rotate split CI pickup after progress. Reproduce late offers and a drain that begins during planning.
 10. Use the lock time and the project schedule to queue a missed nightly in the same transaction that releases the worker. Test restart, duplicate acknowledgements and disabled schedules.
 11. Verify the image on every refresh, validate the replica and token after selection and persist the verified rollback before unlocking. Simulate cache eviction, replica replacement and interrupted acknowledgements. Update operator guidance and run CI parity checks.
+12. Integrate the consolidated queue read from #228. Apply the reservation in both snapshot and managed modes and verify independent fallback and routing for split workers.

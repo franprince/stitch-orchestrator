@@ -73,12 +73,14 @@ worker=""
 start_worker
 test "$(command_worker check "$head" "$token")" = confirmed
 docker exec "$worker" bun src/pc-queue.ts managed | grep -F '"unavailable":true'
+docker exec "$worker" bun src/pc-queue.ts snapshot | grep -F '"unavailable":true'
 docker exec "$worker" bun -e '
   const res=await fetch("http://localhost:3180/dashboard/worker",{method:"POST"});
   if(res.status!==503) throw Error("Expected maintenance lock");
 '
 test "$(command_worker done "$head" "$token")" = done
 docker exec "$worker" bun src/pc-queue.ts managed | grep -F '"projects":'
+docker exec "$worker" bun src/pc-queue.ts snapshot | grep -F '"requests":'
 wait_ready "$worker"
 test "$started" = "$(docker inspect -f '{{.State.StartedAt}}' "$maintainer")"
 docker logs "$worker" | grep -F 'Worker tick complete'

@@ -7,7 +7,7 @@ import { Dependencies } from "./dependabot";
 import { registeredProject } from "./fixtures/project";
 import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { GitHubLogin } from "./oauth";
-import { productionRequest } from "./pc-queue";
+import { productionRequest, snapshot } from "./pc-queue";
 import { reserveProject } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
@@ -107,13 +107,17 @@ test("a reservation suspends managed production and rejects late Loop receipts u
     { run: 42, job: 43, original: { run: 41, attempt: 1, checkIds: [40] } },
   );
   const [receipt] = pendingChecks(db, [repo]);
+  const poll = () => snapshot(db, [repo], [repo], [repo]);
+  expect(poll()).toMatchObject({ production: { pr: 12 }, loopChecks: [receipt] });
   expect(production()?.pr).toBe(12);
   stage();
   expect(lock()).toBe("locked");
+  expect(poll()).toEqual({ unavailable: true, fallback: [], requests: [] });
   expect(production()).toBeUndefined();
   expect(pendingChecks(db, [repo])).toEqual([]);
   expect(confirmChecks(db, receipt.id)).toBeFalse();
   gate.command(["abort", head, token]);
+  expect(poll()).toMatchObject({ production: { pr: 12 }, loopChecks: [receipt] });
   expect(production()?.pr).toBe(12);
   expect(confirmChecks(db, receipt.id)).toBeTrue();
 });
