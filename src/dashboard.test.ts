@@ -6,6 +6,7 @@ import ts from "typescript";
 import { Dashboard } from "./dashboard";
 import { batchDetailData, type ClassifiedRow, queryBatches, queryPRs } from "./dashboard-query";
 import { sampleSnapshot } from "./fixtures/dashboard-snapshot";
+import { registeredProject } from "./fixtures/project";
 import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
@@ -20105,7 +20106,7 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
 
   const loop = { kind: "individual", merge: publishedSha, detail: "Loop integró el PR." };
   const batch = { ...standardBatch, loop, state: "done", pr: baseItem.pr };
-  expect(textOf(api.batchRow(batch))).toContain("· Loop");
+  expect(textOf(api.batchRow(batch))).not.toContain("· Loop");
   api.renderBatchDetail({ batch });
   expect(textOf(elements.get("detail-content")!)).toContain("Commit en develop · a4c91e2");
 
@@ -24690,17 +24691,28 @@ test("project settings validate scope and revision, preserve global settings and
   ).toBe("invalid");
 });
 
-test("Always PC is selectable on compatible projects", () => {
-  const bookmark = "bookmark-save";
-  const { panel } = setupWithLoops([bookmark]);
-  const params = { action: "project", repo: bookmark, revision: "0", ci: "pc" };
+test("PC needs a verified route", () => {
+  const id = "fern";
+  const { panel } = setupWithLoops([id]);
+  const db = panel.worker.q.db;
+  registeredProject(db, id);
+  panel.loopApps = registeredProject(db, repo, "other", false);
+  const params = {
+    action: "project",
+    repo: id,
+    revision: "0",
+    ci: "pc",
+    batchLimit: "",
+    reviewer: "codex",
+    claudeLimit: "",
+  };
   expect(panel.changeWorker(new URLSearchParams(params))).toBe("project");
   const { quota, projectSettings } = panel.snapshot("test");
   const h = createPanelHarness(sampleSnapshot({ quota, projectSettings }));
   h.elements.get("loop-settings").click();
-  const field = (name: string) =>
-    collectNodes(h.elements.get("detail-content"), (n) => n.name === name)[0];
-  field("repo").value = bookmark;
+  const field = (k: string) =>
+    collectNodes(h.elements.get("detail-content"), (n) => n.name === k)[0];
+  field("repo").value = id;
   field("repo").onchange();
   expect(field("ci").value).toBe("pc");
   expect(collectText(field("ci"))).toContain("Siempre PC");
@@ -24813,7 +24825,7 @@ test("all Loop reviewers change together, preserving policy and rejecting stale 
   )[0];
   expect(collectNodes(form, (n) => n.name === "repo")[0].value).toBe("*");
   expect(collectNodes(form, (n) => n.name === "targets")[0].value).toBe("bookmark-save," + repo);
-  expect(collectText(form)).toContain("Sin rutina · se omite");
+  expect(collectText(form)).toContain("Sin verificar · se omite");
   expect(collectNodes(form, (n) => n.name === "ci")).toHaveLength(0);
   const shortcut = (label: string) =>
     collectNodes(form, (n) => n.tagName === "BUTTON" && collectText(n) === label)[0].click();

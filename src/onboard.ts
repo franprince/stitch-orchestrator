@@ -2,7 +2,7 @@ import { checks, inferredCI, workflows } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import type { API } from "./github";
 import { builtins, fullName, type Pull, type Repo, slug, targets } from "./queue";
-import { reviewCredentials } from "./review-model";
+import { reviewCredentials } from "./review/review-model";
 
 type Env = Record<string, string | undefined>;
 

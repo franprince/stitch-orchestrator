@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type ts from "typescript";
-import { fingerprint } from "./loop-effects";
+import { fingerprint } from "./review/receipts";
 import type { Patch } from "./review-patch";
 
 export type Regression = {

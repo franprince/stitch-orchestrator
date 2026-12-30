@@ -222,6 +222,8 @@ function declinedFirstScopeRepair(batch) {
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.selected && batch.state === "awaiting")
+    return ["En proceso", "purple", "Verificando los cambios aprobados para iniciar CI."];
   if (batch.loop) {
     if (batch.waitingOnPC) return ["CI en la PC", "blue", batch.loop.detail];
     if (batch.state === "awaiting") return ["En proceso", "purple", batch.loop.detail];
@@ -384,6 +386,7 @@ function classification(item) {
   return chip;
 }
 function modelName(batch, item) {
+  if (batch?.selected) return reviewModels[batch.selectionReviewer] || "Loop";
   if (batch?.loop) return reviewModels[batch.loop.reviewer] || "Loop";
   if (batch?.scopeRepair) return reviewModels[batch.review?.model] || reviewModels.opus;
   if (batch?.astra) return reviewModels.astra;
@@ -431,7 +434,7 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", icon(modelIcon(name)), name);
-  if (batch?.loop) {
+  if (batch?.selected || batch?.loop) {
     label.title = mapReason(batch);
     return label;
   }
@@ -927,7 +930,7 @@ function projectWorkRow(work) {
 }
 function batchRow(b) {
   const state = batchStage(b);
-  const number = "Lote " + b.id.slice(0, 7) + (b.loop ? " · Loop" : "");
+  const number = "Lote " + b.id.slice(0, 7);
   const totalItems = b.totalItems ?? b.items.length;
   const suffix =
     totalItems !== b.items.length
@@ -2947,7 +2950,7 @@ function renderBatchDetail(detail, options = {}) {
     if (ci) links.append(externalLink(ci, "Ver checks", icon("external")));
     for (const item of b.items) originals.append(source(b, item));
     showDetail(
-      "Lote " + b.id.slice(0, 7) + " · Loop",
+      "Lote " + b.id.slice(0, 7),
       ...content,
       links,
       fields(
@@ -5660,10 +5663,13 @@ const loopRoles = [
   ["opinion", "Segundas opiniones", "Opiniones"],
 ];
 function providerSummary(routine) {
-  const labels = loopRoles.map(([key]) => (routine?.[key] === "codex" ? "Codex" : "Claude"));
-  if (labels.every((label) => label === labels[0]))
-    return labels[0] === "Codex" ? "Todo con Codex · PC" : "Todo con Claude";
-  return loopRoles.map(([, , short], i) => short + " con " + labels[i]).join(" · ");
+  const providers = data.reviewProviders ?? [];
+  if (!providers.length) return "Sin configurar";
+  const selected = loopRoles.map(
+    ([key]) => providers.find((p) => p.key === routine?.[key]) ?? providers[0],
+  );
+  if (selected.every((p) => p === selected[0])) return "Todo con " + selected[0].label;
+  return loopRoles.map(([, , short], i) => short + " con " + selected[i].name).join(" · ");
 }
 function projectControls(initialRepo) {
   let projects = [];
@@ -5721,12 +5727,16 @@ function projectControls(initialRepo) {
   syncFromSnapshot(initialRepo);
   const providerFields = (routine, update) => {
     const inputs = loopRoles.map(([key]) => {
-      const choices = [
-        ["claude", key === "reviewer" ? "Claude · Codex de respaldo" : "Claude"],
-        ["codex", "Codex · PC"],
-      ];
+      const choices = (data.reviewProviders ?? []).map((p) => [
+        p.key,
+        key === "reviewer" ? p.reviewer : p.label,
+      ]);
       if (!routine) choices.unshift(["keep", "Sin cambios"]);
-      const picker = select(key, routine ? (routine[key] ?? "claude") : "keep", choices);
+      const picker = select(
+        key,
+        routine ? (routine[key] ?? data.reviewProviders?.[0]?.key) : "keep",
+        choices,
+      );
       picker.disabled = !routine && !eligible.length;
       picker.onchange = () => {
         update(inputs);
@@ -5753,8 +5763,9 @@ function projectControls(initialRepo) {
     return [
       div(
         "flex provider-shortcuts",
-        shortcut("codex", "Todo con Codex"),
-        shortcut("claude", "Todo con Claude"),
+        ...(data.reviewProviders ?? [])
+          .toReversed()
+          .map((p) => shortcut(p.key, "Todo con " + p.name)),
       ),
       div("project-fields", ...loopRoles.map(([, label], i) => field(label, inputs[i]))),
       note(
@@ -5795,7 +5806,9 @@ function projectControls(initialRepo) {
   const bulkChanged = (inputs) => {
     const chosen = inputs.filter((input) => input.value !== "keep");
     return eligible.filter((p) =>
-      chosen.some((input) => (p.routine[input.name] ?? "claude") !== input.value),
+      chosen.some(
+        (input) => (p.routine[input.name] ?? data.reviewProviders?.[0]?.key) !== input.value,
+      ),
     ).length;
   };
   const trimValue = (value) => String(value ?? "").trim();
@@ -5863,7 +5876,7 @@ function projectControls(initialRepo) {
               span("", p.repo),
               span(
                 p.routine ? "" : "muted",
-                !p.routine ? "Sin rutina · se omite" : providerSummary(p.routine),
+                !p.routine ? "Sin verificar · se omite" : providerSummary(p.routine),
               ),
             ),
           ),
@@ -5913,7 +5926,8 @@ function projectControls(initialRepo) {
       const fields = providerFields(routine, (inputs) => {
         providerInputs = inputs;
       });
-      for (const input of providerInputs) track(input, routine[input.name] ?? "claude");
+      for (const input of providerInputs)
+        track(input, routine[input.name] ?? data.reviewProviders?.[0]?.key);
       const claudeLimitInput = track(limit("claudeLimit", routine.limit), routine.limit, trimValue);
       limitFields.push([
         claudeLimitInput,
@@ -5953,9 +5967,7 @@ function projectControls(initialRepo) {
       section(
         "loops",
         "Proveedores de Loops",
-        note(
-          "Sin rutina de Claude configurada para este proyecto. El cambio a Codex en la PC requiere una rutina válida.",
-        ),
+        note("La revisión se configura cuando se verifica la importación del proyecto."),
       );
     const policy = track(
       select("ci", ci, [

@@ -21,8 +21,8 @@ function isDeclinedFirstScopeRepair(b) {
 }
 
 function mapReason(b) {
-  if (b.loop)
-    return b.loop.kind === "group"
+  if (b.selected || b.loop)
+    return b.items.length > 1
       ? "Integración automática de varios PRs con Loop."
       : "Integración automática del PR original con Loop.";
   if (b.scopeRepair) {
@@ -222,11 +222,7 @@ function batchMap(b) {
       control.setAttribute("aria-pressed", String(i === selected));
     const item = b.items[index];
     if (!item) {
-      const count = b.loop
-        ? "Loop"
-        : b.review
-          ? b.review.lines + " " + plural(b.review.lines, "línea", "líneas")
-          : "Modelo";
+      const count = b.items.length + " " + plural(b.items.length, "PR", "PRs");
       note.replaceChildren(el("strong", "", count), span("", mapReason(b)));
       return;
     }

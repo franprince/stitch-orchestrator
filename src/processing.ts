@@ -4,7 +4,7 @@ import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { type BatchReasonCode, formatBatchReason, formatKnownBatchReason } from "./reasons";
-import { exceedsGroupSize, largeChange } from "./review-model";
+import { exceedsGroupSize, largeChange } from "./review/review-model";
 import { blockedReview, mismatchedSession } from "./review-report";
 import type { Batch, NewerBatchLookup, Worker } from "./worker";
 

@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
-import type { Item } from "./candidate";
-import { type API, codexCommand } from "./github";
+import type { Item } from "../candidate";
+import type { API } from "../github";
+import type { Row } from "../metrics";
+import type { Source } from "../review-patch";
+import { oid } from "../review-patch";
+import { codexCommand } from "./codex";
 import { prepareReview } from "./primary-review";
 import { defaults } from "./review-model";
-import type { Source } from "./review-patch";
-import { oid } from "./review-patch";
 
 // GraphQL returns Bot.login without the REST [bot] suffix. Do not trust
 // display names, ordinary issue comments or text in the PR description.
@@ -157,4 +159,16 @@ export async function postCodexReview(api: API, pr: number) {
   if (!Number.isSafeInteger(response?.id) || response.id < 1 || response.body !== body)
     throw Error("Pedido sin confirmar");
   return response.id as number;
+}
+
+export function reviewStatus(row: Row) {
+  const finding = row.codexReview === "FINDINGS";
+  return {
+    pending: row.codexReview === "RUNNING",
+    finding,
+    blocked:
+      finding ||
+      row.codexReview === "CHANGES_REQUESTED" ||
+      row.reviewDecision === "CHANGES_REQUESTED",
+  };
 }

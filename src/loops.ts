@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { hasIndividualTurn } from "./bookmark-group";
 import { mapWithConcurrency } from "./concurrency";
 import { githubRetryAt } from "./github";
 import { advisorFor, recentSync, titleKey } from "./loop-advisor";
@@ -26,17 +25,18 @@ import {
 } from "./loop-automation";
 import { loopBudget } from "./loop-budget";
 import { LoopCycle } from "./loop-cycle";
-import { reviewSlots } from "./loop-effects";
-import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
+import { hasIndividualTurn } from "./project-batch";
 import {
   clearIndependentReviews,
   dispatched,
   recordTasks,
   rotateProjects,
 } from "./project-planner";
-import { activeBookmarkGroup, RepoTurns } from "./repo-turns";
+import { activeProjectBatch, RepoTurns } from "./repo-turns";
+import { isFinalReview, reviewActivity } from "./review";
+import { reviewSlots } from "./review/receipts";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
   recordStitchLimit,
@@ -139,14 +139,14 @@ export class Loops {
             o.state !== "PENDING" &&
             !tasks.some((t) => t.assessment === o.assessment),
         ) ||
-      !!activeBookmarkGroup(this.db, repo) ||
+      !!activeProjectBatch(this.db, repo) ||
       !!this.cycle?.owner(repo)
     );
   }
   private canStart(repo: string) {
     return (
       !this.occupied(repo) &&
-      !hasIndividualTurn(this.db, this.boards.get(repo)?.board.workspace) &&
+      !hasIndividualTurn(this.db, repo, this.boards.get(repo)?.board.workspace) &&
       !this.batches?.([repo]).some((batch) => {
         if (batch.repo !== repo) return false;
         if (batch.state !== "waiting" && batch.state !== "recovering")
@@ -389,6 +389,14 @@ export class Loops {
       this.cycle?.timeoutRepair(snapshot.board, batch, num, sha, base)
     );
   }
+  selected(repo: string, num: number, sha: string, base: string) {
+    const snapshot = this.boards.get(repo);
+    return (
+      !!snapshot &&
+      !!this.cycle?.admitted(snapshot.board, repo, num, sha, base) &&
+      this.allowsReview(repo, num, sha, base)
+    );
+  }
   allowsReview(repo: string, num: number, sha: string, base: string) {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
@@ -405,7 +413,7 @@ export class Loops {
   // For display on a freshly linked PR. A handoff may still proceed after
   // spending the last credit. Dispatch also checks the current base above.
   routineEnabled(repo: string) {
-    return !!this.cycle && usesReviewRoutine(repo, this.automation?.cycle?.env ?? {});
+    return !!this.cycle?.usesQueue(repo);
   }
   recheck(repo: string, num: number, sha: string) {
     const project = this.dashboardPRs(repo);
@@ -419,8 +427,8 @@ export class Loops {
     if (!this.routineEnabled(repo)) return "api" as const;
     const task = board.tasks.find((t) => t.pr === num);
     if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
-    const fallback = this.cycle.codexState(repo, num, sha);
-    if (fallback && fallback !== "codex-result") return fallback;
+    const fallback = this.cycle.reviewState(repo, num, sha);
+    if (fallback && !isFinalReview(fallback)) return fallback;
     if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
     const hold = task && this.cycle.held(repo, task.id, sha);
     if (hold?.progress && task?.state === "COMPLETED")
@@ -452,7 +460,7 @@ export class Loops {
           {
             enabled: true,
             astra: this.decisions!.available(r),
-            ...(usesReviewRoutine(r, this.automation?.cycle?.env ?? {}) && { reviewRoutine: true }),
+            ...(this.routineEnabled(r) && { reviewRoutine: true }),
           },
         ]),
     );
@@ -1520,7 +1528,7 @@ export class Loops {
       for (const { repo, tasks } of snap.projects) {
         // The integration size is not a project or task budget. In the shared
         // planner a held source PR cannot prevent an independent task.
-        if (this.turns.planner || !cycle.batches.includes(repo)) continue;
+        if (this.turns.planner || !cycle.writer?.(repo)) continue;
         const open = new Set(
           this.metrics
             .openPullRows(repo)
@@ -1886,16 +1894,11 @@ export class Loops {
           const title = completed.get(row.num);
           if (title === undefined) continue;
           const review = this.pendingReview(repo, row.num, row.sha);
-          if (review !== "running" && review !== "codex-running" && review !== "codex-queued")
-            continue;
+          const state = reviewActivity(review);
+          if (!state) continue;
           jobs.push({
             title: "#" + row.num + " · " + title,
-            state:
-              review === "running"
-                ? "CLAUDE_REVIEW"
-                : review === "codex-running"
-                  ? "CODEX_REVIEW"
-                  : "CODEX_QUEUED",
+            state,
             // Task completion predates the review. Don't report it as the review start.
             updated: 0,
             stale: stale || !github.fresh.has(repo),
