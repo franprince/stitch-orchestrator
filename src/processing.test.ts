@@ -9,6 +9,7 @@ import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
 import { prBlocks, savePRBlock } from "./pr-blocks";
 import { batchState, ensureBatchState } from "./project-evidence";
+import { projectUsage, reserveProject } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { BATCH_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
@@ -2336,7 +2337,7 @@ test("a synchronization cooldown yields until its real deadline while an accepte
   }
 });
 
-test("a direct repair awaiting admission does not advertise a project-wide reservation", async () => {
+test("a direct retry keeps project priority until the worker observes an admission wait", async () => {
   const { pr, sync, save, status } = fixture();
   await sync([pr(1), pr(2)]);
   save(1, "retryQueued", {
@@ -2345,7 +2346,64 @@ test("a direct repair awaiting admission does not advertise a project-wide reser
     direct: { branch: "stitch/1", result: sha(3), tree: sha(4) },
   });
   expect(status(2)?.status).toBe("eligible");
-  expect(status(2)?.reason).not.toContain("integración de #1");
+  expect(status(2)?.reason).toContain("integración de #1");
   save(1, "retryQueued", { pr: 10 });
   expect(status(2)?.reason).toContain("integración de #1");
+});
+
+test("live REST feedback owns the exact review and global turn despite stale clean metrics", async () => {
+  const { panel, worker, sync, pr } = await linkedPRs([24]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  registeredProject(db, other, "peer");
+  db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','CLEAN') WHERE repo=?", [ownRepo]);
+  let running = true;
+  panel.protectedReviews.client = (num) => async (path) => {
+    if (path === "branches/develop") return { commit: { sha: sha(1) } };
+    if (path === "pulls/24")
+      return {
+        number: num,
+        state: "open",
+        draft: false,
+        merged: false,
+        labels: [],
+        head: { sha: sha(num), ref: "stitch/24", repo: { full_name: fullName(ownRepo) } },
+        base: { ref: "develop", sha: sha(1) },
+        changed_files: 1,
+        additions: 1,
+        deletions: 0,
+      };
+    if (path.includes("/files?")) return [{ filename: "src/demo.ts", status: "modified" }];
+    if (path.startsWith("issues/24/comments?") && running)
+      return [
+        {
+          id: 1,
+          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+          body:
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+            JSON.stringify({ code_review: { commit_sha: sha(num), status: "running" } }) +
+            " -->",
+        },
+      ];
+    return [];
+  };
+  const now = Date.now();
+  await panel.advanceLoopPRs(now);
+  expect(panel.reviewOwner()).toBe(24);
+  expect(projectUsage(db).active).toMatchObject([{ repo: ownRepo, pr: 24 }]);
+  expect(reserveProject(db, other, "batch", 1)).toBeUndefined();
+  expect(projectUsage(db, now + 181000).active).toBeEmpty();
+  running = false;
+  await panel.advanceLoopPRs(now + 31000);
+  expect(panel.reviewOwner()).toBeUndefined();
+  expect(projectUsage(db).active).toBeEmpty();
+  running = true;
+  await panel.advanceLoopPRs(now + 62000);
+  expect(panel.reviewOwner()).toBe(24);
+  await sync(
+    [pr(24, undefined, { headRefOid: sha(25), updatedAt: new Date().toISOString() })],
+    ownRepo,
+  );
+  expect(panel.reviewOwner()).toBeUndefined();
+  expect(projectUsage(db).active).toBeEmpty();
 });

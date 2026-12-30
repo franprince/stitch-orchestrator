@@ -292,6 +292,7 @@ type OpenPRs = {
 };
 
 const branch = (b: Batch) => integrationPrefix + b.id;
+const loopApprovalWait = "Falta la aprobación de Loop para el commit y la base actuales.";
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
 // Earlier versions stopped an approved selection before the first write
 // merely because one path looked like backend code. Only that checkpoint
@@ -390,7 +391,7 @@ export class Worker {
       {
         status: "eligible",
         ...(independent && { waitingForLoop: true }),
-        reason: "Falta la aprobación de Loop para el commit y la base actuales.",
+        reason: loopApprovalWait,
       },
       source,
     );
@@ -4432,6 +4433,15 @@ export class Worker {
         return this.dispatchRecovery(pending, participants);
       const result = await this.step(pending, true, participants);
       if (result !== "awaitingAdmission" || !canYieldRetry(pending) || this.evaluating(r)) return;
+      // Publish the actual decision for this pass only. Scope already supplied
+      // its own reason. Otherwise the confirmed failure is waiting for Loop.
+      const source = { repo: r, num: pending.pr, sha: pending.head! };
+      const note = this.planningNote(source) ?? {
+        status: "eligible",
+        waitingForLoop: true,
+        reason: loopApprovalWait,
+      };
+      this.note(r, { ...note, yieldedRetry: pending.id }, source);
     }
     if (expired && !this.requests.pending(r).some((x) => expired.items.some((i) => i.pr === x.num)))
       return this.dispatchRecovery(expired, participants);

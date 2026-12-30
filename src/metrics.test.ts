@@ -141,7 +141,7 @@ test("the first incremental sync after upgrade discovers older open links outsid
     return pageResponse([extra], false, null);
   }) as typeof fetch);
   expect(calls).toEqual([false, true]);
-  expect([...metrics.otherOpenPRs(repo)]).toEqual([71]);
+  expect(metrics.otherOpenPRs(repo)).toEqual(new Set([71]));
   expect(metrics.rows()).toEqual([]);
 });
 

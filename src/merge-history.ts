@@ -105,6 +105,13 @@ export class MergeHistory {
     if (stopped()) return;
     const next = nextCursor(pageInfo, progress?.cursor ?? null);
     this.db.transaction(() => {
+      // Legacy backfills stored only the last cursor. Keep it in the same
+      // transaction as its successor so a later cycle cannot return to it.
+      if (progress?.cursor && next)
+        this.db.run("INSERT OR IGNORE INTO github_merge_pages VALUES(?,?)", [
+          repo,
+          progress.cursor,
+        ]);
       this.save(repo, nodes);
       this.recordCursor(repo, next);
     })();
