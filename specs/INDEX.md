@@ -10,10 +10,10 @@
 | 2026-12-23 | [Dependabot maintenance](2026-12-23-dependabot-maintenance/spec.md) | Done   | Use the shared import registry and project turns for dependency updates.                   |
 | 2026-12-23 | [Managed CI](2026-12-23-managed-ci/spec.md)                         | Done   | Select grouped or individual CI by policy and verified capability for every import.        |
 | 2026-12-24 | [Custom CI](2026-12-24-custom-ci/spec.md)                           | Done   | Measure job timings, size CI guests and retry confirmed thermal test timeouts.             |
-| 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Keep live rows stable and show active work above integrations, with failures separate.     |
+| 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Restore visible PR cards and charts covering the full Stitch history.                      |
 | 2026-12-24 | [Independent dashboard](2026-12-24-independent-dashboard/spec.md)   | Done   | Automate verified dashboard-only releases with rollback and keep the worker manual.        |
 | 2026-12-24 | [Bounded repo sync](2026-12-24-bounded-concurrent-sync/spec.md)     | Done   | Bound CLI repository sync concurrency with failure isolation and in-memory write ordering. |
-| 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Run as many distinct projects as possible through the same planner for all imports.        |
+| 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Reconcile unpublished selections and refill project turns when a claim yields.             |
 
 ## Architecture
 
