@@ -859,6 +859,10 @@ export class LoopCycle {
       const subject = board.workspace + "/" + t.id;
       const visit = visitKey(t);
       const lastVisit = this.recent.get(visit);
+      const restoreVisit = () => {
+        if (lastVisit === undefined) this.recent.delete(visit);
+        else this.recent.set(visit, lastVisit);
+      };
       this.recent.set(visit, Date.now());
       try {
         if (row?.integrated) {
@@ -992,8 +996,7 @@ export class LoopCycle {
           !ctx.claimReview(remote)
         ) {
           // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
-          if (lastVisit === undefined) this.recent.delete(visit);
-          else this.recent.set(visit, lastVisit);
+          restoreVisit();
           waiting(t, "En cola de revisión.");
           continue;
         }
@@ -1061,8 +1064,7 @@ export class LoopCycle {
         );
         if (!eligible()) {
           if (signal?.aborted) {
-            if (lastVisit === undefined) this.recent.delete(visit);
-            else this.recent.set(visit, lastVisit);
+            restoreVisit();
           }
           return;
         }
@@ -1213,8 +1215,7 @@ export class LoopCycle {
         } else waiting(t, result.note);
       } catch (error) {
         if (signal?.aborted) {
-          if (lastVisit === undefined) this.recent.delete(visit);
-          else this.recent.set(visit, lastVisit);
+          restoreVisit();
           return;
         }
         if (error instanceof EmptyReviewMessage && row) {
