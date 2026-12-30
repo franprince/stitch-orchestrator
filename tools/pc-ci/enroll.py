@@ -10,10 +10,12 @@ import os
 import pathlib
 import re
 
+from profiles import ADAPTER, BRANCHES
+
 WORKFLOW = ".github/workflows/stitch-ci.yml"
 VERIFY = ["Stitch verify"]
-SETUP = "codex/managed-dependency-ci"
-TEMPLATE = pathlib.Path(__file__).with_name("stitch-ci.yml").read_bytes()
+SETUP = BRANCHES["setup"]
+TEMPLATE = (ADAPTER / "stitch-ci.yml").read_bytes()
 OWNER = os.environ.get("GITHUB_OWNER", "").strip() or "franprince"
 if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?", OWNER):
     raise ValueError("Invalid GITHUB_OWNER")

@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { Queue } from "./queue";
 import { reviewAstra } from "./review/astra-review";
 import { defaults, integrationReview, primaryTier } from "./review/review-model";
+import { classifyPR, preliminaryWith } from "./review/review-report";
 import { astraKey, ReviewSelectors } from "./review/review-selector";
-import { classifyPR, preliminaryWith } from "./review-report";
 import type { Batch } from "./worker";
 
 const repo = "nihongo-renshuu";

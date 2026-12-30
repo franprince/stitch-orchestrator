@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { apiQuotas } from "./api-quotas";
 import { mapWithConcurrency } from "./concurrency";
 import { repoAliases } from "./config";
+import { controlProject } from "./project-profiles";
 import { fullName } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
 import {
   parseRetryAfterMs,
   recordStitchLimit,
@@ -12,7 +13,7 @@ import {
   stitchHeaders,
 } from "./stitch";
 
-export const ownRepo = "stitch-orchestrator";
+export const ownRepo = controlProject;
 type GoalProgressTone = "healthy" | "info" | "blocked" | "error";
 export type Goal = {
   id: string;

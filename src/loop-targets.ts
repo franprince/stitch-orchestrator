@@ -1,4 +1,3 @@
-import type { BlockResolutions } from "./block-resolution";
 import type { ConflictFixes } from "./conflict-fixes";
 import type { Dashboard } from "./dashboard";
 import { ownRepo } from "./loop-api";
@@ -6,7 +5,9 @@ import type { LoopApps } from "./loop-apps";
 import type { Loops } from "./loops";
 import { classify, type Metrics } from "./metrics";
 import type { Repo } from "./queue";
-import { indexHistory, type ReviewRequestMap } from "./review-requests";
+import type { BlockResolutions } from "./review/block-resolution";
+import { assessmentField, assessmentTarget } from "./review/contract";
+import { indexHistory, type ReviewRequestMap } from "./review/review-requests";
 import type { Worker } from "./worker";
 
 export interface LoopTargetsDeps {
@@ -73,14 +74,14 @@ export function createLoopTargets(deps: LoopTargetsDeps): NonNullable<Worker["lo
           resolution?.status === "manual" &&
           resolution.reassess === "manual" &&
           !resolution.error &&
-          !resolution.astra &&
-          !historyIndex?.byId.get(resolution.batch)?.astra;
+          !resolution[assessmentField] &&
+          !historyIndex?.byId.get(resolution.batch)?.[assessmentField];
       }
       return {
         repo,
         num: row.num,
         sha: row.sha,
-        astraBatch: loopReassess ? row.batchId : undefined,
+        [assessmentTarget]: loopReassess ? row.batchId : undefined,
       };
     });
   };

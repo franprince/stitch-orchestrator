@@ -10,10 +10,8 @@ import {
   refreshOrchestratorPR,
 } from "../github";
 import { ownRepo } from "../loop-api";
-import { loopBudget } from "../loop-budget";
 import { loopFallback } from "../managed-ci";
 import type { Row } from "../metrics";
-import { ModelHTTPError } from "../openai-responses";
 import { onlyBrowserGlobals, orchestratorCI } from "../orchestrator-ci";
 import type { ReviewControls } from "../quota";
 import { fromGitHub, oid } from "../review-patch";
@@ -22,6 +20,8 @@ import { escalationModel, loopModelAvailable, loopOpinion } from "./api";
 import { reviewSchema } from "./astra-review";
 import { usesReviewRoutine } from "./claude";
 import { githubFeedback, postCodexReview } from "./github-review";
+import { loopBudget } from "./loop-budget";
+import { ModelHTTPError } from "./openai-responses";
 import { decision, prepareReview, primaryInstructions } from "./primary-review";
 import { sessionLabel } from "./providers";
 import { LoopEffects } from "./receipts";

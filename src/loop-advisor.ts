@@ -120,7 +120,7 @@ export function advisorFor(
         reason:
           project.baseBranch && project.baseBranch !== "develop"
             ? `Sin tareas ni PRs coincidentes en ${project.baseBranch}. Configurá develop como rama base en Stitch para iniciar tareas.`
-            : "Sin tareas ni PRs coincidentes. Revisá la rama develop en Stitch y el acceso a GitHub en Gestionar apps para iniciar tareas.",
+            : "Sin tareas ni PRs coincidentes. Revisá la rama develop en Stitch y el acceso a GitHub en Elegir repositorios para iniciar tareas.",
       };
     }
     return {

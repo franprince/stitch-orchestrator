@@ -2,12 +2,12 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { isGitHubRefusal } from "../github";
 import { Refused } from "../loop-api";
-import { loopBudget } from "../loop-budget";
-import { ModelHTTPError } from "../openai-responses";
 import { type LoopRole, projectPolicies } from "../quota";
 import { hasTable } from "../schema";
 import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "../stitch";
 import { usesReviewRoutine } from "./claude";
+import { loopBudget } from "./loop-budget";
+import { ModelHTTPError } from "./openai-responses";
 import { providerFor, receiptProvider } from "./providers";
 import { isRejected, routineLimited } from "./routine";
 

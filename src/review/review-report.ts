@@ -1,11 +1,11 @@
+import type { Batch } from "../worker";
 import {
   classifyReview,
   defaults,
   type ReviewInput,
   sizeReasons,
   thresholds,
-} from "./review/review-model";
-import type { Batch } from "./worker";
+} from "./review-model";
 
 export const blockedReview = "Claude bloqueó el lote durante la revisión.";
 export const remoteReviewFailed = "No se pudo verificar la revisión remota. Revisar manualmente.";

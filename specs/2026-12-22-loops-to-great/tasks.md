@@ -193,6 +193,18 @@ Verified locally on develop `f7311e8e` with Bun 1.4.5, frozen dependencies, stri
 
 - [x] Verify import, removal, reimport and restart, a fresh PC review without remote credentials, and switching providers during an outstanding review.
 
+## Review module boundary
+
+- [x] Check the source boundary, public settings, private snapshot scope, dashboard asset bundle and offline PC dispatcher. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.
+
+## Repository picker
+
+- [x] Verify mixed selections, stale edits, authorization loss and restart against the public catalog and dashboard.
+- [x] Verify search, visible-only selection, hidden edits, disabled rows and confirmation in the browser harness. Check the local preview in Chromium at 375 and 1250 pixels.
+- [x] Update panel help, README and the architecture index. Render the Mermaid diagram locally.
+
+Local verification uses simulated workspace and GitHub data. Live verification reads membership without saving a new selection.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, read-only write blocking when `baseBranch !== "develop"` or registration denies writes, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.

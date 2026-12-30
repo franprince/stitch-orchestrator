@@ -1148,3 +1148,39 @@
   margin-top: 3px;
   font-size: 12px;
 }
+
+.loop-repo-search {
+  width: 100%;
+  min-height: 40px;
+  padding: 9px 12px;
+  background: var(--inset);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font: inherit;
+}
+.loop-repo-tools {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+#detail:has(#loop-picker-save) .loop-app-badge {
+  flex: none;
+  white-space: nowrap;
+}
+.loop-app.loop-repo-removing {
+  border-color: var(--orange);
+}
+.loop-repo-removing .loop-app-badge {
+  color: var(--orange);
+}
+.loop-app:has(:focus-visible) {
+  outline: 2px solid var(--purple);
+  outline-offset: 2px;
+}
+#detail:has(#loop-picker-save) .loop-error {
+  max-height: 8rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}

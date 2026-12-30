@@ -13,12 +13,12 @@ const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 
 const classificationSource = uiText("classification.js");
-const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
-const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
-const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
-const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
-const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
-const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+const batchMapSource = uiText("batch-map.js");
+const processingSource = uiText("processing.js");
+const resolutionSource = uiText("resolution.js");
+const unblockSource = uiText("unblock.js");
+const reasonsSource = uiText("reasons.js");
+const panelSource = uiText("panel.js");
 const loopsSource = uiText("loops.js");
 const selectorSource = uiText("selector.js");
 
@@ -878,7 +878,7 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
   const devModal = get("detail-content");
   expect(text(devModal)).toContain("Detalle de solución");
   expect(text(devModal)).toContain("Solo lectura");
-  expect(text(devModal)).toContain("Gestionar apps");
+  expect(text(devModal)).toContain("Elegir repositorios");
   expect(text(devModal)).not.toContain("Este proyecto apunta a develop");
   expect(nodes(devModal).filter((n) => n.tagName === "FORM")).toHaveLength(0);
   expect(
@@ -1166,7 +1166,7 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
   expect(readOnlyHelp).toContain("develop como rama base en Stitch");
   expect(readOnlyHelp).toContain("registro");
   expect(readOnlyHelp).toContain("escritura");
-  expect(readOnlyHelp).toContain("Gestionar apps");
+  expect(readOnlyHelp).toContain("Elegir repositorios");
 
   const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
   const loopsSectionStart = readme.indexOf("### Loops del panel privado");

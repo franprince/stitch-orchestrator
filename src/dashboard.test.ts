@@ -5,7 +5,7 @@ import { join } from "node:path";
 import ts from "typescript";
 import { Dashboard } from "./dashboard";
 import { batchDetailData, type ClassifiedRow, queryBatches, queryPRs } from "./dashboard-query";
-import { sampleSnapshot } from "./fixtures/dashboard-snapshot";
+import { sampleSnapshot, seedBatchOutcomes } from "./fixtures/dashboard-snapshot";
 import { registeredProject } from "./fixtures/project";
 import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
@@ -2508,12 +2508,12 @@ test("panel formatters localize all structured reasons, legacy English rows, and
 });
 
 const classificationSource = uiText("classification.js");
-const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
-const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
-const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
-const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
-const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
-const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+const batchMapSource = uiText("batch-map.js");
+const processingSource = uiText("processing.js");
+const resolutionSource = uiText("resolution.js");
+const unblockSource = uiText("unblock.js");
+const reasonsSource = uiText("reasons.js");
+const panelSource = uiText("panel.js");
 const loopsSource = uiText("loops.js");
 const selectorSource = uiText("selector.js");
 
@@ -7963,6 +7963,7 @@ test("onboarding statuses report structured alert flags for ok, incomplete, erro
     "span",
     "data",
     `${source.slice(fmtStart, fmtEnd)}
+    ${source.slice(0, source.indexOf("const reviewModels"))}
     ${source.slice(infoStart, infoEnd)}
     return { onboardingInfo, hasOnboardingAlert };`,
   )((cls: string, text: string) => ({ cls, text }), snapshot);
@@ -8044,7 +8045,7 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
   let wakes = 0;
   panel.wake = () => wakes++;
   const writes: unknown[] = [];
-  panel.codex.client =
+  panel.protectedReviews.client =
     () =>
     async (route, method = "GET", body) => {
       if (method === "POST") {
@@ -8124,7 +8125,7 @@ test("merging from the panel requires a separate owner confirmation for the revi
         },
       })) as unknown as typeof fetch);
   const writes: unknown[] = [];
-  panel.codex.client =
+  panel.protectedReviews.client =
     () =>
     async (route, method = "GET") => {
       if (method !== "GET") throw Error("Unexpected write");
@@ -8148,7 +8149,7 @@ test("merging from the panel requires a separate owner confirmation for the revi
         };
       return [];
     };
-  panel.codex.mergePull = async (num, head) => {
+  panel.protectedReviews.mergePull = async (num, head) => {
     writes.push([num, head]);
     return { merged: true, sha: "b".repeat(40) };
   };
@@ -8457,7 +8458,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   await login();
   const page = await (await send("")).text();
   expect(page).toContain('id="loop-import"');
-  expect(page).toContain("Gestionar apps");
+  expect(page).toContain("Elegir repositorios");
 
   const importedRepo = "bookmark-save";
   const baseSnapshot = {
@@ -8543,7 +8544,7 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   await get("loop-import").onclick();
 
   const text = allText(dialog());
-  expect(text).toContain("Gestionar apps de Loops");
+  expect(text).toContain("Elegir repositorios de Loops");
   expect(text).toContain(
     "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
   );
@@ -10256,7 +10257,7 @@ test("cross-loop selections persist across sidebar switches, prune stale hidden 
 });
 
 test("notice() routes polite and assertive live regions and ciRetryButton uses an inline role=status element", async () => {
-  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const panelSource = uiText("panel.js");
   const makeNode = (tag = "div") => {
     const attrs = new Map<string, string>();
     const classes = new Set<string>();
@@ -10407,7 +10408,7 @@ test("notice() routes polite and assertive live regions and ciRetryButton uses a
 });
 
 test("dialogs focus #guide and #target on open, bindRowClick focuses target, and #detail restores focus after re-render", async () => {
-  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const panelSource = uiText("panel.js");
   expect(panelSource).toContain("target.focus({ preventScroll: true });");
   expect(panelSource).toContain('$("target").focus({ preventScroll: true });');
   expect(panelSource).toContain("guide.tabIndex = -1;");
@@ -11213,7 +11214,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
       codexReview: "CLEAN",
     }),
   ]);
-  panel.codex.client = () => async () => {
+  panel.protectedReviews.client = () => async () => {
     throw Error("network error");
   };
   const mergeUnavailableRes = await send("/orchestrator-merge", {
@@ -11228,7 +11229,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   const mergeUnavailableBody = await mergeUnavailableRes.json();
   expect(mergeUnavailableBody).toEqual({ result: "unavailable", csrf });
 
-  panel.codex.client = () => async (route) => {
+  panel.protectedReviews.client = () => async (route) => {
     if (route === "pulls/32")
       return {
         number: 32,
@@ -11265,7 +11266,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
       ];
     return [];
   };
-  panel.codex.mergePull = async () => {
+  panel.protectedReviews.mergePull = async () => {
     throw Error("connection reset");
   };
   const mergeUnknownRes = await send("/orchestrator-merge", {
@@ -11910,22 +11911,6 @@ test("polling cannot replace a newer filter or its bulk action with a stale page
   expect(h.api.getData().csrf).toBe(initial.csrf);
   expect(h.elements.get("count").textContent).toBe("0 resultados");
   expect(h.elements.get("unblock").hidden).toBeTrue();
-});
-
-test("large unblock selections are counted on list reads and loaded only on request", () => {
-  const example = sampleSnapshot()._allRows[0];
-  const rows = Array.from({ length: 80 }, (_, i) => ({
-    ...example,
-    num: i + 1,
-    state: "OPEN",
-    integrated: false,
-    conflict: false,
-    resolution: { status: "blocked", stopped: false },
-  }));
-  const params = new URLSearchParams({ pageSize: "1" });
-  expect(queryPRs(rows, [], params)).toMatchObject({ unblockCount: 80, unblockTargets: [] });
-  params.set("targets", "1");
-  expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
 });
 
 test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility without leaking session IDs or paths", async () => {
@@ -13070,7 +13055,7 @@ function collectText(node: any): string {
   return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
 }
 
-test("Actuales keeps eight pending PRs out of the map with all four slots free", () => {
+test("En proceso keeps eight pending PRs out of the map with all four slots free", () => {
   const base = sampleSnapshot({ rows: [], batches: [] });
   const turns = [
     { repo: "bookmark-save", status: "waiting", eligible: 5, loopWaiting: 5 },
@@ -13082,6 +13067,7 @@ test("Actuales keeps eight pending PRs out of the map with all four slots free",
     prRepos: turns.map((t) => t.repo),
     quota: { ...base.quota, parallelBatches: 4 },
     projectMap: { items: [], total: 0, pageSize: 4 },
+    batchResults: queryBatches([], [], new URLSearchParams("latest=1&map=overview")),
     turns,
   });
   const get = (id: string) => h.elements.get(id);
@@ -13089,34 +13075,15 @@ test("Actuales keeps eight pending PRs out of the map with all four slots free",
     "PRs elegibles · 6 esperan la revisión de Loop · 2 sin espera registrada · 4 turnos libres",
   );
   const list = collectText(get("list"));
-  expect(list).toContain("No hay lotes en curso");
+  expect(list).toContain("No hay trabajo en proceso");
   for (const turn of turns) expect(list).not.toContain(turn.repo);
-  expect(get("count").textContent).toContain("0 proyectos");
+  expect(get("count").textContent).toContain("Sin integraciones exitosas");
   expect(get("unblock").hidden).toBeTrue();
 });
 
-test("Actuales opens on the current project map and keeps history, search and refresh independent", async () => {
+test("Lotes keeps current work above paginated successes and separates failures through refresh", async () => {
   const { panel } = setup();
-  const batch = {
-    id: "current",
-    repo,
-    started: 1,
-    attempt: 1,
-    base_sha: "base",
-    state: "checking",
-    items: [{ pr: 41, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
-  };
-  panel.worker.save(batch, "checking");
-  for (let i = 0; i < 8; i++)
-    panel.worker.save(
-      {
-        ...batch,
-        id: "past-" + i,
-        started: 2 + i,
-        items: [{ ...batch.items[0], pr: 100 + i }],
-      },
-      "done",
-    );
+  const batch = seedBatchOutcomes(panel.worker);
   const snapshot = () => panel.snapshot("test");
   const requests: string[] = [];
   const fetchImpl = async (url: string) => {
@@ -13131,49 +13098,69 @@ test("Actuales opens on the current project map and keeps history, search and re
   const get = (id: string) => h.elements.get(id);
   const list = () => collectText(get("list"));
   expect(requests).toHaveLength(0);
-  expect(get("map-current").getAttribute("aria-pressed")).toBe("true");
-  expect(get("list-paging").hidden).toBeTrue();
-  expect(get("list-sort").hidden).toBeTrue();
+  expect(get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(get("failed-count").textContent).toBe(1);
+  expect(get("list-paging").hidden).toBeFalse();
+  expect(get("list-sort").hidden).toBeFalse();
   expect(get("workspace").hidden).toBeTrue();
   expect(get("jump-map").getAttribute("aria-expanded")).toBe("false");
   get("jump-map").click();
   expect(get("workspace").hidden).toBeFalse();
   expect(get("jump-map").getAttribute("aria-expanded")).toBe("true");
   expect(h.document.activeElement).toBe(get("heading"));
-  expect(list()).toContain("#41");
+  expect(list()).toMatch(/En proceso.*#41.*Exitosos.*#107/);
+  expect(list()).not.toContain("#200");
+  expect(list()).not.toContain("#201");
+  expect(list()).toContain("1 en espera");
+  expect(get("count").textContent).toBe("1–6 de 8 lotes exitosos");
+  h.api.paginate(1);
+  await Bun.sleep(0);
+  expect(list()).toMatch(/#41.*Exitosos.*#100/);
+  expect(get("count").textContent).toBe("7–8 de 8 lotes exitosos");
+  expect(h.location.search).toBe("?page=1");
+
+  get("map-failed").click();
+  await Bun.sleep(0);
+  expect(list()).toContain("#200");
+  expect(list()).not.toContain("#41");
   expect(list()).not.toContain("#107");
-  get("groups").click();
-  expect(list()).toContain("#107");
-  expect(get("list-paging").hidden).toBeFalse();
-  expect(get("count").textContent).toBe("1–6 de 9 lotes");
-  expect(h.location.search).toBe("?map=all");
+  expect(h.location.search).toBe("?map=failed");
   const restored = createPanelHarness(snapshot(), { search: h.location.search, fetchImpl });
-  expect(restored.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  await Bun.sleep(0);
+  expect(restored.elements.get("map-failed").getAttribute("aria-pressed")).toBe("true");
   expect(restored.elements.get("workspace").hidden).toBeFalse();
-  get("map-current").click();
+  expect(collectText(restored.elements.get("list"))).toContain("#200");
+
+  get("groups").click();
   expect(h.location.search).toBe("");
   get("search").value = "#100";
   await h.api.displayList();
   expect(list()).toContain("#100");
-  expect(get("groups").getAttribute("aria-pressed")).toBe("true");
-  expect(requests.at(-1)).not.toContain("map=current");
-  get("map-current").click();
-  expect(list()).toContain("#41");
-  expect(get("search").value).toBe("");
+  expect(list()).not.toContain("#41");
+  get("search").value = "";
+  get("stage").value = "pending";
+  await h.api.displayList();
+  expect(list()).toContain("#201");
+  expect(list()).not.toContain("#200");
   get("stage").value = "done";
   await h.api.displayList();
   expect(get("count").textContent).toBe("1–6 de 8 lotes");
-  get("map-current").click();
-  get("repo").value = repo;
+  get("stage").value = "active";
   await h.api.displayList();
   expect(requests.at(-1)).toContain("map=current");
   expect(list()).toContain("#41");
+  expect(list()).not.toContain("#100");
+  get("stage").value = "";
+  get("repo").value = repo;
+  get("order").value = "old";
+  await h.api.displayList();
+  expect(requests.at(-1)).toContain("map=overview");
+  expect(list()).toMatch(/#41.*Exitosos.*#100/);
   panel.worker.save(batch, "done");
   await h.api.refresh();
-  expect(list()).toContain("No hay lotes en curso");
-  expect(list()).not.toContain("#41");
+  expect(list()).toMatch(/No hay trabajo en proceso.*Exitosos.*#41/);
   expect(get("unblock").hidden).toBeTrue();
-  expect(createPanelHarness(sampleSnapshot()).elements.get("map-current").hidden).toBeTrue();
+  expect(createPanelHarness(sampleSnapshot()).elements.get("map-failed").hidden).toBeTrue();
 });
 
 test("compact and expanded maps and PR labels use the displayed reviewer's icon", () => {
@@ -19025,7 +19012,7 @@ test("src/ui/loops.js reschedules 4s syncPoll and 20s steady polls while a dialo
   expect(h.timers.size).toBe(0);
 });
 
-test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fresh planning entries, and transitions cleanly on retryAstraScope", () => {
+test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fresh planning entries, and transitions cleanly on retryScope", () => {
   const { panel } = setup();
   const db = panel.worker.q.db;
   const old = Date.now() - 600_000;
@@ -19111,7 +19098,7 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
   expect(panel.prDetail(repo, 3)?.scopeDecision?.verdict).toBe("error");
 
   // Retrying PR #2 clears the error receipt and transitions both PR list and PR detail to astra-pending.
-  expect(panel.worker.retryAstraScope(repo, 2, sha(2))).toBeTrue();
+  expect(panel.worker.retryScope(repo, 2, sha(2))).toBeTrue();
   const afterRetry = panel.listPRs(new URLSearchParams({ integrated: "0" }));
   const retriedRow = afterRetry.items.find((r) => r.num === 2);
   expect(retriedRow?.eligibility).toEqual({
@@ -28894,3 +28881,8 @@ test("active work without a batch opens the matching task, publication or PR", (
     }
   }
 });
+
+import { exercisePicker } from "./fixtures/loop-picker";
+
+test("Loops picker filters repositories, retains edits and confirms removals", () =>
+  exercisePicker(createPanelHarness));

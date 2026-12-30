@@ -1,24 +1,26 @@
-import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import type { BlockResolutions } from "./review/block-resolution";
+import { assessmentField, feedbackField, feedbackKind, repairReviewer } from "./review/contract";
+import { assessmentModel } from "./review/manual";
 import type { Provider } from "./review/providers";
 import {
   canUnblock,
   discardedSource,
   fixingCI,
-  hasCodex,
+  hasFeedback,
   matchesRevision,
   openPR,
   prStateCode,
   verdictKey,
-} from "./ui/classification";
+} from "./review/ui/classification";
 import type { RecoveryEligibility } from "./worker";
 
 export { canUnblock, discardedSource, openPR, prStateCode };
 
 type ReviewAction = {
-  kind?: "codex";
+  kind?: typeof feedbackKind;
   status: string;
   error?: string | null;
   commentId?: number;
@@ -166,7 +168,7 @@ function matchesReview(
   item:
     | {
         repo?: string;
-        codexReview?: string;
+        [feedbackField]?: string;
         reviewAction?: { status?: string };
         classification?: { level?: string };
         preliminary?: { level?: string };
@@ -180,12 +182,12 @@ function matchesReview(
     ? b.selectionReviewer
     : b?.loop
       ? b.loop.reviewer
-      : b?.astra
-        ? "astra"
+      : b?.[assessmentField]
+        ? assessmentModel
         : fixingCI(b)
-          ? "opus"
-          : !b && hasCodex(item)
-            ? "codex"
+          ? repairReviewer
+          : !b && hasFeedback(item)
+            ? feedbackKind
             : b?.cli || b?.cloud
               ? item?.primary?.model
               : b?.review?.model;
@@ -364,6 +366,15 @@ function bulkSelection(params: URLSearchParams, rows: ClassifiedRow[], pageSize:
   };
 }
 
+// Review outcomes describe an attempt. A recovery or a successful integration
+// can retain the original blocker without being a failed attempt itself.
+function failedBatch(b: BaseBatchSummary) {
+  if (["hold", "observing", "retryQueued"].includes(b.state)) return true;
+  if (b.state !== "waiting" || b.waitingOnPC) return false;
+  const failed = (key: string) => ["failed", "blocked", "manual"].includes(key);
+  return failed(verdictKey(b, undefined)) || b.items.some((item) => failed(verdictKey(b, item)));
+}
+
 export function queryBatches(
   batches: BaseBatchSummary[],
   rows: ClassifiedRow[],
@@ -380,8 +391,11 @@ export function queryBatches(
   const verdict = params.get("verdict") ?? "";
   const query = (params.get("q") ?? "").trim().toLowerCase();
   const order = params.get("order") ?? "";
+  const mode = params.get("map");
+  const overview = mode === "overview";
+  const failures = mode === "failed";
   const projectMap =
-    params.get("map") === "current" || (stage === "active" && indexes?.work !== undefined);
+    mode === "current" || (stage === "active" && !failures && indexes?.projectMap !== undefined);
   const pageSize = projectMap
     ? Math.max(4, indexes?.work ? (indexes.projectMap?.length ?? 0) + indexes.work.length : 0)
     : parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
@@ -401,10 +415,15 @@ export function queryBatches(
       ? batches
       : (indexes?.latest ?? latestBatches(batches));
 
+  const live = new Set(indexes?.projectMap?.map((b) => b.id));
+  const pending = (b: BaseBatchSummary) =>
+    !live.has(b.id) && !["done", "discarded", "superseded"].includes(b.state) && !failedBatch(b);
   const matchesBatch = (b: BaseBatchSummary & { totalItems?: number }) => {
     if (repo && b.repo !== repo) return false;
     if (!b.items.some((item) => matchesReview(b, item, { model, verdict, level }))) return false;
-    if (stage === "observing" || stage === "discarded") {
+    if (stage === "pending") {
+      if (!pending(b)) return false;
+    } else if (stage === "observing" || stage === "discarded") {
       if (!b.recovery?.some((x) => x.status === stage && b.items.some((i) => i.pr === x.pr)))
         return false;
     } else if (
@@ -429,7 +448,7 @@ export function queryBatches(
       b.loop?.merge,
       b.loop?.detail,
       b.review?.model,
-      b.astra ? "astra" : "",
+      b[assessmentField] ? assessmentModel : "",
       b.pr ? "#" + b.pr : "",
       b.previous_pr ? "#" + b.previous_pr : "",
     ];
@@ -446,15 +465,26 @@ export function queryBatches(
     return terms.join(" ").toLowerCase().includes(query);
   };
 
-  const filtered = source.filter(matchesBatch);
+  const matches = source.filter(matchesBatch);
+  const failed =
+    overview || failures || mode === "results"
+      ? matches.filter((b) => !live.has(b.id) && failedBatch(b))
+      : undefined;
+  const filtered = overview
+    ? matches.filter((b) => b.state === "done")
+    : failures
+      ? (failed ?? [])
+      : matches;
   if (projectMap) filtered.splice(pageSize);
 
   if (order === "old") filtered.reverse();
 
-  const filterBatches = projectMap || Boolean(query || stage || level || model || verdict);
+  const running = overview ? (indexes?.projectMap ?? []).filter(matchesBatch) : [];
+  const filterBatches =
+    overview || failures || projectMap || Boolean(query || stage || level || model || verdict);
   const unblockTargets: ClassifiedRow[] = [];
   if (filterBatches) {
-    for (const b of filtered) {
+    for (const b of overview ? running : filtered) {
       if (b.loop) continue;
       for (const item of b.items) {
         if (!matchesBatch({ ...b, items: [item] })) continue;
@@ -468,18 +498,20 @@ export function queryBatches(
     }
   }
 
-  const work = projectMap
-    ? indexes?.work?.filter(
-        (p) =>
-          (!repo || p.repo === repo) &&
-          !level &&
-          !model &&
-          !verdict &&
-          (!stage || stage === "active") &&
-          (!query || p.repo.includes(query) || p.pr === numericQuery),
-      )
-    : undefined;
-  const total = filtered.length + (work?.length ?? 0);
+  const work =
+    projectMap || overview
+      ? indexes?.work?.filter(
+          (p) =>
+            (!repo || p.repo === repo) &&
+            !level &&
+            !model &&
+            !verdict &&
+            (!stage || stage === "active") &&
+            (!query || p.repo.includes(query) || p.pr === numericQuery),
+        )
+      : undefined;
+  // Only the result list is paginated. Keep active projects visible on every page.
+  const total = filtered.length + (projectMap ? (work?.length ?? 0) : 0);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, pages - 1);
   const start = page * pageSize;
@@ -487,6 +519,11 @@ export function queryBatches(
 
   return {
     ...(work && { work }),
+    ...(failed && { failedCount: failed.length }),
+    ...(overview && {
+      running: running.map((b) => enrichBatch(b, byPR)),
+      waitingCount: matches.filter(pending).length,
+    }),
     items,
     total,
     page,

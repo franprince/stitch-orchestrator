@@ -58,7 +58,7 @@ export class ReviewSelectors {
       "CREATE TABLE IF NOT EXISTS review_selectors(repo TEXT,mode TEXT,revision INTEGER NOT NULL,settings TEXT NOT NULL,PRIMARY KEY(repo,mode))",
     );
   }
-  astraUnavailable(repo: string) {
+  assessmentUnavailable(repo: string) {
     if (!configuredKey(repo, this.env)) return missingKey;
     if (!this.configured(repo) || !available(repo, this.env, "opus"))
       return "Revisá el modo del proyecto y la rutina de integración de Opus.";
@@ -82,7 +82,12 @@ export class ReviewSelectors {
       )
       .get(repo, mode);
     const settings: Selector = row ? JSON.parse(row.settings) : { ...defaults };
-    return { repo, mode, revision: row?.revision ?? 0, settings };
+    return {
+      repo,
+      mode,
+      revision: row?.revision ?? 0,
+      settings,
+    };
   }
   view(repo: string) {
     const current = this.read(repo);

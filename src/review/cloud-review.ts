@@ -2,13 +2,13 @@ import { randomBytes } from "node:crypto";
 import { inspectConcurrency } from "../batch-limits";
 import { createLimiter, mapWithConcurrency } from "../concurrency";
 import type { API } from "../github";
-import type { LoopBudget } from "../loop-budget";
-import { ModelHTTPError } from "../openai-responses";
 import { fullName } from "../queue";
 import { fromGitHub, oid, type Source } from "../review-patch";
 import type { Batch } from "../worker";
 import { reviewAstra } from "./astra-review";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
+import type { LoopBudget } from "./loop-budget";
+import { ModelHTTPError } from "./openai-responses";
 import { decision, type PrimaryReview, prepareReview } from "./primary-review";
 import { astraKey, independentRoutine } from "./review-selector";
 import { fireRoutine, isRejected } from "./routine";
@@ -197,7 +197,6 @@ async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefe
     }
     if (job.task) {
       const reply = await routineResult(ctx.api, b, job, job.task);
-      if (!reply) return { reply };
       return { reply };
     }
     return {};

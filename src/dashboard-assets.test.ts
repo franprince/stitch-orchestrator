@@ -946,6 +946,9 @@ test("one live row per project retains concurrent work, scoped waits and events 
   expect(row("one")).toContain("Espera a Codex");
   expect(row("one")).toContain("En pausa");
   expect(row("two")).toContain("task 5");
+  expect(String(rows.get("two")?.primary)).toContain("task 0");
+  expect(String(rows.get("two")?.more)).toContain("task 0");
+  expect(String(rows.get("two")?.more)).toContain("task 5");
   expect(row("two")).toContain("Espera del PR #33");
   expect(row("two")).toContain("Falta un cambio");
   expect(row("two")).toContain("Sin reservar proyecto");
@@ -955,6 +958,14 @@ test("one live row per project retains concurrent work, scoped waits and events 
   expect(row("new-import")).toContain("1 PR elegible");
   expect(row("paused")).toContain("En pausa");
   expect(String(get("live-log"))).toContain("Actualizar PRs");
+  response = Response.json({
+    ...snapshot,
+    running: [{ at: now, description: "Actualizar proyectos" }],
+  });
+  await poll();
+  expect(get("worker-operations").textContent).toBe("1");
+  expect(get("worker-operations").children).toHaveLength(0);
+  expect(String(get("live-log"))).toContain("Actualizar proyectos");
   const before = row("two");
   response = new Response("", { status: 503 });
   await poll();

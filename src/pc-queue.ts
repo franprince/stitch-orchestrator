@@ -1,4 +1,5 @@
 import { batchBranch } from "./pc-ci";
+import { projectProfile, releaseRunner } from "./project-profiles";
 // Read-only by default. A negative receipt can only end a live inspection.
 // Never send patches, tokens or routine details to the runner host.
 
@@ -13,7 +14,7 @@ import { pendingChecks, thermalDeclined, thermalId } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { knownRoutes, verifiedProjects } from "./project-registry";
-import { builtins, fullName, openDatabase } from "./queue";
+import { fullName, openDatabase } from "./queue";
 import { directPCProjects, projectPolicies } from "./quota";
 import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
@@ -26,7 +27,7 @@ import type { Batch } from "./worker";
 export function managedProjects(db: Database, enabled: string[]) {
   if (verifiedProjects(db)) return activeProjects(db, enabled);
   return activeProjects(db, enabled).filter(
-    (repo) => repo !== ownRepo && !Object.hasOwn(builtins, repo),
+    (repo) => repo !== ownRepo && !(projectProfile(repo).fallback === "pinned"),
   );
 }
 
@@ -125,7 +126,8 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
       .all(...eligibleRepos);
     for (const row of rows) {
       const b = JSON.parse(row.data) as Batch;
-      if (!waitingOnPC(b) || (!Object.hasOwn(builtins, b.repo) && !b.pc.custom)) continue;
+      if (!waitingOnPC(b) || (!(projectProfile(b.repo).fallback === "pinned") && !b.pc.custom))
+        continue;
       ready.push({
         repo: fullName(b.repo),
         pr: b.pr,
@@ -140,9 +142,9 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
     }
   }
   ready.reverse();
-  const repo = "asaichi-coffee";
+  const repo = releaseRunner;
   for (const project of active) {
-    const store = project === repo;
+    const store = projectProfile(project).releaseRunner;
     if (paused.has(project) || (store && !registered.includes(project))) continue;
     for (const table of ["dependency_prs", "loop_pc"]) {
       if (!hasTable(db, table)) continue;
@@ -164,7 +166,11 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
         const request = JSON.parse(pc);
         const { run, attempt, checkIds, custom, inactive, direct, thermal } = request;
         if (inactive || (direct === true && !routes.has(project))) continue;
-        if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
+        if (
+          !custom &&
+          !store &&
+          (project === ownRepo || projectProfile(project).fallback === "pinned")
+        )
           continue;
         const inspection =
           !dependency && thermal
@@ -214,7 +220,7 @@ function eligibleLatestRelease(
   db: Database,
   enabled: string[],
   publish: string[],
-  repo = "asaichi-coffee",
+  repo = releaseRunner,
 ): Release | undefined {
   if (
     GITHUB_OWNER !== DEFAULT_GITHUB_OWNER ||
@@ -227,7 +233,7 @@ function eligibleLatestRelease(
 }
 
 function releaseRequest(x: Release) {
-  const repo = "asaichi-coffee";
+  const repo = releaseRunner;
   if (
     x.repo !== repo ||
     !x.pc ||
@@ -264,7 +270,7 @@ export function disconnectRequest(
   publish: string[],
   now = Date.now(),
 ) {
-  const repo = "asaichi-coffee";
+  const repo = releaseRunner;
   const x = eligibleLatestRelease(db, enabled, publish, repo);
   if (!x) return;
   if (
@@ -329,7 +335,7 @@ export function productionRequest(
   publish: string[],
   dir = process.env.DATA_DIR ?? "./data",
 ) {
-  const repo = "asaichi-coffee";
+  const repo = releaseRunner;
   const x = eligibleLatestRelease(db, enabled, publish, repo);
   if (!x) return;
   if (
