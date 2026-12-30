@@ -1,7 +1,5 @@
 import { randomBytes } from "node:crypto";
 import { Activity } from "./activity";
-import { reviewAstra } from "./astra-review";
-import { AstraScope, type ScopeFinding, type ScopeResult } from "./astra-scope";
 import {
   approvedOriginalCI,
   astraReviewWait,
@@ -58,7 +56,6 @@ import {
   sourceCI,
 } from "./ci";
 import { retryable, retryRun, retryWait } from "./ci-retry";
-import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
 import { createLimiter, mapWithConcurrency, runOrderedWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { ConflictModels } from "./conflict-model";
@@ -68,7 +65,6 @@ import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
 import { integrationBody, noteInstruction, type Proposal } from "./integration-notes";
 import { loopBudget } from "./loop-budget";
-import { selectionReady } from "./loop-routine";
 import { singlePRWorkflow } from "./onboard";
 import {
   checkOriginal,
@@ -81,15 +77,9 @@ import {
   publishCorrection,
   repairSnapshot,
 } from "./original-pr";
-import { type PCRequest, pcTarget, pcWait, unstarted, waitingOnPC } from "./pc-ci";
+import { type PCRequest, pcTarget, pcWait, selectionProof, unstarted, waitingOnPC } from "./pc-ci";
 import { type PlanNote, PlanningNotes } from "./planning-notes";
-import {
-  type PrimaryReview,
-  prepareReview,
-  type ReviewCall,
-  reviewMode,
-  reviewPR,
-} from "./primary-review";
+import { publishSelection } from "./project-publication";
 import {
   builtins,
   collect,
@@ -103,7 +93,25 @@ import { quota, ReviewControls } from "./quota";
 import type { BatchReason } from "./reasons";
 import { type TestProof, verifyTest } from "./recovery";
 import { RepoTurns } from "./repo-turns";
-import { runCLI } from "./review-cli";
+import { reviewAstra } from "./review/astra-review";
+import { AstraScope, type ScopeFinding, type ScopeResult } from "./review/astra-scope";
+import { integrationPrefix, selectionReady } from "./review/claude";
+import {
+  advanceCloud,
+  type CloudBatch,
+  type CloudState,
+  reviewsUnchanged,
+} from "./review/cloud-review";
+import {
+  type PrimaryReview,
+  prepareReview,
+  type ReviewCall,
+  reviewMode,
+  reviewPR,
+} from "./review/primary-review";
+import type { Provider } from "./review/providers";
+import { selectionReviewer } from "./review/receipts";
+import { runCLI } from "./review/review-cli";
 import {
   backendPath,
   batchExclusion,
@@ -113,7 +121,9 @@ import {
   primaryTier,
   reviewCredentials,
   type Selector,
-} from "./review-model";
+} from "./review/review-model";
+import { astraKey, ReviewSelectors } from "./review/review-selector";
+import { fireRoutine, isRejected } from "./review/routine";
 import {
   correctedSource,
   fromGitHub,
@@ -130,8 +140,6 @@ import {
   remoteReviewTimeout,
 } from "./review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
-import { astraKey, ReviewSelectors } from "./review-selector";
-import { fireRoutine, isRejected } from "./routine";
 import { ensureWorkerSchema } from "./schema";
 export type Batch = {
   id: string;
@@ -148,6 +156,9 @@ export type Batch = {
   reviewFix?: boolean;
   scopeRepair?: { finding: ScopeFinding; publishing?: string; alternative?: boolean };
   publishingSince?: number;
+  selected?: true;
+  selectionReviewer?: Provider;
+  selectionProof?: string;
   reviewVerdict?: "ok" | "blocked" | "unknown";
   sourceFailures?: SourceFailure[];
   attempt: number;
@@ -274,7 +285,7 @@ type OpenPRs = {
   integrating: (ignore?: number) => boolean;
 };
 
-const branch = (b: Batch) => "claude/stitch-" + b.id;
+const branch = (b: Batch) => integrationPrefix + b.id;
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
 function resultCheck(
   b: Batch,
@@ -392,6 +403,7 @@ export class Worker {
   onWake?: () => void;
   onBackground?: (job: Promise<unknown>) => void;
   loopTimeoutRepair?: (batch: Batch, num: number, sha: string, base: string) => boolean;
+  loopSelected?: (repo: Repo, num: number, sha: string, base: string) => boolean;
   loopAdmission?: (repo: Repo, num: number, sha: string, base: string) => boolean;
   loopTargets?: (repo: Repo, conflictRepair?: { num: number; sha: string }) => ReviewRequest[];
 
@@ -1004,9 +1016,13 @@ export class Worker {
       for (const p of page)
         if (
           p.head.repo?.full_name === name(r) &&
-          p.head.ref.startsWith("claude/stitch-") &&
+          p.head.ref.startsWith(integrationPrefix) &&
           (p.draft !== true ||
-            this.store.tracksIntegration(r, p.head.ref.slice("claude/stitch-".length), p.number)) &&
+            this.store.tracksIntegration(
+              r,
+              p.head.ref.slice(integrationPrefix.length),
+              p.number,
+            )) &&
           !replaced.has(p.number)
         )
           integrations.push(p.number);
@@ -1225,6 +1241,13 @@ export class Worker {
           };
           return "stop";
         }
+        // Never fill a reviewed selection with an unrelated queued PR.
+        if (
+          items.length &&
+          this.loopSelected?.(r, items[0].pr, items[0].head_sha, base) !==
+            this.loopSelected?.(r, item.pr, item.head_sha, base)
+        )
+          return "continue";
         const individual = inspectionOnly(item) || largeChange(item);
         const skip = batchExclusion(items, item);
         if (skip) {
@@ -1249,7 +1272,11 @@ export class Worker {
     if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
     if (earlyReturn) return earlyReturn;
     if (!items.length) return;
-    if (items.length === 1 && !priority) {
+    if (
+      items.length === 1 &&
+      !priority &&
+      !this.loopSelected?.(r, items[0].pr, items[0].head_sha, await scopeBase())
+    ) {
       const pull = rows.find((p) => p.number === items[0].pr)!;
       const until = Date.parse(pull.created_at) + singleMinutes * 60_000;
       if (Date.now() < until) {
@@ -2551,6 +2578,33 @@ export class Worker {
       )
         this.applyLoopHistory(b.repo, selector);
     }
+    const selected = b.items.filter((i) =>
+      this.loopSelected?.(b.repo, i.pr, i.head_sha, b.base_sha),
+    );
+    if (
+      selected.length &&
+      !b.manual &&
+      !previous_pr &&
+      !b.recoveredFrom &&
+      !b.isolatedFrom &&
+      astraBatch === undefined
+    ) {
+      if (
+        selected.length !== b.items.length ||
+        b.sourceFailures?.length ||
+        selected.some((i) => i.queuedReview)
+      )
+        return;
+      b.selected = true;
+      b.selectionReviewer = selectionReviewer(this.q.db, b.repo, b.base_sha, b.items);
+      this.q.db
+        .transaction(() => {
+          if (!this.hasSlot(b.repo)) throw Error("Review already claimed");
+          this.save(b, "awaiting");
+        })
+        .immediate();
+      return this.publishSelected(b);
+    }
     b.review = integrationReview(b, selector);
     const fix = b.sourceFailures?.length || previous_pr;
     // A CI reconstruction reuses the original claims. Only a new review
@@ -2970,6 +3024,7 @@ export class Worker {
       if (parentStale) return "stale";
     }
     const queued =
+      b.selected ||
       b.timeoutRetry ||
       b.manual ||
       b.scopeRepair ||
@@ -3223,12 +3278,52 @@ export class Worker {
     return this.save(b, "hold", moved ? baseChangedDuringCI : message, moved ? undefined : reason);
   }
 
+  private async publishSelected(b: Batch) {
+    const snapshot = this.store.snapshot(b.id);
+    const current = () =>
+      this.store.snapshot(b.id) === snapshot &&
+      !this.controls.stopped(b.repo) &&
+      !this.controls.read().paused &&
+      b.items.every((i) => this.loopSelected?.(b.repo, i.pr, i.head_sha, b.base_sha));
+    // An uncertain write must be reconciled manually. Never retry it through
+    // an unrelated reviewer after a restart or an interrupted POST.
+    if (!current()) return this.save(b, "hold", "Revalidar la selección del proyecto.");
+    if (b.items.some((i) => inspectionOnly(i) || i.paths.some(backendPath)))
+      return this.save(b, "hold", "Se requiere inspección del backend.", {
+        code: "backend_inspection_required",
+      });
+    const api = this.client(b.repo);
+    const inputs = await this.inputs(b, api);
+    if (inputs === "stale" || inputs === "waiting" || inputs.failures.length)
+      return this.save(b, "hold", "Falta verificar los PRs del lote.");
+    const published = await publishSelection(api, b, branch(b), current);
+    if (this.store.snapshot(b.id) !== snapshot) return;
+    if (!published || !current())
+      return this.save(b, "hold", "No se pudo confirmar la publicación del lote.");
+    Object.assign(b, published);
+    b.selectionProof = selectionProof(b);
+    b.reviewVerdict = "ok";
+    this.save(b, "checking");
+  }
+
   async step(b: Batch, allowRetry = true, participants = [b.repo]) {
     if (this.controls.stopped(b.repo)) return;
     const api = this.client(b.repo);
+    if (
+      b.selected &&
+      b.state !== "awaiting" &&
+      (!b.selectionProof || selectionProof(b) !== b.selectionProof)
+    )
+      return this.save(b, "hold", "Cambió la selección aprobada.");
     // A repair session has no path to integration, CI dispatch, or merge.
     if (b.scopeRepair) return this.stepScopeRepair(b, api, b.scopeRepair);
     if (b.state === "awaiting") {
+      if (b.selected)
+        return this.save(
+          b,
+          "hold",
+          "Publicación interrumpida. Verificá el lote antes de reintentar.",
+        );
       if (
         b.routineWait &&
         b.routineWait.until > Date.now() &&
@@ -3649,6 +3744,8 @@ export class Worker {
       }
     }
     if (verdict === "failed") {
+      if (b.selected)
+        return this.save(b, "hold", "Falló el CI del lote. Se requiere una corrección.");
       if (b.attempt >= 2)
         return this.save(
           b,

@@ -10,7 +10,7 @@ import { dashboardPage, errorPage, loginPage } from "./src/page";
 import { pcWait } from "./src/pc-ci";
 import { fullName, Queue, type Repo, targets } from "./src/queue";
 import { Releases } from "./src/releases";
-import { classifyReview } from "./src/review-model";
+import { classifyReview } from "./src/review/review-model";
 import { blockedReview, classifyPR } from "./src/review-report";
 import { assetPolicy } from "./src/ui/frame";
 import { type Batch, Worker } from "./src/worker";

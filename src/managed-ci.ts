@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { matchesRunPR, prRunsPath } from "./ci-config";
 import type { Dependency } from "./dependency-review";
 import { type API, GitHubError } from "./github";
-import { type LoopCheck, requestChecks } from "./loop-checks";
+import { type LoopCheck, requestChecks, thermalDeclined, thermalId } from "./loop-checks";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { fullName } from "./queue";
 
@@ -31,7 +31,7 @@ async function trustedBlob(api: API, base: string) {
 
 // Discover eligibility from the live target. A PR still has to prove its own
 // workflow, sources and checks on the exact commits before integration.
-export async function managedProject(api: API, repo: string, inspectWorkflow: boolean) {
+export async function managedProject(api: API, repo: string) {
   const info = await api("");
   if (
     info?.full_name !== fullName(repo) ||
@@ -41,7 +41,7 @@ export async function managedProject(api: API, repo: string, inspectWorkflow: bo
     info.archived !== false
   )
     throw Error("Unverified repository");
-  if (!inspectWorkflow || !info.private) return;
+  if (!info.private) return;
   const catalog = await api("actions/workflows?per_page=100");
   if (!Array.isArray(catalog?.workflows) || catalog.total_count !== catalog.workflows.length)
     throw Error("Incomplete workflow catalog");
@@ -144,6 +144,8 @@ export function loopFallback(
         ]);
     },
     confirm: (check: LoopCheck) => requestChecks(db, { repo, pr, branch, head, base }, check),
+    declined: (pc: PCRequest) =>
+      thermalDeclined(db, thermalId({ repo, pr, branch, head, base }, pc)),
     previous: row ? (JSON.parse(row.pc) as PCRequest) : undefined,
     save: (pc?: PCRequest) => {
       // Release the runner immediately but retain the original job set for

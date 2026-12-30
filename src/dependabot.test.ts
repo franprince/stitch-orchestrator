@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { checks, inferredCI, workflows } from "./ci-config";
-import { completeCodex } from "./codex-queue";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
 import { diagnosis } from "./dependency-diagnosis";
@@ -10,11 +9,12 @@ import { candidate, claimDependency, current, inspect, projects } from "./depend
 import type { API } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
-import { LoopEffects } from "./loop-effects";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
-import { managedProjects, requests } from "./pc-queue";
+import { declineThermal, managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
 import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
+import { completeCodex } from "./review/codex-queue";
+import { LoopEffects } from "./review/receipts";
 import { Worker } from "./worker";
 
 const base = "a".repeat(40),
@@ -2623,9 +2623,9 @@ test("inspect() discards PRs with an invalid earlier Compose file even when a la
 });
 
 test("Loop PC failures can request a thermal inspection once and require a confirmed second attempt", async () => {
-  const repo = "bookmark-save",
-    branch = "stitch/integration-test";
-  for (const result of ["success", "repeat", "expired"]) {
+  const branch = "stitch/integration-test";
+  for (const result of ["success", "repeat", "expired", "declined"]) {
+    const repo = result === "declined" ? "garden" : "bookmark-save";
     const f = await imported(repo);
     f.run.head_branch = branch;
     const gate = () =>
@@ -2651,9 +2651,32 @@ test("Loop PC failures can request a thermal inspection once and require a confi
     expect(await gate()).toBe("blocked");
     const thermal = { run: 43, job: 65, until: ended + 600000 };
     expect(requests(f.db, [])[0]).toMatchObject({ loop: true, run: 42, thermal });
+    const inspection = () => {
+      const [item] = requests(f.db, []);
+      if (!("thermalId" in item) || !item.thermalId) throw Error("Missing inspection");
+      return item.thermalId;
+    };
+    const id = inspection();
     f.db.run("INSERT INTO pauses VALUES(?,1,NULL)", [repo]);
     expect(requests(f.db, [])).toEqual([]);
+    expect(declineThermal(f.db, [], id)).toBeFalse();
     f.db.run("UPDATE pauses SET ended=2");
+    if (result === "declined") {
+      f.db.run("UPDATE loop_pc SET base=?", [other]);
+      expect(declineThermal(f.db, [], id)).toBeFalse();
+      f.db.run("UPDATE loop_pc SET base=?,updated=0", [base]);
+      expect(declineThermal(f.db, [], id)).toBeFalse();
+      expect(await gate()).toBe("blocked");
+      expect(declineThermal(f.db, [], id)).toBeTrue();
+      expect(declineThermal(f.db, [], id)).toBeFalse();
+      expect(await gate()).toBe("failed");
+      expect(await gate()).toBe("failed");
+      expect(requests(f.db, [])).toEqual([]);
+      job.id++;
+      expect(await gate()).toBe("blocked");
+      expect(inspection()).not.toBe(id);
+      continue;
+    }
     if (result === "expired") {
       Object.assign(job, { completed_at: new Date(ended - 600000).toISOString() });
       expect(await gate()).toBe("failed");

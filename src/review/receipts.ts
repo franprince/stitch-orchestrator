@@ -1,13 +1,15 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { isGitHubRefusal } from "./github";
-import { Refused } from "./loop-api";
-import { loopBudget } from "./loop-budget";
-import { ModelHTTPError } from "./openai-responses";
-import { type LoopRole, projectPolicies } from "./quota";
+import { isGitHubRefusal } from "../github";
+import { Refused } from "../loop-api";
+import { loopBudget } from "../loop-budget";
+import { ModelHTTPError } from "../openai-responses";
+import { type LoopRole, projectPolicies } from "../quota";
+import { hasTable } from "../schema";
+import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "../stitch";
+import { usesReviewRoutine } from "./claude";
+import { providerFor, receiptProvider } from "./providers";
 import { isRejected, routineLimited } from "./routine";
-import { hasTable } from "./schema";
-import { DEFAULT_STITCH_BACKOFF_MS, recordStitchBackoff } from "./stitch";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
@@ -78,8 +80,11 @@ export function loopRole(kind: string): LoopRole | undefined {
 }
 
 export class LoopEffects {
-  prefersCodex(repo: string, role: LoopRole) {
-    return projectPolicies(this.db)[repo]?.[role] === "codex";
+  provider(repo: string, role: LoopRole) {
+    return providerFor(projectPolicies(this.db)[repo], role);
+  }
+  usesSession(repo: string, role: LoopRole, env: Record<string, string | undefined>) {
+    return !!projectPolicies(this.db)[repo]?.[role] || usesReviewRoutine(repo, env);
   }
   readonly budget;
   constructor(private db: Database) {
@@ -119,7 +124,7 @@ export class LoopEffects {
     return this.db
       .transaction(() => {
         const current = read();
-        if (!this.prefersCodex(repo, "reviewer")) return current;
+        if (!this.provider(repo, "reviewer").local) return current;
         const now = Date.now();
         const id = fingerprint(repo, kind, subject, transfer);
         if (current) {
@@ -330,7 +335,7 @@ export class LoopEffects {
           !prior.result ||
           kind !== "routine-review" ||
           JSON.parse(prior.result)?.provider !== "codex" ||
-          !this.prefersCodex(repo, "reviewer")
+          !this.provider(repo, "reviewer").local
         )
           return prior;
       }
@@ -359,10 +364,10 @@ export class LoopEffects {
             const role = loopRole(kind);
             if (
               (routine.pcOnly || (prior && now < nextRetryAt(prior))) &&
-              (!role || policy?.[role] !== "codex" || kind !== "routine-review")
+              (!role || !providerFor(policy, role).local || kind !== "routine-review")
             )
               return { limited: false, note: "Esperando el turno del proyecto." };
-            if (role && policy?.[role] === "codex") {
+            if (role && providerFor(policy, role).local) {
               if (!routine.codexOffer)
                 return {
                   limited: false,
@@ -380,6 +385,9 @@ export class LoopEffects {
             }
             // Tasks without a PR normally use the direct API, outside routine quotas.
             if (kind === "review") return claim();
+            // The preference may have changed since the offer was built.
+            if (!routine.trigger)
+              return { limited: false, note: "Configuración de revisión incompleta." };
             const wait = this.routineDelay(
               repo,
               subject,
@@ -467,4 +475,34 @@ export class LoopEffects {
     }
     return read.get(id)!;
   }
+}
+
+// Historical labels come from the submitted reviews, even after a settings
+// change. A mixed selection cannot be attributed to a single provider.
+export function selectionReviewer(
+  db: Database,
+  repo: string,
+  base: string,
+  items: { pr: number; head_sha: string }[],
+) {
+  if (!hasTable(db, "loop_effects")) return;
+  const query = db.query<{ result: string }, [string, string]>(
+    "SELECT result FROM loop_effects WHERE repo=? AND kind='routine-review' AND subject=? AND state='sent' AND json_valid(result) ORDER BY created DESC,rowid DESC LIMIT 1",
+  );
+  const reviewers = new Set(
+    items.map(({ pr, head_sha }) => {
+      const row = query.get(repo, repo + "/" + pr);
+      if (!row) return undefined;
+      const data = JSON.parse(row.result);
+      if (
+        data?.pr === pr &&
+        data.sha === head_sha &&
+        data.base === base &&
+        data.vote?.verdict === "approve"
+      )
+        return receiptProvider(data.provider);
+      return undefined;
+    }),
+  );
+  if (reviewers.size === 1) return [...reviewers][0];
 }

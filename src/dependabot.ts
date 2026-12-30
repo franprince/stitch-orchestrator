@@ -17,11 +17,11 @@ import {
 } from "./dependency-review";
 import { type API, dependencyAPI, GitHubError } from "./github";
 import { ownRepo } from "./loop-api";
-import { fingerprint, LoopEffects } from "./loop-effects";
 import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
 import { DEPENDABOT_REASON_CODES, type DependabotReasonCode } from "./reasons";
 import { RepoTurns } from "./repo-turns";
+import { fingerprint, LoopEffects } from "./review/receipts";
 import { oid } from "./review-patch";
 
 type Status =

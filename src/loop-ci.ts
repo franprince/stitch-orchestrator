@@ -100,8 +100,11 @@ export async function loopCI(
       last?.id === gate.thermal.run &&
       last.run_attempt === 1
     ) {
-      fallback.save({ ...fallback.previous, thermal: gate.thermal });
-      return "blocked";
+      const inspection = { ...fallback.previous, thermal: gate.thermal };
+      if (!fallback.declined(inspection)) {
+        fallback.save(inspection);
+        return "blocked";
+      }
     }
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
     if (

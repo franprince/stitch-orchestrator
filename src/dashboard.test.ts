@@ -6,6 +6,7 @@ import ts from "typescript";
 import { Dashboard } from "./dashboard";
 import { batchDetailData, type ClassifiedRow, queryBatches, queryPRs } from "./dashboard-query";
 import { sampleSnapshot } from "./fixtures/dashboard-snapshot";
+import { registeredProject } from "./fixtures/project";
 import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
@@ -4049,7 +4050,9 @@ test("project counts span pages and project shortcuts discard the map search", a
   get("search").value = "missing";
   await h.api.displayList();
   expect(get("count").textContent).toBe("0 resultados");
-  const buttons = collectNodes(get("project-board"), (n) => n.dataset?.status === "blocked");
+  const buttons = ["pr-overview", "project-board"].flatMap((id) =>
+    collectNodes(get(id), (n) => n.dataset?.status === "blocked"),
+  );
   expect(buttons.map((b) => b.getAttribute("aria-label"))).toEqual([
     "Bloqueados · 14",
     repo + " · Bloqueados · 12",
@@ -4123,7 +4126,7 @@ test("a parallel review uses its own dashboard turn without counting another pro
     quota: { ...sample.quota, activeRepos: [repo], usedTurns: 2 },
     turns: [{ repo, status: "active", eligible: 1, reason: "Codex revisa #8" }],
   });
-  expect(collectText(h.elements.get("global-limits"))).toContain("Turnos2/2");
+  expect(collectText(h.elements.get("global-limits"))).toContain("Turnos de proyecto2/2");
   expect(h.elements.get("turn-free").textContent).toContain("Sin turnos libres");
 });
 
@@ -4157,7 +4160,7 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   expect(text).toContain("Próxima · ");
   expect(text).toContain("Sin actualizar");
   expect(text).not.toContain("Desplegado");
-  expect(collectText(get("global-limits"))).toContain("Turnos0/2");
+  expect(collectText(get("global-limits"))).toContain("Turnos de proyecto0/2");
   get("jump-map").click();
   expect(h.document.activeElement).toBe(get("heading"));
   collectNodes(board, (n) => n.className === "board-loops")[0].click();
@@ -13127,10 +13130,12 @@ test("Actuales opens on the current project map and keeps history, search and re
   expect(get("map-current").getAttribute("aria-pressed")).toBe("true");
   expect(get("list-paging").hidden).toBeTrue();
   expect(get("list-sort").hidden).toBeTrue();
-  h.document.getElementById("live-work").getBoundingClientRect = () => ({ height: 230 });
-  h.document.getElementById("workspace").style = {};
+  expect(get("workspace").hidden).toBeTrue();
+  expect(get("jump-map").getAttribute("aria-expanded")).toBe("false");
   get("jump-map").click();
-  expect(get("workspace").style.scrollMarginTop).toBe("calc(var(--gap) + 230px)");
+  expect(get("workspace").hidden).toBeFalse();
+  expect(get("jump-map").getAttribute("aria-expanded")).toBe("true");
+  expect(h.document.activeElement).toBe(get("heading"));
   expect(list()).toContain("#41");
   expect(list()).not.toContain("#107");
   get("groups").click();
@@ -13140,6 +13145,7 @@ test("Actuales opens on the current project map and keeps history, search and re
   expect(h.location.search).toBe("?map=all");
   const restored = createPanelHarness(snapshot(), { search: h.location.search, fetchImpl });
   expect(restored.elements.get("groups").getAttribute("aria-pressed")).toBe("true");
+  expect(restored.elements.get("workspace").hidden).toBeFalse();
   get("map-current").click();
   expect(h.location.search).toBe("");
   get("search").value = "#100";
@@ -13396,7 +13402,7 @@ test("dashboardPage renders #batch-capacity closed by default and places #unbloc
   expect(html).toContain('<details id="batch-capacity" hidden>');
   expect(html).not.toContain('<details id="batch-capacity" open');
   const toolbarStart = html.indexOf('<div class="toolbar flex">');
-  const processingStart = html.indexOf('<section id="processing"');
+  const processingStart = html.indexOf('<details id="processing"');
   const unblockPos = html.indexOf('id="unblock"');
   expect(toolbarStart).toBeGreaterThan(-1);
   expect(processingStart).toBeGreaterThan(toolbarStart);
@@ -13404,7 +13410,7 @@ test("dashboardPage renders #batch-capacity closed by default and places #unbloc
   expect(unblockPos).toBeLessThan(processingStart);
 });
 
-test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin lote / #prs show in-place #processing pills", async () => {
+test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin lote / #prs use the processing menu", async () => {
   const now = Date.now();
   const base = sampleSnapshot();
   const repo = base._allRows[0].repo;
@@ -13460,7 +13466,10 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   const loosePills = h.elements.get("processing-options").children;
   const eligiblePill = loosePills.find((b: any) => b.dataset.status === "eligible");
   expect(eligiblePill.getAttribute("aria-pressed")).toBe("false");
+  h.elements.get("processing").open = true;
   eligiblePill.onclick();
+  expect(h.elements.get("processing").open).toBeFalse();
+  expect(h.document.activeElement).toBe(h.elements.get("processing-trigger"));
   await new Promise((r) => setTimeout(r, 0));
   expect(h.location.hash).toBe("#resumen");
   expect(eligiblePill.getAttribute("aria-pressed")).toBe("true");
@@ -13478,6 +13487,7 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   await new Promise((r) => setTimeout(r, 0));
   expect(h.location.hash).toBe("#prs");
   expect(blockedPill.getAttribute("aria-pressed")).toBe("true");
+  expect(h.elements.get("processing-title").textContent).toBe("Bloqueados");
 });
 
 test("Sin lote shows En curso pill when active loose PRs exist or active filter is selected", async () => {
@@ -13566,6 +13576,7 @@ test("Sin lote shows En curso pill when active loose PRs exist or active filter 
   await new Promise((r) => setTimeout(r, 0));
   const deepLinkPills = hDeepLink.elements.get("processing-options").children;
   const deepLinkActivePill = pillByStatus(deepLinkPills, "active");
+  expect(hDeepLink.elements.get("workspace").hidden).toBeFalse();
   expect(deepLinkActivePill.hidden).toBeFalse();
   expect(deepLinkActivePill.lastElementChild.textContent).toBe(0);
   expect(deepLinkActivePill.getAttribute("aria-pressed")).toBe("true");
@@ -20095,7 +20106,7 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
 
   const loop = { kind: "individual", merge: publishedSha, detail: "Loop integró el PR." };
   const batch = { ...standardBatch, loop, state: "done", pr: baseItem.pr };
-  expect(textOf(api.batchRow(batch))).toContain("· Loop");
+  expect(textOf(api.batchRow(batch))).not.toContain("· Loop");
   api.renderBatchDetail({ batch });
   expect(textOf(elements.get("detail-content")!)).toContain("Commit en develop · a4c91e2");
 
@@ -23183,6 +23194,8 @@ test("Resumen hides #publication and #batch-capacity while rendering slim schedu
   for (const hash of ["", "#resumen"]) {
     const h = createPanelHarness(snapshot, { hash, manualTimers: true });
     expect(h.elements.get("overview").hidden).toBeFalse();
+    expect(h.elements.get("workspace").hidden).toBeTrue();
+    h.elements.get("jump-map").click();
     expect(h.elements.get("workspace").hidden).toBeFalse();
     expect(h.elements.get("publication").hidden).toBeTrue();
     expect(h.elements.get("batch-capacity").hidden).toBeTrue();
@@ -24678,17 +24691,28 @@ test("project settings validate scope and revision, preserve global settings and
   ).toBe("invalid");
 });
 
-test("Always PC is selectable on compatible projects", () => {
-  const bookmark = "bookmark-save";
-  const { panel } = setupWithLoops([bookmark]);
-  const params = { action: "project", repo: bookmark, revision: "0", ci: "pc" };
+test("PC needs a verified route", () => {
+  const id = "fern";
+  const { panel } = setupWithLoops([id]);
+  const db = panel.worker.q.db;
+  registeredProject(db, id);
+  panel.loopApps = registeredProject(db, repo, "other", false);
+  const params = {
+    action: "project",
+    repo: id,
+    revision: "0",
+    ci: "pc",
+    batchLimit: "",
+    reviewer: "codex",
+    claudeLimit: "",
+  };
   expect(panel.changeWorker(new URLSearchParams(params))).toBe("project");
   const { quota, projectSettings } = panel.snapshot("test");
   const h = createPanelHarness(sampleSnapshot({ quota, projectSettings }));
   h.elements.get("loop-settings").click();
-  const field = (name: string) =>
-    collectNodes(h.elements.get("detail-content"), (n) => n.name === name)[0];
-  field("repo").value = bookmark;
+  const field = (k: string) =>
+    collectNodes(h.elements.get("detail-content"), (n) => n.name === k)[0];
+  field("repo").value = id;
   field("repo").onchange();
   expect(field("ci").value).toBe("pc");
   expect(collectText(field("ci"))).toContain("Siempre PC");
@@ -24801,7 +24825,7 @@ test("all Loop reviewers change together, preserving policy and rejecting stale 
   )[0];
   expect(collectNodes(form, (n) => n.name === "repo")[0].value).toBe("*");
   expect(collectNodes(form, (n) => n.name === "targets")[0].value).toBe("bookmark-save," + repo);
-  expect(collectText(form)).toContain("Sin rutina · se omite");
+  expect(collectText(form)).toContain("Sin verificar · se omite");
   expect(collectNodes(form, (n) => n.name === "ci")).toHaveLength(0);
   const shortcut = (label: string) =>
     collectNodes(form, (n) => n.tagName === "BUTTON" && collectText(n) === label)[0].click();
@@ -28796,4 +28820,73 @@ test("README list query rollback documents the actual panel list routes (/dashbo
 
   expect(requestedRoutes).toEqual(["GET /dashboard/batches", "GET /dashboard/prs"]);
   expect(documentedRoutes).toEqual(requestedRoutes);
+});
+
+test("the project overview keeps disclosures across refresh and scopes totals to one project", async () => {
+  const initial = sampleSnapshot();
+  const h = createPanelHarness(initial);
+  const get = (id: string) => h.elements.get(id);
+  const rows = () => get("project-board").children;
+  expect(rows().length).toBe(initial.prRepos.length);
+  expect(rows()[0].tagName).toBe("DETAILS");
+  expect(rows()[0].open).toBeFalse();
+  rows()[0].open = true;
+  await h.api.refresh();
+  expect(rows()[0].open).toBeTrue();
+  get("repo").value = initial.prRepos[0];
+  h.api.display();
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].open).toBeTrue();
+  expect(collectNodes(get("project-board"), (el) => el.dataset?.status)).toHaveLength(0);
+  const counts = collectNodes(get("pr-overview"), (el) => !!el.dataset?.status);
+  expect(counts).toHaveLength(4);
+  for (const item of counts)
+    expect(item.getAttribute("aria-label")).toStartWith(initial.prRepos[0] + " · ");
+  expect(get("new").hidden).toBeTrue();
+  h.location.hash = "#releases";
+  await h.window.onhashchange();
+  expect(get("new").hidden).toBeFalse();
+  expect(get("live-compact").hidden).toBeFalse();
+  expect(get("overview").hidden).toBeTrue();
+});
+
+test("active work without a batch opens the matching task, publication or PR", () => {
+  for (const [stage, pr, view] of [
+    ["Tarea de Stitch", undefined, "loops"],
+    ["Publicación", undefined, "releases"],
+    ["Revisión de Codex", 101, ""],
+  ] as const) {
+    const initial = sampleSnapshot();
+    const h = createPanelHarness(
+      {
+        ...initial,
+        projectMap: { work: [{ repo, stage, pr }], items: [], total: 1 },
+        turns: [{ repo, status: "active", reason: stage, eligible: 0 }],
+      },
+      {
+        fetchImpl: async (url) => {
+          const u = new URL(url, origin);
+          if (u.pathname !== "/dashboard/pr") return Response.json(initial);
+          const row = initial._allRows.find(
+            (r: { repo: string; num: number }) =>
+              r.num === Number(u.searchParams.get("num")) && r.repo === u.searchParams.get("repo"),
+          );
+          return Response.json({ pr: row });
+        },
+      },
+    );
+    const work = collectNodes(
+      h.elements.get("project-board"),
+      (n) => n.className === "board-work",
+    )[0];
+    expect(collectText(work)).toContain(stage);
+    work.click();
+    if (pr) {
+      expect(h.elements.get("detail").open).toBeTrue();
+      expect(collectText(h.elements.get("detail-content"))).toContain("#101");
+    } else {
+      expect(h.elements.get("repo").value).toBe(repo);
+      expect(h.location.hash.replace(/^#/, "")).toBe(view);
+    }
+  }
 });
