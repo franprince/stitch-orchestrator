@@ -13,7 +13,7 @@ import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
-import { projectUsage } from "./project-planner";
+import { occupiedSlots, projectUsage } from "./project-planner";
 import { integration, registrations, verifiedProjects } from "./project-registry";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
@@ -415,18 +415,20 @@ if (cmd === "refresh-release") {
           await worker.activity.run("Procesar lotes de integración", () => worker.tick(batches));
           if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
           const budget = worker.budget(batches);
+          let usedTurns = budget.activeRepos.length;
           if (panel.loopApps) {
             const usage = projectUsage(worker.q.db);
+            usedTurns = occupiedSlots(usage) - usage.reserved.length;
             budget.activeRepos = usage.active.map((p) => p.repo);
             console.log("Planner projects", JSON.stringify(usage));
           }
           delay = worker.delayMs(batches, releasePending, budget);
           worker.activity.record(
             "Ciclo terminado · " +
-              budget.activeRepos.length +
+              usedTurns +
               "/" +
               budget.parallelBatches +
-              " lotes activos · Próximo ciclo previsto en " +
+              " turnos en uso · Próximo ciclo previsto en " +
               (mainTask.isWakeRequested() ? 0 : delay / 1000) +
               " s",
           );

@@ -154,7 +154,7 @@ function waitSummaryText(turns) {
     const { parallelBatches = 0, activeRepos = [] } = data.quota;
     const reserved = data.quota.reservedRepos?.length ?? 0;
     if (reserved) parts.push(reserved + plural(reserved, " turno reservado", " turnos reservados"));
-    const free = parallelBatches - activeRepos.length - reserved;
+    const free = parallelBatches - (data.quota.usedTurns ?? activeRepos.length) - reserved;
     parts.push(
       free < 0
         ? "Se espera que terminen los lotes en curso"
@@ -181,18 +181,18 @@ function renderWaitSummary(groups) {
 // Capacity belongs to the whole worker, independent of map filters and pagination.
 function renderTurns() {
   const { parallelBatches = 0, activeRepos = [] } = data.quota ?? {};
-  const used = activeRepos.length;
+  const used = data.quota?.usedTurns ?? activeRepos.length;
   const free = parallelBatches - used - (data.quota?.reservedRepos?.length ?? 0);
   const pc = data.turns.filter((turn) => turn.status === "pc").length;
   $("turn-meter").replaceChildren(
     ...Array.from({ length: parallelBatches }, (_, i) => span(i < used ? "occupied" : "")),
   );
-  $("turn-count").textContent = "Global · " + used + "/" + parallelBatches + " lotes activos";
+  $("turn-count").textContent = "Global · " + used + "/" + parallelBatches + " turnos en uso";
   $("turn-free").textContent =
     (free < 0
       ? "Se espera que terminen los lotes en curso"
       : (free ? free + plural(free, " turno libre", " turnos libres") : "Sin turnos libres") +
-        " · 1 por proyecto") + (pc ? " · " + pc + " en CI de respaldo" : "");
+        " · 1 integración por proyecto") + (pc ? " · " + pc + " en CI de respaldo" : "");
   $("turn-explanation").textContent = turnExplanation(data.turns);
   $("turns").replaceChildren(...data.turns.map(projectTurn));
 }
@@ -205,10 +205,10 @@ function processingOptions(source, groups, visible) {
   const pc = data.turns?.filter((turn) => turn.status === "pc").length;
   $("processing-capacity").textContent =
     "Global · " +
-    activeRepos.length +
+    (data.quota?.usedTurns ?? activeRepos.length) +
     "/" +
     parallelBatches +
-    " lotes activos · 1 por proyecto" +
+    " turnos en uso · 1 integración por proyecto" +
     (pc ? " · " + pc + " en CI de respaldo" : "");
   const counts = new Map();
   let total = 0;

@@ -72,7 +72,9 @@
         return Math.floor(seconds / 3600) + " h " + Math.floor((seconds % 3600) / 60) + " min";
       return seconds < 60 ? seconds + " s" : Math.floor(seconds / 60) + " min";
     };
-    const used = usage?.active.length ?? batches.filter((b) => !b.paused).length;
+    const used =
+      usage?.active.reduce((n, p) => n + (p.reviewPR ? 2 : 1), 0) ??
+      batches.filter((b) => !b.paused).length;
     const state = {
       active: "Último ciclo hace " + age(worker.updated),
       stale: "Sin ciclo reciente",
@@ -238,7 +240,10 @@
       const work = usage?.active.find((p) => p.repo === repo);
       if (work && !batch) {
         label = "Activo";
-        reason = work.stage + (work.pr ? " · #" + work.pr : "");
+        reason =
+          work.stage +
+          (work.pr ? " · #" + work.pr : "") +
+          (work.reviewPR ? " · Codex revisa #" + work.reviewPR : "");
       } else if (batch) {
         label = batch.paused ? "En pausa" : "Activo";
         reason = numbers(batch) + " · " + status(batch);

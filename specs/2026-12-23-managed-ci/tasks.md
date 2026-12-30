@@ -80,6 +80,12 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 - [x] Reproduce a lost collection window and an unrelated repair taking a ready turn. Check recovery across a restart, changed inputs, stale waits, eligible individual checks and compatible alternatives.
 
+## Independent PR review and evidence renewal
+
+- [x] Verify queue availability and exclusion with actual task and review claims.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 - [x] Verify read-only `STITCH_PC_BILLING` polling (`auto` only, ETag, 404/expiry clearing, rate-limit respect), `loop_pc` `firstSeen` wait tracking, `bookmark_groups` / `reviewUntil` status descriptions, live in-dialog timer refresh, and zero changes to `tools/pc-ci/`.

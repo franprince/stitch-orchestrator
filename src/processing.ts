@@ -34,6 +34,8 @@ type Pull = Row & {
   canMerge: boolean;
   pendingReview?:
     | "codex-queued"
+    | "codex-expired"
+    | "codex-result"
     | "codex-running"
     | "codex-unknown"
     | "api"
@@ -51,7 +53,7 @@ type Pull = Row & {
 type Context = {
   history: Batch[];
   batchRepos: string[];
-  quota: ReturnType<Worker["budget"]>;
+  quota: ReturnType<Worker["budget"]> & { usedTurns?: number; reservedRepos?: string[] };
   credit?: { remaining: number; nextAt: number | null };
   stopped: string[];
   publishing: string[];
@@ -199,6 +201,8 @@ export function processingFor({
   policies,
   hasNewerBatch,
 }: Context) {
+  const occupied =
+    (quota.usedTurns ?? quota.activeRepos.length) + (quota.reservedRepos?.length ?? 0);
   const byId = new Map(history.map((b) => [b.id, b]));
   const byRepo = Map.groupBy(history, (batch) => batch.repo);
   const projects = new Map(
@@ -266,6 +270,14 @@ export function processingFor({
         reason: "Stitch está trabajando en la tarea del PR. Se verificará el próximo commit.",
       };
     if (pending === "codex-queued") return waitingForLoop("En cola para Codex en la PC.");
+    if (pending === "codex-result")
+      return waitingForLoop(
+        "Revisión recibida. Loop verificará la tarea y la versión actual de develop antes de continuar.",
+      );
+    if (pending === "codex-expired")
+      return waitingForLoop(
+        "La PC no tomó la revisión en 5 minutos. Loop volverá a verificar el PR antes de ofrecerlo a Codex.",
+      );
     if (pending === "codex-running")
       return {
         status: "active",
@@ -278,8 +290,8 @@ export function processingFor({
     if (pending === "routine")
       return waitingForLoop(
         policies?.[repo]?.reviewer === "codex"
-          ? "En cola de revisión con Codex en la PC."
-          : "En cola de revisión con la rutina de Claude.",
+          ? "Pendiente de verificación antes de enviarlo a Codex en la PC."
+          : "Pendiente de verificación antes de enviarlo a la rutina de Claude.",
       );
   }
   function processing(row: Pull): Processing | undefined {
@@ -461,7 +473,7 @@ export function processingFor({
         until: note.until,
         reason: note.reason + " las " + localTime.format(note.until) + " ART.",
       };
-    if (quota.activeRepos.length >= quota.parallelBatches) return eligible(full);
+    if (occupied >= quota.parallelBatches) return eligible(full);
     if (queued) {
       if (row.loopReassess)
         return eligible("Segunda opinión automática con Astra e integración con Opus.");
@@ -553,8 +565,7 @@ export function processingFor({
           status: "waiting",
           reason: `#${loop[0].num} · ${loop[0].processing!.reason}`,
         };
-      if (quota.activeRepos.length >= quota.parallelBatches)
-        return { ...base, status: "full", reason: full };
+      if (occupied >= quota.parallelBatches) return { ...base, status: "full", reason: full };
       const timed = candidates.find((r) => r.processing?.until);
       if (timed)
         return {
