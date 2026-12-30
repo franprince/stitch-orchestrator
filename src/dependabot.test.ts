@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
@@ -11,7 +14,7 @@ import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { declineThermal, managedProjects, requests } from "./pc-queue";
-import { fullName, Queue } from "./queue";
+import { fullName, openDatabase, Queue } from "./queue";
 import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
 import { LoopEffects } from "./review/receipts";
 import { completeCodex } from "./review/workstation";
@@ -2763,6 +2766,190 @@ test("Dependencies.save rolls back dependency_prs when writing or deleting depen
       updated: 2000,
       reason: "review_blocked",
     });
+  }
+});
+
+test("dependencyStatus reads status and reason consistently across concurrent worker updates", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-dependabot-snapshot-"));
+  const dbPath = join(dir, "queue.sqlite");
+  const writer = new Queue(dbPath);
+  new Dependencies(writer.db, [store]);
+  const reader = openDatabase(dbPath, { readonly: true });
+
+  const runWithConcurrentWrite = (commitUpdate: () => void) => {
+    const originalQuery = reader.query.bind(reader);
+    let committed = false;
+    reader.query = ((sql: string) => {
+      const stmt = originalQuery(sql);
+      if (!committed && sql.includes("FROM dependency_prs") && !sql.includes("SELECT 1")) {
+        const originalAll = stmt.all.bind(stmt);
+        stmt.all = ((...args: unknown[]) => {
+          const result = originalAll(...(args as []));
+          if (!committed) {
+            committed = true;
+            commitUpdate();
+          }
+          return result;
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof reader.query;
+    try {
+      const snapshot = dependencyStatus(reader, [store], [store]);
+      expect(committed).toBe(true);
+      return snapshot;
+    } finally {
+      reader.query = originalQuery;
+    }
+  };
+
+  try {
+    // 1. Concurrent update changes commit, status, and reason from (blocked, ci_failed)
+    // to (unresolved, merge_conflict): the reader must never pair the old status with the new reason.
+    writer.db.transaction(() => {
+      writer.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+        store,
+        12,
+        "dependabot/bun/test",
+        base,
+        head,
+        "blocked",
+        1000,
+        2000,
+        null,
+      ]);
+      writer.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+        store,
+        12,
+        "ci_failed",
+      ]);
+    })();
+
+    const duringChange = runWithConcurrentWrite(() => {
+      writer.db.transaction(() => {
+        writer.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+          store,
+          12,
+          "dependabot/bun/test",
+          base,
+          other,
+          "unresolved",
+          3000,
+          4000,
+          null,
+        ]);
+        writer.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+          store,
+          12,
+          "merge_conflict",
+        ]);
+      })();
+    }).recent.find((r) => r.pr === 12);
+
+    expect(duringChange).toBeDefined();
+    if (duringChange?.updated === 2000) {
+      expect(duringChange).toMatchObject({
+        repo: store,
+        pr: 12,
+        status: "blocked",
+        started: 1000,
+        updated: 2000,
+        reason: "ci_failed",
+      });
+    } else {
+      expect(duringChange).toMatchObject({
+        repo: store,
+        pr: 12,
+        status: "unresolved",
+        started: 3000,
+        updated: 4000,
+        reason: "merge_conflict",
+      });
+    }
+
+    expect(
+      dependencyStatus(reader, [store], [store]).recent.find((r) => r.pr === 12),
+    ).toMatchObject({
+      repo: store,
+      pr: 12,
+      status: "unresolved",
+      started: 3000,
+      updated: 4000,
+      reason: "merge_conflict",
+    });
+
+    // 2. Concurrent update transitions (blocked, workflow_edit) to (merged) and deletes the reason:
+    // the reader must never return the prior blocked state with a missing reason.
+    writer.db.transaction(() => {
+      writer.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+        store,
+        12,
+        "dependabot/bun/test",
+        base,
+        head,
+        "blocked",
+        1000,
+        2000,
+        null,
+      ]);
+      writer.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+        store,
+        12,
+        "workflow_edit",
+      ]);
+    })();
+
+    const duringClear = runWithConcurrentWrite(() => {
+      writer.db.transaction(() => {
+        writer.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+          store,
+          12,
+          "dependabot/bun/test",
+          base,
+          head,
+          "merged",
+          1000,
+          5000,
+          null,
+        ]);
+        writer.db.run("DELETE FROM dependency_pr_reasons WHERE repo=? AND pr=?", [store, 12]);
+      })();
+    }).recent.find((r) => r.pr === 12);
+
+    expect(duringClear).toBeDefined();
+    if (duringClear?.updated === 2000) {
+      expect(duringClear).toMatchObject({
+        repo: store,
+        pr: 12,
+        status: "blocked",
+        started: 1000,
+        updated: 2000,
+        reason: "workflow_edit",
+      });
+    } else {
+      expect(duringClear).toMatchObject({
+        repo: store,
+        pr: 12,
+        status: "merged",
+        started: 1000,
+        updated: 5000,
+      });
+      expect(duringClear?.reason).toBeUndefined();
+    }
+
+    const afterClear = dependencyStatus(reader, [store], [store]).recent.find((r) => r.pr === 12);
+    expect(afterClear).toMatchObject({
+      repo: store,
+      pr: 12,
+      status: "merged",
+      started: 1000,
+      updated: 5000,
+    });
+    expect(afterClear?.reason).toBeUndefined();
+  } finally {
+    reader.close();
+    writer.db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

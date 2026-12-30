@@ -71,35 +71,42 @@ export function dependencyStatus(
     return { active: [], recent: [], deferredRepos: [] };
   }
   const allowed = [...projects(db, enabled)];
+  if (!allowed.length) return { active: [], recent: [], deferredRepos: [] };
   const placeholders = allowed.map(() => "?").join(",");
+  const withReasons = hasTable(db, "dependency_pr_reasons");
   const rows = db
-    .query<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated">, string[]>(
-      `SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-       WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
-       UNION ALL
-       SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-       WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
-       UNION ALL
-       SELECT repo,pr,branch,status,started,updated FROM (
-         SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-         WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
-         ORDER BY updated DESC LIMIT 10
-       )`,
+    .query<
+      Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated"> & {
+        reason: string | null;
+      },
+      string[]
+    >(
+      withReasons
+        ? `SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,NULL AS reason FROM dependency_prs p
+           WHERE p.repo IN (${placeholders}) AND p.status IN ('sync','review','waiting','diagnosing')
+           UNION ALL
+           SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,r.reason FROM dependency_prs p
+           LEFT JOIN dependency_pr_reasons r ON r.repo=p.repo AND r.pr=p.pr
+           WHERE p.repo IN (${placeholders}) AND p.status IN ('blocked','unresolved')
+           UNION ALL
+           SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
+             SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+             WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
+             ORDER BY updated DESC LIMIT 10
+           )`
+        : `SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
+           WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
+           UNION ALL
+           SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
+           WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
+           UNION ALL
+           SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
+             SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+             WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
+             ORDER BY updated DESC LIMIT 10
+           )`,
     )
     .all(...allowed, ...allowed, ...allowed);
-  const reasons = new Map<string, DependabotReasonCode>();
-  if (allowed.length && hasTable(db, "dependency_pr_reasons")) {
-    const reasonRows = db
-      .query<{ repo: string; pr: number; reason: string | null }, string[]>(
-        `SELECT repo,pr,reason FROM dependency_pr_reasons WHERE repo IN (${placeholders})`,
-      )
-      .all(...allowed);
-    for (const r of reasonRows) {
-      if (typeof r.reason === "string" && reasonCodes.has(r.reason)) {
-        reasons.set(`${r.repo}\0${r.pr}`, r.reason as DependabotReasonCode);
-      }
-    }
-  }
   const cutoff = now - 3 * minute;
   const enabledSet = new Set(enabled);
   const batchSet = new Set(batchRepos.filter((r) => r && r !== ownRepo && enabledSet.has(r)));
@@ -120,7 +127,10 @@ export function dependencyStatus(
       });
       if (busy) deferred.add(row.repo);
     } else {
-      const reason = attention(row.status) ? reasons.get(`${row.repo}\0${row.pr}`) : undefined;
+      const reason =
+        attention(row.status) && typeof row.reason === "string" && reasonCodes.has(row.reason)
+          ? (row.reason as DependabotReasonCode)
+          : undefined;
       recent.push({
         repo: row.repo,
         pr: row.pr,
