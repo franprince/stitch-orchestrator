@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import { blobHash } from "./equivalence";
-import { type ReviewCall, reviewMode, reviewPR } from "./primary-review";
-import { claudeResult, reviewer } from "./review-cli";
+import {
+  decision,
+  decisionSchema,
+  type ReviewCall,
+  reviewMode,
+  reviewPR,
+} from "./review/primary-review";
+import { claudeResult, reviewer } from "./review/review-cli";
 import { fromGitHub, route, type Source } from "./review-patch";
 
 const base = "a".repeat(40);
@@ -205,6 +211,42 @@ test("unstructured, mismatched and malformed decisions fail closed", async () =>
       reviewPR(code, async (model) => ({ model, durationMs: 1, review })),
     ).rejects.toThrow();
   }
+});
+
+test("decisionSchema builds a strict verdict schema compatible with decision", () => {
+  const verdicts = ["ok", "block", "uncertain"];
+  const schema = decisionSchema(verdicts);
+  expect(schema).toEqual({
+    type: "object",
+    properties: {
+      verdict: { type: "string", enum: ["ok", "block", "uncertain"] },
+      path: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["verdict", "path", "reason"],
+    additionalProperties: false,
+  });
+  expect(Object.keys(schema.properties)).toEqual(["verdict", "path", "reason"]);
+  expect(schema.required).toEqual(["verdict", "path", "reason"]);
+  expect(schema.additionalProperties).toBe(false);
+
+  verdicts.push("mutated");
+  expect(schema.properties.verdict.enum).toEqual(["ok", "block", "uncertain"]);
+
+  const allowed = ["ok", "block", "uncertain"] as const;
+  const payload = {
+    verdict: "block",
+    path: "src/example.ts",
+    reason: "concrete regression",
+  } as const;
+  expect(Object.keys(payload)).toEqual(schema.required);
+  expect(decision(JSON.stringify(payload), allowed, ["src/example.ts"])).toEqual(payload);
+  expect(() =>
+    decision(JSON.stringify({ ...payload, extra: true }), allowed, ["src/example.ts"]),
+  ).toThrow("Veredicto inválido");
+  expect(() =>
+    decision(JSON.stringify({ ...payload, verdict: "mutated" }), allowed, ["src/example.ts"]),
+  ).toThrow("Veredicto inválido");
 });
 
 test("pinned trees cover capped target comparisons or one omitted concurrent text patch", async () => {

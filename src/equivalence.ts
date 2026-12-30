@@ -3,7 +3,7 @@ import type { API } from "./github";
 import type { TestProof } from "./recovery";
 import type { Batch } from "./worker";
 
-export const blobLimit = 128 * 1024;
+const blobLimit = 128 * 1024;
 
 // Only normalize the three identifiers of a private, no-argument Bun test reset.
 // Preserve comments, strings, whitespace, hook order, bodies and assertions.
@@ -18,7 +18,7 @@ async function normalizeReset(path: string, text: string) {
       !ts.isImportDeclaration(s) ||
       !ts.isStringLiteral(s.moduleSpecifier) ||
       s.moduleSpecifier.text !== "bun:test" ||
-      s.importClause?.isTypeOnly
+      s.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword
     )
       continue;
     const names = s.importClause?.namedBindings;

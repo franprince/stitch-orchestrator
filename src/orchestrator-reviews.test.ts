@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { claimCodex, completeCodex } from "./codex-queue";
 import {
   type API,
   GitHubError,
@@ -11,9 +10,10 @@ import {
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { orchestratorCI } from "./orchestrator-ci";
-import { OrchestratorReviews } from "./orchestrator-reviews";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
+import { OrchestratorReviews } from "./review/orchestrator-reviews";
+import { claimCodex, completeCodex } from "./review/workstation";
 
 const num = 32;
 const sha = "a".repeat(40);
@@ -929,10 +929,7 @@ test("Codex second opinion uses a fresh claim and rejects stale feedback before 
       [ownRepo],
     ),
   ).toBe("reviewers");
-  const env = {
-    STITCH_ORCHESTRATOR_LOOP_REVIEW_ROUTINE_ID: "trig_test",
-    STITCH_ORCHESTRATOR_LOOP_REVIEW_ROUTINE_TOKEN: "test",
-  };
+  const env = {};
   const candidate = { ...linked, codexReview: "COMMENTED" as const };
   let calls = 0;
   const boot = () =>

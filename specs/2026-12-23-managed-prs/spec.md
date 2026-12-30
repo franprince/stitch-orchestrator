@@ -30,3 +30,26 @@ Fran requested resilience to GitHub CI failures. Keep the existing routine sessi
 - An owner-triggered interrupted source run with matching PR and head can proceed to review if the job list is complete and contains no failed job or step. It cannot satisfy the candidate CI gate.
 - For an approved original or integration PR, automatically request fresh CI at most once after a cancelled, timed-out or startup-failed run. Use the existing label workflow and revalidate the approval, reviews, branch, base, head and run. Exclude PC reservations, pending requests and pauses.
 - Require new successful checks after the retry, including after a restart or lost response. Preserve manual recovery, real test repair, and independently verified billing fallback. No deployment or remote changes in this follow-up.
+
+## Automatic progress after a stalled review
+
+Fran requested automatic recovery without manual PR or queue changes.
+
+- A direct CI retry that lacks scope or Loop admission reserves its source, including a changed revision, while unrelated admitted sources can run.
+- An explicit review request must not deadlock with a direct retry waiting for admission. Keep the retry reserved by PR number across all planning paths. Evaluate independent requests first and preserve them if temporarily unavailable. Allow ordinary eligible work when none can run, without consuming a retry or bypassing review, pause, timing or CI controls.
+- After an hour of active time, recheck a confirmed automatic integration session for late results. On the first timeout allow one fresh review under the same attempt limit as the dashboard. Preserve operator requests, uncertain writes, pauses, quotas, scope, CI, current source revisions and review requirements.
+- Let Loop renew admission on the current base for these waiting sources without granting permission to change them. Leave an unready timeout in rotation without reserving the project. Claim the original and replacement together. Never auto-repeat a manual session or a second attempt.
+
+## Mixed verdicts after a confirmed timeout
+
+For an automatic first attempt without a late result, a current explicit repair verdict on one source may exclude that source from the single second attempt. Keep excluded sources reserved. Require current approval for every included source. Missing, stale, uncertain or waiting decisions never qualify as a repair. Preserve manual group semantics and recheck membership in the original transaction.
+
+## Manual review and recovery
+
+A manual reassessment keeps the original head, base and project scope. A timeout or lost acknowledgement cannot cause a second dispatch. Review credentials and responses stay inside the review adapter.
+
+## Review adapters and receipts
+
+Resolve reviewer, task selection and second opinion from project settings inside [review](../../src/review/). The worker and dashboard request a role and consume its outcome. Keep provider credentials, API calls, identifiers, polling, wire formats, legacy field names and provider-specific presentation inside this module.
+
+A manual reassessment may override one attempt without altering saved settings. Pending or uncertain work retains the original adapter and evidence. A confirmed refusal may permit a bounded retry only after fresh checks. A changed head, base, task or scope invalidates the earlier authorization. A reviewer cannot grant CI or merge permission.

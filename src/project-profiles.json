@@ -1,0 +1,59 @@
+{
+  "control": "stitch-orchestrator",
+  "deployments": ["stitch-orchestrator", "bookmark-save"],
+  "projects": {
+    "nihongo-renshuu": {
+      "gate": "checks",
+      "workflow": "ci.yml",
+      "jobs": ["Verify"],
+      "release": {
+        "kind": "semantic",
+        "files": ["ci.yml", "release.yml"],
+        "description": "los workflows `CI` y `Release` en `main` y el despliegue de producción de Vercel para el commit publicado"
+      },
+      "aliases": ["japanese-practice"],
+      "fallback": "pinned",
+      "preparation": "verified"
+    },
+    "asaichi-coffee": {
+      "gate": "actions",
+      "workflow": "checks.yml",
+      "jobs": ["Verify", "Integration tests", "Security audit", "Container image"],
+      "release": {
+        "kind": "smoke",
+        "files": ["checks.yml", "post-deploy-smoke.yml"],
+        "description": "los workflows `Store checks` y `Post-deploy smoke` en `main`"
+      },
+      "releaseRunner": true,
+      "verificationName": "Asaichi production verification",
+      "releaseOwner": "franprince",
+      "fallback": "pinned",
+      "preparation": "verified"
+    },
+    "spoty-stats": {
+      "gate": "actions",
+      "workflow": "deployment-persistence.yml",
+      "jobs": ["verify"],
+      "release": {
+        "kind": "jobs",
+        "jobs": ["verify", "Production health"],
+        "description": "los trabajos `verify` y `Production health`, que comprueban el estado y la huella de la versión publicada"
+      },
+      "fallback": "pinned",
+      "preparation": "verified"
+    },
+    "brave-video-downloader": {
+      "gate": "actions",
+      "workflow": "ci.yml",
+      "jobs": ["Koma tests"],
+      "release": {
+        "kind": "jobs",
+        "jobs": ["Koma tests", "Publish Koma"],
+        "description": "los trabajos `Koma tests` y `Publish Koma`, que validan el componente nativo y publican el ZIP con su suma de verificación"
+      },
+      "slug": "video-downloader-plugin",
+      "fallback": "pinned",
+      "preparation": "verified"
+    }
+  }
+}

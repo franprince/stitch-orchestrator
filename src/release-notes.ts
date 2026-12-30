@@ -4,20 +4,12 @@ import { checks, workflows } from "./ci";
 import { createAbortingLimiter, mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { description, fold, markdown, plain } from "./pr-markdown";
+import { projectProfile } from "./project-profiles";
 import { fullName, type Repo, slug } from "./queue";
+import { integrationId } from "./review/contract";
 
 const template = readFileSync(import.meta.dir + "/release-template.md", "utf8");
 const shaPattern = /^[a-f0-9]{40}$/;
-const deployment: Record<string, string> = {
-  "nihongo-renshuu":
-    "los workflows `CI` y `Release` en `main` y el despliegue de producción de Vercel para el commit publicado",
-  "asaichi-coffee": "los workflows `Store checks` y `Post-deploy smoke` en `main`",
-  "spoty-stats":
-    "los trabajos `verify` y `Production health`, que comprueban el estado y la huella de la versión publicada",
-  "brave-video-downloader":
-    "los trabajos `Koma tests` y `Publish Koma`, que validan el componente nativo y publican el ZIP con su suma de verificación",
-};
-
 type Candidate = {
   repo: Repo;
   version: string;
@@ -100,7 +92,7 @@ async function explain(
     pr.base.repo?.full_name !== fullName(repo)
   )
     return direct;
-  const id = pr.head?.ref?.match(/^claude\/stitch-([a-f0-9]{32})$/)?.[1];
+  const id = integrationId(pr.head?.ref);
   if (
     !id ||
     pr.head.repo?.full_name !== fullName(repo) ||
@@ -291,7 +283,7 @@ export function renderNotes(x: Candidate, n: Notes) {
     ") exige " +
     checks[x.repo].map((c) => "`" + c + "`").join(", ") +
     ".\n- Después del merge, el orquestador verifica " +
-    deployment[x.repo] +
+    projectProfile(x.repo).release?.description +
     ".";
   const changes = (detailed: boolean) =>
     groups
