@@ -14,6 +14,7 @@ const socket = "/tmp/stitch-worker-rollout.sock";
 type Command =
   | { action: "stage"; revision: string; live: string; count: number }
   | { action: "clear"; revision: string }
+  | { action: "seen"; revision: string; live: string }
   | { action: "lock" | "check" | "abort" | "done" | "reverted"; revision: string; token: string };
 
 function parseCommand(args: string[]): Command {
@@ -31,6 +32,8 @@ function parseCommand(args: string[]): Command {
       return { action, revision, live, count };
   }
   if (action === "clear" && args.length === 2) return { action, revision };
+  if (action === "seen" && args.length === 3 && sha.test(args[2]) && args[2] !== revision)
+    return { action, revision, live: args[2] };
   if (
     args.length === 3 &&
     token.test(args[2]) &&
@@ -42,6 +45,15 @@ function parseCommand(args: string[]): Command {
   )
     return { action, revision, token: args[2] };
   throw Error("Invalid worker command");
+}
+
+// The queue stayed open while the controller was away, so the closure starts
+// on its return. A closure that never reaches a reservation reopens the queue
+// instead of holding it behind stuck work.
+function deadline(c: NonNullable<ReturnType<typeof readCandidate>>, now: number) {
+  if (c.drain > now) return c.drain;
+  if (controllerOffline(c, now)) return now;
+  return now - c.drain >= hold ? now + wait : c.drain;
 }
 
 export class WorkerRollout {
@@ -112,24 +124,27 @@ export class WorkerRollout {
           if (c?.token) throw Error("Deployment active");
           if (c?.result && c.sha === revision && c.live === live) return c.result;
           const keep = c && !c.result && c.live === live ? c : null;
-          let drain = keep?.drain ?? now + wait;
-          if (keep && drain <= now) {
-            // The queue stayed open while the controller was away, so the
-            // closure starts now. A closure that never reaches a reservation
-            // reopens the queue instead of holding it behind stuck work.
-            if (controllerOffline(keep, now)) drain = now;
-            else if (now - drain >= hold) drain = now + wait;
-          }
           this.db.run("INSERT OR REPLACE INTO worker_rollout VALUES(1,?,?,?,?,?,?,?,NULL,NULL)", [
             live,
             revision,
             count,
             keep?.since ?? now,
             now,
-            drain,
+            keep ? deadline(keep, now) : now + wait,
             keep?.postpone ?? 0,
           ]);
           return "staged";
+        }
+        if (action === "seen") {
+          // The controller is waiting on a newer build. Keep the verified
+          // candidate, its accumulated wait and the same admission deadline.
+          if (!c || c.token || c.result || c.sha !== revision || c.live !== command.live)
+            throw Error("Stale candidate");
+          this.db.run("UPDATE worker_rollout SET seen=?,drain=? WHERE id=1", [
+            now,
+            deadline(c, now),
+          ]);
+          return "seen";
         }
         if (action === "clear") {
           if (c?.token) throw Error("Deployment active");

@@ -394,7 +394,7 @@ class Rollout(unittest.TestCase):
         """
 
         def remote(cmd):
-            return subprocess.check_output(["sh", "-ec", script + cmd], text=True, env=env)
+            return subprocess.check_output(["sh", "-ec", script + cmd], text=True, env=env).strip()
 
         env = dict(FIRST=container, SECOND="", IMAGE=source.IMAGE + "@" + OLD,
                    REVISION=LIVE, SERVICE="worker")
@@ -405,6 +405,9 @@ class Rollout(unittest.TestCase):
                 site.replica(OLD)
             env.update(SECOND="", SERVICE="other")
             with self.assertRaisesRegex(ValueError, "Unexpected"):
+                site.replica(OLD)
+            env.update(FIRST="", SERVICE="worker")
+            with self.assertRaises(worker.NotStarted):
                 site.replica(OLD)
 
     @patch("worker_rollout.time.sleep")
@@ -424,6 +427,112 @@ class Rollout(unittest.TestCase):
             else:
                 self.assertEqual(site.inspect(NEW), (container, HEAD))
         public.assert_called_once()
+
+    @patch("worker_rollout.time.sleep")
+    def test_replica_that_never_starts_reverts_after_a_second_window(self, sleep):
+        inspect = self.site.inspect
+        for reason in ("No running worker", "Worker still starting"):
+            self.setUp()
+            inspect = self.site.inspect
+
+            def crashing(digest, reason=reason, inspect=inspect):
+                if digest == NEW:
+                    raise worker.NotStarted(reason)
+                return inspect(digest)
+            with patch.object(self.site, "inspect", crashing):
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    worker.rollout(self.site, self.path, self.state, lambda: True)
+                self.assertEqual(self.read()["phase"], "deploy")
+                self.assertTrue(self.read()["stalled"])
+                self.assertEqual(self.site.digest, NEW)
+                self.assertEqual(self.site.calls, ["lock", "select", "deploy"])
+                with self.assertRaisesRegex(RuntimeError, "Restored"):
+                    worker.recover(self.site, self.path, worker.load_attempt(self.path))
+            self.assertEqual(self.site.digest, OLD)
+            self.assertEqual(self.site.calls, ["lock", "select", "deploy", "select", "deploy", "reverted"])
+            self.assertEqual(self.read()["phase"], "reverted")
+
+    @patch("worker_rollout.time.sleep")
+    def test_slow_start_and_lost_ssh_never_count_as_a_failed_start(self, sleep):
+        inspect = self.site.inspect
+        answers = []
+
+        def probe(digest):
+            if digest == NEW and answers:
+                raise answers[0]
+            return inspect(digest)
+        with patch.object(self.site, "inspect", probe):
+            answers.append(worker.NotStarted("Worker still starting"))
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                worker.rollout(self.site, self.path, self.state, lambda: True)
+            self.assertTrue(self.read()["stalled"])
+            for _ in range(3):
+                answers[0] = TimeoutError("SSH unavailable")
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    worker.recover(self.site, self.path, worker.load_attempt(self.path))
+                self.assertNotIn("stalled", self.read())
+                answers[0] = worker.NotStarted("No running worker")
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    worker.recover(self.site, self.path, worker.load_attempt(self.path))
+                self.assertEqual((self.read()["phase"], self.site.digest), ("deploy", NEW))
+            self.assertEqual(self.site.calls, ["lock", "select", "deploy"])
+            answers.clear()
+            worker.recover(self.site, self.path, worker.load_attempt(self.path))
+        self.assertEqual(self.site.calls, ["lock", "select", "deploy", "done"])
+
+    @patch("worker_rollout.time.sleep")
+    @patch("worker_rollout.public_health")
+    def test_only_docker_reports_distinguish_a_failed_start_from_an_outage(self, public, sleep):
+        site = object.__new__(worker.WorkerSite)
+        site.service = "worker"
+        state = dict(sha=HEAD, token="2" * 32)
+        starting = f"{'1' * 64} {source.IMAGE}@{NEW} starting {HEAD} worker"
+        down = subprocess.CalledProcessError(255, "ssh")
+        quarter = ui.PROBES // 4
+        for answers, verdict in (
+                (["absent"] * ui.PROBES, worker.Stalled),
+                ([starting] * ui.PROBES, worker.Stalled),
+                ([down] * quarter + ["absent", starting] * ui.PROBES, worker.Stalled),
+                ([down] * ui.PROBES, RuntimeError),
+                (["absent"] * (ui.PROBES - 1) + [down], RuntimeError),
+                ([down] * (quarter + 1) + ["absent"] * ui.PROBES, RuntimeError),
+                ([f"{'1' * 64} {source.IMAGE}@{OLD} healthy {LIVE} worker"] * ui.PROBES, RuntimeError)):
+            with patch("worker_rollout.remote", side_effect=answers[:ui.PROBES]), \
+                    self.assertRaisesRegex(RuntimeError, "unconfirmed") as raised:
+                worker.healthy(site, NEW, HEAD, state)
+            self.assertIs(type(raised.exception), verdict)
+
+    @patch("worker_rollout.candidate", return_value=worker.Candidate((HEAD, TIP), 2))
+    @patch("ui_release.History")
+    @patch("ui_release.tip", return_value=TIP)
+    def test_pending_checks_renew_the_waiting_candidate_without_restaging(self, tip, history, candidate):
+        pending = source.PendingChecks("ci.yml")
+        waiting = dict(self.state, phase="waiting", token="f" * 32, candidate=HEAD)
+        with patch("ui_release.release", side_effect=pending):
+            with self.assertRaises(source.PendingChecks):
+                worker.run(self.site, self.root, True)
+            self.assertEqual(self.site.calls, [])
+            self.path.write_text(json.dumps(waiting))
+            with self.assertRaises(source.PendingChecks):
+                worker.run(self.site, self.root, False)
+            self.assertEqual(self.site.calls, [])
+            for _ in range(6):
+                with self.assertRaises(source.PendingChecks):
+                    worker.run(self.site, self.root, True)
+            self.assertEqual(self.site.calls, ["seen"] * 6)
+            self.assertEqual(self.read(), waiting)
+            with patch.object(self.site, "control", side_effect=ValueError("Invalid command")), \
+                    self.assertRaises(source.PendingChecks):
+                worker.run(self.site, self.root, True)
+            self.path.write_text(json.dumps(dict(waiting, live=TIP, sha=HEAD, candidate=HEAD)))
+            self.site.calls.clear()
+            with self.assertRaises(source.PendingChecks):
+                worker.run(self.site, self.root, True)
+            self.assertEqual(self.site.calls, [])
+        with patch("ui_release.release", side_effect=ValueError("failed")), self.assertRaises(ValueError):
+            self.path.write_text(json.dumps(waiting))
+            worker.run(self.site, self.root, True)
+        self.assertEqual(self.site.calls, [])
 
     @patch("worker_rollout.time.sleep")
     def test_ssh_outage_reconciles_the_same_deployment_without_rollback(self, sleep):

@@ -125,7 +125,10 @@ if (cmd === "refresh-release") {
           worker.controls.stopped("*"),
         Date.now,
         () => worker.waitingForPC(),
-        (since, now) => releases.enqueueNightlies(releaseRepos, new Date(now), since),
+        (since, now) => {
+          releases.hold(since);
+          releases.enqueueNightlies(releaseRepos, new Date(now), since);
+        },
       )
     : undefined;
   const locked = () => !!rollout?.locked;

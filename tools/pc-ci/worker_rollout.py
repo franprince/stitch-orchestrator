@@ -35,6 +35,14 @@ class WorkerAttempt(TypedDict):
     container: str
 
 
+class NotStarted(ValueError):
+    """Docker answered, and the new replica is missing or still starting."""
+
+
+class Stalled(RuntimeError):
+    """Docker reported no started replica for most of a window and at its end."""
+
+
 CONTAINER = re.compile("[a-f0-9]{64}")
 RECOVERY = {"reserve", "select", "deploy", "restore", "rollback", "accept", "accept_rollback"}
 
@@ -137,10 +145,13 @@ class WorkerSite:
         result = remote(
             "ids=$(sudo -n docker ps -q --no-trunc --filter volume=stitch-orchestrator-state)\n"
             "set -- $ids\n"
+            'if [ "$#" -eq 0 ]; then echo absent; exit 0; fi\n'
             '[ "$#" -eq 1 ] || exit 1\n'
             "sudo -n docker inspect -f '{{.Id}} {{.Config.Image}} {{.State.Health.Status}} "
             "{{index .Config.Labels \"org.opencontainers.image.revision\"}} "
             "{{index .Config.Labels \"com.docker.swarm.service.name\"}}' \"$1\"")
+        if result == "absent":
+            raise NotStarted("No running worker")
         container, image, health, revision, service = result.split()
         require(service == self.service and CONTAINER.fullmatch(container)
                 and image == IMAGE + "@" + digest
@@ -151,6 +162,8 @@ class WorkerSite:
         container, revision, health = self.replica(digest)
         if health == "unhealthy":
             raise UnhealthyWorker("Docker reports an unhealthy worker")
+        if health == "starting":
+            raise NotStarted("Worker still starting")
         require(health == "healthy", "Worker health not ready")
         public_health()
         return container, revision
@@ -176,6 +189,9 @@ class WorkerSite:
 def healthy(site, digest, sha, state):
     # Dokploy can be reachable while SSH or the public route is down. Only a
     # negative health report after the grace period authorizes a rollback.
+    # A replica that Docker never reports as started is a separate verdict,
+    # which lost connectivity or any other answer cannot produce.
+    stalled = 0
     for attempt in range(PROBES):
         try:
             container, revision = site.inspect(digest)
@@ -186,6 +202,11 @@ def healthy(site, digest, sha, state):
         except UnhealthyWorker:
             if attempt == PROBES - 1:
                 return None
+        except NotStarted as exc:
+            stalled += 1
+            if attempt == PROBES - 1:
+                raise (Stalled if stalled >= PROBES * 3 // 4 else RuntimeError)(
+                    "Worker health unconfirmed, retrying reconciliation") from exc
         except Exception as exc:
             if attempt == PROBES - 1:
                 raise RuntimeError("Worker health unconfirmed, retrying reconciliation") from exc
@@ -227,8 +248,22 @@ def recover(site, path, state: WorkerAttempt):
     if state["phase"] == "deploy":
         current, ok = wait_for(site, title, previous)
         require(current != previous, "Unconfirmed deployment, check history for " + title)
+        # One window is shorter than Docker's own health verdict. Confirm a
+        # failed start with a second full window on the very next run, so an
+        # outage in between starts the count again.
+        stalled = state.pop("stalled", False)
+        if stalled:
+            save(path, state, "deploy")
         site.check(new, current)
-        container = healthy(site, new, state["sha"], state) if ok else None
+        try:
+            container = healthy(site, new, state["sha"], state) if ok else None
+        except Stalled:
+            if not stalled:
+                state["stalled"] = True
+                save(path, state, "deploy")
+                raise
+            print("Worker never started", state["sha"], file=sys.stderr)
+            container = None
         if container:
             site.check(new, current)
             state["previous"] = current
@@ -316,7 +351,17 @@ def run(site, root, apply):
     if last and last["phase"] == "reverted" and last["live"] == live and last["candidate"] == target:
         print("Already reverted", last["sha"])
         return
-    sha, new, key = published(change.builds)
+    try:
+        sha, new, key = published(change.builds)
+    except source.PendingChecks:
+        # A newer merge must not look like a lost controller. Workers that
+        # predate this command reject it and keep the previous behaviour.
+        if apply and last and last["phase"] in {"waiting", "aborted"} and last["live"] == live:
+            try:
+                site.control(container, "seen", last["sha"], live)
+            except Exception as exc:
+                print("Worker heartbeat failed", exc, file=sys.stderr)
+        raise
     require(old != new and source.tip() == tip, "Stale worker selection")
     print("Verified worker candidate", sha, new, change.count)
     if not apply:

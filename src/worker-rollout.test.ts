@@ -64,6 +64,37 @@ test("new revisions retain the original deadline and manual deferral without sta
   expect(gate.snapshot()).toBeUndefined();
 });
 
+test("a heartbeat keeps the drain and the verified candidate while a newer build is pending", () => {
+  const { gate, clock, stage, lock } = setup();
+  const start = clock.now;
+  stage(head, "2");
+  expect(gate.decide(head, "drain")).toBeTrue();
+  const drain = gate.snapshot()?.drain;
+  for (let i = 0; i < 8; i++) {
+    clock.now += minute;
+    expect(gate.command(["seen", head, live])).toBe("seen");
+    expect(gate.draining).toBeTrue();
+  }
+  expect(gate.snapshot()).toMatchObject({ sha: head, count: 2, since: start, drain });
+  expect(() => gate.command(["seen", next, live])).toThrow();
+  expect(() => gate.command(["seen", head, next])).toThrow();
+  expect(() => gate.command(["seen", head, token])).toThrow();
+  expect(() => gate.command(["seen", head])).toThrow();
+  clock.now += 6 * minute;
+  expect(gate.snapshot()?.phase).toBe("offline");
+  expect(gate.command(["seen", head, live])).toBe("seen");
+  expect(gate.snapshot()).toMatchObject({ phase: "draining", drain: clock.now });
+  expect(lock()).toBe("locked");
+  expect(() => gate.command(["seen", head, live])).toThrow();
+  expect(gate.command(["abort", head, token])).toBe("abort");
+  for (let i = 0; i < 60; i++) {
+    expect(gate.draining).toBeTrue();
+    clock.now += minute;
+    gate.command(["seen", head, live]);
+  }
+  expect(gate.snapshot()).toMatchObject({ phase: "pending", drain: clock.now + 30 * minute });
+});
+
 test("an operator update retires the old candidate and refuses stale decisions", () => {
   const { gate, stage, lock } = setup();
   stage();
@@ -222,6 +253,34 @@ test("a reserved restart recovers the missed nightly once on every path back to 
       { version: "nightly-2026-12-30", state: "skipped", start: admitted },
     ]);
   }
+});
+
+test("a release queued just before a reservation gets the reserved time back", async () => {
+  const repo = "nihongo-renshuu";
+  const { db, clock, stage, lock } = setup();
+  const releases = new Releases(
+    db,
+    () => async (path) =>
+      path.startsWith("branches/") ? { commit: { sha: live } } : { ahead_by: 0 },
+  );
+  const queued = clock.now;
+  expect(releases.enqueue(repo, "manual-1", new Date(queued))).toBeTrue();
+  stage();
+  clock.now += 2 * minute;
+  expect(lock()).toBe("locked");
+  clock.now += 200 * minute;
+  const replacement = new WorkerRollout(
+    db,
+    () => false,
+    () => clock.now,
+    undefined,
+    (since) => releases.hold(since),
+  );
+  expect(replacement.command(["done", head, token])).toBe("done");
+  await releases.tick([repo], new Date(clock.now + minute));
+  expect(releases.list()).toMatchObject([
+    { version: "manual-1", state: "skipped", start: queued + 201 * minute },
+  ]);
 });
 
 test("missed nightlies use the actual reservation interval and roll back with a failed unlock", () => {
@@ -396,6 +455,8 @@ test("local control socket needs an exact candidate and never exposes the reserv
   try {
     expect((await send("stage invalid")).status).toBe(409);
     expect(await (await send("stage " + head + " " + live + " 1")).text()).toBe("staged");
+    expect(await (await send("seen " + head + " " + live)).text()).toBe("seen");
+    expect((await send("seen " + next + " " + live)).status).toBe(409);
     expect(await (await send("lock " + head + " " + token)).text()).toBe("locked");
     expect(JSON.stringify(gate.snapshot())).not.toContain(token);
     expect((await send("abort " + head + " " + token)).ok).toBeTrue();

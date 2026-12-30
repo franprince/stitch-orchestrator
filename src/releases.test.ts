@@ -103,6 +103,51 @@ test("a nightly deferred across restart receives its full timeout on admission",
   ]);
 });
 
+test("manual and maintenance releases held by a drain keep their timeout", async () => {
+  const policy = new URLSearchParams({
+    revision: "0",
+    timeoutMinutes: "15",
+    retries: "4",
+    retryMinutes: "1",
+    mode: "scheduled",
+    time: "23:00",
+    days: "1,2,3,4,5,6,0",
+  });
+  const unchanged = (count: { reads: number }) => () => async (path: string, method?: string) => {
+    if (method) throw Error("unexpected write");
+    count.reads++;
+    return path.startsWith("branches/") ? { commit: { sha: "same" } } : { ahead_by: 0 };
+  };
+  for (const [version, during] of [
+    ["manual-1", true],
+    ["maintain-7-abc", true],
+    ["manual-2", false],
+  ] as const) {
+    const db = new Queue().db;
+    const count = { reads: 0 };
+    const scheduler = new Releases(db, unchanged(count));
+    expect(scheduler.policies.change(repo, policy)).toBe("saved");
+    let draining = during;
+    scheduler.draining = () => draining;
+    expect(scheduler.enqueue(repo, version, date)).toBeTrue();
+    const waited = during ? 0 : 5 * 60000;
+    draining = true;
+    await scheduler.tick([repo], new Date(+date + waited));
+    await scheduler.tick([repo], new Date(+date + 20 * 60000));
+    expect(count.reads).toBe(0);
+    expect(scheduler.list()[0].state).toBe("queued");
+    const resumed = new Releases(db, unchanged(count));
+    const admission = +date + 25 * 60000;
+    await resumed.tick([repo], new Date(admission));
+    expect(count.reads).toBeGreaterThan(0);
+    expect(resumed.list()).toMatchObject([
+      { version, state: "skipped", start: during ? admission : +date + 20 * 60000 },
+    ]);
+    expect(resumed.list()[0]).not.toHaveProperty("heldByRollout");
+    expect(resumed.list()[0]).not.toHaveProperty("deferredByRollout");
+  }
+});
+
 test("manual override queues immediately and uses the same CI gate", async () => {
   const writes: any[] = [];
   const now = new Date(+date - 600000);

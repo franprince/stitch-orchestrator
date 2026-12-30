@@ -16,6 +16,7 @@
 - [x] 13. Recheck Loop starts, CI waits, dependency activity and Codex acknowledgements.
 - [x] 14. Verify volume ownership, final target, timer interleaving, journals and manual changes.
 - [x] 15. Revalidate cancelled checks and document the operator procedure. Run local verification before publishing.
+- [x] 16. Roll back a replica that never starts, keep the timeout of held releases and renew the candidate while newer checks are pending. Test each case and update the guide.
 
 ## Local verification
 
@@ -24,6 +25,8 @@ On develop with #228, Bun 1.4.5 passed the frozen install, Biome, lint, formatti
 The new tests cover a reservation acquired during GitHub reads, late Loop receipts, continuous demand on both CI queues, drain during batch planning and a second dependency PR in the same scan. They verify one snapshot per volume, filtering of foreign requests, and fallback to separate reads for older workers. Simulated restarts cover missed nightly windows, including manual-only and weekly schedules. Controller tests exercise a missing cached image, replacement and token loss after selection, and a lost reply after rollback without a second deployment.
 
 Seven more Bun tests cover both Loop submission paths, CI waits during a catalog outage, late Codex answers, expired group claims, dependency expiry and manual replacement. Nine more PC tests cover failed jobs in cancelled runs, reruns during download or selection, interrupted timers in both orders, volume ownership, malformed journals, target drift before dispatch and during recovery, and removal of stale notices.
+
+For the fourth review, Bun 1.4.5 passed the frozen install, Biome, typecheck and 1,686 tests, and all 167 PC tests passed. Three Bun tests cover manual and maintenance releases held for 20 minutes with a 15-minute timeout, queued before and during the drain, a release queued just before a reservation, and eight heartbeats that keep the candidate, its deadline and the 60-minute limit. Four PC tests cover a replica that is missing or starting across two windows, failed starts interleaved with lost SSH, the verdict for each mix of Docker reports and outages, and six timer runs with pending checks. The socket test sends the heartbeat through the control server. The container builds and smoke tests were not repeated for this change.
 
 Both production Dockerfiles built locally. The offline worker smoke test exercised a busy PC claim, container replacement, reservation continuity and resumed work while the maintainer stayed up. The dashboard smoke test kept a live batch through a failed UI replacement and rollback. A unit test covers the release history trigger after a reserved start. Dokploy requests, health failures and remote history used simulated responses. Production activation remains pending.
 

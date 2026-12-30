@@ -11,6 +11,7 @@ export type Release = {
   state: string;
   start: number;
   deferredByRollout?: boolean;
+  heldByRollout?: number;
   dev?: string;
   main?: string;
   sha?: string;

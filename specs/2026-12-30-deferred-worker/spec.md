@@ -15,13 +15,16 @@ Fran approved the proposed maintainer, project worker, external deployment contr
 
 7. A draining worker continues polling previously admitted PC batches, shows them in the dashboard and never plans new batches. A nightly enqueued during that interval keeps its version and gets its full timeout on admission. The PC and worker agree at exactly five minutes without contact.
 8. Only changes to packaged backend inputs qualify. Check every required push workflow before treating a cancellation as eligible for a later build. Failures and incomplete evidence take precedence. Verify the downloaded image before refreshing a pending candidate.
-9. If a replica changes before dispatch, validate its identity and release the original reservation on the current replica. Lost connectivity keeps recovery pending. Roll back only on a confirmed deployment or health failure.
+9. If a replica changes before dispatch, validate its identity and release the original reservation on the current replica. Lost connectivity keeps recovery pending. Roll back only on a confirmed deployment, health or startup failure.
 10. Close managed PC offers and late acknowledgements during a reservation. Recheck admission after planning and before each new dependency PR. Preserve ongoing work. Alternate successful CI pickups between the two workers when both have ready requests.
 11. Recover a missed nightly window on release, including after a restart. Keep the existing single active release per repository and coalesce a multi-day outage to the latest scheduled version.
 12. Verify the cached image before refreshing a candidate. Recheck the serving replica and reservation immediately before dispatch. Reconcile a lost rollback acknowledgement without deploying again or requiring the released token.
 13. Recheck manual and automatic Loop admission after validation. Preserve pending PC work across catalog outages and reject late Codex and expired group writes during a reservation. Use one freshness rule for dependency work.
 14. Enforce one container per volume. Validate stored attempts, serialize recovery across timers, and verify the selected target after remote probes before dispatch and recovery acknowledgements. Retire stale candidates after manual updates.
 15. Inspect partial job results on cancellation and revalidate every skipped merge before dispatch. Document the correct manual targets and queue modes.
+16. Treat a new replica as failed to start only on Docker's own reports. The volume has no container, or the container is still starting, for most of two consecutive verification windows and at the end of each. Then restore the previous digest. Lost SSH, an unexpected container and any other error keep the same deployment pending and restart the count.
+17. A queued release that a drain or reservation keeps from its first GitHub read gets back the time it was held, whatever its kind. A restart preserves the held time.
+18. While the push checks of a newer merge are pending, the controller renews the candidate it already verified. The renewal keeps the revision, the accumulated wait, a postponement and the admission deadline, and still reopens admissions after the 60-minute limit. Failed checks, a failed download, a dry run and a reserved worker renew nothing. An older worker that rejects the command behaves as before.
 
 ## Spec refinement
 
@@ -32,3 +35,5 @@ Fran requested the review fixes and a rebase of PR #427 onto develop. The protec
 Fran authorized the second review fixes, regression tests and PR update on the same branch.
 
 Fran requested fixes and regression tests for the third review, a PR update and a final review.
+
+Fran verified the fourth review locally and requested fixes with regression tests for the failed start, held releases and the heartbeat. The Codex backoff and the maintainer Loop checks need no change. The orchestrator uses its native workflows and Codex polling already retries after 15 seconds.

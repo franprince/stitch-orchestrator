@@ -376,8 +376,7 @@ export class Releases {
       version,
       state: "queued",
       start: now.getTime(),
-      ...(version.startsWith("nightly-") &&
-        (this.draining() || rolloutLocked(this.db)) && { deferredByRollout: true }),
+      ...((this.draining() || rolloutLocked(this.db)) && { deferredByRollout: true }),
       onlyPR,
       policy: { timeoutMinutes, retries, retryMinutes },
     };
@@ -683,13 +682,22 @@ export class Releases {
   async step(x: Release, now: number, concurrency = this.concurrency, limit?: Limiter) {
     if (this.controls.stopped(x.repo)) return;
     if (x.state === "queued") {
-      if (this.draining()) return;
-      // Keep the scheduled version through a restart. Start the timeout once,
-      // before the first GitHub read, so retries cannot reset the clock.
-      if (x.deferredByRollout) {
+      if (this.draining()) {
+        // A release queued earlier may still be waiting for its first turn.
+        // Record when the drain started holding it, across a restart.
+        if (!x.deferredByRollout && x.heldByRollout === undefined) {
+          x.heldByRollout = now;
+          this.save(x, "queued", x.message, x.reason);
+        }
+        return;
+      }
+      // Keep the queued version through a restart. Give back the held time
+      // once, before the first GitHub read, so retries cannot reset the clock.
+      if (x.deferredByRollout || x.heldByRollout !== undefined) {
+        x.start = x.deferredByRollout ? now : x.start + Math.max(0, now - (x.heldByRollout ?? now));
         delete x.deferredByRollout;
-        x.start = now;
-        this.save(x, "queued");
+        delete x.heldByRollout;
+        this.save(x, "queued", x.message, x.reason);
       }
     }
     const policy = x.policy ?? defaultPolicy;
@@ -1066,6 +1074,15 @@ export class Releases {
     );
   }
   draining = () => false;
+  // A reservation suspends the release tick, so a release queued just before
+  // it never saw the drain. Count its wait from the reservation.
+  hold(since: number) {
+    for (const x of this.listActive())
+      if (x.state === "queued" && !x.deferredByRollout && x.heldByRollout === undefined) {
+        x.heldByRollout = since;
+        this.save(x, "queued", x.message, x.reason);
+      }
+  }
   enqueueNightlies(repos: Repo[], now: Date, since = +now) {
     for (const r of repos) {
       const v = nightly(now, this.policies.get(r), since);

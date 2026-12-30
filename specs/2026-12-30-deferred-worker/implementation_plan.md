@@ -15,3 +15,4 @@
 13. Exercise Loop submission, delayed Codex replies, expired group claims and worker reservations with SQLite and a missing catalog. Share dependency activity rules.
 14. Exercise worker and UI timers together with persisted attempts, simulated remote probes and a manual image replacement. Reconcile stale SQLite state.
 15. Test cancellation evidence and reruns during download, verify setup and recovery docs, run both suites and smoke tests, and review the published PR.
+16. Report a missing or starting replica as its own verdict and persist the first full window in the attempt journal. Record when a drain first holds a queued release and shift its start on admission. Add a control command that renews an unreserved candidate, and send it from the controller only on pending checks.
