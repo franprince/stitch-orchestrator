@@ -85,3 +85,9 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 - [x] Verify queue availability and exclusion with actual task and review claims.
 
 Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
+## Integration gate
+
+- [x] Verify equivalent profiles under unrelated names, skipped jobs, stale inputs and replacement gate decisions.
+- [x] Run offline PC dispatcher and worker tests. Exercise installation profiles independently of repository membership.
+- [x] Document the default worker gate and the separate direct Loop exception for newly imported projects.

@@ -675,6 +675,154 @@ function createLoopPanel() {
     );
   }
 
+  // Filter the view independently from the draft. The server receives only
+  // changed bindings and validates the membership version before committing.
+  function repositoryPicker(apps, version, list, save, feedback, submitCatalog) {
+    const search = Object.assign(el("input", "loop-repo-search"), {
+      type: "search",
+      value: "",
+      placeholder: "Buscar repositorio de GitHub",
+    });
+    search.setAttribute("aria-label", "Buscar repositorio de GitHub");
+    const count = span("muted");
+    count.setAttribute("role", "status");
+    const all = button("btn", "", null, "Marcar visibles");
+    all.id = "loop-picker-all";
+    const empty = el("p", "muted");
+    const group = div("loop-app-group");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Repositorios de Loops");
+    list.append(search, div("loop-repo-tools flex", count, all), group, empty);
+    save.id = "loop-picker-save";
+    save.hidden = false;
+    let confirming = false;
+    const entries = apps.map((app) => {
+      const name = githubRepo(app.repo);
+      const included = app.status === "added";
+      const available = app.status === "available" && !!app.key;
+      const input = Object.assign(el("input"), {
+        type: "checkbox",
+        value: app.repo,
+        checked: included,
+        disabled: !included && !available,
+      });
+      const branch = app.branch ? "Rama " + app.branch : "Sin rama base";
+      const description = app.conflict
+        ? "Sin verificar · Revisá el workspace en Stitch"
+        : app.status === "ambiguous"
+          ? "Hay más de un workspace asociado"
+          : app.status === "paused"
+            ? "Proyecto en pausa"
+            : !included && !available
+              ? "No disponible"
+              : app.readOnly || app.branch !== "develop"
+                ? branch + " · Solo lectura"
+                : branch;
+      const badge = el("small", "loop-app-badge");
+      const row = el(
+        "label",
+        "loop-app",
+        input,
+        div("loop-app-info", span("loop-app-name", name), el("small", "", description)),
+        badge,
+      );
+      group.append(row);
+      input.onchange = update;
+      return { app, input, row, badge, included, name };
+    });
+    function changes() {
+      const changed = entries.filter((e) => !e.input.disabled && e.included !== e.input.checked);
+      return { add: changed.filter((e) => !e.included), remove: changed.filter((e) => e.included) };
+    }
+    const visible = () => entries.filter((e) => !e.row.hidden && !e.input.disabled);
+    function update() {
+      confirming = false;
+      const term = search.value.trim().toLowerCase();
+      for (const entry of entries) {
+        const { app, input, row, badge, included, name } = entry;
+        row.hidden = ![app.repo, name].some((n) => n.toLowerCase().includes(term));
+        badge.textContent = input.disabled
+          ? "No disponible"
+          : included
+            ? input.checked
+              ? "En Loops"
+              : "Quitar"
+            : input.checked
+              ? "Agregar"
+              : "Disponible";
+        row.classList.toggle("loop-repo-removing", included && !input.checked);
+      }
+      const rows = visible();
+      all.disabled = !rows.length;
+      all.textContent =
+        rows.length && rows.every((e) => e.input.checked)
+          ? "Desmarcar visibles"
+          : "Marcar visibles";
+      empty.hidden = entries.some((e) => !e.row.hidden);
+      empty.textContent = entries.length
+        ? "No hay repositorios que coincidan."
+        : "No hay repositorios vinculados. Conectá un repositorio de GitHub a un workspace de Stitch.";
+      const { add, remove } = changes();
+      const edits = add.length + remove.length;
+      count.textContent =
+        entries.filter((e) => e.input.checked).length + " de " + entries.length + " seleccionados";
+      save.disabled = !edits || edits > 50;
+      save.textContent = edits ? "Guardar cambios (" + edits + ")" : "Guardar selección";
+      feedback.textContent = edits > 50 ? "Hacé hasta 50 cambios por vez." : "";
+    }
+    all.onclick = () => {
+      const entries = visible();
+      const check = entries.some((e) => !e.input.checked);
+      for (const entry of entries) entry.input.checked = check;
+      update();
+    };
+    search.oninput = update;
+    save.onclick = async () => {
+      if (save.disabled || saving) return;
+      const { add, remove } = changes();
+      if (remove.length && !confirming) {
+        confirming = true;
+        feedback.textContent =
+          "Se quitarán del planificador y del panel: " +
+          remove.map((e) => e.name).join(", ") +
+          ". Se conservan el historial y los workspaces de Stitch.";
+        save.textContent = "Confirmar cambios";
+        return;
+      }
+      const body = new URLSearchParams({
+        action: "select",
+        version,
+        confirm: "select:" + add.length + ":" + remove.length,
+      });
+      for (const { app } of add) body.append("pick", app.key);
+      const removed = new Set(remove.map((e) => e.app.repo));
+      for (const repo of removed) body.append("repo", repo);
+      await submitCatalog(
+        body,
+        save,
+        "Guardando…",
+        "No se pudo confirmar la selección. Volvé a consultar los repositorios.",
+        () => {
+          for (const repo of removed) expanded.delete(repo);
+          for (const { app } of add) expanded.add(app.repo);
+          for (const [key, { p }] of picks) if (removed.has(p.repo)) picks.delete(key);
+          if (removed.has($("repo").value)) $("repo").value = "";
+          if (location.hash === "#loops") {
+            if (!picks.size) reset();
+            else if (removed.has(loop.split("/")[0])) {
+              loop = "";
+              page = 0;
+            }
+            invalidate();
+            loopNotice("Selección guardada. Sincronizando Loops…", false, null, { sync: true });
+          }
+        },
+      );
+    };
+    update();
+    search.focus({ preventScroll: true });
+  }
+
   async function importApps() {
     if (saving) return;
     const path = "/dashboard/loops/apps";
@@ -692,7 +840,7 @@ function createLoopPanel() {
       div("dialog-body", status, list),
       div("loop-modal-footer", feedback, div("dialog-actions flex", cancel, retry, submit)),
     );
-    showDetail("Gestionar apps de Loops", content);
+    showDetail("Elegir repositorios de Loops", content);
     const current = () => content.isConnected && $("detail").open;
     const selected = new Set();
     let available = [];
@@ -722,10 +870,11 @@ function createLoopPanel() {
       submit.disabled = retry.disabled = cancel.disabled = true;
       setListDisabled(true);
     };
-    let apps;
+    let apps, version;
     try {
       const res = await fetchDashboard(path, { signal: AbortSignal.timeout(20000) });
       if (!res) return;
+      if (res.status === 412) return failed("Cambió el catálogo. Volvé a consultar las apps.");
       if (res.status === 409) {
         status.textContent = "Reanudá el orquestador para consultar Stitch.";
         submit.hidden = true;
@@ -736,7 +885,7 @@ function createLoopPanel() {
         return;
       }
       if (!res.ok) throw Error();
-      ({ apps } = await res.json());
+      ({ apps, version } = await res.json());
     } catch {
       if (!current()) return;
       status.textContent = "";
@@ -754,7 +903,7 @@ function createLoopPanel() {
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
     );
     status.textContent = available.length
-      ? "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      ? "Las apps seleccionadas comparten el planificador de integraciones y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
       : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
     submit.hidden = !available.length;
     if (!available.length) cancel.textContent = "Cerrar";
@@ -806,6 +955,13 @@ function createLoopPanel() {
       }
       await refresh();
     };
+
+    if (version) {
+      status.textContent =
+        "Elegí los repositorios de GitHub vinculados a Loops. Los proyectos habilitados pueden consumir créditos, iniciar tareas e integrar PRs aprobados en develop.";
+      repositoryPicker(apps, version, list, submit, feedback, submitCatalog);
+      return;
+    }
 
     let activeConfirm = null;
     const removeApp = (app, confirmBtn, closeConfirm, removeBtn) => {
@@ -1892,7 +2048,7 @@ function createLoopPanel() {
               : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
       $("loop-capacity").title =
-        "En proyectos con lotes, las tareas en curso o pendientes y los PRs abiertos de Loop a develop ocupan espacio en el próximo lote. Las correcciones verificadas reutilizan la rama original.";
+        "En proyectos con integración automática, las tareas en curso o pendientes y los PRs abiertos de Loop a develop cuentan para la próxima integración. Las correcciones verificadas reutilizan la rama original.";
       const globalAlerts = [];
       const urgentGoalAlerts = [];
       const projectAlerts = [];
@@ -1973,7 +2129,7 @@ function createLoopPanel() {
               "p",
               "",
               p.repo +
-                " · Solo lectura. Revisá la rama develop en Stitch y el acceso a GitHub en Gestionar apps.",
+                " · Solo lectura. Revisá la rama develop en Stitch y el acceso a GitHub en Elegir repositorios.",
             ),
           );
         const githubStale = !p.githubError && Boolean(p.githubStale);

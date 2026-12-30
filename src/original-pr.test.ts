@@ -1338,7 +1338,7 @@ test("stale heads, external failures, skipped jobs and new feedback prevent merg
 });
 
 for (const gate of ["Loop", "scope"])
-  test(`an original CI retry reserves the project while waiting for ${gate} admission`, async () => {
+  test(`an original CI retry reserves only its PR while waiting for ${gate} admission`, async () => {
     const s = sandbox(true);
     await s.step();
     await s.step();
@@ -1377,16 +1377,16 @@ for (const gate of ["Loop", "scope"])
     };
     worker.loopAdmission = (_r, num) => gate === "scope" || num === 24;
     await worker.tick([repo]);
-    expect(launches).toEqual([]);
+    expect(launches).toEqual([[24]]);
     expect(worker.findById(failed.id)).toEqual(failed);
     blocked = false;
     worker.loopAdmission = () => true;
     await worker.tick([repo]);
-    expect(launches).toEqual([[23]]);
+    expect(launches).toEqual([[24], [23]]);
   });
 
 for (const requestState of ["ready", "reserved", "waiting for CI"])
-  test(`a direct retry awaiting Loop admission keeps the project reserved when a review request is ${requestState}`, async () => {
+  test(`a direct retry leaves independent work eligible when a review request is ${requestState}`, async () => {
     const s = sandbox(true);
     await s.step();
     await s.step();
@@ -1432,8 +1432,11 @@ for (const requestState of ["ready", "reserved", "waiting for CI"])
     const request = { repo, num: target.number, sha: target.head.sha };
     worker.requests.enqueue(request);
     await worker.tick([repo]);
-    expect(s.calls).toEqual([]);
-    expect(worker.requests.pending(repo)).toEqual([request]);
+    const ready = requestState === "ready";
+    const chosen = ready ? priority : independent;
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0].items).toEqual([{ pr: chosen.number, head_sha: chosen.head.sha }]);
+    expect(worker.requests.pending(repo)).toEqual(ready ? [] : [request]);
     expect(worker.findById(retry.id)).toEqual(retry);
   });
 
@@ -1963,30 +1966,99 @@ test("createVerifiedCommit validates sha, tree, parent count, and ordered parent
 });
 
 test("an admitted project selection reaches the existing CI gate without another reviewer", async () => {
-  for (const changed of [false, true]) {
-    const s = sandbox(false, { fromLoop: true });
-    const w = new ApprovedWorker(new Queue(), () => s.api, fetch, {});
-    w.loopSelected = (r, n, sha, live) => r === repo && n === 23 && sha === source && live === base;
-    if (changed) s.config.mergedHead = corrected;
-    await w.launch({
-      repo,
-      base_sha: base,
-      items: [{ pr: 23, branch, head_sha: source, paths: ["src/style.css"], lines: 2 }],
-    });
-    const [b] = w.all();
-    expect(b.state).toBe(changed ? "hold" : "checking");
-    expect(s.writes).toEqual([]);
-    if (!changed) {
-      expect(b.pr).toBe(23);
-      expect(b.head).toBe(source);
-      expect(b.review).toBeUndefined();
-      expect(batchSummaries([b])[0].selected).toBeTrue();
-      expect(approvedBatch(b)).toBeTrue();
-      expect(approvedBatch({ ...b, base_sha: corrected })).toBeFalse();
-      expect(approvedBatch({ ...b, items: [{ ...b.items[0], head_sha: corrected }] })).toBeFalse();
-      await w.step(b);
-      expect(s.writes).toContain("POST issues/23/labels");
-      expect(s.pr.merged).toBeFalse();
+  for (const path of ["src/style.css", "src/server/soundtrack.ts"])
+    for (const changed of [false, true]) {
+      const s = sandbox(false, { fromLoop: true });
+      const w = new ApprovedWorker(new Queue(), () => s.api, fetch, {});
+      w.loopSelected = (r, n, sha, live) =>
+        r === repo && n === 23 && sha === source && live === base;
+      if (changed) s.config.mergedHead = corrected;
+      await w.launch({
+        repo,
+        base_sha: base,
+        items: [{ pr: 23, branch, head_sha: source, paths: [path], lines: 2 }],
+      });
+      const [b] = w.all();
+      expect(b.state).toBe(changed ? "superseded" : "checking");
+      expect(s.writes).toEqual([]);
+      if (changed) {
+        expect(b.selectionProof).toBeUndefined();
+        expect(b.pr).toBeUndefined();
+        expect(w.findHeld([repo])).toEqual([]);
+      } else {
+        expect(b.pr).toBe(23);
+        expect(b.head).toBe(source);
+        expect(b.review).toBeUndefined();
+        expect(batchSummaries([b])[0].selected).toBeTrue();
+        expect(approvedBatch(b)).toBeTrue();
+        expect(approvedBatch({ ...b, base_sha: corrected })).toBeFalse();
+        expect(
+          approvedBatch({ ...b, items: [{ ...b.items[0], head_sha: corrected }] }),
+        ).toBeFalse();
+        await w.step(b);
+        expect(s.writes).toContain("POST issues/23/labels");
+        expect(s.pr.merged).toBeFalse();
+      }
     }
-  }
+});
+
+test("a direct CI retry reserves its source even after the PR head changes", async () => {
+  const s = sandbox(true);
+  await s.step();
+  await s.step();
+  s.runs.push(s.run(11, "failure"));
+  const retry = await s.step(false);
+  expect(retry.state).toBe("retryQueued");
+  s.pr.head.sha = sha("7");
+  const worker = s.boot();
+  expect(await worker.plan(repo)).toBeUndefined();
+  expect(worker.findById(retry.id)).toEqual(retry);
+});
+
+test("a confirmed failed PC replacement clears the old refusal and leaves siblings eligible", async () => {
+  const s = fallback(true);
+  Object.assign(s.oldRun, { status: "completed", conclusion: "failure" });
+  s.config.hostedJob = {
+    runner_id: 33,
+    labels: ["stitch-pc-12"],
+    steps: [{ conclusion: "failure" }],
+  };
+  s.config.job = "failure";
+  const retry = await s.step(false);
+  expect(retry.state).toBe("retryQueued");
+  expect(retry.pc).toBeUndefined();
+  // A restart can also load a retry written before this fix.
+  const worker = s.boot();
+  worker.save(
+    { ...retry, pc: { run: 11, attempt: 1, checkIds: [44] } },
+    "retryQueued",
+    retry.message,
+  );
+  const sibling = {
+    ...s.pr,
+    number: 24,
+    created_at: "2026-01-01T00:00:00Z",
+    head: { ...s.pr.head, ref: "stitch/other", sha: sha("7") },
+  };
+  worker.client = () => async (path, method, data) => {
+    if (path.startsWith("pulls?state=open")) return [s.pr, sibling];
+    if (path === "pulls/24") return sibling;
+    if (path.startsWith("pulls/24/files?")) return s.api(path.replace("24", "23"));
+    if (path.startsWith("actions/runs?") && path.includes(sibling.head.sha))
+      return { workflow_runs: [] };
+    return s.api(path, method, data);
+  };
+  worker.loopAdmission = (_r, num) => num !== 23;
+  worker.controls.change(
+    new URLSearchParams({ action: "save", revision: "0", limit: "6", batchSize: "1" }),
+    [repo],
+  );
+  const launches: number[][] = [];
+  worker.launch = async (plan) => {
+    launches.push(plan.items.map((i) => i.pr));
+  };
+  await worker.tick([repo]);
+  expect(launches).toEqual([[24]]);
+  expect(worker.findById(retry.id)).toMatchObject({ state: "retryQueued", pr: 23 });
+  expect(worker.findById(retry.id)?.pc).toBeUndefined();
 });

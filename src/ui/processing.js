@@ -47,7 +47,7 @@ function turnExplanation(turns) {
   }
   const reasons = [];
   for (const [status, wait] of [
-    ["active", "que termine otro lote"],
+    ["active", "que termine otra integración"],
     ["pc", "el CI en la PC"],
     ["loop", "la revisión de Loop"],
     ["full", "un turno libre"],
@@ -99,7 +99,7 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
   }
   const entry = div("project-turn", heading);
   if (batch) {
-    const id = "Lote " + batch.id.slice(0, 7);
+    const id = batch.items.map((i) => "#" + i.pr).join(", ");
     const label = status === "pc" ? "Sin ocupar turno" : batchStage(batch)[0];
     const open = button(
       "turn-batch flex",
@@ -114,12 +114,14 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
     entry.append(open);
     if (!reason) {
       const n = batch.items.length;
-      entry.append(span("", n + plural(n, " PR", " PRs") + " en el lote · ", time(batch.started)));
+      entry.append(
+        span("", n + plural(n, " PR", " PRs") + " en integración · ", time(batch.started)),
+      );
     }
   } else if (status === "idle") {
     entry.append(span("", "Sin PRs elegibles"));
   } else if (status === "planning") {
-    entry.append(span("turn-reason", "El worker está evaluando el próximo lote."));
+    entry.append(span("turn-reason", "El worker está evaluando los próximos PRs."));
   } else if (status === "pending") {
     entry.append(
       span("turn-reason", "Sin motivo de espera registrado."),
@@ -157,7 +159,7 @@ function waitSummaryText(turns) {
     const free = parallelBatches - (data.quota.usedTurns ?? activeRepos.length) - reserved;
     parts.push(
       free < 0
-        ? "Se espera que terminen los lotes en curso"
+        ? "Se espera que terminen las integraciones en curso"
         : free
           ? free + plural(free, " turno libre", " turnos libres")
           : "Sin turnos libres",
@@ -190,7 +192,7 @@ function renderTurns() {
   $("turn-count").textContent = "Global · " + used + "/" + parallelBatches + " turnos en uso";
   $("turn-free").textContent =
     (free < 0
-      ? "Se espera que terminen los lotes en curso"
+      ? "Se espera que terminen las integraciones en curso"
       : (free ? free + plural(free, " turno libre", " turnos libres") : "Sin turnos libres") +
         " · 1 integración por proyecto") + (pc ? " · " + pc + " en CI de respaldo" : "");
   $("turn-explanation").textContent = turnExplanation(data.turns);

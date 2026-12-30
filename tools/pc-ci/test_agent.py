@@ -162,7 +162,6 @@ assert not agent.production_step({})
     def test_no_duplicate_write_after_lost_receipt(self):
         import tempfile
         import pathlib
-        from unittest.mock import patch
         writes = []
         def request(repo, path, data=None, method="GET"):
             if method == "POST":
@@ -977,7 +976,7 @@ assert not agent.production_step({})
         def fake_check_output(cmd, timeout=None):
             remote_cmd = extract_remote(cmd)
             commands.append(remote_cmd)
-            if remote_cmd == "bun src/pc-queue.ts":
+            if remote_cmd == "bun src/pc-queue.ts offers":
                 return b"[]"
             return b'{"projects":[],"fallback":[],"requests":[],"loopChecks":[]}'
 
@@ -997,7 +996,7 @@ assert not agent.production_step({})
                 raise subprocess.CalledProcessError(1, cmd)
             if remote_cmd == "bun src/pc-queue.ts managed":
                 return b'{"projects":["franprince/managed-demo"],"fallback":["franprince/managed-demo"],"loopChecks":[]}'
-            if remote_cmd == "bun src/pc-queue.ts":
+            if remote_cmd == "bun src/pc-queue.ts offers":
                 return json.dumps([failure_req]).encode()
             raise AssertionError(f"Unexpected remote command: {remote_cmd}")
 
@@ -1043,24 +1042,24 @@ assert not agent.production_step({})
             a.NATIVE.clear()
             a.NATIVE.update(saved_native)
 
-        self.assertEqual(commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts"])
+        self.assertEqual(commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts offers"])
         self.assertEqual(legacy_commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed"])
         self.assertEqual(legacy_processed, [legacy_req])
-        self.assertEqual(failure_commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts"])
+        self.assertEqual(failure_commands, ["bun src/pc-queue.ts snapshot", "bun src/pc-queue.ts managed", "bun src/pc-queue.ts offers"])
         self.assertEqual(failure_processed, [failure_req])
         self.assertIn(f"`{main_query}`", readme, f"tools/pc-ci/README.md must document `{main_query}`")
         self.assertIn("`bun src/pc-queue.ts managed`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts managed`")
-        self.assertIn("`bun src/pc-queue.ts`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts`")
+        self.assertIn("`bun src/pc-queue.ts offers`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts offers`")
 
         sentences = re.split(r"(?<=[.!?])\s+", readme)
         legacy_sentences = [s for s in sentences if "worker anterior devuelve una lista" in s]
         self.assertEqual(len(legacy_sentences), 1, "tools/pc-ci/README.md must describe the legacy worker list response")
         self.assertIn("reutiliza esa lista", legacy_sentences[0], "legacy list sentence must state that the agent reuses that list")
-        self.assertNotIn("luego `bun src/pc-queue.ts` por separado", legacy_sentences[0], "legacy list sentence must not claim requests are queried separately")
+        self.assertNotIn("luego `bun src/pc-queue.ts offers` por separado", legacy_sentences[0], "legacy list sentence must not claim requests are queried separately")
         failure_sentences = [s for s in sentences if "Si la instantánea falla" in s]
         self.assertEqual(len(failure_sentences), 1, "tools/pc-ci/README.md must describe the snapshot failure fallback")
         self.assertIn("`bun src/pc-queue.ts managed`", failure_sentences[0], "snapshot failure sentence must mention managed fallback")
-        self.assertIn("`bun src/pc-queue.ts` por separado", failure_sentences[0], "snapshot failure sentence must mention separate requests fallback")
+        self.assertIn("`bun src/pc-queue.ts offers` por separado", failure_sentences[0], "snapshot failure sentence must mention separate requests fallback")
         self.assertNotIn("worker anterior devuelve una lista", failure_sentences[0], "snapshot failure sentence must not conflate legacy list responses with separate requests")
 
     def test_main_falls_back_to_separate_requests_when_stale_snapshot_refresh_fails(self):
@@ -1255,3 +1254,20 @@ assert not agent.production_step({})
             with self.assertRaisesRegex(ValueError, "Invalid thermal inspection"):
                 a.queue(decline="not-a-valid-hex-id")
             run.assert_not_called()
+
+
+class GroupPickup(unittest.TestCase):
+    def test_offer_claim_and_release_commands_are_scoped_to_one_receipt(self):
+        offer, token = "a" * 64, "b" * 64
+        with patch.dict(os.environ, {"STITCH_SSH": "test-host"}), patch.object(
+                subprocess, "check_output", side_effect=[b"[]", ('"' + token + '"').encode(), b"true"]) as ssh:
+            self.assertEqual(a.queue(), [])
+            self.assertEqual(a.queue(group=("claim-group", offer)), token)
+            self.assertTrue(a.queue(group=("release-group", token)))
+            for invocation, suffix in zip(ssh.call_args_list, [
+                    "offers", "claim-group " + offer, "release-group " + token]):
+                self.assertTrue(invocation.args[0][-1].endswith("pc-queue.ts " + suffix))
+            for operation, key in [("claim-group", "bad"), ("other", offer)]:
+                with self.assertRaises(ValueError):
+                    a.queue(group=(operation, key))
+            self.assertEqual(ssh.call_count, 3)

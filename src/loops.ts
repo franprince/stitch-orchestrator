@@ -9,6 +9,8 @@ import {
   closed,
   type LoopAPI,
   type LoopTask,
+  linkedPRs,
+  linksPR,
   occupiesTurn,
   Refused,
   type Solution,
@@ -109,10 +111,21 @@ const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) =>
   /^\d+$/.test(raw) && /^([1-9]|1[0-9]|20)$/.test(raw.replace(/^0+(?=\d)/, ""));
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
+function backlogLimit(env: Record<string, string | undefined> = process.env) {
+  const raw = env.LOOP_OPEN_PR_LIMIT?.trim();
+  if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) return 10;
+  return Number(raw);
+}
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
-type AutomaticPlan = { repo: string; githubAt: number; plan: Plan; tasks: SelectionTask[] };
+type AutomaticPlan = {
+  draining: boolean;
+  repo: string;
+  githubAt: number;
+  plan: Plan;
+  tasks: SelectionTask[];
+};
 const local = (o: Order): LoopTask => ({
   id: o.item.key,
   title: o.item.title,
@@ -359,12 +372,16 @@ export class Loops {
     if (!snapshot || !this.canAutomate(repo)) return;
     const linked = new Set<number>();
     for (const task of snapshot.board.tasks) {
-      if (!task.pr || task.ambiguousPR) continue;
+      if (
+        !task.pr ||
+        task.ambiguousPR ||
+        snapshot.board.tasks.some((other) => other.id !== task.id && linksPR(other, task.pr))
+      )
+        continue;
       if (
         task.state === "COMPLETED" ||
         (display &&
-          ["ACTIVE", "PENDING", "FAILED", "BLOCKED", "AWAITING_USER_INPUT"].includes(task.state) &&
-          !snapshot.board.tasks.some((other) => other.id !== task.id && other.pr === task.pr))
+          ["ACTIVE", "PENDING", "FAILED", "BLOCKED", "AWAITING_USER_INPUT"].includes(task.state))
       )
         linked.add(task.pr);
     }
@@ -402,7 +419,7 @@ export class Loops {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
     if (!snap || snap.error || !recentSync(snap.at, Date.now())) return false;
-    if (!snap.board.tasks.some((t) => t.pr === num)) return true;
+    if (!snap.board.tasks.some((t) => linksPR(t, num))) return true;
     const project = this.loopPRs(repo);
     return (
       !!project &&
@@ -426,7 +443,7 @@ export class Loops {
     const board = this.boards.get(repo)?.board;
     if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
     if (!this.routineEnabled(repo)) return "api" as const;
-    const task = board.tasks.find((t) => t.pr === num);
+    const task = board.tasks.find((t) => linksPR(t, num));
     if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
     const fallback = this.cycle.reviewState(repo, num, sha);
     if (fallback && !isFinalReview(fallback)) return fallback;
@@ -553,13 +570,18 @@ export class Loops {
     };
   }
 
-  private githubFreshness(now: number) {
+  private githubStamps() {
     const stamps = new Map<string, number>();
     for (const row of this.metrics?.stamps() ?? []) {
       if (!this.repos.includes(row.repo)) continue;
       const parsed = Date.parse(row.stamp);
       stamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
     }
+    return stamps;
+  }
+
+  private githubFreshness(now: number) {
+    const stamps = this.githubStamps();
     const errors = new Map<string, string>();
     for (const status of this.metrics?.syncStatuses() ?? []) {
       if (!this.repos.includes(status.repo) || status.state !== "error") continue;
@@ -697,6 +719,7 @@ export class Loops {
       : [];
     const byRepo = Map.groupBy(pulls, (r) => r.repo);
     const allDismissals = this.decisions?.allDismissals();
+    const limit = backlogLimit(this.automation?.env);
     const projects = inventory.projects.map((p) => {
       const prs = pending.includes(p.repo) ? (byRepo.get(p.repo) ?? []) : undefined;
       const advise = advisorFor(p, prs, now);
@@ -708,6 +731,11 @@ export class Loops {
           ?.filter((r) => r.base === "develop" && r.state === "OPEN" && !r.integrated)
           .map((r) => [r.num, r.title]),
       );
+      const other = prs && this.metrics?.otherOpenPRs(p.repo);
+      const sources = new Set(
+        p.tasks.flatMap(linkedPRs).filter((pr) => openPRs.has(pr) || other?.has(pr)),
+      );
+      const draining = limit > 0 && sources.size >= limit;
       const solutions = p.solutions.map((s) => {
         const advice = advise(s);
         return {
@@ -796,7 +824,25 @@ export class Loops {
             continue;
           }
           const plan = this.decisions!.plan(p.repo, board!, tasks, options, now);
-          if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan, tasks });
+          // Collect outstanding decisions even while new automatic starts are
+          // suspended. Manual orders and the PR cycle use independent paths.
+          if (
+            draining &&
+            (plan.action === "start" || (plan.action === "ask" && !plan.question.routine?.poll))
+          ) {
+            for (const option of options)
+              notes.set(
+                option.key,
+                "Primero se procesan los PRs abiertos de Stitch (" +
+                  sources.size +
+                  "/" +
+                  limit +
+                  ").",
+              );
+            continue;
+          }
+          if (plan.action !== "wait")
+            actions?.push({ repo: p.repo, githubAt, plan, tasks, draining });
           const label = {
             start:
               inventory.active >= inventory.limit ? "Espera turno de Stitch" : "Inicio automático",
@@ -847,12 +893,7 @@ export class Loops {
   viewVersion(now = Date.now()) {
     const credit = this.budget.usage(now);
     const { dataVersion, totalChanges } = this.dbVersion();
-    const githubStamps = new Map<string, number>();
-    for (const row of this.metrics?.stamps() ?? []) {
-      if (!this.repos.includes(row.repo)) continue;
-      const parsed = Date.parse(row.stamp);
-      githubStamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
-    }
+    const githubStamps = this.githubStamps();
     const repoState = this.repos
       .map((repo) => {
         const snap = this.boards.get(repo);
@@ -926,6 +967,14 @@ export class Loops {
   private runChange(form: URLSearchParams, withBoard: boolean) {
     const action = form.get("action");
     const expectedRevision = form.get("revision");
+    function findReadySolution(snap: ReturnType<Loops["snapshot"]>, key: string) {
+      for (const p of snap.projects) {
+        if (!p.ready) continue;
+        const item = p.solutions.find((s) => s.key === key);
+        if (item) return { p, item };
+      }
+      return {};
+    }
     let archivedState:
       | {
           inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">;
@@ -1027,10 +1076,7 @@ export class Loops {
       } else {
         const version = this.dbVersion();
         const snap = this.snapshot(false);
-        const p = snap.projects.find(
-          (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-        );
-        const item = p?.solutions.find((s) => s.key === key);
+        const { p, item } = findReadySolution(snap, key);
         const board = p ? this.boards.get(p.repo)?.board : undefined;
         if (
           expectedRevision !== String(snap.revision) ||
@@ -1068,10 +1114,7 @@ export class Loops {
           const selected: { repo: string; item: Solution }[] = [];
           let validation: "ok" | "stale" | "invalid" = "ok";
           for (const key of picks) {
-            const p = snap.projects.find(
-              (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-            );
-            const item = p?.solutions.find((s) => s.key === key);
+            const { p, item } = findReadySolution(snap, key);
             if (!p || p.readOnly || !item) {
               validation = "stale";
               break;
@@ -1276,7 +1319,7 @@ export class Loops {
     for (const order of snap.pending) {
       const { repo, item } = order;
       if (!this.canStart(repo)) continue;
-      const done = this.turns.claim(repo, "loop");
+      const done = this.turns.claim(repo, "task");
       if (!done) continue;
       try {
         const snapshot = this.boards.get(repo);
@@ -1386,8 +1429,21 @@ export class Loops {
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
             started = true;
           }
+          // A historical link needs no PR turn. Keep missing evidence and live
+          // integrations on the PR path until their ownership is reconciled.
+          const pulls = rows.get(repo) ?? [];
+          const finished = new Set(
+            pulls.filter((r) => r.state === "MERGED" || r.state === "CLOSED").map((r) => r.num),
+          );
           const done = this.turns.planner
-            ? await this.turns.acquire(repo, "loop", current)
+            ? await this.turns.acquire(
+                repo,
+                p.tasks.some((t) => linkedPRs(t).some((pr) => !finished.has(pr))) ||
+                  activeProjectBatch(this.db, repo)
+                  ? "loop"
+                  : "task",
+                current,
+              )
             : this.turns.claim(repo, "loop");
           if (!done) return;
           let batchReady = false;
@@ -1422,7 +1478,7 @@ export class Loops {
               claimReview,
               board: snapshot.board,
               tasks: p.tasks,
-              rows: rows.get(repo) ?? [],
+              rows: pulls,
               history: history.get(repo) ?? [],
               current,
               signal: abort.signal,
@@ -1536,17 +1592,19 @@ export class Loops {
             .filter((r) => r.base === "develop")
             .map((r) => r.num),
         );
+        for (const pr of this.metrics.otherOpenPRs(repo)) open.add(pr);
         const branches = new Set<number>();
         let preparing = 0;
         for (const task of tasks) {
-          if (task.pr && open.has(task.pr)) branches.add(task.pr);
-          else if (busy(task) || task.state === "PENDING") preparing++;
+          const linked = linkedPRs(task).filter((pr) => open.has(pr));
+          for (const pr of linked) branches.add(pr);
+          if (!linked.length && (busy(task) || task.state === "PENDING")) preparing++;
         }
         room.set(repo, cycle.batchSize() - branches.size - preparing);
       }
     }
     const startsByRepo = new Map<string, Solution[]>();
-    for (const { repo, githubAt, plan: initial, tasks } of actions) {
+    for (const { repo, githubAt, plan: initial, tasks, draining } of actions) {
       if (signal?.aborted) break;
       if (initial.action === "start" && active >= snap.limit) continue;
       const poll = initial.action === "ask" && initial.question.routine?.poll;
@@ -1561,7 +1619,7 @@ export class Loops {
       if (!snapshot || !this.repos.includes(repo)) continue;
       const { board } = snapshot;
       if (!poll && !this.canStart(repo)) continue;
-      const done = this.turns.claim(repo, "loop");
+      const done = this.turns.claim(repo, "task");
       if (!done) continue;
       try {
         const first = initial.options[0];
@@ -1651,6 +1709,7 @@ export class Loops {
           }
           if (
             plan.action !== "start" ||
+            draining ||
             !this.canStart(repo) ||
             active >= snap.limit ||
             started.length >= (room.get(repo) ?? Infinity)

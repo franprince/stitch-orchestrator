@@ -1,5 +1,9 @@
 # PC fallback for existing PR workflows
 
+Status — Done
+
+Rollout — [Pending next image refresh](tasks.md#rollout)
+
 Fran authorized implementation, merge, deployment and verification across the managed registry including new imports. Keep private billing recovery on the PC and preserve GitHub as the first runner. Use existing PR jobs and required checks. Preserve manual production publication and existing review and API budgets. No arbitrary account scans or execution of a checkout on the host.
 
 1. Discover compatible Ubuntu workflows on develop, preserving names, steps, conditions, dependencies and deployment jobs. Adapt only the PR trigger and runner selection through a verified setup PR. Exclude privileged or ambiguous configurations.
@@ -69,3 +73,7 @@ A short cool interval can resume the monitored dispatcher and a running guest. S
 ## Early end to a thermal inspection
 
 For every managed Loop PR and group, keep ten minutes as a maximum. When the PC verifies the exact failed first attempt and rules out a thermal timeout, resume normal failure handling on the next cycle. Unavailable or incomplete evidence keeps the bounded wait. Never count a negative decision as a passed check, authorize a rerun from it or reuse it for another job, commit pair or project.
+
+## CI runtime follow-up
+
+Reduce time per check without weakening the release or PC verification gates. New PC images should provide the media tools used by managed CI before a job starts.

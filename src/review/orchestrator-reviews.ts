@@ -65,14 +65,11 @@ type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 type PreflightResult =
   { ok: true; api: API } | { ok: false; response: { result: string; retryAt?: number } };
 
-function feedbackBlocked(feedback: Feedback) {
-  return (
-    feedback.requested ||
-    feedback.verdict === "block" ||
-    feedback.verdict === "pending" ||
-    feedback.summary?.state === "UNKNOWN" ||
-    feedback.summary?.state === "FINDINGS"
-  );
+function feedbackWait(feedback: Feedback) {
+  if (feedback.requested || feedback.verdict === "block" || feedback.summary?.state === "UNKNOWN")
+    return "blocked";
+  if (feedback.summary?.state === "RUNNING") return "waiting";
+  if (feedback.verdict === "pending") return "review_pending";
 }
 
 // Codex mentions have no batch, integration candidate or recovery path.
@@ -287,17 +284,27 @@ export class OrchestratorReviews {
     }
   }
 
+  nextRefreshAt() {
+    const last = this.db
+      .query<{ requested: number }, []>(
+        "SELECT requested FROM orchestrator_refreshes ORDER BY requested DESC LIMIT 1",
+      )
+      .get();
+    return last ? last.requested + 5 * 60_000 : 0;
+  }
+
   private async refresh(api: API, row: Row, base: string, current: () => boolean) {
     const { num, sha } = row;
-    // Do not churn through a queue of updates while GitHub syncs a new head.
-    if (
-      this.db
-        .query("SELECT 1 FROM orchestrator_refreshes WHERE requested>? LIMIT 1")
-        .get(Date.now() - 300000)
-    )
+    // An existing write for this head may still be in flight. Only a wait
+    // before dispatching a different update can safely yield the selection.
+    if (this.nextRefreshAt() > Date.now()) {
+      if (this.db.query("SELECT 1 FROM orchestrator_refreshes WHERE num=? AND sha=?").get(num, sha))
+        return "waiting";
       return "refreshing";
+    }
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
-    if (feedbackBlocked(feedback)) return "blocked";
+    const wait = feedbackWait(feedback);
+    if (wait) return wait;
     const [pr, develop] = await Promise.all([api("pulls/" + num), api("branches/develop")]);
     if (
       !writablePR(pr, ownRepo, num, sha) ||
@@ -364,7 +371,8 @@ export class OrchestratorReviews {
     if (pr.base.sha !== base) return this.refresh(api, row, base, current);
     if (action?.status === "ready") return (await this.send(num, sha, current)).result;
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
-    if (feedbackBlocked(feedback)) return "blocked";
+    const wait = feedbackWait(feedback);
+    if (wait) return wait;
     const existing = this.opinion(num, sha, base);
     if (existing && existing.verdict !== "ok") return "inconclusive";
     if (feedback.verdict !== "ok") {
@@ -459,7 +467,8 @@ export class OrchestratorReviews {
       }
       if (existing.verdict !== "ok" || existing.digest !== feedback.digest) return "blocked";
     }
-    if (row.reviewDecision === "REVIEW_REQUIRED" || pr.mergeable === false) return "blocked";
+    if (pr.mergeable === false) return "blocked";
+    if (row.reviewDecision === "REVIEW_REQUIRED") return "review_pending";
     if (pr.mergeable !== true || pr.mergeable_state === "unknown") return "checking";
     return (
       await this.merge(num, sha, current, { base, branch: pr.head.ref, digest: feedback.digest })
