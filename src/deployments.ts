@@ -1,6 +1,6 @@
-import { ownRepo } from "./loop-api";
+import { deploymentProjects } from "./project-profiles";
 
-const projects = [ownRepo, "bookmark-save"];
+const projects = deploymentProjects;
 const states = new Set([
   "done",
   "running",

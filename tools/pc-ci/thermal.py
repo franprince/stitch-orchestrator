@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -69,14 +70,33 @@ def capacity():
     group = service_group()
     reading = sample()
     result = size(reading, len(os.sched_getaffinity(0)), quota(group), service_memory(group))
-    # A single cool reading is insufficient during recovery. The supervisor
-    # permits allocations only after continuous headroom, including at JIT time.
-    gate = os.environ.get("STITCH_CAPACITY_FD")
-    if result is None or not gate or os.pread(int(gate), 1, 0) != b"1":
+    # A limited dispatcher can resume in four seconds. Starting a fresh
+    # guest needs the full stable interval, just like a thermal retry.
+    if result is None or not retry_ready():
         print("Stitch CI waiting for capacity: %.1f C, load %.2f, available %.1f GiB" % reading,
               flush=True)
         raise RuntimeError("insufficient guest capacity")
     return result
+
+
+# Bytes 0 and 1 indicate normal operation and sustained headroom respectively.
+# The rest holds complete stop intervals, in UTC.
+INTERVAL_RECORD = struct.Struct("!dd")
+
+
+def retry_ready():
+    gate = os.environ.get("STITCH_CAPACITY_FD")
+    return bool(gate and os.pread(int(gate), 2, 0) == b"11")
+
+
+def trace_offset():
+    return max(2, os.fstat(int(os.environ["STITCH_CAPACITY_FD"])).st_size)
+
+
+def stops_since(offset):
+    fd = int(os.environ["STITCH_CAPACITY_FD"])
+    data = os.pread(fd, max(0, trace_offset() - offset), offset)
+    return list(INTERVAL_RECORD.iter_unpack(data))
 
 
 def hottest_package(hwmon=Path("/sys/class/hwmon")):
@@ -123,8 +143,34 @@ class Supervisor:
         self.cool_since = None
         self.last = None
         self.report_at = 0
+        self.hot_start = None
+        self.stable_since = None
+
+    def record(self, now, reading):
+        # Lost telemetry or a gap cannot prove continuous thermal suspension.
+        if self.last is not None and now - self.last >= 2 * INTERVAL:
+            self.hot_start = self.stable_since = None
+        if reading is None or reading[0] >= THROTTLE_C or reading[2] < 1:
+            self.stable_since = None
+        elif self.stable_since is None:
+            self.stable_since = now
+        ready = self.stable_since is not None and now - self.stable_since >= COOLDOWN
+        os.pwrite(self.gate, b"1" if ready else b"0", 1)
+        if self.agent is None or reading is None:
+            self.hot_start = None
+        elif reading[0] >= PAUSE_C:
+            if self.hot_start is None:
+                self.hot_start = (now, time.time())
+        elif self.hot_start is not None:
+            start, wall = self.hot_start
+            self.hot_start = None
+            end = time.time()
+            if now - start >= INTERVAL and abs((end - wall) - (now - start)) < 1:
+                data = INTERVAL_RECORD.pack(wall, end)
+                os.pwrite(self.gate, data, os.fstat(self.gate).st_size)
 
     def tick(self, now, reading):
+        self.record(now, reading)
         if self.last is not None and now - self.last >= 2 * INTERVAL:
             self.cool_since = None
         self.last = now

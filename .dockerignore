@@ -1,6 +1,14 @@
 *
 !src/
 !src/*.ts
+!src/project-profiles.json
+!src/review/
+!src/review/**
+src/review/**/*.test.ts
+src/review/*.test.ts
+src/review/pc/
+src/review/tools/
+src/review/preview.ts
 !src/release-template.md
 !src/integration-template.md
 !src/ui/

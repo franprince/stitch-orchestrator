@@ -27,3 +27,11 @@ Bun 1.4.5 passed frozen installation, Biome, type checking and 1,238 tests. The 
 - [x] Verify mixed group recovery, review boundaries and single-attempt accounting.
 
 Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 Bun tests and 73 offline PC CI tests. The tests simulated provider responses. Production rollout and verification remain separate.
+
+- [x] Verify that pending reviews can make progress alongside a retry waiting for admission without selecting or clearing the reserved source.
+
+The three scheduler scenarios cover a ready priority request, a reserved source and a request waiting for CI. Local verification passed with 1,382 Bun tests, 101 PC tests, Biome and TypeScript. Verify automatic planning separately after rollout.
+
+## Manual review and recovery
+
+- [x] Exercise manual assessment, timeout, blocked PR, queued repair and cross-project session isolation. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.

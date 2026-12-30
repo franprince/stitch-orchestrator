@@ -14,12 +14,12 @@ import { createLimiter, mapWithConcurrency, runWithConcurrency } from "./concurr
 import { GITHUB_OWNER } from "./config";
 import { type API, changesRequested, GitHubError, github, githubRetryAt } from "./github";
 import { pcWait } from "./pc-ci";
-import { disconnectRequest } from "./pc-queue";
-import { builtins, fullName, type Repo } from "./queue";
+import { disconnectRequest, latestRelease } from "./pc-queue";
+import { projectProfile, releaseRunner } from "./project-profiles";
+import { fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
 import { formatReleaseReason, type ReleaseReason } from "./reasons";
 import { buildNotes, comparison, type Notes, renderNotes } from "./release-notes";
-
 import { defaultPolicy, nightly, ReleasePolicies } from "./release-policy";
 import {
   applyRefresh,
@@ -36,8 +36,21 @@ import {
   releaseTitle,
   validSha,
 } from "./release-recovery";
+import { RepoTurns } from "./repo-turns";
 
 export { nightly };
+
+const LEGACY_CREATION_INTERRUPTED_MESSAGE = "Creation interrupted. Inspect branch before retrying.";
+
+export function isCreationInterruptedRelease(
+  x: Pick<Release, "reason" | "message"> | null | undefined,
+): boolean {
+  return Boolean(
+    x &&
+      (x.reason?.code === "creation_interrupted" ||
+        x.message === LEGACY_CREATION_INTERRUPTED_MESSAGE),
+  );
+}
 
 class ConcurrentRelease extends Error {}
 type MonitorResult = {
@@ -120,7 +133,7 @@ export async function gate(x: Release, api: API): Promise<GateResult> {
       pr: x.pr,
       base: "main",
       branch: releaseBranch(x),
-      ...((x.refreshed || x.repo === "asaichi-coffee") && {
+      ...((x.refreshed || projectProfile(x.repo).releaseRunner) && {
         fresh: {
           base: x.main!,
           since: x.ciStart ?? x.start,
@@ -156,24 +169,22 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     };
     return monitorReasonResult("failed", reason, { runUrl });
   }
-  if (x.repo === "asaichi-coffee") {
+  const policy = projectProfile(x.repo).release;
+  if (policy?.kind === "smoke") {
     const smoke = runs.find(
       (r: any) =>
         r.path === ".github/workflows/post-deploy-smoke.yml" && r.conclusion === "success",
     );
-    return ["checks.yml", "post-deploy-smoke.yml"].every((file) => findSuccessfulRun(runs, file))
+    return policy.files.every((file) => findSuccessfulRun(runs, file))
       ? { state: "done", runUrl: actionsRunUrl(x.repo, smoke) }
       : { state: "monitoring" };
   }
-  if (x.repo === "brave-video-downloader" || x.repo === "spoty-stats") {
+  if (policy?.kind === "jobs") {
     const file = workflows[x.repo];
     const run = findSuccessfulRun(runs, file);
     if (!run) return { state: "monitoring" };
     const runUrl = actionsRunUrl(x.repo, run);
-    const expected =
-      x.repo === "brave-video-downloader"
-        ? ["Koma tests", "Publish Koma"]
-        : ["verify", "Production health"];
+    const expected = policy.jobs;
     const missing = await missingJobs(api, run.id, merged, expected);
     if (missing.length) {
       const reason: ReleaseReason = {
@@ -184,7 +195,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     }
     return { state: "done", runUrl };
   }
-  if (x.repo !== "nihongo-renshuu") return { state: "monitoring" };
+  if (policy?.kind !== "semantic") return { state: "monitoring" };
   const tip = await api("commits/main");
   if (
     tip.sha !== merged &&
@@ -207,8 +218,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   const releaseRun = runs.find(
     (r: any) => r.path === ".github/workflows/release.yml" && r.conclusion === "success",
   );
-  if (!["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file)))
-    return { state: "monitoring" };
+  if (!policy.files.every((file) => findSuccessfulRun(runs, file))) return { state: "monitoring" };
   const runUrl = actionsRunUrl(x.repo, releaseRun);
   const deployments = await api("deployments?environment=Production&sha=" + tip.sha);
   const prod = deployments.find((d: any) => d.sha === tip.sha && d.environment === "Production");
@@ -221,6 +231,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     : { state: "monitoring", runUrl };
 }
 export class Releases {
+  turns = new RepoTurns();
   readonly controls: ReviewControls;
   readonly policies: ReleasePolicies;
   private expected = new WeakMap<Release, string>();
@@ -351,7 +362,7 @@ export class Releases {
   enqueue(repo: Repo, version: string, now = new Date(), onlyPR?: number) {
     if (
       (onlyPR !== undefined && (!Number.isSafeInteger(onlyPR) || onlyPR < 1)) ||
-      !Object.hasOwn(builtins, repo) ||
+      !projectProfile(repo).release ||
       !Object.hasOwn(workflows, repo) ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)*$/.test(version) ||
       version.length > 80
@@ -376,7 +387,7 @@ export class Releases {
   // The owner PC checks the billing and runner-loss annotations. Independently
   // bind its report to the latest release and attempt before reserving a retry.
   async recoverRunner(hostedRun: number, pcRun: number, now = Date.now()) {
-    const repo = "asaichi-coffee";
+    const repo = releaseRunner;
     const current = () => disconnectRequest(this.db, [repo], [repo], now);
     const q = current();
     if (!q || q.run !== hostedRun || q.disconnectRun !== pcRun || this.listActive([repo]).length)
@@ -492,13 +503,8 @@ export class Releases {
     return this.db
       .transaction(() => {
         if (this.controls.stopped(repo) || this.listActive([repo]).length) return false;
-        const row = this.db
-          .query<{ data: string }, [string]>(
-            "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
-          )
-          .get(repo);
-        if (!row) return false;
-        const prior: Release = JSON.parse(row.data);
+        const prior = latestRelease(this.db, repo);
+        if (!prior) return false;
         if (prior.version !== version || !["blocked", "failed"].includes(prior.state)) return false;
         const { timeoutMinutes, retries, retryMinutes } = this.policies.get(repo);
         const x: Release = {
@@ -520,7 +526,7 @@ export class Releases {
               : x.write || x.resumeCreation
                 ? "creating"
                 : "queued";
-        if (next === "queued" && x.reason?.code === "creation_interrupted") return false;
+        if (next === "queued" && isCreationInterruptedRelease(x)) return false;
         this.save(x, next);
         return true;
       })
@@ -1060,13 +1066,19 @@ export class Releases {
     }
     const limit = createLimiter(concurrency);
     await mapWithConcurrency([...byRepo.values()], concurrency, async (items) => {
-      for (const x of items) {
-        try {
-          this.expected.set(x, JSON.stringify(x));
-          await this.step(x, now.getTime(), concurrency, limit);
-        } catch (e) {
-          console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
+      const done = this.turns.claim(items[0].repo, "release");
+      if (!done) return;
+      try {
+        for (const x of items) {
+          try {
+            this.expected.set(x, JSON.stringify(x));
+            await this.step(x, now.getTime(), concurrency, limit);
+          } catch (e) {
+            console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
+          }
         }
+      } finally {
+        done();
       }
     });
   }

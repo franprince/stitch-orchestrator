@@ -18,3 +18,21 @@ the launch arguments. Update the installed service only between jobs and follow
 the existing combined PR through the worker and GitHub without editing its queue.
 
 Add a throttled phase to the supervisor and share its admission state with the agent. Verify cooldown, host safety boundaries, process isolation and service continuity.
+
+Record completed hot intervals via the private supervisor descriptor, persist only
+the relevant guest's evidence and use the worker's expiring Loop queue for a
+bounded inspection window. Validate the exact run, attempt and job in the agent.
+Reserve once before POST, survive ambiguous replies, and verify the second attempt
+and the first attempt's evidence before acknowledging a successful replacement.
+
+## Per-job timings
+
+Emit monotonic phase markers in the service journal. Join supervisor transitions by service invocation offline. Fetch step timestamps only from the operator CLI. Test incomplete records, duplicate transitions, runner identity and failure paths.
+
+Render one report locally and behind the dashboard session. A separate user timer reads the journal and caches Actions metadata. Transfer bounded JSON over existing SSH only after worker rollout. Verify escaping, idle and stale states, and live capture.
+
+Use the supervisor's existing continuous temperature flag for every new guest. Retain the faster resume path for an existing one-core guest. Exercise initial admission, recovery, short bursts, sample gaps and unavailable sensors without touching real hardware limits.
+
+## Early end to a thermal inspection
+
+Identify the pending inspection by the project, PR, branch, both commits, original assignment and failed run, job and deadline. The dispatcher rechecks eligibility and sends a negative decision over its existing SSH channel. Store it apart from successful check receipts and expire it with that inspection. Preserve the existing retry proof and fall back to the original deadline with older agents or uncertain evidence.

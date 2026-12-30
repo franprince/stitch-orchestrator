@@ -1,19 +1,13 @@
 import type { API } from "./github";
+import { presets } from "./project-profiles";
 import type { Repo } from "./queue";
 
-export const checks: Record<Repo, string[]> = {
-  "nihongo-renshuu": ["Verify"],
-  "spoty-stats": ["verify"],
-  "asaichi-coffee": ["Verify", "Integration tests", "Security audit", "Container image"],
-  "brave-video-downloader": ["Koma tests"],
-};
-export const workflows: Partial<Record<Repo, string>> = {
-  "nihongo-renshuu": "ci.yml",
-  "brave-video-downloader": "ci.yml",
-  "asaichi-coffee": "checks.yml",
-  "spoty-stats": "deployment-persistence.yml",
-};
-
+export const checks: Record<Repo, string[]> = Object.fromEntries(
+  [...presets].map(([r, p]) => [r, p.jobs]),
+);
+export const workflows: Partial<Record<Repo, string>> = Object.fromEntries(
+  [...presets].map(([r, p]) => [r, p.workflow]),
+);
 export const prRunsPath = (head: string) =>
   "actions/runs?event=pull_request&head_sha=" + head + "&per_page=100";
 

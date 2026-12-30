@@ -11,21 +11,23 @@ import tempfile
 import time
 from urllib.parse import urlencode
 
+from profiles import BRANCHES, CONTROL, PROJECTS, RELEASE, RUNNER
 import native
 import production
 import postmerge
+import thermal_retry
 from enroll import OWNER, PROJECT, SETUP, TEMPLATE, VERIFY, WORKFLOW, green, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
 LABEL = "stitch-ci-pc"
-REPOS = {OWNER + "/" + repo for repo in (
-    "asaichi-coffee", "nihongo-renshuu", "spoty-stats", "video-downloader-plugin"
-)}
+REPOS = {OWNER + "/" + profile.get("slug", key) for key, profile in PROJECTS.items()}
+RELEASE_REPO = OWNER + "/" + RUNNER
+INTEGRATION = BRANCHES["integration"]
 MANAGED = set()
 NATIVE = set()
 BILLING = ("The job was not started because recent account payments have failed "
            "or your spending limit needs to be increased.")
-STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"}
+STORE_JOBS = set(RELEASE["jobs"])
 
 
 def target_base(q):
@@ -47,7 +49,7 @@ def target_base(q):
         if q.get("dependabot") is True and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"]):
             return "develop"
         if (q.get("loop") is True or q.get("batch") is True) and re.fullmatch(
-                r"(?:stitch/|claude/stitch-)[a-zA-Z0-9_./+-]+", q["branch"]):
+                r"(?:stitch/|" + re.escape(INTEGRATION) + r")[a-zA-Z0-9_./+-]+", q["branch"]):
             return "develop"
         return None
     if q["repo"] in MANAGED:
@@ -67,7 +69,7 @@ def target_base(q):
         return None
     if "dependabot" in q:
         if (q["dependabot"] is True and "releaseDevelop" not in q
-                and q["repo"] == OWNER + "/asaichi-coffee"
+                and q["repo"] == RELEASE_REPO
                 and q["workflow"] == ".github/workflows/checks.yml"
                 and len(q["jobs"]) == 4 and set(q["jobs"]) == STORE_JOBS
                 and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"])
@@ -77,7 +79,7 @@ def target_base(q):
         return None
     if "releaseDevelop" not in q:
         return "develop"
-    if (q["repo"] == OWNER + "/asaichi-coffee"
+    if (q["repo"] == RELEASE_REPO
             and q["workflow"] == ".github/workflows/checks.yml"
             and len(q["jobs"]) == 4 and set(q["jobs"]) == STORE_JOBS
             and re.fullmatch(r"release/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", q["branch"])
@@ -108,7 +110,7 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False, completion=None, ack=None, recover=None):
+def queue(managed=False, completion=None, ack=None, recover=None, decline=None):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
@@ -118,6 +120,10 @@ def queue(managed=False, completion=None, ack=None, recover=None):
         if type(hosted) is not int or type(pc) is not int or not 0 < hosted < pc:
             raise ValueError("Invalid release runs")
         remote += "release-runner.ts %d %d" % (hosted, pc)
+    elif decline is not None:
+        if not re.fullmatch("[a-f0-9]{64}", decline):
+            raise ValueError("Invalid thermal inspection")
+        remote += "pc-queue.ts decline-thermal " + decline
     elif ack is not None:
         if not re.fullmatch("[a-f0-9]{64}", ack):
             raise ValueError("Invalid Loop request")
@@ -136,7 +142,7 @@ def queue(managed=False, completion=None, ack=None, recover=None):
          "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion or recover else 25)
     if recover is not None:
         return json.loads(output) is True
-    if not completion and ack is None:
+    if not completion and ack is None and decline is None:
         return json.loads(output)
 
 
@@ -147,7 +153,7 @@ def projects(result=None, key="projects"):
         return set()
     return {name for name in result.get(key, [])
             if isinstance(name, str) and PROJECT.fullmatch(name)
-            and (key == "fallback" or (name not in REPOS and name != OWNER + "/stitch-orchestrator"))}
+            and (key == "fallback" or (name not in REPOS and name != OWNER + "/" + CONTROL))}
 
 
 def member(repo):
@@ -226,19 +232,78 @@ def rejected(q, run, jobs, get):
     return bool(ids) and sorted(ids) == sorted(q["checkIds"]) and sorted(seen) == sorted(q["jobs"])
 
 
-def direct_run(q, run):
+def direct_run(q, run, attempt=1):
     actor = run.get("actor") or {}
-    return (q["repo"] == OWNER + "/bookmark-save" and q.get("loop") is True
+    return (q["repo"] in MANAGED and q.get("loop") is True
             and q["branch"].startswith("stitch/") and same_run(q, run)
-            and len(run["pull_requests"]) == 1 and run["run_attempt"] == 1
+            and len(run["pull_requests"]) == 1 and run["run_attempt"] == attempt
             and (actor.get("login") == OWNER or
                  (actor.get("login") == "google-labs-stitch[bot]" and actor.get("id") == 315546542)))
+
+
+def thermal_receipt(q):
+    return HOME / "dispatched" / ("thermal-%d" % q["thermal"]["run"])
+
+
+def thermal_target(q, history, content, get):
+    """Reprove the first PC assignment before retry, pickup and confirmation."""
+    latest = history[0]
+    failed = q["thermal"]
+    attempt = latest["run_attempt"]
+    if (q.get("loop") is not True or q["repo"] not in MANAGED or q["repo"] in REPOS
+            or target_base(q) != "develop" or not same_run(q, latest)
+            or len(latest["pull_requests"]) != 1 or latest["id"] != failed["run"]
+            or any(type(failed[k]) is not int or failed[k] <= 0 for k in ("run", "job", "until"))
+            or attempt not in (1, 2) or (attempt == 2 and latest["triggering_actor"]["login"] != OWNER)):
+        return
+    if q.get("direct"):
+        if (content != TEMPLATE or not direct_run(q, latest, attempt)
+                or q["run"] != latest["id"] or q["checkIds"] != [failed["job"]] or q["attempt"] != 1):
+            return
+        target = "stitch-direct-%d" % latest["id"]
+    else:
+        if (len(history) < 2 or history[1]["id"] != q["run"] or latest["actor"]["login"] != OWNER
+                or latest["id"] <= q["run"] or len(q["checkIds"]) != 1):
+            return
+        jobs = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (q["run"], q["attempt"]))
+        if jobs["total_count"] != 1 or len(jobs["jobs"]) != 1 or not rejected(q, history[1], jobs["jobs"], get):
+            return
+        target = "stitch-pc-%d" % latest["id"]
+    proof = thermal_retry.proven(HOME, q, target, get)
+    return target if proof else proof
+
+
+def thermal_action(q, history, content, get):
+    latest = history[0]
+    target = thermal_target(q, history, content, get)
+    if target is None:
+        return
+    receipt = thermal_receipt(q)
+    if latest["run_attempt"] == 1:
+        if (latest["status"] == "completed" and latest["conclusion"] == "failure"
+                and not receipt.exists() and time.time() * 1000 < q["thermal"]["until"]):
+            if target:
+                return "thermal-retry"
+            if re.fullmatch("[a-f0-9]{64}", q.get("thermalId", "")):
+                return "thermal-declined"
+        return
+    if not target or latest["status"] != "queued" or not receipt.is_file():
+        return
+    data = get("/actions/runs/%d/attempts/2/jobs?per_page=100" % latest["id"])
+    if data["total_count"] != 1 or len(data["jobs"]) != 1:
+        return
+    job = data["jobs"][0]
+    if (job["status"] == "queued" and job["runner_id"] in (0, None) and not job.get("runner_name")
+            and job["run_id"] == latest["id"] and job["run_attempt"] == 2 and job["labels"] == [target]
+            and job["name"] == VERIFY[0] and job["head_sha"] == q["head"]
+            and job["id"] > 0 and job["id"] != q["thermal"]["job"]):
+        return target
 
 
 def decide(q, get):
     repo = q["repo"]
     base = target_base(q)
-    if not base or (base == "develop" and not q.get("dependabot") and not q.get("setup") and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
+    if not base or (base == "develop" and not q.get("dependabot") and not q.get("setup") and not q["branch"].startswith(("stitch/", INTEGRATION))):
         return
     if (repo not in REPOS and repo not in MANAGED and not ("custom" in q and repo in NATIVE)) or get("")["private"] is not True:
         return
@@ -263,7 +328,7 @@ def decide(q, get):
     if not matches or not same_run(q, matches[0]):
         return
     latest = matches[0]
-    if latest["id"] != q["run"] and latest["status"] not in ("queued", "in_progress", "waiting", "pending"):
+    if "thermal" not in q and latest["id"] != q["run"] and latest["status"] not in ("queued", "in_progress", "waiting", "pending"):
         return
     original = next((r for r in matches if r["id"] == q["run"]), None)
     if not original:
@@ -280,11 +345,13 @@ def decide(q, get):
                 return
         elif get(path + q["base"])["sha"] != candidate["sha"]:
             return
+        if "thermal" in q:
+            return thermal_action(q, matches, content, get)
         if q.get("direct"):
             # This job was queued by the pinned selector. Never relabel it or
             # start a different run on the authority of a stale queue entry.
             if (content != TEMPLATE or latest != original or not direct_run(q, latest)
-                    or latest["status"] != "queued" or q["attempt"] != 1):
+                    or latest["status"] not in ("queued", "pending") or q["attempt"] != 1):
                 return
             target = "stitch-direct-%d" % latest["id"]
             payload = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
@@ -324,16 +391,37 @@ def decide(q, get):
         return target
 
 
+def timing(name, phase, **fields):
+    try:
+        print("Stitch timing", json.dumps(dict(runner=name, phase=phase, at=time.monotonic(),
+                                               wall=time.time(), **fields)), flush=True)
+    except OSError:
+        pass  # Reporting must never change runner cleanup or retry behavior.
+
+
 def run_vm(repo, target):
     monitored = os.environ.get("STITCH_MONITORED") == "1"
     if monitored:
         import thermal
         thermal.capacity()  # Defer before registering a JIT runner.
     name = "stitch-" + secrets.token_hex(8)
+    timing(name, "jit", repo=repo, target=target, monitored=monitored)
+    try:
+        dispatch_vm(repo, target, monitored, name)
+    except Exception as exc:
+        timing(name, "end", host=type(exc).__name__)
+        raise
+    timing(name, "end", host="returned")
+
+
+def dispatch_vm(repo, target, monitored, name):
+    if monitored:
+        import thermal
     response = api(repo, "/actions/runners/generate-jitconfig", {
         "name": name, "runner_group_id": 1, "labels": [target], "work_folder": "_work",
     }, "POST")
     runner_id = response["runner"]["id"]
+    timing(name, "prepare", runner_id=runner_id)
     try:
         with tempfile.NamedTemporaryFile(dir=os.environ.get("XDG_RUNTIME_DIR")) as disk:
             config = response["encoded_jit_config"].encode("ascii")
@@ -344,13 +432,21 @@ def run_vm(repo, target):
                 cores, mib = thermal.capacity()
                 env.update(STITCH_CPUS=str(cores), STITCH_MIB=str(mib))
                 print("Stitch CI VM", repo, target, cores, "vCPU", mib, "MiB", flush=True)
+            trace = None
+            if monitored and repo in MANAGED and re.fullmatch(r"stitch-(?:direct|pc)-[0-9]+", target):
+                trace = thermal.trace_offset()
             # No host mounts, host sockets, SSH agent, gh token or forwarded ports.
+            timing(name, "vm", cores=cores if monitored else 4, mib=mib if monitored else 6144)
             subprocess.run([str(HOME / "vm.sh"), "-drive",
                             "file=base.qcow2,if=virtio,format=qcow2,snapshot=on",
                             "-drive", "file=" + disk.name + ",format=raw,if=virtio,readonly=on",
                             "-serial", "null"], check=True, cwd=HOME,
                            env=env, timeout=3900)
+            timing(name, "exit")
+            if trace is not None:
+                thermal_retry.record(HOME, repo, target, runner_id, name, thermal.stops_since(trace))
     finally:
+        timing(name, "cleanup")
         # JIT runners normally disappear on completion. Clean up an unused registration.
         runners = api(repo, "/actions/runners?per_page=100")["runners"]
         if any(r["id"] == runner_id and r["name"] == name and not r["busy"] for r in runners):
@@ -376,6 +472,25 @@ def process(q, eligible=None):
         return False
     if not current(q, api(repo, "/pulls/%d" % q["pr"])):
         return False
+    if action == "thermal-declined":
+        if decide(q, lambda path: api(repo, path)) != action:
+            return False
+        queue(decline=q["thermalId"])
+        return True
+    if action == "thermal-retry":
+        import thermal
+        if not thermal.retry_ready():
+            return False
+        thermal.capacity()
+        # The request may have expired or the branch advanced during proof.
+        if (decide(q, lambda path: api(repo, path)) != action or q not in queue()
+                or time.time() * 1000 >= q["thermal"]["until"] or not thermal.retry_ready()):
+            return False
+        receipt = thermal_receipt(q)
+        receipt.parent.mkdir(mode=0o700, exist_ok=True)
+        receipt.touch(exist_ok=False)
+        api(repo, "/actions/runs/%d/rerun" % q["thermal"]["run"], method="POST")
+        return True
     if action == "label":
         content = api(repo, "/contents/" + q["workflow"] + "?ref=" + (q["head"] if q.get("setup") else q.get("releaseDevelop", q["base"])))
         if b"format('stitch-pc-{0}', github.run_id)" not in base64.b64decode(content["content"]):
@@ -564,8 +679,8 @@ def process_release(q, recovery=False):
 
 
 def production_step(q):
-    # The pinned Asaichi workflows are specific to the original deployment.
-    if production.REPO != OWNER + "/asaichi-coffee":
+    # The pinned production workflows are specific to the original deployment.
+    if production.REPO != RELEASE_REPO:
         return False
     return production.process(q, HOME, api, BILLING,
                               lambda: queue(managed=True).get("production"), run_vm,
@@ -624,12 +739,18 @@ def loop_check(request, get):
             if base != q["base"] and same_run(dict(q, base=base), latest):
                 return "refresh"
         return
-    if (not same_run(q, latest) or latest["id"] != q["run"] or latest["run_attempt"] != 1
+    retry = q["original"].get("thermal")
+    if (not same_run(q, latest) or latest["id"] != q["run"] or latest["run_attempt"] != (2 if retry else 1)
             or latest["conclusion"] != "success" or pr["mergeable_state"] != "clean"):
         return
     original = q["original"]
     direct = original.get("direct") is True
-    if direct:
+    if retry:
+        previous = dict(q, **original)
+        if (not thermal_target(previous, history, base64.b64decode(candidate["content"]), get)
+                or not thermal_receipt(previous).is_file() or retry["job"] == q["job"]):
+            return
+    elif direct:
         if (not direct_run(q, latest) or original["run"] != latest["id"]
                 or original["checkIds"] != [q["job"]] or original["attempt"] != 1
                 or base64.b64decode(candidate["content"]) != TEMPLATE):
@@ -662,6 +783,9 @@ def loop_check(request, get):
     if any(c["conclusion"] not in ("success", "failure") for c in items):
         return
     failed = {c["id"] for c in items if c["conclusion"] == "failure"}
+    if retry:
+        # GitHub may omit superseded attempts. Only the proven timeout is exempt.
+        failed.discard(retry["job"])
     if not direct and not failed.issuperset(original["checkIds"]):
         return
     for run in history[1:]:
@@ -718,6 +842,9 @@ def process_loop(request):
 
 
 def main():
+    previous_production = None
+    production_due = 0
+    follow_up = False
     next_check = {}
     merged = {}
     while True:
@@ -734,23 +861,34 @@ def main():
                 next_check["releaseRecovery"] = time.monotonic() + 120
                 try:
                     if process_release(failed):
-                        print("Asaichi release recovery", failed["pr"], failed["disconnectRun"], flush=True)
+                        print("Runner release recovery", failed["pr"], failed["disconnectRun"], flush=True)
                         next_check["releaseRecovery"] = time.monotonic() + 5
                         delay = 8
                 except Exception as exc:
                     next_check["releaseRecovery"] = time.monotonic() + 60
                     print("Release recovery deferred", type(exc).__name__, flush=True)
             release = directory.get("production")
-            if release and next_check.get("production", 0) <= time.monotonic():
-                # Bound repeated checks for a real failure. Keep other queues moving.
-                next_check["production"] = time.monotonic() + 900
+            if release != previous_production:
+                # Paused requests disappear from the live directory.
+                previous_production = release
+                production_due = 0
+                follow_up = False
+            if release and production_due <= time.monotonic():
                 try:
                     result = production_step(release)
-                    print("Asaichi production", release["pr"], result, flush=True)
-                    next_check["production"] = time.monotonic() + 5
+                    print("Runner production", release["pr"], result, flush=True)
+                    production_due = time.monotonic() + 5
                     delay = 8
+                    # Re-read controls once after progress, then give other queues a turn.
+                    if result in ("submitted", "vm") and not follow_up:
+                        follow_up = True
+                        time.sleep(delay)
+                        continue
                 except Exception as exc:
+                    transient = isinstance(exc, (RuntimeError, OSError, subprocess.SubprocessError))
+                    production_due = time.monotonic() + (60 if transient else 900)
                     print("Production verification deferred", type(exc).__name__, flush=True)
+                follow_up = False
             for check in directory.get("loopChecks", []):
                 try:
                     if process_loop(check):
@@ -768,8 +906,8 @@ def main():
                     print("Deferred request", type(exc).__name__, flush=True)
             else:
                 # Never starve real CI requests behind setup work.
-                # Asaichi already has a dedicated four-job release and dependency route.
-                candidates = names | (NATIVE - {OWNER + "/asaichi-coffee", OWNER + "/stitch-orchestrator"})
+                # The enrolled release runner already has a dedicated four-job release and dependency route.
+                candidates = names | (NATIVE - {RELEASE_REPO, OWNER + "/" + CONTROL})
                 due = [r for r in candidates if next_check.get(r, 0) <= time.monotonic()]
                 if due:
                     repo = min(due, key=lambda r: next_check.get(r, 0))

@@ -20,3 +20,11 @@
 ## Mixed verdicts after a confirmed timeout
 
 Bind an in-memory repair signal to the task, batch, source and base for at most the admission lifetime. Recheck the exact eligible subset at claim. Record the replacement per source and leave the rest waiting in the original batch. Verify restart, missing reviews, late responses and changed evidence.
+
+## Pending requests during a CI retry
+
+Pass reserved source numbers through the existing priority planner. Exclude them from request processing, recovery and group expansion. Test reserved and unrelated requests together, including ordinary admission while an explicit request is unavailable.
+
+## Manual review and recovery
+
+Bind a review session to the project and integration plan. Validate the result and interpret old recovery records inside the adapter before resuming a reserved turn.

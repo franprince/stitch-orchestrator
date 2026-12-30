@@ -7,3 +7,35 @@
 5. Criterion 6. Add unit and planner concurrency tests in `src/concurrency.test.ts` and `src/worker-concurrency.test.ts` covering sliding-window throughput, early-exit cancellation, pull reuse, `mergeable === null` conflict re-reads, deterministic out-of-order consumption, drain deadlock prevention, and `shouldSkip` error suppression. Run all CI parity checks locally and keep spec records synchronized.
 
 Keep admission and repair selection in the ordered consumer of `fillPlan`. Exercise the case where a later file list finishes first and the first PR fills the batch.
+
+Use persisted batch and recovery states to restrict planning and dashboard availability. Keep pending CI retries exclusive. Verify restarts, manual queues, timeout and terminal release.
+
+## Isolated waits and recovery admission
+
+Use the newest actionable project reservation while retaining all per-source exclusions. Record Loop waits only during ordered consumption. Attempt a verified recovery before considering fresh work. For a split timeout, bind the repair to the original task, exact revision and review evidence. Recheck current ownership and use the durable delivery receipt. Preserve all other timeout and approval guards.
+
+Reuse ordered candidate evaluation for a bounded second pass over current direct recoveries. Require fresh admission and the existing claim checks before dispatch. Keep the preferred recovery first on each tick.
+
+## Maximum simultaneous project progress
+
+Track active checks and new dispatch attempts per repository. Recompute free slots and quota order on each settlement. Reserve capacity for unfinished plans only until a durable batch takes over. Release each repository independently so Loop can advance. Use the existing coalesced worker wake after completion or new Loop approval. Verify slow peers, overlapping polls, restarts, pauses and reduced limits. Deploy worker and dashboard together after verification.
+
+## Shared project turns
+
+Admit work from the complete registry through a single SQLite transaction shared by worker and PC. Rotate on dispatch and refill from waiting projects. Count execution separately from reservations.
+
+## Independent task selection
+
+Reproduce the production case with queued and waiting PR repairs. Keep each PR reservation in place and distinguish it from a live project claim before task selection.
+
+## Independent PR review and evidence renewal
+
+Record independent review candidates with the last confirmed board. Check availability twice, including inside the PC transaction. Count the additional read-only session in usage and show both actions together.
+
+## Shared project and review workflow
+
+Retire the stored integration mode. Migrate active selections by repository and workspace, preserving leases. Pass the selected heads and base to the permitted GitHub writer. Validate the combined tree and keep the existing CI and PC gates on the published candidate.
+
+## Independent integration checks
+
+Resolve the integration gate and fallback from operator configuration. Inject the gate into the worker and keep all scheduling, persisted pauses and merge checks in the coordinator.
