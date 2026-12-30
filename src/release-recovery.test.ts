@@ -459,7 +459,7 @@ async function disconnectedRelease() {
   });
   const now = start + 6 * minute;
   const disconnect = () => disconnectRequest(s.db, [store], [store], now);
-  const recover = () => boot().recoverRunner(32, 33, now);
+  const recover = () => boot().recoverRunner(32, 33, () => now);
   const secondAttempt = () => {
     run.run_attempt = 2;
     run.conclusion = "success";
@@ -502,13 +502,40 @@ test("manual retries and runner recovery wait while a worker update closes admis
   expect(rollout.decide(dev, "drain")).toBeTrue();
   expect(s.r.retry(store, prior.version, s.now)).toBeFalse();
   expect(await s.recover()).toBeFalse();
-  const inFlight = s.recover();
-  expect(await inFlight).toBeFalse();
   expect(s.latest()).toEqual(prior);
   expect(s.writes).toEqual(writes);
   expect(rollout.decide(dev, "postpone")).toBeTrue();
   expect(s.r.retry(store, prior.version, s.now)).toBeTrue();
   expect(s.latest().state).not.toBe("failed");
+});
+
+test("runner recovery rechecks admission and expiry after GitHub reads", async () => {
+  for (const change of ["manual", "scheduled", "expiry"]) {
+    const s = await disconnectedRelease();
+    registeredProject(s.db, store);
+    const prior = s.latest();
+    try {
+      // Run the separate PC acknowledgement with its default clock.
+      setSystemTime(new Date(s.now - 30 * minute + 1000));
+      const rollout = new WorkerRollout(s.db, () => false);
+      rollout.command(["stage", dev, main, "1"]);
+      setSystemTime(new Date(s.now));
+      rollout.command(["seen", dev, main]);
+      expect(rollout.draining).toBeFalse();
+      const inFlight = s.r.recoverRunner(32, 33);
+      setSystemTime(new Date(s.now + (change === "expiry" ? 31 * minute : 1500)));
+      if (change === "manual") rollout.decide(dev, "drain");
+      expect(rollout.draining).toBe(change !== "expiry");
+      expect(await inFlight).toBeFalse();
+      expect(s.latest()).toEqual(prior);
+      if (change !== "expiry") {
+        rollout.decide(dev, "postpone");
+        expect(await s.r.recoverRunner(32, 33)).toBeTrue();
+      }
+    } finally {
+      setSystemTime();
+    }
+  }
 });
 
 test("a rollout rejects both new recovery offers and one already verifying the runner", async () => {
@@ -580,9 +607,9 @@ test("runner recovery rejects mismatches, invalidated reviews, pauses and expire
   expect(disconnectRequest(s.db, [], [store], s.now)).toBeUndefined();
   expect(disconnectRequest(s.db, [store], [], s.now)).toBeUndefined();
   expect(disconnectRequest(s.db, [store], [store], s.now + 31 * minute)).toBeUndefined();
-  expect(await s.r.recoverRunner(32, 33, s.now + 31 * minute)).toBeFalse();
-  expect(await s.r.recoverRunner(31, 33, s.now)).toBeFalse();
-  expect(await s.r.recoverRunner(32, 34, s.now)).toBeFalse();
+  expect(await s.r.recoverRunner(32, 33, () => s.now + 31 * minute)).toBeFalse();
+  expect(await s.r.recoverRunner(31, 33, () => s.now)).toBeFalse();
+  expect(await s.r.recoverRunner(32, 34, () => s.now)).toBeFalse();
   for (const invalid of [
     { runner_id: 0 },
     { status: "queued" },

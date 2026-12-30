@@ -303,8 +303,16 @@ export function busyProjects(db: Database, now: number) {
     "SELECT repo FROM loop_pc WHERE updated>? AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)",
     now - 180000,
   );
-  // Loop may have accepted a task that its board does not list yet.
-  collect("loop_orders", "SELECT repo FROM loop_orders WHERE state IN ('ACCEPTED','UNKNOWN')");
+  // An accepted task can precede its board entry. Only an explicit removal
+  // or a different binding retires that evidence. Keep uncertain sends.
+  collect(
+    "loop_orders",
+    tables.has("project_registry")
+      ? `SELECT o.repo FROM loop_orders o LEFT JOIN project_registry r USING(repo)
+         WHERE o.state='UNKNOWN' OR (o.state='ACCEPTED' AND
+           (r.repo IS NULL OR (r.status!='removed' AND (r.workspace='' OR r.workspace=o.workspace))))`
+      : "SELECT repo FROM loop_orders WHERE state IN ('ACCEPTED','UNKNOWN')",
+  );
   if (tables.has("project_registry")) {
     for (const entry of db
       .query<Entry & { status: string }, []>("SELECT * FROM project_registry")

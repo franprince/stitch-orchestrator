@@ -150,6 +150,15 @@ test("manual and maintenance releases held by a drain keep their timeout", async
   }
 });
 
+test("a drain starting after turn admission records only the first hold", async () => {
+  const r = new Releases(new Queue().db);
+  expect(r.enqueue(repo, "manual-hold", date)).toBeTrue();
+  r.draining = () => true;
+  await r.step(r.listActive()[0], +date + 1000);
+  r.hold(+date + 5000);
+  expect(r.listActive()[0].heldByRollout).toBe(+date + 1000);
+});
+
 test("manual override queues immediately and uses the same CI gate", async () => {
   const writes: any[] = [];
   const now = new Date(+date - 600000);

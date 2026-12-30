@@ -388,10 +388,11 @@ export class Releases {
   }
   // The owner PC checks the billing and runner-loss annotations. Independently
   // bind its report to the latest release and attempt before reserving a retry.
-  async recoverRunner(hostedRun: number, pcRun: number, now = Date.now()) {
+  async recoverRunner(hostedRun: number, pcRun: number, clock = Date.now) {
     const repo = releaseRunner;
-    const current = () => disconnectRequest(this.db, [repo], [repo], now);
-    const q = current();
+    const current = (at: number) => disconnectRequest(this.db, [repo], [repo], at);
+    const now = clock();
+    const q = current(now);
     if (
       !q ||
       q.run !== hostedRun ||
@@ -487,9 +488,11 @@ export class Releases {
       return false;
     return this.db
       .transaction(() => {
+        // GitHub reads can cross the drain deadline or the release timeout.
+        const admittedAt = clock();
         if (
-          JSON.stringify(current()) !== JSON.stringify(q) ||
-          this.closed(now) ||
+          this.closed(admittedAt) ||
+          JSON.stringify(current(admittedAt)) !== JSON.stringify(q) ||
           this.listActive([repo]).length ||
           JSON.stringify(this.listRecentPerRepo([repo], 1)[0]) !== original
         )
@@ -696,15 +699,7 @@ export class Releases {
   async step(x: Release, now: number, concurrency = this.concurrency, limit?: Limiter) {
     if (this.controls.stopped(x.repo)) return;
     if (x.state === "queued") {
-      if (this.draining()) {
-        // A release queued earlier may still be waiting for its first turn.
-        // Record when the drain started holding it, across a restart.
-        if (!x.deferredByRollout && x.heldByRollout === undefined) {
-          x.heldByRollout = now;
-          this.save(x, "queued", x.message, x.reason);
-        }
-        return;
-      }
+      if (this.draining()) return this.holdQueued(x, now);
       // Keep the queued version through a restart. Give back the held time
       // once, before the first GitHub read, so retries cannot reset the clock.
       if (x.deferredByRollout || x.heldByRollout !== undefined) {
@@ -1090,12 +1085,13 @@ export class Releases {
   draining = () => false;
   // Record once when a drain or a reservation starts holding a queued release.
   // A reservation suspends the release tick, so its hook records the lock time.
+  private holdQueued(x: Release, since: number) {
+    if (x.state !== "queued" || x.deferredByRollout || x.heldByRollout !== undefined) return;
+    x.heldByRollout = since;
+    this.save(x, "queued", x.message, x.reason);
+  }
   hold(since: number) {
-    for (const x of this.listActive())
-      if (x.state === "queued" && !x.deferredByRollout && x.heldByRollout === undefined) {
-        x.heldByRollout = since;
-        this.save(x, "queued", x.message, x.reason);
-      }
+    for (const x of this.listActive()) this.holdQueued(x, since);
   }
   enqueueNightlies(repos: Repo[], now: Date, since = +now) {
     for (const r of repos) {

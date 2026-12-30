@@ -28,6 +28,10 @@ Fran approved the proposed maintainer, project worker, external deployment contr
 19. A task that Loop accepted counts as work in flight before its board lists it, so it delays the reservation and keeps its project's PC reviews.
 20. A manual release retry and the PC's runner recovery resume past the queue. Refuse both while admissions are closed or the worker is reserved, and leave the release unchanged so it can be retried afterwards.
 
+21. Recheck the release deadline and admission with the current time inside the runner recovery transaction. A manual or scheduled drain during verification leaves the failed release eligible for later recovery.
+22. Keep accepted Loop orders for the current workspace through catalog outages. A removed project or a different workspace cannot hold the deployment on an archived acceptance. Keep uncertain sends and the order history for reconciliation.
+23. Verify the cached image before a heartbeat, including while a newer build is pending. Validate both journals before any rollout, including abbreviated UI receipts. Manual intervention and return to combined mode require stopping both installed timers and reconciling both journals.
+
 ## Spec refinement
 
 The plan was already approved in the implementation request. Live installation, editing production and merging the PR are outside this change.
@@ -41,3 +45,5 @@ Fran requested fixes and regression tests for the third review, a PR update and 
 Fran verified the fourth review locally and requested fixes with regression tests for the failed start, held releases and the heartbeat. The Codex backoff and the maintainer Loop checks need no change. The orchestrator uses its native workflows and Codex polling already retries after 15 seconds.
 
 Fran sent five findings from a further review. All five were confirmed in the code and fixed with regression tests.
+
+Fran requested the follow-up fixes, regression tests, PR update and final review.

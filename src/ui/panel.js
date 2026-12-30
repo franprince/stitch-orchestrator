@@ -5693,7 +5693,7 @@ function rolloutStatus(update) {
     pending: "Si sigue ocupado, dejará de tomar trabajo a partir de " + date(update.drain) + ".",
     postponed: "El worker sigue tomando trabajo hasta " + date(update.postpone) + ".",
     draining:
-      "Se actualizará cuando terminen las operaciones en curso. Si pasa una hora, vuelve a tomar trabajo durante 30 minutos.",
+      "Se actualizará cuando terminen las operaciones en curso. Los reintentos de releases esperan a que se reabra la cola. Si pasa una hora, vuelve a tomar trabajo durante 30 minutos.",
     deploying: "La cola se reanudará después de verificar la versión.",
     offline: "Hace más de cinco minutos que la PC no confirma la versión. La cola sigue activa.",
     reverted: "Falló la actualización. Revisá el registro del controlador.",

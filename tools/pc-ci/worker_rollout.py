@@ -8,31 +8,20 @@ import runpy
 import secrets
 import sys
 import time
-from typing import NamedTuple, Optional, TypedDict
+from typing import NamedTuple
 
 HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME))
 import ui_release as source
 from ui_release import DIGEST, IMAGE, SHA, require
-from ui_rollout import (PROBES, TERMINAL, UI_IDLE, WORKER_IDLE, UnhealthyWorker,
-                        prefetch, public_health, read_attempt, save, wait_for)
+from ui_rollout import (CONTAINER, PROBES, TERMINAL, UI_IDLE, WORKER_IDLE, UnhealthyWorker,
+                        WorkerAttempt, load_ui_attempt, load_worker_attempt as load_attempt,
+                        prefetch, public_health, remote, save, wait_for)
 
 
 class Candidate(NamedTuple):
     builds: tuple[str, ...]  # Latest backend merge, then equivalent builds in order.
     count: int
-
-
-class WorkerAttempt(TypedDict):
-    phase: str
-    previous: str
-    old: str
-    new: str
-    live: str
-    sha: str
-    candidate: str
-    token: str
-    container: str
 
 
 class NotStarted(ValueError):
@@ -41,28 +30,6 @@ class NotStarted(ValueError):
 
 class Stalled(RuntimeError):
     """Docker reported no started replica for most of a window and at its end."""
-
-
-CONTAINER = re.compile("[a-f0-9]{64}")
-RECOVERY = {"reserve", "select", "deploy", "restore", "rollback", "accept", "accept_rollback"}
-
-
-def load_attempt(path) -> Optional[WorkerAttempt]:
-    state = read_attempt(path)
-    if not state:
-        return None
-    # Before equivalent builds, the selected revision was always the candidate.
-    state.setdefault("candidate", state.get("sha"))
-    require(state["phase"] in WORKER_IDLE | RECOVERY
-            and all(isinstance(state.get(k), str) and state[k] for k in WorkerAttempt.__required_keys__)
-            and all(SHA.fullmatch(state[k]) for k in ("live", "sha", "candidate"))
-            and state["live"] not in (state["sha"], state["candidate"])
-            and all(DIGEST.fullmatch(state[k]) for k in ("old", "new"))
-            and state["old"] != state["new"] and CONTAINER.fullmatch(state["container"])
-            and re.fullmatch("[a-f0-9]{32}", state["token"])
-            and state.get("stalled", True) is True,
-            "Invalid worker attempt")
-    return state
 
 
 def backend_input(path):
@@ -108,12 +75,6 @@ def published(builds):
         except source.Cancelled as cancelled:
             print(cancelled)
     raise ValueError("No completed push checks for the worker candidate " + builds[0])
-
-
-def remote(command):
-    return source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-                      "-oConnectTimeout=8", "-oForwardAgent=no", "--", os.environ["STITCH_SSH"],
-                      "set -eu\n" + command).strip()
 
 
 class WorkerSite:
@@ -328,10 +289,10 @@ def rollout(site, path, state, fresh):
 def run(site, root, apply):
     path = root / "worker-attempt.json"
     last = load_attempt(path)
+    panel = load_ui_attempt(root / "attempt.json")
     if last and last["phase"] not in WORKER_IDLE:
         require(apply, "Worker recovery pending")
         return recover(site, path, last)
-    panel = read_attempt(root / "attempt.json")
     if panel and panel["phase"] not in UI_IDLE:
         print("Waiting for UI recovery")
         return
@@ -358,6 +319,9 @@ def run(site, root, apply):
         # A newer merge must not look like a lost controller. Workers that
         # predate this command reject it and keep the previous behaviour.
         if apply and last and last["phase"] in {"waiting", "aborted"} and last["live"] == live:
+            # The queued image can be pruned while a later build is pending.
+            # A failed pull must not keep the queue closed.
+            prefetch(last["new"], last["sha"], cached=True)
             try:
                 site.control(container, "seen", last["sha"], live)
             except Exception as exc:

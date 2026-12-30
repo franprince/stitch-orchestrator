@@ -517,7 +517,8 @@ class Rollout(unittest.TestCase):
     @patch("worker_rollout.candidate", return_value=worker.Candidate((HEAD, TIP), 2))
     @patch("ui_release.History")
     @patch("ui_release.tip", return_value=TIP)
-    def test_pending_checks_renew_the_waiting_candidate_without_restaging(self, tip, history, candidate):
+    @patch("worker_rollout.prefetch")
+    def test_pending_checks_renew_the_waiting_candidate_without_restaging(self, pull, tip, history, candidate):
         pending = source.PendingChecks("ci.yml")
         waiting = dict(self.state, phase="waiting", token="f" * 32, candidate=HEAD)
         with patch("ui_release.release", side_effect=pending):
@@ -528,10 +529,17 @@ class Rollout(unittest.TestCase):
             with self.assertRaises(source.PendingChecks):
                 worker.run(self.site, self.root, False)
             self.assertEqual(self.site.calls, [])
+            pull.assert_not_called()
             for _ in range(6):
                 with self.assertRaises(source.PendingChecks):
                     worker.run(self.site, self.root, True)
+            self.assertEqual(pull.call_args_list, [call(NEW, HEAD, cached=True)] * 6)
             self.assertEqual(self.site.calls, ["seen"] * 6)
+            for error in (ConnectionError("pull failed"), ValueError("wrong revision")):
+                with patch("worker_rollout.prefetch", side_effect=error) as missing, self.assertRaises(type(error)):
+                    worker.run(self.site, self.root, True)
+                missing.assert_called_once_with(NEW, HEAD, cached=True)
+                self.assertEqual(self.site.calls, ["seen"] * 6)
             self.assertEqual(self.read(), waiting)
             with patch.object(self.site, "control", side_effect=ValueError("Invalid command")), \
                     self.assertRaises(source.PendingChecks):
@@ -567,10 +575,10 @@ class Rollout(unittest.TestCase):
     @patch("sys.argv", ["rollout", "--apply"])
     def test_interrupted_ui_finishes_verification_before_worker_can_start(self):
         # A completed UI deploy still needs to verify the original worker.
-        from test_ui_rollout import Fixture, OLD as UI_OLD, NEW as UI_NEW, LIVE as UI_LIVE, SHA
+        from test_ui_rollout import Fixture, OLD as UI_OLD, NEW as UI_NEW, LIVE as UI_LIVE, SHA, WORKER
         panel = Fixture()
         path = self.root / "attempt.json"
-        baseline = dict(old=UI_OLD, live=UI_LIVE, previous="base", worker="worker")
+        baseline = dict(old=UI_OLD, live=UI_LIVE, previous="base", worker=WORKER, tip=SHA)
         with patch("ui_rollout.wait_for", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             ui.rollout(panel, path, baseline, SHA, UI_NEW, lambda: True)
         with patch.dict(os.environ, UI_STATE=str(self.root)), patch("ui_rollout.Production", return_value=panel), \
@@ -604,6 +612,49 @@ class Rollout(unittest.TestCase):
             ui.main()
             tip.assert_called_once()
             self.assertEqual(json.loads((self.root / "attempt.json").read_text())["phase"], "manual")
+
+    @patch("sys.argv", ["rollout", "--apply"])
+    def test_both_timers_reject_invalid_journals_before_any_deployment(self):
+        panel = self.root / "attempt.json"
+        waiting = dict(self.state, phase="waiting", token="f" * 32)
+        from test_ui_rollout import WORKER
+        restore = dict(self.state, phase="restore", token="a" * 16, worker=WORKER, tip=TIP)
+        with patch.dict(os.environ, UI_STATE=str(self.root)), patch("ui_rollout.Production") as production, \
+                patch("ui_release.tip", side_effect=AssertionError("unexpected GitHub read")) as tip:
+            for path, invalid in (
+                    (self.path, dict(phase="waiting")),
+                    (self.path, dict(waiting, stalled="false")),
+                    (self.path, dict(waiting, stalled=True)),
+                    (panel, dict(phase="done")),
+                    (panel, dict(phase="manual", sha="invalid", tip=TIP)),
+                    (panel, dict(restore, token="bad")),
+                    (panel, dict(restore, new=OLD)),
+                    (panel, dict(restore, worker="")),
+                    (panel, dict(restore, sha="bad"))):
+                with self.subTest(path=path.name, invalid=invalid):
+                    path.write_text(json.dumps(invalid))
+                    with self.assertRaisesRegex(ValueError, "Invalid"):
+                        ui.main()
+                    with self.assertRaisesRegex(ValueError, "Invalid"):
+                        worker.run(self.site, self.root, True)
+                    self.assertEqual(json.loads(path.read_text()), invalid)
+                    path.unlink()
+            tip.assert_not_called()
+            production.return_value.select.assert_not_called()
+            production.return_value.deploy.assert_not_called()
+            self.assertEqual(self.site.calls, [])
+
+    @patch("sys.argv", ["rollout", "--apply"])
+    @patch("ui_release.tip", return_value=LIVE)
+    @patch("ui_rollout.Production")
+    def test_both_timers_accept_short_ui_receipts_and_legacy_worker_candidate(self, production, tip):
+        self.path.write_text(json.dumps(dict(self.state, phase="waiting", token="f" * 32)))
+        with patch.dict(os.environ, UI_STATE=str(self.root)):
+            for phase in ("manual", "done"):
+                (self.root / "attempt.json").write_text(json.dumps(dict(phase=phase, sha=HEAD, tip=LIVE)))
+                ui.main()
+                worker.run(self.site, self.root, True)
+        self.assertEqual(self.site.calls, ["clear", "clear"])
 
     def test_pre_dispatch_abort_follows_the_volume_but_checks_the_live_revision(self):
         with patch.object(self.site, "inspect", return_value=("replacement", LIVE)), \

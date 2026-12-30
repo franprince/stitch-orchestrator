@@ -8,6 +8,7 @@ from unittest.mock import patch
 import ui_release as source
 import ui_rollout as ui
 
+WORKER = "f" * 64 + ":2026-12-30T01:02:03.000000000Z:0"
 SHA = "a" * 40
 LIVE = "b" * 40
 NEW = "sha256:" + "1" * 64
@@ -170,10 +171,10 @@ class Fixture:
     def inspect(self, digest):
         assert self.digest == digest
         if digest == OLD:
-            return "worker", LIVE
+            return WORKER, LIVE
         if self.fail == "health":
             raise ConnectionError()
-        return ("different" if self.fail == "worker" else "worker"), SHA
+        return ("different" if self.fail == "worker" else WORKER), SHA
 
 
 @patch("ui_rollout.time.sleep", lambda _: None)
@@ -185,7 +186,7 @@ class Rollout(unittest.TestCase):
         self.site = Fixture()
 
     def start(self, fresh=lambda: True):
-        ui.rollout(self.site, self.path, dict(old=OLD, live=LIVE, previous="base", worker="worker"),
+        ui.rollout(self.site, self.path, dict(old=OLD, live=LIVE, previous="base", worker=WORKER, tip=SHA),
                    SHA, NEW, fresh)
 
     def state(self):
@@ -403,7 +404,7 @@ class LatestUI(unittest.TestCase):
     def test_use_only_ui_digest_once_across_non_ui_merges(self, pull, production, checks, release, history, tip):
         history.return_value.latest_ui.return_value = SHA
         site = Fixture()
-        site.baseline = lambda: dict(old=OLD, live="previous", previous="base", worker="worker")
+        site.baseline = lambda: dict(old=OLD, live=LIVE, previous="base", worker=WORKER)
         production.return_value = site
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", UI_STATE=root):
             ui.main()

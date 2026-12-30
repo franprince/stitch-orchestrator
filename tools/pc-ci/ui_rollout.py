@@ -10,6 +10,7 @@ import runpy
 import secrets
 import sys
 import time
+from typing import Optional, TypedDict
 
 HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME))
@@ -18,12 +19,18 @@ from ui_release import DIGEST, IMAGE, SHA, require
 
 PROBES = 20
 TERMINAL = {"done", "error", "failed", "cancelled", "canceled"}
-INSPECT = """set -eu
+INSPECT = """
 worker=$(sudo -n docker ps -q --filter volume=stitch-orchestrator-state)
 ui=$(sudo -n docker ps -q --filter label=com.docker.compose.service=stitch-ui)
 sudo -n docker inspect -f '{{.Id}}:{{.State.StartedAt}}:{{.RestartCount}} {{.State.Health.Status}}' "$worker"
 sudo -n docker inspect -f '{{.Config.Image}} {{.State.Health.Status}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "com.docker.compose.project"}}' "$ui"
 """
+
+
+def remote(command):
+    return source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                      "-oConnectTimeout=8", "-oForwardAgent=no", "--", os.environ["STITCH_SSH"],
+                      "set -eu\n" + command).strip()
 
 
 def prefetch(digest, sha, *, cached=False):
@@ -32,13 +39,11 @@ def prefetch(digest, sha, *, cached=False):
     image = IMAGE + "@" + digest
     # A pending worker image can be pruned while its projects finish.
     probe = f"sudo -n docker image inspect {image} >/dev/null 2>&1 || " if cached else ""
-    remote = ("set -eu\n"
-              f"{probe}sudo -n docker pull {image} >/dev/null\n"
-              "sudo -n docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}' "
-              + image)
-    revision = source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-                          "-oConnectTimeout=8", "-oForwardAgent=no", "--", os.environ["STITCH_SSH"], remote)
-    require(revision.strip() == sha, "Unexpected downloaded image revision")
+    revision = remote(
+        f"{probe}sudo -n docker pull {image} >/dev/null\n"
+        "sudo -n docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}' "
+        + image)
+    require(revision == sha, "Unexpected downloaded image revision")
     print("Verified image on VPS", sha)
 
 
@@ -102,8 +107,7 @@ class Production:
         self.api.call("compose.deploy", {**self.target, "title": title})
 
     def inspect(self, digest):
-        result = source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-                            "-oConnectTimeout=8", "-oForwardAgent=no", "--", os.environ["STITCH_SSH"], INSPECT)
+        result = remote(INSPECT)
         worker, health, image, ui_health, revision, project = result.split()
         require(health == ui_health == "healthy" and image == IMAGE + "@" + digest
                 and SHA.fullmatch(revision) and project == self.project, "Unexpected container state")
@@ -161,6 +165,61 @@ def read_attempt(path):
     state = json.loads(path.read_text())
     require(isinstance(state, dict) and isinstance(state.get("phase"), str),
             "Invalid deployment journal " + path.name)
+    return state
+
+
+class WorkerAttempt(TypedDict):
+    phase: str
+    previous: str
+    old: str
+    new: str
+    live: str
+    sha: str
+    candidate: str
+    token: str
+    container: str
+
+
+CONTAINER = re.compile("[a-f0-9]{64}")
+WORKER_RECOVERY = {"reserve", "select", "deploy", "restore", "rollback", "accept", "accept_rollback"}
+
+
+def load_worker_attempt(path) -> Optional[WorkerAttempt]:
+    state = read_attempt(path)
+    if not state:
+        return None
+    # Before equivalent builds, the selected revision was always the candidate.
+    state.setdefault("candidate", state.get("sha"))
+    require(state["phase"] in WORKER_IDLE | WORKER_RECOVERY
+            and all(isinstance(state.get(k), str) and state[k] for k in WorkerAttempt.__required_keys__)
+            and all(SHA.fullmatch(state[k]) for k in ("live", "sha", "candidate"))
+            and state["live"] not in (state["sha"], state["candidate"])
+            and all(DIGEST.fullmatch(state[k]) for k in ("old", "new"))
+            and state["old"] != state["new"] and CONTAINER.fullmatch(state["container"])
+            and re.fullmatch("[a-f0-9]{32}", state["token"])
+            and ("stalled" not in state or (state["phase"] == "deploy" and state["stalled"] is True)),
+            "Invalid worker attempt")
+    return state
+
+
+def load_ui_attempt(path):
+    state = read_attempt(path)
+    if not state:
+        return state
+    # The timer writes a short receipt for manual changes and for a digest
+    # already serving. A recovery always needs the complete deployment identity.
+    require(all(isinstance(state.get(k), str) and SHA.fullmatch(state[k]) for k in ("sha", "tip")),
+            "Invalid UI attempt")
+    if state["phase"] in {"manual", "done"} and set(state) == {"phase", "sha", "tip"}:
+        return state
+    require(state["phase"] in {"select", "deploy", "restore", "rollback", "aborted", "done", "reverted"}
+            and all(isinstance(state.get(k), str) and state[k]
+                    for k in ("previous", "worker", "live", "old", "new", "token"))
+            and SHA.fullmatch(state["live"])
+            and all(DIGEST.fullmatch(state[k]) for k in ("old", "new"))
+            and state["old"] != state["new"] and re.fullmatch("[a-f0-9]{16}", state["token"])
+            and re.fullmatch(r"[a-f0-9]{64}:[^\s]+:[0-9]+", state["worker"]),
+            "Invalid UI attempt")
     return state
 
 
@@ -233,12 +292,12 @@ def main():
     with (root / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = root / "attempt.json"
-        state = read_attempt(path)
+        state = load_ui_attempt(path)
+        worker = load_worker_attempt(root / "worker-attempt.json")
         site = Production()
         if state and state["phase"] not in UI_IDLE:
             require(args.apply, "Pending UI recovery")
             return advance(site, path, state, lambda: False)
-        worker = read_attempt(root / "worker-attempt.json")
         if worker and worker["phase"] not in WORKER_IDLE:
             print("Waiting for worker recovery")
             return
