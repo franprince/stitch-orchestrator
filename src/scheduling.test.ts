@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { reviewable } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
+import { projectUsage } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
 import { loopBudget } from "./review/loop-budget";
@@ -796,6 +798,88 @@ test("large UI and test changes get their own review without swallowing another 
     expect(worker.all()[0].review?.model).toBe("opus");
   }
 });
+
+test("delayMs returns idleSeconds when active batches only wait on future routine retries", () => {
+  const { worker } = projects();
+  const baseNow = Date.now();
+  const baseBatch = {
+    id: "deferred-1",
+    repo: repos[0],
+    base_sha: "b".repeat(40),
+    items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["app.ts"] }],
+    attempt: 1,
+    started: baseNow,
+    state: "awaiting",
+    dispatchRejected: true,
+    dispatchFailures: 1,
+    dispatchRetryAt: baseNow + 300_000,
+  };
+  worker.save(baseBatch, "awaiting");
+  expect(worker.delayMs(repos)).toBe(120_000);
+
+  // Respect an earlier due retry between busySeconds and idleSeconds.
+  worker.save({ ...baseBatch, dispatchRetryAt: baseNow + 60_000 }, "awaiting");
+  const soon = worker.delayMs(repos);
+  expect(soon).toBeGreaterThanOrEqual(55_000);
+  expect(soon).toBeLessThanOrEqual(60_000);
+
+  // A cloud-review batch whose only unfinished job has a future retryAt also stays idle.
+  worker.save(
+    {
+      id: "deferred-1",
+      repo: repos[0],
+      base_sha: "b".repeat(40),
+      items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["app.ts"] }],
+      attempt: 1,
+      started: baseNow,
+      state: "awaiting",
+      primaryReviews: [],
+      cloud: {
+        phase: "review",
+        jobs: [
+          {
+            pr: 1,
+            head_sha: "a".repeat(40),
+            reviewer: "haiku",
+            reasons: [],
+            sha256: "0".repeat(64),
+            requestCodex: false,
+            feedback: {
+              requested: false,
+              summary: { id: 0, state: undefined },
+              digest: "d",
+              ids: [],
+              comments: [],
+              path: "",
+              verdict: undefined,
+            },
+            retryAt: baseNow + 300_000,
+            failures: 1,
+          },
+        ],
+      },
+    },
+    "awaiting",
+  );
+  expect(worker.delayMs(repos)).toBe(120_000);
+
+  // Another active non-deferred batch still requires busySeconds polling.
+  worker.save(
+    {
+      id: "active-2",
+      repo: repos[1],
+      base_sha: "b".repeat(40),
+      items: [{ pr: 2, head_sha: "c".repeat(40), paths: ["app.ts"] }],
+      attempt: 1,
+      started: baseNow,
+      state: "awaiting",
+      session: "cse_running",
+    },
+    "awaiting",
+  );
+  expect(worker.delayMs(repos)).toBe(30_000);
+});
+
 test("an unfinished batch reserves only its project across restarts until completion", async () => {
   const { worker, boot, dispatched } = projects();
   const repo = repos[0];
@@ -978,4 +1062,34 @@ test("a deferred Astra head does not strand an older admitted direct recovery", 
         pr === expected ? "sent" : "queued",
       );
   }
+});
+
+test("a temporary planner claim cannot hide the fourth runnable project", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  const peer = "bookmark-save";
+  for (const repo of [...repos, peer]) registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET tasks=1 WHERE repo=?", [peer]);
+  worker.turns.planner = { db, limit: () => 4 };
+  const plan = worker.plan.bind(worker);
+  const slow = Promise.withResolvers<void>();
+  worker.plan = async (r) => {
+    if (r === repos[0]) return;
+    if (r === repos[1]) await slow.promise;
+    return plan(r);
+  };
+  const tick = worker.tick(repos);
+  await Bun.sleep(0);
+  const before = dispatched.length;
+  slow.resolve();
+  await tick;
+  expect(before).toBe(2);
+  expect(dispatched).toHaveLength(3);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos.slice(1), peer].sort());
+  expect(projectUsage(db).reserved).toEqual([]);
 });

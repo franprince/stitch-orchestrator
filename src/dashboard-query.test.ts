@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { queryBatches, queryPRs } from "./dashboard-query";
+import { computeCharts, queryBatches, queryPRs } from "./dashboard-query";
 import { sampleSnapshot } from "./fixtures/dashboard-snapshot";
 
 const repo = "nihongo-renshuu";
@@ -91,4 +91,69 @@ test("large unblock selections are counted on list reads and loaded only on requ
   expect(queryPRs(rows, [], params)).toMatchObject({ unblockCount: 80, unblockTargets: [] });
   params.set("targets", "1");
   expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
+});
+
+test("PR cards cover every Stitch source and share the full update range within each scope", () => {
+  const now = Date.parse("2026-12-18T01:30:00Z"); // Dec 17 in Buenos Aires
+  const source = sampleSnapshot()._allRows[0];
+  const old = {
+    ...source,
+    num: 1,
+    updated: "2026-06-01T03:00:00Z",
+    reviewed: true,
+    modified: true,
+    state: "MERGED",
+    integrated: true,
+  };
+  const recent = { ...source, updated: "2026-12-18T01:00:00Z", rejected: true };
+  const other = { ...recent, repo: "spoty-stats", updated: "2026-12-17T02:59:59Z" };
+  const charts = computeCharts(
+    [repo, other.repo, "empty"],
+    [
+      recent,
+      other,
+      old,
+      { ...recent, num: 2, updated: "", rejected: false },
+      { ...old, num: 3, updated: "not-a-date" },
+      { ...old, num: 4, integration: true, updated: "2020-01-01T12:00:00Z" },
+    ],
+    now,
+  );
+  const all = charts[""];
+  expect(all.period).toEqual({ since: "2026-06-01", daysPerPoint: 8 });
+  expect(all.open.total).toBe(3);
+  expect(all.reviewed.total).toBe(2);
+  expect(all.modified.total).toBe(2);
+  expect(all.rejected.total).toBe(2);
+  expect(all.reviewed.history).toHaveLength(25);
+  expect(all.reviewed.history[0]).toBe(1);
+  expect(all.modified.history).toEqual(all.reviewed.history);
+  expect(all.reviewed.history.reduce((a, b) => a + b)).toBe(1);
+  expect(all.rejected.history.at(-1)).toBe(2);
+  expect(charts[repo].rejected.history.at(-1)).toBe(1);
+  expect(charts[other.repo].period).toEqual({ since: "2026-12-16", daysPerPoint: 1 });
+  expect(charts[other.repo].open.history).toEqual([1, 0]);
+  expect(charts.empty.period.since).toBeNull();
+  expect(charts.empty.open.history).toEqual([]);
+  // A dashboard loaded before the worker upgrade still reads the original 14 daily points.
+  expect(all.open.counts).toEqual([...Array(12).fill(0), 1, 1]);
+  expect(all.reviewed.counts).toEqual(Array(14).fill(0));
+});
+
+test("the previous 14-day series still uses Buenos Aires calendar boundaries", () => {
+  const now = Date.parse("2026-12-18T01:30:00Z");
+  const source = sampleSnapshot()._allRows[0];
+  const rows = [
+    "2026-12-18T01:15:00Z",
+    "2026-12-04T03:00:00Z",
+    "2026-12-04T02:59:59Z",
+    "2026-12-03T12:00:00Z",
+    "2026-06-01T12:00:00Z",
+    "not-a-date",
+    "",
+  ].map((updated, num) => ({ ...source, num, updated }));
+  const { open } = computeCharts([repo], rows, now)[""];
+  expect(open.total).toBe(7);
+  expect(open.counts).toEqual([1, ...Array(12).fill(0), 1]);
+  expect(open.history.reduce((a, b) => a + b)).toBe(5);
 });

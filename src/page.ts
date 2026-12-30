@@ -317,7 +317,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
               <p>Si un PR supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Si la tarea terminó y la revisión quedó en espera, puede recordar una vez la prueba pedida en un commit anterior tras comprobar que todavía falta. Al retomar una espera guardada verifica también la entrega del pedido original. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
               <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
-              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta ese resultado. Cuando termina el turno individual, puede actualizar las ramas aprobadas que cumplan los requisitos y pedir una revisión nueva antes del CI del lote.</p>
+              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta el resultado. Puede actualizar la rama aprobada con develop si el proyecto cumple los requisitos. El nuevo commit requiere revisión y CI. Si la preparación falla antes de publicar, el proyecto cede el turno y el mismo commit espera cinco minutos. Un envío sin confirmar conserva la reserva.</p>
               ${reviewHelp.limit}
             </div>
           </details>
@@ -445,11 +445,12 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Qué PRs se cuentan</h4>
-            <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio (incluso hacia <code>main</code>) y los PRs de integración abiertos registrados por el worker. Las integraciones son de solo lectura y se cuentan aparte en <strong>Integraciones abiertas</strong> (filtrables por <strong>Estado del PR → Integraciones del worker</strong>), excluidas de <strong>PRs abiertos</strong>, <strong>Sin lote</strong> y la métrica <strong>Abiertos</strong>.</p>
+            <p>Las cuatro tarjetas incluyen todos los PRs de ramas <code>stitch/</code> del mismo repositorio desde el primero registrado, incluso hacia <code>main</code> o sin tarea de Loop. Elegí un proyecto para ver sus totales. Las integraciones del worker son de solo lectura y se cuentan aparte en <strong>Integraciones abiertas</strong>. Consultalas en <strong>Estado del PR → Integraciones del worker</strong>.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Integrados, sin integrar y curvas</h4>
-            <p>En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA; el resto queda en <strong>Sin integrar</strong>. Desplegá <strong>Métricas de PRs</strong> para filtrar ambas listas. Un PR puede figurar en varias categorías. Las curvas agrupan los últimos 14 días según la hora de Buenos Aires.</p>
+            <p>En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. El resto queda en <strong>Sin integrar</strong>. Tocá una tarjeta para filtrar y volvé a tocarla para quitar el filtro. Un PR puede figurar en varias categorías.</p>
+            <p>Las curvas agrupan los PRs de cada categoría por su última actualización en Buenos Aires, desde la más antigua disponible hasta hoy. Si el historial supera los 28 días, cada punto agrupa varios días. Los PRs sin fecha solo cuentan en el total.</p>
           </article>
         </div>
         <div class="help-glossary" data-help-item>
@@ -518,6 +519,7 @@ export function dashboardPage(
     <div class="intro">
       <h1 id="title">Resumen</h1>
       <button class="flex" id="refresh" title="Actualizar datos del panel">${icon("refresh")}<span id="stamp"></span></button>
+      <span id="metric-period" hidden></span>
     </div>
     <div class="actions flex">
       <label class="picker btn">${icon("layers")}<span id="repo-label">Todos los proyectos</span>${icon("down")}
@@ -527,6 +529,7 @@ export function dashboardPage(
       <button class="btn" id="loop-settings" aria-haspopup="dialog" hidden>${icon("filters")}Configuración</button>
     </div>
   </section>
+  <section id="metrics" aria-label="Filtrar pull requests" aria-describedby="metric-period" hidden></section>
   <div id="live-compact" class="flex" hidden>
     <a href="#resumen" class="flex"><span class="dot"></span>Actividad en vivo</a>
     <span id="live-brief"></span>
@@ -566,10 +569,6 @@ export function dashboardPage(
       </div>
     </aside>
   </section>
-  <details id="metric-details" hidden>
-    <summary class="flex">${icon("pulse")}Métricas de PRs · 14 días ${icon("down")}</summary>
-    <section id="metrics" aria-label="Filtrar pull requests"></section>
-  </details>
   ${loops}
   ${flow}
   ${releases}

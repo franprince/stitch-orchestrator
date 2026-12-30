@@ -84,8 +84,11 @@ type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
 type CategoryChart = {
   total: number;
   counts: number[];
+  history: number[];
 };
-type RepoCharts = Record<CategoryKey, CategoryChart>;
+type RepoCharts = Record<CategoryKey, CategoryChart> & {
+  period: { since: string | null; daysPerPoint: number };
+};
 type BatchLinkStub = {
   id: string;
   pr?: number;
@@ -323,37 +326,52 @@ export function computeCharts(
   rows: ClassifiedRow[],
   now = Date.now(),
 ): Record<string, RepoCharts> {
-  const days = Array.from({ length: 14 }, (_, i) => DAY_FORMAT.format(now - (13 - i) * 86_400_000));
-  const dayIndex = new Map(days.map((d, i) => [d, i]));
+  // Use calendar dates in Buenos Aires, including updates close to midnight UTC.
+  const day = 86_400_000;
+  const today = Date.parse(dayKey(now));
+  const sources = rows
+    .filter((r) => !r.integration)
+    .map((row) => {
+      const stamp = Date.parse(row.updated);
+      const date = Number.isFinite(stamp) ? Date.parse(dayKey(stamp)) : NaN;
+      return { row, age: date <= today ? (today - date) / day : -1 };
+    });
+  const byRepo = Map.groupBy(sources, ({ row }) => row.repo);
 
-  const emptyRepo = (): RepoCharts => ({
-    open: { total: 0, counts: Array(14).fill(0) },
-    reviewed: { total: 0, counts: Array(14).fill(0) },
-    modified: { total: 0, counts: Array(14).fill(0) },
-    rejected: { total: 0, counts: Array(14).fill(0) },
-  });
-
-  const result: Record<string, RepoCharts> = { "": emptyRepo() };
-  for (const repo of repos) result[repo] = emptyRepo();
-
-  const cutoff = now - 15 * 86_400_000;
-  for (const r of rows) {
-    let bucket = -1;
-    if (r.updated) {
-      const ts = Date.parse(r.updated);
-      if (Number.isFinite(ts) && ts >= cutoff) {
-        bucket = dayIndex.get(DAY_FORMAT.format(ts)) ?? -1;
+  function chartsFor(scope: typeof sources): RepoCharts {
+    const oldest = scope.reduce((max, { age }) => Math.max(max, age), -1);
+    // Bound the payload even for years of activity. All four curves share one axis.
+    const daysPerPoint = Math.max(1, Math.ceil((oldest + 1) / 28));
+    const points = Math.ceil((oldest + 1) / daysPerPoint);
+    const since = oldest < 0 ? null : new Date(today - oldest * day).toISOString().slice(0, 10);
+    const empty = (): CategoryChart => ({
+      total: 0,
+      counts: Array(14).fill(0),
+      history: Array(points).fill(0),
+    });
+    const charts = {
+      period: { since, daysPerPoint },
+      open: empty(),
+      reviewed: empty(),
+      modified: empty(),
+      rejected: empty(),
+    };
+    for (const { row, age } of scope) {
+      for (const cat of CATEGORIES) {
+        if (!matchesCategory(row, cat)) continue;
+        const chart = charts[cat];
+        chart.total++;
+        if (age < 0) continue;
+        chart.history[Math.floor((oldest - age) / daysPerPoint)]++;
+        // Older dashboard tabs still expect 14 daily counts ending today.
+        if (age < 14) chart.counts[13 - age]++;
       }
     }
-    const targets = [result[""], result[r.repo]].filter(Boolean);
-    for (const cat of CATEGORIES) {
-      if (!matchesCategory(r, cat)) continue;
-      for (const target of targets) {
-        target[cat].total++;
-        if (bucket >= 0) target[cat].counts[bucket]++;
-      }
-    }
+    return charts;
   }
+
+  const result: Record<string, RepoCharts> = { "": chartsFor(sources) };
+  for (const repo of repos) result[repo] = chartsFor(byRepo.get(repo) ?? []);
   return result;
 }
 
