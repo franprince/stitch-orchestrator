@@ -1,5 +1,7 @@
 # Specifications
 
+**Status** tracks implementation. **Done** records completed implementation and local verification. Check the rollout record separately for installation and live verification.
+
 | Date       | Slug                                                                | Status | Summary                                                                                    |
 | ---------- | ------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------ |
 | 2026-12-22 | [loops-to-great](2026-12-22-loops-to-great/spec.md)                 | Done   | Import every project through one verified registry and share it across all workflows.      |
@@ -13,7 +15,16 @@
 | 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Show PR turns separately from Loop tasks alongside project cards and GitHub merges.        |
 | 2026-12-24 | [Independent dashboard](2026-12-24-independent-dashboard/spec.md)   | Done   | Automate verified dashboard-only releases with rollback and keep the worker manual.        |
 | 2026-12-24 | [Bounded repo sync](2026-12-24-bounded-concurrent-sync/spec.md)     | Done   | Bound CLI repository sync concurrency with failure isolation and in-memory write ordering. |
-| 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Reserve global turns for PR work and retain local ownership for Loop tasks.                |
+| 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Recheck approved PRs first and keep Loop scans outside project turns.                      |
+
+## Outstanding rollout checks
+
+| Feature                                                    | Rollout                    | Evidence needed to close the task                                                             |
+| ---------------------------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------- |
+| [Release PC CI](2026-12-23-release-pc-ci/tasks.md#rollout) | Pending verification       | Confirm the dispatcher installation, five post-merge job results and matching release record. |
+| [Custom CI](2026-12-24-custom-ci/tasks.md#rollout)         | Pending next image refresh | Build and smoke-test a separate runner image before switching.                                |
+
+Record live evidence in the linked checklist before updating the rollout status here and in the feature spec. An unlisted feature has no rollout claim in this table.
 
 ## Architecture
 

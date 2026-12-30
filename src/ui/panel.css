@@ -555,6 +555,12 @@ main.wrap:has(.hero.overview) {
   font-size: 13px;
   scroll-margin-block: 12px;
 }
+.board-oldest {
+  max-width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+  margin-bottom: 8px;
+}
 .board-detail-head {
   gap: 9px;
   padding-block: 8px;

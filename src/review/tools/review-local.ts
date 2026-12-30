@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { git, gitDiff } from "../../../tools/git-diff";
-import { reviewable } from "../../candidate";
+import { fromGit } from "../../../tools/review-pr";
+import { pathPolicy, sensitivePatch } from "../../path-risk";
 import { runCLI } from "../review-cli";
 
 export {
@@ -30,12 +31,15 @@ export function reviewInput(repo: string, base: string, items: string[]) {
     if (!files.length) throw Error("PR sin cambios");
     if (paths.size + files.length > 30) throw Error("Lote de más de 30 archivos");
     for (const file of files) {
-      if (!reviewable(file) || paths.has(file))
+      if (pathPolicy(file) === "protected" || paths.has(file))
         throw Error("Ruta excluida o compartida entre PRs: " + file);
       paths.add(file);
     }
+    if (files.some((file) => pathPolicy(file) !== "ordinary"))
+      fromGit("local", repo, base, Number(pr), head);
     const patch = gitDiff(repo, "-U18", fork, head, "--");
     const concurrent = gitDiff(repo, "-U5", fork, base, "--", ...files);
+    if (sensitivePatch(patch) || sensitivePatch(concurrent)) throw Error("Parche sensible");
     if (/^Binary files /m.test(patch + concurrent)) throw Error("Diff binario");
     return [
       "PR #" + pr + " (" + head + "), ancestro común " + fork,

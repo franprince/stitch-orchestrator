@@ -253,3 +253,33 @@ test("refill a waiting project as soon as a temporary claim yields", async () =>
   done?.();
   slow();
 });
+
+test("only dispatched Loop work occupies the four turns and a yielded turn is reusable", async () => {
+  const { db } = await fixture();
+  const turns = new RepoTurns();
+  let limit = 4;
+  turns.planner = { db, limit: () => limit };
+  let current = true;
+  const scans = await Promise.all(names.map((repo) => turns.acquire(repo, "scan", () => current)));
+  const start = (repo: string) => turns.reserveLoop(repo, "loop");
+  expect(occupiedSlots(projectUsage(db))).toBe(0);
+  const running = names.slice(0, 4).map(start);
+  expect(projectUsage(db).reserved).toEqual(names.slice(0, 4));
+  expect(start(names[0])).toBeUndefined();
+  expect(start(names[4])).toBeUndefined();
+  limit = 3;
+  running[1]?.();
+  expect(start(names[4])).toBeUndefined();
+  limit = 4;
+  const next = start(names[4]);
+  expect(next).toBeFunction();
+  expect(projectUsage(db).reserved).toEqual([names[0], names[2], names[3], names[4]]);
+  next?.();
+  current = false;
+  expect(start(names[5])).toBeUndefined();
+  running[0]?.();
+  running[2]?.();
+  running[3]?.();
+  expect(occupiedSlots(projectUsage(db))).toBe(0);
+  for (const done of scans) done?.();
+});

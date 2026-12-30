@@ -6,6 +6,7 @@ import { inspectSource, writablePR } from "../candidate";
 import { claimDependency, projects } from "../dependency-review";
 import { sensitivePatch } from "../eligibility";
 import { type API, loopPullAPI } from "../github";
+import { oldestPullFirst } from "../metrics";
 import {
   dispatched,
   independentReview,
@@ -35,6 +36,7 @@ type Offer = {
   kind: string;
   created: number;
   result: string;
+  review?: CodexOffer;
 };
 const latest = `rowid=(SELECT rowid FROM loop_effects
   WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
@@ -61,6 +63,24 @@ export async function claimCodex(
       ORDER BY created,rowid`)
     .all(pcOfferCutoff());
   if (!rows.length) return null;
+  // Reorder only the review slots belonging to the same project. Selection,
+  // scope and second opinions keep their original places in the queue.
+  const reviews = new Map<
+    string,
+    { index: number; row: Offer; num: number; createdAt?: string }[]
+  >();
+  for (const [index, row] of rows.entries()) {
+    if (row.kind !== "routine-review") continue;
+    row.review = JSON.parse(row.result) as CodexOffer;
+    const { pr, createdAt } = row.review;
+    const list = reviews.get(row.repo) ?? [];
+    list.push({ index, row, num: pr, createdAt });
+    reviews.set(row.repo, list);
+  }
+  for (const list of reviews.values()) {
+    const ordered = list.slice().sort(oldestPullFirst);
+    for (const [i, { index }] of list.entries()) rows[index] = ordered[i].row;
+  }
   const controls = new ReviewControls(db);
   const enabled = enabledRepos(env.ENABLED_REPOS);
   const allowed = projects(db, enabled);
@@ -99,7 +119,7 @@ export async function claimCodex(
     const { repo, id } = row;
     if (full && !taskRoutine(row.kind)) continue;
     if (!readySnapshot(repo, row.kind)) continue;
-    const candidate = JSON.parse(row.result);
+    const candidate = row.review ?? JSON.parse(row.result);
     const identity =
       row.kind === "routine-review" &&
       candidate.purpose === "review" &&
@@ -150,7 +170,7 @@ export async function claimCodex(
         })
         .immediate();
     if (taskRoutine(row.kind)) {
-      const { purpose, input, count } = JSON.parse(row.result);
+      const { purpose, input, count } = candidate;
       const selection = row.kind === "routine-selection";
       if (
         !input ||
@@ -170,7 +190,7 @@ export async function claimCodex(
         return { id, claim, purpose, change: input };
       continue;
     }
-    const task: CodexOffer = JSON.parse(row.result);
+    const task: CodexOffer = candidate;
     const { pr, sha, base, patch, purpose, context } = task;
     if (
       row.subject !== repo + "/" + pr ||

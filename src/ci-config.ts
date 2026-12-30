@@ -1,5 +1,5 @@
 import type { API } from "./github";
-import { presets } from "./project-profiles";
+import { presets, resolveCI } from "./project-profiles";
 import type { Repo } from "./queue";
 
 export const checks: Record<Repo, string[]> = Object.fromEntries(
@@ -44,6 +44,18 @@ export function matchesRunPR(
 
 // Distinguish the optional convention for new batch targets from explicit job requirements.
 export const inferredCI = new Set<string>();
+
+// A direct Loop import need not be a branch writer. Resolve explicit CI
+// without registering the project or installing the default worker gate.
+export function ciRequirements(
+  repo: string,
+  env: Record<string, string | undefined> = process.env,
+) {
+  const configured = resolveCI(repo, env);
+  if (configured.explicit) return configured;
+  const workflow = workflows[repo];
+  return workflow ? { workflow, jobs: checks[repo], inferred: inferredCI.has(repo) } : undefined;
+}
 
 // A release or scheduled job need not run on a PR. Exempt a missing
 // workflow only when its definition at the reviewed base proves that.

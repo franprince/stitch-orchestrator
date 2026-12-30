@@ -28,6 +28,20 @@ import {
 import { oid } from "./review-patch";
 import type { Batch } from "./worker";
 
+// A verified admission wait can yield only for the failed original PR.
+// Both dispatch and the dashboard keep PC and uncertain writes exclusive.
+export function canYieldRetry(b: Batch) {
+  return (
+    b.state === "retryQueued" &&
+    !!b.direct &&
+    !!b.pr &&
+    b.items.length === 1 &&
+    b.pr === b.items[0].pr &&
+    !b.direct.ci?.pending &&
+    !b.pc
+  );
+}
+
 export type Resolution = {
   pr: number;
   sha?: string;
@@ -428,6 +442,7 @@ export function recoverable(b: Batch) {
       "unexpected_file",
       "empty_result",
       "unexpected_base",
+      "invalid_diff_size",
       "diff_too_large",
       "verified_test_changed",
       "recovery_inputs_changed",

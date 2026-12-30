@@ -1,5 +1,5 @@
 // Standalone read-only entry point. No queue, service, GitHub client or routine.
-import { reviewable } from "../src/candidate";
+import { diffRisk, pathPolicy } from "../src/path-risk";
 import { reviewPR } from "../src/review/primary-review";
 import { oid, type Patch, route, type Source } from "../src/review-patch";
 import { git, gitDiff } from "./git-diff";
@@ -20,16 +20,25 @@ export function fromGit(
   )
     throw Error("Repositorio, PR o SHA inválido");
   const fork = git(dir, "merge-base", base_sha, head_sha).trim();
+  const screened = new Map<string, string>();
   function read(to: string, filter: string[] = []): Patch[] {
-    const raw = gitDiff(dir, "--find-renames", "--raw", "-z", fork, to, "--", ...filter).split(
-      "\0",
-    );
+    const raw = gitDiff(
+      dir,
+      "--find-renames",
+      "--no-abbrev",
+      "--raw",
+      "-z",
+      fork,
+      to,
+      "--",
+      ...filter,
+    ).split("\0");
     const files: Patch[] = [];
     for (let i = 0; i < raw.length - 1; i += 2) {
       const filename = raw[i + 1];
       const status = raw[i].split(" ").at(-1);
       if (
-        !reviewable(filename) ||
+        pathPolicy(filename) === "protected" ||
         !/^:(100644|100755|000000) (100644|100755|000000) /.test(raw[i]) ||
         !["A", "D", "M"].includes(status!) ||
         files.length >= 30
@@ -39,13 +48,25 @@ export function fromGit(
       const pos = full.indexOf("\n@@ ");
       if (pos === -1) throw Error("Archivo binario o sin parche");
       const patch = full.slice(pos + 1).replace(/\n$/, "");
-      files.push({
+      const file = {
         filename,
         patch,
         status: status === "A" ? "added" : status === "D" ? "removed" : "modified",
         additions: patch.match(/^\+/gm)?.length ?? 0,
         deletions: patch.match(/^-/gm)?.length ?? 0,
-      });
+      };
+      if (pathPolicy(filename) !== "ordinary") {
+        const [oldMode, mode, , sha] = raw[i].split(" ");
+        if (
+          filter.length ||
+          mode !== "100644" ||
+          (status === "M" && oldMode !== ":100644") ||
+          diffRisk({ ...file, sha }) !== "screened"
+        )
+          throw Error("Parche fuera del alcance de revisión");
+        screened.set(filename, sha);
+        files.push({ ...file, sha });
+      } else files.push(file);
     }
     return files;
   }
@@ -55,6 +76,7 @@ export function fromGit(
   const item = {
     pr,
     head_sha,
+    ...(screened.size && { screenedBlobs: Object.fromEntries(screened) }),
     paths,
     lines: files.reduce((s, f) => s + f.additions + f.deletions, 0),
   };

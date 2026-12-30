@@ -55,3 +55,35 @@ Use the existing recovery pass and transaction guards for old holds. Filter proj
 ## PR capacity
 
 Separate project ownership from PR capacity in project-planner.ts. Keep task-only claims local, retain PR leases and recheck both kinds of work at PC pickup. Test full capacity, pause and resume, pending sends and an independent review beside a task with the limit set to one.
+
+## Oldest actionable PR in each project
+
+For criterion 17, collect createdAt in Metrics. Order visits, PC offers and approved candidates within the existing scheduler. Keep the existing REST jobs ordered by creation.
+
+For [18](spec.md#holds-and-individual-selections), reconcile the individual selection and admission in SQLite. Check the operator hold by PR number and the review decision by head. Exercise restart, a new head, an expired wait and an unrelated candidate while preserving independent claims.
+
+For [19](spec.md#automatic-task-starts), count linked open sources in the advice inventory before automatic dispatch. Exercise a duplicate link, a draft, a closed PR, a custom threshold, zero and a full Loop queue. Vary batch size independently. Show the wait and PR age in the dashboard. Use in-memory SQLite fixtures and simulated GitHub responses.
+
+## Finishing approved PRs
+
+Follow-up authorized by Fran. Relate the latest review receipt and GitHub check summary to each current task and head in LoopCycle (20). Consume scheduling hints only on inspection. Split passive synchronization delays from accepted updates at the protected writer, using the existing durable block and admission transaction (21). Finish individual selections promptly and keep the group collection window (22). Verify through simulated reviews, SQLite restarts and CI transitions, then compare production merges against the pre-deployment inventory.
+
+For criterion 23, cover the observed 59-comment discussion and the next page for long-lived PRs. Read bounded comment pages, validate identity and reject incomplete evidence at the writer. Keep the existing review timeout for genuinely unanswered requests.
+
+For criterion 24, isolate the exact FORBIDDEN field path, retry the same page without the rollup and remember that capability per project for 15 minutes. Reuse the ordinary review and required-job paths.
+
+## Individual review and grouped line limits
+
+Fran authorized the single-PR exemption and retained the multi-PR limit. Remove source exclusions in REST, GraphQL and patch routing. Apply the budget to multi-source planning and commit validation, with separate errors for unverifiable totals (25). Share the isolation rule between ordinary work, Loop and retries. Preserve the configured worker delay, report individual processing in the panel and retire size-only recovery in [managed CI](../2026-12-23-managed-ci/spec.md#recover-stalled-tasks) (26).
+
+## Protected paths and change risk
+
+Fran authorized risk-based review of noncritical paths. Separate path integrity and critical exclusions from changes requiring a patch. Share hunk validation with review preparation, check metadata structurally and screen script effects before the normal scope review (27). Let inventory report pending evidence, verify the source and immutable comparison, and check blob identity in both integration paths. Cover incomplete evidence, mixed PRs, concurrent edits and substitutions (28).
+
+## Finishing after develop advances
+
+Fran authorized prioritizing completion in all projects. Observe the repository ref during inventory, independently of each PR's base. Treat a changed tip and a superseded PC offer as one-shot scheduling hints in LoopCycle (29). Use the exact newly created review receipt to defer unrelated repair dispatch during this pass, including after a selected branch changes head. Keep the writer and review authorization paths intact (30). Cover multiple imports, stale offers, denial of optional metadata, alternating bases, blocked work, repair ordering and live checks.
+
+## Loop discovery and project turns
+
+Keep a local project lock while checking linked PRs. Recheck the current snapshot and claim SQLite capacity when sending an effect, committing a new group or requesting individual fallback CI. Preserve existing receipt replay and the PC pickup transaction. Release temporary capacity on every exit. Exercise a competing PC claim, a limit reduction and four simultaneous projects. Update operator and dashboard guidance, then verify the worker and UI together.
