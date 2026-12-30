@@ -275,11 +275,13 @@
     const state = offline ? "offline" : last.worker.state;
     for (const id of ["live-work", "live-compact"]) $(id).setAttribute("data-state", state);
     if (offline) {
-      status.textContent = brief.textContent =
-        "Sin conexión" + (reading ? " · Última lectura " + reading : "");
+      status.title =
+        status.textContent =
+        brief.textContent =
+          "Sin conexión" + (reading ? " · Última lectura " + reading : "");
       if (!last) {
-        for (const { primary } of activityBoard.rows.values())
-          primary.textContent = "Actividad no disponible";
+        for (const { primary, more } of activityBoard.rows.values())
+          primary.textContent = more.textContent = "Actividad no disponible";
         return;
       }
     }
@@ -305,12 +307,20 @@
           activityLine(first),
           ...(others.length ? [span("live-extra", others.length + " más")] : []),
         );
-        more.replaceChildren(...others.map(activityLine));
+        // Expanded rows show the full reading in their own scroll area.
+        more.replaceChildren(activityLine(first), ...others.map(activityLine));
       }
       const general = operations.filter((op) => !projects.has(op.repo));
-      const worker = $("worker-operations");
-      worker.hidden = !general.length || !!$("repo").value;
-      worker.replaceChildren(...general.map(activityLine));
+      // Global operations already appear in Registro. An inline count keeps
+      // transient operations from inserting rows ahead of the project list.
+      const count = $("worker-operations");
+      count.textContent = general.length ? String(general.length) : "";
+      count.title = general.map((op) => op.title).join(" · ");
+      count.setAttribute(
+        "aria-label",
+        general.length + (general.length === 1 ? " operación general" : " operaciones generales"),
+      );
+      count.hidden = !general.length || !!$("repo").value;
     }
   };
   activityBoard.refresh = () => {
