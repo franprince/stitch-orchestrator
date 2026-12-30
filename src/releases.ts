@@ -37,6 +37,7 @@ import {
   validSha,
 } from "./release-recovery";
 import { RepoTurns } from "./repo-turns";
+import { rolloutLocked } from "./rollout-guard";
 
 export { nightly };
 
@@ -375,7 +376,8 @@ export class Releases {
       version,
       state: "queued",
       start: now.getTime(),
-      ...(this.draining() && version.startsWith("nightly-") && { deferredByRollout: true }),
+      ...(version.startsWith("nightly-") &&
+        (this.draining() || rolloutLocked(this.db)) && { deferredByRollout: true }),
       onlyPR,
       policy: { timeoutMinutes, retries, retryMinutes },
     };
@@ -1064,12 +1066,15 @@ export class Releases {
     );
   }
   draining = () => false;
-  async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
-    const uniqueRepos = [...new Set(repos)];
-    for (const r of uniqueRepos) {
-      const v = nightly(now, this.policies.get(r));
+  enqueueNightlies(repos: Repo[], now: Date, since = +now) {
+    for (const r of repos) {
+      const v = nightly(now, this.policies.get(r), since);
       if (v && Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
     }
+  }
+  async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
+    const uniqueRepos = [...new Set(repos)];
+    this.enqueueNightlies(uniqueRepos, now);
     const byRepo = new Map<Repo, Release[]>();
     for (const x of this.listActive(uniqueRepos)) {
       const items = byRepo.get(x.repo);

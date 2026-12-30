@@ -50,6 +50,7 @@ export class WorkerRollout {
     private working: () => boolean,
     private now = Date.now,
     private waitingForCI: () => string[] = () => [],
+    private beforeRelease?: (since: number, now: number) => void,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS worker_rollout(
       id INTEGER PRIMARY KEY CHECK(id=1),live TEXT NOT NULL,sha TEXT NOT NULL,count INTEGER NOT NULL,
@@ -151,13 +152,17 @@ export class WorkerRollout {
             this.projects(now).length
           )
             return "busy";
-          this.db.run("UPDATE worker_rollout SET token=? WHERE id=1", [reservation]);
+          // The lock is the last controller contact until release. Persist its
+          // time across replica replacement, without moving it on a retry.
+          this.db.run("UPDATE worker_rollout SET token=?,seen=? WHERE id=1", [reservation, now]);
           return "locked";
         }
         if (c.token !== reservation) {
           if (!c.token && (c.result === action || (action === "abort" && !c.result))) return action;
           throw Error("Wrong deployment");
         }
+        // Queue missed windows and clear the reservation in one transaction.
+        this.beforeRelease?.(c.seen, now);
         this.db.run("UPDATE worker_rollout SET token=NULL,result=? WHERE id=1", [
           action === "abort" ? null : action,
         ]);

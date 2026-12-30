@@ -490,6 +490,7 @@ export class Worker {
   }
 
   private canLaunch(repo: Repo, participants: Repo[], maxItems?: number) {
+    if (this.draining()) return false;
     const latest = this.budget(participants);
     return (
       this.hasSlot(repo, latest) &&
@@ -2381,6 +2382,7 @@ export class Worker {
       !this.repairEnabled(repo, item)
     )
       return;
+    if (this.draining()) return;
     const repairSession = this.reviews.session(repo);
     if (this.routineCoolingDown(repo, repairSession.id)) return;
     const b: Batch = {
@@ -2545,7 +2547,7 @@ export class Worker {
     this.verifiedScopeRepairs.delete(input);
     const { [assessmentTarget]: targetId, resumeRepair, automaticReview, expired, ...plan } = input;
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
-    if (this.controls.stopped(plan.repo)) return;
+    if (this.draining() || this.controls.stopped(plan.repo)) return;
     if (
       !plan.manual &&
       plan.items.some(
@@ -4050,6 +4052,13 @@ export class Worker {
     return ticket;
   }
   draining = () => false;
+  private recoveryDue(b: Batch) {
+    return Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000;
+  }
+  private recordRecoveryCheck(b: Batch) {
+    b.recoveryChecked = Date.now();
+    this.save(b, "waiting", b.message, b.reason);
+  }
   tick(enabled: Repo[], participants = enabled) {
     this.running ??= this.run(enabled, participants).finally(() => {
       this.running = undefined;
@@ -4073,7 +4082,7 @@ export class Worker {
           const wait = this.projectCIWait(repo);
           if (!wait || !this.hasSlot(repo)) continue;
           current = this.findById(wait.batchId);
-          if (!current?.pr || Date.now() - (current.recoveryChecked ?? 0) < 60000) continue;
+          if (!current?.pr || !this.recoveryDue(current)) continue;
         }
         if (!current) {
           free.push(repo);
@@ -4111,12 +4120,7 @@ export class Worker {
 
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
-      if (b.state === "waiting") {
-        // A still-pending CI read can return without changing the batch.
-        // Persist the same polling interval used by prepareRecoveries.
-        b.recoveryChecked = Date.now();
-        this.save(b, "waiting", b.message, b.reason);
-      }
+      if (b.state === "waiting") this.recordRecoveryCheck(b);
       await this.activity.run(
         b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
         () => this.step(b, false, participants),
@@ -4261,7 +4265,7 @@ export class Worker {
     await this.resumeReviewed(enabled);
     await this.reconcileHolds(enabled);
     const waitingCandidates = this.findWaiting(enabled).filter(
-      (b) => recheckExisting(b) && Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000,
+      (b) => recheckExisting(b) && this.recoveryDue(b),
     );
     let waiting: Batch[] = [];
     if (waitingCandidates.length) {
@@ -4276,8 +4280,7 @@ export class Worker {
     for (const b of waiting) {
       if (checked.has(b.repo) || !this.hasSlot(b.repo) || this.controls.stopped(b.repo)) continue;
       checked.add(b.repo);
-      b.recoveryChecked = Date.now();
-      this.save(b, "waiting", b.message, b.reason);
+      this.recordRecoveryCheck(b);
       try {
         if (!b.pr) {
           const api = this.client(b.repo);
@@ -4363,7 +4366,7 @@ export class Worker {
           if (candidate) slots--;
           const run = async () => {
             const expired = prepared ?? (await this.prepareRecoveries([repo], participants));
-            if (!this.draining() && candidate && this.canLaunch(repo, participants))
+            if (candidate && this.canLaunch(repo, participants))
               await this.planProject(repo, participants, expired.get(repo));
           };
           const task = run()

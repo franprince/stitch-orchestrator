@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
 import { registeredProject } from "./fixtures/project";
+import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { GitHubLogin } from "./oauth";
+import { productionRequest } from "./pc-queue";
 import { reserveProject } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
@@ -84,6 +86,102 @@ test("reserve once across restart, reject late PC work, release only the matchin
   expect(lock(next)).toBe("locked");
   expect(gate.command(["done", next, token])).toBe("done");
   expect(gate.snapshot()).toBeUndefined();
+});
+
+test("a reservation suspends managed production and rejects late Loop receipts until release", () => {
+  const { db, gate, stage, lock } = setup();
+  const repo = "asaichi-coffee";
+  registeredProject(db, repo);
+  const releases = new Releases(db);
+  releases.enqueue(repo, "nightly");
+  const release = releases.list()[0];
+  Object.assign(release, { merge: next, main: live, sha: head, pr: 12 });
+  releases.save(release, "failed", "", {
+    code: "production_workflow_failed",
+    params: { workflow: "checks.yml", conclusion: "failure" },
+  });
+  const production = () => productionRequest(db, [repo], [repo]);
+  requestChecks(
+    db,
+    { repo, pr: 10, branch: "stitch/test", head, base: live },
+    { run: 42, job: 43, original: { run: 41, attempt: 1, checkIds: [40] } },
+  );
+  const [receipt] = pendingChecks(db, [repo]);
+  expect(production()?.pr).toBe(12);
+  stage();
+  expect(lock()).toBe("locked");
+  expect(production()).toBeUndefined();
+  expect(pendingChecks(db, [repo])).toEqual([]);
+  expect(confirmChecks(db, receipt.id)).toBeFalse();
+  gate.command(["abort", head, token]);
+  expect(production()?.pr).toBe(12);
+  expect(confirmChecks(db, receipt.id)).toBeTrue();
+});
+
+test("a reserved restart recovers the missed nightly once on every path back to service", async () => {
+  const repo = "nihongo-renshuu";
+  for (const action of ["done", "reverted", "abort"]) {
+    const { db, clock, stage, lock } = setup();
+    clock.now = Date.parse("2026-12-30T22:59:00-03:00");
+    stage();
+    expect(lock()).toBe("locked");
+    clock.now += 62 * minute;
+    const releases = new Releases(
+      db,
+      () => async (path) =>
+        path.startsWith("branches/") ? { commit: { sha: live } } : { ahead_by: 0 },
+    );
+    let releasesSeen = 0;
+    const replacement = new WorkerRollout(
+      db,
+      () => false,
+      () => clock.now,
+      undefined,
+      (since, now) => {
+        releasesSeen++;
+        releases.enqueueNightlies([repo], new Date(now), since);
+      },
+    );
+    expect(replacement.locked).toBeTrue();
+    expect(releases.list()).toEqual([]);
+    for (let i = 0; i < 2; i++) expect(replacement.command([action, head, token])).toBe(action);
+    expect(releasesSeen).toBe(1);
+    expect(releases.list()).toMatchObject([
+      { version: "nightly-2026-12-30", state: "queued", deferredByRollout: true },
+    ]);
+    const admitted = clock.now + 181 * minute;
+    await releases.tick([repo], new Date(admitted));
+    expect(releases.list()).toMatchObject([
+      { version: "nightly-2026-12-30", state: "skipped", start: admitted },
+    ]);
+  }
+});
+
+test("missed nightlies use the actual reservation interval and roll back with a failed unlock", () => {
+  const { db, clock, stage, lock } = setup();
+  const repo = "nihongo-renshuu";
+  const releases = new Releases(db);
+  clock.now = Date.parse("2026-12-30T23:59:00-03:00");
+  stage();
+  clock.now += 2 * minute;
+  const lockedAt = clock.now;
+  expect(lock()).toBe("locked");
+  clock.now += 3 * minute;
+  expect(lock()).toBe("locked");
+  const replacement = new WorkerRollout(
+    db,
+    () => false,
+    () => clock.now,
+    undefined,
+    (since, now) => {
+      expect(since).toBe(lockedAt);
+      releases.enqueueNightlies([repo], new Date(now), since);
+      expect(releases.list()).toHaveLength(0);
+      throw Error("interrupted");
+    },
+  );
+  expect(() => replacement.command(["done", head, token])).toThrow("interrupted");
+  expect(replacement.locked).toBeTrue();
 });
 
 test("draining keeps PC reviews for work in flight and refuses other projects", () => {
@@ -284,6 +382,28 @@ test("only authenticated current worker update controls can drain or postpone", 
     (await send("/data", undefined, origin, { "if-none-match": initial.headers.get("etag")! }))
       .status,
   ).toBe(200);
+});
+
+test("drain requested during planning stops the launch and postponement admits the same plan", async () => {
+  const { worker, gate, stage } = setup();
+  const repo = "nihongo-renshuu";
+  let plans = 0;
+  let launches = 0;
+  stage();
+  worker.draining = () => gate.draining;
+  worker.plan = async () => {
+    if (++plans === 1) gate.decide(head, "drain");
+    return { repo, base_sha: live, items: [{ pr: 1, head_sha: head, paths: ["src/test.ts"] }] };
+  };
+  worker.launch = async () => {
+    launches++;
+  };
+  await worker.tick([repo]);
+  expect(plans).toBe(1);
+  expect(launches).toBe(0);
+  expect(gate.decide(head, "postpone")).toBeTrue();
+  await worker.tick([repo]);
+  expect(launches).toBe(1);
 });
 
 test("draining finishes a real integration without evaluating a second project", async () => {

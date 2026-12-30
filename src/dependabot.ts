@@ -153,6 +153,7 @@ export function dependencyStatus(
 
 export class Dependencies {
   turns = new RepoTurns();
+  draining = () => false;
   private effects: LoopEffects;
   private controls: ReviewControls;
   constructor(
@@ -278,6 +279,13 @@ export class Dependencies {
     }
     if (running(prior.status)) this.save(prior, "blocked", undefined, "pr_unavailable");
   }
+  // A project turn can outlive its original PR. Only advance that PR while
+  // draining, even if it closes or becomes blocked during this scan.
+  private admitted(old: Row | null) {
+    return (
+      !this.draining() || (old && running(old.status) && old.updated > Date.now() - 3 * minute)
+    );
+  }
   private async scan(repo: string, api: API, busy: (repo: string) => boolean) {
     const open = new Map<number, { head: string; branch: string }>();
     for (let page = 1; ; page++) {
@@ -308,6 +316,7 @@ export class Dependencies {
     for (const [pr, ref] of [...open].sort(([a], [b]) => rank(a) - rank(b))) {
       if (busy(repo) || !active(this.controls, repo)) return;
       const old = this.row(repo, pr);
+      if (!this.admitted(old)) continue;
       if (
         old &&
         old.head === ref.head &&
@@ -341,6 +350,7 @@ export class Dependencies {
     const key = subject(x);
     const pull = "pulls/" + pr;
     const evidence = await inspect(api, this.effects, x);
+    if (!this.admitted(old)) return;
     const stop = (reason: DependabotReasonCode) => this.save(x, "blocked", undefined, reason);
     if (!evidence) return stop("invalid_evidence");
     const { patch, p, change, stale } = evidence;

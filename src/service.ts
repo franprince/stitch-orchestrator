@@ -125,6 +125,7 @@ if (cmd === "refresh-release") {
           worker.controls.stopped("*"),
         Date.now,
         () => panel.participants.filter((repo) => worker.projectCIWait(repo)),
+        (since, now) => releases.enqueueNightlies(releaseRepos, new Date(now), since),
       )
     : undefined;
   const locked = () => !!rollout?.locked;
@@ -247,6 +248,7 @@ if (cmd === "refresh-release") {
     undefined,
     process.env,
   );
+  dependencies.draining = draining;
   coordinateWork(worker, releases, dependencies, panel.loops, () => panel.reviewOwner());
   if (panel.loopApps?.unified)
     worker.turns.planner = {

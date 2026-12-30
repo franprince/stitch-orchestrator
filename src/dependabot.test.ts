@@ -315,6 +315,36 @@ test("unsigned, altered, sensitive or partial changes and requested changes cann
     expect(f.writes).toEqual([]);
   }
 });
+test("draining finishes the active dependency PR without starting another in the same scan", async () => {
+  const f = fixture();
+  const now = Date.now();
+  f.db.run("INSERT INTO dependency_prs VALUES(?,11,?,?,?,'review',?,?,NULL)", [
+    store,
+    "dependabot/bun/prior",
+    base,
+    head,
+    now,
+    now,
+  ]);
+  const dependency = new Dependencies(
+    f.db,
+    [store],
+    () =>
+      async (path, ...args) =>
+        path === "pulls/11" ? { number: 11, state: "closed", merged: false } : f.api(path, ...args),
+  );
+  dependency.draining = () => true;
+  await dependency.tick();
+  const rows = () => f.db.query("SELECT pr,status FROM dependency_prs ORDER BY pr").all();
+  expect(rows()).toEqual([{ pr: 11, status: "closed" }]);
+  expect(await f.claim()).toBeNull();
+  dependency.draining = () => false;
+  await dependency.tick();
+  expect(rows()).toContainEqual({ pr: 12, status: "review" });
+  dependency.draining = () => true;
+  expect((await f.claim())?.purpose).toBe("dependabot");
+});
+
 test("a single subscription claim survives competing PCs, pause, restart and lost merge reply", async () => {
   const f = fixture();
   await f.worker.tick();

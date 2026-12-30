@@ -292,6 +292,7 @@ function eligibleLatestRelease(
   repo = releaseRunner,
 ): Release | undefined {
   if (
+    rolloutLocked(db) ||
     GITHUB_OWNER !== DEFAULT_GITHUB_OWNER ||
     !enabled.includes(repo) ||
     !publish.includes(repo) ||
@@ -441,21 +442,15 @@ export function snapshot(
   active: string[] = enabled,
   releases: string[] = [],
 ) {
-  const managed = managedProjects(db, enabled);
-  return {
-    ...runnerRouting(db, enabled),
-    loopChecks: pendingChecks(db, managed),
-    projects: managed.map(fullName),
-    production: productionRequest(db, enabled, releases),
-    releaseRecovery: disconnectRequest(db, enabled, releases),
-    fallback: activeProjects(db, enabled).map(fullName),
+  return db.transaction(() => ({
+    ...managedQueue(db, enabled, releases),
     requests: requests(
       db,
       enabled.filter((r) => active.includes(r)),
       enabled.filter((r) => releases.includes(r)),
       enabled,
     ),
-  };
+  }))();
 }
 
 export function declineThermal(db: Database, enabled: string[], id: string) {
@@ -478,6 +473,21 @@ export function declineThermal(db: Database, enabled: string[], id: string) {
       );
     })
     .immediate();
+}
+
+function managedQueue(db: Database, enabled: string[], releases: string[]) {
+  // A reserved volume is temporarily unavailable. Do not revoke billing
+  // routes, reset production backoff or advertise work from a partial read.
+  if (rolloutLocked(db)) return { unavailable: true, fallback: [] };
+  const managed = managedProjects(db, enabled);
+  return {
+    ...runnerRouting(db, enabled),
+    loopChecks: pendingChecks(db, managed),
+    projects: managed.map(fullName),
+    production: productionRequest(db, enabled, releases),
+    releaseRecovery: disconnectRequest(db, enabled, releases),
+    fallback: activeProjects(db, enabled).map(fullName),
+  };
 }
 
 if (import.meta.main) {
@@ -508,14 +518,7 @@ if (import.meta.main) {
           mode === "snapshot"
             ? snapshot(db, enabled, active, releases)
             : mode === "managed"
-              ? {
-                  ...runnerRouting(db, enabled),
-                  loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-                  projects: managedProjects(db, enabled).map(fullName),
-                  production: productionRequest(db, enabled, releases),
-                  releaseRecovery: disconnectRequest(db, enabled, releases),
-                  fallback: activeProjects(db, enabled).map(fullName),
-                }
+              ? db.transaction(() => managedQueue(db, enabled, releases))()
               : requests(
                   db,
                   enabled.filter((r) => active.includes(r)),

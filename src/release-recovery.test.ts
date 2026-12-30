@@ -2,6 +2,7 @@ import { expect, setSystemTime, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checks, workflows } from "./ci-config";
+import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError } from "./github";
 import { disconnectRequest, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
@@ -16,6 +17,7 @@ import {
   releaseTitle,
 } from "./release-recovery";
 import { gate, Releases } from "./releases";
+import { WorkerRollout } from "./worker-rollout";
 
 const repo = "nihongo-renshuu",
   owner = { full_name: fullName(repo), private: true };
@@ -37,6 +39,17 @@ const form = (extra = {}) =>
     revision: "0",
     ...extra,
   });
+
+test("a long reservation catches only the latest scheduled version and respects manual mode", () => {
+  const db = new Queue().db;
+  const scheduler = new Releases(db);
+  expect(scheduler.policies.change(repo, form())).toBe("saved");
+  expect(scheduler.policies.change("asaichi-coffee", form({ mode: "manual" }))).toBe("saved");
+  const since = Date.parse("2026-12-15T16:00:00-03:00");
+  const now = new Date("2027-01-05T10:00:00-03:00");
+  scheduler.enqueueNightlies([repo, "asaichi-coffee"], now, since);
+  expect(scheduler.list()).toMatchObject([{ repo, version: "nightly-2026-12-30" }]);
+});
 
 test("per-project scheduling spans midnight once, respects weekdays and persists manual-only mode", async () => {
   const db = new Queue().db;
@@ -471,6 +484,23 @@ async function disconnectedRelease() {
     secondAttempt,
   };
 }
+
+test("a rollout rejects both new recovery offers and one already verifying the runner", async () => {
+  const s = await disconnectedRelease();
+  registeredProject(s.db, store);
+  const rollout = new WorkerRollout(s.db, () => false);
+  const token = "1".repeat(32);
+  rollout.command(["stage", dev, main, "1"]);
+  expect(s.disconnect()?.disconnectRun).toBe(33);
+  const inFlight = s.recover();
+  expect(rollout.command(["lock", dev, token])).toBe("locked");
+  expect(await inFlight).toBeFalse();
+  expect(s.disconnect()).toBeUndefined();
+  expect(await s.recover()).toBeFalse();
+  expect(s.latest().state).toBe("failed");
+  expect(rollout.command(["done", dev, token])).toBe("done");
+  expect(await s.recover()).toBeTrue();
+});
 
 test("a scheduled release reserves one runner recovery and waits for the exact second attempt", async () => {
   const s = await disconnectedRelease();
