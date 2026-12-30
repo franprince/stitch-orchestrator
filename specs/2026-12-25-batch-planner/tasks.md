@@ -86,3 +86,11 @@ On Bun 1.4.5 the frozen install, Biome, typecheck, 1,536 Bun tests and 110 offli
 - [x] Run local checks, document operator behavior and keep production rollout separate.
 
 Verified locally with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 1,546 Bun tests and 110 offline PC tests. Tests used simulated GitHub and Stitch responses and in-memory SQLite. Covered a protected revision across restart, a new head, a blocked PR returning while its successor collects a batch, running and skipped checks, and the oldest PR in the project detail. No production rollout.
+
+## Finishing approved PRs
+
+- [x] Verify oldest-first approval and CI resumption with multiple imports and stale evidence (20).
+- [x] Test passive synchronization, active updates and exact retry deadlines across restart (21).
+- [x] Test individual handoff and group fairness, update operator help and run local checks (22).
+
+Verified locally against develop at 4ab7a876 with Bun 1.4.5, strict Biome, TypeScript, 1,562 Bun tests and 110 PC tests. The local run included HTTP listeners and headless Chrome. Production verification requires the released worker and actual GitHub merge events.

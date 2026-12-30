@@ -857,7 +857,13 @@ export class Dashboard {
               reason: "La evaluación del diff no autorizó el procesamiento automático.",
               manual: true,
             });
-          if (result === "refreshing" || result === "updated")
+          if (result === "refreshing")
+            blocks.set(key, {
+              reason: "Esperando el próximo turno para actualizar la rama con develop.",
+              manual: false,
+              retryAt: this.protectedReviews.nextRefreshAt() || now + 30_000,
+            });
+          if (result === "updated")
             blocks.set(key, {
               reason: "Esperando la actualización de la rama con develop y el nuevo CI.",
               manual: false,

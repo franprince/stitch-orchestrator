@@ -284,15 +284,24 @@ export class OrchestratorReviews {
     }
   }
 
+  nextRefreshAt() {
+    const last = this.db
+      .query<{ requested: number }, []>(
+        "SELECT requested FROM orchestrator_refreshes ORDER BY requested DESC LIMIT 1",
+      )
+      .get();
+    return last ? last.requested + 5 * 60_000 : 0;
+  }
+
   private async refresh(api: API, row: Row, base: string, current: () => boolean) {
     const { num, sha } = row;
-    // Do not churn through a queue of updates while GitHub syncs a new head.
-    if (
-      this.db
-        .query("SELECT 1 FROM orchestrator_refreshes WHERE requested>? LIMIT 1")
-        .get(Date.now() - 300000)
-    )
+    // An existing write for this head may still be in flight. Only a wait
+    // before dispatching a different update can safely yield the selection.
+    if (this.nextRefreshAt() > Date.now()) {
+      if (this.db.query("SELECT 1 FROM orchestrator_refreshes WHERE num=? AND sha=?").get(num, sha))
+        return "waiting";
       return "refreshing";
+    }
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
     const wait = feedbackWait(feedback);
     if (wait) return wait;
