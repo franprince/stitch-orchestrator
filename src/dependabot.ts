@@ -63,50 +63,53 @@ export function dependencyStatus(
   batchRepos: string[] = enabled,
   now = Date.now(),
 ): DependencyStatusSnapshot {
-  try {
-    if (!db.query("SELECT 1 FROM dependency_prs LIMIT 1").get()) {
-      return { active: [], recent: [], deferredRepos: [] };
+  const rows = db.transaction(() => {
+    try {
+      if (!db.query("SELECT 1 FROM dependency_prs LIMIT 1").get()) {
+        return [];
+      }
+    } catch {
+      return [];
     }
-  } catch {
-    return { active: [], recent: [], deferredRepos: [] };
-  }
-  const allowed = [...projects(db, enabled)];
-  if (!allowed.length) return { active: [], recent: [], deferredRepos: [] };
-  const placeholders = allowed.map(() => "?").join(",");
-  const withReasons = hasTable(db, "dependency_pr_reasons");
-  const rows = db
-    .query<
-      Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated"> & {
-        reason: string | null;
-      },
-      string[]
-    >(
-      withReasons
-        ? `SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,NULL AS reason FROM dependency_prs p
-           WHERE p.repo IN (${placeholders}) AND p.status IN ('sync','review','waiting','diagnosing')
-           UNION ALL
-           SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,r.reason FROM dependency_prs p
-           LEFT JOIN dependency_pr_reasons r ON r.repo=p.repo AND r.pr=p.pr
-           WHERE p.repo IN (${placeholders}) AND p.status IN ('blocked','unresolved')
-           UNION ALL
-           SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
-             SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-             WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
-             ORDER BY updated DESC LIMIT 10
-           )`
-        : `SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
-           WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
-           UNION ALL
-           SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
-           WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
-           UNION ALL
-           SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
-             SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-             WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
-             ORDER BY updated DESC LIMIT 10
-           )`,
-    )
-    .all(...allowed, ...allowed, ...allowed);
+    const allowed = [...projects(db, enabled)];
+    if (!allowed.length) return [];
+    const placeholders = allowed.map(() => "?").join(",");
+    const withReasons = hasTable(db, "dependency_pr_reasons");
+    return db
+      .query<
+        Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated"> & {
+          reason: string | null;
+        },
+        string[]
+      >(
+        withReasons
+          ? `SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,NULL AS reason FROM dependency_prs p
+             WHERE p.repo IN (${placeholders}) AND p.status IN ('sync','review','waiting','diagnosing')
+             UNION ALL
+             SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,r.reason FROM dependency_prs p
+             LEFT JOIN dependency_pr_reasons r ON r.repo=p.repo AND r.pr=p.pr
+             WHERE p.repo IN (${placeholders}) AND p.status IN ('blocked','unresolved')
+             UNION ALL
+             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
+               SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+               WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
+               ORDER BY updated DESC LIMIT 10
+             )`
+          : `SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
+             WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
+             UNION ALL
+             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
+             WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
+             UNION ALL
+             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
+               SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+               WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
+               ORDER BY updated DESC LIMIT 10
+             )`,
+      )
+      .all(...allowed, ...allowed, ...allowed);
+  })();
+  if (!rows.length) return { active: [], recent: [], deferredRepos: [] };
   const cutoff = now - 3 * minute;
   const enabledSet = new Set(enabled);
   const batchSet = new Set(batchRepos.filter((r) => r && r !== ownRepo && enabledSet.has(r)));

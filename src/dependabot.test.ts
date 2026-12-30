@@ -2953,6 +2953,109 @@ test("dependencyStatus reads status and reason consistently across concurrent wo
   }
 });
 
+test("dependencyStatus keeps reason table check and status query in one transaction from a legacy database", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-dependabot-legacy-snapshot-"));
+  const dbPath = join(dir, "queue.sqlite");
+  const writer = new Queue(dbPath);
+  writer.db.run(`CREATE TABLE dependency_prs(
+    repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+  writer.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    12,
+    "dependabot/bun/test",
+    base,
+    head,
+    "waiting",
+    1000,
+    2000,
+    null,
+  ]);
+  const reader = openDatabase(dbPath, { readonly: true });
+
+  try {
+    const originalQuery = reader.query.bind(reader);
+    let migratedAndBlocked = false;
+    reader.query = ((sql: string) => {
+      const stmt = originalQuery(sql);
+      if (!migratedAndBlocked && sql.includes("sqlite_master")) {
+        const originalGet = stmt.get.bind(stmt);
+        stmt.get = ((...args: unknown[]) => {
+          const result = originalGet(...(args as []));
+          if (!migratedAndBlocked && args[0] === "dependency_pr_reasons") {
+            migratedAndBlocked = true;
+            new Dependencies(writer.db, [store]);
+            writer.db.transaction(() => {
+              writer.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+                store,
+                12,
+                "dependabot/bun/test",
+                base,
+                head,
+                "blocked",
+                1000,
+                4000,
+                null,
+              ]);
+              writer.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+                store,
+                12,
+                "ci_failed",
+              ]);
+            })();
+          }
+          return result;
+        }) as typeof stmt.get;
+      }
+      return stmt;
+    }) as typeof reader.query;
+
+    let duringMigration: ReturnType<typeof dependencyStatus>;
+    try {
+      duringMigration = dependencyStatus(reader, [store], [store], 2500);
+    } finally {
+      reader.query = originalQuery;
+    }
+
+    expect(migratedAndBlocked).toBe(true);
+    const activeItem = duringMigration.active.find((r) => r.pr === 12);
+    const recentItem = duringMigration.recent.find((r) => r.pr === 12);
+    if (activeItem) {
+      expect(activeItem).toMatchObject({
+        repo: store,
+        pr: 12,
+        status: "waiting",
+        started: 1000,
+        updated: 2000,
+      });
+      expect(recentItem).toBeUndefined();
+    } else {
+      expect(recentItem).toMatchObject({
+        repo: store,
+        pr: 12,
+        status: "blocked",
+        started: 1000,
+        updated: 4000,
+        reason: "ci_failed",
+      });
+    }
+
+    const afterMigration = dependencyStatus(reader, [store], [store], 4500);
+    expect(afterMigration.active.find((r) => r.pr === 12)).toBeUndefined();
+    expect(afterMigration.recent.find((r) => r.pr === 12)).toMatchObject({
+      repo: store,
+      pr: 12,
+      status: "blocked",
+      started: 1000,
+      updated: 4000,
+      reason: "ci_failed",
+    });
+  } finally {
+    reader.close();
+    writer.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function createBarrier(expected: number, label: string) {
   let arrived = 0;
   let release!: () => void;
