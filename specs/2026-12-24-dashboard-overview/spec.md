@@ -115,7 +115,7 @@ The live Lotes view must list every dashboard project once, in the same order as
 Fran requested a simpler dashboard with a single explanation of what is happening. This revision replaces the four live tabs, the pinned list and the always-visible map in the earlier layout criteria. Use **Turnos de proyecto** for the former **Lotes** capacity reading and **Tareas de Loop** for **Tareas**. Keep the private Spanish interface, worker and permission boundaries.
 
 30. Show one expandable row per project in inventory order. Combine the five-second reading and the synchronized project context. Show the actual step, PRs or task, timing when known and a specific reason for a wait. Preserve simultaneous operations and distinguish stale data, pauses, reservations and unconfirmed activity from execution.
-31. Keep global worker capacity and the last 100 events available independently of the project filter. Count a parallel Codex review and a Stitch task as two turns on the same project row when the planner reports both. Separate PR counts and actions by scope. Expose the full batch map, history and PR trends on demand. Preserve existing URLs, scoped actions, keyboard search and detail links.
+31. Keep global worker capacity and the last 100 events available independently of the project filter. Display a parallel Codex review and a Stitch task on the same project row. Only the review uses a PR turn. Separate PR counts and actions by scope. Expose the full batch map, history and PR trends on demand. Preserve existing URLs, scoped actions, keyboard search and detail links.
 32. Poll without collapsing open rows or disrupting keyboard focus. Keep the last good reading on disconnect. Verify mixed states and responsive layouts using the local preview. No rollout or change to scheduling.
 
 ## Batch results and stable live updates
@@ -141,3 +141,7 @@ Fran requested compact project cards above a single list and then clarified that
 39. Use PR terminology in daily workflows. Keep grouping, selection and troubleshooting in separate technical details. Preserve access to unresolved work, permissions, filters and existing links. No changes to dispatch or merge behavior.
 
 40. Keep a single project detail below the full grid or horizontal strip. Switching or closing it must preserve the order and positions of all project cards. Keep the selected project, keyboard access, activity and scroll position across refreshes. Preserve automatic expansion for the project filter.
+
+## PR turns and Loop tasks
+
+41. This replaces the capacity examples in 27, 28 and 31. Count only confirmed PR work in **Turnos de proyecto** from first render through live refresh. Keep ongoing tasks in **Tareas de Loop** and on project cards, even when a task links to a PR. Three tasks in two projects use zero PR turns. An independent review or a running PR check adds one. Show pending PR reservations separately and keep filters global for capacity.

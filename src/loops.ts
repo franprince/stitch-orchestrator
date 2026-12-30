@@ -1278,7 +1278,7 @@ export class Loops {
     for (const order of snap.pending) {
       const { repo, item } = order;
       if (!this.canStart(repo)) continue;
-      const done = this.turns.claim(repo, "loop");
+      const done = this.turns.claim(repo, "task");
       if (!done) continue;
       try {
         const snapshot = this.boards.get(repo);
@@ -1388,8 +1388,13 @@ export class Loops {
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
             started = true;
           }
+          // An existing integration can outlive the tasks in the latest board.
           const done = this.turns.planner
-            ? await this.turns.acquire(repo, "loop", current)
+            ? await this.turns.acquire(
+                repo,
+                p.tasks.some((t) => t.pr) || activeProjectBatch(this.db, repo) ? "loop" : "task",
+                current,
+              )
             : this.turns.claim(repo, "loop");
           if (!done) return;
           let batchReady = false;
@@ -1563,7 +1568,7 @@ export class Loops {
       if (!snapshot || !this.repos.includes(repo)) continue;
       const { board } = snapshot;
       if (!poll && !this.canStart(repo)) continue;
-      const done = this.turns.claim(repo, "loop");
+      const done = this.turns.claim(repo, "task");
       if (!done) continue;
       try {
         const first = initial.options[0];

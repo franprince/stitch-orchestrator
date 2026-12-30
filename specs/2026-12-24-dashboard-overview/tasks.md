@@ -190,3 +190,10 @@ Local verification used Bun 1.4.5, the frozen install, Biome, TypeScript, 1,527 
 - [x] Verify switching, closing, refresh and responsive layout, update help and run the local checks (40).
 
 Verified locally with the frozen install, Biome, TypeScript, 1,533 Bun tests and 110 offline PC tests. In Chromium, checked the first, middle and last cards at seven widths from 320 to 1440 px. The detail stayed below the full card area with one visible project, including after switching projects in the horizontal strip. Confirmed keyboard and pointer closing, focus return, filtering and navigation with simulated data.
+
+## PR turns and Loop tasks
+
+- [x] Check the initial quota and live refresh with tasks alone and alongside confirmed PR work (41).
+- [x] Keep task visibility, update help and verify the local dashboard tests (41).
+
+Local dashboard fixtures reproduced 2/4 with tasks alone. Verified 0/4 for three tasks across two projects, 1/4 during PR checks and one turn for a review alongside a task. Covered the previous worker's activity format and disconnected polling. Production was unchanged.
