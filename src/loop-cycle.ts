@@ -33,7 +33,14 @@ import { waitingForResult } from "./review";
 import { EmptyReviewMessage } from "./review/cloud-review";
 import { reviewStatus } from "./review/github-review";
 import { loopBudget } from "./review/loop-budget";
-import { delay, fingerprint, LoopEffects, nextRetryAt, reviewSlots } from "./review/receipts";
+import {
+  delay,
+  fingerprint,
+  LoopEffects,
+  nextRetryAt,
+  pcOfferCutoff,
+  reviewSlots,
+} from "./review/receipts";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
@@ -455,12 +462,14 @@ export class LoopCycle {
           if (group.integrating || t.state !== "COMPLETED" || row.base !== "develop") continue;
           const tip = row.developOid;
           const approved = job?.sha === row.sha && job.approved;
-          const offer = !job && tip ? this.effects.resumableReview(repo, n, row.sha) : undefined;
-          // A queued PC offer hides the previous receipt. The PC will reject
-          // the old base, so inspect it once on the new tip without claiming it.
-          if (approved || (offer?.queued && offer.base !== tip))
+          const offer = !job ? this.effects.resumableReview(repo, n, row.sha) : undefined;
+          // The PC rejects a superseded base or an expired lease. Give each
+          // reason one visit per tip. A renewal alone must not restore priority.
+          const superseded = offer?.queued && tip && offer.base !== tip;
+          const expired = offer?.queued && offer.created <= pcOfferCutoff(now);
+          if (approved || superseded || expired)
             approvals.set(t.id, {
-              receipt: approved ? job.receipt : "superseded",
+              receipt: approved ? job.receipt : superseded ? "superseded" : "expired",
               green: row.ciHead === row.sha,
               retryAt: retries.get(n),
               tip,

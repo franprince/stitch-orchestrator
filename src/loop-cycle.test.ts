@@ -7632,3 +7632,28 @@ test("a returning PC review must approve the current develop before the individu
   expect(s.events).toHaveLength(1);
   expect(s.events[0]).toContain("merge ");
 });
+
+test("expired PC offers return once by age even without another develop change", async () => {
+  for (const project of [ownRepo, "bookmark-save", "new-import"]) {
+    const { s, rows, tick, insert } = bookmarkCodexRotation(project);
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+      row.developOid = project === "new-import" ? undefined : base;
+    }
+    expect(await tick()).toEqual([8, 9, 10, 11]);
+    for (const n of [11, 10, 9, 8]) insert(n, undefined, head, { claim: undefined });
+    s.db.run("UPDATE loop_effects SET state='retry' WHERE kind='routine-review'");
+    expect(await tick()).toEqual([12, 13, 14, 15]);
+    const expire = () =>
+      s.db.run("UPDATE loop_effects SET created=? WHERE kind='routine-review' AND id!='receipt9'", [
+        Date.now() - 300000,
+      ]);
+    expire();
+    savePRBlock(s.db, project, 10, head, { reason: "Manual", manual: true }, Date.now());
+    expect(await tick()).toEqual([8, 11, 16, 17]);
+    expire();
+    expect((await tick()).slice(0, 2)).toEqual([9, 12]);
+    expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
+    expect(s.events).toEqual([]);
+  }
+});
