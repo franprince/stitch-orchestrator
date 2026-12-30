@@ -1,10 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
-import { resolveBatch } from "./auto-recovery";
+import { recoverable, resolveBatch } from "./auto-recovery";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
 import { batchSummaries } from "./metrics";
 import { fullName, Queue } from "./queue";
 import type { PrimaryReview, ReviewCall } from "./review/primary-review";
+import { reviewTarget } from "./review/review-requests";
 import type { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -878,5 +879,82 @@ test("midnight Claude reset preserves the review clock and rechecks inputs after
     }
   } finally {
     clock.mockRestore();
+  }
+});
+
+test("routine_dispatch_rejected and routine_retry_exhausted allow explicit retries without automatic resends", async () => {
+  for (const code of ["routine_dispatch_rejected", "routine_retry_exhausted"] as const) {
+    const { worker, plan, api, routines } = setup([], 1, "routine");
+    const request = { repo, num: items[0].pr, sha: items[0].head_sha };
+    worker.save(
+      {
+        ...plan,
+        id: "held-" + code,
+        attempt: 1,
+        started: Date.now(),
+        state: "hold",
+        review: { model: "sonnet", files: 1, lines: 2, reasons: [] },
+      },
+      "hold",
+      "Held due to " + code,
+      { code, params: { detail: "Routine HTTP 403" } },
+    );
+    const held = worker.all()[0];
+
+    // Automatic recovery must NOT classify dispatch holds as recoverable.
+    expect(recoverable(held)).toBeFalse();
+    const resolved = await resolveBatch(api, held, [held]);
+    expect(resolved).toEqual([
+      {
+        pr: items[0].pr,
+        sha: items[0].head_sha,
+        status: "waiting",
+        reason: "Se espera una nueva revisión del PR para evitar repetir una sesión.",
+      },
+    ]);
+
+    // Explicit retry via reviewTarget() is allowed in both hold and waiting states.
+    expect(reviewTarget([held], request)).toEqual({ parent: held });
+    worker.save({ ...held, recovery: resolved }, "waiting", held.message, held.reason);
+    const waiting = worker.all()[0];
+    expect(reviewTarget([waiting], request)).toEqual({ parent: waiting });
+
+    // Any sign of a created session, PR, commit, verdict, or observing/discarded/sensitive row blocks explicit retry.
+    expect(reviewTarget([{ ...waiting, session: "cse_1" }], request)).toBeUndefined();
+    expect(reviewTarget([{ ...waiting, pr: 99 }], request)).toBeUndefined();
+    expect(reviewTarget([{ ...waiting, head: "c".repeat(40) }], request)).toBeUndefined();
+    expect(reviewTarget([{ ...waiting, reviewVerdict: "ok" }], request)).toBeUndefined();
+    for (const status of ["observing", "discarded", "sensitive"] as const) {
+      expect(
+        reviewTarget(
+          [
+            {
+              ...waiting,
+              recovery: [{ pr: items[0].pr, sha: items[0].head_sha, status, reason: "blocked" }],
+            },
+          ],
+          request,
+        ),
+      ).toBeUndefined();
+    }
+
+    // Without an explicit request, tick() does not automatically resend.
+    await worker.tick([repo]);
+    expect(routines).toHaveLength(0);
+    expect(worker.all()).toHaveLength(1);
+    expect(worker.all()[0].state).toBe("waiting");
+
+    // Enqueuing an explicit Nueva revisión request dispatches a replacement batch once credentials/quota recover.
+    expect(worker.requests.enqueue(request)).toBeTrue();
+    await worker.tick([repo]);
+    expect(routines).toHaveLength(1);
+    const batches = worker.all();
+    expect(batches).toHaveLength(2);
+    expect(batches[0]).toMatchObject({
+      state: "awaiting",
+      session: "cse_valid",
+      isolatedFrom: held.id,
+    });
+    expect(batches[1].state).toBe("superseded");
   }
 });
