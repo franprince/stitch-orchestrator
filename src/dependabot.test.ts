@@ -1784,12 +1784,17 @@ test("dependencyStatus exposes reason codes and keeps all blocked/unresolved row
     "unresolved",
     now - 50 * 60_000,
     now - 45 * 60_000,
-    JSON.stringify({ inactive: true, reason: "retry_exhausted" }),
+    null,
   ]);
-  db.run("UPDATE dependency_prs SET pc=? WHERE repo=? AND pr=?", [
-    JSON.stringify({ inactive: true, reason: "merge_conflict" }),
+  db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+    store,
+    102,
+    "retry_exhausted",
+  ]);
+  db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
     store,
     101,
+    "merge_conflict",
   ]);
   for (let i = 1; i <= 12; i++) {
     db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
@@ -1825,13 +1830,17 @@ test("dependencyStatus exposes reason codes and keeps all blocked/unresolved row
 test("Dependencies records closed-vocabulary failure reasons and clears them on active commits, close, and merge", async () => {
   const reasonOf = (f: ReturnType<typeof fixture>, pr = 12) => {
     const row = f.db
-      .query<{ status: string; pc: string | null }, [string, number]>(
-        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      .query<{ status: string }, [string, number]>(
+        "SELECT status FROM dependency_prs WHERE repo=? AND pr=?",
       )
       .get(store, pr);
     if (!row) return null;
-    const parsed = row.pc ? (JSON.parse(row.pc) as { reason?: string }) : null;
-    return { status: row.status, reason: parsed?.reason ?? null };
+    const reasonRow = f.db
+      .query<{ reason: string }, [string, number]>(
+        "SELECT reason FROM dependency_pr_reasons WHERE repo=? AND pr=?",
+      )
+      .get(store, pr);
+    return { status: row.status, reason: reasonRow?.reason ?? null };
   };
 
   // 1. Timeout (> 35 minutes) -> blocked / timeout, then cleared on new commit active state.
@@ -1882,7 +1891,12 @@ test("Dependencies records closed-vocabulary failure reasons and clears them on 
       "blocked",
       0,
       0,
-      JSON.stringify({ inactive: true, reason: "ci_failed" }),
+      null,
+    ]);
+    f.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+      store,
+      12,
+      "ci_failed",
     ]);
     await f.worker.tick();
     expect(reasonOf(f)).toEqual({ status: "closed", reason: null });
@@ -1948,7 +1962,12 @@ test("Dependencies records closed-vocabulary failure reasons and clears them on 
       "blocked",
       0,
       0,
-      JSON.stringify({ inactive: true, reason: "ci_failed" }),
+      null,
+    ]);
+    f.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+      store,
+      12,
+      "ci_failed",
     ]);
     await f.worker.tick();
     expect(reasonOf(f)).toEqual({ status: "merged", reason: null });
@@ -1977,13 +1996,17 @@ test("Dependencies reconciles externally closed or merged blocked/unresolved PRs
     );
   const rowOf = (db: ReturnType<typeof fixture>["db"], pr = 12) => {
     const row = db
-      .query<{ status: string; pc: string | null }, [string, number]>(
-        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      .query<{ status: string }, [string, number]>(
+        "SELECT status FROM dependency_prs WHERE repo=? AND pr=?",
       )
       .get(store, pr);
     if (!row) return null;
-    const parsed = row.pc ? (JSON.parse(row.pc) as { reason?: string }) : null;
-    return { status: row.status, reason: parsed?.reason ?? null };
+    const reasonRow = db
+      .query<{ reason: string }, [string, number]>(
+        "SELECT reason FROM dependency_pr_reasons WHERE repo=? AND pr=?",
+      )
+      .get(store, pr);
+    return { status: row.status, reason: reasonRow?.reason ?? null };
   };
 
   // 1. Blocked PR closed externally on GitHub -> reconciled to closed, cleared from alerts.
@@ -2208,9 +2231,9 @@ test("Dependencies preserves inactive flag on held PC evidence when re-processin
       attempt: 1,
       checkIds: [60, 61, 62, 63],
       inactive: true,
-      reason: "ci_failed",
     }),
   ]);
+  f.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [store, 12, "ci_failed"]);
   f.runs.push({ ...f.run, id: 43, status: "queued" });
 
   await f.worker.tick();
@@ -2230,61 +2253,110 @@ test("Dependencies preserves inactive flag on held PC evidence when re-processin
   expect(requests(f.db, [store])).toEqual([]);
 });
 
-test("Dependencies blocks corrupt PC evidence without merging or dispatching a new PC request", async () => {
-  const corruptValues = [
-    "",
-    "{corrupt-json",
-    JSON.stringify({ run: "bad", attempt: 1, checkIds: [60] }),
-    JSON.stringify([1, 2]),
-  ];
-
-  // 1. Approved PR with passing CI must stay blocked and never merge (including on retry ticks).
-  for (const rawPC of corruptValues) {
+test("Dependencies recording and displaying failure reasons does not alter CI evidence, merge decisions, or PC dispatch", async () => {
+  // 1. Blocked PR records its reason separately without writing reason metadata into dependency_prs.pc,
+  // and still merges cleanly once mergeable_state recovers.
+  {
     const f = fixture();
+    f.pr.mergeable_state = "blocked";
     await f.vote("approve");
-    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
-      store,
-      12,
-      f.pr.head.ref,
-      base,
-      head,
-      "waiting",
-      0,
-      0,
-      rawPC,
-    ]);
-
     await f.worker.tick();
 
-    expect(f.writes).toEqual([]);
+    const blockedRow = f.db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, 12);
+    expect(blockedRow).toEqual({ status: "blocked", pc: null });
     expect(requests(f.db, [store])).toEqual([]);
     expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
       status: "blocked",
-      reason: "invalid_evidence",
+      reason: "merge_blocked",
     });
 
-    // After cooldown expires on the same head/base, the PR must remain blocked and never merge.
+    f.pr.mergeable_state = "clean";
     f.expire();
     await f.worker.tick();
 
-    expect(f.writes).toEqual([]);
-    expect(requests(f.db, [store])).toEqual([]);
-    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
-      status: "blocked",
-      reason: "invalid_evidence",
-    });
+    const mergedRow = f.db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, 12);
+    expect(mergedRow).toEqual({ status: "merged", pc: null });
+    expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
+    expect(
+      dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)?.reason,
+    ).toBeUndefined();
   }
 
-  // 2. Approved PR with unstarted CI jobs must stay blocked and never dispatch a new PC request.
-  for (const rawPC of corruptValues) {
+  // 2. Recovering from a recorded failure reason to unstarted CI dispatches the exact PCRequest
+  // and clears the alert reason without leaking metadata into pc-queue.
+  {
     const f = fixture();
+    f.pr.mergeable_state = "blocked";
     await f.vote("approve");
+    await f.worker.tick();
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      status: "blocked",
+      reason: "merge_blocked",
+    });
+
+    f.pr.mergeable_state = "clean";
     f.run.conclusion = "failure";
     for (const j of f.jobs) {
       j.conclusion = "failure";
       j.runner_id = 0;
       j.steps = [];
     }
+    f.expire();
+    await f.worker.tick();
+
+    const waitingRow = f.db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, 12);
+    expect(waitingRow?.status).toBe("waiting");
+    expect(waitingRow?.pc ? JSON.parse(waitingRow.pc) : null).toEqual({
+      run: 42,
+      attempt: 1,
+      checkIds: [60, 61, 62, 63],
+    });
+    expect(requests(f.db, [store])).toEqual([
+      expect.objectContaining({
+        repo: fullName(store),
+        pr: 12,
+        dependabot: true,
+        run: 42,
+        attempt: 1,
+        checkIds: [60, 61, 62, 63],
+      }),
+    ]);
+    expect(
+      dependencyStatus(f.db, [store], [store]).active.find((r) => r.pr === 12)?.reason,
+    ).toBeUndefined();
+  }
+
+  // 3. Held custom PC evidence stays pure (inactive: true, no reason key) when blocked with a reason,
+  // and valid PCRequest fields like thermal are preserved unmodified when re-evaluating the same commit.
+  {
+    const f = fixture();
+    await f.vote("approve");
+    const customPC = {
+      run: 42,
+      attempt: 1,
+      checkIds: [60, 61, 62, 63],
+      custom: [
+        {
+          run: 42,
+          attempt: 1,
+          checkIds: [60],
+          workflow: ".github/workflows/checks.yml",
+          jobs: ["Build"],
+        },
+      ],
+    };
     f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       store,
       12,
@@ -2294,27 +2366,67 @@ test("Dependencies blocks corrupt PC evidence without merging or dispatching a n
       "waiting",
       0,
       0,
-      rawPC,
+      JSON.stringify(customPC),
     ]);
-
+    f.pr.mergeable_state = "blocked";
     await f.worker.tick();
 
-    expect(f.writes).toEqual([]);
+    const blockedRow = f.db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, 12);
+    expect(blockedRow?.status).toBe("blocked");
+    expect(blockedRow?.pc ? JSON.parse(blockedRow.pc) : null).toEqual({
+      ...customPC,
+      inactive: true,
+    });
     expect(requests(f.db, [store])).toEqual([]);
     expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
       status: "blocked",
-      reason: "invalid_evidence",
+      reason: "merge_blocked",
     });
-
-    f.expire();
+  }
+  {
+    const f = fixture();
+    await f.vote("approve");
+    const now = Date.now();
+    const thermalPC = {
+      run: 42,
+      attempt: 1,
+      checkIds: [60, 61, 62, 63],
+      thermal: { run: 42, job: 60, until: now + 60_000 },
+    };
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      12,
+      f.pr.head.ref,
+      base,
+      head,
+      "waiting",
+      now - 60_000,
+      now - 60_000,
+      JSON.stringify(thermalPC),
+    ]);
+    f.runs.push({ ...f.run, id: 43, status: "queued" });
     await f.worker.tick();
 
-    expect(f.writes).toEqual([]);
-    expect(requests(f.db, [store])).toEqual([]);
-    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
-      status: "blocked",
-      reason: "invalid_evidence",
-    });
+    const waitingRow = f.db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, 12);
+    expect(waitingRow?.status).toBe("waiting");
+    expect(waitingRow?.pc ? JSON.parse(waitingRow.pc) : null).toEqual(thermalPC);
+    expect(requests(f.db, [store])).toEqual([
+      expect.objectContaining({
+        repo: fullName(store),
+        pr: 12,
+        run: 42,
+        attempt: 1,
+        checkIds: [60, 61, 62, 63],
+      }),
+    ]);
   }
 });
 

@@ -23,6 +23,7 @@ import { RepoTurns } from "./repo-turns";
 import { dependencyDecision } from "./review/dependency-opinion";
 import { fingerprint, LoopEffects } from "./review/receipts";
 import { oid } from "./review-patch";
+import { hasTable } from "./schema";
 
 type Status =
   | "unresolved"
@@ -35,76 +36,7 @@ type Status =
   | "closed"
   | "merged";
 type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
-type StoredPC = {
-  run?: unknown;
-  attempt?: unknown;
-  checkIds?: unknown;
-  custom?: PCRequest["custom"];
-  direct?: unknown;
-  inactive?: unknown;
-  invalid?: unknown;
-  reason?: unknown;
-};
 const reasonCodes = new Set<string>(DEPENDABOT_REASON_CODES);
-function parseMeta(raw: string | null | undefined): {
-  pc?: PCRequest & { inactive?: true };
-  reason?: DependabotReasonCode;
-  invalid?: true;
-} {
-  if (raw == null) return {};
-  try {
-    const parsed = JSON.parse(raw) as StoredPC | null;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { invalid: true };
-    const reason =
-      typeof parsed.reason === "string" && reasonCodes.has(parsed.reason)
-        ? (parsed.reason as DependabotReasonCode)
-        : undefined;
-    if (parsed.invalid === true) {
-      return { ...(reason ? { reason } : {}), invalid: true };
-    }
-    const hasReasonField = parsed.reason !== undefined;
-    const hasPCField =
-      parsed.run !== undefined ||
-      parsed.attempt !== undefined ||
-      parsed.checkIds !== undefined ||
-      parsed.custom !== undefined ||
-      parsed.direct !== undefined;
-    const validPC =
-      typeof parsed.run === "number" &&
-      Number.isSafeInteger(parsed.run) &&
-      parsed.run > 0 &&
-      typeof parsed.attempt === "number" &&
-      Number.isSafeInteger(parsed.attempt) &&
-      parsed.attempt > 0 &&
-      Array.isArray(parsed.checkIds) &&
-      parsed.checkIds.every((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0) &&
-      (parsed.custom === undefined ||
-        (Array.isArray(parsed.custom) &&
-          parsed.custom.every(
-            (flow) => Boolean(flow) && typeof flow === "object" && !Array.isArray(flow),
-          ))) &&
-      (parsed.direct === undefined || parsed.direct === true) &&
-      (parsed.inactive === undefined || typeof parsed.inactive === "boolean");
-    if (validPC) {
-      const pc: PCRequest & { inactive?: true } = {
-        run: parsed.run as number,
-        attempt: parsed.attempt as number,
-        checkIds: parsed.checkIds as number[],
-        ...(parsed.custom ? { custom: parsed.custom } : {}),
-        ...(parsed.direct === true ? { direct: true as const } : {}),
-        ...(parsed.inactive === true ? { inactive: true as const } : {}),
-      };
-      if (hasReasonField && !reason) return { pc, invalid: true };
-      return { pc, ...(reason ? { reason } : {}) };
-    }
-    if (!hasPCField && parsed.inactive === true && reason) {
-      return { reason };
-    }
-    return { ...(reason ? { reason } : {}), invalid: true };
-  } catch {
-    return { invalid: true };
-  }
-}
 type DependencyStatusItem = {
   repo: string;
   pr: number;
@@ -140,20 +72,33 @@ export function dependencyStatus(
   const allowed = [...projects(db, enabled)];
   const placeholders = allowed.map(() => "?").join(",");
   const rows = db
-    .query<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated" | "pc">, string[]>(
-      `SELECT repo,pr,branch,status,started,updated,pc FROM dependency_prs
+    .query<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated">, string[]>(
+      `SELECT repo,pr,branch,status,started,updated FROM dependency_prs
        WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
        UNION ALL
-       SELECT repo,pr,branch,status,started,updated,pc FROM dependency_prs
+       SELECT repo,pr,branch,status,started,updated FROM dependency_prs
        WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
        UNION ALL
-       SELECT repo,pr,branch,status,started,updated,pc FROM (
-         SELECT repo,pr,branch,status,started,updated,pc FROM dependency_prs
+       SELECT repo,pr,branch,status,started,updated FROM (
+         SELECT repo,pr,branch,status,started,updated FROM dependency_prs
          WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing','blocked','unresolved')
          ORDER BY updated DESC LIMIT 10
        )`,
     )
     .all(...allowed, ...allowed, ...allowed);
+  const reasons = new Map<string, DependabotReasonCode>();
+  if (allowed.length && hasTable(db, "dependency_pr_reasons")) {
+    const reasonRows = db
+      .query<{ repo: string; pr: number; reason: string | null }, string[]>(
+        `SELECT repo,pr,reason FROM dependency_pr_reasons WHERE repo IN (${placeholders})`,
+      )
+      .all(...allowed);
+    for (const r of reasonRows) {
+      if (typeof r.reason === "string" && reasonCodes.has(r.reason)) {
+        reasons.set(`${r.repo}\0${r.pr}`, r.reason as DependabotReasonCode);
+      }
+    }
+  }
   const cutoff = now - 3 * minute;
   const enabledSet = new Set(enabled);
   const batchSet = new Set(batchRepos.filter((r) => r && r !== ownRepo && enabledSet.has(r)));
@@ -174,7 +119,7 @@ export function dependencyStatus(
       });
       if (busy) deferred.add(row.repo);
     } else {
-      const reason = attention(row.status) ? parseMeta(row.pc).reason : undefined;
+      const reason = attention(row.status) ? reasons.get(`${row.repo}\0${row.pr}`) : undefined;
       recent.push({
         repo: row.repo,
         pr: row.pr,
@@ -205,6 +150,8 @@ export class Dependencies {
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+    db.run(`CREATE TABLE IF NOT EXISTS dependency_pr_reasons(
+    repo TEXT,pr INTEGER,reason TEXT,PRIMARY KEY(repo,pr))`);
     this.effects = new LoopEffects(db);
     this.controls = new ReviewControls(db);
   }
@@ -224,29 +171,14 @@ export class Dependencies {
       state === "blocked" || state === "unresolved" ? (timedOut ? "timeout" : reason) : undefined;
     // A rollup or diagnosis can take another tick after the runners finish.
     // Retain evidence separately from eligibility for dispatch.
-    const oldMeta = parseMeta(old?.pc);
-    const sameRef = Boolean(old && old.head === x.head && old.base === x.base);
-    const retain = sameRef && !["merged", "closed", "sync", "repair"].includes(state);
-    const held = retain && old?.branch === x.branch ? oldMeta.pc : undefined;
-    const corrupt = retain && oldMeta.invalid === true;
-    const pcValue =
-      state === "waiting" && pc
-        ? JSON.stringify(pc)
-        : corrupt
-          ? JSON.stringify({
-              inactive: true,
-              invalid: true,
-              ...(storedReason ? { reason: storedReason } : {}),
-            })
-          : held?.custom
-            ? JSON.stringify({
-                ...held,
-                inactive: true,
-                ...(storedReason ? { reason: storedReason } : {}),
-              })
-            : storedReason
-              ? JSON.stringify({ inactive: true, reason: storedReason })
-              : null;
+    const held =
+      old?.pc &&
+      old.branch === x.branch &&
+      old.head === x.head &&
+      old.base === x.base &&
+      !["merged", "closed", "sync", "repair"].includes(state)
+        ? JSON.parse(old.pc)
+        : undefined;
     this.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       x.repo,
       x.pr,
@@ -256,8 +188,21 @@ export class Dependencies {
       state,
       start,
       now,
-      pcValue,
+      state === "waiting" && pc
+        ? JSON.stringify(pc)
+        : held?.custom
+          ? JSON.stringify({ ...held, inactive: true })
+          : null,
     ]);
+    if (storedReason) {
+      this.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+        x.repo,
+        x.pr,
+        storedReason,
+      ]);
+    } else {
+      this.db.run("DELETE FROM dependency_pr_reasons WHERE repo=? AND pr=?", [x.repo, x.pr]);
+    }
     if (old?.status !== state || old.head !== x.head)
       console.log("Dependabot", x.repo, x.pr, x.head.slice(0, 8), state);
     return state;
@@ -463,9 +408,8 @@ export class Dependencies {
     if (vote.verdict !== "approve") return stop("review_blocked");
     if (p.mergeable === false) return stop("merge_conflict");
     if (p.mergeable !== true) return stop("merge_blocked");
-    const priorMeta = old?.head === head && old.base === base ? parseMeta(old.pc) : undefined;
-    if (priorMeta?.invalid) return stop("invalid_evidence");
-    const prior = priorMeta?.pc;
+    const prior =
+      old?.head === head && old.base === base && old.pc ? JSON.parse(old.pc) : undefined;
     const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
     if (gate.state === "failed") {
       const seen = await observeFailure(api, this.effects, x, patch, change.files, gate.failures);

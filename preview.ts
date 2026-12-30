@@ -54,6 +54,8 @@ const now = Date.now(),
   day = 1440 * minute;
 queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
   repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_pr_reasons(
+  repo TEXT,pr INTEGER,reason TEXT,PRIMARY KEY(repo,pr))`);
 queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
   "spoty-stats",
   142,
@@ -74,7 +76,12 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   "blocked",
   now - 45 * minute,
   now - 35 * minute,
-  JSON.stringify({ inactive: true, reason: "merge_conflict" }),
+  null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+  "nihongo-renshuu",
+  281,
+  "merge_conflict",
 ]);
 queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
   "asaichi-coffee",
@@ -85,7 +92,12 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   "unresolved",
   now - 25 * minute,
   now - 12 * minute,
-  JSON.stringify({ inactive: true, reason: "retry_exhausted" }),
+  null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "retry_exhausted",
 ]);
 panel.deploymentSource = () =>
   JSON.stringify({
