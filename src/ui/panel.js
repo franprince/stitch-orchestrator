@@ -194,7 +194,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Si al PR original solo le falta la aprobación de Loop o de alcance, otros PRs del proyecto pueden avanzar.",
+    "El reintento tiene prioridad hasta que el worker confirme el fallo y compruebe que solo falta la aprobación de Loop o de alcance. Entonces pueden avanzar otros PRs del proyecto.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [

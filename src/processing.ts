@@ -113,10 +113,13 @@ const githubOnly =
 
 const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
 
-export function projectRetry(batches: Batch[]) {
-  return batches.find(
-    (b) => b.state === "requeued" || (b.state === "retryQueued" && !canYieldRetry(b)),
-  );
+export function projectRetry(batches: Batch[], worker: Worker) {
+  return batches.find((b) => {
+    if (b.state !== "retryQueued") return b.state === "requeued";
+    if (!canYieldRetry(b) || !b.pr || !b.head) return true;
+    const note = worker.planningNote({ repo: b.repo, num: b.pr, sha: b.head });
+    return note?.yieldedRetry !== b.id;
+  });
 }
 
 // A queued replacement normally has project priority. Only a confirmed
@@ -164,7 +167,7 @@ export function processingFor({
       const active = batches.find((b) => activeReasons[b.state]);
       const held = reservations(batches, repo);
 
-      const retry = projectRetry(batches);
+      const retry = projectRetry(batches, worker);
       const pc = !stop && !active ? worker.projectCIWait(repo, batches, hasNewerBatch) : undefined;
       const pcReason =
         pc &&
