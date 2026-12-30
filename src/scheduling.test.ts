@@ -149,7 +149,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
     draft: false,
     title: "Archive",
     changed_files: 3,
-    additions: 1300,
+    additions: 2274,
     deletions: 260,
     base: { ref: "develop" },
     head: { ref: "stitch/change", sha, repo: { full_name: fullName(repo) } },
@@ -171,7 +171,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
           message: "Stitch-Result: id ok\nClaude-Session: https://claude.ai/code/session_123",
         },
         parents: [{ sha: "base" }],
-        stats: { total: 1560 },
+        stats: { total: 2534 },
         files,
       };
     throw Error(path);
@@ -791,7 +791,7 @@ test("large UI and test changes get their own review without swallowing another 
     if (change === "files") {
       pulls[0].paths = Array.from({ length: 46 }, (_, i) => "tests/server/suite" + i + ".test.ts");
       pulls[0].changed_files = 46;
-    } else pulls[0].additions = 1350;
+    } else pulls[0].additions = 2534;
     const plan = await worker.plan(repo);
     expect(plan?.items.map((i) => i.pr)).toEqual([1]);
     await worker.launch(plan!);

@@ -1,10 +1,9 @@
 import {
-  checks,
+  ciRequirements,
   matchesRunPR,
   prRunsPath,
   runJobsPath,
   unrelatedWorkflow,
-  workflows,
 } from "./ci-config";
 import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI, installationFailure } from "./dependency-ci";
@@ -36,8 +35,10 @@ export async function loopCI(
   branch: string,
   fallback?: ReturnType<typeof loopFallback> & { onPCWait?: () => void; onPending?: () => void },
   requireReplacement = false,
+  env?: Record<string, string | undefined>,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "blocked";
+  const policy = ciRequirements(repo, env);
   const [catalog, runs, checksForHead, statuses] = await Promise.all([
     api("actions/workflows?per_page=100"),
     api(prRunsPath(head)),
@@ -63,6 +64,42 @@ export async function loopCI(
     )
   )
     fallback?.onPending?.();
+  // Observe each workflow before any failed status or missing permission
+  // can stop the merge check. Never grant a pass from partial run evidence.
+  const latest = new Map<string, { id: number; status: string }>();
+  let invalidRun = false;
+  for (const run of runs.workflow_runs) {
+    if (
+      !Number.isSafeInteger(run?.id) ||
+      run.id < 1 ||
+      !run.path ||
+      run.head_sha !== head ||
+      run.head_branch !== branch ||
+      run.event !== "pull_request" ||
+      run.head_repository?.full_name !== fullName(repo) ||
+      !matchesRunPR(run, num, base, head)
+    ) {
+      invalidRun = true;
+      continue;
+    }
+    if (run.id > (latest.get(run.path)?.id ?? 0)) latest.set(run.path, run);
+  }
+  const current = [...latest.values()];
+  if (current.some((run) => pending(run.status))) fallback?.onPending?.();
+  fallback?.observe(current.some((run) => run.status === "in_progress"));
+  // The newest status per context wins, including on managed/private PRs.
+  // Check activity before any workflow can short-circuit the decision.
+  let statusBlocked = false;
+  if (Array.isArray(statuses)) {
+    const legacy = new Map<string, string>();
+    for (const status of statuses) {
+      if (!status?.context) return "blocked";
+      if (!legacy.has(status.context)) legacy.set(status.context, status.state);
+    }
+    const states = [...legacy.values()];
+    if (states.includes("pending")) fallback?.onPending?.();
+    statusBlocked = states.some((state) => state !== "success");
+  }
   // Imported Loop PRs use the same deployment-independent, pinned workflow.
   // Keep other projects on their own checks and require a clean rollup too.
   if (
@@ -73,28 +110,12 @@ export async function loopCI(
   ) {
     // A sibling merge can leave only runs on the old base. Ask for a
     // hosted check first. Never use that result or refusal on this base.
-    const latest = runs.workflow_runs.reduce(
+    const latestId = runs.workflow_runs.reduce(
       (id: number, r: { id: number }) => Math.max(id, r.id),
       0,
     );
-    const last = runs.workflow_runs.find((r: { id: number }) => r.id === latest);
-    if (
-      last &&
-      pending(last.status) &&
-      last.head_branch === branch &&
-      last.head_sha === head &&
-      matchesRunPR(last, num, base, head)
-    )
-      fallback.onPending?.();
-    fallback.observe(
-      last?.path === managedWorkflow &&
-        last.status === "in_progress" &&
-        last.event === "pull_request" &&
-        last.head_sha === head &&
-        last.head_branch === branch &&
-        last.head_repository?.full_name === fullName(repo) &&
-        matchesRunPR(last, num, base, head),
-    );
+    const last = runs.workflow_runs.find((r: { id: number }) => r.id === latestId);
+    if (statusBlocked) return "blocked";
     if (
       last?.path === managedWorkflow &&
       last.event === "pull_request" &&
@@ -109,11 +130,17 @@ export async function loopCI(
       matchesRunPR(last, num, last.pull_requests[0].base.sha, head) &&
       (await trustedCI(api, base, head))
     ) {
-      fallback.confirm({ refresh: latest });
+      fallback.confirm({ refresh: latestId });
       fallback.onPending?.();
       return "blocked";
     }
-    const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
+    const gate = await dependencyCI(
+      api,
+      { repo, pr: num, head, base, branch },
+      fallback.previous,
+      [],
+      policy,
+    );
     if (
       gate.state === "failed" &&
       gate.thermal &&
@@ -155,12 +182,12 @@ export async function loopCI(
       return "passed";
     return "blocked";
   }
-  if (requireReplacement) return "blocked";
+  if (invalidRun || statusBlocked || requireReplacement) return "blocked";
   // A fine-grained token can read the PR rollup but lack one or both
   // REST scopes. Never contradict available evidence or infer a pass.
   if (checksForHead === denied || statuses === denied) {
     if (
-      workflows[repo] ||
+      policy ||
       catalog.total_count ||
       runs.total_count ||
       (checksForHead !== denied &&
@@ -179,14 +206,6 @@ export async function loopCI(
     statuses.length >= 100
   )
     return "blocked";
-  const legacy = new Set<string>();
-  for (const status of statuses) {
-    if (!status?.context) return "blocked";
-    if (legacy.has(status.context)) continue;
-    legacy.add(status.context);
-    if (status.state === "pending") fallback?.onPending?.();
-    if (status.state !== "success") return "blocked";
-  }
   let failedCheck = false;
   for (const check of checksForHead.check_runs) {
     if (check?.head_sha !== head || check.status !== "completed") return "blocked";
@@ -194,41 +213,22 @@ export async function loopCI(
     else if (check.conclusion !== "success") return "blocked";
   }
   if (!runs.total_count) {
-    return !catalog.total_count &&
-      !checksForHead.total_count &&
-      !statuses.length &&
-      !workflows[repo]
+    return !catalog.total_count && !checksForHead.total_count && !statuses.length && !policy
       ? "absent"
       : "blocked";
-  }
-  const latest = new Map<string, number>();
-  for (const run of runs.workflow_runs) {
-    if (
-      !Number.isSafeInteger(run?.id) ||
-      run.id < 1 ||
-      !run.path ||
-      run.head_sha !== head ||
-      run.head_branch !== branch ||
-      run.event !== "pull_request" ||
-      run.head_repository?.full_name !== fullName(repo) ||
-      !matchesRunPR(run, num, base, head)
-    )
-      return "blocked";
-    latest.set(run.path, Math.max(run.id, latest.get(run.path) ?? 0));
   }
   const missingFlows: string[] = [];
   for (const flow of catalog.workflows) {
     if (typeof flow?.path !== "string") return "blocked";
     if (!latest.has(flow.path)) missingFlows.push(flow.path);
   }
-  const expected = workflows[repo] && ".github/workflows/" + workflows[repo];
+  const expected = policy && ".github/workflows/" + policy.workflow;
   if (expected && !latest.has(expected)) return "blocked";
   const latestRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
   const jobRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
   for (const run of runs.workflow_runs) {
-    if (latest.get(run.path) !== run.id) continue;
+    if (latest.get(run.path)?.id !== run.id) continue;
     latestRuns.push(run);
-    if (pending(run.status)) fallback?.onPending?.();
     if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion)) break;
     jobRuns.push(run);
   }
@@ -278,7 +278,7 @@ export async function loopCI(
       names.add(job.name);
     }
     if (run.conclusion !== "success") return "blocked";
-    if (run.path === expected && checks[repo]?.some((name) => !names.has(name))) return "blocked";
+    if (run.path === expected && policy?.jobs?.some((name) => !names.has(name))) return "blocked";
   }
   return failedCheck ? "blocked" : "passed";
 }

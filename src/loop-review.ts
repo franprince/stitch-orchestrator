@@ -391,12 +391,12 @@ export class LoopReview {
         changedWorkflow = additions[0].sha;
       return earlierBase(ancestry, target);
     };
-    if (
-      feedback.summary?.state === "RUNNING" ||
-      feedback.summary?.state === "UNKNOWN" ||
-      reviewStatus(row).pending
-    )
+    if (feedback.summary?.state === "RUNNING" || reviewStatus(row).pending)
       return retain("Esperando la revisión de GitHub.");
+    if (feedback.summary?.state === "UNKNOWN")
+      return feedback.summary.completedWithoutVerdict
+        ? hold("La revisión de GitHub terminó sin un veredicto verificable. Falta nueva evidencia.")
+        : retain("Esperando la revisión de GitHub.");
     if (!taskValid) return hold("Cambió la tarea o el PR.");
     const [baseResult, proposalResult] = await Promise.allSettled([
       target !== base && !protectedPR ? verifyBase() : Promise.resolve(true),
@@ -687,6 +687,7 @@ export class LoopReview {
           throw Error("Unconfirmed close");
         return vote.reason;
       });
+      if (receipt.state === "deferred") return hold(receipt.note);
       return (receipt.state === "unknown" ? retain : hold)(
         receipt.state === "sent"
           ? "Cierre confirmado. Sincronizando con Stitch."
@@ -803,6 +804,7 @@ export class LoopReview {
               return sha;
             },
           );
+          if (refresh.state === "deferred") return hold(refresh.note);
           if (refresh.state === "sent") return "updated";
           return retain("Actualización de la rama sin confirmar.");
         }
@@ -882,11 +884,20 @@ export class LoopReview {
       item.branch!,
       {
         ...fallback,
+        confirm: (check) => this.effects.commit(repo, () => fallback.confirm(check)),
+        save: (pc) => {
+          if (!pc) return fallback.save();
+          this.effects.commit(repo, () => {
+            fallback.save(pc);
+            return true;
+          });
+        },
         onPending: () => {
           activeCI = true;
         },
       },
       billing || (revisit && !!resume),
+      this.config.env,
     ).catch(() => {
       activeCI = true;
       return "blocked";
@@ -928,6 +939,7 @@ export class LoopReview {
       if (response?.merged !== true || !oid.test(response.sha)) throw Error("Unconfirmed merge");
       return String(response.sha);
     });
+    if (receipt.state === "deferred") return hold(receipt.note);
     return receipt.state === "sent"
       ? { action: "merged", note: "Merge confirmado. Sincronizando con Stitch." }
       : retain("Merge por confirmar.");

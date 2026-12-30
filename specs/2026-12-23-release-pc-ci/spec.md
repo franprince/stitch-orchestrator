@@ -2,6 +2,8 @@
 
 Status — Done
 
+Rollout — [Pending verification](tasks.md#rollout)
+
 Fran approved extending the existing PC fallback to Asaichi release PRs after four hosted checks on #353 received billing refusals before any job started. This extends Stitch release recovery and Asaichi's platform and operations spec.
 
 ## Acceptance
