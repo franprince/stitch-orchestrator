@@ -1,11 +1,11 @@
-import { createAnthropicMessage } from "../anthropic-messages";
-import type { LoopBudget } from "../loop-budget";
-import { createOpenAIResponse, InvalidModelResponse, ModelHTTPError } from "../openai-responses";
+import { createAnthropicMessage } from "./anthropic-messages";
+import type { LoopBudget } from "./loop-budget";
+import { createOpenAIResponse, InvalidModelResponse, ModelHTTPError } from "./openai-responses";
 import { astraKey } from "./review-selector";
 
 type Environment = Record<string, string | undefined>;
 
-export function hasAstra(repo: string, env: Environment) {
+function hasAstra(repo: string, env: Environment) {
   try {
     astraKey(repo, env);
     return true;
@@ -76,4 +76,21 @@ export async function loopOpinion(
     schema: params.schema,
     signal: params.signal,
   });
+}
+
+export { hasAstra as primaryAvailable, preferFable as preferEscalation };
+export function fallbackAvailable(env: Environment, budget: LoopBudget, now: number) {
+  const key = env.ANTHROPIC_API_KEY?.trim();
+  return !!key && !budget.cooling("Anthropic", key, now);
+}
+export function decisionLabel(
+  q: { retry?: boolean; strong?: boolean; learned?: boolean; doubt?: boolean },
+  env: Environment,
+) {
+  if (q.retry) return "Astra (razonamiento alto) · Reintento";
+  if (!q.strong) return "Astra";
+  return (
+    escalationModel(env) +
+    (q.learned ? " · Según el historial" : q.doubt ? " · Segunda opinión" : "")
+  );
 }

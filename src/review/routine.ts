@@ -1,6 +1,6 @@
-import { apiQuotas } from "../api-quotas";
-import { type LoopBudget, loopBudget } from "../loop-budget";
 import { fullName, type Queue, type Repo, targets } from "../queue";
+import { apiQuotas } from "./api-quotas";
+import { type LoopBudget, loopBudget } from "./loop-budget";
 
 const triggerIdPattern = /^trig_[\w-]+$/;
 const sessionIdPattern = /^(?:session|cse)_[\w-]+$/;

@@ -21,7 +21,7 @@ const original = "bookmark-save";
 const extra = "garden";
 const base = "a".repeat(40);
 const workflow = ".github/workflows/stitch-ci.yml";
-const template = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+const template = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
 
 function catalog() {
   const q = new Queue();
@@ -568,4 +568,52 @@ test("upgrading twice keeps the live integration and does not replay legacy stat
   q.db.run("UPDATE project_batch_state SET data='{}'");
   await boot([]).migrate();
   expect(activeProjectBatch(q.db, original)).toBeUndefined();
+});
+
+test("saving the Loop repository picker commits a mixed selection once across worker, PC and restart", async () => {
+  const { q, boot } = catalog();
+  const apps = boot();
+  await apps.migrate();
+  const key = (await apps.list()).find((a) => a.repo === extra)!.key!;
+  const version = apps.selectionVersion()!;
+  const snapshots: string[][] = [];
+  apps.onChange = () => snapshots.push([...apps.projects.keys()]);
+  expect(await apps.selectRepositories({ picks: [key], remove: [original], version }, allow)).toBe(
+    "selected",
+  );
+  expect(snapshots).toEqual([[extra]]);
+  expect(managedProjects(q.db, [])).toEqual([extra]);
+  expect(await apps.selectRepositories({ picks: [], remove: [extra], version }, allow)).toBe(
+    "stale",
+  );
+  const restart = boot();
+  await restart.migrate();
+  expect([...restart.projects.keys()]).toEqual([extra]);
+  expect(
+    await restart.selectRepositories(
+      { picks: [], remove: [extra], version: restart.selectionVersion()! },
+      allow,
+    ),
+  ).toBe("selected");
+  expect(managedProjects(q.db, [])).toEqual([]);
+});
+
+test("the picker keeps all existing imports on changed workspaces, lost authorization or malformed picks", async () => {
+  const { boot, workspaces } = catalog();
+  const apps = boot();
+  await apps.migrate();
+  const key = (await apps.list()).find((a) => a.repo === extra)!.key!;
+  const change = { picks: [key], remove: [original], version: apps.selectionVersion()! };
+  expect(await apps.selectRepositories({ ...change, picks: [key, key] }, allow)).toBe("invalid");
+  let allowed = true;
+  expect(
+    await apps.selectRepositories(change, () => {
+      const ok = allowed;
+      allowed = false;
+      return ok;
+    }),
+  ).toBe("stale");
+  workspaces[1].repositories[0].config.baseBranch = "main";
+  expect(await apps.selectRepositories(change, allow)).toBe("stale");
+  expect([...apps.projects.keys()]).toEqual([original]);
 });

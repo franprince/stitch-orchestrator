@@ -1,4 +1,4 @@
-import type { BaseBatchSummary, BatchSummary, ClassifiedRow } from "../dashboard-query";
+import type { BaseBatchSummary, BatchSummary, ClassifiedRow } from "../../dashboard-query";
 
 export function openPR(r: ClassifiedRow): boolean;
 export function matchesRevision(item: { sha: string; finalSha?: string }, sha: string): boolean;
@@ -6,7 +6,7 @@ export function discardedSource(batch: BaseBatchSummary | undefined, pr: number)
 export function canUnblock(r: ClassifiedRow): boolean;
 export function prStateCode(r: ClassifiedRow): "merged" | "closed" | "conflict" | "draft" | "open";
 export function fixingCI(b: BaseBatchSummary | BatchSummary | undefined): boolean;
-export function hasCodex(
+export function hasFeedback(
   item: { codexReview?: string; reviewAction?: { status?: string } } | undefined,
 ): boolean;
 export function verdictKey(

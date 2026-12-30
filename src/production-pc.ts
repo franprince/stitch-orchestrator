@@ -7,11 +7,12 @@ import { GITHUB_OWNER } from "./config";
 import { type API, github } from "./github";
 import { refusedJobs } from "./pc-ci";
 import { productionRequest } from "./pc-queue";
+import { projectProfile, releaseRunner } from "./project-profiles";
 import { fullName, openDatabase } from "./queue";
 import { digest, mergeOf, samePull, validSha } from "./release-recovery";
 import { Releases } from "./releases";
 
-const repo = "asaichi-coffee";
+const repo = releaseRunner;
 const store = ".github/workflows/checks.yml";
 const smoke = ".github/workflows/post-deploy-smoke.yml";
 const smokeName = "Post-deploy smoke";
@@ -20,7 +21,7 @@ type Request = NonNullable<ReturnType<typeof productionRequest>>;
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 
 function validate(ok: unknown): asserts ok {
-  if (!ok) throw Error("Unverified Asaichi production evidence");
+  if (!ok) throw Error("Unverified production evidence");
 }
 
 type PushRun = {
@@ -99,7 +100,11 @@ async function sourceBranch(api: API, q: Request) {
 // job dependencies and checkouts. Only the release-specific IDs may vary.
 export function approvedWorkflow(text: string, branch: string, merge: string, base: string) {
   const prefix =
-    "name: Asaichi production verification\non:\n  push:\n    branches: [" + branch + "]\n";
+    "name: " +
+    projectProfile(repo).verificationName +
+    "\non:\n  push:\n    branches: [" +
+    branch +
+    "]\n";
   if (!text.startsWith(prefix) || !validSha(merge) || !validSha(base)) return false;
   const body = text.slice(prefix.length);
   if (

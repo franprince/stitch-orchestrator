@@ -5,6 +5,7 @@ import {
   queryBatches,
   queryPRs,
 } from "../dashboard-query";
+import { standardIntegration } from "../review/contract";
 import { options } from "../review/providers";
 
 const repo = "nihongo-renshuu";
@@ -54,7 +55,7 @@ export function sampleSnapshot(overrides: Record<string, any> = {}) {
       started: now - 3600000,
       pr: 201,
       verdict: "ok",
-      review: { model: "sonnet", reasons: [], lines: 40, files: 2 },
+      review: { model: standardIntegration, reasons: [], lines: 40, files: 2 },
       items: [
         {
           pr: 101,

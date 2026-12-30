@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { reviewable } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
-import { loopBudget } from "./loop-budget";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
+import { loopBudget } from "./review/loop-budget";
 import { classifyReview, inspectionOnly } from "./review/review-model";
 import type { Batch } from "./worker";
 

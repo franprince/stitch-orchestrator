@@ -1,17 +1,53 @@
 # Stitch Orchestrator
 
-Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado público en https://stitch.franprince.dev y /health (puerto 3180, solo lectura). Por defecto procesa hasta cuatro proyectos en paralelo, con un lote activo por proyecto. Espera 30 segundos entre ciclos con trabajo y dos minutos en reposo. Procesa PRs abiertos no draft de ramas stitch/ del mismo repo hacia develop. Stitch usa develop para crear y dirigir los PRs. Como respaldo, el worker revisa cada cinco minutos los PRs abiertos de stitch/ a main en los proyectos con lotes activos y cambia su base a develop. También redirige borradores, pero espera a que estén listos para revisarlos. Deja fuera forks, ramas de release y otras ramas.
+Stitch Orchestrator coordina tareas de Stitch y pull requests de GitHub hasta su integración en `develop`. Elegí los repositorios en [Loops → Elegir repositorios](#importar-y-gestionar-apps-de-loops) y configurá las revisiones en **Configuración → Proyectos**. El panel, el worker y la cola de la PC comparten el mismo registro de proyectos.
 
 Las [especificaciones](specs/INDEX.md) describen el comportamiento esperado y enlazan cada cambio con su plan y sus tareas. Para mantenerlas al día con Chōwa, seguí la [guía de contribución](AGENTS.md#keep-documentation-and-specifications-current).
 
+## Arquitectura
+
+```mermaid
+flowchart TD
+    L["Loops · Elegir repositorios"] --> A["LoopApps valida repositorio, workspace y rama"]
+    A --> R[("SQLite · project_registry y loop_imports")]
+    R --> D["Panel · selección y estado"]
+    R --> P["Planificador · turnos y capacidad"]
+    R --> Q["Cola de la PC · valida el proyecto al tomar trabajo"]
+    P --> W["Worker · reserva y revalida cada paso"]
+    S["Configuración · roles de revisión"] --> V["Módulo de revisión"]
+    W --> V
+    V -->|Dictamen y evidencia| W
+    W --> C["IntegrationGate · verifica CI"]
+    F["Perfil y workflow verificado"] --> C
+    C -->|Resultado de los checks| W
+    W -->|Trabajo local autorizado| Q
+    W -->|Aprobación, CI vigente y permisos| G["GitHub · merge a develop"]
+```
+
+El diagrama muestra quién toma cada decisión. Una tarea puede esperar revisión, CI o una corrección durante varios ciclos. El worker guarda los comprobantes para retomar el paso pendiente tras un reinicio.
+
+| Decisión                                  | Responsable                                                                    | Regla                                                                                                                                  |
+| ----------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Qué repositorios participan               | [LoopApps](src/loop-apps.ts) y [registro](src/project-registry.ts)             | Una asociación verificada por repositorio. Si quitás todos, el registro queda vacío al reiniciar.                                      |
+| Quién recibe el turno                     | [Planificador](src/project-planner.ts)                                         | Prioriza proyectos distintos con trabajo elegible. La agrupación depende de la compatibilidad y los permisos de escritura.             |
+| Quién revisa y cómo se recupera un pedido | [Módulo de revisión](src/review/)                                              | Cada rol usa la configuración del proyecto. Un cambio de revisor se aplica a pedidos nuevos.                                           |
+| Qué valida una integración                | [IntegrationGate](src/integration-ci.ts) y [perfiles](src/project-profiles.ts) | Exige evidencia para la revisión y la base vigentes. Un job obligatorio omitido deja la integración pendiente.                         |
+| Quién puede escribir                      | [Worker](src/worker.ts)                                                        | Vuelve a comprobar permisos, pausas, commits y protecciones antes de actuar. La publicación de versiones requiere autorización aparte. |
+
+Para sumar un proyecto con las reglas predeterminadas, usá el [selector](#importar-y-gestionar-apps-de-loops). Para extender el sistema, consultá las [responsabilidades y pruebas de cada módulo](specs/INDEX.md#architecture).
+
 ## Operación
+
+El worker usa Bun y una réplica con SQLite en `DATA_DIR`. El [estado público](https://stitch.franprince.dev) y `/health` son de solo lectura (puerto 3180). Por defecto procesa hasta cuatro proyectos en paralelo con un lote activo por proyecto. Espera 30 segundos entre ciclos con trabajo y dos minutos en reposo.
+
+Procesa PRs abiertos de ramas `stitch/` del mismo repositorio hacia `develop` cuando salen de borrador. Cada cinco minutos revisa también los PRs de `stitch/` a `main` en proyectos con lotes activos y cambia su base a `develop`. Redirige los borradores y espera a que estén listos para revisarlos. Deja fuera forks, ramas de release y otras ramas.
 
 - Requiere Bun 1.4.5 para la ejecución local (definido en .bun-version y package.json). Ejecutar bun install --frozen-lockfile, bun test y bun start. Sin GITHUB_TOKEN el worker permanece en pausa. Con Stitch y el acceso al panel configurados podés empezar con el catálogo vacío. Usar bun run status para ver los lotes. No ejecutar dos workers sobre el mismo conjunto de repos.
 - El worker y las herramientas de cola por SSH esperan hasta cinco segundos por un bloqueo de SQLite. Ante `SIGTERM` o `SIGINT`, el worker deja de aceptar solicitudes y programar ciclos, espera hasta 15 segundos por los trabajos activos y cierra SQLite al terminar. Si vence el plazo, registra `Shutdown timeout reached with active tasks` y sale con código 1. Para permitir la espera completa, usá un plazo de parada del contenedor mayor a 15 segundos.
-- Para la primera importación, `ENABLED_REPOS` contiene los proyectos iniciales separados por comas. `BATCH_REPOS` autoriza al worker a preparar ramas con el CI del repositorio. Una vez creado el registro, administrá los proyectos en **Loops → Gestionar apps**. `RELEASE_REPOS` habilita la publicación por separado. Nihongo requiere Verify de GitHub Actions. Asaichi requiere cuatro checks. Spoty requiere verify. Brave requiere Koma tests. Los PRs de ramas stitch/ esperan la revisión para ejecutar esos jobs.
+- `ENABLED_REPOS` aporta las altas iniciales separadas por comas. Después administrá los proyectos en **Loops → Elegir repositorios**. `BATCH_REPOS` autoriza la preparación de ramas con el CI del repositorio. `RELEASE_REPOS` habilita la publicación por separado. Consultá los [requisitos por proyecto](src/project-profiles.json) y las [opciones de CI](#reglas-por-proyecto).
 - Usar un token fine-grained limitado a los proyectos autorizados con Contents y Pull requests de lectura y escritura, Actions y Metadata de lectura. No habilitar administración ni permisos de workflows. El worker no crea ni modifica workflows. Mantener los tokens fuera del control de versiones.
-- Por repo configurar el prefijo en mayúsculas sustituyendo guiones por guiones bajos, seguido de _ROUTINE_ID y _ROUTINE_TOKEN. Las Routines de Claude reciben mode=batch, id, repository, base, base_sha, items con pr y head_sha, attempt y previous_pr si corresponde. Devuelven una rama claude/stitch-<id> con un solo commit sobre base_sha. Asunto Stitch-Result: <id> ok o blocked y trailer Claude-Session. La comprobación del trailer es de correlación, no una firma.
-- El worker agrupa por defecto hasta cinco PRs sin archivos compartidos. Por defecto, un PR puede ir solo tras una hora. Se excluyen rutas sensibles según la lista de src/candidate.ts. El resultado debe tocar el mismo conjunto de archivos salvo la excepción verificada de un test equivalente descrita abajo. Claude revisa y corrige, el CI ejecuta los tests. Un fallo del check esperado admite una reconstrucción. El cupo global abarca una ventana móvil de 24 horas e incluye los reintentos y las recuperaciones. El panel privado muestra uso y próximo cupo en **Worker → Cupo de revisiones**. El límite es local y no mide el crédito disponible en Claude Max.
+- Para usar una rutina remota, configurá las credenciales de ese adaptador con el prefijo del repositorio en mayúsculas y los guiones reemplazados por guiones bajos. Un revisor local puede operar sin esas credenciales. El [módulo de revisión](src/review/) valida la respuesta contra el pedido original.
+- El worker agrupa por defecto hasta cinco PRs sin archivos compartidos. Por defecto, un PR puede ir solo tras una hora. Se excluyen rutas sensibles según la lista de src/candidate.ts. El resultado debe tocar el mismo conjunto de archivos salvo la excepción verificada de un test equivalente descrita abajo. El revisor configurado evalúa los cambios y CI ejecuta las pruebas. Un fallo del check esperado admite una reconstrucción. El cupo global abarca una ventana móvil de 24 horas e incluye los reintentos y las recuperaciones. El panel privado muestra uso y próximo cupo en **Worker → Cupo de revisiones**. El límite local es independiente del saldo de la cuenta de revisión.
 - Solo se integra en develop con SHA comprobado, check requerido exitoso, estado clean y sin revisiones que pidan cambios. Se vuelven a comprobar las fuentes antes del squash y antes de cerrar cada PR original. GitHub no ofrece una transacción atómica para esas operaciones. La recuperación automática separa los PRs de un lote fallido. Los PRs aprobados individualmente que esperan una revisión por cambio de base pueden compartir lote. Un PR de integración publicado o un borrador vinculado a un lote del worker bloquea nuevos lotes del mismo repo salvo cuando se verifica que corresponde al intento que se está reemplazando. Un borrador externo en una rama `claude/stitch-*` no reserva el proyecto. Los PRs reemplazados se conservan para diagnóstico.
 - La CLI `bun run sync`, `bun run inspect` y `bun run review` conserva el piloto individual sin escritura de ramas. En `bun run sync` y `bun run inspect`, la actualización consulta hasta 4 repositorios en paralelo por defecto (en lugar de hacerlo de forma secuencial); `SYNC_CONCURRENCY` ajusta ese límite (por ejemplo, `SYNC_CONCURRENCY=1` vuelve a la consulta secuencial; los decimales `>= 1` se truncan al entero inferior y los valores ausentes, vacíos o inválidos `< 1` o no numéricos vuelven al valor por defecto `4`). Esta variable solo afecta a la CLI (`src/main.ts`) y no al worker (`src/service.ts`). No usar simultáneamente con el worker.
 
@@ -140,7 +176,15 @@ El worker usa una cuenta personal de GitHub por instalación. `GITHUB_OWNER` val
 
 ## Alta de un proyecto
 
-Dale a la credencial del worker acceso al repositorio. Vinculá un único workspace de Stitch al proyecto, elegí `develop` como rama base y seleccioná la app en [Loops → Gestionar apps](#importar-y-gestionar-apps-de-loops). La importación se aplica en el momento. El panel, el worker y la cola de la PC usan el mismo registro y comparten los turnos entre proyectos.
+Dale a la credencial del worker acceso al repositorio. Vinculá un único workspace de Stitch al proyecto, elegí `develop` como rama base y marcá el repositorio en [Loops → Elegir repositorios](#importar-y-gestionar-apps-de-loops). La importación se aplica en el momento. El panel, el worker y la cola de la PC usan el mismo registro y comparten los turnos entre proyectos.
+
+### Reglas por proyecto
+
+En **Configuración → Proyectos** elegí quién revisa, selecciona y da segundas opiniones. Al reintentar se validan de nuevo el PR, el commit, la base y los permisos. Un envío sin confirmación conserva su reserva. Cambiar la configuración no altera el revisor de una sesión que ya empezó.
+
+El catálogo admite nombres nuevos. En `src/project-profiles.json` se declaran los requisitos de instalaciones existentes, los alias y los permisos de preparación, respaldo y publicación. Una importación no recibe permisos de release. Para configurar la comprobación de integración de `mi-proyecto` usá `MI_PROYECTO_CI_GATE=actions` para verificar la ejecución o `MI_PROYECTO_CI_GATE=checks` para comprobar los jobs del commit. El valor predeterminado para nuevas altas es `actions`. Usá `MI_PROYECTO_CI_WORKFLOW` y `MI_PROYECTO_CI_JOBS` para indicar el archivo y los nombres obligatorios separados por comas. Un job obligatorio omitido no aprueba el cambio.
+
+Para incorporar un revisor extendé el módulo [review](src/review/) y su catálogo de opciones. Para cambiar la verificación de lotes implementá [IntegrationGate](src/integration-ci.ts). El worker se ocupa de reservar el turno, volver a validar las entradas y guardar el resultado. El agente de la PC usa el mismo catálogo. Actualizá [la instalación local](tools/pc-ci/README.md) con la versión del worker.
 
 ### Permisos iniciales de escritura en GitHub
 
@@ -412,10 +456,11 @@ Con Bun, Codex y el acceso SSH del [servicio de CI](tools/pc-ci/) ya configurado
 ```sh
 codex login status
 dest="$HOME/.local/share/stitch-codex"
-install -d -m 700 "$dest" "$dest/tools" "$dest/src/review"
+install -d -m 700 "$dest" "$dest/tools" "$dest/src/review/tools"
+install -m 600 src/review/tools/fallback.ts "$dest/src/review/tools/"
 install -m 600 tools/codex-fallback.ts "$dest/tools/"
 install -m 600 src/review/review-cli.ts "$dest/src/review/"
-install -m 644 tools/stitch-codex.service "$HOME/.config/systemd/user/"
+install -m 644 src/review/pc/stitch-codex.service "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 systemctl --user enable --now stitch-codex.service
 journalctl --user -u stitch-codex.service -n 10 --no-pager
@@ -465,11 +510,14 @@ Si falta un control reconocible, el worker pide la prueba o regla y espera otro 
 
 ### Importar y gestionar apps de Loops
 
-En [Loops](https://stitch.franprince.dev/dashboard#loops), abrí **Gestionar apps**. Seleccioná hasta 50 apps **Disponibles**. El servidor valida la asociación única entre el repositorio del propietario configurado y el workspace, y vuelve a consultar la rama antes de guardar. Las asociaciones ambiguas, inaccesibles o inconsistentes quedan fuera del despacho y se vuelven a verificar.
+1. Abrí [Loops](https://stitch.franprince.dev/dashboard#loops) y elegí **Elegir repositorios**. El selector lista los repositorios del propietario configurado vinculados a un workspace de Stitch. Los que ya participan aparecen marcados. Si falta uno, vinculalo a un workspace con un solo repositorio y volvé a consultar.
+2. Buscá por nombre. Marcá o desmarcá repositorios, o usá **Marcar visibles** y **Desmarcar visibles**. Al cambiar la búsqueda se conservan los cambios de las filas ocultas.
+3. Guardá hasta 50 altas y bajas en total por operación. Si quitás alguno, revisá los nombres y elegí **Confirmar cambios**. Los proyectos habilitados pueden iniciar tareas, consumir créditos e integrar PRs aprobados.
+4. Si cambió el catálogo, elegí **Volver a consultar** y revisá la selección actual. El servidor comprueba las asociaciones y las ramas de las altas antes de guardar. Si falla la validación, descarta la operación completa.
 
 La primera ejecución con Stitch importa los proyectos existentes. Usa las listas anteriores, el workspace propio del orquestador y las apps ya guardadas. Conserva las claves internas tras un cambio de nombre, por ejemplo `brave-video-downloader` para `video-downloader-plugin`. Las asociaciones en `loop_imports` y su estado en `project_registry` quedan en el volumen SQLite. Los siguientes arranques leen ese registro. Los cambios de membresía se aplican sin redesplegar.
 
-El worker comprueba el catálogo cada dos minutos. Si falta el workspace, cambió la asociación o hay duplicados, **Gestionar apps** muestra **Sin verificar**. Podés corregir la asociación en Stitch o quitarla e importar la correcta. Si la rama base está vacía o es distinta de `develop`, o GitHub no permite verificar el repositorio o sus workflows, la app queda en **Solo lectura**. Los demás proyectos siguen funcionando.
+El worker comprueba el catálogo cada dos minutos. Si falta el workspace, cambió la asociación o hay duplicados, **Elegir repositorios** muestra **Sin verificar**. Podés corregir la asociación en Stitch o quitarla e importar la correcta. Si la rama base está vacía o es distinta de `develop`, o GitHub no permite verificar el repositorio o sus workflows, la app queda en **Solo lectura**. Los demás proyectos siguen funcionando.
 
 Todos los proyectos verificados comparten el mismo planificador. El mapa muestra las selecciones reales, las verificaciones en curso y el historial. Un PR que espera revisión queda en **Sin lote**. Loop agrupa los PRs compatibles sobre la misma base y da turno individual después de cinco minutos si no encuentra otro candidato compatible. El nombre del repositorio, el orden de alta y el revisor elegido no definen un modo de integración.
 
@@ -477,7 +525,7 @@ El worker vuelve a comprobar los permisos antes de publicar. Cuando ya existe un
 
 La actualización conserva los turnos e integraciones en curso y vincula cada selección al repositorio y al workspace. Una respuesta en curso se valida contra su pedido original aunque cambies el proveedor en **Configuración → Proyectos**. Si cambia el commit o la base, se exige una validación nueva.
 
-**Quitar** detiene las nuevas asignaciones y cancela pedidos locales pendientes. Conserva el workspace remoto, las pausas, el historial, los presupuestos y los comprobantes. Para recuperar un proyecto, importalo de nuevo. Si estaba en pausa, reanudalo en **Configuración** cuando quieras que vuelva a trabajar. Las listas antiguas no lo reincorporan. Los permisos para preparar ramas y publicar versiones siguen separados. `RELEASE_REPOS` limita las releases. El orquestador sigue requiriendo un PR a `develop` y sus dos checks.
+Desmarcar un repositorio y confirmar el cambio detiene las nuevas asignaciones y cancela pedidos locales pendientes. Conserva el workspace remoto, las pausas, el historial, los presupuestos y los comprobantes. Para recuperar un proyecto, importalo de nuevo. Si estaba en pausa, reanudalo en **Configuración** cuando quieras que vuelva a trabajar. Las listas antiguas no lo reincorporan. Los permisos para preparar ramas y publicar versiones siguen separados. `RELEASE_REPOS` limita las releases. El orquestador sigue requiriendo un PR a `develop` y sus dos checks.
 
 ### Loops del panel privado
 

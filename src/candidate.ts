@@ -10,7 +10,7 @@ import {
 import type { API } from "./github";
 import { isCandidatePull, type Repo, targets, validPullIdentity } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review/review-model";
-import { type classifyPR, rejectionLabel } from "./review-report";
+import { type classifyPR, rejectionLabel } from "./review/review-report";
 import type { Batch } from "./worker";
 
 export { reviewable };

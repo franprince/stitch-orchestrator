@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { createAnthropicMessage } from "./anthropic-messages";
-import { InvalidModelResponse, ModelHTTPError } from "./openai-responses";
+import { createAnthropicMessage } from "./review/anthropic-messages";
+import { InvalidModelResponse, ModelHTTPError } from "./review/openai-responses";
 
 const schema = {
   type: "object",

@@ -15,8 +15,9 @@ import { prepareRepository, projectName, register, retarget, routinesReady } fro
 import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { occupiedSlots, projectUsage } from "./project-planner";
+import { projectProfile } from "./project-profiles";
 import { registrations, verifiedProjects } from "./project-registry";
-import { builtins, Queue, type Repo, targets } from "./queue";
+import { Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
 import { initFeedbackTable, sweepFeedback, workspaceKey } from "./stitch";
@@ -43,14 +44,15 @@ const seeds = list(process.env.ENABLED_REPOS);
 const enabled = registry?.map(({ repo }) => repo) ?? seeds;
 const requested = list(process.env.BATCH_REPOS ?? seeds.join(","));
 if (!registry && requested.some((r) => !enabled.includes(r))) throw Error("Invalid BATCH_REPOS");
-const writers = requested.filter((r) => Object.hasOwn(builtins, r));
-const additions = requested.filter((r) => !Object.hasOwn(builtins, r));
+for (const repo of requested) register(repo);
+const writers = requested.filter((r) => projectProfile(r).preparation === "verified");
+const additions = requested.filter((r) => projectProfile(r).preparation === "verify");
 const permittedReleases = list(process.env.RELEASE_REPOS);
 const releaseRepos = permittedReleases.filter(
   (r) => !registry || !!verifiedProjects(worker.q.db)?.some((a) => a.repo === r),
 );
 if (
-  permittedReleases.some((r) => (!registry && !enabled.includes(r)) || !Object.hasOwn(builtins, r))
+  permittedReleases.some((r) => (!registry && !enabled.includes(r)) || !projectProfile(r).release)
 )
   throw Error("Invalid RELEASE_REPOS");
 if (cmd === "refresh-release") {
@@ -111,10 +113,14 @@ if (cmd === "refresh-release") {
         (repo) => apps.writable(repo) && !apps.projects.get(repo)?.workflow_sha,
       );
       const prepared = granted.filter(
-        (repo) => Object.hasOwn(builtins, repo) || preparedRepos.has(repo),
+        (repo) => projectProfile(repo).preparation === "verified" || preparedRepos.has(repo),
       );
       writers.splice(0, writers.length, ...prepared);
-      additions.splice(0, additions.length, ...granted.filter((r) => !Object.hasOwn(builtins, r)));
+      additions.splice(
+        0,
+        additions.length,
+        ...granted.filter((r) => projectProfile(r).preparation === "verify"),
+      );
       releaseRepos.splice(
         0,
         releaseRepos.length,

@@ -3,8 +3,8 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loopBudget } from "./loop-budget";
 import { collect, openDatabase, type Pull, Queue, SQLITE_BUSY_TIMEOUT_MS } from "./queue";
+import { loopBudget } from "./review/loop-budget";
 import { dispatch, fireRoutine } from "./review/routine";
 
 const repo = "nihongo-renshuu";

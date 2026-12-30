@@ -24,3 +24,11 @@ Bind an in-memory repair signal to the task, batch, source and base for at most 
 ## Pending requests during a CI retry
 
 Pass reserved source numbers through the existing priority planner. Exclude them from request processing, recovery and group expansion. Test reserved and unrelated requests together, including ordinary admission while an explicit request is unavailable.
+
+## Manual review and recovery
+
+Bind a review session to the project and integration plan. Validate the result and interpret old recovery records inside the adapter before resuming a reserved turn.
+
+## Review adapters and receipts
+
+Use [manual](../../src/review/manual.ts) to resolve a single reassessment, [batch reviews](../../src/review/batch-reviews.ts) for dispatch, [recovery](../../src/review/recovery.ts) for retry classification and [receipts](../../src/review/receipts.ts) for deduplication. Keep user-facing choices, labels and compatibility fields behind the same boundary. Exercise a provider change with a pending request, a manual override and an uncertain write.

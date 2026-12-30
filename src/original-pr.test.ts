@@ -11,8 +11,8 @@ import { createVerifiedCommit } from "./original-pr";
 import { approvedBatch, pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
-import { blockedReview } from "./review-report";
-import { reviewTarget } from "./review-requests";
+import { blockedReview } from "./review/review-report";
+import { reviewTarget } from "./review/review-requests";
 import { sweepFeedback } from "./stitch";
 import { type Batch, Worker } from "./worker";
 
