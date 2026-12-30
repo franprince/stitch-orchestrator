@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { BaseBatchSummary, ClassifiedRow } from "./dashboard-query";
 import { ownRepo } from "./loop-api";
 import { fingerprint } from "./loop-effects";
-import { integration } from "./project-registry";
+import { groupedIntegration, integration } from "./project-registry";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 import { hasTable } from "./schema";
@@ -307,7 +307,7 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
       .all(repo);
     const votes = reviews(db, repo, project);
     const ci = checks(db, repo);
-    if ((integration(db, repo) ?? (repo === "bookmark-save" ? "group" : "individual")) === "group")
+    if (groupedIntegration(db, repo, integration(db, repo)))
       batches.push(...groups(db, repo, project, receipts, ci));
     const merges = new Map<number, Receipt>();
     for (const receipt of receipts) {

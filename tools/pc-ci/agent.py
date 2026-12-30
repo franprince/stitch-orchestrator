@@ -229,7 +229,7 @@ def rejected(q, run, jobs, get):
 
 def direct_run(q, run, attempt=1):
     actor = run.get("actor") or {}
-    return (q["repo"] == OWNER + "/bookmark-save" and q.get("loop") is True
+    return (q["repo"] in MANAGED and q.get("loop") is True
             and q["branch"].startswith("stitch/") and same_run(q, run)
             and len(run["pull_requests"]) == 1 and run["run_attempt"] == attempt
             and (actor.get("login") == OWNER or

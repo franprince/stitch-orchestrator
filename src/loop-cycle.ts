@@ -24,7 +24,7 @@ import { LoopReview, type ReviewConfig } from "./loop-review";
 import { selectionReady, usesReviewRoutine } from "./loop-routine";
 import { classify, type Row } from "./metrics";
 import { independentReviews } from "./project-planner";
-import { integration } from "./project-registry";
+import { groupedIntegration, integration } from "./project-registry";
 import { runningRoutine } from "./repo-turns";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
@@ -283,7 +283,7 @@ export class LoopCycle {
     const subscription = usesReviewRoutine(repo, this.config.env ?? {});
     const mode = integration(this.db, repo);
     const grouped =
-      (mode ? mode === "group" : repo === "bookmark-save") &&
+      groupedIntegration(this.db, repo, mode) &&
       subscription &&
       !this.config.batches.includes(repo);
     const prior = new Map(this.effects.recentReviews(repo, grouped).map((job) => [job.pr, job]));
@@ -1175,7 +1175,8 @@ export class LoopCycle {
           if (t.pr && group.description(t.pr)) waiting(t, group.description(t.pr)!);
       } catch (error) {
         console.warn(
-          "Bookmark Save integration deferred",
+          "Loop integration deferred",
+          repo,
           error instanceof GitHubError
             ? error.message
             : error instanceof Error

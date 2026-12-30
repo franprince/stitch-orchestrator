@@ -115,8 +115,7 @@ export async function loopCI(
         (last.status === "pending" && last.id === gate.pc.run && gate.pendingJobVerified))
     )
       fallback.onPCWait?.();
-    if (gate.state === "failed")
-      return repo === "bookmark-save" && installationFailure(gate) ? "installation" : "failed";
+    if (gate.state === "failed") return installationFailure(gate) ? "installation" : "failed";
     if (gate.state !== "passed") return "blocked";
     // A green rollup alone cannot authorize a thermal replacement.
     const thermal = gate.replacement && fallback.previous?.thermal?.run === gate.replacement.run;

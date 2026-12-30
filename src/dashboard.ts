@@ -42,7 +42,7 @@ import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor } from "./processing";
 import { occupiedSlots, projectUsage } from "./project-planner";
 import type { Repo } from "./queue";
-import { parseNonNegativeInt, supportsDirectPC } from "./quota";
+import { directPCProjects, parseNonNegativeInt } from "./quota";
 import { formatKnownBatchReason, type OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
@@ -1252,10 +1252,14 @@ export class Dashboard {
     );
     const ready = new Set(prRepos.filter((repo) => this.worker.routineReady(repo)));
     const activity = ready.size ? routineActivity(this.worker.q.db) : undefined;
+    const direct = directPCProjects(this.loopApps?.unified ? this.worker.q.db : undefined);
     const projectSettings = prRepos.map((repo) => ({
       repo,
-      ci: policies?.[repo]?.ci ?? "auto",
-      ...(supportsDirectPC(repo) && { directPC: true }),
+      ci:
+        policies?.[repo]?.ci === "pc" && !direct.has(repo)
+          ? "auto"
+          : (policies?.[repo]?.ci ?? "auto"),
+      ...(direct.has(repo) && { directPC: true }),
       workflows:
         repo === ownRepo
           ? orchestratorJobs.map(([file, job]) => ({ file, jobs: [job] }))

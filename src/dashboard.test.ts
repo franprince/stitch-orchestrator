@@ -23930,7 +23930,7 @@ test("Dashboard.snapshot exposes Dependabot active runs (including imported apps
   expect(detailText).toContain("Mantenimiento de Dependabot");
   expect(detailText).toContain("4 activos · 1 lote diferido");
   expect(detailText).toContain(
-    "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+    "El mantenimiento incluye los proyectos verificados y activos del registro.",
   );
   expect(detailText).toContain("Lotes diferidos temporalmente en: " + repo + ".");
 

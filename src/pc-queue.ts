@@ -11,9 +11,9 @@ import { ownRepo } from "./loop-api";
 import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
-import { verifiedProjects } from "./project-registry";
+import { knownRoutes, legacyGroup, verifiedProjects } from "./project-registry";
 import { builtins, fullName, openDatabase } from "./queue";
-import { projectPolicies, supportsDirectPC } from "./quota";
+import { directPCProjects, projectPolicies } from "./quota";
 import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
 import { activeBookmarkGroup } from "./repo-turns";
@@ -50,9 +50,12 @@ function activeProjects(db: Database, enabled: string[], forPRs = false) {
 }
 
 export function runnerRouting(db: Database, enabled: string[]) {
-  const eligible = activeProjects(db, enabled, true).filter(supportsDirectPC);
+  const direct = directPCProjects(db);
+  const eligible = activeProjects(db, enabled, true).filter((repo) => direct.has(repo));
   const policies = projectPolicies(db);
+  const routes = knownRoutes(db);
   return {
+    ...(routes && { billingManaged: routes.map(fullName) }),
     billingRouting: eligible.map(fullName),
     pcOnly: eligible.filter((repo) => policies[repo]?.ci === "pc").map(fullName),
   };
@@ -95,7 +98,7 @@ export function requests(
   return candidates(db, enabled, publish, registered).filter((item) => {
     const project =
       members?.find((m) => fullName(m.repo) === item.repo)?.repo ??
-      (!members && item.repo === fullName("bookmark-save") ? "bookmark-save" : undefined);
+      (!members && item.repo === fullName(legacyGroup) ? legacyGroup : undefined);
     if (members && !project) return false;
     const group = project ? activeBookmarkGroup(db, project) : undefined;
     if (group && item.pr !== group.pr) return false;
@@ -117,6 +120,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
   // This setting only controls new PR dispatches. Release and post-merge
   // verification have independent authorization and must keep running.
   const active = new Set(activeProjects(db, registered, true));
+  const routes = directPCProjects(db);
   const eligibleRepos = [...active].filter((r) => enabled.includes(r));
   if (eligibleRepos.length && hasTable(db, "batches")) {
     const rows = db
@@ -161,7 +165,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
         .all(project, Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
         const { run, attempt, checkIds, custom, inactive, direct, thermal } = JSON.parse(pc);
-        if (inactive) continue;
+        if (inactive || (direct === true && !routes.has(project))) continue;
         if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
           continue;
         ready.push({
