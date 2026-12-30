@@ -62,3 +62,10 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 - [x] Verify refill without exceeding the cap and run the repository checks.
 
 Local verification covered the worker and planner with Bun, type checking, Biome and the offline PC suite. After deployment, verify recovery of the old selections, release progress and project usage against the configured limit.
+
+## Automatic progress after review
+
+- [x] Test manual decisions alongside independent work while preserving outstanding operations.
+- [x] Recover a revised original after failed CI and both obsolete backend holds.
+- [x] Verify path classification, backend inspection limits and the exact CI matrix.
+- [x] Run all local checks and update operator help. Verify deployed recovery separately.

@@ -131,3 +131,11 @@ Fran wants the four cards visible again and confirmed that the scope includes ev
 
 35. Show Abiertos, Revisados, Modificados and Rechazados below the Pull requests header on both lists. Keep the project selector, category filters and keyboard behavior. Scope the totals to source PRs across the full history, independent of list filters, pagination and Loop task linkage. Keep worker integrations separate.
 36. Cover the entire available range in the four curves. Group current matches by last update in Buenos Aires from the earliest dated PR in scope through today. Describe this basis clearly. Preserve totals for undated PRs and handle short or empty histories. Keep existing clients and workers usable during upgrades.
+
+## Project cards and integrated PRs
+
+Fran requested compact project cards above a single list and then clarified that grouping is an implementation detail. These criteria replace the primary map layout in 30–34.
+
+37. Keep the current activity, waits, counts, timing, alarms and project actions accessible from compact cards. Keep refresh, focus and stale readings stable. Show the list by default at desktop and phone sizes.
+38. Fran confirmed that every GitHub merge across the selected repositories belongs in this list, including other branches, tools and forks. Show one row per merged GitHub PR with its actual merge time. Keep original PRs that were only closed out of this list. Apply scope, search and order before pagination. Keep the imported history read-only and separate from Stitch metrics, eligibility and actions. Indicate partial history during backfill.
+39. Use PR terminology in daily workflows. Keep grouping, selection and troubleshooting in separate technical details. Preserve access to unresolved work, permissions, filters and existing links. No changes to dispatch or merge behavior.
