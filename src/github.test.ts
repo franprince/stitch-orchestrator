@@ -465,6 +465,22 @@ test("github enforces configurable timeoutMs to abort stalled requests", async (
   expect(Date.now() - start).toBeLessThan(1000);
 });
 
+test("github uses explicit configured token instead of process.env.GITHUB_TOKEN", async () => {
+  const authHeaders: Array<string | null> = [];
+  const request = (async (_url: string | URL | Request, init?: RequestInit) => {
+    authHeaders.push(new Headers(init?.headers).get("authorization"));
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  process.env.GITHUB_TOKEN = "env-gh-token";
+  const explicit = github("spoty-stats", { request, token: "explicit-gh" });
+  expect(await explicit("pulls?state=open")).toEqual({ ok: true });
+
+  delete process.env.GITHUB_TOKEN;
+  expect(await explicit("pulls?state=open")).toEqual({ ok: true });
+  expect(authHeaders).toEqual(["Bearer explicit-gh", "Bearer explicit-gh"]);
+});
+
 test("Loop only follows regular reviewed blobs from a pinned PR comparison", async () => {
   process.env.GITHUB_TOKEN = "test-only";
   const [head, base, fork, tree, blob, other, privateFile] = "abcdef0"

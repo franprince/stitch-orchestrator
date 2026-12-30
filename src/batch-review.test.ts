@@ -1137,7 +1137,7 @@ test("main cycle propagates configured env for GitHub client selection and routi
     // Case 1: process.env has GITHUB_TOKEN and process routine credentials,
     // while configured env omits GITHUB_TOKEN and provides distinct routine credentials.
     // Cycle must use githubCli (Bun.spawn) and the configured routine credentials.
-    process.env.GITHUB_TOKEN = "ghp_process_token";
+    process.env.GITHUB_TOKEN = "proc-gh-token";
     process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_process_env";
     process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_process_env";
     process.exitCode = 0;
@@ -1178,7 +1178,7 @@ test("main cycle propagates configured env for GitHub client selection and routi
       q: qRest,
       repos: [repo],
       env: {
-        GITHUB_TOKEN: "ghp_configured_token",
+        GITHUB_TOKEN: "cfg-gh-token",
         NIHONGO_RENSHUU_ROUTINE_ID: "trig_configured_api",
         NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_configured_api",
       },
@@ -1187,7 +1187,7 @@ test("main cycle propagates configured env for GitHub client selection and routi
     expect(process.exitCode).toBe(0);
     expect(spawnCalls).toHaveLength(0);
     expect(githubFetchCalls.length).toBeGreaterThan(0);
-    expect(githubFetchCalls.every((c) => c.auth === "Bearer ghp_configured_token")).toBeTrue();
+    expect(githubFetchCalls.every((c) => c.auth === "Bearer cfg-gh-token")).toBeTrue();
     expect(routineFetchCalls).toEqual([
       {
         url: "https://api.anthropic.com/v1/claude_code/routines/trig_configured_api/fire",
