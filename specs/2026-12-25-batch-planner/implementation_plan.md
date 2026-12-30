@@ -35,3 +35,11 @@ Record independent review candidates with the last confirmed board. Check availa
 ## Shared project and review workflow
 
 Retire the stored integration mode. Migrate active selections by repository and workspace, preserving leases. Pass the selected heads and base to the permitted GitHub writer. Validate the combined tree and keep the existing CI and PC gates on the published candidate.
+
+## Independent integration checks
+
+Resolve the integration gate and fallback from operator configuration. Inject the gate into the worker and keep all scheduling, persisted pauses and merge checks in the coordinator.
+
+## Project identity and capabilities
+
+Read verified bindings in persisted turn order. Revalidate the current workspace and workflow identity at execution. Compare the same workload under different names and enrollment histories, then vary one permission and check that only the corresponding action changes. Keep queue ownership independent of review adapter and CI implementation.

@@ -12,7 +12,7 @@ function reviewNode(batch) {
         ? "Reevaluar"
         : "Resolver";
     const action = button(
-      "node claude retry-node",
+      "node review-node retry-node",
       label + " · " + batch.repo + (single ? " #" + target.num : " · lote " + batch.id.slice(0, 7)),
       () => (single ? resolutionDialog(target) : batchDetail(batch.id)),
       ...content,
@@ -30,7 +30,7 @@ function reviewNode(batch) {
         rows[0].resolution.status === "queued" ? "Astra en cola" : "Cerrando…",
       ),
     );
-  return div("node claude", ...content);
+  return div("node review-node", ...content);
 }
 
 function resolutionAction(r) {
@@ -189,12 +189,7 @@ function resolutionDialog(r, confirm) {
     if ((resume || manual) && r.processing?.reason)
       panel.append(el("p", "orange", r.processing.reason));
     if (retryAt > 0 && action === "discard" && typeof githubRestCallout === "function")
-      panel.append(
-        githubRestCallout(
-          retryAt,
-          "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-        ),
-      );
+      panel.append(githubRestCallout(retryAt));
     panel.append(el("p", "", detail));
     if (
       retryAt > 0 &&

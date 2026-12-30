@@ -1,13 +1,13 @@
 import { readFileSync } from "node:fs";
-import { type Comparison, type Corrections, checks, compareEdits } from "./ci";
-import type { API } from "./github";
-import { description, fold, markdown, plain } from "./pr-markdown";
-import { fullName } from "./queue";
-import { defaults } from "./review/review-model";
-import type { Patch } from "./review-patch";
-import type { Batch } from "./worker";
+import { type Comparison, type Corrections, checks, compareEdits } from "../ci";
+import type { API } from "../github";
+import { description, fold, markdown, plain } from "../pr-markdown";
+import { fullName } from "../queue";
+import type { Patch } from "../review-patch";
+import type { Batch } from "../worker";
+import { defaults } from "./review-model";
 
-const template = readFileSync(import.meta.dir + "/integration-template.md", "utf8");
+const template = readFileSync(import.meta.dir + "/../integration-template.md", "utf8");
 
 export type Proposal = { title?: string; body?: string | null };
 type Candidate = {

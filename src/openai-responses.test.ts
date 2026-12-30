@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createOpenAIResponse } from "./openai-responses";
+import { createOpenAIResponse } from "./review/openai-responses";
 
 const schema = {
   type: "object",

@@ -192,3 +192,15 @@ Verified locally on develop `f7311e8e` with Bun 1.4.5, frozen dependencies, stri
 ## Shared project and review workflow
 
 - [x] Verify import, removal, reimport and restart, a fresh PC review without remote credentials, and switching providers during an outstanding review.
+
+## Review module boundary
+
+- [x] Check the source boundary, public settings, private snapshot scope, dashboard asset bundle and offline PC dispatcher. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.
+
+## Repository picker
+
+- [x] Verify mixed selections, stale edits, authorization loss and restart against the public catalog and dashboard.
+- [x] Verify search, visible-only selection, hidden edits, disabled rows and confirmation in the browser harness. Check the local preview in Chromium at 375 and 1250 pixels.
+- [x] Update panel help, README and the architecture index. Render the Mermaid diagram locally.
+
+Local verification uses simulated workspace and GitHub data. Live verification reads membership without saving a new selection.

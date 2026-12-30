@@ -13,7 +13,6 @@ import {
   StitchLoops,
 } from "./loop-api";
 import { LoopApps } from "./loop-apps";
-import { LoopBudget, loopBudget } from "./loop-budget";
 import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
@@ -26,13 +25,14 @@ import { occupiedSlots, projectUsage, recordTasks } from "./project-planner";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
 import { AstraScope } from "./review/astra-scope";
-import { claimCodex, completeCodex } from "./review/codex-queue";
+import { LoopBudget, loopBudget } from "./review/loop-budget";
 import { prepareReview } from "./review/primary-review";
 import { fingerprint, LoopEffects, routineActivity } from "./review/receipts";
+import { remoteReviewTimeout } from "./review/review-report";
 import { selectWithRoutine } from "./review/selection";
 import { confirmRoutine, routineReview, triggerRoutine } from "./review/sessions";
+import { claimCodex, completeCodex } from "./review/workstation";
 import { fromGitHub } from "./review-patch";
-import { remoteReviewTimeout } from "./review-report";
 import { stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
 
@@ -3098,7 +3098,7 @@ test("a consumed, expired or wrong-head confirmation cannot jump the review queu
 });
 
 test("a stale managed fallback updates only an approved, conflict-free PR once and waits for a new head", async () => {
-  const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  const yaml = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
   const old = "c".repeat(40);
   const beforeCI = [
     "no-runs",
@@ -3620,7 +3620,7 @@ for (const priorRepair of [false, true]) {
     const s = reviewFixture();
     s.task.state = "FAILED";
     s.task.outcome = "CI job blocked by GitHub Actions billing/spending limit";
-    const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+    const yaml = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
     const mock = s.cycle.client!(repo, 8, head);
     const project = { private: true, full_name: "franprince/" + repo };
     const path = ".github/workflows/stitch-ci.yml";
@@ -6308,7 +6308,7 @@ test("only a recent confirmed completion may keep an individual Bookmark turn wh
 });
 
 test("a selected stale Bookmark merge can only request a pinned update on verified ancestry and a current approval", async () => {
-  const workflow = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  const workflow = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
   for (const mode of [
     "ok",
     "unknown",
