@@ -144,6 +144,9 @@ export async function poll(transport = queue, review = assess, claimed?: () => v
   return "unconfirmed";
 }
 
+const pollInterval = 15_000;
+const failureBackoff = 300_000;
+
 // Keep one pickup in flight. As soon as the server grants a claim the next
 // project can start, even if the first model takes several minutes to finish.
 export async function dispatch(
@@ -176,12 +179,35 @@ export async function dispatch(
       await Promise.race([
         ...running,
         new Promise<void>((wake) => {
-          timer = setTimeout(wake, 15000);
+          timer = setTimeout(wake, pollInterval);
         }),
       ]);
       clearTimeout(timer);
     }
   }
+}
+
+export async function runCycle(
+  report: (status: string) => void,
+  authenticated = signedIn(),
+  transport = queue,
+  review = assess,
+) {
+  if (!authenticated) {
+    report("ChatGPT sign-in required");
+    return failureBackoff;
+  }
+  // A worker rollout can interrupt pickup for a few seconds. Keep the longer
+  // pause for a failed result even when another review finishes afterwards.
+  let unavailable = false;
+  let resultFailed = false;
+  await dispatch(transport, review, (status) => {
+    report(status);
+    if (status === "queue unavailable") unavailable = true;
+    else if (status !== "confirmed") resultFailed = true;
+  });
+  if (!unavailable && !resultFailed) report("idle");
+  return resultFailed ? failureBackoff : pollInterval;
 }
 
 export async function main() {
@@ -191,15 +217,7 @@ export async function main() {
     last = status;
   };
   for (;;) {
-    if (!signedIn()) report("ChatGPT sign-in required");
-    else {
-      let failed = false;
-      await dispatch(queue, assess, (status) => {
-        report(status);
-        if (status !== "confirmed") failed = true;
-      });
-      if (!failed) report("idle");
-    }
-    await Bun.sleep(last === "idle" ? 15000 : 300000);
+    const delay = await runCycle(report);
+    await Bun.sleep(delay);
   }
 }

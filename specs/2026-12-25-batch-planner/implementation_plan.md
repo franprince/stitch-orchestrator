@@ -89,3 +89,7 @@ Fran authorized prioritizing completion in all projects. Observe the repository 
 Keep a local project lock while checking linked PRs. Recheck the current snapshot and claim SQLite capacity when sending an effect, committing a new group or requesting individual fallback CI. Preserve existing receipt replay and the PC pickup transaction. Release temporary capacity on every exit. Exercise a competing PC claim, a limit reduction and four simultaneous projects. Update operator and dashboard guidance, then verify the worker and UI together.
 
 The first rollout exposed offers that expired during a PC reconnect with no further base change. Apply the existing PC deadline to the same completion priority (32). Distinguish expiry from a superseded base. Do not key priority on the renewal timestamp. Preserve the current-head filter and exercise invalid, live, manual and repeated offers in the planner.
+
+## PC pickup after a worker rollout
+
+Fran authorized a 15-second retry for an unavailable queue (33). Separate the PC reviewer's retry decision from the last message logged by concurrent reviews. Test failed pickup, recovery and long pauses with simulated responses. Update the operator guide. After merge, replace the standalone reviewer between jobs and verify the service. The worker image excludes the PC tools.
