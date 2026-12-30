@@ -1111,6 +1111,7 @@ function automaticExample(
   };
   const app = example(history, config);
   app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.db.run("INSERT OR REPLACE INTO loop_other_pulls VALUES(?,'[]')", [repo]);
   app.source.solutions = [solution("a")];
   const discarded: { id: string; reason: string }[] = [];
   app.api.dismiss = async (_repo, _board, id, reason) => {

@@ -102,6 +102,7 @@ function fixture() {
   };
   const sync = () => {
     db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+    db.run("INSERT OR REPLACE INTO loop_other_pulls VALUES(?,'[]')", [repo]);
     db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
       repo,
       8,
@@ -7351,6 +7352,12 @@ test("the tenth linked draft counts outside the writer branch scope without gain
       })) as unknown as typeof fetch);
   await sync();
   expect(metrics.pullRows(repo, 32)).toEqual([]);
+  // On upgrade the last GitHub sync can still be fresh, but that version
+  // recorded only branches eligible for the writer.
+  s.db.run("DELETE FROM loop_other_pulls WHERE repo=?", [repo]);
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  await sync();
   await s.loops.tick();
   expect(s.events).not.toContain("start");
   pulls[9].state = "CLOSED";

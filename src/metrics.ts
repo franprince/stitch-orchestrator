@@ -427,14 +427,11 @@ export class Metrics {
   }
   // Count valid links outside the worker's branch scope without making
   // their contents available for review, integration or dashboard actions.
-  private otherInventory(repo: Repo) {
+  otherOpenPRs(repo: Repo) {
     const row = this.db
       .query<{ nums: string }, [string]>("SELECT nums FROM loop_other_pulls WHERE repo=?")
       .get(repo);
     return row ? new Set<number>(JSON.parse(row.nums)) : undefined;
-  }
-  otherOpenPRs(repo: Repo) {
-    return this.otherInventory(repo) ?? new Set<number>();
   }
 
   openPullRows(repo: Repo, nums?: Iterable<number>): Row[] {
@@ -672,7 +669,7 @@ export class Metrics {
     const merged: MergedPull[] = [];
     const seenCursors = new Set<string>();
     const other = new Set<number>();
-    const knownOther = this.otherInventory(repo);
+    const knownOther = this.otherOpenPRs(repo);
     let openOnly = false;
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
