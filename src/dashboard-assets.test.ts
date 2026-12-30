@@ -1007,6 +1007,10 @@ test("live activity uses keyed in-place updates, announces only state transition
   const html = await pageRes.text();
   expect(html).toContain('<span id="live-status">Conectando…</span>');
   expect(html).not.toContain('id="live-status" role="status"');
+  expect(html).toContain('id="live-toggle"');
+  expect(html).toContain('aria-controls="live-body"');
+  expect(html).toContain('id="live-summary"');
+  expect(html).toContain('id="live-body"');
   expect(html.indexOf('<h1 id="title">')).toBeGreaterThan(-1);
   expect(html.indexOf('<h2 id="overview-title"')).toBeGreaterThan(html.indexOf('<h1 id="title">'));
 
@@ -1290,4 +1294,265 @@ test("live activity uses keyed in-place updates, announces only state transition
   expect(get("live-log-paused").hidden).toBeTrue();
   expect(get("live-log").textContent).toContain("Segundo evento");
   expect(get("live-log").textContent).toContain("Tercer evento");
+});
+
+test("live activity bar collapses and expands while preserving the chosen state across periodic polls", async () => {
+  const script = readFileSync(join(import.meta.dir, "ui", "activity.js"), "utf8");
+  const now = Date.UTC(2026, 3, 18, 12, 0, 0);
+
+  class ToggleNode {
+    nodeType = 1;
+    tagName: string;
+    className: string;
+    id = "";
+    hidden = false;
+    open = false;
+    isConnected = true;
+    dataset: Record<string, string> = {};
+    attributes = new Map<string, string>();
+    children: ToggleNode[] = [];
+    childNodes: (ToggleNode | { nodeType: number; text: string; remove: () => void })[] = [];
+    parentNode: ToggleNode | null = null;
+    onclick: (() => void) | null = null;
+    private _text = "";
+
+    constructor(tag: string, className = "", ...content: unknown[]) {
+      this.tagName = tag;
+      this.className = className;
+      this.append(...content);
+    }
+
+    get textContent(): string {
+      if (this.children.length === 0) return this._text;
+      return this.childNodes
+        .map((c) => (c instanceof ToggleNode ? c.textContent : c.text))
+        .join("");
+    }
+    set textContent(v: string) {
+      this._text = String(v);
+      this.children = [];
+      this.childNodes = [];
+    }
+
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    }
+
+    getAttribute(name: string) {
+      return this.attributes.get(name) ?? null;
+    }
+
+    append(...items: unknown[]) {
+      for (const item of items) {
+        if (item instanceof ToggleNode) {
+          item.remove();
+          item.parentNode = this;
+          this.children.push(item);
+          this.childNodes.push(item);
+        } else if (item != null) {
+          const textNode = {
+            nodeType: 3,
+            text: String(item),
+            remove: () => {
+              this.childNodes = this.childNodes.filter((n) => n !== textNode);
+            },
+          };
+          this.childNodes.push(textNode);
+          if (this.children.length === 0) this._text += String(item);
+        }
+      }
+    }
+
+    insertBefore(node: ToggleNode, ref: ToggleNode | null) {
+      node.remove();
+      node.parentNode = this;
+      if (!ref) {
+        this.children.push(node);
+        this.childNodes.push(node);
+      } else {
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        const nIdx = this.childNodes.indexOf(ref);
+        if (nIdx >= 0) this.childNodes.splice(nIdx, 0, node);
+        else this.childNodes.push(node);
+      }
+      return node;
+    }
+
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+
+    replaceChildren(...items: unknown[]) {
+      for (const c of [...this.children]) c.parentNode = null;
+      this.children = [];
+      this.childNodes = [];
+      this._text = "";
+      this.append(...items);
+    }
+
+    querySelector(selector: string): ToggleNode | null {
+      for (const c of this.children) {
+        if (selector === "strong" && c.tagName === "strong") return c;
+        if (selector.startsWith(".") && c.className.split(" ").includes(selector.slice(1)))
+          return c;
+        const nested = c.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    }
+
+    closest() {
+      return null;
+    }
+  }
+
+  const nodes = new Map<string, ToggleNode>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) {
+      const n = new ToggleNode("div");
+      n.id = id;
+      nodes.set(id, n);
+    }
+    return nodes.get(id)!;
+  };
+  const primary = new ToggleNode("span", "live-primary", "Consultando actividad…");
+  const more = new ToggleNode("div", "live-more");
+  const board: {
+    rows: Map<string, { primary: ToggleNode; more: ToggleNode }>;
+    refresh?: () => void;
+  } = {
+    rows: new Map([["alpha", { primary, more }]]),
+  };
+
+  let snapshot = {
+    now,
+    worker: { state: "active", updated: new Date(now - 10_000).toISOString() },
+    limit: 4,
+    usage: { active: [{ repo: "alpha", stage: "Verificando CI", pr: 12 }], reserved: [] },
+    running: [],
+    batches: [
+      {
+        repo: "alpha",
+        prs: [12],
+        state: "checking",
+        started: new Date(now - 60_000).toISOString(),
+      },
+    ],
+    loops: [],
+    pc: [],
+    releases: [],
+    reservations: [],
+    held: [] as { repo: string; pr: number; reason: string }[],
+    checks: [],
+    dependencies: [],
+    events: [],
+  };
+  let response = Response.json(snapshot);
+
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    "showDetail",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { querySelectorAll: () => [] },
+    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    board,
+    (tag: string, cls = "", ...c: unknown[]) => new ToggleNode(tag, cls, ...c),
+    (cls = "", ...c: unknown[]) => new ToggleNode("div", cls, ...c),
+    (cls = "", ...c: unknown[]) => new ToggleNode("span", cls, ...c),
+    (name: string) => new ToggleNode("svg", "icon", name),
+    {},
+    () => true,
+    () => {},
+    async () => response,
+    () => "Sonnet",
+    () => {},
+  );
+
+  // Initial state: expanded
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(get("live-toggle-label").textContent).toBe("Ocultar detalle");
+  const initialLineNode = primary.children[0];
+  expect(initialLineNode).toBeDefined();
+
+  // Transition 1: collapse via #live-toggle
+  expect(typeof get("live-toggle").onclick).toBe("function");
+  get("live-toggle").onclick?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-summary").hidden).toBeFalse();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+  expect(get("live-toggle-label").textContent).toBe("Mostrar detalle");
+  expect(get("live-summary").textContent).toContain("1 en curso");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
+
+  // Periodic poll while collapsed must preserve collapsed state and refresh summary + keyed rows
+  snapshot = {
+    ...snapshot,
+    now: now + 65_000,
+    worker: { state: "active", updated: new Date(now + 5_000).toISOString() },
+    held: [{ repo: "alpha", pr: 19, reason: "Espera Loop" }],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-summary").hidden).toBeFalse();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+  expect(get("live-summary").textContent).toContain("1 en curso");
+  expect(get("live-summary").textContent).toContain("1 en espera");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
+  expect(get("live-summary").textContent).toContain("Último ciclo hace 1 min");
+  expect(primary.children[0]).toBe(initialLineNode);
+
+  // Board refresh while collapsed must also preserve collapsed state
+  board.refresh?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+
+  // Transition 2: expand via #live-toggle
+  get("live-toggle").onclick?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(get("live-toggle-label").textContent).toBe("Ocultar detalle");
+
+  // Periodic poll while expanded must preserve expanded state and DOM node identity
+  snapshot = {
+    ...snapshot,
+    now: now + 125_000,
+    worker: { state: "active", updated: new Date(now + 120_000).toISOString() },
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(primary.children[0]).toBe(initialLineNode);
+  expect(initialLineNode.querySelector(".live-time")?.textContent).toBe("Hace 3 min");
 });

@@ -352,11 +352,56 @@
     unconfigured: "Actividad en vivo: sin configurar.",
   };
 
+  const liveCollapseKey = "stitch-live-collapsed";
   let last;
   let offline = false;
   let pending = false;
   let lastWorkerState = null;
   let renderedEventKeys = new Set();
+
+  function readCollapsedPreference() {
+    try {
+      const stored =
+        typeof localStorage !== "undefined" ? localStorage.getItem(liveCollapseKey) : null;
+      if (stored === "1") return true;
+      if (stored === "0") return false;
+    } catch {}
+    return (
+      typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 690px)")?.matches)
+    );
+  }
+
+  let collapsed = readCollapsedPreference();
+
+  function applyCollapsedState() {
+    const card = $("live-work");
+    const body = $("live-body");
+    const summary = $("live-summary");
+    const toggle = $("live-toggle");
+    const label = $("live-toggle-label");
+    card?.setAttribute?.("data-collapsed", String(collapsed));
+    if (body) body.hidden = collapsed;
+    if (summary) summary.hidden = !collapsed;
+    if (toggle) {
+      toggle.setAttribute?.("aria-expanded", String(!collapsed));
+      const text = collapsed ? "Mostrar detalle" : "Ocultar detalle";
+      if (label) label.textContent = text;
+      else toggle.textContent = text;
+    }
+  }
+
+  const liveToggle = $("live-toggle");
+  if (liveToggle) {
+    liveToggle.onclick = () => {
+      collapsed = !collapsed;
+      try {
+        if (typeof localStorage !== "undefined")
+          localStorage.setItem(liveCollapseKey, collapsed ? "1" : "0");
+      } catch {}
+      applyCollapsedState();
+    };
+  }
+  applyCollapsedState();
 
   function eventKey(e) {
     return String(e.at) + "|" + e.description;
@@ -376,12 +421,15 @@
     const reading = last ? clock.format(last.now) + " ART" : "";
     const status = $("live-status");
     const brief = $("live-brief");
+    const summary = $("live-summary");
     const state = offline ? "offline" : last.worker.state;
     for (const id of ["live-work", "live-compact"]) $(id).setAttribute("data-state", state);
+    applyCollapsedState();
     announceWorkerState(state);
     if (offline) {
-      status.textContent = brief.textContent =
-        "Sin conexión" + (reading ? " · Última lectura " + reading : "");
+      const offlineText = "Sin conexión" + (reading ? " · Última lectura " + reading : "");
+      status.textContent = brief.textContent = offlineText;
+      if (summary) summary.textContent = offlineText;
       if (!last) {
         for (const { primary } of activityBoard.rows.values())
           primary.textContent = "Actividad no disponible";
@@ -402,6 +450,14 @@
       if (capacity.limit != null) briefParts.push(capacity.used + "/" + capacity.limit + " turnos");
       briefParts.push(label);
       brief.textContent = briefParts.join(" · ");
+      if (summary) {
+        const summaryParts = [running + " en curso"];
+        if (waiting) summaryParts.push(waiting + " en espera");
+        if (capacity.limit != null)
+          summaryParts.push(capacity.used + "/" + capacity.limit + " turnos");
+        summaryParts.push(label);
+        summary.textContent = summaryParts.join(" · ");
+      }
     }
     updateLog(operations);
     if (overview()) {

@@ -263,8 +263,19 @@ h1 {
 .board-head .quiet {
   margin-left: -10px;
 }
-.board-head [data-log] {
+.board-head-actions {
   margin-left: auto;
+  gap: 8px;
+}
+#live-toggle {
+  min-height: 36px;
+  gap: 6px;
+  color: var(--purple);
+  font-weight: 560;
+  white-space: nowrap;
+}
+#live-toggle[aria-expanded="true"] .icon {
+  transform: rotate(180deg);
 }
 .board-foot {
   justify-content: space-between;
@@ -668,6 +679,10 @@ h1 {
   }
   .board-head [data-log],
   .board-foot .text-link {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  #live-toggle {
     min-height: 44px;
     min-width: 44px;
   }

@@ -565,6 +565,35 @@ dialog .processing-info {
 #live-work[data-state="offline"] .live-line {
   --activity-color: var(--muted);
 }
+#live-summary {
+  margin: 0;
+  padding: 0 var(--board-pad) 14px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+#live-summary[hidden],
+#live-body[hidden] {
+  display: none;
+}
+#live-work[data-collapsed="true"] #live-status {
+  display: none;
+}
+#live-work[data-collapsed="true"]:not([data-state="active"]) #live-summary {
+  color: var(--orange);
+}
+#live-work[data-collapsed="true"] #live-toggle {
+  padding-inline: 14px;
+  border-radius: 10px;
+  background: #b49aff;
+  color: #1a1033;
+  font-weight: 650;
+}
+#live-work[data-collapsed="true"] #live-toggle:hover {
+  background: #c4aaff;
+  color: #170b2e;
+}
 #worker-operations {
   padding: 12px var(--board-pad);
   background: var(--inset);

@@ -534,18 +534,24 @@ export function dashboardPage(
     <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
   </div>
   <section id="overview" aria-labelledby="overview-title" hidden>
-    <div class="card" id="live-work">
+    <div class="card" id="live-work" data-collapsed="false">
       <div class="board-head flex">
         <h2 id="overview-title" class="flex"><span class="dot"></span>Actividad en vivo</h2>
         <button type="button" class="quiet" data-help data-help-topic="resumen" aria-label="Cómo leer la actividad por proyecto" aria-haspopup="dialog">${icon("info")}</button>
         <span id="live-status">Conectando…</span>
-        <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
+        <div class="board-head-actions flex">
+          <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
+          <button type="button" id="live-toggle" class="text-link" aria-expanded="true" aria-controls="live-body"><span id="live-toggle-label">Ocultar detalle</span>${icon("down")}</button>
+        </div>
       </div>
-      <div id="worker-operations" hidden></div>
-      <div id="project-board"></div>
-      <div class="board-foot flex">
-        <button type="button" id="jump-map" class="text-link" aria-expanded="false" aria-controls="workspace">${icon("workflow")}<span id="map-label">Ver mapa de lotes</span>${icon("down")}</button>
-        <a class="text-link" href="/dashboard/ci">Logs de CI ${icon("arrow")}</a>
+      <p id="live-summary" hidden>Conectando…</p>
+      <div id="live-body">
+        <div id="worker-operations" hidden></div>
+        <div id="project-board"></div>
+        <div class="board-foot flex">
+          <button type="button" id="jump-map" class="text-link" aria-expanded="false" aria-controls="workspace">${icon("workflow")}<span id="map-label">Ver mapa de lotes</span>${icon("down")}</button>
+          <a class="text-link" href="/dashboard/ci">Logs de CI ${icon("arrow")}</a>
+        </div>
       </div>
     </div>
     <aside class="overview-side" aria-label="Indicadores">
