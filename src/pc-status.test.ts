@@ -409,6 +409,68 @@ test("bookmarkGroupStatus reads active, waiting, and separate states only for th
   });
 });
 
+test("bookmarkGroupStatus ignores null or structurally invalid JSON states and keeps Dashboard operational", () => {
+  const invalidPayloads = [
+    "null",
+    "123",
+    '"unexpected-string"',
+    "true",
+    "[]",
+    JSON.stringify({ active: null, waiting: null, separate: null }),
+    JSON.stringify({ active: { members: [null], created: 1000 } }),
+    JSON.stringify({
+      active: { members: [{ pr: 41, sha: "1".repeat(40) }, null], created: 1000 },
+    }),
+    JSON.stringify({ active: { members: "not-an-array", created: 1000 } }),
+    JSON.stringify({ active: { members: [{ pr: "41", sha: "1".repeat(40) }], created: 1000 } }),
+    JSON.stringify({ waiting: { member: null, since: 1000 } }),
+    JSON.stringify({ separate: [null], since: 2000 }),
+    JSON.stringify({
+      separate: [{ pr: 43, sha: "3".repeat(40) }, null],
+      since: 2000,
+    }),
+    JSON.stringify({ separate: "not-an-array", since: 2000 }),
+    JSON.stringify({ separate: [{ pr: "43", sha: "3".repeat(40) }], since: 2000 }),
+  ];
+
+  // Legacy bookmark_groups table
+  const legacy = new Queue();
+  legacy.db.run("CREATE TABLE bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)");
+  for (const payload of invalidPayloads) {
+    legacy.db.run("INSERT OR REPLACE INTO bookmark_groups VALUES(?,?)", ["ws-invalid", payload]);
+    expect(bookmarkGroupStatus(legacy.db, "ws-invalid")).toBeNull();
+  }
+
+  // Current project_batch_state table + full Dashboard.snapshot and dashboardPage render
+  const queue = new Queue();
+  ensureBatchState(queue.db);
+  const dashboard = new Dashboard(
+    new Worker(queue),
+    new Releases(queue.db),
+    ["bookmark-save"],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+  );
+  dashboard.loopApps = {
+    workspaceFor: (repo: string) => (repo === "bookmark-save" ? "ws-invalid" : ""),
+  } as Dashboard["loopApps"];
+  const now = Date.now();
+  dashboard.billingRoute.set({ repo: "bookmark-save", runId: 777, until: now + 30 * 60_000 });
+
+  for (const payload of invalidPayloads) {
+    queue.db.run("INSERT OR REPLACE INTO project_batch_state VALUES(?,?,?)", [
+      "bookmark-save",
+      "ws-invalid",
+      payload,
+    ]);
+    expect(bookmarkGroupStatus(queue.db, "ws-invalid")).toBeNull();
+    const snap = dashboard.snapshot("csrf");
+    expect(snap.pcStatus.bookmarkGroup).toBeNull();
+    expect(snap.pcStatus.billing?.runId).toBe(777);
+    expect(dashboardPage(snap, "nonce")).toContain("dashboard-data");
+  }
+});
+
 test("Dashboard.snapshot exposes pcStatus from bookmark_groups, loop_pc, and billingRoute", () => {
   const queue = new Queue();
   const dashboard = new Dashboard(

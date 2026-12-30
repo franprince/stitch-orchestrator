@@ -159,14 +159,13 @@ export function pcQueueStatus(
   const liveKeys = new Set<string>();
   const items: PCQueueItem[] = [];
   for (const row of rows) {
-    let parsed: { run?: unknown; attempt?: unknown; inactive?: boolean; direct?: boolean } | null =
-      null;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(row.pc);
     } catch {
       continue;
     }
-    if (!parsed || parsed.inactive) continue;
+    if (!isRecord(parsed) || parsed.inactive) continue;
     const key = pcQueueKey(row.repo, row.pr, row.head, row.base, parsed.run, parsed.attempt);
     liveKeys.add(key);
     const prev = firstSeen.get(key);
@@ -192,21 +191,32 @@ export function pcQueueStatus(
   };
 }
 
-type StoredGroupMember = { pr: number; sha: string; reviewUntil?: number };
-type StoredGroupState = {
-  active?: {
-    members?: StoredGroupMember[];
-    pr?: number;
-    created?: number;
-    lastPCWait?: number;
-  };
-  waiting?: {
-    member?: StoredGroupMember;
-    since?: number;
-  };
-  separate?: StoredGroupMember[];
-  since?: number;
-};
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function parsePRNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function parseMemberPR(value: unknown): number | null {
+  return isRecord(value) ? parsePRNumber(value.pr) : null;
+}
+
+function parseMemberList(value: unknown): number[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const prs: number[] = [];
+  for (const member of value) {
+    const pr = parseMemberPR(member);
+    if (pr === null) return null;
+    prs.push(pr);
+  }
+  return prs;
+}
 
 export function bookmarkGroupStatus(
   db: Database,
@@ -229,46 +239,49 @@ export function bookmarkGroupStatus(
     return null;
   }
   if (!row) return null;
-  let state: StoredGroupState;
+  let state: unknown;
   try {
     state = JSON.parse(row.data);
   } catch {
     return null;
   }
+  if (!isRecord(state)) return null;
   const result: BookmarkGroupSnapshot = {};
-  if (state.active?.members?.length && typeof state.active.created === "number") {
-    result.active = {
-      members: state.active.members.map((m) => m.pr),
-      created: state.active.created,
-      ...(typeof state.active.pr === "number" ? { pr: state.active.pr } : {}),
-      ...(typeof state.active.lastPCWait === "number"
-        ? { lastPCWait: state.active.lastPCWait }
-        : {}),
-    };
+  if (isRecord(state.active) && isFiniteNumber(state.active.created)) {
+    const members = parseMemberList(state.active.members);
+    if (members) {
+      const activePR = parsePRNumber(state.active.pr);
+      result.active = {
+        members,
+        created: state.active.created,
+        ...(activePR !== null ? { pr: activePR } : {}),
+        ...(isFiniteNumber(state.active.lastPCWait) ? { lastPCWait: state.active.lastPCWait } : {}),
+      };
+    }
   }
-  if (
-    state.waiting?.member &&
-    typeof state.waiting.member.pr === "number" &&
-    typeof state.waiting.since === "number"
-  ) {
-    result.waiting = {
-      pr: state.waiting.member.pr,
-      since: state.waiting.since,
-      until: state.waiting.since + collectMs,
-    };
+  if (isRecord(state.waiting) && isFiniteNumber(state.waiting.since)) {
+    const pr = parseMemberPR(state.waiting.member);
+    if (pr !== null) {
+      result.waiting = {
+        pr,
+        since: state.waiting.since,
+        until: state.waiting.since + collectMs,
+      };
+    }
   }
-  if (state.separate?.length) {
+  const separateMembers = parseMemberList(state.separate);
+  if (separateMembers && Array.isArray(state.separate)) {
+    const first = state.separate[0];
     const reviewUntil =
-      typeof state.separate[0]?.reviewUntil === "number"
-        ? state.separate[0].reviewUntil
-        : undefined;
+      isRecord(first) && isFiniteNumber(first.reviewUntil) ? first.reviewUntil : undefined;
+    const since = isFiniteNumber(state.since) ? state.since : undefined;
     result.separate = {
-      members: state.separate.map((m) => m.pr),
-      ...(typeof state.since === "number" ? { since: state.since } : {}),
+      members: separateMembers,
+      ...(since !== undefined ? { since } : {}),
       ...(reviewUntil !== undefined
         ? { reviewUntil, until: reviewUntil }
-        : typeof state.since === "number"
-          ? { until: state.since + separateMs }
+        : since !== undefined
+          ? { until: since + separateMs }
           : {}),
     };
   }
