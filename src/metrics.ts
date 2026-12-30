@@ -19,9 +19,29 @@ const moreComments = `query Discussion($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequest(number:$num){headRefOid comments(first:100,after:$cursor){${commentPage}}}}}`;
 const filePage = "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
+const prFields = (
+  includeRollup: boolean,
+) => `${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
+ additions deletions mergeable files(first:${filePageSize}){${filePage}}
+ commits(last:1){totalCount ${includeRollup ? rollup : ""}} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
+ comments(first:100){${commentPage}}
+ labels(first:30){nodes{name}}`;
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
+const openConflictsQuery = (
+  includeRollup: boolean,
+  includeDevelop: boolean,
+) => `query OpenPRConflicts($repo:String!,$first:Int!,$after:String){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
+ ${includeDevelop ? developRef : ""}
+ pullRequests(first:$first,after:$after,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){
+ pageInfo{hasNextPage endCursor}
+ nodes{number state updatedAt headRefName headRefOid baseRefName baseRefOid isCrossRepository mergeable${includeRollup ? ` commits(last:1){${rollup}}` : ""}}
+ }}}`;
+const singlePRQuery = (includeRollup: boolean) => `query PR($repo:String!,$num:Int!){
+ repository(owner:"${GITHUB_OWNER}",name:$repo){
+ pullRequest(number:$num){${prFields(includeRollup)}}}}`;
 const mergeQuery = `query Merges($repo:String!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:100,after:$after,states:[MERGED],orderBy:{field:CREATED_AT,direction:DESC}){
@@ -66,9 +86,8 @@ function developDenied(error: { type?: string; path?: unknown[] }) {
 }
 function rollupDenied(error: { type?: string; path?: unknown[] }) {
   const path = error?.path;
-  return (
-    error?.type === "FORBIDDEN" &&
-    Array.isArray(path) &&
+  if (error?.type !== "FORBIDDEN" || !Array.isArray(path)) return false;
+  if (
     path.length === 9 &&
     typeof path[3] === "number" &&
     Number.isSafeInteger(path[3]) &&
@@ -76,6 +95,12 @@ function rollupDenied(error: { type?: string; path?: unknown[] }) {
     path[6] === 0 &&
     path.slice(0, 3).join(".") === "repository.pullRequests.nodes" &&
     path.slice(4).join(".") === "commits.nodes.0.commit.statusCheckRollup"
+  )
+    return true;
+  return (
+    path.length === 7 &&
+    path[4] === 0 &&
+    path.join(".") === "repository.pullRequest.commits.nodes.0.commit.statusCheckRollup"
   );
 }
 
@@ -88,11 +113,7 @@ const query = (
  ${includeDevelop ? developRef : ""}
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
- additions deletions mergeable files(first:${filePageSize}){${filePage}}
- commits(last:1){totalCount ${includeRollup ? rollup : ""}} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
- comments(first:100){${commentPage}}
- labels(first:30){nodes{name}}}
+ nodes{${prFields(includeRollup)}}
  }}}`;
 export type Row = {
   repo: Repo;
@@ -100,6 +121,7 @@ export type Row = {
   title: string;
   sha: string;
   base: string;
+  baseSha?: string;
   createdAt?: string;
   // A scheduling hint only. The writer still verifies the required jobs.
   ciHead?: string;
@@ -167,9 +189,49 @@ function preliminaryEligibility(p: any): EligibilityStatus | undefined {
   });
 }
 
+function hasCompleteAssessment(row: Row): boolean {
+  if (row.scope === undefined || row.eligibility === undefined) return false;
+  if (row.eligibility.status === "waiting" && row.eligibility.reason === "incomplete-files")
+    return false;
+  if (row.preliminary !== undefined) return true;
+  return (
+    row.eligibility.status === "excluded" && row.eligibility.reasons.includes("too-many-files")
+  );
+}
+
+function reconcilePreliminaryConflict(
+  prev: Row["preliminary"],
+  conflict: boolean,
+): Row["preliminary"] {
+  if (!prev) return prev;
+  const withoutConflict = prev.reasons.filter((r) => r !== "conflict");
+  const reasons = conflict
+    ? [
+        ...withoutConflict.slice(0, withoutConflict[0] === "backend" ? 1 : 0),
+        "conflict",
+        ...withoutConflict.slice(withoutConflict[0] === "backend" ? 1 : 0),
+      ]
+    : withoutConflict;
+  const level = reasons.includes("backend") ? "backend" : reasons.length ? "complex" : "standard";
+  return {
+    level,
+    reasons,
+    lines: prev.lines,
+    files: prev.files,
+    thresholds: prev.thresholds,
+    ...(prev.individual && { individual: true }),
+  };
+}
+
+function ciHead(p: any): string | undefined {
+  const commit = p.commits?.nodes?.[0]?.commit;
+  return commit?.oid === p.headRefOid && commit?.statusCheckRollup?.state === "SUCCESS"
+    ? p.headRefOid
+    : undefined;
+}
+
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
   const feedback = feedbackSummary(p);
-  const commit = p.commits?.nodes?.[0]?.commit;
   const rejected = p.reviewDecision === "CHANGES_REQUESTED" || p.labels.nodes.some(rejectionLabel);
   return {
     repo,
@@ -177,11 +239,9 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     title: p.title,
     sha: p.headRefOid,
     base: p.baseRefName,
+    baseSha: p.baseRefOid,
     createdAt: p.createdAt ?? prev?.createdAt,
-    ciHead:
-      commit?.oid === p.headRefOid && commit?.statusCheckRollup?.state === "SUCCESS"
-        ? p.headRefOid
-        : undefined,
+    ciHead: ciHead(p),
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
@@ -406,6 +466,8 @@ function primarySummary(batch: Batch, pr: number) {
 }
 const repoSyncConcurrency = 4;
 const moreFilesConcurrency = 4;
+const openConflictsPageSize = 100;
+const driftedSingleFetchLimit = 4;
 const loopPRChunkSize = 500;
 
 export class Metrics {
@@ -707,11 +769,15 @@ export class Metrics {
     const start = new Date().toISOString();
     let after: string | null = null;
     const pending = new Map<number, any>();
+    const conflictPatches = new Map<
+      number,
+      { conflict: boolean; ciHead: string | undefined; sha: string; baseSha?: string }
+    >();
+    const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
     const merged: MergedPull[] = [];
     const seenCursors = new Set<string>();
     const other = new Set<number>();
     const knownOther = this.otherOpenPRs(repo);
-    let openOnly = false;
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
       // Pausing is an overlay. Keep the last real attempt and its outcome.
@@ -723,8 +789,22 @@ export class Metrics {
     let includeRollup = (this.rollupRetry.get(repo) ?? 0) <= Date.now();
     let includeDevelop = (this.developRetry.get(repo) ?? 0) <= Date.now();
     let developOid: string | undefined;
-    const pullPage = async () => {
-      const variables = { first: openOnly ? 50 : first, after };
+    const withRollupFallback = async <T>(run: (withRollup: boolean) => Promise<T>): Promise<T> => {
+      const triedRollup = includeRollup;
+      try {
+        return await run(triedRollup);
+      } catch (error) {
+        // The rollup is only a scheduling hint. Discard the entire partial
+        // page. Keep required CI verification independent of this token.
+        if (!(error instanceof HintDenied) || !error.rollup || !triedRollup || stopped(repo))
+          throw error;
+        includeRollup = false;
+        this.rollupRetry.set(repo, Date.now() + 15 * 60_000);
+        return run(false);
+      }
+    };
+    const pullPage = async (openOnly: boolean, pageSize: number, cursor: string | null) => {
+      const variables = { first: pageSize, after: cursor };
       // Each retry removes a denied field. Never use a partial response.
       for (;;) {
         try {
@@ -749,6 +829,7 @@ export class Metrics {
       }
     };
     try {
+      let checkOpenConflicts = false;
       for (;;) {
         if (pauseIfStopped()) return;
         const {
@@ -757,10 +838,10 @@ export class Metrics {
         }: {
           nodes: any[];
           pageInfo: { hasNextPage: boolean; endCursor: string | null };
-        } = await pullPage();
+        } = await pullPage(false, first, after);
         let stale = false;
         for (const p of nodes) {
-          if (!openOnly && cutoff !== null) {
+          if (cutoff !== null) {
             const updated = Date.parse(p.updatedAt);
             if (Number.isFinite(updated) && updated < cutoff) {
               stale = true;
@@ -775,22 +856,192 @@ export class Metrics {
         after = nextCursor(pageInfo, after);
         if (after && seenCursors.has(after)) throw Error("Repeated GitHub merge cursor");
         if (after) seenCursors.add(after);
-        if (!openOnly && stale) {
+        if (stale) {
           // A change to the base can introduce or resolve a conflict without
-          // touching the source PR's updatedAt. Refresh older open PRs too.
+          // touching the source PR's updatedAt. Check older open PRs via a
+          // lightweight scalar-only query instead of re-fetching full metadata.
           const open = this.db
             .query<{ num: number }, [Repo]>(
               "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
             )
             .all(repo);
-          if (knownOther?.size === 0 && open.every((r) => pending.has(r.num))) break;
-          seenCursors.clear();
-          other.clear();
-          openOnly = true;
-          after = null;
-          continue;
+          if (knownOther?.size !== 0 || !open.every((r) => pending.has(r.num))) {
+            checkOpenConflicts = true;
+          }
+          break;
         }
         if (!after) break;
+      }
+      const pullOpenConflicts = async (cursor: string | null) => {
+        const variables = { first: openConflictsPageSize, after: cursor };
+        for (;;) {
+          try {
+            const page = await graphql(
+              openConflictsQuery(includeRollup, includeDevelop),
+              variables,
+            );
+            const tip = page.develop?.target?.oid;
+            developOid =
+              includeDevelop && typeof tip === "string" && /^[a-f0-9]{40}$/.test(tip)
+                ? tip
+                : undefined;
+            return page.pullRequests;
+          } catch (error) {
+            if (!(error instanceof HintDenied) || stopped(repo)) throw error;
+            if (error.rollup) {
+              includeRollup = false;
+              this.rollupRetry.set(repo, Date.now() + 15 * 60_000);
+            }
+            if (error.develop) {
+              includeDevelop = false;
+              this.developRetry.set(repo, Date.now() + 15 * 60_000);
+            }
+          }
+        }
+      };
+      if (checkOpenConflicts) {
+        const driftedNums = new Set<number>();
+        let openAfter: string | null = null;
+        seenCursors.clear();
+        other.clear();
+        for (;;) {
+          if (pauseIfStopped()) return;
+          const {
+            nodes,
+            pageInfo,
+          }: {
+            nodes: any[];
+            pageInfo: { hasNextPage: boolean; endCursor: string | null };
+          } = await pullOpenConflicts(openAfter);
+          for (const p of nodes) {
+            if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) {
+              if (p.state === "OPEN" && p.baseRefName === "develop") other.add(p.number);
+              continue;
+            }
+            const queued = pending.get(p.number);
+            if (queued) {
+              if (queued.state === "MERGED") continue;
+              if (
+                queued.state === "OPEN" &&
+                queued.headRefOid === p.headRefOid &&
+                queued.baseRefOid === p.baseRefOid &&
+                queued.baseRefName === p.baseRefName &&
+                queued.updatedAt === p.updatedAt
+              ) {
+                const mergeableChanged = queued.mergeable !== p.mergeable;
+                const rollupChanged = ciHead(queued) !== ciHead(p);
+                if (mergeableChanged || rollupChanged) {
+                  pending.set(p.number, {
+                    ...queued,
+                    mergeable: p.mergeable,
+                    ...(rollupChanged && {
+                      commits: {
+                        ...queued.commits,
+                        nodes: p.commits?.nodes,
+                      },
+                    }),
+                  });
+                }
+              } else {
+                driftedNums.add(p.number);
+              }
+              continue;
+            }
+            const existing = old.get(repo, p.number) as { data: string } | null;
+            const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
+            if (previous?.state === "MERGED") continue;
+            if (
+              previous &&
+              previous.state === "OPEN" &&
+              previous.sha === p.headRefOid &&
+              typeof p.baseRefOid === "string" &&
+              p.baseRefOid.length > 0 &&
+              previous.baseSha === p.baseRefOid &&
+              previous.base === p.baseRefName &&
+              previous.updated === p.updatedAt &&
+              hasCompleteAssessment(previous)
+            ) {
+              conflictPatches.set(p.number, {
+                conflict: p.mergeable === "CONFLICTING",
+                ciHead: ciHead(p),
+                sha: p.headRefOid,
+                baseSha: p.baseRefOid,
+              });
+            } else {
+              driftedNums.add(p.number);
+            }
+          }
+          openAfter = nextCursor(pageInfo, openAfter);
+          if (openAfter && seenCursors.has(openAfter)) throw Error("Repeated GitHub merge cursor");
+          if (openAfter) seenCursors.add(openAfter);
+          if (!openAfter) break;
+        }
+        let useBulkOpenFallback = driftedNums.size > driftedSingleFetchLimit;
+        if (driftedNums.size > 0 && !useBulkOpenFallback) {
+          let driftedError: unknown;
+          let hasDriftedError = false;
+          await mapWithConcurrency(
+            [...driftedNums],
+            moreFilesConcurrency,
+            async (num) => {
+              try {
+                if (hasDriftedError || useBulkOpenFallback || stopped(repo)) return;
+                const result = await withRollupFallback((withRollup) =>
+                  graphql(singlePRQuery(withRollup), { num }),
+                );
+                if (hasDriftedError || stopped(repo)) return;
+                const full = result.pullRequest;
+                if (!full) {
+                  useBulkOpenFallback = true;
+                  return;
+                }
+                if (full.state === "MERGED") merged.push(mergeMetadata(full));
+                if (!full.isCrossRepository && full.headRefName.startsWith("stitch/")) {
+                  if (pending.get(full.number)?.state === "MERGED" && full.state !== "MERGED")
+                    return;
+                  pending.set(full.number, full);
+                  conflictPatches.delete(full.number);
+                }
+              } catch (error) {
+                if (!hasDriftedError) {
+                  hasDriftedError = true;
+                  driftedError = error;
+                }
+              }
+            },
+            () => hasDriftedError || useBulkOpenFallback || stopped(repo),
+          );
+          if (hasDriftedError) throw driftedError;
+        }
+        if (useBulkOpenFallback) {
+          let bulkAfter: string | null = null;
+          seenCursors.clear();
+          other.clear();
+          for (;;) {
+            if (pauseIfStopped()) return;
+            const {
+              nodes,
+              pageInfo,
+            }: {
+              nodes: any[];
+              pageInfo: { hasNextPage: boolean; endCursor: string | null };
+            } = await pullPage(true, 50, bulkAfter);
+            for (const p of nodes) {
+              if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) {
+                if (p.state === "OPEN" && p.baseRefName === "develop") other.add(p.number);
+                continue;
+              }
+              if (pending.get(p.number)?.state === "MERGED") continue;
+              pending.set(p.number, p);
+              conflictPatches.delete(p.number);
+            }
+            bulkAfter = nextCursor(pageInfo, bulkAfter);
+            if (bulkAfter && seenCursors.has(bulkAfter))
+              throw Error("Repeated GitHub merge cursor");
+            if (bulkAfter) seenCursors.add(bulkAfter);
+            if (!bulkAfter) break;
+          }
+        }
       }
       // Editing a review summary does not move it to the end of the thread.
       // Keep the same three-page bound as the independent REST verification.
@@ -814,18 +1065,38 @@ export class Metrics {
         () => stopped(repo),
       );
       if (pauseIfStopped()) return;
-      // Fetch the tail only for open, in-scope PRs. Never combine metadata
-      // from different revisions, or treat a truncated list as reviewable.
+      // Fetch the tail only for open, in-scope PRs whose revision changed or
+      // lacks a complete cached assessment. Never combine metadata from
+      // different revisions, or treat a truncated list as reviewable.
+      const reusedFiles = new Set<number>();
       const moreFilesPRs = [...pending.values()].filter((p) => {
         const files = p.files;
-        return (
-          p.state === "OPEN" &&
-          !!files &&
-          files.totalCount <= maxSourceFiles &&
-          !!files.pageInfo?.hasNextPage &&
-          !!files.pageInfo.endCursor &&
-          files.nodes.length < files.totalCount
-        );
+        if (
+          p.state !== "OPEN" ||
+          !files ||
+          files.totalCount > maxSourceFiles ||
+          !files.pageInfo?.hasNextPage ||
+          !files.pageInfo.endCursor ||
+          files.nodes.length >= files.totalCount
+        )
+          return false;
+        const existing = old.get(repo, p.number) as { data: string } | null;
+        const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
+        if (
+          previous &&
+          previous.sha === p.headRefOid &&
+          typeof p.baseRefOid === "string" &&
+          p.baseRefOid.length > 0 &&
+          previous.baseSha === p.baseRefOid &&
+          hasCompleteAssessment(previous) &&
+          previous.preliminary !== undefined &&
+          previous.preliminary.files === files.totalCount &&
+          previous.preliminary.lines === p.additions + p.deletions
+        ) {
+          reusedFiles.add(p.number);
+          return false;
+        }
+        return true;
       });
       let moreFilesError: unknown;
       let hasMoreFilesError = false;
@@ -865,7 +1136,6 @@ export class Metrics {
       );
       if (hasMoreFilesError) throw moreFilesError;
       if (pauseIfStopped()) return;
-      const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
       let written = 0;
       this.db.transaction(() => {
         this.merges.save(repo, merged);
@@ -888,11 +1158,68 @@ export class Metrics {
             Date.parse(p.updatedAt) <= Date.parse(previous.updated)
           )
             continue;
-          const row = summarize(p, repo, previous);
+          const baseRow = summarize(p, repo, previous);
+          const row =
+            reusedFiles.has(p.number) &&
+            previous &&
+            previous.sha === p.headRefOid &&
+            previous.baseSha === p.baseRefOid &&
+            previous.preliminary !== undefined &&
+            previous.scope !== undefined &&
+            previous.eligibility !== undefined
+              ? {
+                  ...baseRow,
+                  scope: previous.scope,
+                  preliminary: reconcilePreliminaryConflict(
+                    previous.preliminary,
+                    baseRow.conflict === true,
+                  ),
+                  eligibility: previous.eligibility,
+                }
+              : baseRow;
           if (row.state === "OPEN" && row.base === "develop") row.developOid = developOid;
           const next = JSON.stringify(row);
           if (existing?.data === next) continue;
           this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [repo, p.number, next]);
+          written++;
+        }
+        for (const [num, patch] of conflictPatches) {
+          if (pending.has(num)) continue;
+          const existing = old.get(repo, num) as { data: string } | null;
+          if (!existing) continue;
+          const previous: Row = JSON.parse(existing.data);
+          if (
+            previous.state !== "OPEN" ||
+            previous.sha !== patch.sha ||
+            previous.baseSha !== patch.baseSha
+          )
+            continue;
+          const row: Row = {
+            repo: previous.repo,
+            num: previous.num,
+            title: previous.title,
+            sha: previous.sha,
+            base: previous.base,
+            baseSha: previous.baseSha,
+            createdAt: previous.createdAt,
+            ciHead: patch.ciHead,
+            updated: previous.updated,
+            state: previous.state,
+            draft: previous.draft,
+            scope: previous.scope,
+            conflict: patch.conflict,
+            preliminary: reconcilePreliminaryConflict(previous.preliminary, patch.conflict),
+            eligibility: previous.eligibility,
+            reviewDecision: previous.reviewDecision,
+            [feedbackField]: previous[feedbackField],
+            reviewed: previous.reviewed,
+            modified: previous.modified,
+            rejected: previous.rejected,
+          };
+          if (row.base === "develop") row.developOid = developOid;
+          const next = JSON.stringify(row);
+          if (existing.data === next) continue;
+          this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [repo, num, next]);
           written++;
         }
         this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);

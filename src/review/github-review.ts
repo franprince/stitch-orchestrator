@@ -10,7 +10,7 @@ import { defaults } from "./review-model";
 
 // GraphQL returns Bot.login without the REST [bot] suffix. Do not trust
 // display names, ordinary issue comments or text in the PR description.
-export function codexBot(login: unknown, type: unknown) {
+function codexBot(login: unknown, type: unknown) {
   return (
     type === "Bot" &&
     (login === "chatgpt-codex-connector[bot]" || login === "chatgpt-codex-connector")
@@ -54,7 +54,7 @@ function summaryDetails(
   }
 }
 
-export function codexSummary(body: unknown, head: string) {
+function codexSummary(body: unknown, head: string) {
   return summaryDetails(body, head)?.state;
 }
 
