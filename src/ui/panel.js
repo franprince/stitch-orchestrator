@@ -6427,8 +6427,8 @@ async function submitMutation(form, submitter, kind) {
       return;
     }
     const message =
-      workerFeedback(payload?.result)?.message ||
       payload?.error ||
+      workerFeedback(payload?.result)?.message ||
       "No se pudo crear la release. Intentá de nuevo.";
     if (currentModal() && modalMutation) {
       dispatchModalError(result.outcome, message);

@@ -28466,23 +28466,19 @@ test("manual release 409 without snapshot or with zero publishable projects keep
     stopped: [],
   });
 
-  // 1. HTTP 409 without a fresh snapshot keeps #target disabled.
+  const error = "Volvé a intentarlo cuando se reabra la cola.";
   const noSnap = createReleaseModal409Harness(initial, async () =>
-    Response.json(
-      {
-        result: "blocked",
-        error: "El proyecto está en pausa. Reanudalo para crear una release.",
-      },
-      { status: 409 },
-    ),
+    Response.json({ result: "blocked", error }, { status: 409 }),
   );
   noSnap.getEl("new").onclick();
   await noSnap.env.submitMutation(noSnap.modalForm, noSnap.modalSubmit, "release");
+  const alert = noSnap.walk(noSnap.modalForm).find((n) => n.getAttribute?.("role") === "alert");
+  expect(noSnap.textOf(alert)).toContain(error);
   expect(noSnap.modalTarget.disabled).toBeTrue();
   expect(noSnap.modalSubmit.hidden).toBeTrue();
   expect(noSnap.modalSubmit.disabled).toBeTrue();
 
-  // 2. HTTP 409 with a fresh snapshot where all projects are paused keeps #target disabled.
+  // All projects paused in the new snapshot.
   const allPaused = sampleSnapshot({
     repos: [repo, "asaichi-coffee"],
     publish: [repo, "asaichi-coffee"],
