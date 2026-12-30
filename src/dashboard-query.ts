@@ -1,23 +1,26 @@
-import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import type { BlockResolutions } from "./review/block-resolution";
+import { assessmentField, feedbackField, feedbackKind, repairReviewer } from "./review/contract";
+import { assessmentModel } from "./review/manual";
+import type { Provider } from "./review/providers";
 import {
   canUnblock,
   discardedSource,
   fixingCI,
-  hasCodex,
+  hasFeedback,
   matchesRevision,
   openPR,
   prStateCode,
   verdictKey,
-} from "./ui/classification";
+} from "./review/ui/classification";
 import type { RecoveryEligibility } from "./worker";
 
 export { canUnblock, discardedSource, openPR, prStateCode };
 
 type ReviewAction = {
-  kind?: "codex";
+  kind?: typeof feedbackKind;
   status: string;
   error?: string | null;
   commentId?: number;
@@ -50,7 +53,7 @@ type ProcessingCounts = {
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   loop?: {
     kind: "individual" | "group";
-    reviewer?: "codex" | "claude";
+    reviewer?: Provider;
     detail: string;
     merge?: string;
   };
@@ -165,7 +168,7 @@ function matchesReview(
   item:
     | {
         repo?: string;
-        codexReview?: string;
+        [feedbackField]?: string;
         reviewAction?: { status?: string };
         classification?: { level?: string };
         preliminary?: { level?: string };
@@ -175,17 +178,19 @@ function matchesReview(
   filters: { model: string; verdict: string; level: string },
   enabledRepos?: ReadonlySet<string>,
 ): boolean {
-  const reviewer = b?.loop
-    ? b.loop.reviewer
-    : b?.astra
-      ? "astra"
-      : fixingCI(b)
-        ? "opus"
-        : !b && hasCodex(item)
-          ? "codex"
-          : b?.cli || b?.cloud
-            ? item?.primary?.model
-            : b?.review?.model;
+  const reviewer = b?.selected
+    ? b.selectionReviewer
+    : b?.loop
+      ? b.loop.reviewer
+      : b?.[assessmentField]
+        ? assessmentModel
+        : fixingCI(b)
+          ? repairReviewer
+          : !b && hasFeedback(item)
+            ? feedbackKind
+            : b?.cli || b?.cloud
+              ? item?.primary?.model
+              : b?.review?.model;
   if (filters.model && (reviewer || "unknown") !== filters.model) return false;
   if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict) return false;
   return (
@@ -426,7 +431,7 @@ export function queryBatches(
       b.loop?.merge,
       b.loop?.detail,
       b.review?.model,
-      b.astra ? "astra" : "",
+      b[assessmentField] ? assessmentModel : "",
       b.pr ? "#" + b.pr : "",
       b.previous_pr ? "#" + b.previous_pr : "",
     ];

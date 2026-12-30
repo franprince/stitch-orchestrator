@@ -221,3 +221,11 @@ Use one five-minute validity window for unclaimed PC reviews in dispatch and pre
 A saved import and a new selection with the same capabilities must follow the same integration path. Discover private managed CI from the reviewed workflow on develop. Only a verified direct route may expose a PC preference. Keep explicit native batch permissions, protected checks and publication permissions separate.
 
 A missing, ambiguous or changed workspace must remain removable without authorizing work. Removing a paused project must allow explicit reimport with its pause intact. Reject stale selections atomically. No legacy list may restore a removed import.
+
+## Shared project and review workflow
+
+Each verified repository and workspace appears once in the project map. All imports expose the same review settings. A local reviewer must work without credentials for a remote routine. Changing providers leaves a submitted request with its original provider and the same evidence requirements.
+
+## Review module boundary
+
+The dashboard, worker, CI and local agents consume one review contract. Project identity does not determine the reviewer. Provider changes preserve the receipts for work in flight.

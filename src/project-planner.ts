@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { type Board, type LoopTask, occupiesTurn, soleLoopTask } from "./loop-api";
-import { fingerprint } from "./loop-effects";
-import { activeBookmarkGroup, runningRoutine } from "./project-evidence";
+import { type Board, type LoopTask, occupiesTurn, ownRepo, soleLoopTask } from "./loop-api";
+import { activeProjectBatch, runningRoutine } from "./project-evidence";
 import { verifiedProjects } from "./project-registry";
+import { feedbackField, reviewMessages } from "./review/contract";
+import { fingerprint } from "./review/receipts";
 import { activeSql, hasTable } from "./schema";
 
 export type ProjectWork = {
@@ -21,7 +22,6 @@ type Entry = {
   ci_pr: number | null;
   observed: number;
   lease: number;
-  mode: string;
   flow: string | null;
 };
 const entries = (db: Database) =>
@@ -101,7 +101,7 @@ export function projectUsage(db: Database, now = Date.now()) {
       );
       continue;
     }
-    const group = activeBookmarkGroup(db, repo);
+    const group = activeProjectBatch(db, repo);
     if (group) {
       add("Integración conjunta", group.pr);
       continue;
@@ -122,19 +122,19 @@ export function projectUsage(db: Database, now = Date.now()) {
       continue;
     }
     const review =
-      entry.mode === "protected" && tables.has("metrics") && tables.has("orchestrator_reviews")
+      repo === ownRepo && tables.has("metrics") && tables.has("orchestrator_reviews")
         ? db
             .query<
               { num: number; running: number },
               [string, number]
-            >(`SELECT m.num,json_extract(data,'$.codexReview')='RUNNING' running
+            >(`SELECT m.num,json_extract(data,'$.${feedbackField}')='RUNNING' running
         FROM metrics m LEFT JOIN orchestrator_reviews o ON o.num=m.num AND o.sha=json_extract(data,'$.sha')
-        WHERE m.repo=? AND json_extract(data,'$.state')='OPEN' AND (json_extract(data,'$.codexReview')='RUNNING'
-        OR (json_extract(data,'$.codexReview') IS NULL AND o.requested>?)) ORDER BY running DESC LIMIT 1`)
+        WHERE m.repo=? AND json_extract(data,'$.state')='OPEN' AND (json_extract(data,'$.${feedbackField}')='RUNNING'
+        OR (json_extract(data,'$.${feedbackField}') IS NULL AND o.requested>?)) ORDER BY running DESC LIMIT 1`)
             .get(repo, now - 3600000)
         : null;
     if (review?.running) {
-      add("Revisión de Codex", review.num);
+      add(reviewMessages.feedbackTitle, review.num);
       continue;
     }
     if (

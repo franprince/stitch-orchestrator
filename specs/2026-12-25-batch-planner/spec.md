@@ -60,3 +60,11 @@ A recovery waiting for another commit reserves its source PR. It must not block 
 ## Independent PR review and evidence renewal
 
 Keep one writer per project. Allow one additional read-only Codex PR review beside a confirmed Stitch task when there is a free turn. Use the same policy in every verified import. Require independent task ownership and a fresh board, enforce the global limit and prioritize distinct projects. Never grant a concurrent selection, change, release, CI start or merge.
+
+## Shared project and review workflow
+
+Every verified binding uses the same turn allocation, compatibility checks and collection window. A queued review alone stays out of the batch map. Existing publication permissions, branch protections and required CI still apply.
+
+## Independent integration checks
+
+Two unrelated imports with identical CI settings require the same jobs. A skipped required job never grants merge authority. An import alone grants no release rights.

@@ -188,3 +188,11 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 - [x] Update operator guidance and run the offline checks.
 
 Verified locally on develop `f7311e8e` with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 1,470 Bun tests and 107 offline PC tests. The import scenarios use simulated Stitch and GitHub responses. Deploy the worker, dashboard, PC agent and routing timer together during a separate rollout.
+
+## Shared project and review workflow
+
+- [x] Verify import, removal, reimport and restart, a fresh PC review without remote credentials, and switching providers during an outstanding review.
+
+## Review module boundary
+
+- [x] Check the source boundary, public settings, private snapshot scope, dashboard asset bundle and offline PC dispatcher. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.

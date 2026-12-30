@@ -15,8 +15,9 @@ import { prepareRepository, projectName, register, retarget, routinesReady } fro
 import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { occupiedSlots, projectUsage } from "./project-planner";
-import { integration, registrations, verifiedProjects } from "./project-registry";
-import { builtins, Queue, type Repo, targets } from "./queue";
+import { projectProfile } from "./project-profiles";
+import { registrations, verifiedProjects } from "./project-registry";
+import { Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
 import { initFeedbackTable, sweepFeedback, workspaceKey } from "./stitch";
@@ -37,19 +38,21 @@ const list = (raw = "") => [
   ),
 ];
 const registry = registrations(worker.q.db);
-const enabled = registry
-  ? registry.filter((r) => r.mode === "batch").map((r) => r.repo)
-  : list(process.env.ENABLED_REPOS);
-const requested = registry ? enabled : list(process.env.BATCH_REPOS ?? enabled.join(","));
-if (requested.some((r) => !enabled.includes(r))) throw Error("Invalid BATCH_REPOS");
-const batches = requested.filter((r) => Object.hasOwn(builtins, r));
-const additions = requested.filter((r) => !Object.hasOwn(builtins, r));
+// Bootstrapping imports and granting GitHub maintenance rights are different
+// operations. Being present in the catalog never grants a general branch writer.
+const seeds = list(process.env.ENABLED_REPOS);
+const enabled = registry?.map(({ repo }) => repo) ?? seeds;
+const requested = list(process.env.BATCH_REPOS ?? seeds.join(","));
+if (!registry && requested.some((r) => !enabled.includes(r))) throw Error("Invalid BATCH_REPOS");
+for (const repo of requested) register(repo);
+const writers = requested.filter((r) => projectProfile(r).preparation === "verified");
+const additions = requested.filter((r) => projectProfile(r).preparation === "verify");
 const permittedReleases = list(process.env.RELEASE_REPOS);
 const releaseRepos = permittedReleases.filter(
   (r) => !registry || !!verifiedProjects(worker.q.db)?.some((a) => a.repo === r),
 );
 if (
-  permittedReleases.some((r) => (!registry && !enabled.includes(r)) || !Object.hasOwn(builtins, r))
+  permittedReleases.some((r) => (!registry && !enabled.includes(r)) || !projectProfile(r).release)
 )
   throw Error("Invalid RELEASE_REPOS");
 if (cmd === "refresh-release") {
@@ -88,7 +91,7 @@ if (cmd === "refresh-release") {
       key: process.env.GITHUB_CLIENT_SECRET || "",
       owner: process.env.DASHBOARD_OWNER_ID || "",
     }),
-    batches,
+    writers,
     { bindWorker: false },
   );
   const configured = Boolean(
@@ -106,18 +109,17 @@ if (cmd === "refresh-release") {
     const apps = new LoopApps(worker.q.db, enabled, workspace, stopped, token, fetch, projectAPI);
     apps.onChange = () => {
       panel.repos = apps.repos;
-      batches.splice(
-        0,
-        batches.length,
-        ...apps.native.filter(
-          (r) =>
-            Object.hasOwn(builtins, r) || (preparedRepos.has(r) && routinesReady(r, process.env)),
-        ),
+      const granted = requested.filter(
+        (repo) => apps.writable(repo) && !apps.projects.get(repo)?.workflow_sha,
       );
+      const prepared = granted.filter(
+        (repo) => projectProfile(repo).preparation === "verified" || preparedRepos.has(repo),
+      );
+      writers.splice(0, writers.length, ...prepared);
       additions.splice(
         0,
         additions.length,
-        ...apps.native.filter((r) => !Object.hasOwn(builtins, r)),
+        ...granted.filter((r) => projectProfile(r).preparation === "verify"),
       );
       releaseRepos.splice(
         0,
@@ -126,12 +128,10 @@ if (cmd === "refresh-release") {
       );
     };
 
-    await apps.migrate(requested);
+    await apps.migrate();
     console.log(
       "Planner imports",
-      JSON.stringify(
-        registrations(worker.q.db)?.map(({ repo, status, mode }) => ({ repo, status, mode })),
-      ),
+      JSON.stringify(registrations(worker.q.db)?.map(({ repo, status }) => ({ repo, status }))),
     );
     const loops = new Loops(
       worker.q.db,
@@ -145,7 +145,7 @@ if (cmd === "refresh-release") {
         repos: apps.repos,
         cycle: {
           google: apps.api,
-          batches: apps.native,
+          writer: (repo) => writers.includes(repo),
           batchSize: () => worker.controls.read().batchSize,
           env: process.env,
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
@@ -171,16 +171,15 @@ if (cmd === "refresh-release") {
     });
     loops.activity = worker.activity;
     loops.afterProject = async (repo) => {
-      if (integration(worker.q.db, repo) === "protected" && apps.writable(repo))
-        await panel.advanceLoopPRs();
+      if (repo === ownRepo && apps.writable(repo)) await panel.advanceLoopPRs();
     };
     const selection = () =>
       JSON.stringify(
-        registrations(worker.q.db)?.map(({ repo, workspace, status, mode }) => [
+        registrations(worker.q.db)?.map(({ repo, workspace, status, workflow_sha }) => [
           repo,
           workspace,
           status,
-          mode,
+          workflow_sha,
         ]),
       );
     const discovery = lifecycle.schedule({
@@ -188,7 +187,7 @@ if (cmd === "refresh-release") {
       intervalMs: 120000,
       run: async () => {
         const before = selection();
-        await apps.migrate([]);
+        await apps.migrate();
         if (before !== selection()) {
           loops.syncProjects(true);
           panel.wake();
@@ -206,7 +205,13 @@ if (cmd === "refresh-release") {
       refreshGitHub: false,
     });
   }
-  const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
+  const dependencies = new Dependencies(
+    worker.q.db,
+    panel.repos,
+    undefined,
+    undefined,
+    process.env,
+  );
   coordinateWork(worker, releases, dependencies, panel.loops, () => panel.reviewOwner());
   if (panel.loopApps?.unified)
     worker.turns.planner = {
@@ -267,7 +272,12 @@ if (cmd === "refresh-release") {
               console.log("Onboarded", r, moved);
             }
             const ready = routinesReady(r, process.env);
-            if (ready && additions.includes(r) && !batches.includes(r)) batches.push(r);
+            if (
+              (panel.loopApps?.writable(r) || ready) &&
+              additions.includes(r) &&
+              !writers.includes(r)
+            )
+              writers.push(r);
             if (writeStopped(r)) continue;
             const ws = resolvedWorkspace(r);
             const delivery = await notifyPolicy(
@@ -303,7 +313,7 @@ if (cmd === "refresh-release") {
     run: () =>
       worker.activity.run("Revisar destinos de PRs e integraciones anteriores", async () => {
         await mapWithConcurrency(
-          [...batches],
+          [...writers],
           3,
           async (r) => {
             if (lifecycle.isStopping) return;
@@ -392,7 +402,7 @@ if (cmd === "refresh-release") {
   });
   console.log(
     "Batches",
-    batches.join(","),
+    panel.participants.join(","),
     "Nightly 23:00 America/Argentina/Buenos_Aires",
     releaseRepos.join(","),
   );
@@ -420,9 +430,11 @@ if (cmd === "refresh-release") {
               releaseRepos.includes(x.repo) &&
               !stopped(x.repo),
           );
-          await worker.activity.run("Procesar lotes de integración", () => worker.tick(batches));
+          await worker.activity.run("Procesar lotes de integración", () =>
+            worker.tick(writers, panel.participants),
+          );
           if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
-          const budget = worker.budget(batches);
+          const budget = worker.budget(panel.participants);
           let usedTurns = budget.activeRepos.length;
           if (panel.loopApps) {
             const usage = projectUsage(worker.q.db);
@@ -430,7 +442,7 @@ if (cmd === "refresh-release") {
             budget.activeRepos = usage.active.map((p) => p.repo);
             console.log("Planner projects", JSON.stringify(usage));
           }
-          delay = worker.delayMs(batches, releasePending, budget);
+          delay = worker.delayMs(panel.participants, releasePending, budget);
           worker.activity.record(
             "Ciclo terminado · " +
               usedTurns +

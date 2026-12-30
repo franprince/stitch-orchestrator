@@ -1,5 +1,5 @@
 import type { Repo } from "./queue";
-import type { ReviewRequest } from "./review-requests";
+import type { ReviewRequest } from "./review/review-requests";
 
 export interface PlanNote {
   status: "blocked" | "eligible";

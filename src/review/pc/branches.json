@@ -1,0 +1,5 @@
+{
+  "integration": "claude/stitch-",
+  "setup": "codex/managed-dependency-ci",
+  "native": "codex/custom-pc-ci"
+}
