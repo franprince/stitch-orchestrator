@@ -820,72 +820,38 @@ test("a split timeout exposes only the source still waiting for repair, without 
   expect(panel.snapshot(csrf).batchProgress).toBeUndefined();
 });
 
-test("live views separate all running work from waits, project capacity and the event log", () => {
+test("one live row per project retains concurrent work, scoped waits and events across a disconnect", async () => {
   const script = uiText("activity.js");
-  const nodes = new Map<string, { textContent?: string | number; children: unknown[] }>();
-  function get(id: string) {
-    if (!nodes.has(id)) {
-      const node = {
-        hidden: id !== "live-jobs",
-        firstElementChild: {},
-        setAttribute() {},
-        replaceChildren(...children: unknown[]) {
-          this.children = children;
-        },
-        children: [] as unknown[],
-      };
-      nodes.set(id, node);
-    }
-    return nodes.get(id)!;
-  }
-  const textNode = (_class: string, ...children: unknown[]) => children.flat().join(" ");
-  const render = new Function(
-    "$",
-    "document",
-    "data",
-    "el",
-    "div",
-    "span",
-    "stages",
-    script.slice(0, script.indexOf("async function pollActivity")) + "\nreturn renderActivity; }",
-  )(
-    get,
-    { querySelectorAll: () => [] },
-    {
-      prRepos: ["one", "two", "bookmark-save", "stitch-orchestrator", "new-import", "paused"],
-      stopped: ["paused"],
-      processingCounts: {
-        "bookmark-save": { eligible: 2, active: 2 },
-        "stitch-orchestrator": { eligible: 0, manual: 1 },
-        "new-import": { eligible: 1 },
-      },
-      loopIntegrations: [
-        {
-          repo: "bookmark-save",
-          prs: [136, 147],
-          pr: 178,
-          pc: true,
-          detail: "Verificando CI combinado",
-        },
-      ],
-      turns: [{ repo: "one", eligible: 7, status: "waiting" }],
-      batchProgress: [
-        {
-          repo: "one",
-          eligible: 7,
-          waitingForLoop: 3,
-          reason: "Revisión pendiente",
-          blockerPR: 12,
-        },
-      ],
+  const inventory = {
+    prRepos: ["one", "two", "bookmark-save", "stitch-orchestrator", "new-import", "paused"],
+    stopped: ["paused"],
+    processingCounts: {
+      "bookmark-save": { eligible: 2, active: 2 },
+      "stitch-orchestrator": { eligible: 0, manual: 1 },
+      "new-import": { eligible: 1 },
     },
-    (_tag: string, c: string, ...children: unknown[]) => textNode(c, ...children),
-    textNode,
-    textNode,
-    {},
-  );
+    loopIntegrations: [
+      {
+        repo: "bookmark-save",
+        prs: [136, 147],
+        pr: 178,
+        pc: true,
+        detail: "Verificando CI combinado",
+      },
+    ],
+    turns: [{ repo: "one", eligible: 7, status: "waiting" }],
+    batchProgress: [
+      {
+        repo: "one",
+        eligible: 7,
+        waitingForLoop: 3,
+        reason: "Revisión pendiente",
+        blockerPR: 12,
+      },
+    ],
+  };
   const now = Date.now();
-  render({
+  const snapshot = {
     now,
     worker: { state: "active", updated: new Date(now).toISOString() },
     limit: 4,
@@ -908,25 +874,126 @@ test("live views separate all running work from waits, project capacity and the 
     reservations: [{ repo: "one", prs: [12], state: "recovering" }],
     held: [{ repo: "two", pr: 33, reason: "Falta un cambio" }],
     events: [{ at: now, description: "Fin · Actualizar PRs" }],
-  });
-  expect(get("live-slots").textContent).toBe("0/4 turnos");
-  expect(get("live-count").textContent).toBe(7);
-  expect(get("live-jobs").children.join(" ")).toContain("task 5");
-  expect(get("live-jobs").children.join(" ")).toContain("Worker stitch-orchestrator Sincronizar");
-  expect(get("live-jobs").children.join(" ")).not.toContain("paused");
-  expect(get("live-wait-count").textContent).toBe(5);
-  expect(get("live-waits").children.join(" ")).toContain("#33 · Falta un cambio");
-  const projects = get("live-projects").children;
-  expect(projects).toHaveLength(7);
-  expect(projects[0]).toContain("#12 · Revisión pendiente");
-  expect(projects[1]).toContain("two");
-  expect(projects[2]).toContain(
-    "CI en PC bookmark-save #136, #147 → #178 · Verificando CI combinado 2 elegibles",
+  };
+
+  function element(...content: unknown[]) {
+    return {
+      children: content,
+      dataset: { stamp: "" },
+      textContent: "",
+      open: false,
+      isConnected: true,
+      closest: () => ({ scrollTop: 0 }),
+      setAttribute() {},
+      replaceChildren(...children: unknown[]) {
+        this.children = children;
+      },
+      toString(): string {
+        return this.children.join(" ");
+      },
+    };
+  }
+  const nodes = new Map<string, ReturnType<typeof element>>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id)!;
+  };
+  const rows = new Map(
+    inventory.prRepos.map((repo) => [repo, { primary: element(), more: element() }]),
   );
-  expect(projects[3]).toContain("Manual stitch-orchestrator");
-  expect(projects[4]).toContain("En cola new-import");
-  expect(projects[4]).toContain("1 elegible");
-  expect(projects[5]).toContain("En pausa paused");
-  expect(projects[6]).toContain("6 proyectos");
-  expect(get("live-log").children.join(" ")).toContain("Actualizar PRs");
+  const board = { rows };
+  let response = Response.json(snapshot);
+  let capacity = {};
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { querySelectorAll: () => [] },
+    inventory,
+    board,
+    element,
+    element,
+    element,
+    String,
+    {},
+    () => true,
+    (value: object) => {
+      capacity = value;
+    },
+    async () => response,
+    () => "Sonnet",
+  );
+  get("detail").open = true;
+  await poll();
+  expect(capacity).toEqual({ used: 0, limit: 4, reserved: 0 });
+  expect(get("live-brief").textContent).toContain("7 operaciones en curso");
+  const row = (name: string) =>
+    String(rows.get(name)?.primary) + " " + String(rows.get(name)?.more);
+  expect(row("one")).toContain("#12 · Revisión pendiente");
+  expect(row("one")).toContain("Espera a Codex");
+  expect(row("one")).toContain("En pausa");
+  expect(row("two")).toContain("task 5");
+  expect(row("two")).toContain("Espera del PR #33");
+  expect(row("two")).toContain("Falta un cambio");
+  expect(row("two")).toContain("Sin reservar proyecto");
+  expect(row("bookmark-save")).toContain("#136, #147 → #178");
+  expect(row("bookmark-save")).toContain("Verificando CI combinado");
+  expect(row("stitch-orchestrator")).toContain("Sincronizar tareas");
+  expect(row("new-import")).toContain("1 PR elegible");
+  expect(row("paused")).toContain("En pausa");
+  expect(String(get("live-log"))).toContain("Actualizar PRs");
+  const before = row("two");
+  response = new Response("", { status: 503 });
+  await poll();
+  expect(get("live-status").textContent).toContain("Sin conexión · Última lectura");
+  expect(row("two")).toBe(before);
+  response = Response.json({
+    ...snapshot,
+    usage: { active: [{ repo: "two", stage: "Revisión de Codex", pr: 42 }], reserved: ["one"] },
+    batches: [{ repo: "one", prs: [123], state: "awaiting", started: now }],
+    running: [],
+    held: [],
+    reservations: [],
+    loops: [],
+    events: [],
+  });
+  await poll();
+  expect(capacity).toEqual({ used: 1, limit: 4, reserved: 1 });
+  expect(row("one")).toContain("Falta confirmar la ejecución");
+  expect(row("one")).not.toContain("En revisión");
+  expect(row("two")).toContain("Revisión de Codex");
+  expect(row("two")).toContain("PR #42");
+  expect(row("two")).not.toContain("task 5");
+  expect(row("bookmark-save")).not.toContain("#178");
+  expect(get("live-status").textContent).not.toContain("Sin conexión");
+  response = Response.json({
+    ...snapshot,
+    usage: {
+      active: [{ repo: "two", stage: "Tarea de Stitch", tasks: 1, reviewPR: 88 }],
+      reserved: [],
+    },
+    loops: [snapshot.loops[0]],
+    running: [],
+    reservations: [],
+    held: [],
+  });
+  await poll();
+  expect(capacity).toEqual({ used: 2, limit: 4, reserved: 0 });
+  expect(row("two")).toContain("task 0");
+  expect(row("two")).toContain("Revisión de Codex");
+  expect(row("two")).toContain("PR #88");
+  expect(get("live-brief").textContent).toContain("2 operaciones en curso");
 });

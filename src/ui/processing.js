@@ -199,17 +199,7 @@ function renderTurns() {
 
 function processingOptions(source, groups, visible) {
   const options = $("processing-options");
-  const { activeRepos = [], parallelBatches = 0 } = data.quota ?? {};
-  $("processing-title").textContent = loose ? "PRs sin lote" : "PRs sin integrar";
-  $("processing-capacity").hidden = !data.quota || (groups && !!data.turns?.length);
-  const pc = data.turns?.filter((turn) => turn.status === "pc").length;
-  $("processing-capacity").textContent =
-    "Global · " +
-    (data.quota?.usedTurns ?? activeRepos.length) +
-    "/" +
-    parallelBatches +
-    " turnos en uso · 1 integración por proyecto" +
-    (pc ? " · " + pc + " en CI de respaldo" : "");
+  $("processing-title").textContent = processingStates[processingFilter]?.[1] ?? "Procesamiento";
   const counts = new Map();
   let total = 0;
   if (Array.isArray(source)) {
@@ -229,7 +219,11 @@ function processingOptions(source, groups, visible) {
       const [, label, color] = processingStates[status] || ["", "Todos", "all"];
       const option = el("button", color, ...(status ? [span("dot")] : []), label, el("strong"));
       option.dataset.status = status;
-      option.onclick = () => setProcessing(status);
+      option.onclick = () => {
+        $("processing").open = false;
+        $("processing-trigger").focus();
+        setProcessing(status);
+      };
       options.append(option);
     }
   }

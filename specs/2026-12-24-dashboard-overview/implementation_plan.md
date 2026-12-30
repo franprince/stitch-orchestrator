@@ -71,3 +71,9 @@ For 27, remove project queue rows and queued reservations from the current map. 
 ## Shared project turns
 
 Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.
+
+## One live project overview
+
+For 30–31, group the existing live snapshot in src/ui/activity.js, project it into expandable rows in panel.js and put scoped PR counts, global limits and release timing alongside the board. Replace the sticky tabs in page.ts and the associated styles in panel.css and processing.css. Keep the map and metrics as secondary controls and route direct searches into the correct view.
+
+For 32, exercise the activity projection and navigation in the Bun dashboard harness and check actual polling, disconnected readings, resizing, disclosure and focus in the local Chromium preview. Update help, README and the index, then run the repository gates.
