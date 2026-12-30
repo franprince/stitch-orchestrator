@@ -291,7 +291,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad por proyecto y panel</h4>
-            <p>En <strong>Resumen</strong>, abrí una tarjeta para consultar la actividad del proyecto y sus accesos. Los contadores abren las colas de Stitch. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
+            <p>En <strong>Resumen</strong>, elegí una tarjeta para ver la actividad del proyecto y sus accesos debajo de todas las tarjetas. Elegí otra para cambiar el detalle o volvé a pulsar la misma para cerrarlo. Los contadores abren las colas de Stitch. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>

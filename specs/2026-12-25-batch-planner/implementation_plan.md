@@ -51,3 +51,7 @@ Use the batch store and normal worker recovery pass to reconcile previously unpu
 ## Automatic progress after review
 
 Use the existing recovery pass and transaction guards for old holds. Filter project ownership consistently in the worker, Loop and dashboard. Check failed originals against live GitHub before returning to selection. Match the workflow matrix as data without evaluating expressions. Exercise the planner with SQLite and mocked GitHub, then verify production independently with worker receipts and GitHub jobs.
+
+## PR capacity
+
+Separate project ownership from PR capacity in project-planner.ts. Keep task-only claims local, retain PR leases and recheck both kinds of work at PC pickup. Test full capacity, pause and resume, pending sends and an independent review beside a task with the limit set to one.

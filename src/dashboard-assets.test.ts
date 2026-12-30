@@ -990,6 +990,33 @@ test("one live row per project retains concurrent work, scoped waits and events 
   expect(row("two")).not.toContain("task 5");
   expect(row("bookmark-save")).not.toContain("#178");
   expect(get("live-status").textContent).not.toContain("Sin conexión");
+  const tasks = [
+    { repo: "two", stage: "2 tareas de Stitch", tasks: 2, pr: 42 },
+    { repo: "new-import", stage: "Tarea de Stitch", tasks: 1 },
+  ];
+  const loops = [
+    snapshot.loops[0],
+    snapshot.loops[1],
+    { ...snapshot.loops[2], repo: "new-import" },
+  ];
+  for (const usage of [
+    { active: [], background: tasks, reserved: [] },
+    { active: tasks, reserved: [] },
+  ]) {
+    response = Response.json({ ...snapshot, usage, loops });
+    await poll();
+    expect(capacity).toEqual({ used: 0, limit: 4, reserved: 0 });
+    expect(row("two")).toContain("task 1");
+    expect(row("new-import")).toContain("task 2");
+  }
+  response = Response.json({
+    ...snapshot,
+    usage: { active: [{ repo: "one", stage: "CI", pr: 463 }], background: tasks, reserved: [] },
+    loops,
+  });
+  await poll();
+  expect(capacity).toEqual({ used: 1, limit: 4, reserved: 0 });
+  expect(row("one")).toContain("PR #463");
   response = Response.json({
     ...snapshot,
     usage: {
@@ -1002,7 +1029,7 @@ test("one live row per project retains concurrent work, scoped waits and events 
     held: [],
   });
   await poll();
-  expect(capacity).toEqual({ used: 2, limit: 4, reserved: 0 });
+  expect(capacity).toEqual({ used: 1, limit: 4, reserved: 0 });
   expect(row("two")).toContain("task 0");
   expect(row("two")).toContain("Revisión de Codex");
   expect(row("two")).toContain("PR #88");
