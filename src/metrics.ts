@@ -29,8 +29,11 @@ const prFields = (
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
-const openConflictsQuery = `query OpenPRConflicts($repo:String!,$first:Int!,$after:String){
+const openConflictsQuery = (
+  includeDevelop: boolean,
+) => `query OpenPRConflicts($repo:String!,$first:Int!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
+ ${includeDevelop ? developRef : ""}
  pullRequests(first:$first,after:$after,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{number state updatedAt headRefName headRefOid baseRefName baseRefOid isCrossRepository mergeable}
@@ -61,7 +64,25 @@ function mergeMetadata(p: MergedPull): MergedPull {
 }
 
 const rollup = "nodes{commit{oid statusCheckRollup{state}}}";
-class RollupDenied extends Error {}
+const developRef = 'develop:ref(qualifiedName:"refs/heads/develop"){target{oid}}';
+class HintDenied extends Error {
+  constructor(
+    readonly rollup: boolean,
+    readonly develop: boolean,
+  ) {
+    super("Optional scheduling hint unavailable");
+  }
+}
+function developDenied(error: { type?: string; path?: unknown[] }) {
+  const path = error?.path;
+  return (
+    error?.type === "FORBIDDEN" &&
+    Array.isArray(path) &&
+    path.length >= 2 &&
+    path.length <= 4 &&
+    path.every((part, i) => part === ["repository", "develop", "target", "oid"][i])
+  );
+}
 function rollupDenied(error: { type?: string; path?: unknown[] }) {
   const path = error?.path;
   if (error?.type !== "FORBIDDEN" || !Array.isArray(path)) return false;
@@ -85,8 +106,10 @@ function rollupDenied(error: { type?: string; path?: unknown[] }) {
 const query = (
   openOnly: boolean,
   includeRollup: boolean,
+  includeDevelop: boolean,
 ) => `query PRs($repo:String!,$first:Int!,$after:String){
  repository(owner:"${GITHUB_OWNER}",name:$repo){
+ ${includeDevelop ? developRef : ""}
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{${prFields(includeRollup)}}
@@ -101,6 +124,8 @@ export type Row = {
   createdAt?: string;
   // A scheduling hint only. The writer still verifies the required jobs.
   ciHead?: string;
+  // The PR snapshot may point at an older base. Never authorize a write with this hint.
+  developOid?: string;
   updated: string;
   state: string;
   draft: boolean;
@@ -443,6 +468,7 @@ const loopPRChunkSize = 500;
 
 export class Metrics {
   private rollupRetry = new Map<Repo, number>();
+  private developRetry = new Map<Repo, number>();
   activity?: import("./activity").Activity;
   readonly merges: MergeHistory;
   constructor(public db: Database) {
@@ -713,13 +739,18 @@ export class Metrics {
       )
     )
       throw Error("GitHub repository not found");
-    if (
-      document.includes(rollup) &&
-      Array.isArray(json.errors) &&
-      json.errors.length &&
-      json.errors.every(rollupDenied)
-    )
-      throw new RollupDenied();
+    if (Array.isArray(json.errors) && json.errors.length) {
+      const errors: { type?: string; path?: unknown[] }[] = json.errors;
+      if (
+        errors.every(
+          (e) =>
+            (document.includes(rollup) && rollupDenied(e)) ||
+            (document.includes(developRef) && developDenied(e)),
+        )
+      ) {
+        throw new HintDenied(errors.some(rollupDenied), errors.some(developDenied));
+      }
+    }
     if (json.errors?.length || !json.data?.repository) throw Error("GraphQL metrics unavailable");
     return json.data.repository;
   }
@@ -749,6 +780,8 @@ export class Metrics {
     const graphql = (document: string, variables: object) =>
       this.graphql(repo, request, document, variables);
     let includeRollup = (this.rollupRetry.get(repo) ?? 0) <= Date.now();
+    let includeDevelop = (this.developRetry.get(repo) ?? 0) <= Date.now();
+    let developOid: string | undefined;
     const withRollupFallback = async <T>(run: (withRollup: boolean) => Promise<T>): Promise<T> => {
       const triedRollup = includeRollup;
       try {
@@ -756,16 +789,38 @@ export class Metrics {
       } catch (error) {
         // The rollup is only a scheduling hint. Discard the entire partial
         // page. Keep required CI verification independent of this token.
-        if (!(error instanceof RollupDenied) || !triedRollup || stopped(repo)) throw error;
+        if (!(error instanceof HintDenied) || !error.rollup || !triedRollup || stopped(repo))
+          throw error;
         includeRollup = false;
         this.rollupRetry.set(repo, Date.now() + 15 * 60_000);
         return run(false);
       }
     };
-    const pullPage = (openOnly: boolean, pageSize: number, cursor: string | null) =>
-      withRollupFallback((withRollup) =>
-        graphql(query(openOnly, withRollup), { first: pageSize, after: cursor }),
-      );
+    const pullPage = async (openOnly: boolean, pageSize: number, cursor: string | null) => {
+      const variables = { first: pageSize, after: cursor };
+      // Each retry removes a denied field. Never use a partial response.
+      for (;;) {
+        try {
+          const page = await graphql(query(openOnly, includeRollup, includeDevelop), variables);
+          const tip = page.develop?.target?.oid;
+          developOid =
+            includeDevelop && typeof tip === "string" && /^[a-f0-9]{40}$/.test(tip)
+              ? tip
+              : undefined;
+          return page.pullRequests;
+        } catch (error) {
+          if (!(error instanceof HintDenied) || stopped(repo)) throw error;
+          if (error.rollup) {
+            includeRollup = false;
+            this.rollupRetry.set(repo, Date.now() + 15 * 60_000);
+          }
+          if (error.develop) {
+            includeDevelop = false;
+            this.developRetry.set(repo, Date.now() + 15 * 60_000);
+          }
+        }
+      }
+    };
     try {
       let checkOpenConflicts = false;
       for (;;) {
@@ -776,7 +831,7 @@ export class Metrics {
         }: {
           nodes: any[];
           pageInfo: { hasNextPage: boolean; endCursor: string | null };
-        } = (await pullPage(false, first, after)).pullRequests;
+        } = await pullPage(false, first, after);
         let stale = false;
         for (const p of nodes) {
           if (cutoff !== null) {
@@ -810,6 +865,24 @@ export class Metrics {
         }
         if (!after) break;
       }
+      const pullOpenConflicts = async (cursor: string | null) => {
+        const variables = { first: openConflictsPageSize, after: cursor };
+        for (;;) {
+          try {
+            const page = await graphql(openConflictsQuery(includeDevelop), variables);
+            const tip = page.develop?.target?.oid;
+            developOid =
+              includeDevelop && typeof tip === "string" && /^[a-f0-9]{40}$/.test(tip)
+                ? tip
+                : undefined;
+            return page.pullRequests;
+          } catch (error) {
+            if (!(error instanceof HintDenied) || !error.develop || stopped(repo)) throw error;
+            includeDevelop = false;
+            this.developRetry.set(repo, Date.now() + 15 * 60_000);
+          }
+        }
+      };
       if (checkOpenConflicts) {
         const driftedNums = new Set<number>();
         let openAfter: string | null = null;
@@ -823,12 +896,7 @@ export class Metrics {
           }: {
             nodes: any[];
             pageInfo: { hasNextPage: boolean; endCursor: string | null };
-          } = (
-            await graphql(openConflictsQuery, {
-              first: openConflictsPageSize,
-              after: openAfter,
-            })
-          ).pullRequests;
+          } = await pullOpenConflicts(openAfter);
           for (const p of nodes) {
             if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) {
               if (p.state === "OPEN" && p.baseRefName === "develop") other.add(p.number);
@@ -929,7 +997,7 @@ export class Metrics {
             }: {
               nodes: any[];
               pageInfo: { hasNextPage: boolean; endCursor: string | null };
-            } = (await pullPage(true, 50, bulkAfter)).pullRequests;
+            } = await pullPage(true, 50, bulkAfter);
             for (const p of nodes) {
               if (p.isCrossRepository || !p.headRefName.startsWith("stitch/")) {
                 if (p.state === "OPEN" && p.baseRefName === "develop") other.add(p.number);
@@ -1081,6 +1149,7 @@ export class Metrics {
                   eligibility: previous.eligibility,
                 }
               : baseRow;
+          if (row.state === "OPEN" && row.base === "develop") row.developOid = developOid;
           const next = JSON.stringify(row);
           if (existing?.data === next) continue;
           this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [repo, p.number, next]);
@@ -1102,6 +1171,7 @@ export class Metrics {
             conflict: patch.conflict,
             preliminary: reconcilePreliminaryConflict(previous.preliminary, patch.conflict),
           };
+          if (row.base === "develop") row.developOid = developOid;
           const next = JSON.stringify(row);
           if (existing.data === next) continue;
           this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [repo, num, next]);

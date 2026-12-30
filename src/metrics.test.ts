@@ -2389,3 +2389,43 @@ test("a denied optional CI rollup retries the same page without partial data, on
     expect(other.rows()).toEqual([]);
   }
 });
+
+test("inventory notices a new develop tip even when an open PR and its recorded base are unchanged", async () => {
+  const metrics = new Metrics(new Database(":memory:"));
+  const pull = makePR(8, { baseRefOid: "a".repeat(40) });
+  for (const tip of ["b".repeat(40), "c".repeat(40), "invalid", null]) {
+    await metrics.sync(repo, (async (_url: unknown, init: RequestInit) => {
+      const { query } = JSON.parse(String(init.body));
+      expect(query).toContain('develop:ref(qualifiedName:"refs/heads/develop")');
+      return Response.json({
+        data: {
+          repository: {
+            develop: { target: { oid: tip } },
+            pullRequests: { nodes: [pull], pageInfo: { hasNextPage: false } },
+          },
+        },
+      });
+    }) as typeof fetch);
+    expect(metrics.rows()[0].developOid).toBe(tip?.length === 40 ? tip : undefined);
+  }
+});
+
+test("denied develop metadata is optional and never supplies partial PR data", async () => {
+  const metrics = new Metrics(new Database(":memory:"));
+  const calls: boolean[] = [];
+  await metrics.sync(repo, (async (_url: unknown, init: RequestInit) => {
+    const { query } = JSON.parse(String(init.body));
+    const hint = query.includes("develop:ref");
+    calls.push(hint);
+    expect(query).toContain("statusCheckRollup");
+    if (!hint) return pageResponse([makePR(8)]);
+    return Response.json({
+      errors: [{ type: "FORBIDDEN", path: ["repository", "develop"] }],
+      data: {
+        repository: { pullRequests: { nodes: [makePR(77)], pageInfo: { hasNextPage: false } } },
+      },
+    });
+  }) as typeof fetch);
+  expect(calls).toEqual([true, false]);
+  expect(metrics.rows().map((r) => [r.num, r.developOid])).toEqual([[8, undefined]]);
+});
