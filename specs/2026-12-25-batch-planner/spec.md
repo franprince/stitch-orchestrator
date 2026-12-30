@@ -134,3 +134,8 @@ With a batch size of four and the default threshold, nine open sources allow an 
 
 27. Keep hard exclusions for invalid paths, renames, environment files, key material, credentials, CI, deployment, infrastructure and execution controls. Preserve the redacted numeric template exception and the orchestrator's browser globals check. Names alone must not exclude ordinary documentation, tests about secrets, scripts or descriptive package and manifest edits.
 28. Separate preliminary inventory from inspection. Require complete, credential-screened evidence before reviewing a conditional path. Check both sides of the change, distinguish metadata from execution or permissions and withhold uncertain changes. Keep the reviewed blob pinned through individual and grouped integration. Never store file names or patch text in dashboard metrics.
+
+## Finishing after develop advances
+
+29. In every verified project, a new develop tip gives an approved open head one more inspection in creation order. A PC offer for a superseded base must also be reconsidered without waiting for its lease to expire. Preserve live ownership, explicit requests, manual holds and fair rotation. A branch name, the base recorded on a PR and an old vote cannot establish the current tip or authorize integration.
+30. When revalidating an approval or a selected PR after synchronization, let a newly queued PC review reach the reviewer before starting unrelated repairs in that pass. Continue checking independent PRs. A passive wait, an existing unclaimed offer or a failed request cannot reserve the project. Finish a verified handoff before unrelated work. Retain exact head, base, task, review, scope and CI checks.
