@@ -427,16 +427,21 @@ export class Worker {
     return { ...budget, activeRepos };
   }
 
-  private deferredRetryAt(b: Batch, now: number): number | undefined {
-    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+  private deferredDispatch(b: Batch, now?: number) {
     const dispatchUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
     if (
-      dispatchUntil > now &&
+      dispatchUntil > (now ?? Date.now()) &&
       (b.dispatchRejected ||
         b.dispatchRetryAt !== undefined ||
         (!b.session && b.primaryReviews?.length === b.items.length))
     )
       return dispatchUntil;
+  }
+
+  private deferredRetryAt(b: Batch, now: number): number | undefined {
+    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+    const dispatchUntil = this.deferredDispatch(b, now);
+    if (dispatchUntil !== undefined) return dispatchUntil;
     if (b.cloud && b.cloud.phase === "review" && !b.reviewFix && b.cloud.jobs.length) {
       const reviewed = b.primaryReviews ?? [];
       const unfinished = b.cloud.jobs.filter(
@@ -3338,14 +3343,7 @@ export class Worker {
           "hold",
           "Publicación interrumpida. Verificá el lote antes de reintentar.",
         );
-      const deferredUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
-      if (
-        deferredUntil > Date.now() &&
-        (b.dispatchRejected ||
-          b.dispatchRetryAt !== undefined ||
-          (!b.session && b.primaryReviews?.length === b.items.length))
-      )
-        return;
+      if (this.deferredDispatch(b) !== undefined) return;
       if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b[assessmentField] && !b[assessmentField].proposal)
         return this.pauseResolution(b, reviewMessages.unconfirmedAssessment);
