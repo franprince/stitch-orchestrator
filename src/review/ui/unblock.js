@@ -866,10 +866,11 @@ function unblockDialog(rows) {
             const isQueuedStopped = state.result === "stopped" && !state.error;
             const isQueuedAborted = state.result === "error" && state.aborted && state.unsent;
             const isRetryableOutcome =
-              isQueuedStopped ||
-              isQueuedAborted ||
-              state.result === "rate_limited" ||
-              (state.result === "error" && !state.aborted);
+              task.action !== "apply" &&
+              (isQueuedStopped ||
+                isQueuedAborted ||
+                state.result === "rate_limited" ||
+                (state.result === "error" && !state.aborted));
             const isUnconfirmedOutcome =
               (state.result === "error" && state.aborted && !state.unsent) ||
               (state.result === "stopped" && Boolean(state.error)) ||

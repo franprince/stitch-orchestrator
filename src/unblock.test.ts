@@ -2973,3 +2973,247 @@ test("clicking retry after GitHub quota expires but before visual refresh submit
     "Cerrar",
   ]);
 });
+
+test("interrupted proposal apply batch excludes unsent proposals from general retry and applies only explicitly checked proposals", async () => {
+  // Case 1: Manual stop during secondPass with a prior failed non-proposal PR in retryable
+  {
+    const { panel } = fixture();
+    const sid = [...panel.sessions.keys()][0]!;
+    const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+    const apply11Ready = Promise.withResolvers<void>();
+    const apply11Release = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    let fail14 = true;
+
+    const send = async (path: string, { body }: { body: URLSearchParams }) => {
+      const key = body.get("action") + "/" + body.get("pr");
+      calls.push(key);
+      if (key === "status/11" || key === "status/15" || key === "status/16") {
+        return Response.json({
+          csrf: data.csrf,
+          result: "proposed",
+          id: "prop-" + body.get("pr"),
+          changes: [],
+          blocks: [],
+        });
+      }
+      if (key === "astra/14" && fail14) {
+        fail14 = false;
+        return new Response("stale", { status: 409 });
+      }
+      if (key === "apply/11") {
+        apply11Ready.resolve();
+        await apply11Release.promise;
+        return Response.json({ csrf: data.csrf, result: "applied" });
+      }
+      if (key === "apply/15" || key === "apply/16") {
+        return Response.json({ csrf: data.csrf, result: "applied" });
+      }
+      return panel.handle(
+        new Request(origin + path, {
+          method: "POST",
+          body,
+          headers: { cookie: "__Host-stitch=" + sid, origin },
+        }),
+      );
+    };
+
+    const h = dialogHarness(send, data);
+    const pr11 = {
+      ...data.rows.find((r) => r.num === 11)!,
+      num: 11,
+      conflictFix: { ...data.rows.find((r) => r.num === 11)!.conflictFix!, result: "proposed" },
+    };
+    const pr15 = { ...pr11, num: 15, sha: sha(15), title: "PR 15" };
+    const pr16 = { ...pr11, num: 16, sha: sha(16), title: "PR 16" };
+    const pr14 = data.rows.find((r) => r.num === 14)!;
+
+    h.client.unblockDialog([pr11, pr15, pr16, pr14]);
+    const root = h.getPanel();
+
+    for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+      const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+      for (const input of rowInputs) {
+        input.checked = true;
+        input.onchange?.();
+      }
+    }
+    h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+    for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+      consent.checked = true;
+      consent.onchange?.();
+    }
+    await (h
+      .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+    // Select all 3 proposals and start applying
+    const selectAllProposals = h.findAll(
+      h.findAll(root, (n) => n.className === "unblock-proposals")[0]!,
+      (n) => n.tag === "input",
+    )[0]!;
+    selectAllProposals.checked = true;
+    selectAllProposals.onchange?.();
+
+    const applyAllBtn = h.findAll(
+      footer,
+      (n) => n.tag === "button" && n.className.includes("primary"),
+    )[0]!;
+    expect(applyAllBtn.textContent).toBe("Aplicar a 3 PRs");
+
+    const pass2Promise = applyAllBtn.onclick?.() as unknown as Promise<void>;
+    await apply11Ready.promise;
+
+    // Interrupt while apply/11 is in flight so apply/15 and apply/16 stay unsent
+    const stopBtn = h.findAll(footer, (n) => n.tag === "button")[0]!;
+    stopBtn.onclick?.();
+    apply11Release.resolve();
+    await pass2Promise;
+
+    // Unsent proposals #15 and #16 stay available for explicit selection and are NOT added to general retry
+    const remaining = h.findAll(root, (n) => n.className === "unblock-proposal");
+    expect(remaining).toHaveLength(2);
+    expect(remaining.map((n) => n.textContent)).toEqual([
+      expect.stringContaining("spoty-stats #15"),
+      expect.stringContaining("spoty-stats #16"),
+    ]);
+    for (const box of remaining) {
+      expect(h.findAll(box, (n) => n.tag === "input")[0]!.checked).toBeFalse();
+    }
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+      "Reintentar pendientes (1)",
+      "Aplicar propuestas",
+    ]);
+
+    // Clicking general retry must only retry astra/14, never applying unchecked #15 or #16
+    const [, retryBtn] = h.findAll(footer, (n) => n.tag === "button");
+    await (retryBtn.onclick?.() as unknown as Promise<void>);
+    expect(calls).toEqual([
+      "status/11",
+      "status/15",
+      "status/16",
+      "astra/14",
+      "apply/11",
+      "astra/14",
+    ]);
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+      "Aplicar propuestas",
+    ]);
+
+    // Explicitly check ONLY #15 (leaving #16 unchecked) and apply
+    const remainingAfterRetry = h.findAll(root, (n) => n.className === "unblock-proposal");
+    expect(remainingAfterRetry).toHaveLength(2);
+    const pr15Checkbox = h.findAll(remainingAfterRetry[0]!, (n) => n.tag === "input")[0]!;
+    pr15Checkbox.checked = true;
+    pr15Checkbox.onchange?.();
+    const applyOneBtn = h.findAll(
+      footer,
+      (n) => n.tag === "button" && n.className.includes("primary"),
+    )[0]!;
+    expect(applyOneBtn.textContent).toBe("Aplicar a 1 PR");
+    await (applyOneBtn.onclick?.() as unknown as Promise<void>);
+
+    expect(calls).toEqual([
+      "status/11",
+      "status/15",
+      "status/16",
+      "astra/14",
+      "apply/11",
+      "astra/14",
+      "apply/15",
+    ]);
+    const stillUnchecked = h.findAll(root, (n) => n.className === "unblock-proposal");
+    expect(stillUnchecked).toHaveLength(1);
+    expect(stillUnchecked[0]!.textContent).toContain("spoty-stats #16");
+  }
+
+  // Case 2: Network abort during secondPass leaves unsent proposal selectable without a general retry button
+  {
+    const { panel } = fixture();
+    const sid = [...panel.sessions.keys()][0]!;
+    const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+    const calls: string[] = [];
+    let failApply11 = true;
+
+    const send = async (_path: string, { body }: { body: URLSearchParams }) => {
+      const key = body.get("action") + "/" + body.get("pr");
+      calls.push(key);
+      if (key === "status/11" || key === "status/15") {
+        return Response.json({
+          csrf: data.csrf,
+          result: "proposed",
+          id: "prop-" + body.get("pr"),
+          changes: [],
+          blocks: [],
+        });
+      }
+      if (key === "apply/11" && failApply11) {
+        failApply11 = false;
+        throw new Error("offline");
+      }
+      if (key === "apply/15") {
+        return Response.json({ csrf: data.csrf, result: "applied" });
+      }
+      throw new Error("unexpected request " + key);
+    };
+
+    const h = dialogHarness(send, data);
+    const pr11 = {
+      ...data.rows.find((r) => r.num === 11)!,
+      num: 11,
+      conflictFix: { ...data.rows.find((r) => r.num === 11)!.conflictFix!, result: "proposed" },
+    };
+    const pr15 = { ...pr11, num: 15, sha: sha(15), title: "PR 15" };
+
+    h.client.unblockDialog([pr11, pr15]);
+    const root = h.getPanel();
+
+    for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+      const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+      for (const input of rowInputs) {
+        input.checked = true;
+        input.onchange?.();
+      }
+    }
+    h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+    await (h
+      .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+    const selectAllProposals = h.findAll(
+      h.findAll(root, (n) => n.className === "unblock-proposals")[0]!,
+      (n) => n.tag === "input",
+    )[0]!;
+    selectAllProposals.checked = true;
+    selectAllProposals.onchange?.();
+    await (h
+      .findAll(footer, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    // No general retry button is rendered for unsent proposal applications
+    expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+      "Cerrar",
+      "Aplicar propuestas",
+    ]);
+    const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+    expect(progress.textContent).toBe(
+      "Envío interrumpido por un error de red (0 de 2). Revisá el PR sin confirmación en GitHub antes de repetir.",
+    );
+
+    // Explicitly check ONLY #15 (leaving unconfirmed #11 unchecked) and apply
+    const remaining = h.findAll(root, (n) => n.className === "unblock-proposal");
+    expect(remaining).toHaveLength(2);
+    const pr15Checkbox = h.findAll(remaining[1]!, (n) => n.tag === "input")[0]!;
+    pr15Checkbox.checked = true;
+    pr15Checkbox.onchange?.();
+    await (h
+      .findAll(footer, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+      .onclick?.() as unknown as Promise<void>);
+
+    expect(calls).toEqual(["status/11", "status/15", "apply/11", "apply/15"]);
+  }
+});
