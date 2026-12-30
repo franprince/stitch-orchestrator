@@ -36,7 +36,10 @@ bun run --parallel --no-exit-on-error typecheck test test:pc-ci
 - `bun install --frozen-lockfile --ignore-scripts` verifies that `bun.lock` is in sync with `package.json` and installs locked dependencies (including `typescript` required by `src/equivalence.ts`) without executing lifecycle scripts.
 - `bun run check` runs strict Biome linting, formatting, and assist checks (`biome check --error-on-warnings .`) and exits non-zero on any error or warning.
 - The parallel step waits for all three scripts and fails if any script fails. TypeScript uses `noEmit`, so tests can read the same checkout.
-- `bun test` runs the full test suite (`package.json` `"test"` script) and must exit with status `0`.
+- `bun run test` runs the full test suite (`bun --no-env-file test`) and must exit with status `0`. It does not load `.env`.
+- `tools/test-guard.ts` is preloaded in every run started from the repository root or a directory that holds tests, including plain `bun test <file>`. It removes credentials from the environment and fails any test that calls `fetch` for a host other than the local machine, even if the code under test catches the error. Inject a fake `request` and an explicit `env` instead.
+  - Bun reads only the `bunfig.toml` of the current directory. A new directory with tests needs its own copy, and `tools/test-guard.test.ts` fails without it. Do not start tests from any other directory, because the guard does not load there.
+  - Use the global `fetch`. The guard cannot wrap `Bun.fetch` or `fetch` imported from `bun`, so every run first checks the repository's JavaScript and TypeScript files and refuses to start if any uses either. Commands a test spawns inherit the environment without those credentials unless the call passes its own `env`, but the guard does not cover the requests they make.
 - `bun run test:pc-ci` runs `python3 -B -m unittest discover -s tools/pc-ci -v` offline to verify the `tools/pc-ci` fallback dispatcher unit tests. If `PyYAML` is not already available in `python3` (or on PEP 668 systems), provision `tools/pc-ci/requirements.txt` in a temporary virtual environment without modifying the repository tree: `PC_CI_VENV="$(mktemp -d)" && python3 -m venv "$PC_CI_VENV" && "$PC_CI_VENV/bin/python" -m pip install -r tools/pc-ci/requirements.txt && PATH="$PC_CI_VENV/bin:$PATH" bun run test:pc-ci && rm -rf "$PC_CI_VENV"`.
 
 ## CI & Deployment Boundaries
@@ -76,7 +79,7 @@ bun run check        # Unified strict lint, format, and assist check (exits non-
 bun run lint         # Strict lint check across TypeScript, JavaScript, and CSS files
 bun run format:check # Strict formatting check without modifying files
 bun run format       # Apply Biome formatting in place
-bun test             # Run the full Bun test suite
+bun run test         # Run the full Bun test suite without loading .env
 bun run test:pc-ci   # Run the offline tools/pc-ci Python unittest suite
 ```
 
