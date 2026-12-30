@@ -5,6 +5,7 @@ import { type API, changesRequested, isGitHubRefusal } from "./github";
 import { approvedBatch, batchBranch } from "./pc-ci";
 import type { Processing } from "./processing";
 import { collect, fullName, type Pull, type Repo } from "./queue";
+import { integrationId } from "./review/contract";
 import { oid } from "./review-patch";
 import { type Batch, resultError, type Worker } from "./worker";
 
@@ -321,7 +322,7 @@ export async function maintainPulls(worker: Worker, repo: Repo) {
   const rows = await collect(repo, async (page) => {
     const pulls = await api("pulls?state=open&per_page=100&page=" + page);
     for (const p of pulls) {
-      const id = /^claude\/stitch-([a-f0-9]{32})$/.exec(p.head?.ref)?.[1];
+      const id = integrationId(p.head?.ref);
       if (!id || p.head?.repo?.full_name !== fullName(repo)) continue;
       const b = worker.findById(id);
       if (b?.repo === repo && !b.direct && b.pr === p.number)

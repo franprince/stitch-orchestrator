@@ -9,8 +9,8 @@ import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { githubFeedback } from "./review/github-review";
 import { defaults } from "./review/review-model";
-import { remoteReviewTimeout } from "./review-report";
-import { reviewTarget } from "./review-requests";
+import { remoteReviewTimeout } from "./review/review-report";
+import { reviewTarget } from "./review/review-requests";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);

@@ -4,10 +4,10 @@ import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { inspectConcurrency, maxBatchLines } from "./batch-limits";
 import { applyConflict, ConflictError, prepareConflict } from "./conflict-merge";
-import { type Conflict, ConflictModels } from "./conflict-model";
 import { type API, conflictAPI } from "./github";
 import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
+import { type Conflict, ConflictModels } from "./review/conflict-model";
 
 const MiB = 1024 * 1024;
 const fork = "1".repeat(40),

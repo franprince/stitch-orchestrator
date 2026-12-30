@@ -1,6 +1,7 @@
-import { changesRequested, eligible } from "./candidate";
-import { GitHubError, githubRetryAt } from "./github";
-import type { Metrics, Row } from "./metrics";
+import { changesRequested, eligible } from "../candidate";
+import { GitHubError, githubRetryAt } from "../github";
+import type { Metrics, Row } from "../metrics";
+import type { Batch, Worker } from "../worker";
 import { rejectionLabel } from "./review-report";
 import {
   type HistoryIndex,
@@ -8,7 +9,6 @@ import {
   reviewRequestKey,
   reviewTarget,
 } from "./review-requests";
-import type { Batch, Worker } from "./worker";
 
 type Pull = Row & { integrated: boolean; batchId?: string };
 
@@ -70,7 +70,7 @@ export class BlockResolutions {
       stopped || paused || caps[repo] === 0
         ? "Las revisiones del proyecto están en pausa."
         : ((reassess ? undefined : row.scope?.reason) ??
-          this.worker.selectors.astraUnavailable(repo));
+          this.worker.selectors.assessmentUnavailable(repo));
     return {
       batch,
       status: reassess ? "manual" : "blocked",

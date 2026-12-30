@@ -144,6 +144,14 @@ El worker usa una cuenta personal de GitHub por instalación. `GITHUB_OWNER` val
 
 Dale a la credencial del worker acceso al repositorio. Vinculá un único workspace de Stitch al proyecto, elegí `develop` como rama base y seleccioná la app en [Loops → Gestionar apps](#importar-y-gestionar-apps-de-loops). La importación se aplica en el momento. El panel, el worker y la cola de la PC usan el mismo registro y comparten los turnos entre proyectos.
 
+### Reglas por proyecto
+
+En **Configuración → Proyectos** elegí quién revisa, selecciona y da segundas opiniones. Al reintentar se validan de nuevo el PR, el commit, la base y los permisos. Un envío sin confirmación conserva su reserva. Cambiar la configuración no altera el revisor de una sesión que ya empezó.
+
+El catálogo admite nombres nuevos. En `src/project-profiles.json` se declaran los requisitos de instalaciones existentes, los alias y los permisos de preparación, respaldo y publicación. Una importación no recibe permisos de release. Para configurar la comprobación de integración de `mi-proyecto` usá `MI_PROYECTO_CI_GATE=actions` para verificar la ejecución o `MI_PROYECTO_CI_GATE=checks` para comprobar los jobs del commit. El valor predeterminado para nuevas altas es `actions`. Usá `MI_PROYECTO_CI_WORKFLOW` y `MI_PROYECTO_CI_JOBS` para indicar el archivo y los nombres obligatorios separados por comas. Un job obligatorio omitido no aprueba el cambio.
+
+Para incorporar un revisor extendé el módulo [review](src/review/) y su catálogo de opciones. Para cambiar la verificación de lotes implementá [IntegrationGate](src/integration-ci.ts). El worker se ocupa de reservar el turno, volver a validar las entradas y guardar el resultado. El agente de la PC usa el mismo catálogo. Actualizá [la instalación local](tools/pc-ci/README.md) con la versión del worker.
+
 ### Permisos iniciales de escritura en GitHub
 
 Estos permisos habilitan la preparación de ramas y el mantenimiento del CI. Si omitís `BATCH_REPOS` se usa `ENABLED_REPOS`. Un valor vacío deshabilita ese permiso general. La importación y la elección del revisor son independientes de este permiso. En instalaciones sin Stitch se siguen usando las listas del servidor. Los nombres admiten minúsculas, números y guiones. También se aceptan `propietario/nombre` y `https://github.com/propietario/nombre` para la cuenta configurada. Una URL de perfil o de otra cuenta se rechaza. El propio orquestador queda excluido. Para Brave se conserva la clave brave-video-downloader en SQLite y Dokploy y se usa video-downloader-plugin en GitHub.
@@ -414,10 +422,11 @@ Con Bun, Codex y el acceso SSH del [servicio de CI](tools/pc-ci/) ya configurado
 ```sh
 codex login status
 dest="$HOME/.local/share/stitch-codex"
-install -d -m 700 "$dest" "$dest/tools" "$dest/src/review"
+install -d -m 700 "$dest" "$dest/tools" "$dest/src/review/tools"
+install -m 600 src/review/tools/fallback.ts "$dest/src/review/tools/"
 install -m 600 tools/codex-fallback.ts "$dest/tools/"
 install -m 600 src/review/review-cli.ts "$dest/src/review/"
-install -m 644 tools/stitch-codex.service "$HOME/.config/systemd/user/"
+install -m 644 src/review/pc/stitch-codex.service "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 systemctl --user enable --now stitch-codex.service
 journalctl --user -u stitch-codex.service -n 10 --no-pager

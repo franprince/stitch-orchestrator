@@ -12,7 +12,7 @@ function reviewNode(batch) {
         ? "Reevaluar"
         : "Resolver";
     const action = button(
-      "node claude retry-node",
+      "node review-node retry-node",
       label + " · " + batch.repo + (single ? " #" + target.num : " · lote " + batch.id.slice(0, 7)),
       () => (single ? resolutionDialog(target) : batchDetail(batch.id)),
       ...content,
@@ -30,7 +30,7 @@ function reviewNode(batch) {
         rows[0].resolution.status === "queued" ? "Astra en cola" : "Cerrando…",
       ),
     );
-  return div("node claude", ...content);
+  return div("node review-node", ...content);
 }
 
 function resolutionAction(r) {

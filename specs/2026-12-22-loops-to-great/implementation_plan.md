@@ -155,3 +155,7 @@ Use the existing registry as the authority for verified membership, integration 
 ## Shared project and review workflow
 
 Resolve review, selection and opinion through the review module. Keep provider credentials, transports and receipts there. Build dashboard options from its public catalog. Verify the binding before each admitted publication.
+
+## Review module boundary
+
+Keep provider identifiers, wire formats, commands and user-facing labels in the review module. Package its dashboard assets separately. Share the operator project catalog with the PC.

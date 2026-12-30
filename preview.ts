@@ -1,3 +1,11 @@
+import { feedbackField, feedbackRoute } from "./src/review/contract";
+import {
+  configurePreview,
+  previewCredentials,
+  previewModels,
+  previewReviewer,
+  previewRoutines,
+} from "./src/review/preview";
 // Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
 
 import { sourceScope } from "./src/candidate";
@@ -13,7 +21,7 @@ import { ensureBatchState } from "./src/project-evidence";
 import { fullName, Queue, type Repo, targets } from "./src/queue";
 import { Releases } from "./src/releases";
 import { classifyReview } from "./src/review/review-model";
-import { blockedReview, classifyPR } from "./src/review-report";
+import { blockedReview, classifyPR } from "./src/review/review-report";
 import { assetPolicy } from "./src/ui/frame";
 import { type Batch, Worker } from "./src/worker";
 
@@ -22,11 +30,10 @@ const loopRepos = [...repos, ownRepo, "bookmark-save"];
 const queue = new Queue();
 const previewEnv: Record<string, string> = {
   NIHONGO_RENSHUU_REVIEW_MODE: "github",
-  OPENAI_API_KEY: "fixture",
-  ANTHROPIC_API_KEY: "fixture",
+  ...previewCredentials,
 };
 for (const repo of repos) {
-  for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
+  for (const routine of previewRoutines) {
     const key = repo.toUpperCase().replaceAll("-", "_") + "_" + routine + "ROUTINE_";
     previewEnv[key + "ID"] = "trig_preview_" + routine;
     previewEnv[key + "TOKEN"] = "fixture";
@@ -247,7 +254,7 @@ function addPR(
       state,
       base,
       reviewed,
-      codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
+      [feedbackField]: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
       scope: sourceScope(1, lines, [{ filename }]),
       preliminary: classifyPR({
@@ -340,12 +347,12 @@ function batch(index: number, first: number, age: number, state: string, count =
       {
         pr: first,
         head_sha: items[0].head_sha,
-        reviewer: "haiku",
+        reviewer: previewReviewer,
         reasons: ["style"],
         sha256: "demo",
         verdict: "manual",
         primary: {
-          model: "haiku",
+          model: previewReviewer,
           durationMs: 100,
           verdict: "uncertain",
           path: "",
@@ -548,15 +555,7 @@ panel.conflicts.prepare = async (_, target, family) => ({
   branch: "stitch/demo-" + target.num,
   base: sha("preview-develop"),
   baseTree: sha("preview-tree"),
-  model: {
-    haiku: "claude-haiku-5-5",
-    opus: "claude-opus-5-5",
-    sonnet: "claude-sonnet-5-5",
-    astra: "gpt-6.3-astra",
-    luna: "gpt-6-luna",
-    terra: "gpt-6.1-terra",
-    fable: "claude-fable-5-2",
-  }[family],
+  model: previewModels[family],
   changes: [],
   blocks: [
     {
@@ -580,46 +579,7 @@ panel.conflicts.apply = async (_, target) => {
   );
   return commit;
 };
-panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
-panel.codex.client =
-  (num) =>
-  async (path, method = "GET") => {
-    if (method === "POST") return { id: 1, body: "@codex review" };
-    if (num === 206 && path === "issues/206/comments?per_page=100") {
-      const code_review = {
-        status: "completed",
-        commit_sha: sha(ownRepo + num),
-        has_any_findings: false,
-        has_unresolved_findings: false,
-      };
-      return [
-        {
-          id: 2,
-          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
-          body:
-            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
-            JSON.stringify({ code_review }) +
-            " -->",
-        },
-      ];
-    }
-    if (path !== "pulls/" + num) return [];
-    return {
-      number: num,
-      state: "open",
-      draft: false,
-      merged: false,
-      mergeable: true,
-      mergeable_state: "clean",
-      labels: [],
-      base: { ref: "develop" },
-      head: {
-        ref: "stitch/demo",
-        sha: sha(ownRepo + num),
-        repo: { full_name: "franprince/" + ownRepo },
-      },
-    };
-  };
+configurePreview(panel, sha, ownRepo);
 const fixtures = new Map<string, Board>();
 const examples = [
   [
@@ -838,7 +798,7 @@ const server = Bun.serve({
           },
         );
       }
-      if (pathname === "/dashboard/codex-review" || pathname === "/dashboard/orchestrator-merge") {
+      if (pathname === feedbackRoute || pathname === "/dashboard/orchestrator-merge") {
         const result = await panel.orchestratorAction(
           pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
           form,

@@ -14,9 +14,7 @@
     queued: "En cola",
     creating: "Creando PR",
     monitoring: "Verificando despliegue",
-    CLAUDE_REVIEW: "Revisa Claude",
-    CODEX_REVIEW: "Revisa Codex",
-    CODEX_QUEUED: "Espera a Codex",
+    ...reviewStages,
     ACTIVE: "Tarea de Loop",
     ACCEPTED: "Aceptada",
     PENDING: "Pendiente",
@@ -120,7 +118,7 @@
       add(b, title, detail, "Hace " + age(b.started));
     }
     for (const t of loops) {
-      const waiting = !["ACTIVE", "CLAUDE_REVIEW", "CODEX_REVIEW"].includes(t.state);
+      const waiting = t.state !== "ACTIVE" && !reviewInProgress(t.state);
       const stale = t.stale || usage?.active.some((w) => w.repo === t.repo && w.tasks && w.stale);
       add(
         { ...t, stale },
@@ -154,8 +152,8 @@
         ["waiting", "blocked", "unresolved"].includes(d.status),
       );
     for (const work of usage?.active ?? []) {
-      // Codex can review a separate PR while a Stitch task owns the first turn.
-      if (work.reviewPR) add({ repo: work.repo }, "Revisión de Codex", "PR #" + work.reviewPR);
+      // A reviewer can review a separate PR while a Stitch task owns the first turn.
+      if (work.reviewPR) add({ repo: work.repo }, reviewActivityTitle, "PR #" + work.reviewPR);
       // A task or batch already reported above is the same turn, not extra work.
       if (
         batches.some((b) => b.repo === work.repo) ||

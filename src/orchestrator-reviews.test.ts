@@ -12,8 +12,8 @@ import type { Row } from "./metrics";
 import { orchestratorCI } from "./orchestrator-ci";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
-import { claimCodex, completeCodex } from "./review/codex-queue";
 import { OrchestratorReviews } from "./review/orchestrator-reviews";
+import { claimCodex, completeCodex } from "./review/workstation";
 
 const num = 32;
 const sha = "a".repeat(40);

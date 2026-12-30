@@ -8,7 +8,7 @@ En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir 
 
 ## Ruta directa por proyecto
 
-El worker verifica que cada proyecto privado tenga el workflow activo y la [plantilla exacta](stitch-ci.yml) en `develop`. La cola informa por separado los proyectos habilitados para la ruta directa, los que eligieron **Siempre PC** y los que tuvieron una ruta antes. El timer solo puede retirar la variable de una ruta inactiva. Si el proyecto se quita, se pausa o pierde la plantilla, deja de recibir pedidos directos. Si falla la consulta de un proyecto, el timer sigue con los demás.
+El worker verifica que cada proyecto privado tenga el workflow activo y la [plantilla exacta](../../src/review/pc/stitch-ci.yml) en `develop`. La cola informa por separado los proyectos habilitados para la ruta directa, los que eligieron **Siempre PC** y los que tuvieron una ruta antes. El timer solo puede retirar la variable de una ruta inactiva. Si el proyecto se quita, se pausa o pierde la plantilla, deja de recibir pedidos directos. Si falla la consulta de un proyecto, el timer sigue con los demás.
 
 Si los resultados de combinación de GitHub quedaron desactualizados, el worker puede pedir a GitHub que incorpore `develop` en las ramas seleccionadas, sin forzar y con el commit esperado. Solo lo hace después de validar las bases y los requisitos de la actualización individual. Cada commit nuevo vuelve a revisión. La PC debe verificar el lote nuevo antes de integrar.
 
@@ -38,7 +38,7 @@ Instalá el worker y el agente actualizados entre trabajos. Actualizá el workfl
 
 ```sh
 install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/
-install -m 600 tools/pc-ci/{billing.py,stitch-ci.yml} ~/.local/share/stitch-ci/
+install -m 600 tools/pc-ci/{billing.py,profiles.py,enroll.py,native.py,postmerge.py,production.py} src/project-profiles.json src/review/pc/{branches.json,stitch-ci.yml} ~/.local/share/stitch-ci/
 install -m 644 tools/pc-ci/stitch-billing.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user restart stitch-ci.service
@@ -135,7 +135,8 @@ curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-am
 curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
 "$scripts/prepare.sh"
 "$scripts/smoke.sh"
-install -m 600 "$scripts/timings.py" "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
+install -m 600 "$scripts/timings.py" "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/profiles.py" .
+install -m 600 "$scripts/../../src/project-profiles.json" "$scripts/../../src/review/pc/"{branches.json,stitch-ci.yml} .
 install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
 install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
 printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env
@@ -146,6 +147,8 @@ systemctl --user enable --now stitch-ci.service
 El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
 ## Confirmación de Loops
+
+Instalá juntos el catálogo de proyectos, las ramas, la plantilla y los módulos de Python de la misma versión. El agente lee los archivos instalados en su directorio, nunca los del PR. Los workflows del orquestador permiten el respaldo para ramas `stitch/` y PRs autenticados de Dependabot. Los demás nombres usan el runner hospedado. El agente también reconoce la expresión anterior para proyectos con ramas de integración y alta automática.
 
 Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 600 tools/pc-ci/thermal_retry.py ~/.local/share/stitch-ci/`, `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en la consulta `bun src/pc-queue.ts managed`.
 

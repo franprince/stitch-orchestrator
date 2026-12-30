@@ -14,6 +14,7 @@ import {
 } from "./pc-status";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
+import { uiText } from "./ui/frame";
 import { Worker } from "./worker";
 
 test("parseBillingVariable validates format, positive integers, and expiry", () => {
@@ -830,12 +831,10 @@ test("panel.js billing callout updates remaining minutes while open, removes aft
     { repo: "other-repo", ci: "auto", routine: undefined, workflows: [] },
   ];
 
-  const classificationSource = await Bun.file(
-    new URL("./ui/classification.js", import.meta.url),
-  ).text();
-  const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
-  const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
-  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const classificationSource = uiText("classification.js");
+  const processingSource = uiText("processing.js");
+  const reasonsSource = uiText("reasons.js");
+  const panelSource = uiText("panel.js");
   const run = new Function(
     "data",
     "document",
@@ -1164,12 +1163,10 @@ test("preview server preserves 8-minute and 4-minute PC queue wait ages and trig
       }
     }
 
-    const classificationSource = await Bun.file(
-      new URL("./ui/classification.js", import.meta.url),
-    ).text();
-    const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
-    const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
-    const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+    const classificationSource = uiText("classification.js");
+    const processingSource = uiText("processing.js");
+    const reasonsSource = uiText("reasons.js");
+    const panelSource = uiText("panel.js");
 
     const run = new Function(
       "data",
@@ -1557,12 +1554,10 @@ async function createHealthDetailHarness(
   const snapshot = dashboard.snapshot("test-csrf");
   snapshot.pcStatus = pcStatus;
 
-  const classificationSource = await Bun.file(
-    new URL("./ui/classification.js", import.meta.url),
-  ).text();
-  const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
-  const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
-  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const classificationSource = uiText("classification.js");
+  const processingSource = uiText("processing.js");
+  const reasonsSource = uiText("reasons.js");
+  const panelSource = uiText("panel.js");
   const run = new Function(
     "data",
     "document",

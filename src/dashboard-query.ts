@@ -1,24 +1,26 @@
-import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import type { BlockResolutions } from "./review/block-resolution";
+import { assessmentField, feedbackField, feedbackKind, repairReviewer } from "./review/contract";
+import { assessmentModel } from "./review/manual";
 import type { Provider } from "./review/providers";
 import {
   canUnblock,
   discardedSource,
   fixingCI,
-  hasCodex,
+  hasFeedback,
   matchesRevision,
   openPR,
   prStateCode,
   verdictKey,
-} from "./ui/classification";
+} from "./review/ui/classification";
 import type { RecoveryEligibility } from "./worker";
 
 export { canUnblock, discardedSource, openPR, prStateCode };
 
 type ReviewAction = {
-  kind?: "codex";
+  kind?: typeof feedbackKind;
   status: string;
   error?: string | null;
   commentId?: number;
@@ -166,7 +168,7 @@ function matchesReview(
   item:
     | {
         repo?: string;
-        codexReview?: string;
+        [feedbackField]?: string;
         reviewAction?: { status?: string };
         classification?: { level?: string };
         preliminary?: { level?: string };
@@ -180,12 +182,12 @@ function matchesReview(
     ? b.selectionReviewer
     : b?.loop
       ? b.loop.reviewer
-      : b?.astra
-        ? "astra"
+      : b?.[assessmentField]
+        ? assessmentModel
         : fixingCI(b)
-          ? "opus"
-          : !b && hasCodex(item)
-            ? "codex"
+          ? repairReviewer
+          : !b && hasFeedback(item)
+            ? feedbackKind
             : b?.cli || b?.cloud
               ? item?.primary?.model
               : b?.review?.model;
@@ -429,7 +431,7 @@ export function queryBatches(
       b.loop?.merge,
       b.loop?.detail,
       b.review?.model,
-      b.astra ? "astra" : "",
+      b[assessmentField] ? assessmentModel : "",
       b.pr ? "#" + b.pr : "",
       b.previous_pr ? "#" + b.previous_pr : "",
     ];
