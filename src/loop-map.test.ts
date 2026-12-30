@@ -141,6 +141,16 @@ test("only assigned live Loop work leaves Sin lote and previous revisions cannot
   expect(batches[0].verdict).toBe("pending");
   expect(batches[1].verdict).toBe("blocked");
   expect(batches[1].loop?.detail).toContain("Falta evidencia");
+  const repairing = {
+    ...wait,
+    batchId: undefined,
+    processing: { status: "active" as const, reason: "Stitch está trabajando." },
+  };
+  expect(loopBatches(db, [repairing], [])[0]).toMatchObject({
+    state: "awaiting",
+    verdict: "blocked",
+    loop: { detail: "Stitch está trabajando." },
+  });
   expect(queryBatches(batches, rows, new URLSearchParams("q=evidencia")).total).toBe(1);
   expect(queryPRs(rows, batches, new URLSearchParams("loose=1")).items.map((r) => r.num)).toEqual([
     17, 18,

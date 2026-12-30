@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { legacyGroup } from "./project-registry";
 import { hasTable } from "./schema";
 export function activeBookmarkGroup(db: Database, repo: string) {
   if (!hasTable(db, "bookmark_groups")) return;
@@ -12,7 +13,7 @@ export function activeBookmarkGroup(db: Database, repo: string) {
       return JSON.parse(group.active) as { pr?: number; members: { pr: number }[] };
     return;
   }
-  if (repo !== "bookmark-save") return;
+  if (repo !== legacyGroup) return;
   const row = db
     .query<{ active: string }, []>(
       "SELECT json_extract(data,'$.active') active FROM bookmark_groups WHERE json_extract(data,'$.active') IS NOT NULL LIMIT 1",

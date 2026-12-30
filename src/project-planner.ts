@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { type Board, type LoopTask, occupiesTurn, soleLoopTask } from "./loop-api";
+import { fingerprint } from "./loop-effects";
 import { activeBookmarkGroup, runningRoutine } from "./project-evidence";
 import { verifiedProjects } from "./project-registry";
 import { activeSql, hasTable } from "./schema";
@@ -8,6 +10,7 @@ export type ProjectWork = {
   stage: string;
   pr?: number;
   tasks?: number;
+  reviewPR?: number;
   stale?: boolean;
 };
 type Entry = {
@@ -69,17 +72,20 @@ export function projectUsage(db: Database, now = Date.now()) {
       else add(batch.state === "checking" ? "CI" : "Integración", batch.pr);
       continue;
     }
+    const job = runningRoutine(db, repo);
     if (tasks > 0) {
+      const reviewPR =
+        (job?.state === "sent" && job.kind === "routine-review" && job.pr) || undefined;
       active.push({
         repo,
         stage: tasks === 1 ? "Tarea de Stitch" : tasks + " tareas de Stitch",
         tasks,
+        reviewPR,
         pr: task_pr ?? undefined,
         stale: observed < now - 180000,
       });
       continue;
     }
-    const job = runningRoutine(db, repo);
     if (job?.state === "sent") {
       add(
         job.kind === "routine-selection"
@@ -144,7 +150,11 @@ export function projectUsage(db: Database, now = Date.now()) {
   return { active, reserved };
 }
 
-function available(db: Database, repo: string, limit: number, pc: boolean) {
+export function occupiedSlots(usage: ReturnType<typeof projectUsage>) {
+  return usage.active.reduce((n, p) => n + (p.reviewPR ? 2 : 1), usage.reserved.length);
+}
+
+function available(db: Database, repo: string, limit: number, pc: boolean, independent = false) {
   const entry = db
     .query<{ lease: number }, [string]>(
       "SELECT lease FROM project_registry JOIN loop_imports USING(repo,workspace) WHERE repo=? AND status='ready'",
@@ -156,13 +166,15 @@ function available(db: Database, repo: string, limit: number, pc: boolean) {
     db.query("SELECT 1 FROM pauses WHERE scope IN ('*',?) AND ended IS NULL").get(repo)
   )
     return false;
-  const { active, reserved } = projectUsage(db);
-  if (active.some((a) => a.repo === repo) || reserved.includes(repo)) return !pc;
-  return active.length + reserved.length < limit;
+  const usage = projectUsage(db);
+  const work = usage.active.find((a) => a.repo === repo);
+  if (usage.reserved.includes(repo)) return !pc;
+  if (work && !(pc && independent && work.tasks === 1 && !work.stale && !work.reviewPR)) return !pc;
+  return occupiedSlots(usage) < limit;
 }
 
 // Called inside the PC's BEGIN IMMEDIATE, just before replacing the offer.
-export function pcCapacity(db: Database, repo: string, offered?: number) {
+export function pcCapacity(db: Database, repo: string, offered?: number, independent = false) {
   if (!hasTable(db, "project_registry")) return true;
   if (
     offered !== undefined &&
@@ -172,7 +184,13 @@ export function pcCapacity(db: Database, repo: string, offered?: number) {
   const controls = db
     .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
     .get();
-  return available(db, repo, controls ? (JSON.parse(controls.data).parallelBatches ?? 4) : 4, true);
+  return available(
+    db,
+    repo,
+    controls ? (JSON.parse(controls.data).parallelBatches ?? 4) : 4,
+    true,
+    independent,
+  );
 }
 
 export function reserveProject(db: Database, repo: string, flow: string, limit: number) {
@@ -191,9 +209,70 @@ export function reserveProject(db: Database, repo: string, flow: string, limit: 
     .immediate();
 }
 
-export function recordTasks(db: Database, repo: string, items: { state: string; pr?: number }[]) {
+// Persist only a fingerprint. A new association or a changed task must
+// invalidate an offer even if the PR still points to the same commit.
+export function reviewIdentity(board: Board, task: LoopTask) {
+  return fingerprint(
+    board.workspace,
+    task.id,
+    task.assessment,
+    task.pr,
+    task.state,
+    task.updated,
+    task.insights.map((k) => [k, board.etags?.get(k)]),
+  );
+}
+
+export function independentReviews(board: Board) {
+  const active = board.tasks.filter(occupiesTurn);
+  if (
+    active.length !== 1 ||
+    active[0].state !== "ACTIVE" ||
+    active[0].ambiguousPR ||
+    active[0].remoteArchived
+  )
+    return [];
+  return board.tasks.filter(
+    (t) =>
+      t.assessment !== active[0].assessment &&
+      (t.state === "COMPLETED" || t.state === "FAILED") &&
+      soleLoopTask(board, t),
+  );
+}
+
+export function clearIndependentReviews(db: Database, repo: string) {
+  if (hasTable(db, "loop_review_peers"))
+    db.run("DELETE FROM loop_review_peers WHERE repo=?", [repo]);
+}
+
+// Recheck inside the PC claim transaction. Only a fresh, confirmed task
+// permits an independent review. Unknown sends retain their exclusive lock.
+export function independentReview(db: Database, repo: string, pr: number, identity: string) {
+  if (!hasTable(db, "loop_review_peers") || !hasTable(db, "project_registry")) return false;
+  const now = Date.now();
+  return !!db
+    .query(`SELECT 1 FROM loop_review_peers p JOIN project_registry r USING(repo,workspace)
+    WHERE repo=? AND p.pr=? AND p.identity=? AND r.tasks=1 AND r.task_pr IS NOT ?
+    AND r.observed>? AND r.observed<=? AND (r.ci_at IS NULL OR r.ci_at<=?)`)
+    .get(repo, pr, identity, pr, now - 180000, now, now - 180000);
+}
+
+export function recordTasks(
+  db: Database,
+  repo: string,
+  items: { state: string; pr?: number }[],
+  board?: Board,
+) {
   if (!hasTable(db, "project_registry")) return;
+  clearIndependentReviews(db, repo);
   const tasks = items.filter((t) => ["ACTIVE", "RUNNING", "IN_PROGRESS"].includes(t.state));
+  if (board && tasks.length === 1) {
+    db.run(`CREATE TABLE IF NOT EXISTS loop_review_peers(
+      repo TEXT NOT NULL,workspace TEXT NOT NULL,pr INTEGER NOT NULL,identity TEXT NOT NULL,PRIMARY KEY(repo,pr))`);
+    const insert = db.query("INSERT INTO loop_review_peers VALUES(?,?,?,?)");
+    for (const t of independentReviews(board))
+      insert.run(repo, board.workspace, t.pr!, reviewIdentity(board, t));
+  }
   db.run("UPDATE project_registry SET tasks=?,task_pr=?,observed=? WHERE repo=?", [
     tasks.length,
     tasks.find((t) => t.pr)?.pr ?? null,

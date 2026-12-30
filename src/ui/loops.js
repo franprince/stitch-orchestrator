@@ -947,9 +947,15 @@ function createLoopPanel() {
     if (imported.length) {
       const rows = imported.map((app) => {
         const name = githubRepo(app.repo);
-        const meta = app.branch
-          ? "Importada desde el panel · Rama " + app.branch
-          : "Importada desde el panel";
+        const meta = app.conflict
+          ? "Sin verificar · Revisá el workspace en Stitch o quitá la asociación"
+          : app.readOnly
+            ? app.branch === "develop"
+              ? "Solo lectura · Revisá el acceso y los workflows de GitHub"
+              : "Solo lectura · Configurá develop en Stitch"
+            : app.branch
+              ? "Importada · Rama " + app.branch
+              : "Importada";
         const removeBtn = button("btn loop-app-remove", "", null, "Quitar");
         const row = div(
           "loop-app loop-app-imported",
@@ -2096,7 +2102,7 @@ function createLoopPanel() {
               "p",
               "",
               p.repo +
-                " · Solo lectura. Configurá develop como rama base en Stitch para iniciar tareas.",
+                " · Solo lectura. Revisá la rama develop en Stitch y el acceso a GitHub en Gestionar apps.",
             ),
           );
         const githubStale = !p.githubError && Boolean(p.githubStale);

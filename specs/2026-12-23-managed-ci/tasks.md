@@ -79,3 +79,9 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 ## Group selection after an interruption
 
 - [x] Reproduce a lost collection window and an unrelated repair taking a ready turn. Check recovery across a restart, changed inputs, stale waits, eligible individual checks and compatible alternatives.
+
+## Independent PR review and evidence renewal
+
+- [x] Verify queue availability and exclusion with actual task and review claims.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
