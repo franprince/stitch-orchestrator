@@ -37,67 +37,6 @@ type Status =
   | "merged";
 type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
 const reasonCodes = new Set<string>(DEPENDABOT_REASON_CODES);
-function isPositiveInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-}
-function isRefusal(value: unknown): value is { run: number; attempt: number; checkIds: number[] } {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return (
-    isPositiveInt(record.run) &&
-    isPositiveInt(record.attempt) &&
-    Array.isArray(record.checkIds) &&
-    record.checkIds.length > 0 &&
-    record.checkIds.every(isPositiveInt)
-  );
-}
-function parsePC(raw: string | null | undefined): { pc?: PCRequest; invalid?: true } {
-  if (raw == null) return {};
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRefusal(parsed)) return { invalid: true };
-    const record = parsed as Record<string, unknown>;
-    if (
-      record.custom !== undefined &&
-      (!Array.isArray(record.custom) ||
-        !record.custom.length ||
-        !record.custom.every((item) => {
-          if (!isRefusal(item)) return false;
-          const flow = item as Record<string, unknown>;
-          return (
-            typeof flow.workflow === "string" &&
-            flow.workflow.length > 0 &&
-            Array.isArray(flow.jobs) &&
-            flow.jobs.length > 0 &&
-            flow.jobs.every((job) => typeof job === "string" && job.length > 0)
-          );
-        }))
-    ) {
-      return { invalid: true };
-    }
-    if (record.direct !== undefined && record.direct !== true) return { invalid: true };
-    if (record.inactive !== undefined && typeof record.inactive !== "boolean") {
-      return { invalid: true };
-    }
-    if (record.thermal !== undefined) {
-      if (!record.thermal || typeof record.thermal !== "object" || Array.isArray(record.thermal)) {
-        return { invalid: true };
-      }
-      const thermal = record.thermal as Record<string, unknown>;
-      if (
-        !isPositiveInt(thermal.run) ||
-        !isPositiveInt(thermal.job) ||
-        typeof thermal.until !== "number" ||
-        !Number.isFinite(thermal.until)
-      ) {
-        return { invalid: true };
-      }
-    }
-    return { pc: parsed as PCRequest };
-  } catch {
-    return { invalid: true };
-  }
-}
 type DependencyStatusItem = {
   repo: string;
   pr: number;
@@ -233,18 +172,20 @@ export class Dependencies {
       state === "blocked" || state === "unresolved" ? (timedOut ? "timeout" : reason) : undefined;
     // A rollup or diagnosis can take another tick after the runners finish.
     // Retain evidence separately from eligibility for dispatch.
-    const sameRef = Boolean(old && old.head === x.head && old.base === x.base);
-    const retain = sameRef && !["merged", "closed", "sync", "repair"].includes(state);
-    const oldPC = retain ? parsePC(old?.pc) : {};
-    const held = old?.branch === x.branch ? oldPC.pc : undefined;
+    const held =
+      old?.pc &&
+      old.branch === x.branch &&
+      old.head === x.head &&
+      old.base === x.base &&
+      !["merged", "closed", "sync", "repair"].includes(state)
+        ? JSON.parse(old.pc)
+        : undefined;
     const pcValue =
       state === "waiting" && pc
         ? JSON.stringify(pc)
-        : oldPC.invalid && old?.pc != null
-          ? old.pc
-          : held?.custom
-            ? JSON.stringify({ ...held, inactive: true })
-            : null;
+        : held?.custom
+          ? JSON.stringify({ ...held, inactive: true })
+          : null;
     try {
       this.db.transaction(() => {
         this.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
@@ -478,9 +419,8 @@ export class Dependencies {
     if (vote.verdict !== "approve") return stop("review_blocked");
     if (p.mergeable === false) return stop("merge_conflict");
     if (p.mergeable !== true) return stop("merge_blocked");
-    const priorPC = old?.head === head && old.base === base ? parsePC(old.pc) : {};
-    if (priorPC.invalid) return stop("invalid_pc_evidence");
-    const prior = priorPC.pc;
+    const prior =
+      old?.head === head && old.base === base && old.pc ? JSON.parse(old.pc) : undefined;
     const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
     if (gate.state === "failed") {
       const seen = await observeFailure(api, this.effects, x, patch, change.files, gate.failures);

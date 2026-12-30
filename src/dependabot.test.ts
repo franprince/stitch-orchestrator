@@ -2430,48 +2430,12 @@ test("Dependencies recording and displaying failure reasons does not alter CI ev
   }
 });
 
-test("Dependencies blocks empty-string, corrupt, and incomplete PC evidence without querying CI, merging, or dispatching, even after retry", async () => {
-  const corruptValues = [
-    "",
-    "{corrupt-json:SECRET_PC_TOKEN_123",
-    JSON.stringify([1, 2]),
-    JSON.stringify({}),
-    JSON.stringify({ run: 42 }),
-    JSON.stringify({ run: 42, attempt: 1 }),
-    JSON.stringify({ run: 42, attempt: 1, checkIds: [] }),
-    JSON.stringify({ run: 0, attempt: 1, checkIds: [60] }),
-    JSON.stringify({ run: 42, attempt: 1, checkIds: ["60"] }),
-    JSON.stringify({ run: 42, attempt: 1, checkIds: [60], custom: [] }),
-    JSON.stringify({ run: 42, attempt: 1, checkIds: [60], thermal: { run: 42 } }),
-  ];
-  const expectBlockedPCAlert = (f: ReturnType<typeof fixture>, rawPC: string) => {
-    const item = dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12);
-    expect(item).toMatchObject({
-      status: "blocked",
-      reason: "invalid_pc_evidence",
-    });
-    const message = formatDependabotReason(item!);
-    expect(message).toContain("respaldo de CI en PC");
-    expect(message).not.toContain("elegibilidad");
-    expect(message).not.toContain("firmas");
-    expect(message).not.toContain("archivos permitidos");
-    if (rawPC) expect(message).not.toContain(rawPC);
-  };
-  const trackedWorker = (f: ReturnType<typeof fixture>) => {
-    const ciReads: string[] = [];
-    const worker = new Dependencies(f.db, [store], (r) =>
-      r === store
-        ? async (path, method, body) => {
-            if (path.startsWith("actions/") || path.includes("/jobs?")) ciReads.push(path);
-            return f.api(path, method, body);
-          }
-        : async () => [],
-    );
-    return { worker, ciReads };
-  };
+test("Dependencies preserves develop merge and PC dispatch decisions for empty or partial pc values", async () => {
+  const legacyValues = ["", JSON.stringify({}), JSON.stringify({ run: 42 })];
 
-  // 1. Passing CI must stay blocked before querying CI and never merge, even after cooldown retry.
-  for (const rawPC of corruptValues) {
+  // 1. Passing CI still merges when dependency_prs.pc contains empty or partial legacy JSON,
+  // matching develop's JSON.parse behavior and clearing any prior alert reason.
+  for (const rawPC of legacyValues) {
     const f = fixture();
     await f.vote("approve");
     f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
@@ -2485,41 +2449,36 @@ test("Dependencies blocks empty-string, corrupt, and incomplete PC evidence with
       0,
       rawPC,
     ]);
-    const { worker, ciReads } = trackedWorker(f);
+    f.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+      store,
+      12,
+      "merge_blocked",
+    ]);
 
-    await worker.tick();
+    await f.worker.tick();
 
-    expect(ciReads).toEqual([]);
-    expect(f.writes).toEqual([]);
-    expect(requests(f.db, [store])).toEqual([]);
+    expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
     expect(
       f.db
         .query<{ status: string; pc: string | null }, [string, number]>(
           "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
         )
         .get(store, 12),
-    ).toEqual({ status: "blocked", pc: rawPC });
-    expectBlockedPCAlert(f, rawPC);
-
-    f.expire();
-    await worker.tick();
-
-    expect(ciReads).toEqual([]);
-    expect(f.writes).toEqual([]);
-    expect(requests(f.db, [store])).toEqual([]);
+    ).toEqual({ status: "merged", pc: null });
     expect(
       f.db
-        .query<{ status: string; pc: string | null }, [string, number]>(
-          "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+        .query<{ reason: string }, [string, number]>(
+          "SELECT reason FROM dependency_pr_reasons WHERE repo=? AND pr=?",
         )
         .get(store, 12),
-    ).toEqual({ status: "blocked", pc: rawPC });
-    expectBlockedPCAlert(f, rawPC);
+    ).toBeNull();
   }
 
-  // 2. Unstarted failing CI must stay blocked before querying CI and never dispatch a PC request, even after retry.
-  for (const rawPC of corruptValues) {
+  // 2. Unstarted failing CI still dispatches PC backup when dependency_prs.pc contains empty or
+  // partial legacy JSON, matching develop instead of blocking before dependencyCI.
+  for (const rawPC of legacyValues) {
     const f = fixture();
+    const now = Date.now();
     f.run.conclusion = "failure";
     for (const j of f.jobs) {
       j.conclusion = "failure";
@@ -2534,40 +2493,34 @@ test("Dependencies blocks empty-string, corrupt, and incomplete PC evidence with
       base,
       head,
       "waiting",
-      0,
-      0,
+      now - 60_000,
+      now - 60_000,
       rawPC,
     ]);
-    const { worker, ciReads } = trackedWorker(f);
 
-    await worker.tick();
+    await f.worker.tick();
 
-    expect(ciReads).toEqual([]);
-    expect(f.writes).toEqual([]);
-    expect(requests(f.db, [store])).toEqual([]);
-    expect(
-      f.db
-        .query<{ status: string; pc: string | null }, [string, number]>(
-          "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
-        )
-        .get(store, 12),
-    ).toEqual({ status: "blocked", pc: rawPC });
-    expectBlockedPCAlert(f, rawPC);
-
-    f.expire();
-    await worker.tick();
-
-    expect(ciReads).toEqual([]);
-    expect(f.writes).toEqual([]);
-    expect(requests(f.db, [store])).toEqual([]);
-    expect(
-      f.db
-        .query<{ status: string; pc: string | null }, [string, number]>(
-          "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
-        )
-        .get(store, 12),
-    ).toEqual({ status: "blocked", pc: rawPC });
-    expectBlockedPCAlert(f, rawPC);
+    const waitingRow = f.db
+      .query<{ status: string; pc: string | null }, [string, number]>(
+        "SELECT status, pc FROM dependency_prs WHERE repo=? AND pr=?",
+      )
+      .get(store, 12);
+    expect(waitingRow?.status).toBe("waiting");
+    expect(waitingRow?.pc ? JSON.parse(waitingRow.pc) : null).toEqual({
+      run: 42,
+      attempt: 1,
+      checkIds: [60, 61, 62, 63],
+    });
+    expect(requests(f.db, [store])).toEqual([
+      expect.objectContaining({
+        repo: fullName(store),
+        pr: 12,
+        dependabot: true,
+        run: 42,
+        attempt: 1,
+        checkIds: [60, 61, 62, 63],
+      }),
+    ]);
   }
 });
 

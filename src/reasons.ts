@@ -180,7 +180,6 @@ export type DependabotReasonCode =
   | "pr_or_base_changed"
   | "pr_unavailable"
   | "invalid_evidence"
-  | "invalid_pc_evidence"
   | "github_error";
 
 export const DEPENDABOT_REASON_CODES: readonly DependabotReasonCode[] = [
@@ -200,7 +199,6 @@ export const DEPENDABOT_REASON_CODES: readonly DependabotReasonCode[] = [
   "pr_or_base_changed",
   "pr_unavailable",
   "invalid_evidence",
-  "invalid_pc_evidence",
   "github_error",
 ] as const;
 
