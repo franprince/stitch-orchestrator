@@ -136,3 +136,11 @@ Verified locally on the change rebased onto f3805594 with Bun 1.4.5. Biome, Type
 - [x] Verify one-shot priority after the PC offer deadline, including unchanged and unavailable develop metadata (32).
 
 Verified on 283b1991. Reproduced an expired offer falling behind untouched PRs. The regression passes for three project configurations. Strict Biome, TypeScript, 1,606 Bun tests and 112 PC tests passed before rollout.
+
+## PC pickup after a worker rollout
+
+- [x] Reproduce the five-minute pause after failed pickup and verify recovery after 15 seconds (33).
+- [x] Preserve the delay for sign-in and result failures. Verify overlapping reviews and update the operator guide.
+- [x] Run the complete local checks and verify the standalone installation separately from deployment.
+
+Verified locally on 3499e58a with Bun 1.4.5. Both regression cases returned 300 seconds before the change. Simulated zero and two workers both blocked pickup and scheduled the next attempt in 15 seconds. Biome, TypeScript, 1,608 Bun tests including the standalone import and 112 PC tests passed. Live installation is separate.

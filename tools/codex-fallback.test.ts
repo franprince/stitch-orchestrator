@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { dispatch, poll } from "./codex-fallback";
+import { dispatch, poll, runCycle } from "./codex-fallback";
 
 test("the PC reviewer loads with just the three files installed by the operator", () => {
   const root = mkdtempSync(join(tmpdir(), "stitch-pc-review-"));
@@ -146,4 +146,47 @@ test("rolling PC dispatch fills four slots and replaces a fast review before a s
   expect(started).toEqual([1, 2, 3, 4, 5]);
   expect(peak).toBe(4);
   expect(confirmed).toBe(5);
+});
+
+test("a failed pickup retries at the idle interval without claiming a review", async () => {
+  const reports: string[] = [];
+  const report = (status: string) => reports.push(status);
+  let attempts = 0;
+  const pickup = async () => {
+    if (++attempts === 1) throw Error("Worker rollout");
+    return null;
+  };
+  expect(await runCycle(report, true, pickup)).toBe(15000);
+  expect(attempts).toBe(1);
+  expect(await runCycle(report, true, pickup)).toBe(15000);
+  expect(reports).toEqual(["queue unavailable", "idle"]);
+  expect(await runCycle(report, false, pickup)).toBe(300000);
+  expect(attempts).toBe(2);
+});
+
+test("a concurrent result preserves the correct delay after a failed pickup", async () => {
+  for (const accepted of [true, false]) {
+    const reports: string[] = [];
+    const pickupFailed = Promise.withResolvers<void>();
+    let pickups = 0;
+    const delay = await runCycle(
+      (status) => {
+        reports.push(status);
+        if (status === "queue unavailable") pickupFailed.resolve();
+      },
+      true,
+      async (command) => {
+        if (command === "complete") return accepted;
+        if (++pickups === 1) return job;
+        if (pickups === 2) throw Error("Worker rollout");
+        return null;
+      },
+      async () => {
+        await pickupFailed.promise;
+        return { model: "codex", durationMs: 1, review: "{}" };
+      },
+    );
+    expect(reports).toEqual(["queue unavailable", accepted ? "confirmed" : "held"]);
+    expect(delay).toBe(accepted ? 15000 : 300000);
+  }
 });
