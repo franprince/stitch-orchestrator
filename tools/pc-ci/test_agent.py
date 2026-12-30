@@ -7,6 +7,16 @@ import agent as a
 
 
 class Fallback(unittest.TestCase):
+    def test_managed_setup_requires_exactly_one_mode(self):
+        repo = "example/sample"
+        q = dict(repo=repo, branch=a.SETUP, setup=True, workflow=a.WORKFLOW,
+                 head="a" * 40, base="b" * 40, jobs=a.VERIFY)
+        with patch.object(a, "MANAGED", {repo}):
+            self.assertEqual(a.target_base(q), "develop")
+            for key in ("loop", "dependabot"):
+                for value in (False, True):
+                    self.assertIsNone(a.target_base({**q, key: value}))
+
     def setUp(self):
         self._saved_managed = set(a.MANAGED)
         self._saved_native = set(a.NATIVE)
@@ -1090,6 +1100,34 @@ assert not agent.production_step({})
         self.assertIn("`bun src/pc-queue.ts offers` por separado", fallback_sentences[0], "fallback sentence must mention separate offers fallback")
         self.assertIn("ofertas conjuntas", fallback_sentences[0], "fallback sentence must explain group offers recovery")
         self.assertNotIn("reutiliza esa lista", readme, "README must not claim the filtered legacy list is reused without offers")
+
+        for marker in ("<<<<<<<", "=======", ">>>>>>>"):
+            self.assertNotIn(marker, readme, f"tools/pc-ci/README.md must not contain merge conflict marker {marker}")
+        joint_paragraphs = [
+            p for p in readme.split("\n\n") if "Para las integraciones conjuntas," in p
+        ]
+        self.assertEqual(len(joint_paragraphs), 1, "tools/pc-ci/README.md must contain one joint-integration paragraph")
+        joint_paragraph = joint_paragraphs[0]
+        self.assertIn(
+            "(en sus modos `snapshot`, `managed`, `offers` y por defecto)",
+            joint_paragraph,
+            "joint-integration paragraph must document all read-only pc-queue.ts modes",
+        )
+        self.assertIn(
+            "el agente consulta `snapshot` (u `offers` en el respaldo y al revalidar)",
+            joint_paragraph,
+            "joint-integration paragraph must document consolidated snapshot query and offers fallback/revalidation",
+        )
+        self.assertIn(
+            "Si se retira el proyecto mientras la VM sigue en ejecución, la reserva se conserva hasta su devolución o vencimiento.",
+            joint_paragraph,
+            "joint-integration paragraph must document claim retention when a project is removed during VM execution",
+        )
+        self.assertIn(
+            "El worker vuelve a evaluar los proyectos en espera al recibir la devolución válida.",
+            joint_paragraph,
+            "joint-integration paragraph must document waiting-project re-evaluation upon valid release",
+        )
 
     def test_main_falls_back_to_separate_requests_when_stale_snapshot_refresh_fails(self):
         import subprocess

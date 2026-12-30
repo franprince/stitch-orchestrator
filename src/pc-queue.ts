@@ -153,10 +153,21 @@ export function claimGroup(db: Database, id: string, enabled: string[]) {
 }
 
 export function releaseGroup(db: Database, token: string) {
-  return (
-    hasTable(db, "pc_group_claims") &&
-    db.run("DELETE FROM pc_group_claims WHERE token=?", [token]).changes === 1
-  );
+  if (!hasTable(db, "pc_group_claims")) return false;
+  return db
+    .transaction(() => {
+      const released = db
+        .query<{ repo: string }, [string]>(
+          "DELETE FROM pc_group_claims WHERE token=? RETURNING repo",
+        )
+        .get(token);
+      if (!released) return false;
+      // Notify the worker on the same commit that makes this turn available.
+      if (hasTable(db, "project_registry"))
+        db.run("UPDATE project_registry SET completed=completed+1 WHERE repo=?", [released.repo]);
+      return true;
+    })
+    .immediate();
 }
 
 function candidates(db: Database, enabled: string[], publish: string[] = [], registered = enabled) {

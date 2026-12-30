@@ -1,5 +1,31 @@
 import { expect, test } from "bun:test";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { dispatch, poll } from "./codex-fallback";
+
+test("the PC reviewer loads with just the three files installed by the operator", () => {
+  const root = mkdtempSync(join(tmpdir(), "stitch-pc-review-"));
+  try {
+    for (const path of [
+      "tools/codex-fallback.ts",
+      "src/review/tools/fallback.ts",
+      "src/review/review-cli.ts",
+    ]) {
+      const target = join(root, path);
+      mkdirSync(dirname(target), { recursive: true });
+      copyFileSync(join(import.meta.dir, "..", path), target);
+    }
+    // Import without invoking main, so the test never claims a live review.
+    const result = Bun.spawnSync(
+      [process.execPath, "--no-env-file", "-e", 'await import("./tools/codex-fallback.ts")'],
+      { cwd: root, stderr: "pipe" },
+    );
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 const job = {
   id: "a".repeat(64),

@@ -442,6 +442,7 @@ export function recoverable(b: Batch) {
       "unexpected_file",
       "empty_result",
       "unexpected_base",
+      "invalid_diff_size",
       "diff_too_large",
       "verified_test_changed",
       "recovery_inputs_changed",
