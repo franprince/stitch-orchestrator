@@ -77,6 +77,19 @@ class Release(unittest.TestCase):
             with patch.dict(runs[index], conclusion="cancelled"), \
                     self.assertRaisesRegex(source.Cancelled, "Cancelled push checks .+ " + SHA):
                 source.verified_run(SHA)
+        # A cancelled workflow cannot hide failed or incomplete evidence.
+        for index in range(len(runs)):
+            with patch.dict(runs[index], conclusion="cancelled"):
+                sibling = runs[1-index]
+                with patch.dict(sibling, conclusion="failure"), self.assertRaisesRegex(ValueError, "Unsuccessful"):
+                    source.verified_run(SHA)
+                with patch.dict(sibling, status="queued", conclusion=None), self.assertRaises(source.PendingChecks):
+                    source.verified_run(SHA)
+                with patch.dict(sibling, path="other"), self.assertRaisesRegex(ValueError, "Waiting for CI"):
+                    source.verified_run(SHA)
+        with patch.dict(runs[0], conclusion="cancelled"), patch.dict(jobs[0], conclusion="skipped"), \
+                self.assertRaisesRegex(ValueError, "unsuccessful push job"):
+            source.verified_run(SHA)
         runs.pop()
         with self.assertRaises(ValueError):
             source.verified_run(SHA)

@@ -40,17 +40,24 @@ def prefetch(digest, sha):
     print("Verified image on VPS", sha)
 
 
+class UnhealthyWorker(ValueError):
+    """The worker explicitly reported a failed health check."""
+
+
 def public_health():
     for path, status in (("/dashboard", 200), ("/dashboard/data", 401), ("/health", 200)):
         connection = http.client.HTTPSConnection("stitch.franprince.dev", timeout=6)
         try:
             connection.request("GET", path)
             response = connection.getresponse()
+            if path == "/health" and response.status in (200, 503):
+                healthy = json.loads(response.read())["healthy"]
+                if healthy is False:
+                    raise UnhealthyWorker("Unhealthy worker")
+                require(healthy is True, "Unknown worker health")
             require(response.status == status, "Unexpected response on " + path)
             if path == "/dashboard":
                 require(response.getheader("X-Stitch-UI") == "standalone", "Worker fallback")
-            if path == "/health":
-                require(json.loads(response.read())["healthy"] is True, "Unhealthy worker")
         finally:
             connection.close()
 

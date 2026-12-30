@@ -110,41 +110,41 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
+def split_queues(managed):
+    results, errors = [], []
+    for maintainer, name in ((False, "Projects"), (True, "Maintainer")):
+        try:
+            value = worker_queue(managed=managed, maintainer=maintainer)
+            if managed:
+                if not isinstance(value, dict) or not isinstance(value.get("fallback", []), list):
+                    raise ValueError("Invalid project directory")
+            elif not isinstance(value, list) or not all(
+                    isinstance(q, dict) and isinstance(q.get("repo"), str) for q in value):
+                raise ValueError("Invalid PC offers")
+            results.append(value)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+            print(name + " queue unavailable", flush=True)
+            errors.append(exc)
+            results.append({"unavailable": True} if managed else [])
+    if len(errors) == 2:
+        raise errors[0]
+    return results
+
+
 def queue(managed=False, **operation):
     if os.environ.get("STITCH_SPLIT_WORKERS") != "1" or operation:
         return worker_queue(managed=managed, **operation)
-    # A maintainer outage cannot veto work on other projects. Only the
-    # orchestrator's own offers and verified fallback membership cross over.
+    # Each volume owns its offers. Only the orchestrator's fallback membership
+    # crosses into the projects directory. Never infer a pause from an outage.
     control = OWNER + "/" + CONTROL
-    unavailable = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
-    failure = None
-    try:
-        primary = worker_queue(managed=managed)
-    except unavailable as exc:
-        # The projects worker also goes away during its own replacement. Keep
-        # serving the orchestrator and report nothing on behalf of other projects.
-        failure = exc
-        primary = {"unavailable": True} if managed else []
-    try:
-        other = worker_queue(managed=managed, maintainer=True)
-        if managed:
-            members = [r for r in primary.get("fallback", []) if r != control]
-            if control in other.get("fallback", []):
-                members.append(control)
-            if failure:
-                print("Projects queue unavailable", flush=True)
-            return {**primary, "fallback": members}
-        own = [q for q in other if q["repo"] == control and "groupOffer" not in q]
-    except unavailable:
-        if failure:
-            raise failure
-        print("Maintainer queue unavailable", flush=True)
-        own = []
-    if failure:
-        print("Projects queue unavailable", flush=True)
+    primary, other = split_queues(managed)
     if managed:
-        return {**primary, "fallback": [r for r in primary.get("fallback", []) if r != control]}
-    return [q for q in primary if q["repo"] != control] + own
+        members = [r for r in primary.get("fallback", []) if r != control]
+        if control in other.get("fallback", []):
+            members.append(control)
+        return {**primary, "fallback": members}
+    return ([q for q in primary if q["repo"] != control]
+            + [q for q in other if q["repo"] == control and "groupOffer" not in q])
 
 
 def worker_queue(managed=False, completion=None, ack=None, recover=None, decline=None, group=None,

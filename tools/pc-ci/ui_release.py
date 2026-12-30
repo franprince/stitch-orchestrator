@@ -120,6 +120,8 @@ def verified_run(sha):
     rows = data["workflow_runs"]
     require(len(rows) == data["total_count"], "Incomplete push history")
     found = {}
+    pending = []
+    cancelled = []
     for row in rows:
         path = row["path"]
         if path not in JOBS:
@@ -127,13 +129,16 @@ def verified_run(sha):
         require(path not in found and row["head_sha"] == sha and row["event"] == "push"
                 and row["head_branch"] == "develop" and row["head_repository"]["full_name"] == REPO,
                 "Unexpected push run")
+        key = row["id"], row["run_attempt"]
+        found[path] = key
         if row["status"] in ("queued", "in_progress", "waiting", "pending", "requested"):
-            raise PendingChecks(path)
+            pending.append(path)
+            continue
         if row["status"] == "completed" and row["conclusion"] == "cancelled":
-            raise Cancelled("Cancelled push checks " + path + " " + sha)
+            cancelled.append(path)
+            continue
         require(row["status"] == "completed" and row["conclusion"] == "success",
                 "Unsuccessful push checks")
-        key = row["id"], row["run_attempt"]
         result = api("/actions/runs/%d/attempts/%d/jobs?per_page=100" % key)
         jobs = result["jobs"]
         require(len(jobs) == result["total_count"] == len(JOBS[path])
@@ -141,8 +146,13 @@ def verified_run(sha):
                 and all(j["conclusion"] == "success" and j["head_sha"] == sha and j["steps"]
                         and (j["run_id"], j["run_attempt"]) == key for j in jobs),
                 "Missing or unsuccessful push job")
-        found[path] = key
+    # A cancellation only allows an equivalent later build once all other
+    # evidence is accounted for, regardless of GitHub's result ordering.
     require(found.keys() == JOBS.keys(), "Waiting for CI and Container release")
+    if pending:
+        raise PendingChecks(", ".join(sorted(pending)))
+    if cancelled:
+        raise Cancelled("Cancelled push checks " + ", ".join(sorted(cancelled)) + " " + sha)
     return found[RELEASE]
 
 

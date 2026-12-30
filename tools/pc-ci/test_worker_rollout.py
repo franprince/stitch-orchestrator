@@ -27,6 +27,8 @@ class Evidence(unittest.TestCase):
         self.assertEqual(agent.queue(), [main, own])
         read.side_effect = [dict(fallback=["test/garden"]), dict(fallback=[control, "test/other"])]
         self.assertEqual(agent.queue(managed=True), dict(fallback=["test/garden", control]))
+        read.side_effect = [[main], [dict(pr=12)]]
+        self.assertEqual(agent.queue(), [main])
         read.side_effect = [[main], OSError()]
         self.assertEqual(agent.queue(), [main])
 
@@ -35,6 +37,8 @@ class Evidence(unittest.TestCase):
     def test_projects_outage_keeps_the_maintainer_queue(self, read):
         control = agent.OWNER + "/" + agent.CONTROL
         own = dict(repo=control, pr=5)
+        read.side_effect = [None, [own]]
+        self.assertEqual(agent.queue(), [own])
         read.side_effect = [OSError(), [own, dict(repo="test/garden")]]
         self.assertEqual(agent.queue(), [own])
         read.side_effect = [OSError(), dict(fallback=[control, "test/other"], production=dict(pr=1))]
@@ -69,6 +73,21 @@ class Evidence(unittest.TestCase):
                 source.checksum(rejected, HEAD, (12, 2), worker=True)
 
     @patch("ui_release.merged", return_value=True)
+    def test_only_packaged_worker_inputs_schedule_a_restart(self, merged):
+        def change(path):
+            history = Mock()
+            history.git.side_effect = [TIP + "\n" + LIVE, "one two", path + "\0"]
+            return worker.candidate(history, LIVE, TIP)
+        for path in ("src/review/pc/stitch-codex.service", "src/review/tools/fallback.ts",
+                     "src/review/preview.ts", "src/review/ui/panel.js", "src/fixtures/project.ts",
+                     "src/worker.test.ts", "src/review/nested/example.test.ts", "src/notes.md"):
+            self.assertIsNone(change(path), path)
+        for path in ("src/worker.ts", "src/review/manual.ts", "src/project-profiles.json",
+                     "src/integration-template.md", "src/release-template.md", "Dockerfile",
+                     "bun.lock", "package.json"):
+            self.assertEqual(change(path), worker.Candidate((TIP,), 1), path)
+
+    @patch("ui_release.merged", return_value=True)
     def test_merge_history_rejects_mixed_intermediates_and_unrelated_tips(self, merged):
         history = Mock()
         paths = {TIP: "src/worker.ts", HEAD: "src/review/manual.ts"}
@@ -80,9 +99,9 @@ class Evidence(unittest.TestCase):
                 return "one two"
             return paths[args[-1]] + "\0"
         history.git = git
-        self.assertEqual(worker.candidate(history, LIVE, TIP), (TIP, 2))
+        self.assertEqual(worker.candidate(history, LIVE, TIP), worker.Candidate((TIP,), 2))
         paths[TIP] = "src/ui/panel.js"
-        self.assertEqual(worker.candidate(history, LIVE, TIP), (HEAD, 1))
+        self.assertEqual(worker.candidate(history, LIVE, TIP), worker.Candidate((HEAD, TIP), 1))
         paths[HEAD] += "\0src/page.ts"
         self.assertIsNone(worker.candidate(history, LIVE, TIP))
         with self.assertRaises(ValueError):
@@ -120,9 +139,13 @@ class Site:
             return "busy" if self.busy else "locked"
         return "staged" if action == "stage" else action
 
+    def replica(self, digest):
+        container, revision = self.inspect(digest)
+        return container, revision, "healthy"
+
     def inspect(self, digest):
         if digest == NEW and self.failure:
-            raise ValueError("unhealthy")
+            raise worker.UnhealthyWorker("unhealthy")
         return ("before", LIVE) if digest == OLD else ("after", self.revision)
 
     def select(self, old, new, previous):
@@ -151,7 +174,7 @@ class Rollout(unittest.TestCase):
         return json.loads(self.path.read_text())
 
     @patch("worker_rollout.prefetch")
-    @patch("worker_rollout.candidate", return_value=(HEAD, 3))
+    @patch("worker_rollout.candidate", return_value=worker.Candidate((HEAD,), 3))
     @patch("ui_release.History")
     @patch("ui_release.tip", return_value=TIP)
     @patch("ui_release.release", return_value=(NEW, (1, 1)))
@@ -169,12 +192,11 @@ class Rollout(unittest.TestCase):
         self.assertEqual(self.read()["phase"], "done")
 
     @patch("worker_rollout.prefetch")
-    @patch("worker_rollout.candidate", return_value=(HEAD, 1))
+    @patch("worker_rollout.candidate", return_value=worker.Candidate((HEAD, "d" * 40, TIP), 1))
     @patch("ui_release.History")
     @patch("ui_release.tip", return_value=TIP)
     @patch("ui_release.verified_run", return_value=(1, 1))
     def test_cancelled_candidate_checks_use_the_next_equivalent_build(self, verify, tip, history, candidate, pull):
-        history.return_value.git.return_value = "\n".join([TIP, "d" * 40, HEAD, LIVE])
         tried = []
 
         def release(sha, worker=False):
@@ -208,6 +230,66 @@ class Rollout(unittest.TestCase):
         self.assertEqual(self.site.digest, OLD)
         self.assertEqual(self.site.calls, ["lock", "select", "deploy", "select", "deploy", "reverted"])
         self.assertEqual(self.read()["phase"], "reverted")
+
+    @patch("worker_rollout.prefetch", side_effect=ValueError("Unexpected image revision"))
+    @patch("worker_rollout.candidate", return_value=worker.Candidate((HEAD,), 1))
+    @patch("ui_release.History")
+    @patch("ui_release.tip", return_value=TIP)
+    @patch("ui_release.release", return_value=(NEW, (1, 1)))
+    def test_failed_download_never_stages_or_renews_a_candidate(self, release, tip, history, candidate, pull):
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "revision"):
+                worker.run(self.site, self.root, True)
+        self.assertEqual(self.site.calls, [])
+        self.assertFalse(self.path.exists())
+
+    @patch("worker_rollout.time.sleep")
+    @patch("worker_rollout.remote")
+    @patch("worker_rollout.public_health")
+    def test_only_explicit_failure_confirms_a_bad_replica(self, public, remote, sleep):
+        site = object.__new__(worker.WorkerSite)
+        site.service = "worker"
+        container = "1" * 64
+        for health in ("starting", "unhealthy", "healthy"):
+            remote.return_value = f"{container} {source.IMAGE}@{NEW} {health} {HEAD}"
+            if health == "starting":
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    worker.healthy(site, NEW, HEAD, dict(sha=HEAD, token="2" * 32))
+            elif health == "unhealthy":
+                self.assertIsNone(worker.healthy(site, NEW, HEAD, dict(sha=HEAD, token="2" * 32)))
+            else:
+                self.assertEqual(site.inspect(NEW), (container, HEAD))
+        public.assert_called_once()
+
+    @patch("worker_rollout.time.sleep")
+    def test_ssh_outage_reconciles_the_same_deployment_without_rollback(self, sleep):
+        inspect = self.site.inspect
+
+        def offline(digest):
+            if digest == NEW:
+                raise TimeoutError("SSH unavailable")
+            return inspect(digest)
+        with patch.object(self.site, "inspect", offline), self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            worker.rollout(self.site, self.path, self.state, lambda: True)
+        self.assertEqual(self.read()["phase"], "deploy")
+        self.assertEqual(self.site.digest, NEW)
+        with patch.object(self.site, "control", side_effect=OSError()), self.assertRaisesRegex(
+                RuntimeError, "unconfirmed"):
+            worker.recover(self.site, self.path, self.read())
+        worker.recover(self.site, self.path, self.read())
+        self.assertEqual(self.site.calls, ["lock", "select", "deploy", "done"])
+
+    def test_pre_dispatch_abort_follows_the_volume_but_checks_the_live_revision(self):
+        with patch.object(self.site, "inspect", return_value=("replacement", LIVE)), \
+                patch.object(self.site, "control", wraps=self.site.control) as control, \
+                self.assertRaisesRegex(RuntimeError, "Stale worker"):
+            worker.rollout(self.site, self.path, self.state, lambda: True)
+        control.assert_called_with("replacement", "abort", HEAD, self.state["token"])
+        self.assertEqual(self.read()["phase"], "aborted")
+        with patch.object(self.site, "replica", return_value=("manual", TIP, "healthy")), \
+                self.assertRaisesRegex(ValueError, "changed before abort"):
+            worker.recover(self.site, self.path, dict(self.state, phase="reserve"))
+        self.assertEqual(self.site.calls, ["lock", "abort"])
 
     def test_changed_tip_before_post_undoes_selection(self):
         fresh = Mock(side_effect=[True, False])

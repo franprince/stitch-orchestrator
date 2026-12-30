@@ -9,50 +9,63 @@ import runpy
 import secrets
 import sys
 import time
+from typing import NamedTuple
 
 HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME))
 import ui_release as source
 from ui_release import DIGEST, IMAGE, SHA, require
-from ui_rollout import PROBES, TERMINAL, prefetch, public_health, save, wait_for
+from ui_rollout import PROBES, TERMINAL, UnhealthyWorker, prefetch, public_health, save, wait_for
+
+
+class Candidate(NamedTuple):
+    builds: tuple[str, ...]  # Latest backend merge, then equivalent builds in order.
+    count: int
+
+
+def backend_input(path):
+    # Keep in sync with the worker Dockerfile and .dockerignore. The separate
+    # dashboard and the PC's own utilities cannot schedule a worker restart.
+    if path in {"Dockerfile", "bun.lock", "package.json", ".dockerignore",
+                "src/project-profiles.json", "src/release-template.md", "src/integration-template.md"}:
+        return True
+    if path in source.BUILD or path.endswith(".test.ts"):
+        return False
+    if path.startswith("src/review/"):
+        return path != "src/review/preview.ts" and not path.startswith(
+            ("src/review/pc/", "src/review/tools/", "src/review/ui/"))
+    return bool(re.fullmatch(r"src/[^/]+[.]ts", path))
 
 
 def candidate(history, live, tip):
     """Every intervening change is accounted for, even across a PC outage."""
     chain = history.git("rev-list", "--first-parent", tip).splitlines()
     require(live in chain, "Worker outside develop history")
-    changes = []
-    for sha in chain[:chain.index(live)]:
+    count = 0
+    builds = ()
+    for index, sha in enumerate(chain[:chain.index(live)]):
         parents = history.git("show", "-s", "--format=%P", sha).split()
         require(source.merged(sha, parents), "Unverified develop merge " + sha)
         paths = history.git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha).split("\0")
         ui = any(p in source.BUILD or p.startswith(("src/ui/", "src/review/ui/")) for p in paths)
-        backend = any(p in {"Dockerfile", "bun.lock", "package.json", ".dockerignore"}
-                      or (p.startswith("src/") and not p.endswith(".test.ts")
-                          and p not in source.BUILD and not p.startswith(("src/ui/", "src/review/ui/")))
-                      for p in paths)
+        backend = any(backend_input(p) for p in paths)
         if (ui and backend) or "src/dashboard-http.ts" in paths or source.RELEASE in paths:
             return None  # Mixed contracts and changes to publication need manual coordination.
         if backend:
-            changes.append(sha)
-    return (changes[0], len(changes)) if changes else None
+            if not count:
+                builds = tuple(reversed(chain[:index + 1]))
+            count += 1
+    return Candidate(builds, count) if builds else None
 
 
-def published(history, sha, tip):
-    """A newer push can displace a pending run in the same concurrency group, and
-    that commit never gets an image. Every later merge up to the tip leaves the
-    backend unchanged, so the first one with completed checks carries the same backend."""
-    try:
-        return (sha, *source.release(sha, worker=True))
-    except source.Cancelled as cancelled:
-        print(cancelled)
-    chain = history.git("rev-list", "--first-parent", tip).splitlines()
-    for commit in reversed(chain[:chain.index(sha)]):
+def published(builds):
+    """Only cancellations may fall forward within the verified first-parent chain."""
+    for sha in builds:
         try:
-            return (commit, *source.release(commit, worker=True))
+            return (sha, *source.release(sha, worker=True))
         except source.Cancelled as cancelled:
             print(cancelled)
-    raise ValueError("No completed push checks for the worker candidate " + sha)
+    raise ValueError("No completed push checks for the worker candidate " + builds[0])
 
 
 def remote(command):
@@ -87,7 +100,7 @@ class WorkerSite:
         require(rows and rows[0]["deploymentId"] == previous and all(r["status"] in TERMINAL for r in rows)
                 and self.config() == digest, "Intervening worker change")
 
-    def inspect(self, digest):
+    def replica(self, digest):
         result = remote(
             "id=$(sudo -n docker ps -q --no-trunc --filter volume=stitch-orchestrator-state "
             "--filter label=com.docker.swarm.service.name=" + self.service + ")\n"
@@ -95,7 +108,14 @@ class WorkerSite:
             "{{index .Config.Labels \"org.opencontainers.image.revision\"}}' \"$id\"")
         container, image, health, revision = result.split()
         require(re.fullmatch("[a-f0-9]{64}", container) and image == IMAGE + "@" + digest
-                and health == "healthy" and SHA.fullmatch(revision), "Unexpected running worker")
+                and SHA.fullmatch(revision), "Unexpected running worker")
+        return container, revision, health
+
+    def inspect(self, digest):
+        container, revision, health = self.replica(digest)
+        if health == "unhealthy":
+            raise UnhealthyWorker("Docker reports an unhealthy worker")
+        require(health == "healthy", "Worker health not ready")
         public_health()
         return container, revision
 
@@ -118,16 +138,22 @@ class WorkerSite:
 
 
 def healthy(site, digest, sha, state):
-    for _ in range(PROBES):
+    # Dokploy can be reachable while SSH or the public route is down. Only a
+    # negative health report after the grace period authorizes a rollback.
+    for attempt in range(PROBES):
         try:
             container, revision = site.inspect(digest)
-            if (revision == sha and site.control(container, "check", state["sha"],
-                                                 state["token"]) == "confirmed"):
-                return container
-        except Exception:
-            pass  # Allow Swarm, health checks and routing to settle.
+            require(revision == sha, "Unexpected worker revision")
+            require(site.control(container, "check", state["sha"], state["token"]) == "confirmed",
+                    "Unconfirmed reservation")
+            return container
+        except UnhealthyWorker:
+            if attempt == PROBES - 1:
+                return None
+        except Exception as exc:
+            if attempt == PROBES - 1:
+                raise RuntimeError("Worker health unconfirmed, retrying reconciliation") from exc
         time.sleep(5)
-    return None
 
 
 def finish(site, path, state, container, result):
@@ -152,7 +178,11 @@ def recover(site, path, state):
         if state["phase"] == "select" and site.config() == new:
             site.select(new, old, previous)
         site.check(old, previous)
-        finish(site, path, state, state["container"], "abort")
+        # Swarm may have replaced the container while keeping the volume.
+        # Abort only on the original image and revision, with the same token.
+        container, revision, _ = site.replica(old)
+        require(revision == state["live"], "Worker changed before abort")
+        finish(site, path, state, container, "abort")
         return
     if state["phase"] == "deploy":
         current, ok = wait_for(site, title, previous)
@@ -232,21 +262,22 @@ def run(site, root, apply):
         if apply and source.tip() == tip:
             site.control(container, "clear", live)
         return
-    target, count = change
+    target = change.builds[0]
     if last.get("phase") == "reverted" and last.get("candidate", last["sha"]) == target:
         print("Already reverted", last["sha"])
         return
-    sha, new, key = published(history, target, tip)
+    sha, new, key = published(change.builds)
     require(old != new and source.tip() == tip, "Stale worker selection")
-    print("Verified worker candidate", sha, new, count)
+    print("Verified worker candidate", sha, new, change.count)
     if not apply:
         return
-    staged = site.control(container, "stage", sha, live, str(count))
+    if last.get("phase") != "waiting" or last.get("new") != new:
+        prefetch(new, sha)
+        require(source.tip() == tip, "Superseded during download")
+    staged = site.control(container, "stage", sha, live, str(change.count))
     if staged in {"done", "reverted"}:
         return
     require(staged == "staged", "Unconfirmed worker queue")
-    if last.get("phase") != "waiting" or last.get("new") != new:
-        prefetch(new, sha)
     state = dict(old=old, live=live, new=new, sha=sha, candidate=target, previous=previous,
                  container=container)
     rollout(site, path, state, lambda: source.verified_run(sha) == key and source.tip() == tip)
