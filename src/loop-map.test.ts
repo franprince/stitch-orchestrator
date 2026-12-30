@@ -8,10 +8,11 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
-import { fingerprint } from "./loop-effects";
 import { loopBatches } from "./loop-map";
 import { classify } from "./metrics";
+import { ensureBatchState } from "./project-evidence";
 import { fullName } from "./queue";
+import { fingerprint } from "./review/receipts";
 
 const repo = "bookmark-save";
 const workspace = "private-workspace";
@@ -39,6 +40,7 @@ function source(num: number, state = "OPEN"): ClassifiedRow {
 }
 function store() {
   const db = new Database();
+  ensureBatchState(db);
   db.run(
     "CREATE TABLE loop_effects(id TEXT,repo TEXT,kind TEXT,subject TEXT,created INTEGER,state TEXT,result TEXT); CREATE TABLE loop_checks(repo TEXT,pr INTEGER,data TEXT,requested INTEGER);",
   );
@@ -53,7 +55,16 @@ function store() {
       result,
     ]);
   }
-  return { db, add };
+  db.run("CREATE TABLE loop_imports(repo TEXT PRIMARY KEY,workspace TEXT);");
+  db.run("INSERT INTO loop_imports VALUES(?,?)", [repo, workspace]);
+  const select = (row: ClassifiedRow) => {
+    db.run("INSERT OR REPLACE INTO project_batch_state VALUES(?,?,?)", [
+      repo,
+      workspace,
+      JSON.stringify({ since: Date.now(), separate: [{ pr: row.num, sha: row.sha }] }),
+    ]);
+  };
+  return { db, add, select };
 }
 
 test("individual Loop batches require the worker receipt plus a confirmed merge and never expose a workspace or vote text", () => {
@@ -84,8 +95,8 @@ test("individual Loop batches require the worker receipt plus a confirmed merge 
     }),
   );
   const before = db.query("SELECT total_changes()").get();
-  expect(loopBatches(db, rows, [repo])).toHaveLength(0);
-  const batches = loopBatches(db, rows, []);
+
+  const batches = loopBatches(db, rows);
   expect(db.query("SELECT total_changes()").get()).toEqual(before);
   expect(batches).toHaveLength(1);
   const [batch] = batches;
@@ -112,13 +123,14 @@ test("individual Loop batches require the worker receipt plus a confirmed merge 
 });
 
 test("only assigned live Loop work leaves Sin lote and previous revisions cannot supply the review or CI", () => {
-  const { db, add } = store();
+  const { db, add, select } = store();
   const open = { ...source(15), loopPR: true };
   const wait = {
     ...source(16),
     loopPR: true,
     processing: { status: "blocked" as const, reason: "Falta evidencia" },
   };
+  select(wait);
   const rows = [open, wait, source(17), { ...source(18), loopPR: true, base: "main" }];
   add(
     "routine-review",
@@ -135,19 +147,29 @@ test("only assigned live Loop work leaves Sin lote and previous revisions cannot
     15,
     JSON.stringify({ repo: fullName(repo), pr: 15, head: base, run: 123 }),
   ]);
-  const batches = loopBatches(db, rows, []);
-  expect(batches).toHaveLength(2);
+  const batches = loopBatches(db, rows);
+  expect(batches).toHaveLength(1);
   expect(batches[0].ciUrl).toBeUndefined();
-  expect(batches[0].verdict).toBe("pending");
-  expect(batches[1].verdict).toBe("blocked");
-  expect(batches[1].loop?.detail).toContain("Falta evidencia");
+  expect(rows[0].batchId).toBeUndefined();
+  expect(batches[0].verdict).toBe("blocked");
+  expect(batches[0].loop?.detail).toContain("Falta evidencia");
+  const repairing = {
+    ...wait,
+    batchId: undefined,
+    processing: { status: "active" as const, reason: "Stitch está trabajando." },
+  };
+  expect(loopBatches(db, [repairing])[0]).toMatchObject({
+    state: "awaiting",
+    verdict: "blocked",
+    loop: { detail: "Stitch está trabajando." },
+  });
   expect(queryBatches(batches, rows, new URLSearchParams("q=evidencia")).total).toBe(1);
   expect(queryPRs(rows, batches, new URLSearchParams("loose=1")).items.map((r) => r.num)).toEqual([
-    17, 18,
+    15, 17, 18,
   ]);
   expect(computeSummary([repo], rows, batches)[repo]).toMatchObject({
     open: 4,
-    unassigned: 2,
+    unassigned: 3,
     integratedBatches: 0,
   });
   db.close();
@@ -159,10 +181,14 @@ test("active and merged Loop groups share one identity and require exact members
   const id = fingerprint(workspace, base, members).slice(0, 32);
   const head = source(19).sha;
   const active = { id, base, created: 1200, members, pr: 19, head };
-  db.run("CREATE TABLE bookmark_groups(workspace TEXT,data TEXT)");
-  db.run("INSERT INTO bookmark_groups VALUES(?,?)", [workspace, JSON.stringify({ active })]);
+
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    repo,
+    workspace,
+    JSON.stringify({ active }),
+  ]);
   const rows = [source(7), source(8), source(19)];
-  const live = loopBatches(db, rows, []);
+  const live = loopBatches(db, rows);
   expect(live).toHaveLength(1);
   expect(live[0]).toMatchObject({ id, pr: 19, state: "checking" });
   expect(rows[2].originBatchId).toBe(id);
@@ -171,7 +197,7 @@ test("active and merged Loop groups share one identity and require exact members
     open: 2,
     unassigned: 0,
   });
-  db.run("DROP TABLE bookmark_groups");
+  db.run("DROP TABLE project_batch_state");
   const done = [
     source(7, "MERGED"),
     source(8, "MERGED"),
@@ -190,10 +216,10 @@ test("active and merged Loop groups share one identity and require exact members
     }),
   ]);
   add("group-open", workspace, "19", id);
-  expect(loopBatches(db, done, [])).toHaveLength(0);
+  expect(loopBatches(db, done)).toHaveLength(0);
   add("group-merge", workspace, merge, id);
-  expect(loopBatches(db, [{ ...done[0], sha: base }, done[1], done[2]], [])).toHaveLength(0);
-  const merged = loopBatches(db, done, []);
+  expect(loopBatches(db, [{ ...done[0], sha: base }, done[1], done[2]])).toHaveLength(0);
+  const merged = loopBatches(db, done);
   expect(merged).toHaveLength(1);
   expect(merged[0].items.map((i) => i.pr)).toEqual([8, 7]);
   expect(merged[0].loop?.merge).toBe(merge);
@@ -204,15 +230,14 @@ test("active and merged Loop groups share one identity and require exact members
 });
 
 test("live PC requests outrank the generic CI hold only for the reviewed revision and expire without crediting a pass", () => {
-  const { db, add } = store();
+  const { db, add, select } = store();
+  select(source(24));
   const pr = 24,
     head = source(pr).sha;
   const project = () =>
-    loopBatches(
-      db,
-      [{ ...source(pr), loopPR: true, processing: { status: "blocked", reason: "CI pendiente" } }],
-      [],
-    )[0];
+    loopBatches(db, [
+      { ...source(pr), loopPR: true, processing: { status: "blocked", reason: "CI pendiente" } },
+    ])[0];
   add(
     "routine-review",
     repo + "/" + pr,
@@ -249,4 +274,13 @@ test("live PC requests outrank the generic CI hold only for the reviewed revisio
   expect(project().state).toBe("checking");
   expect(project().waitingOnPC).toBeUndefined();
   db.close();
+});
+
+test("an open task without a selection stays unassigned on every project", () => {
+  const { db } = store();
+  const rows = ["bookmark-save", "garden", "nihongo-renshuu", "stitch-orchestrator"].map(
+    (repo) => ({ ...source(18), repo, loopPR: true }),
+  );
+  expect(loopBatches(db, rows)).toEqual([]);
+  expect(queryPRs(rows, [], new URLSearchParams("loose=1")).total).toBe(4);
 });

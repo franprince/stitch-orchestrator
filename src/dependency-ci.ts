@@ -12,11 +12,12 @@ import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
-import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
+import { managedJobs, managedWorkflow, trustedWorkflow } from "./managed-ci";
 import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
-import { builtins, fullName } from "./queue";
+import { projectProfile } from "./project-profiles";
+import { fullName } from "./queue";
 
 export type FailedJob = {
   workflow: string;
@@ -86,10 +87,12 @@ export async function dependencyCI(
       return blocked;
     latest.set(r.path, Math.max(r.id, latest.get(r.path) ?? 0));
   }
-  const managed = !Object.hasOwn(builtins, repo) && repo !== ownRepo && latest.has(managedWorkflow);
-  if (managed && !(await trustedCI(api, base, head))) return blocked;
+  const managed =
+    projectProfile(repo).fallback === "discover" && repo !== ownRepo && latest.has(managedWorkflow);
+  const workflow = managed ? await trustedWorkflow(api, base, head) : undefined;
+  if (managed && !workflow) return blocked;
   if (inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
-  const custom = !managed && repo !== "asaichi-coffee";
+  const custom = !managed && !projectProfile(repo).releaseRunner;
   for (const path of required.keys()) if (!latest.has(path)) return blocked;
   for (const cursor of floor) {
     const id = latest.get(cursor.workflow) ?? 0;
@@ -158,7 +161,7 @@ export async function dependencyCI(
       return blocked;
     const shared = managed && r.path === managedWorkflow;
     const store =
-      (shared || repo === "asaichi-coffee") &&
+      (shared || projectProfile(repo).releaseRunner) &&
       required.has(r.path) &&
       r.head_repository.private === true;
     const retry =
@@ -170,7 +173,7 @@ export async function dependencyCI(
     const direct =
       shared &&
       store &&
-      repo === "bookmark-save" &&
+      workflow?.direct &&
       branch.startsWith("stitch/") &&
       (r.run_attempt === 1 || retry) &&
       r.pull_requests?.length === 1 &&

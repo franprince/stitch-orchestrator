@@ -65,3 +65,28 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 - [x] Keep the existing admission and CI checks intact. Update operator and PC documentation and panel help.
 
 - [x] Verify exclusive group progress across polls, queued repairs and resumed selection.
+
+- [x] Replay inherited tasks, restart, and PC offer admission after the last task completes.
+
+- [x] Verify the scheduler hands fresh compatible offers to selection before unrelated work, still admits up to four members and lets repairs proceed when no group can form.
+
+- [x] Exercise an approved individual followed by another repair, missing and unrelated approvals, workspace isolation, expiry and feedback admission through a restart.
+
+## Shared project turns
+
+- [x] Use the registry to select CI candidates and preserve verified workflow and runner restrictions. Resolve active groups by workspace.
+
+## Group selection after an interruption
+
+- [x] Reproduce a lost collection window and an unrelated repair taking a ready turn. Check recovery across a restart, changed inputs, stale waits, eligible individual checks and compatible alternatives.
+
+## Independent PR review and evidence renewal
+
+- [x] Verify queue availability and exclusion with actual task and review claims.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
+## Integration gate
+
+- [x] Verify equivalent profiles under unrelated names, skipped jobs, stale inputs and replacement gate decisions.
+- [x] Run offline PC dispatcher and worker tests. Exercise installation profiles independently of repository membership.

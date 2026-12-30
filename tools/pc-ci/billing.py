@@ -1,13 +1,12 @@
-"""Route private Bookmark Save Loop checks. Only the dispatcher starts guests."""
+"""Route private managed Loop checks. Only the dispatcher starts guests."""
 import base64
 import datetime
 import re
 import time
 
 import agent
-from enroll import OWNER, WORKFLOW, VERIFY, TEMPLATE
+from enroll import WORKFLOW, VERIFY, TEMPLATE
 
-REPO = OWNER + "/bookmark-save"
 NAME = "STITCH_PC_BILLING"
 WINDOW = 3600
 MANUAL = "pc:manual"
@@ -37,14 +36,17 @@ def refusal(repo, run, get, now):
         return created + WINDOW
 
 
-def route(directory):
-    enabled = REPO in directory.get("billingRouting", [])
-    return enabled, enabled and REPO in directory.get("pcOnly", [])
+def routes(directory):
+    active = agent.projects(directory) & agent.projects(directory, "billingRouting")
+    manual = active & agent.projects(directory, "pcOnly")
+    # Previously verified imports can only lose a stale route while inactive.
+    known = agent.projects(directory, "billingManaged") | active
+    return {repo: (repo in active, repo in manual) for repo in sorted(known)}
 
 
-def reconcile(enabled, api, now, pc_only=False, current=None):
+def reconcile(repo, enabled, api, now, pc_only=False, current=None):
     def get(path):
-        return api(REPO, path)
+        return api(repo, path)
 
     variables = get("/actions/variables?per_page=100")
     if len(variables["variables"]) != variables["total_count"]:
@@ -52,16 +54,20 @@ def reconcile(enabled, api, now, pc_only=False, current=None):
     entry = next((v for v in variables["variables"] if v["name"] == NAME), None)
 
     def write(value):
+        info = get("")
+        if (info["full_name"] != repo or info["private"] is not True or info["fork"]
+                or info["archived"] or info["disabled"]):
+            return
         if current and current() != (enabled, pc_only):
             return
         if value is None:
-            api(REPO, "/actions/variables/" + NAME, method="DELETE")
+            api(repo, "/actions/variables/" + NAME, method="DELETE")
             return "github"
         data = {"name": NAME, "value": value}
         if entry:
-            api(REPO, "/actions/variables/" + NAME, data, "PATCH")
+            api(repo, "/actions/variables/" + NAME, data, "PATCH")
         else:
-            api(REPO, "/actions/variables", data, "POST")
+            api(repo, "/actions/variables", data, "POST")
         return "pc"
 
     manual = entry and entry["value"] == MANUAL
@@ -76,10 +82,6 @@ def reconcile(enabled, api, now, pc_only=False, current=None):
     if pc_only:
         if manual:
             return
-        info = get("")
-        if (info["full_name"] != REPO or info["private"] is not True or info["fork"]
-                or info["archived"] or info["disabled"]):
-            return
         base = get("/branches/develop")["commit"]["sha"]
         if base64.b64decode(get("/contents/" + WORKFLOW + "?ref=" + base)["content"]) != TEMPLATE:
             return
@@ -93,7 +95,7 @@ def reconcile(enabled, api, now, pc_only=False, current=None):
     if not runs["workflow_runs"]:
         return
     run = runs["workflow_runs"][0]
-    until = refusal(REPO, run, get, now)
+    until = refusal(repo, run, get, now)
     if not until:
         return
     base = get("/branches/develop")["commit"]["sha"]
@@ -104,15 +106,24 @@ def reconcile(enabled, api, now, pc_only=False, current=None):
 
 
 def main():
-    # Fixed repository even when paused, so a stale route can be cleared.
-    def current():
-        return route(agent.queue(managed=True))
+    directory = routes(agent.queue(managed=True))
+    failed = []
+    for repo, (enabled, pc_only) in directory.items():
+        agent.MANAGED.add(repo)
+        try:
+            def current():
+                return routes(agent.queue(managed=True)).get(repo)
 
-    enabled, pc_only = current()
-    agent.MANAGED.add(REPO)
-    result = reconcile(enabled, agent.api, int(time.time()), pc_only, current)
-    if result:
-        print("Billing route", REPO, result)
+            result = reconcile(repo, enabled, agent.api, int(time.time()), pc_only, current)
+            if result:
+                print("Billing route", repo, result)
+        except Exception as error:
+            print("Billing route deferred", repo, type(error).__name__)
+            failed.append(repo)
+        finally:
+            agent.MANAGED.discard(repo)
+    if failed:
+        raise RuntimeError("Billing route verification failed for " + ", ".join(failed))
 
 
 if __name__ == "__main__":

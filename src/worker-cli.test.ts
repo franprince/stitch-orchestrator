@@ -3,8 +3,8 @@ import { resolveBatch } from "./auto-recovery";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
 import { batchSummaries } from "./metrics";
-import type { PrimaryReview, ReviewCall } from "./primary-review";
 import { fullName, Queue } from "./queue";
+import type { PrimaryReview, ReviewCall } from "./review/primary-review";
 import type { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";

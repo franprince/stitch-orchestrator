@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
-import { claimCodex } from "./codex-queue";
 import { projects } from "./dependency-review";
 import type { API } from "./github";
-import { githubFeedback } from "./github-review";
 import { ownRepo } from "./loop-api";
 import { LoopApps } from "./loop-apps";
-import { LoopEffects } from "./loop-effects";
-import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
+import { githubFeedback } from "./review/github-review";
+import { prepareReview } from "./review/primary-review";
+import { LoopEffects } from "./review/receipts";
+import { claimCodex } from "./review/workstation";
 import { fromGitHub } from "./review-patch";
 import { ensureWorkerSchema } from "./schema";
 
@@ -130,6 +130,10 @@ test("Codex rechecks imported apps before handing off a queued review", async ()
   ]);
   expect(await claimCodex(db, env, () => api)).toBeNull();
   db.run("UPDATE batches SET data=json_set(data,'$.state','done') WHERE id='active'");
+  db.run("CREATE TABLE loop_busy(repo TEXT PRIMARY KEY)");
+  db.run("INSERT INTO loop_busy VALUES(?)", [repo]);
+  expect(await claimCodex(db, env, () => api)).toBeNull();
+  db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
   const job = await claimCodex(db, env, () => api);
   expect(job).not.toBeNull();
   expect(job?.id).toBe("a".repeat(64));
@@ -278,8 +282,8 @@ test("claimCodex caches branches/develop per repo for initial filtering, skips i
     `pulls/${validPr}`,
     "branches/develop",
   ]);
-  // 4 snapshot queries + 6 controls.guard() pause checks + 4 fresh take() readiness queries + 4 ownership table probes = 18.
-  expect(readinessQueries).toBe(18);
+  // The seven additional registry/capacity probes are constant across offers.
+  expect(readinessQueries).toBe(27);
 });
 
 test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {

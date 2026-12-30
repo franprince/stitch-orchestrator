@@ -3,14 +3,14 @@ import { previewCloud } from "../tools/review-cloud";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { type API, GitHubError } from "./github";
-import { githubFeedback } from "./github-review";
 import { batchSummaries, classify, summarize } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import { defaults } from "./review-model";
-import { remoteReviewTimeout } from "./review-report";
-import { reviewTarget } from "./review-requests";
+import { githubFeedback } from "./review/github-review";
+import { defaults } from "./review/review-model";
+import { remoteReviewTimeout } from "./review/review-report";
+import { reviewTarget } from "./review/review-requests";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);

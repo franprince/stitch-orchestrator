@@ -2,11 +2,13 @@
 
 El worker comprueba los jobs de GitHub Actions tras la revisión. Si un job obligatorio de un repo privado falla sin ejecutar pasos ni recibir un runner, guarda el intento y los identificadores en SQLite. La espera libera capacidad para otros proyectos. Cuando se usa el PR original, el proyecto espera hasta dos horas desde el pedido de CI para iniciar otro lote y el worker sigue comprobando el resultado aunque venza ese plazo. Un cambio en `develop` exige otra revisión y un CI nuevo.
 
-El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesión local de `gh` para confirmar la anotación de facturación de cada fallo, el workflow, la rama, la base y la punta. Solo entonces agrega `stitch-ci-pc`. Un fallo real conserva la corrección habitual. Cada job de la nueva ejecución usa una VM descartable, de a una, con una etiqueta exclusiva para esa ejecución y registro JIT del repositorio. Cada lote nuevo empieza en GitHub.
+El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesión local de `gh` para confirmar la anotación de facturación de cada fallo, el workflow, la rama, la base y la punta. Solo entonces agrega `stitch-ci-pc`. Un fallo real conserva la corrección habitual. Cada job de la nueva ejecución usa una VM descartable, de a una, con una etiqueta exclusiva para esa ejecución y registro JIT del repositorio. Sin una ruta directa verificada, cada lote empieza en GitHub.
 
 En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir los PRs de ese proyecto de la cola de respaldo. **GitHub con respaldo en la PC** vuelve a habilitar la consulta. El ajuste no cancela trabajos en curso ni altera los checks necesarios, la instalación de workflows, la revisión con Codex, las releases o el post-merge.
 
-## Ruta directa de Bookmark Save
+## Ruta directa por proyecto
+
+El worker verifica que cada proyecto privado tenga el workflow activo y la [plantilla exacta](../../src/review/pc/stitch-ci.yml) en `develop`. La cola informa por separado los proyectos habilitados para la ruta directa, los que eligieron **Siempre PC** y los que tuvieron una ruta antes. El timer solo puede retirar la variable de una ruta inactiva. Si el proyecto se quita, se pausa o pierde la plantilla, deja de recibir pedidos directos. Si falla la consulta de un proyecto, el timer sigue con los demás.
 
 Si los resultados de combinación de GitHub quedaron desactualizados, el worker puede pedir a GitHub que incorpore `develop` en las ramas seleccionadas, sin forzar y con el commit esperado. Solo lo hace después de validar las bases y los requisitos de la actualización individual. Cada commit nuevo vuelve a revisión. La PC debe verificar el lote nuevo antes de integrar.
 
@@ -14,28 +16,30 @@ Si Stitch vuelve a poner en curso la tarea al recibir una confirmación de CI, e
 
 Cuando el worker identifica una regla de ESLint que un recordatorio anterior omitió, vuelve a pedir una revisión con esa evidencia. La regla solo permite revisar el cambio. El agente sigue verificando el PR, el commit, la base y la ejecución completa del job.
 
-En Bookmark Save, Actions puede mostrar la ejecución como `pending` aunque el job `Stitch verify` esté en `queued`. Para la primera ejecución directa, el worker y la PC comprueban que sea el único job, que no tenga runner asignado y que coincidan la etiqueta, el PR, la base y el commit. Esto permite gestionar la espera. La integración sigue requiriendo pruebas exitosas.
+Con la ruta directa, Actions puede mostrar la ejecución como `pending` aunque el job `Stitch verify` esté en `queued`. Para la primera ejecución directa, el worker y la PC comprueban que sea el único job, que no tenga runner asignado y que coincidan la etiqueta, el PR, la base y el commit. Esto permite gestionar la espera. La integración sigue requiriendo pruebas exitosas.
 
-Si en Bookmark Save falla únicamente el paso `Install media test dependencies`, el worker distingue la instalación fallida de un fallo en las pruebas del proyecto. Ambos bloquean la integración. El worker separa los lotes afectados y puede pedir a la tarea original que vuelva a verificar el cambio. La PC sigue exigiendo un resultado exitoso de `Run project checks`.
+Si en el CI administrado falla únicamente el paso `Install media test dependencies`, el worker distingue la instalación fallida de un fallo en las pruebas del proyecto. Ambos bloquean la integración. El worker separa los lotes afectados y puede pedir a la tarea original que vuelva a verificar el cambio. La PC sigue exigiendo un resultado exitoso de `Run project checks`.
 
-En **Configuración → Proyectos → Bookmark Save → CI de pull requests**, elegí **Siempre PC** para que los nuevos checks de ramas internas `stitch/` usen la PC sin esperar un rechazo de facturación. El timer escribe `pc:manual` en `STITCH_PC_BILLING` después de verificar el repositorio privado y la plantilla de `develop`. La preferencia se guarda por proyecto. El marcador no vence y tampoco concede una aprobación. Si la PC no está disponible, los jobs esperan. Los cambios requieren sincronización con GitHub y no redirigen jobs existentes.
+En **Configuración → Proyectos → CI de pull requests**, elegí **Siempre PC** para que los nuevos checks de ramas internas `stitch/` usen la PC sin esperar un rechazo de facturación. El timer escribe `pc:manual` en `STITCH_PC_BILLING` después de verificar el repositorio privado y la plantilla de `develop`. La preferencia se guarda por proyecto. El marcador no vence y tampoco concede una aprobación. Si la PC no está disponible, los jobs esperan. Los cambios requieren sincronización con GitHub y no redirigen jobs existentes.
 
-**Solo GitHub** quita la ruta directa y el respaldo de PRs. Una pausa retira la ruta hasta que se reanude el proyecto. Al volver a **Automático**, el timer quita el marcador manual y retoma la detección habitual. Antes de volver a una versión anterior, seleccioná Automático y verificá que `pc:manual` haya desaparecido. Actualizá `billing.py` entre ejecuciones del timer junto con el worker y el panel. La plantilla y el agente actuales ya reconocen el prefijo `pc:`.
+**Solo GitHub** quita la ruta directa y el respaldo de PRs. Una pausa retira la ruta hasta que se reanude el proyecto. Al volver a **Automático**, el timer quita el marcador manual y retoma la detección habitual. Antes de volver a una versión anterior, seleccioná Automático y verificá que `pc:manual` haya desaparecido. Actualizá el agente y el timer junto con el worker y el panel para que interpreten la misma lista de proyectos.
 
 En Automático, el timer de usuario `stitch-billing.timer` consulta al worker y a GitHub cada minuto. Ante un rechazo de facturación verificado en el último PR de Stitch del proyecto privado, registra el run y su vencimiento en la variable de Actions `STITCH_PC_BILLING`. La hora se calcula desde el inicio del intento alojado. El timer borra la variable al vencer el plazo de una hora, al pausar el proyecto o al elegir **Solo GitHub**. Requiere la PC conectada, acceso SSH al worker y permisos locales de escritura de variables del repositorio. Un reinicio conserva la hora original.
 
-Si Stitch actualiza con `develop` el PR de Bookmark Save que tiene el turno individual, reserva ese turno hasta 15 minutos desde el pedido confirmado para revisar el nuevo commit. Si vence el plazo o cambia otra vez el commit, sigue con la cola. La aprobación y el CI del commit anterior no se trasladan. Los lotes independientes que deban separarse se agregan al final de la cola individual.
+Si Stitch actualiza con `develop` el PR que tiene el turno individual, reserva ese turno hasta 15 minutos desde el pedido confirmado para revisar el nuevo commit. Si vence el plazo o cambia otra vez el commit, sigue con la cola. La aprobación y el CI del commit anterior no se trasladan. Los lotes independientes que deban separarse se agregan al final de la cola individual.
 
-La cola de Bookmark Save toma las aprobaciones y los pedidos de corrección de Codex ya confirmados en la PC. No busca ramas de Claude para esos resultados. El worker selecciona primero los PRs aprobados de Bookmark Save y pide un único job para la rama temporal `stitch/integration-…` de cada conjunto. Conserva la selección en `bookmark_groups` y los comprobantes de publicación en `loop_effects`. La PC exige la solicitud del worker para el PR de integración. Una etiqueta en cola en un PR original no autoriza otra VM. Una espera individual por facturación puede quedar pendiente mientras se verifica un lote independiente. Mientras se valida el lote, solo se comprueban sus integrantes. Los demás PRs y correcciones esperan. El agente sigue ejecutando una VM por vez.
+La cola toma las aprobaciones y los pedidos de corrección de Codex ya confirmados en la PC. No busca ramas de Claude para esos resultados. El worker selecciona primero los PRs aprobados de cada proyecto. Una selección verificada conserva el CI propio del repositorio. Con la plantilla gestionada pide un único job para la rama temporal `stitch/integration-…` de cada conjunto. Conserva la selección en `project_batch_state` por repositorio y workspace y los comprobantes de publicación en `loop_effects`. La PC exige la solicitud del worker para el PR de integración. Una etiqueta en cola en un PR original no autoriza otra VM. Una espera individual por facturación puede quedar pendiente mientras se verifica un lote independiente. Mientras se valida el lote, solo se comprueban sus integrantes. Los demás PRs y correcciones esperan. El agente sigue ejecutando una VM por vez.
 
 La plantilla de `develop` elige `stitch-direct-ID` para los nuevos checks de ramas internas `stitch/` del propietario o Stitch. El agente espera la aprobación y la solicitud del worker para iniciar la VM. Comprueba ambos commits, la plantilla, el actor, el único job y su etiqueta. La ruta directa conserva el mismo run y exige el paso **Run project checks**. El rechazo inicial que activó el modo sigue su respaldo habitual con `stitch-ci-pc`. Al vencer el plazo se prueba GitHub con el próximo trabajo real. Las releases, el post-merge y Dependabot conservan su ruta.
 
-Instalá el worker y el agente actualizado entre trabajos. Actualizá el workflow de Bookmark Save con la plantilla exacta de este directorio mediante un PR verificado. Desde la raíz del orquestador ejecutá lo siguiente.
+Instalá el worker y el agente actualizados entre trabajos. Actualizá el workflow de cada proyecto que vaya a usar esta ruta con la plantilla exacta de este directorio mediante un PR verificado. Desde la raíz del orquestador ejecutá lo siguiente.
 
 ```sh
-install -m 600 tools/pc-ci/billing.py ~/.local/share/stitch-ci/
+install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/
+install -m 600 tools/pc-ci/{billing.py,profiles.py,enroll.py,native.py,postmerge.py,production.py} src/project-profiles.json src/review/pc/{branches.json,stitch-ci.yml} ~/.local/share/stitch-ci/
 install -m 644 tools/pc-ci/stitch-billing.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload
+systemctl --user restart stitch-ci.service
 systemctl --user enable --now stitch-billing.timer
 journalctl --user -u stitch-billing.service -n 10
 ```
@@ -48,13 +52,13 @@ El agente usa `GITHUB_OWNER` de `~/.local/share/stitch-ci/host.env` con valor pr
 
 ## Proyectos importados
 
-La PC consulta `bun src/pc-queue.ts managed` en la réplica activa. Esa lista reúne los proyectos adicionales habilitados y las importaciones de Loops. Excluye al orquestador, los proyectos con integración propia y las pausas. El servicio atiende primero la cola normal y revisa cada proyecto nuevo o sin configurar aproximadamente cada 15 minutos mientras está libre.
+La PC consulta `bun src/pc-queue.ts managed` en la réplica activa. Esa lista se arma con los proyectos verificados del registro de Loops. Excluye al orquestador, los proyectos con integración propia y las pausas. El servicio atiende primero la cola normal y revisa cada proyecto nuevo o sin configurar aproximadamente cada 15 minutos mientras está libre.
 
 Para repositorios del propietario configurado con `develop`, sin CI de PR y con archivos de proyecto reconocidos, `enroll.py` propone únicamente `.github/workflows/stitch-ci.yml` desde `codex/managed-dependency-ci`. No toma ramas existentes, forks ni repositorios archivados. Conserva los workflows de publicación y programación. Si no puede determinar los eventos de un workflow, deja el repositorio intacto. La sesión local de `gh` necesita permiso para escribir workflows y gestionar PRs. Instalá PyYAML para distinguir los workflows ajenos al PR.
 
 La PC guarda una reserva en `enrollment/PROYECTO.json` antes de crear la rama y otra en `enrollment/PROYECTO.merge` antes de integrar. Si se pierde la respuesta, inspeccioná GitHub y las reservas antes de intervenir. Para integrar exige que sigan vigentes la autorización, el único cambio, la base, la punta y el resultado de `Run project checks`. Una revisión pendiente, una modificación del PR o una base nueva detienen esa propuesta.
 
-El respaldo privado funciona con la plantilla verificada de Bookmark Save y las nuevas instalaciones. Admite la instalación, PRs de Dependabot y ramas `stitch/` de Loops aprobadas. El worker y la PC comprueban la plantilla en la base y la punta para los PRs posteriores. Cambiar la plantilla requiere actualizar las versiones admitidas en `src/managed-ci.ts` y `agent.py` y comprobar las instalaciones existentes.
+El respaldo privado funciona con las plantillas verificadas de CI administrado. Admite la instalación, PRs de Dependabot y ramas `stitch/` de Loops aprobadas. El worker y la PC comprueban la plantilla en la base y la punta para los PRs posteriores. Cambiar la plantilla requiere actualizar las versiones admitidas en `src/managed-ci.ts` y `agent.py` y comprobar las instalaciones existentes.
 
 La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cuando el repositorio los necesita. Instala las herramientas que falten dentro del runner descartable. Si un proyecto requiere otra versión o bibliotecas adicionales, la instalación queda pendiente hasta que pase su CI.
 
@@ -116,6 +120,8 @@ Para actualizar, desplegá el worker y, entre jobs, instalá `production.py` jun
 
 ## Instalar en Linux x86-64
 
+La imagen base incluye FFmpeg y ffprobe. La prueba de arranque ejecuta ambos como `runner`. Así las pruebas multimedia evitan descargar e instalar los paquetes en cada VM. Las imágenes anteriores siguen usando la instalación de respaldo del workflow. Para aplicar el ahorro, prepará y probá una imagen nueva en otro directorio y reemplazá la base entre trabajos con el servicio detenido.
+
 Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3 con `venv` y las dependencias de `tools/pc-ci/requirements.txt` (`PyYAML`), gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
 
 Desde la raíz del orquestador, prepará un directorio privado. El checksum de Ubuntu corresponde a la imagen Noble del 15 de diciembre de 2026. Si la imagen o la versión del runner cambian, verificá los nuevos hashes antes de actualizar `checksums` y el tamaño del archivo de runner en `user-data`.
@@ -129,7 +135,8 @@ curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-am
 curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
 "$scripts/prepare.sh"
 "$scripts/smoke.sh"
-install -m 600 "$scripts/timings.py" "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
+install -m 600 "$scripts/timings.py" "$scripts/thermal_retry.py" "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/profiles.py" .
+install -m 600 "$scripts/../../src/project-profiles.json" "$scripts/../../src/review/pc/"{branches.json,stitch-ci.yml} .
 install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
 install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
 printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env
@@ -140,6 +147,8 @@ systemctl --user enable --now stitch-ci.service
 El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
 ## Confirmación de Loops
+
+Instalá juntos el catálogo de proyectos, las ramas, la plantilla y los módulos de Python de la misma versión. El agente lee los archivos instalados en su directorio, nunca los del PR. Los workflows del orquestador permiten el respaldo para ramas `stitch/` y PRs autenticados de Dependabot. Los demás nombres usan el runner hospedado. El agente también reconoce la expresión anterior para proyectos con ramas de integración y alta automática.
 
 Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 600 tools/pc-ci/thermal_retry.py ~/.local/share/stitch-ci/`, `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en la consulta `bun src/pc-queue.ts managed`.
 
@@ -163,7 +172,7 @@ journalctl --user -u stitch-ci.service -f
 
 El monitor consulta cada dos segundos la temperatura máxima de los paquetes de CPU. Desde 76 °C hasta menos de 80 °C limita el trabajo del agente y su VM a 100 ms cada 500 ms para mantener la conexión. A partir de 80 °C o si falla la lectura, suspende el grupo por completo. Con una lectura inferior a 80 °C y al menos 1 GiB disponible puede reanudar el trabajo limitado. Una temperatura alta sostenida puede interrumpir la conexión.
 
-Para recuperar la velocidad normal o arrancar otra VM, con una cuota de hasta un núcleo exige tres lecturas seguidas por debajo de 76 °C en cuatro segundos. Con una cuota mayor o sin cuota, exige un minuto seguido por debajo de 70 °C. El agente recibe del monitor la autorización para iniciar nuevas VMs. Los registros indican `waiting to start`, `started`, `throttled`, `paused` y `resumed`.
+Para recuperar la velocidad normal de una VM en curso o del agente, con una cuota de hasta un núcleo exige tres lecturas seguidas por debajo de 76 °C en cuatro segundos. Con una cuota mayor o sin cuota, exige un minuto seguido por debajo de 70 °C. Además, iniciar una VM nueva requiere un minuto completo por debajo de 76 °C. El agente comprueba ese margen al registrar el runner y antes de arrancar QEMU. Un intervalo de cuatro segundos sin lecturas reinicia la espera. Los registros indican `waiting to start`, `started`, `throttled`, `paused` y `resumed`.
 
 Antes de registrar cada runner y otra vez al lanzar QEMU, el agente mide los recursos. Asigna entre 2 y 6 GiB en pasos de 512 MiB, hasta la mitad de la memoria disponible. Deja 512 MiB adicionales dentro de los límites de memoria del servicio para el agente y QEMU. Con 6 GiB disponibles y margen suficiente en el servicio, asigna 3 GiB. Ajusta de 1 a 4 vCPU según la afinidad, la carga de un minuto, la memoria y la cuota del servicio. Desde 70 °C usa una sola vCPU. Si hay menos de 4 GiB disponibles, falta margen en el servicio o la carga alcanza el número de CPU permitidas, aplaza la VM y vuelve a evaluar la solicitud en otro ciclo. Buscá `waiting for capacity` y `Stitch CI VM` en el registro. La VM conserva su tamaño durante el job.
 
@@ -171,7 +180,7 @@ La suspensión conserva los procesos. Los plazos de GitHub, las conexiones y los
 
 ### Reintento por timeout térmico
 
-Los PRs y lotes de Loop con el workflow administrado pueden repetir una vez la misma ejecución. Durante diez minutos tras el primer fallo de **Run project checks** en la PC, el worker conserva el candidato para que el agente compruebe el job. Aplica tanto al envío directo como al respaldo por facturación. Requiere permiso de escritura de Actions. El agente vuelve a comprobar la cola, el PR privado, la base, la punta y el workflow antes de solicitar el intento 2.
+Los PRs y lotes de Loop con el workflow administrado pueden repetir una vez la misma ejecución. El worker conserva el candidato hasta diez minutos tras el primer fallo de **Run project checks** en la PC. Si las anotaciones descartan un timeout exclusivo de Vitest o la pausa registrada no alcanza, el agente lo informa por SSH. El worker verifica la solicitud vigente y procesa el fallo en el próximo ciclo. El aviso solo corresponde al mismo proyecto, PR, rama, commits, ejecución e intento. Nunca aprueba un check. Si falta evidencia o el agente todavía no se actualizó, se mantiene el límite de diez minutos. Aplica tanto al envío directo como al respaldo por facturación. Requiere permiso de escritura de Actions. El agente vuelve a comprobar la cola, el PR privado, la base, la punta y el workflow antes de solicitar el intento 2.
 
 El supervisor registra los intervalos de suspensión completa por temperatura de cada VM en el host. El agente contrasta `thermal/NOMBRE_DEL_RUNNER` con el runner de GitHub. Exige una suspensión dentro del paso fallido que cubra al menos el timeout más largo indicado por Vitest. Solo admite vencimientos de tests o hooks. La reducción de velocidad, la pérdida de telemetría, otros errores o una ejecución sin registro local impiden repetirla.
 

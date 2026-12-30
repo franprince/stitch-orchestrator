@@ -14,10 +14,8 @@
     queued: "En cola",
     creating: "Creando PR",
     monitoring: "Verificando despliegue",
-    CLAUDE_REVIEW: "Revisa Claude",
-    CODEX_REVIEW: "Revisa Codex",
-    CODEX_QUEUED: "Cola de Codex",
-    ACTIVE: "En ejecución",
+    ...reviewStages,
+    ACTIVE: "Tarea de Loop",
     ACCEPTED: "Aceptada",
     PENDING: "Pendiente",
     QUEUED: "En cola",
@@ -26,353 +24,376 @@
     UNKNOWN: "Sin confirmar",
     AWAITING_SOLUTION: "Sin solución",
   };
-  let pending = false;
-  let last = "";
-  const views = [...document.querySelectorAll("#live-views button")];
-  const select = (id) => {
-    for (const btn of views) {
-      const name = btn.getAttribute("aria-controls");
-      btn.setAttribute("aria-pressed", String(name === id));
-      $(name).hidden = name !== id;
-    }
-    $("live-summary").hidden =
-      id === "live-projects" || !$("live-summary").firstElementChild.textContent;
-  };
-  for (const btn of views) btn.onclick = () => select(btn.getAttribute("aria-controls"));
-  $("live-summary").onclick = () => {
-    select("live-projects");
-    $("live-projects").focus({ preventScroll: true });
-  };
-  $("live-expand").onclick = () => {
-    const expanded = $("live-work").classList.toggle("expanded");
-    $("live-expand").setAttribute("aria-expanded", String(expanded));
-    $("live-expand").textContent = expanded ? "Reducir" : "Ampliar";
-  };
-  function renderActivity({
-    running,
-    events,
-    now,
-    worker,
-    limit,
-    batches,
-    loops,
-    pc,
-    releases,
-    reservations,
-    held = [],
-    checks,
-    dependencies,
-  }) {
+
+  // A planner turn, a task and a PR are different units. Only the planner
+  // accounts for shared turns. Older workers expose active batches instead.
+  function groupActivity(snapshot, inventory) {
+    const {
+      now,
+      worker,
+      limit,
+      usage,
+      running,
+      batches,
+      loops,
+      pc,
+      releases,
+      reservations = [],
+      held = [],
+      checks = [],
+      dependencies,
+    } = snapshot;
     const age = (at) => {
-      const seconds = Math.max(0, Math.floor((now - new Date(at).getTime()) / 1000));
-      if (seconds >= 86400)
-        return Math.floor(seconds / 86400) + " d " + Math.floor((seconds % 86400) / 3600) + " h";
-      if (seconds >= 3600)
-        return Math.floor(seconds / 3600) + " h " + Math.floor((seconds % 3600) / 60) + " min";
-      return seconds < 60 ? seconds + " s" : Math.floor(seconds / 60) + " min";
+      const s = Math.max(0, Math.floor((now - new Date(at).getTime()) / 1000));
+      if (s >= 86400) return Math.floor(s / 86400) + (s < 172800 ? " día" : " días");
+      if (s >= 3600) return Math.floor(s / 3600) + " h";
+      return s < 60 ? s + " s" : Math.floor(s / 60) + " min";
     };
-    const used = batches.filter((b) => !b.paused).length;
     const state = {
-      active: "Último ciclo hace " + age(worker.updated),
+      active: worker.updated
+        ? "Último ciclo hace " + age(worker.updated)
+        : "Sin ciclos completados",
       stale: "Sin ciclo reciente",
       paused: "Pausa global",
       unconfigured: "Sin configurar",
     }[worker.state];
-    last = clock.format(now) + " ART";
-    $("live-work").setAttribute("data-state", worker.state);
-    $("live-status").textContent = state;
-    $("live-status").title = "Actualizado a las " + last;
-    $("live-slots").textContent = used + "/" + limit + " turnos";
-    const jobs = [],
-      waits = [],
-      projects = [];
-    const rows = new Map((data.batchProgress ?? []).map((p) => [p.repo, p]));
-    const turns = new Map((data.turns ?? []).map((t) => [t.repo, t]));
-    // Use the unfiltered overview inventory. A turn describes shared
-    // capacity and is optional, just like a reservation or a CI run.
-    const inventory = new Set(data.prRepos ?? data.repos ?? turns.keys());
-    const integrations = data.loopIntegrations ?? [];
+    const turns = new Map(inventory.turns?.map((t) => [t.repo, t]));
+    const progress = new Map(inventory.batchProgress?.map((p) => [p.repo, p]));
+    const repos = inventory.prRepos ?? inventory.repos ?? [...turns.keys()];
+    const projects = new Map(repos.map((repo) => [repo, []]));
+    const operations = [];
+    const reserved = new Set(usage?.reserved);
+    const used =
+      usage?.active.reduce((n, p) => n + (p.reviewPR ? 2 : 1), 0) ??
+      new Set(batches.filter((b) => !b.paused).map((b) => b.repo)).size;
     const numbers = (b) =>
       b.prs.map((n) => "#" + n).join(", ") + (b.pr && !b.prs.includes(b.pr) ? " → #" + b.pr : "");
-    const status = (t) =>
-      t.paused
-        ? "En pausa"
-        : t.stale
-          ? "Sin sincronizar"
-          : activityStages[t.state] || stages[t.state]?.[0] || t.state;
-    function row(type, repo, description, detail, tone = "blue") {
-      return div(
-        "live-job",
-        span("live-kind " + tone, type),
-        el("strong", "", repo),
-        span("live-description", description),
-        span("live-detail", detail),
-      );
+    const status = (t) => activityStages[t.state] || stages[t.state]?.[0] || t.state;
+    const paused = (repo) =>
+      worker.state === "paused" ||
+      inventory.stopped?.includes("*") ||
+      inventory.stopped?.includes(repo);
+
+    function add(item, title, detail, timing = "", waiting = false, symbol = "pulse") {
+      const pause = worker.state === "paused" || (item.paused ?? paused(item.repo));
+      const warning = pause ? "En pausa" : item.stale ? "Sin actualizar" : "";
+      const operation = {
+        repo: item.repo,
+        title: warning || title,
+        detail: warning ? [title, detail].filter(Boolean).join(" · ") : detail,
+        timing,
+        kind: warning || waiting ? "wait" : "running",
+        symbol: pause ? "pause" : warning || waiting ? "clock" : symbol,
+      };
+      operations.push(operation);
+      projects.get(item.repo)?.push(operation);
     }
-    const add = (item, waiting, ...columns) =>
-      (item.paused || item.stale || waiting ? waits : jobs).push(row(...columns));
-    for (const b of batches)
-      add(
-        b,
-        false,
-        "Lote",
-        b.repo,
-        numbers(b) + " · " + status(b),
-        "Inicio hace " + age(b.started),
-        "green",
-      );
+
+    for (const b of batches) {
+      if (reserved.has(b.repo)) continue;
+      const turn = turns.get(b.repo);
+      const known =
+        inventory.turnBatches?.[turn?.batchId] ??
+        inventory.currentBatches?.find((item) => item.id === turn?.batchId);
+      // The project map is updated less often. Never carry a title, reviewer
+      // or integration number across a batch handoff.
+      const match =
+        known &&
+        known.repo === b.repo &&
+        known.started === b.started &&
+        known.items.length === b.prs.length &&
+        known.items.every((item, i) => item.pr === b.prs[i]);
+      const batch = match ? known : null;
+      const reviewer = b.state === "awaiting" && batch && modelName(batch);
+      const title =
+        b.state === "checking" && batch?.pr
+          ? "Verificando CI del PR #" + batch.pr
+          : reviewer
+            ? "En revisión · " + reviewer
+            : status(b);
+      const detail =
+        b.prs.length === 1
+          ? ["PR " + numbers(b), batch?.items[0]?.title].filter(Boolean).join(" · ")
+          : "Lote · " + numbers(b);
+      add(b, title, detail, "Hace " + age(b.started));
+    }
     for (const t of loops) {
-      const waiting = !["ACTIVE", "CLAUDE_REVIEW", "CODEX_REVIEW"].includes(t.state);
+      const waiting = t.state !== "ACTIVE" && !reviewInProgress(t.state);
+      const stale = t.stale || usage?.active.some((w) => w.repo === t.repo && w.tasks && w.stale);
       add(
-        t,
-        waiting,
-        "Loop",
-        t.repo,
+        { ...t, stale },
+        status(t),
         t.title,
-        status(t) + (t.updated ? " · Act. hace " + age(t.updated) : ""),
-        "purple",
+        t.updated ? "Actualizado hace " + age(t.updated) : "",
+        waiting,
+        "loops",
       );
     }
-    for (const b of integrations)
-      add(
-        b,
-        b.pc,
-        "Loop",
-        b.repo,
-        numbers(b) + " · " + b.detail,
-        b.pc ? "CI en PC" : "Integración",
-        "purple",
-      );
     for (const r of releases)
       add(
         r,
+        r.state === "merging" ? "Integrando en main" : status(r),
+        "Release " + r.version,
+        "Hace " + age(r.started),
         r.state === "queued",
-        "Release",
-        r.repo,
-        r.version + " · " + (r.state === "merging" && !r.paused ? "Integrando en main" : status(r)),
-        "Inicio hace " + age(r.started),
-        "green",
+        "rocket",
       );
-    for (const c of checks) {
-      for (const job of c.jobs.length ? c.jobs : [c])
-        add(
-          c,
-          job.state !== "running",
-          "CI",
-          c.repo,
-          c.branch + " · " + (job.runner ? job.runner + " · " : "") + job.name,
-          c.stale ? "Sin sincronizar" : job.state === "running" ? "Ejecutando" : "En cola",
-        );
+    for (const b of inventory.loopIntegrations ?? []) {
+      // A historical integration can remain in the minute snapshot after a handoff.
+      if (usage && !usage.active.some((w) => w.repo === b.repo && w.pr === b.pr)) continue;
+      add(b, b.detail, "Loop · " + numbers(b), b.pc ? "CI en PC" : "", b.pc && !usage, "merge");
     }
     for (const d of dependencies)
       add(
         d,
+        "Dependabot · " + (dependabotStates[d.status]?.[0] ?? d.status),
+        "PR #" + d.pr,
+        "Actualizado hace " + age(d.updated),
         ["waiting", "blocked", "unresolved"].includes(d.status),
-        "Dependabot",
-        d.repo,
-        "#" + d.pr + " · " + (dependabotStates[d.status]?.[0] ?? d.status),
-        d.paused ? "En pausa" : "Actualizado hace " + age(d.updated),
       );
+    for (const work of usage?.active ?? []) {
+      // A reviewer can review a separate PR while a Stitch task owns the first turn.
+      if (work.reviewPR) add({ repo: work.repo }, reviewActivityTitle, "PR #" + work.reviewPR);
+      // A task or batch already reported above is the same turn, not extra work.
+      if (
+        batches.some((b) => b.repo === work.repo) ||
+        (work.tasks && loops.some((t) => t.repo === work.repo && t.state === "ACTIVE")) ||
+        (work.stage === "Publicación" && releases.some((r) => r.repo === work.repo)) ||
+        (work.stage === "Dependabot" && dependencies.some((d) => d.repo === work.repo)) ||
+        (work.pr &&
+          inventory.loopIntegrations?.some((b) => b.repo === work.repo && b.pr === work.pr))
+      )
+        continue;
+      add(work, work.stage, work.pr ? "PR #" + work.pr : "Turno de proyecto en uso");
+    }
+    for (const c of checks)
+      for (const job of c.jobs.length ? c.jobs : [c])
+        add(
+          c,
+          job.state === "running" ? "Ejecutando " + job.name : "En espera · " + job.name,
+          [job.runner, c.branch, "Post-merge"].filter(Boolean).join(" · "),
+          "",
+          job.state !== "running",
+        );
     for (const t of running) {
       const parts = t.description.split(" · ");
-      const repo = parts.length > 1 && inventory.has(parts[0]) ? parts.shift() : "General";
-      jobs.push(row("Worker", repo, parts.join(" · "), "Hace " + age(t.at), "muted"));
+      const repo = parts.length > 1 && projects.has(parts[0]) ? parts.shift() : "";
+      add({ repo, paused: false }, parts.join(" · "), "Worker", "Hace " + age(t.at));
     }
-    for (const b of reservations) {
-      const progress = rows.get(b.repo);
-      const reason =
-        progress && (!progress.blockerPR || b.prs.includes(progress.blockerPR))
-          ? progress.reason
-          : status(b);
-      waits.push(
-        row(
-          "Lote",
-          b.repo,
-          numbers(b) + " · " + reason,
-          b.paused ? "En pausa" : "Reserva el proyecto",
-          "orange",
-        ),
-      );
-    }
+    for (const repo of reserved)
+      add({ repo }, "Turno reservado", "Falta confirmar la ejecución.", "", true);
     for (const c of pc)
-      waits.push(
-        row(
-          "CI en PC",
-          c.repo,
-          (c.pr ? "#" + c.pr + " · " : "") +
-            "Esperando checks hasta las " +
-            clock.format(c.until) +
-            " ART",
-          c.paused ? "En pausa" : "Reserva el proyecto",
-          "orange",
-        ),
+      add(
+        c,
+        "Esperando CI en PC",
+        (c.pr ? "PR #" + c.pr + " · " : "") + "Reserva el proyecto",
+        "Hasta " + clock.format(c.until) + " ART",
+        true,
       );
-    for (const h of held)
-      waits.push(
-        row(
-          "PR",
-          h.repo,
-          "#" + h.pr + " · " + h.reason,
-          h.paused ? "En pausa" : "Sin reservar proyecto",
-          "orange",
-        ),
-      );
-    let eligible = 0,
-      waiting = 0;
-    for (const repo of inventory) {
-      const turn = turns.get(repo);
-      const p = rows.get(repo);
-      const counts = data.processingCounts?.[repo];
-      const batch = batches.find((b) => b.repo === repo);
-      const reservation = reservations.find((b) => b.repo === repo);
-      const ci = pc.find((c) => c.repo === repo);
-      const currentIntegrations = integrations.filter((b) => b.repo === repo);
-      const n = p?.eligible ?? turn?.eligible ?? counts?.eligible ?? 0;
-      eligible += n;
-      waiting += p?.waitingForLoop ?? turn?.loopWaiting ?? 0;
-      let label = n ? "En cola" : "Sin elegibles";
-      let reason = p?.blockerPR
-        ? "#" + p.blockerPR + " · " + p.reason
-        : p?.reason || turn?.reason || (n ? "Pendiente de evaluación." : "No hay PRs elegibles.");
-      if (batch) {
-        label = batch.paused ? "En pausa" : "Activo";
-        reason = numbers(batch) + " · " + status(batch);
-      } else if (ci) {
-        label = ci.paused ? "En pausa" : "CI en PC";
-        reason =
-          turn?.status === "blocked"
-            ? turn.reason
-            : "Esperando checks" +
-              (ci.pr ? " de #" + ci.pr : "") +
-              " hasta las " +
-              clock.format(ci.until) +
-              " ART.";
-      } else if (reservation) {
-        label = reservation.paused ? "En pausa" : "Reservado";
-        reason =
-          numbers(reservation) +
-          " · " +
-          (p && (!p.blockerPR || reservation.prs.includes(p.blockerPR))
-            ? p.reason
-            : status(reservation));
-      } else if (data.stopped?.includes("*") || data.stopped?.includes(repo)) {
-        label = "En pausa";
-        reason = "La automatización está en pausa.";
-      } else if (currentIntegrations.length) {
-        label = currentIntegrations.every((b) => b.pc) ? "CI en PC" : "Activo";
-        reason = currentIntegrations.map((b) => numbers(b) + " · " + b.detail).join(" · ");
-      } else if (turn?.status === "active" || turn?.status === "pc" || turn?.batchId) {
-        label = "Actualizando";
-        reason = "El lote cambió desde la última lectura del mapa.";
-      } else if (p?.blocked || turn?.status === "blocked") {
-        label = "Bloqueado";
-      } else if (turn?.status === "planning") {
-        label = "Evaluando";
-      } else if (n ? turn?.loopWaiting === n : p?.waitingForLoop) {
-        label = "Espera Loop";
-      } else if (!p && !turn?.reason && counts?.active) {
-        label = "Activo";
-        reason = counts.active + (counts.active === 1 ? " PR en curso." : " PRs en curso.");
-      } else if (!n && !p && !turn?.reason && (counts?.blocked || counts?.manual)) {
-        label = counts.blocked ? "Bloqueado" : "Manual";
-        reason = [
-          counts.blocked &&
-            counts.blocked + (counts.blocked === 1 ? " PR bloqueado" : " PRs bloqueados"),
-          counts.manual &&
-            counts.manual +
-              (counts.manual === 1 ? " PR requiere intervención" : " PRs requieren intervención"),
-        ]
-          .filter(Boolean)
-          .join(" · ");
-      }
-      projects.push(
-        row(
-          label,
-          repo,
-          reason,
-          n + (n === 1 ? " elegible" : " elegibles"),
-          label === "Activo"
-            ? "green"
-            : ["CI en PC", "Reservado", "Bloqueado", "Manual"].includes(label)
-              ? "orange"
-              : "muted",
-        ),
-      );
+    for (const b of reservations) {
+      const p = progress.get(b.repo);
+      const reason = p && (!p.blockerPR || b.prs.includes(p.blockerPR)) ? p.reason : status(b);
+      add(b, "Proyecto reservado", numbers(b) + " · " + reason, "", true);
     }
-    const free = Math.max(0, limit - used);
-    const summary = $("live-summary");
-    const occupied = reservations.length + pc.length;
-    summary.firstElementChild.textContent = [
-      free + (free === 1 ? " turno libre" : " turnos libres"),
-      occupied ? occupied + (occupied === 1 ? " proyecto reservado" : " proyectos reservados") : "",
-      eligible + (eligible === 1 ? " PR elegible" : " PRs elegibles"),
-      waiting ? waiting + (waiting === 1 ? " espera a Loop" : " esperan a Loop") : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    summary.hidden = !$("live-projects").hidden || !projects.length;
-    $("live-count").textContent = jobs.length;
-    $("live-wait-count").textContent = waits.length;
-    const empty = (message) => div("live-empty", message);
-    $("live-jobs").replaceChildren(
-      ...(jobs.length
-        ? jobs
-        : [
-            empty(
-              "Sin tareas en ejecución. " +
-                (events.length
-                  ? "Último evento a las " +
-                    clock.format(events[0].at) +
-                    " · " +
-                    events[0].description
-                  : ""),
-            ),
-          ]),
+    for (const h of held) add(h, "Espera del PR #" + h.pr, h.reason, "Sin reservar proyecto", true);
+
+    for (const [repo, items] of projects) {
+      items.sort((a, b) => Number(a.kind === "wait") - Number(b.kind === "wait"));
+      const turn = turns.get(repo);
+      const p = progress.get(repo);
+      const counts = inventory.processingCounts?.[repo];
+      const eligible = p?.eligible ?? turn?.eligible ?? counts?.eligible;
+      const reason = p?.blockerPR
+        ? "#" + p.blockerPR + " · " + p.reason
+        : p?.reason || turn?.reason;
+      const changed =
+        turn?.status === "active" || turn?.status === "pc" || (turn?.batchId && !reason);
+      const pending = (title, detail, kind = "wait") => {
+        items.push({ repo, title, detail, kind, symbol: kind === "idle" ? "pause" : "clock" });
+      };
+      if (items.length) {
+        if (
+          reason &&
+          !changed &&
+          !reserved.has(repo) &&
+          !items.some((item) => item.detail.includes(reason))
+        )
+          pending("Próximo paso", reason);
+      } else if (paused(repo)) pending("En pausa", "La automatización está en pausa.");
+      else if (changed)
+        pending("Actualizando", "La actividad cambió desde la última sincronización.");
+      else if (reason)
+        pending(p?.blocked || turn?.status === "blocked" ? "Bloqueado" : "En espera", reason);
+      else if (counts?.active) {
+        const pr = inventory.rows?.find(
+          (r) => r.repo === repo && !r.integration && r.processing?.status === "active",
+        );
+        pending(
+          "Seguimiento de PR",
+          pr?.processing?.reason
+            ? "#" + pr.num + " · " + pr.processing.reason
+            : counts.active + (counts.active === 1 ? " PR en curso" : " PRs en curso"),
+        );
+      } else if (eligible)
+        pending(
+          "Pendiente de evaluación",
+          eligible + (eligible === 1 ? " PR elegible" : " PRs elegibles"),
+        );
+      else if (counts?.manual || counts?.blocked)
+        pending(
+          "Revisar PRs",
+          [
+            counts.manual && counts.manual + (counts.manual === 1 ? " manual" : " manuales"),
+            counts.blocked &&
+              counts.blocked + (counts.blocked === 1 ? " bloqueado" : " bloqueados"),
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        );
+      else if (eligible == null) pending("Sin datos", "Falta sincronizar el proyecto.");
+      else pending("Sin actividad", "Sin PRs elegibles", "idle");
+    }
+    return { projects, operations, state, capacity: { used, limit, reserved: reserved.size } };
+  }
+
+  function activityLine(item) {
+    return span(
+      "live-line " + item.kind,
+      el("strong", "flex", icon(item.symbol), item.title),
+      span("live-description", item.detail),
+      ...(item.timing ? [span("live-time", item.timing)] : []),
     );
-    $("live-waits").replaceChildren(
-      ...(waits.length ? waits : [empty("No hay tareas en espera.")]),
-    );
-    $("live-projects").replaceChildren(
-      ...projects,
-      empty(
-        projects.length +
-          (projects.length === 1 ? " proyecto" : " proyectos") +
-          " · El contador muestra los turnos compartidos del worker. El mapa se actualiza cada minuto.",
+  }
+
+  let last;
+  let offline = false;
+  let pending = false;
+  const render = (activity) => {
+    const reading = last ? clock.format(last.now) + " ART" : "";
+    const status = $("live-status");
+    const brief = $("live-brief");
+    const state = offline ? "offline" : last.worker.state;
+    for (const id of ["live-work", "live-compact"]) $(id).setAttribute("data-state", state);
+    if (offline) {
+      status.title =
+        status.textContent =
+        brief.textContent =
+          "Sin conexión" + (reading ? " · Última lectura " + reading : "");
+      if (!last) {
+        for (const { primary, more } of activityBoard.rows.values())
+          primary.textContent = more.textContent = "Actividad no disponible";
+        return;
+      }
+    }
+    const { projects, operations, capacity, state: label } = activity ?? groupActivity(last, data);
+    const running = operations.filter((item) => item.kind === "running").length;
+    if (!offline) {
+      status.textContent = label;
+      status.title = "Lectura de las " + reading + " · Se consulta cada 5 segundos";
+      brief.textContent =
+        "Global · " +
+        running +
+        (running === 1 ? " operación" : " operaciones") +
+        " en curso · " +
+        label;
+    }
+    updateLog(operations);
+    if (overview()) {
+      renderCapacity(capacity);
+      for (const [repo, { primary, more }] of activityBoard.rows) {
+        const [first, ...others] = projects.get(repo) ?? [];
+        if (!first) continue;
+        primary.replaceChildren(
+          activityLine(first),
+          ...(others.length ? [span("live-extra", others.length + " más")] : []),
+        );
+        // Expanded rows show the full reading in their own scroll area.
+        more.replaceChildren(activityLine(first), ...others.map(activityLine));
+      }
+      const general = operations.filter((op) => !projects.has(op.repo));
+      // Global operations already appear in Registro. An inline count keeps
+      // transient operations from inserting rows ahead of the project list.
+      const count = $("worker-operations");
+      count.textContent = general.length ? String(general.length) : "";
+      count.title = general.map((op) => op.title).join(" · ");
+      count.setAttribute(
+        "aria-label",
+        general.length + (general.length === 1 ? " operación general" : " operaciones generales"),
+      );
+      count.hidden = !general.length || !!$("repo").value;
+    }
+  };
+  activityBoard.refresh = () => {
+    if (last || offline) render();
+  };
+
+  // Keep the log live at the top, but leave the reader's position intact
+  // while they inspect older events.
+  function updateLog(operations) {
+    const log = $("live-log");
+    if (!log?.isConnected || !$("detail").open) return;
+    const stamp = clock.format(last.now) + " ART";
+    const scrolled = log.closest(".dialog-body").scrollTop > 0;
+    if (!scrolled) log.dataset.stamp = stamp;
+    $("log-summary").textContent =
+      (offline ? "Sin conexión · " : "") + "Todos los proyectos · " + log.dataset.stamp;
+    if (scrolled) return;
+    const events = last.events.map((e) => {
+      const parts = e.description.split(" · ");
+      const tag = parts.length > 1 ? parts.shift() : "Evento";
+      return div(
+        "live-event",
+        span("live-time", clock.format(e.at)),
+        span(tag === "Error" ? "pink" : tag === "Fin" ? "green" : "blue", tag),
+        span("", parts.join(" · ")),
+      );
+    });
+    log.replaceChildren(
+      el("h3", "", "Operaciones y esperas"),
+      div(
+        "live-records",
+        ...(operations.length
+          ? operations.map((op) =>
+              div("live-record", el("strong", "", op.repo || "General"), activityLine(op)),
+            )
+          : ["Sin operaciones registradas."]),
+      ),
+      el("h3", "", "Últimos eventos"),
+      div(
+        "live-records",
+        ...(events.length ? events : ["Sin eventos desde el inicio del worker."]),
       ),
     );
-    const log = $("live-log");
-    if (!log.scrollTop || log.hidden) {
-      log.replaceChildren(
-        ...(events.length
-          ? events.map((e) => {
-              const parts = e.description.split(" · ");
-              const tag = parts.length > 1 ? parts.shift() : "Evento";
-              return div(
-                "live-event",
-                span("live-detail", clock.format(e.at) + " ART"),
-                span(tag === "Error" ? "pink" : tag === "Fin" ? "green" : "blue", tag),
-                span("", parts.join(" · ")),
-              );
-            })
-          : [empty("Sin eventos desde el inicio del worker.")]),
-      );
-    }
   }
+  for (const trigger of document.querySelectorAll("[data-log]"))
+    trigger.onclick = () => {
+      const summary = div("log-summary", offline ? "Sin conexión al worker." : "Conectando…");
+      summary.id = "log-summary";
+      const log = div("");
+      log.id = "live-log";
+      showDetail("Registro del worker", summary, log);
+      if (last) updateLog(groupActivity(last, data).operations);
+    };
+
   async function pollActivity() {
     if (pending || document.hidden) return;
     pending = true;
+    let activity;
     try {
       const response = await fetchDashboard("/dashboard/activity", {
         signal: AbortSignal.timeout(10000),
       });
       if (!response?.ok) throw Error();
-      renderActivity(await response.json());
+      const snapshot = await response.json();
+      activity = groupActivity(snapshot, data);
+      last = snapshot;
+      offline = false;
     } catch {
-      $("live-work").setAttribute("data-state", "offline");
-      $("live-status").textContent = "Sin conexión" + (last ? " · Última lectura " + last : "");
+      offline = true;
     } finally {
       pending = false;
     }
+    render(activity);
   }
   void pollActivity();
   setInterval(pollActivity, 5000);

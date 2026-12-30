@@ -48,3 +48,25 @@ Distinguish an outdated merge base from a missing or incorrect merge. Discard ou
 Include only the latest confirmed autonomous PC review decisions in the grouped scheduling query. Preserve the default query for other consumers. Rank matching approvals within the existing two member limit. Prioritize at most one additional returned decision before ordinary rotation. The review engine rechecks the task, evidence, head, base and CI even for priority entries.
 
 Read persisted group membership before selecting work. Verify only group members advance across polls and that other candidates become eligible afterwards.
+
+Persist repository occupancy with the board sync and recheck it in the SQLite claim transaction.
+
+Reuse the same compatibility and individual reservation filters for the scheduling decision and actual group selection. Replay a cycle with two compatible approvals and a repair, then exercise incompatible, stale and occupied cases. Confirm deferred tasks remain eligible after the batch.
+
+Use the existing group state and workspace to defer new task starts. Stop collecting reviews once a refreshed individual is ready for selection, without claiming approval from a stored receipt. Record a busy project before sending feedback inside the one-shot effect. Reuse board sync and restart behavior to clear or retain the reservation.
+
+## Shared project turns
+
+Use the registry to select CI candidates and preserve verified workflow and runner restrictions. Resolve active groups by workspace.
+
+## Group selection after an interruption
+
+Start the collection clock at the first verified compatible offer. Keep it across an interrupted pass and expire it on an available pass without a matching source. Use the same readiness predicate in the review loop and the group selector. Verify exact inputs, stale clocks, overlapping repairs, individual billing, other workspaces and preference for compatible groups.
+
+## Independent PR review and evidence renewal
+
+Apply the shared planner rules for independent reads and keep existing CI and publication guards.
+
+## Integration gate
+
+Resolve workflow, gate and required jobs through [project profiles](../../src/project-profiles.ts). Use the trusted installation catalog for the PC agent and keep branch compatibility policy in the review adapter. Never load execution policy from the PR. Inject the gate into the worker so it can change independently of turn allocation, retries and merges. Verify original PRs, combined candidates and PC requests on their actual head and base.

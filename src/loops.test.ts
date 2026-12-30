@@ -14,14 +14,16 @@ import {
   StitchLoops,
   WrongProject,
 } from "./loop-api";
+import { LoopApps } from "./loop-apps";
 import { type LoopAutomation, LoopDecisions } from "./loop-automation";
 import { LoopCycle } from "./loop-cycle";
-import { LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
+import { pcReviewBlocked } from "./repo-turns";
+import { LoopEffects } from "./review/receipts";
 import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
 
@@ -1083,6 +1085,7 @@ const discardVote = {
 };
 function automaticExample(
   answer: unknown = { action: "start", choice: 1, reason: "Alcance acotado." },
+  history: Batch[] = [],
 ) {
   const requests: RequestInit[] = [];
   const config: LoopAutomation = {
@@ -1105,7 +1108,7 @@ function automaticExample(
       });
     }) as typeof fetch,
   };
-  const app = example([], config);
+  const app = example(history, config);
   app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
   app.source.solutions = [solution("a")];
   const discarded: { id: string; reason: string }[] = [];
@@ -1114,6 +1117,65 @@ function automaticExample(
   };
   return { ...app, requests, discarded, config };
 }
+
+test("parked PR recoveries allow unrelated task selection while active and unconfirmed work still blocks it", async () => {
+  const make = (pr: number, state: string): Batch => ({
+    id: "batch-" + pr,
+    repo,
+    base_sha: "b".repeat(40),
+    items: [{ pr, head_sha: "a".repeat(40), paths: ["src/a.ts"], lines: 5 }],
+    attempt: 1,
+    started: Date.now() - 3600000,
+    state,
+    recovery: [
+      {
+        pr,
+        sha: "a".repeat(40),
+        status: state === "waiting" ? "waiting" : "queued",
+        reason: "Requires fresh evidence",
+      },
+    ],
+  });
+  const history: Batch[] = [
+    make(451, "recovering"),
+    { ...make(424, "waiting"), publishingSince: Date.now() - 24 * 3600000 },
+  ];
+  const { db, loops, started, requests } = automaticExample(undefined, history);
+  const membership = new LoopApps(
+    db,
+    [repo],
+    () => "w",
+    () => false,
+    "test",
+  );
+  membership.api.workspaces = async () => [
+    {
+      name: "workspaces/w",
+      repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+    },
+  ];
+  membership.api.workspaceBranch = async () => "develop";
+  await membership.migrate();
+  loops.turns.planner = { db, limit: () => 4 };
+  for (const lock of [
+    make(23, "checking"),
+    make(24, "retryQueued"),
+    { ...make(25, "recovering"), localDispatchPending: true },
+    { ...make(26, "waiting"), publishingSince: Date.now() },
+  ]) {
+    history.push(lock);
+    await loops.tick();
+    expect(requests).toHaveLength(0);
+    history.pop();
+  }
+  await loops.tick();
+  expect(requests).toHaveLength(1);
+  expect(started).toEqual(["a"]);
+  expect(history.map((b) => b.state)).toEqual(["recovering", "waiting"]);
+  expect(db.query("SELECT tasks FROM project_registry WHERE repo=?").get(repo)).toEqual({
+    tasks: 1,
+  });
+});
 
 test("automatic starts use the best suggested alternative, share capacity and avoid repeating an uncertain POST", async () => {
   const { loops, db, source, api, restart, requests } = automaticExample();
@@ -3131,6 +3193,40 @@ test("automatic pickup rotates across busy projects in a cycle and after restart
   expect(starts).toEqual(["first1", "second1", "third1", "first2"]);
 });
 
+test("independent Loop checks fill the configured project capacity", async () => {
+  for (const capacity of [4, 2]) {
+    const { db } = new Queue();
+    const repos = ["one", "two", "three", "four", "five"];
+    const metrics = new Metrics(db);
+    for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+    const google = new StitchLoops(
+      "test",
+      (r) => r,
+      () => false,
+    );
+    google.read = async (workspace) => ({ workspace, tasks: [], goals: [], solutions: [] });
+    const loops = new Loops(db, repos, google, () => false, metrics, 4, undefined, {
+      repos,
+      cycle: { google, writer: (r) => repos.includes(r) },
+    });
+    loops.parallelProjects = () => capacity;
+    let busy = 0;
+    let peak = 0;
+    const advance = spyOn(LoopCycle.prototype, "advance").mockImplementation(async () => {
+      peak = Math.max(peak, ++busy);
+      await Bun.sleep(0);
+      busy--;
+    });
+    try {
+      await loops.tick();
+      expect(peak).toBe(capacity);
+      expect(advance).toHaveBeenCalledTimes(repos.length);
+    } finally {
+      advance.mockRestore();
+    }
+  }
+});
+
 test("Loop reviews rotate across restarts when a direct claim follows a full subscription queue", async () => {
   const { db } = new Queue();
   const repos = ["one", "two", "three", "four", "five", "direct"];
@@ -3146,7 +3242,7 @@ test("Loop reviews rotate across restarts when a direct claim follows a full sub
   const boot = () =>
     new Loops(db, repos, google, (r) => r === paused, metrics, 4, undefined, {
       repos,
-      cycle: { google, batches: [] },
+      cycle: { google, writer: undefined },
     });
   const starts: string[] = [];
   const claimed: string[] = [];
@@ -3617,7 +3713,7 @@ test("removing an app with a pending review stops Stitch/GitHub actions for it a
       request: reviewRequest,
       cycle: {
         env,
-        batches: [],
+        writer: undefined,
         client,
         google,
         request: reviewRequest,
@@ -3788,7 +3884,7 @@ test("removing an app whose review throws does not crash on the deleted board or
       repos,
       env,
       request: reviewRequest,
-      cycle: { env, batches: [], client, google, request: reviewRequest },
+      cycle: { env, writer: undefined, client, google, request: reviewRequest },
     },
   );
 
@@ -4051,7 +4147,7 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
       cycle: {
         google,
         env: {},
-        batches: [repo],
+        writer: (r) => r === repo,
         client: () => async () => {
           throw Error("No GitHub response");
         },
@@ -4422,7 +4518,7 @@ test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance w
         google,
         env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
         request: reviewRequest,
-        batches: [],
+        writer: undefined,
       },
     },
   );
@@ -5009,7 +5105,7 @@ test("Loops.automate verifies multiple options and goals concurrently in a singl
         cycle: {
           google,
           env: {},
-          batches: [repo],
+          writer: (r) => r === repo,
           client: () => async () => {
             throw Error("No GitHub response");
           },
@@ -5204,7 +5300,7 @@ test("parallel automatic verification preserves 429 backoff and pauses when anot
         cycle: {
           google,
           env: {},
-          batches: repos,
+          writer: (r) => repos.includes(r),
           client: () => async () => {
             throw Error("No GitHub response");
           },
@@ -5730,4 +5826,20 @@ test("retryCooldownKey and routineDelay preserve results on populated and re-ini
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("PC offers wait across restarts for every inherited Stitch task in their repo", async () => {
+  const { loops, db, source, restart } = example();
+  source.tasks = [task("a"), task("b")];
+  await loops[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeTrue();
+  expect(pcReviewBlocked(db, "other", 172)).toBeFalse();
+  const next = restart();
+  expect(next.occupied(repo)).toBeTrue();
+  source.tasks[0].state = "COMPLETED";
+  await next[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeTrue();
+  source.tasks[1].state = "COMPLETED";
+  await next[loopsInternal.sync](repo);
+  expect(pcReviewBlocked(db, repo, 172)).toBeFalse();
 });

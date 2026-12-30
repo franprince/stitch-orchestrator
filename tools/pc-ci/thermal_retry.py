@@ -40,11 +40,12 @@ def timeout_only(notes):
 
 
 def proven(home, q, target, get):
+    """True for an eligible timeout, False for a proven exclusion, None if uncertain."""
     request = q["thermal"]
     run = request["run"]
     data = get("/actions/runs/%d/attempts/1/jobs?per_page=100" % run)
     if data["total_count"] != 1 or len(data["jobs"]) != 1:
-        return False
+        return None
     job = data["jobs"][0]
     name = job.get("runner_name") or ""
     if (not re.fullmatch(r"stitch-[a-f0-9]{16}", name) or job["runner_id"] <= 0
@@ -53,20 +54,24 @@ def proven(home, q, target, get):
             or job["name"] != "Stitch verify" or job["labels"] != [target]
             or job["status"] != "completed" or job["conclusion"] != "failure"
             or request["until"] != int(stamp(job["completed_at"]) * 1000) + 600000):
-        return False
+        return None
     failed = [s for s in job["steps"] if s["conclusion"] not in ("success", "skipped")]
     if (len(failed) != 1 or failed[0]["name"] != "Run project checks"
             or failed[0]["conclusion"] != "failure" or failed[0]["status"] != "completed"):
+        return None
+    notes = get("/check-runs/%d/annotations?per_page=100" % job["id"])
+    if (not notes or len(notes) >= 100
+            or not any(n["annotation_level"] == "failure" for n in notes)):
+        return None
+    limit = timeout_only(notes)
+    if limit is None:
         return False
     path = home / "thermal" / name
     if not path.is_file():
-        return False
+        return None
     trace = json.loads(path.read_text())
     if (trace["repo"], trace["target"], trace["runner"]) != (q["repo"], target, job["runner_id"]):
-        return False
+        return None
     start, end = stamp(failed[0]["started_at"]), stamp(failed[0]["completed_at"])
     overlap = max((min(b, end) - max(a, start) for a, b in trace["stops"]), default=0)
-    if overlap <= 0:
-        return False
-    limit = timeout_only(get("/check-runs/%d/annotations?per_page=100" % job["id"]))
-    return limit is not None and overlap >= limit
+    return overlap >= limit

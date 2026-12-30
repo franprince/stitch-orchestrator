@@ -129,3 +129,48 @@ Verified locally with Bun 1.4.5: strict Biome checks (`bun run check`, 260 files
 - [x] Check partial Loop waits, all pending, and a recovery ahead of the inventory in the project view.
 
 - [x] Restored missing project rows in Lotes. Verified inventory order, live checks, worker attribution and slot totals with and without a shared turn. Checked the local preview at widths of 320, 360, 390, 1024 and 1460 px.
+
+## Current projects on the batch map
+
+- [x] Select current batches before pagination and verify project ownership, priority, deduplication, scope and the four-project limit.
+- [x] Connect the default map, history, empty view, search, details and URL state. Update the operator guide and dashboard help.
+- [x] Verify the local preview and repository checks separately from deployment.
+
+Local verification used 12 newer Bookmark Save PRs alongside four active projects, a group integration, waiting and expired PC checks, and pauses. The preview showed four distinct projects. Checked **Ver mapa**, the history switch and detail at desktop width and the sticky activity offset at 360 px. Bun 1.4.5 passed the frozen install, Biome, typecheck, lint, formatting, 1,420 Bun tests and 105 offline PC tests. Production requires the updated worker snapshot and dashboard UI.
+
+### Only work in progress
+
+- [x] Verify the eight-candidate empty case, mixed work, reservations and four distinct projects. Update the operator guide and dashboard help.
+
+Chromium confirmed zero current rows with six Loop waits and two other candidates at 320, 360, 390, 1024, 1101 and 1396 px. The waiting summary still reports four free worker slots.
+
+## Shared project turns
+
+- [x] Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.
+
+## One live project overview
+
+- [x] Combine current operations and waits by project and show timing and reasons (30).
+- [x] Simplify controls and preserve routes, global capacity, events and scoped actions (31).
+- [x] Cover mixed activity, disconnects, focus and narrow layouts. Update operator guidance and run local checks (32).
+
+Verified locally with Bun 1.4.5, the frozen install, Biome, typecheck, 1,472 Bun tests and 107 offline PC tests. In Chromium, checked the demo at 16 widths from 320 to 1440 px. Verified project scope and actions, keyboard navigation, the worker log, map search and URL restoration, PR filters and disclosures. Simulated a failed activity poll and recovery with a row open and focused. Also verified that a parallel review occupies a second turn on the same project row. Production rollout is separate.
+
+## Batch results and stable live updates
+
+- [x] Compare tabs, checkboxes with compact results and a column layout in the dashboard preview (33).
+- [x] Implement and test the result groups, navigation, pagination, details and action scope (33).
+- [x] Stabilize the activity feed and measure layout changes on desktop and mobile (34).
+- [x] Update help, operator instructions and run the repository checks (33–34).
+
+Compared three layouts on the local preview (prototype/batch-map-outcomes, d686aff). Kept the separate Fallidos tab and compact success rows. Chromium showed no horizontal overflow in the map at 13 widths from 320 to 1400 px. At six widths, with a project open and closed, alternating long and short activity, global operations, reservations and a failed poll moved the project list and map by 0 px. In a simulated full refresh that moved a running batch to the success list, keyboard focus stayed on the same result and its position changed by 0.5 px at 390 and 1390 px.
+
+Verified with Bun 1.4.5, frozen install, Biome check, lint, formatting, typecheck, 1,495 Bun tests and 110 offline PC tests. The grouped view needs the updated dashboard query on the worker and the dashboard UI. No production rollout.
+
+## Full PR history
+
+- [x] Test and compute full-history counts and shared date intervals within each project scope (35–36).
+- [x] Restore visible cards on both PR lists and verify filters, fallback and responsive rendering (35–36).
+- [x] Update the operator guide and help and run local checks (35–36).
+
+Verified the frozen install, Biome, TypeScript, 1,500 Bun tests and 110 offline PC tests on Bun 1.4.5. The query tests cover 200 days of history, Buenos Aires midnight, undated PRs and project scope. In the local Chromium preview, checked 15 widths from 320 to 1440 px, five-digit totals, keyboard filtering, both lists and project selection after reload. The updated worker supplies the full curves. The new UI labels an older worker's 14-day curves separately. No production rollout.

@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
-import { DEFAULT_GITHUB_OWNER, GITHUB_OWNER } from "./config";
 import type { API } from "./github";
+import { directRoutes } from "./project-registry";
 import type { Repo } from "./queue";
+import { limitField } from "./review/contract";
 import { hasTable } from "./schema";
 
 const windowMs = 86_400_000;
@@ -21,7 +22,8 @@ const ranges: Record<Setting, [number, number]> = {
   idleSeconds: [30, 240],
   singleMinutes: [0, 120],
 };
-const roles = ["reviewer", "selection", "opinion"] as const;
+
+import { type Preferences as Providers, provider, roles } from "./review/providers";
 export function parseNonNegativeInt(raw: string, min: number, max: number): number | null {
   if (!/^\d+$/.test(raw)) return null;
   const normalized = raw.replace(/^0+(?=\d)/, "");
@@ -31,7 +33,7 @@ export function parseNonNegativeInt(raw: string, min: number, max: number): numb
   return value;
 }
 export type LoopRole = (typeof roles)[number];
-type Providers = Partial<Record<LoopRole, "claude" | "codex">>;
+
 function validFormKeys(
   form: URLSearchParams,
   required: readonly string[],
@@ -61,18 +63,19 @@ function providers(form: URLSearchParams, bulk: boolean) {
     if (values.length !== 1) return;
     const value = values[0];
     if (bulk && value === "keep") continue;
-    if (value !== "claude" && value !== "codex") return;
+    if (!provider(value)) return;
     patch[role] = value;
   }
   return patch;
 }
 // Keep this in sync with the reviewed direct route in billing.py and agent.direct_run.
 // Other workflows require proof of a billing failure before PC dispatch.
-export function supportsDirectPC(repo: string) {
-  return GITHUB_OWNER === DEFAULT_GITHUB_OWNER && repo === "bookmark-save";
+export function directPCProjects(db?: Database) {
+  if (db && hasTable(db, "project_registry")) return directRoutes(db);
+  return new Set<string>();
 }
 type ProjectPolicy = Providers & {
-  claudeLimit?: number;
+  [limitField]?: number;
   ci: "auto" | "github" | "pc";
 };
 type Controls = typeof scheduleDefaults & {
@@ -193,13 +196,13 @@ export class ReviewControls {
       if (
         !repo ||
         !scopes.includes(repo) ||
-        (ci !== "auto" && ci !== "github" && !(ci === "pc" && supportsDirectPC(repo)))
+        (ci !== "auto" && ci !== "github" && !(ci === "pc" && directPCProjects(this.db).has(repo)))
       )
         return "invalid";
       const required = ["action", "revision", "repo", "ci"];
       if (batches.includes(repo)) required.push("batchLimit");
       if (ready(repo)) {
-        required.push("reviewer", "claudeLimit");
+        required.push("reviewer", limitField);
         for (const role of ["selection", "opinion"]) if (form.has(role)) required.push(role);
       }
       if (!validFormKeys(form, required)) return "invalid";
@@ -208,11 +211,11 @@ export class ReviewControls {
       const policy: ProjectPolicy = { ...current.projects?.[repo], ci, ...patch };
       const batchLimit = form.get("batchLimit");
       if (batchLimit !== null && !setCap(current.caps, repo, batchLimit)) return "invalid";
-      const claudeLimit = form.get("claudeLimit");
-      if (claudeLimit !== null) {
-        const parsed = claudeLimit === "" ? null : parseNonNegativeInt(claudeLimit, 0, 9999);
-        if (claudeLimit !== "" && parsed === null) return "invalid";
-        policy.claudeLimit = parsed ?? undefined;
+      const routineLimit = form.get(limitField);
+      if (routineLimit !== null) {
+        const parsed = routineLimit === "" ? null : parseNonNegativeInt(routineLimit, 0, 9999);
+        if (routineLimit !== "" && parsed === null) return "invalid";
+        policy[limitField] = parsed ?? undefined;
       }
       current.projects = { ...current.projects, [repo]: policy };
       return "project";

@@ -1,6 +1,6 @@
 // Standalone read-only entry point. No queue, service, GitHub client or routine.
 import { reviewable } from "../src/candidate";
-import { reviewPR } from "../src/primary-review";
+import { reviewPR } from "../src/review/primary-review";
 import { oid, type Patch, route, type Source } from "../src/review-patch";
 import { git, gitDiff } from "./git-diff";
 

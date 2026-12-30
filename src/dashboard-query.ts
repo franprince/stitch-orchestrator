@@ -1,23 +1,26 @@
-import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import type { BlockResolutions } from "./review/block-resolution";
+import { assessmentField, feedbackField, feedbackKind, repairReviewer } from "./review/contract";
+import { assessmentModel } from "./review/manual";
+import type { Provider } from "./review/providers";
 import {
   canUnblock,
   discardedSource,
   fixingCI,
-  hasCodex,
+  hasFeedback,
   matchesRevision,
   openPR,
   prStateCode,
   verdictKey,
-} from "./ui/classification";
+} from "./review/ui/classification";
 import type { RecoveryEligibility } from "./worker";
 
 export { canUnblock, discardedSource, openPR, prStateCode };
 
 type ReviewAction = {
-  kind?: "codex";
+  kind?: typeof feedbackKind;
   status: string;
   error?: string | null;
   commentId?: number;
@@ -50,7 +53,7 @@ type ProcessingCounts = {
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   loop?: {
     kind: "individual" | "group";
-    reviewer?: "codex" | "claude";
+    reviewer?: Provider;
     detail: string;
     merge?: string;
   };
@@ -81,8 +84,11 @@ type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
 type CategoryChart = {
   total: number;
   counts: number[];
+  history: number[];
 };
-type RepoCharts = Record<CategoryKey, CategoryChart>;
+type RepoCharts = Record<CategoryKey, CategoryChart> & {
+  period: { since: string | null; daysPerPoint: number };
+};
 type BatchLinkStub = {
   id: string;
   pr?: number;
@@ -165,7 +171,7 @@ function matchesReview(
   item:
     | {
         repo?: string;
-        codexReview?: string;
+        [feedbackField]?: string;
         reviewAction?: { status?: string };
         classification?: { level?: string };
         preliminary?: { level?: string };
@@ -175,17 +181,19 @@ function matchesReview(
   filters: { model: string; verdict: string; level: string },
   enabledRepos?: ReadonlySet<string>,
 ): boolean {
-  const reviewer = b?.loop
-    ? b.loop.reviewer
-    : b?.astra
-      ? "astra"
-      : fixingCI(b)
-        ? "opus"
-        : !b && hasCodex(item)
-          ? "codex"
-          : b?.cli || b?.cloud
-            ? item?.primary?.model
-            : b?.review?.model;
+  const reviewer = b?.selected
+    ? b.selectionReviewer
+    : b?.loop
+      ? b.loop.reviewer
+      : b?.[assessmentField]
+        ? assessmentModel
+        : fixingCI(b)
+          ? repairReviewer
+          : !b && hasFeedback(item)
+            ? feedbackKind
+            : b?.cli || b?.cloud
+              ? item?.primary?.model
+              : b?.review?.model;
   if (filters.model && (reviewer || "unknown") !== filters.model) return false;
   if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict) return false;
   return (
@@ -207,9 +215,11 @@ export function indexBatches(batches: BaseBatchSummary[]) {
 }
 
 type QueryIndexes = {
+  work?: import("./project-planner").ProjectWork[];
   byPR?: Map<string, ClassifiedRow>;
   byBatch?: Map<string, BaseBatchSummary>;
   latest?: Array<BaseBatchSummary & { totalItems?: number }>;
+  projectMap?: ReturnType<typeof latestBatches>;
 };
 
 function enrichBatch(
@@ -316,37 +326,52 @@ export function computeCharts(
   rows: ClassifiedRow[],
   now = Date.now(),
 ): Record<string, RepoCharts> {
-  const days = Array.from({ length: 14 }, (_, i) => DAY_FORMAT.format(now - (13 - i) * 86_400_000));
-  const dayIndex = new Map(days.map((d, i) => [d, i]));
+  // Use calendar dates in Buenos Aires, including updates close to midnight UTC.
+  const day = 86_400_000;
+  const today = Date.parse(dayKey(now));
+  const sources = rows
+    .filter((r) => !r.integration)
+    .map((row) => {
+      const stamp = Date.parse(row.updated);
+      const date = Number.isFinite(stamp) ? Date.parse(dayKey(stamp)) : NaN;
+      return { row, age: date <= today ? (today - date) / day : -1 };
+    });
+  const byRepo = Map.groupBy(sources, ({ row }) => row.repo);
 
-  const emptyRepo = (): RepoCharts => ({
-    open: { total: 0, counts: Array(14).fill(0) },
-    reviewed: { total: 0, counts: Array(14).fill(0) },
-    modified: { total: 0, counts: Array(14).fill(0) },
-    rejected: { total: 0, counts: Array(14).fill(0) },
-  });
-
-  const result: Record<string, RepoCharts> = { "": emptyRepo() };
-  for (const repo of repos) result[repo] = emptyRepo();
-
-  const cutoff = now - 15 * 86_400_000;
-  for (const r of rows) {
-    let bucket = -1;
-    if (r.updated) {
-      const ts = Date.parse(r.updated);
-      if (Number.isFinite(ts) && ts >= cutoff) {
-        bucket = dayIndex.get(DAY_FORMAT.format(ts)) ?? -1;
+  function chartsFor(scope: typeof sources): RepoCharts {
+    const oldest = scope.reduce((max, { age }) => Math.max(max, age), -1);
+    // Bound the payload even for years of activity. All four curves share one axis.
+    const daysPerPoint = Math.max(1, Math.ceil((oldest + 1) / 28));
+    const points = Math.ceil((oldest + 1) / daysPerPoint);
+    const since = oldest < 0 ? null : new Date(today - oldest * day).toISOString().slice(0, 10);
+    const empty = (): CategoryChart => ({
+      total: 0,
+      counts: Array(14).fill(0),
+      history: Array(points).fill(0),
+    });
+    const charts = {
+      period: { since, daysPerPoint },
+      open: empty(),
+      reviewed: empty(),
+      modified: empty(),
+      rejected: empty(),
+    };
+    for (const { row, age } of scope) {
+      for (const cat of CATEGORIES) {
+        if (!matchesCategory(row, cat)) continue;
+        const chart = charts[cat];
+        chart.total++;
+        if (age < 0) continue;
+        chart.history[Math.floor((oldest - age) / daysPerPoint)]++;
+        // Older dashboard tabs still expect 14 daily counts ending today.
+        if (age < 14) chart.counts[13 - age]++;
       }
     }
-    const targets = [result[""], result[r.repo]].filter(Boolean);
-    for (const cat of CATEGORIES) {
-      if (!matchesCategory(r, cat)) continue;
-      for (const target of targets) {
-        target[cat].total++;
-        if (bucket >= 0) target[cat].counts[bucket]++;
-      }
-    }
+    return charts;
   }
+
+  const result: Record<string, RepoCharts> = { "": chartsFor(sources) };
+  for (const repo of repos) result[repo] = chartsFor(byRepo.get(repo) ?? []);
   return result;
 }
 
@@ -359,12 +384,21 @@ function bulkSelection(params: URLSearchParams, rows: ClassifiedRow[], pageSize:
   };
 }
 
+// Review outcomes describe an attempt. A recovery or a successful integration
+// can retain the original blocker without being a failed attempt itself.
+function failedBatch(b: BaseBatchSummary) {
+  if (["hold", "observing", "retryQueued"].includes(b.state)) return true;
+  if (b.state !== "waiting" || b.waitingOnPC) return false;
+  const failed = (key: string) => ["failed", "blocked", "manual"].includes(key);
+  return failed(verdictKey(b, undefined)) || b.items.some((item) => failed(verdictKey(b, item)));
+}
+
 export function queryBatches(
   batches: BaseBatchSummary[],
   rows: ClassifiedRow[],
   params: URLSearchParams,
   stopped: readonly string[] = [],
-  indexes?: Pick<QueryIndexes, "byPR" | "latest">,
+  indexes?: Pick<QueryIndexes, "byPR" | "latest" | "projectMap" | "work">,
 ) {
   const byPR = indexes?.byPR ?? indexRows(rows);
   const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
@@ -375,7 +409,14 @@ export function queryBatches(
   const verdict = params.get("verdict") ?? "";
   const query = (params.get("q") ?? "").trim().toLowerCase();
   const order = params.get("order") ?? "";
-  const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
+  const mode = params.get("map");
+  const overview = mode === "overview";
+  const failures = mode === "failed";
+  const projectMap =
+    mode === "current" || (stage === "active" && !failures && indexes?.projectMap !== undefined);
+  const pageSize = projectMap
+    ? Math.max(4, indexes?.work ? (indexes.projectMap?.length ?? 0) + indexes.work.length : 0)
+    : parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
   const requestedPage = parsePage(params.get("page"));
   const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
@@ -386,17 +427,26 @@ export function queryBatches(
     stage === "superseded" ||
     stage === "discarded" ||
     (query.length >= 7 && batches.some((b) => b.id.startsWith(query)));
-  const source = historyMode ? batches : (indexes?.latest ?? latestBatches(batches));
+  const source = projectMap
+    ? (indexes?.projectMap ?? [])
+    : historyMode
+      ? batches
+      : (indexes?.latest ?? latestBatches(batches));
 
+  const live = new Set(indexes?.projectMap?.map((b) => b.id));
+  const pending = (b: BaseBatchSummary) =>
+    !live.has(b.id) && !["done", "discarded", "superseded"].includes(b.state) && !failedBatch(b);
   const matchesBatch = (b: BaseBatchSummary & { totalItems?: number }) => {
     if (repo && b.repo !== repo) return false;
     if (!b.items.some((item) => matchesReview(b, item, { model, verdict, level }))) return false;
-    if (stage === "observing" || stage === "discarded") {
+    if (stage === "pending") {
+      if (!pending(b)) return false;
+    } else if (stage === "observing" || stage === "discarded") {
       if (!b.recovery?.some((x) => x.status === stage && b.items.some((i) => i.pr === x.pr)))
         return false;
     } else if (
       stage === "active"
-        ? !ACTIVE_STATES.has(b.state) || isStopped(b.repo)
+        ? (!projectMap && (b.loop || !ACTIVE_STATES.has(b.state))) || isStopped(b.repo)
         : stage && b.state !== stage
     )
       return false;
@@ -416,7 +466,7 @@ export function queryBatches(
       b.loop?.merge,
       b.loop?.detail,
       b.review?.model,
-      b.astra ? "astra" : "",
+      b[assessmentField] ? assessmentModel : "",
       b.pr ? "#" + b.pr : "",
       b.previous_pr ? "#" + b.previous_pr : "",
     ];
@@ -433,14 +483,26 @@ export function queryBatches(
     return terms.join(" ").toLowerCase().includes(query);
   };
 
-  const filtered = source.filter(matchesBatch);
+  const matches = source.filter(matchesBatch);
+  const failed =
+    overview || failures || mode === "results"
+      ? matches.filter((b) => !live.has(b.id) && failedBatch(b))
+      : undefined;
+  const filtered = overview
+    ? matches.filter((b) => b.state === "done")
+    : failures
+      ? (failed ?? [])
+      : matches;
+  if (projectMap) filtered.splice(pageSize);
 
   if (order === "old") filtered.reverse();
 
-  const filterBatches = Boolean(query || stage || level || model || verdict);
+  const running = overview ? (indexes?.projectMap ?? []).filter(matchesBatch) : [];
+  const filterBatches =
+    overview || failures || projectMap || Boolean(query || stage || level || model || verdict);
   const unblockTargets: ClassifiedRow[] = [];
   if (filterBatches) {
-    for (const b of filtered) {
+    for (const b of overview ? running : filtered) {
       if (b.loop) continue;
       for (const item of b.items) {
         if (!matchesBatch({ ...b, items: [item] })) continue;
@@ -454,13 +516,32 @@ export function queryBatches(
     }
   }
 
-  const total = filtered.length;
+  const work =
+    projectMap || overview
+      ? indexes?.work?.filter(
+          (p) =>
+            (!repo || p.repo === repo) &&
+            !level &&
+            !model &&
+            !verdict &&
+            (!stage || stage === "active") &&
+            (!query || p.repo.includes(query) || p.pr === numericQuery),
+        )
+      : undefined;
+  // Only the result list is paginated. Keep active projects visible on every page.
+  const total = filtered.length + (projectMap ? (work?.length ?? 0) : 0);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, pages - 1);
   const start = page * pageSize;
   const items = filtered.slice(start, start + pageSize).map((b) => enrichBatch(b, byPR));
 
   return {
+    ...(work && { work }),
+    ...(failed && { failedCount: failed.length }),
+    ...(overview && {
+      running: running.map((b) => enrichBatch(b, byPR)),
+      waitingCount: matches.filter(pending).length,
+    }),
     items,
     total,
     page,
