@@ -221,6 +221,8 @@ const removedInternalExports: readonly string[] = [
   "src/lifecycle.ts:PeriodicTaskOptions",
   "src/loop-api.ts:MAX_ETAG_CACHE",
   "src/loop-api.ts:STITCH_MAX_PAGES",
+  "src/review/github-review.ts:codexBot",
+  "src/review/github-review.ts:codexSummary",
   "src/review/receipts.ts:Receipt",
   "src/review/sessions.ts:RoutineKey",
   "src/loop-targets.ts:LoopCoordinationOptions",
@@ -309,7 +311,7 @@ test("production modules under src/ have no unused exports", () => {
   expect(findUnusedExports(loadRepositoryTsFiles())).toEqual([]);
 });
 
-test("restoring the 24 removed internal exports in memory is caught by findUnusedExports", () => {
+test("restoring the 26 removed internal exports in memory is caught by findUnusedExports", () => {
   const cleanFiles = loadRepositoryTsFiles();
   expect(findUnusedExports(cleanFiles)).toEqual([]);
 
