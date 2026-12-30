@@ -5,7 +5,7 @@ import { type API, batchPublisher } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { managedWorkflow } from "./managed-ci";
 import { claimGroup, declineThermal, releaseGroup, requests } from "./pc-queue";
-import { type Approved, compatible, ProjectBatch } from "./project-batch";
+import { type Approved, combinedTree, compatible, ProjectBatch } from "./project-batch";
 import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { publishSelection } from "./project-publication";
 import { removeProjects } from "./project-registry";
@@ -210,6 +210,31 @@ function fixture() {
   };
   return { db, calls, config, heads, offers, boot, tick, api };
 }
+test("grouped GitHub trees preserve each screened blob before creation", async () => {
+  const { api, offers } = fixture();
+  const item = offers[0].item;
+  const path = "scripts/calc.ts";
+  item.paths = [path];
+  let writes = 0;
+  const changed: API = async (route, method, data) => {
+    if (route === "git/trees") {
+      writes++;
+      return { sha: sha(3) };
+    }
+    const result = await api(route, method, data);
+    if (route === "git/trees/" + sha(28) + "?recursive=1") result.tree[0].path = path;
+    return result;
+  };
+  expect(compatible(offers, 2)).toEqual([offers[1]]);
+  item.screenedBlobs = { [path]: sha(999) };
+  expect(await combinedTree(changed, offers)).toBeUndefined();
+  expect(writes).toBe(0);
+  item.screenedBlobs = { [path]: sha(108) };
+  expect(compatible(offers, 2)).toEqual(offers);
+  expect(await combinedTree(changed, offers)).toBe(sha(3));
+  expect(writes).toBe(1);
+});
+
 test("select compatible reviewed heads first; a restart dispatches the one combined job and merges only after real checks", async () => {
   const s = fixture();
   const [first, second] = s.offers;
@@ -934,20 +959,19 @@ test("CI writers accept the same exact combined tree and reject extra edits or c
   }
 });
 
-test("a newer compatible pair cannot indefinitely bypass an older approved solo source", async () => {
+test("an approved large source needs no collection window and keeps its turn ahead of newer pairs", async () => {
   const s = fixture();
   const older = {
     ...s.offers[0],
     createdAt: "2026-01-01T00:00:00Z",
-    item: { ...s.offers[0].item, pr: 10, head_sha: sha(10), lines: 1900 },
+    item: { ...s.offers[0].item, pr: 10, head_sha: sha(10), lines: 2534 },
   };
   s.heads.set(10, sha(10));
-  for (const now of [1, 300002]) {
-    const group = s.boot(now);
-    for (const o of s.offers) group.offer({ ...o, createdAt: "2026-02-01T00:00:00Z" });
-    group.offer(older);
-    await group.advance(s.heads);
-  }
+  const group = s.boot(1);
+  for (const o of s.offers) group.offer({ ...o, createdAt: "2026-02-01T00:00:00Z" });
+  group.offer(older);
+  expect(group.readyToSelect).toBeTrue();
+  await group.advance(s.heads);
   expect(s.boot().solo(10, sha(10))).toBeTrue();
   expect(s.calls).toEqual([]);
 });

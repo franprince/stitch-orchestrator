@@ -392,6 +392,8 @@ export function processingFor({
     if (batch?.state === "requeued") return eligible("El PR está en cola para otra revisión.");
     if (!scope) return blocked("Faltan datos de archivos. Esperando la sincronización de GitHub.");
     if (note) return eligible(note.reason);
+    if (row.preliminary?.individual && !row.conflict)
+      return eligible("Por su tamaño, este PR se revisa por separado.");
     return eligible(
       row.conflict
         ? "Admite revisión con conflictos. El merge requiere resolverlos."

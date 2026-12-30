@@ -1,3 +1,4 @@
+import { executionRisk } from "../primary-review";
 import { runCLI, subscription } from "../review-cli";
 
 // No PR content, credentials or decisions in argv, service logs or the
@@ -9,6 +10,7 @@ const instruction = [
   "files es el parche propuesto. concurrent contiene cambios de develop en esas rutas desde el mismo ancestro. Evaluá el resultado combinado. No inventes resultados de pruebas, requisitos ni código ausente.",
   "Para review evaluá utilidad, duplicación, alcance, corrección, regresiones y pruebas según context. Para scope evaluá solo alcance y riesgos.",
   "En review, exigí una prueba, regla de lint o validación automática por defecto corregido. Si hay context.regression, revisá las rutas de checks. Si el diagnóstico pedía retirar una modificación ajena en pruebas y withdrawnTests confirma que esa edición desapareció del parche, verificá que se conserven los controles y exigí una prueba funcional nueva en checks que cubra el objetivo original. Retirar el cambio por sí solo no alcanza. No pidas fijar tiempos límite en pruebas. Para los demás defectos pedí repair si ningún control nuevo detectaría el fallo diagnosticado en el commit rechazado.",
+  executionRisk,
   "approve solo para cambios útiles y seguros. Nunca apruebes con inactive, blocked o repairOnly, ni cambios en permisos, aislamiento, credenciales, pagos, infraestructura, CI, integridad o migración de datos ni reducción de controles.",
   "repair si hay un defecto concreto, conflicto, prueba esencial faltante o si repairOnly exige reducir el alcance. Indicá la corrección mínima y cómo verificarla. Descartá estilo e hipótesis.",
   "obsolete solo para review con evidencia directa de duplicación, objetivo ya resuelto o ausencia de beneficio. Nunca por inactividad, conflictos, CI pendiente o datos faltantes. Si falta evidencia esencial usá wait.",

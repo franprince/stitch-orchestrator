@@ -83,6 +83,28 @@ function fixture() {
   return { panel, worker, pr, sync, save, row, status };
 }
 
+test("script metadata waits for the patch and only this head inherits a worker restriction", async () => {
+  const { pr, sync, row, worker, status } = fixture();
+  const path = "scripts/check-live-regions.ts";
+  await sync([pr(271, path)]);
+  expect(row(271).eligibility).toMatchObject({ status: "waiting", reason: "patch-review" });
+  expect(status(271)?.status).not.toBe("manual");
+  worker.recordEligibility(repo, 271, sha(271), {
+    status: "excluded",
+    source: "worker",
+    reasons: ["restricted-paths"],
+    restricted: 1,
+    restriction: "El cambio modifica la ejecución.",
+  });
+  expect(status(271)).toMatchObject({
+    status: "manual",
+    reason: "El cambio modifica la ejecución.",
+  });
+  await sync([pr(271, path, { headRefOid: sha(272) })]);
+  expect(row(271).eligibility).toMatchObject({ status: "waiting", reason: "patch-review" });
+  expect(status(271)?.status).not.toBe("manual");
+});
+
 test("a verified numeric example keeps its scope decision through a long project wait", async () => {
   const { pr, sync, save, status, worker, row } = fixture();
   const template = "web/.env.example";
@@ -370,7 +392,7 @@ test("private snapshot explains the current revision separately from GitHub stat
     pr(270, "src/components/game/session-summary-card.tsx", {
       mergeable: "CONFLICTING",
     }),
-    pr(271, "scripts/check-live-regions.ts"),
+    pr(271, ".github/workflows/check.yml"),
     pr(272, undefined, { state: "CLOSED" }),
     pr(273, undefined, { additions: 1350 }),
     pr(274, undefined, { state: "MERGED", mergedAt: "2026-12-16T02:00:00Z" }),
@@ -390,7 +412,7 @@ test("private snapshot explains the current revision separately from GitHub stat
   });
   expect(status(271)).toMatchObject({
     status: "manual",
-    reason: expect.stringContaining("scripts"),
+    reason: expect.stringContaining("flujos"),
   });
   expect(row(271).reviewAction).toBeUndefined();
   expect(panel.requestReview(new URLSearchParams({ repo, pr: "271", sha: sha(271) }))).toBe(
@@ -891,7 +913,7 @@ test("inspection and the actual failed attempt take precedence over a generic wa
 
 test("live pauses, review budgets and releases explain delays without hiding an active review", async () => {
   const { pr, sync, save, status, panel, worker } = fixture();
-  await sync([pr(1), pr(2, "scripts/check.ts")]);
+  await sync([pr(1), pr(2, ".github/workflows/check.yml")]);
   const change = (fields: string) =>
     worker.controls.change(
       new URLSearchParams(fields + "&revision=" + worker.controls.read().revision),
@@ -902,7 +924,7 @@ test("live pauses, review budgets and releases explain delays without hiding an 
     status: "blocked",
     reason: expect.stringContaining("pausa"),
   });
-  expect(status(2)?.reason).toContain("scripts");
+  expect(status(2)?.reason).toContain("flujos");
   save(8, "done", { repo: other });
   change("action=resume&limit=1");
   expect(status(1)?.reason).toContain("cupo");
@@ -1595,6 +1617,13 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
   saveDecision(109, "allow", old, "Astra", "Safe change");
   saveDecision(110, "allow", old, "Astra", "Safe change");
   saveDecision(111, "allow", old, "Astra", "Safe change");
+  db.run("INSERT INTO pr_eligibility VALUES(?,?,?,?,?)", [
+    repo,
+    110,
+    sha(110),
+    JSON.stringify({ status: "excluded", source: "worker", reasons: ["too-many-lines"] }),
+    fresh,
+  ]);
   for (const num of [101, 102, 103, 105, 106, 107, 108]) saveExpiredEligibility(num);
 
   await sync([
@@ -1606,7 +1635,7 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
     pr(106),
     pr(107),
     pr(108),
-    // Permanent GraphQL exclusions with a persisted allow receipt must remain excluded.
+    // Only the previous line-only exclusion is obsolete.
     pr(109, "web/.env"),
     pr(110, "src/demo.ts", { additions: 5000, deletions: 0 }),
     pr(111, "src/demo.ts", {
@@ -1665,12 +1694,10 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
     reasons: ["restricted-paths"],
   });
   expect(status(109)?.status).toBe("manual");
-  expect(row(110).eligibility).toMatchObject({
-    status: "excluded",
-    source: "preliminary",
-    reasons: ["too-many-lines"],
-  });
-  expect(status(110)?.status).toBe("blocked");
+  expect(row(110).eligibility).toEqual({ status: "eligible", source: "worker" });
+  expect(row(110).preliminary?.individual).toBeTrue();
+  expect(status(110)?.status).toBe("eligible");
+  expect(status(110)?.reason).toContain("por separado");
   expect(row(111).eligibility).toMatchObject({
     status: "excluded",
     source: "preliminary",
@@ -1678,10 +1705,9 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
   });
   expect(status(111)?.status).toBe("manual");
 
-  // turns() excludes manual (101), error (102), timed-out sent (103), and GraphQL exclusions (109-111).
-  // Eligible rows: 104, 105, 106, 107, 108 -> 5.
+  // The large PR joins 104–108. Protected paths and renames stay excluded.
   const turn = panel.snapshot("csrf").turns.find((t) => t.repo === repo);
-  expect(turn?.eligible).toBe(5);
+  expect(turn?.eligible).toBe(6);
 });
 
 test("waiting PR on PC backup CI exposes the pause-aware ART deadline and falls back cleanly", async () => {
