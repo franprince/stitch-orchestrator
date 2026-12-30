@@ -7419,3 +7419,155 @@ test("a matching approval still wakes once on green CI more than an hour after t
   expect(await tick()).toEqual([9, 12, 13, 14]);
   expect((await tick())[0]).toBe(15);
 });
+
+test("develop changes wake approved heads once in creation order across imports", async () => {
+  for (const project of [ownRepo, "bookmark-save", "new-import"]) {
+    const { s, rows, insert, tick } = bookmarkCodexRotation(project);
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, 20 - row.num)).toISOString();
+      row.developOid = base;
+    }
+    insert(9, "approve");
+    insert(11, "approve");
+    insert(10, "repair");
+    insert(8, "approve", base);
+    expect(await tick()).toEqual([11, 9, 17, 16]);
+    expect(await tick()).toEqual([15, 14, 13, 12]);
+    for (const row of rows) row.developOid = "c".repeat(40);
+    expect((await tick()).slice(0, 2)).toEqual([11, 9]);
+    expect((await tick())[0]).not.toBe(11);
+    savePRBlock(s.db, project, 11, head, { reason: "Manual", manual: true }, Date.now());
+    for (const row of rows) row.developOid = "d".repeat(40);
+    const next = await tick();
+    expect(next[0]).toBe(9);
+    expect(next).not.toContain(11);
+    expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a superseded unclaimed PC review is reconsidered immediately without replaying a live offer", async () => {
+  const { s, rows, tick, insert } = bookmarkCodexRotation();
+  for (const row of rows) {
+    row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+    row.developOid = base;
+  }
+  expect(await tick()).toEqual([8, 9, 10, 11]);
+  const next = "c".repeat(40);
+  insert(8, undefined, head, { claim: undefined, base: next });
+  insert(9, undefined, base, { claim: undefined });
+  insert(10, undefined, head, { claim: undefined });
+  insert(11, undefined, head, { claim: undefined, failed: true });
+  s.db.run("UPDATE loop_effects SET state='retry' WHERE kind='routine-review'");
+  for (const row of rows) row.developOid = next;
+  expect(await tick()).toEqual([10, 12, 13, 14]);
+  expect((await tick())[0]).toBe(15);
+  expect(s.db.query("SELECT COUNT(*) FROM loop_effects WHERE state='sent'").values()).toEqual([
+    [0],
+  ]);
+  expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
+});
+
+test("a new finishing review delays a repair for one pass only and leaves approved siblings eligible", async () => {
+  for (const mode of ["renew", "updated", "passive", "existing"]) {
+    const { s, rows, tick, insert, effects, project, review } = bookmarkCodexRotation();
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+      row.developOid = "c".repeat(40);
+    }
+    const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+    if (mode === "updated") {
+      group.individual(8, base);
+      await group.advance(new Map([[8, base]]));
+    } else if (mode === "existing") {
+      group.individual(8, head);
+      await group.advance(new Map([[8, head]]));
+      insert(8, undefined, head, { claim: undefined, base: "c".repeat(40) });
+      s.db.run("UPDATE loop_effects SET state='retry' WHERE id='receipt8'");
+    } else insert(8, "approve");
+    insert(9, "approve");
+    insert(10, "repair");
+    const visited: number[] = [];
+    review.inspect = async (_repo, _board, t) => {
+      visited.push(t.pr!);
+      if (t.pr === 10)
+        return { action: "repair", note: "regression", verified: true, revision: "repair" };
+      if (
+        t.pr === 8 &&
+        (mode === "renew" || mode === "updated") &&
+        !effects.resumableReview(project, 8, head)?.queued
+      ) {
+        s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'retry',?)", [
+          "fresh",
+          project,
+          "routine-review",
+          project + "/8",
+          Date.now(),
+          JSON.stringify({
+            pr: 8,
+            sha: head,
+            base: "c".repeat(40),
+            provider: "codex",
+            purpose: "review",
+            autonomous: true,
+          }),
+        ]);
+      }
+      return { action: "hold", queued: t.pr === 8, note: "waiting" };
+    };
+    const fresh = mode === "renew" || mode === "updated";
+    await tick(fresh ? 2 : 3);
+    expect(visited, mode).toEqual(fresh ? [8, 9] : [8, 9, 10]);
+    expect(s.messages, mode).toHaveLength(fresh ? 0 : 1);
+    if (fresh) {
+      await tick(1);
+      expect(s.messages, mode).toHaveLength(1);
+    }
+  }
+});
+
+test("a returning PC review must approve the current develop before the individual merge", async () => {
+  const s = await independentFixture();
+  const tip = (sha: string) => {
+    s.pr.base.sha = sha;
+    s.db.run(
+      "UPDATE metrics SET data=json_set(data,'$.createdAt','2026-12-01T00:00:00Z','$.developOid',?) WHERE num=8",
+      [sha],
+    );
+  };
+  tip(base);
+  await s.loops.tick();
+  const old = await s.take();
+  expect(old?.change.base_sha).toBe(base);
+  expect(completeCodex(s.db, { ...old!, review: approval })).toBeTrue();
+  tip("d".repeat(40));
+  await s.loops.tick();
+  const effects = new LoopEffects(s.db);
+  expect(effects.resumableReview(repo, 8, head)?.base).toBe(s.pr.base.sha);
+  tip("e".repeat(40));
+  expect(await s.take()).toBeNull();
+  await s.loops.tick();
+  const fresh = await s.take();
+  expect(fresh?.change.base_sha).toBe(s.pr.base.sha);
+  expect(s.pr.merged).toBeFalse();
+  expect(completeCodex(s.db, { ...fresh!, review: approval })).toBeTrue();
+  await s.loops.tick();
+  expect(s.pr.merged).toBeFalse();
+  s.board.tasks.pop();
+  await s.loops.tick();
+  s.control.ci = true;
+  await s.loops.tick();
+  expect(s.pr.merged).toBeFalse();
+  expect(s.loops.pendingReview(repo, 8, head)).toMatchObject({
+    reason: "CI pendiente, omitido o sin verificar.",
+  });
+  // A passive CI hold released the individual selection. First select again,
+  // then verify and merge the exact approved revision.
+  s.control.ci = false;
+  await s.loops.tick();
+  expect(s.pr.merged).toBeFalse();
+  await s.loops.tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.events).toHaveLength(1);
+  expect(s.events[0]).toContain("merge ");
+});

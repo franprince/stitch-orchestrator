@@ -116,3 +116,11 @@ Verified locally on d00130d8 with Bun 1.4.5. Biome, TypeScript, 1,579 Bun tests 
 - [x] Verify inventory, source inspection, review, integration and dashboard behavior. Update help and run local CI checks (28).
 
 Verified locally on 2b1ed2b3 with Bun 1.4.5. Strict Biome, TypeScript, 1,593 Bun tests and 111 PC tests passed. The checks covered the dashboard, local Git, simulated GitHub and reviewer responses, Loop and both integration paths. Verified the new links and shared routine length. No live reviews, routine updates or deployments were performed.
+
+## Finishing after develop advances
+
+- [x] Observe develop and revisit unchanged heads and superseded offers once per tip (29).
+- [x] Give new completion reviews precedence over repairs while allowing other PRs to advance (30).
+- [x] Verify behavior and update operator help, then run the repository checks (29, 30).
+
+Verified on e516fdd9 with Bun 1.4.5. Strict Biome, TypeScript, 1,601 Bun tests and 112 PC tests passed. The simulated GitHub and PC flow covered two base changes, approval while another task ran, missing CI, reselection and eventual merge. Production rollout and observed merges are separate checks.

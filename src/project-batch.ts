@@ -221,6 +221,11 @@ export class ProjectBatch {
   get integrating() {
     return !!this.state.active;
   }
+  // A changed head can earn prompt inspection, never the old head's admission.
+  replacingIndividual(pr: number, sha: string) {
+    const first = this.state.separate?.[0];
+    return !this.integrating && first?.pr === pr && first.sha !== sha;
+  }
   priority(pr: number, sha: string) {
     const { active, waiting, separate } = this.state;
     const match = (m: Member) => m.pr === pr && m.sha === sha;

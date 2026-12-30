@@ -217,6 +217,28 @@ export class LoopEffects {
       .all(repo, Date.now() - hour, Number(includePCResults));
   }
 
+  // Only an unclaimed offer or a completed approval can yield to a new
+  // base during an independent read-only pass. Never displace a live claim.
+  resumableReview(repo: string, pr: number, sha: string) {
+    const receipt = this.latest(repo, "routine-review", repo + "/" + pr);
+    if (!receipt?.result) return;
+    const task = JSON.parse(receipt.result);
+    if (
+      task?.provider !== "codex" ||
+      task.purpose !== "review" ||
+      task.autonomous !== true ||
+      task.pr !== pr ||
+      task.sha !== sha ||
+      task.failed ||
+      typeof task.base !== "string" ||
+      !/^[a-f0-9]{40}$/.test(task.base)
+    )
+      return;
+    const queued = receipt.state === "retry" && !task.claim && !task.vote;
+    if (queued || (receipt.state === "sent" && task.claim && task.vote?.verdict === "approve"))
+      return { base: task.base as string, created: receipt.created, queued };
+  }
+
   codexState(repo: string, pr: number, sha: string) {
     const receipt = this.latest(repo, "routine-review", repo + "/" + pr);
     if (!receipt?.result) return;
