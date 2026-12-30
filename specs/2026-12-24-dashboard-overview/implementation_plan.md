@@ -87,3 +87,7 @@ For 34, reserve space for project summaries, timing and capacity. Keep variable-
 ## Full PR history
 
 For 35–36, extend computeCharts in src/dashboard-query.ts with a bounded full-history series per project and for all projects. Reuse the classified snapshot and existing category predicates. Keep the recent series for older clients. In page.ts and ui/panel.js, restore the visible cards, label the period and scale each curve to fit. Verify dates, counts, filters, compatibility and responsive layouts. Update the guide and help.
+
+## Project cards and integrated PRs
+
+For 37, use the existing activity feed and inventory in panel.js and activity.js. Replace the board and sidebar layout in page.ts, panel.css and processing.css with a responsive card grid and compact controls. For 38, store GitHub merges separately during metrics sync, backfill existing installations in bounded pages and serve a private, paginated query. Render the project, PR, author, branch and merge time. For 39, move the old processing map to a technical route linked from help. Test the dashboard harness, mixed merges, old links, live refresh and responsive layouts. Update help and README, then run the local gates.

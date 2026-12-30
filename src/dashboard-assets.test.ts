@@ -1028,7 +1028,7 @@ test("live activity uses keyed in-place updates, announces only state transition
   const panelCss = readFileSync(join(import.meta.dir, "ui", "panel.css"), "utf8");
   const processingCss = readFileSync(join(import.meta.dir, "ui", "processing.css"), "utf8");
   expect(panelCss).toContain(
-    ".board-head [data-log],\n  .board-foot .text-link {\n    min-height: 44px;",
+    ".board-head .text-link,\n  .board-head [data-log] {\n    min-height: 44px;",
   );
   expect(processingCss).toContain(
     "#live-compact a,\n  #live-compact button,\n  #live-log-resume {\n    min-height: 44px;",

@@ -68,6 +68,11 @@ const releaseGuard = [
   "|| (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))))))",
 ].join(" ");
 
+// The private job runs the full suite. On public repositories the app job
+// keeps the same required name and the container job also has to pass.
+const matrixName = `\${{ matrix.script == 'test:containers' && 'Deployment containers' || 'verify' }}`;
+const matrixScripts = `\${{ fromJSON(github.event.repository.private && '["ci"]' || '["ci:app","test:containers"]') }}`;
+
 // Accept the explicit PR guards used in the projects, never evaluate Actions expressions.
 export function inspectWorkflow(text: string, required?: string[]) {
   const config = Bun.YAML.parse(text) as any;
@@ -123,6 +128,18 @@ export function inspectWorkflow(text: string, required?: string[]) {
         : !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(cond)
     )
       throw Error("El CI debe omitir stitch/ en todos los jobs de PR");
+    const matrix = job.strategy?.matrix;
+    if (
+      labeled &&
+      guard === pcGuard &&
+      id === "verify" &&
+      job.name === matrixName &&
+      matrix?.script === matrixScripts &&
+      Object.keys(matrix).length === 1
+    ) {
+      names.push(id);
+      continue;
+    }
     names.push(
       labeled && job.name === (guard === pcGuard ? pcVerifyName : verifyName)
         ? "Verify"

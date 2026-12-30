@@ -48,7 +48,8 @@ export type ReviewInput = {
   conflict?: boolean;
   incomplete?: boolean;
 };
-export const backendPath = (p: string) => /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
+export const backendPath = (p: string) =>
+  /(^|\/)(server|backend|api(?!Client\b))|\.server\.[jt]sx?$/i.test(p);
 export const exceedsGroupSize = (files: number, lines: number) =>
   files > groupedSourceFiles || lines > maxAutoMergeLines;
 export const largeChange = (i: ReviewInput) => exceedsGroupSize(i.paths.length, i.lines ?? 0);

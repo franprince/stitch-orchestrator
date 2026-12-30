@@ -2,7 +2,7 @@ import { changesRequested, eligible } from "../candidate";
 import { GitHubError, githubRetryAt } from "../github";
 import type { Metrics, Row } from "../metrics";
 import type { Batch, Worker } from "../worker";
-import { rejectionLabel } from "./review-report";
+import { operatorObservation, rejectionLabel } from "./review-report";
 import {
   type HistoryIndex,
   type ReviewRequestMap,
@@ -19,7 +19,6 @@ type BlockResolutionContext = {
   isStopped?: (repo: string) => boolean;
 };
 
-const observation = "En observación hasta que lo retomes desde el panel.";
 const uncertain = "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo.";
 
 export class BlockResolutions {
@@ -118,7 +117,7 @@ export class BlockResolutions {
         pr,
         sha,
         status: "observing",
-        reason: observation,
+        reason: operatorObservation,
       });
       return "observing";
     }

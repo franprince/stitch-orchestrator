@@ -1,5 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { autonomousHold, reservations, splitTimeoutRepair } from "./auto-recovery";
+import {
+  autonomousHold,
+  passiveReservation,
+  reservations,
+  splitTimeoutRepair,
+} from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GitHubError, githubRetryAt, loopPullAPI, publicationAccess } from "./github";
@@ -1143,6 +1148,10 @@ export class LoopCycle {
         let completing: { pr: number; sha: string } | undefined;
         for (const t of allTasks) {
           const row = t.pr ? rows.get(t.pr) : undefined;
+          // Drop idle individual turns too. Otherwise a manual PR can keep
+          // a different approved source waiting for the entire solo window.
+          const claim = row && reserved.get(row.num);
+          if (!group.integrating && row && claim && passiveReservation(claim, row.num)) continue;
           if (
             row?.state !== "OPEN" ||
             row.draft ||
