@@ -2571,6 +2571,186 @@ test("Dependencies blocks empty-string, corrupt, and incomplete PC evidence with
   }
 });
 
+test("Dependencies.save rolls back dependency_prs when writing or deleting dependency_pr_reasons fails", async () => {
+  type FullRow = {
+    repo: string;
+    pr: number;
+    branch: string;
+    base: string;
+    head: string;
+    status: string;
+    started: number;
+    updated: number;
+    pc: string | null;
+  };
+  const readRow = (f: ReturnType<typeof fixture>) =>
+    f.db
+      .query<FullRow, [string, number]>("SELECT * FROM dependency_prs WHERE repo=? AND pr=?")
+      .get(store, 12);
+  const readReason = (f: ReturnType<typeof fixture>) =>
+    f.db
+      .query<{ reason: string }, [string, number]>(
+        "SELECT reason FROM dependency_pr_reasons WHERE repo=? AND pr=?",
+      )
+      .get(store, 12);
+
+  // 1. Persistent SQLite failure on the second write (INSERT OR REPLACE INTO dependency_pr_reasons)
+  // must roll back dependency_prs so a blocked state is never paired with the prior reason.
+  {
+    const f = fixture();
+    await f.vote("approve");
+    f.pr.mergeable = false;
+    const before: FullRow = {
+      repo: store,
+      pr: 12,
+      branch: f.pr.head.ref,
+      base,
+      head,
+      status: "unresolved",
+      started: 1000,
+      updated: 2000,
+      pc: null,
+    };
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      before.repo,
+      before.pr,
+      before.branch,
+      before.base,
+      before.head,
+      before.status,
+      before.started,
+      before.updated,
+      before.pc,
+    ]);
+    f.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+      store,
+      12,
+      "ci_failed",
+    ]);
+    f.db.run(
+      `CREATE TRIGGER fail_reason_insert BEFORE INSERT ON dependency_pr_reasons
+       BEGIN SELECT RAISE(ABORT, 'forced reason insert failure'); END`,
+    );
+
+    await f.worker.tick();
+
+    expect(readRow(f)).toEqual(before);
+    expect(readReason(f)).toEqual({ reason: "ci_failed" });
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      repo: store,
+      pr: 12,
+      status: "unresolved",
+      started: 1000,
+      updated: 2000,
+      reason: "ci_failed",
+    });
+  }
+
+  // 2. Transient one-shot failure on the second write must roll back and must not be overwritten
+  // by scan()'s fallback blocked/invalid_evidence write.
+  {
+    const f = fixture();
+    await f.vote("approve");
+    f.pr.mergeable = false;
+    const before: FullRow = {
+      repo: store,
+      pr: 12,
+      branch: f.pr.head.ref,
+      base,
+      head,
+      status: "unresolved",
+      started: 1000,
+      updated: 2000,
+      pc: null,
+    };
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      before.repo,
+      before.pr,
+      before.branch,
+      before.base,
+      before.head,
+      before.status,
+      before.started,
+      before.updated,
+      before.pc,
+    ]);
+    f.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+      store,
+      12,
+      "ci_failed",
+    ]);
+    const originalRun = f.db.run.bind(f.db);
+    let failedOnce = false;
+    f.db.run = ((sql: string, ...args: unknown[]) => {
+      if (!failedOnce && sql.includes("dependency_pr_reasons")) {
+        failedOnce = true;
+        throw Error("transient reason write failure");
+      }
+      return (originalRun as (q: string, ...rest: unknown[]) => unknown)(sql, ...args);
+    }) as typeof f.db.run;
+
+    try {
+      await f.worker.tick();
+    } finally {
+      f.db.run = originalRun;
+    }
+
+    expect(failedOnce).toBe(true);
+    expect(readRow(f)).toEqual(before);
+    expect(readReason(f)).toEqual({ reason: "ci_failed" });
+  }
+
+  // 3. Failure on the second write when clearing a reason (DELETE FROM dependency_pr_reasons)
+  // must roll back dependency_prs and keep the complete previous blocked state and reason.
+  {
+    const f = fixture();
+    const before: FullRow = {
+      repo: store,
+      pr: 12,
+      branch: f.pr.head.ref,
+      base,
+      head,
+      status: "blocked",
+      started: 1000,
+      updated: 2000,
+      pc: null,
+    };
+    f.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      before.repo,
+      before.pr,
+      before.branch,
+      before.base,
+      before.head,
+      before.status,
+      before.started,
+      before.updated,
+      before.pc,
+    ]);
+    f.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+      store,
+      12,
+      "review_blocked",
+    ]);
+    f.db.run(
+      `CREATE TRIGGER fail_reason_delete BEFORE DELETE ON dependency_pr_reasons
+       BEGIN SELECT RAISE(ABORT, 'forced reason delete failure'); END`,
+    );
+
+    await f.worker.tick();
+
+    expect(readRow(f)).toEqual(before);
+    expect(readReason(f)).toEqual({ reason: "review_blocked" });
+    expect(dependencyStatus(f.db, [store], [store]).recent.find((r) => r.pr === 12)).toMatchObject({
+      repo: store,
+      pr: 12,
+      status: "blocked",
+      started: 1000,
+      updated: 2000,
+      reason: "review_blocked",
+    });
+  }
+});
+
 function createBarrier(expected: number, label: string) {
   let arrived = 0;
   let release!: () => void;

@@ -116,6 +116,7 @@ type DependencyStatusSnapshot = {
 const minute = 60000;
 const running = (s: Status) => ["sync", "review", "waiting", "diagnosing"].includes(s);
 const attention = (s: Status) => s === "blocked" || s === "unresolved";
+class PersistenceError extends Error {}
 
 export function dependencyStatus(
   db: Database,
@@ -236,31 +237,39 @@ export class Dependencies {
     const retain = sameRef && !["merged", "closed", "sync", "repair"].includes(state);
     const oldPC = retain ? parsePC(old?.pc) : {};
     const held = old?.branch === x.branch ? oldPC.pc : undefined;
-    this.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
-      x.repo,
-      x.pr,
-      x.branch,
-      x.base,
-      x.head,
-      state,
-      start,
-      now,
+    const pcValue =
       state === "waiting" && pc
         ? JSON.stringify(pc)
         : oldPC.invalid && old?.pc != null
           ? old.pc
           : held?.custom
             ? JSON.stringify({ ...held, inactive: true })
-            : null,
-    ]);
-    if (storedReason) {
-      this.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
-        x.repo,
-        x.pr,
-        storedReason,
-      ]);
-    } else {
-      this.db.run("DELETE FROM dependency_pr_reasons WHERE repo=? AND pr=?", [x.repo, x.pr]);
+            : null;
+    try {
+      this.db.transaction(() => {
+        this.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+          x.repo,
+          x.pr,
+          x.branch,
+          x.base,
+          x.head,
+          state,
+          start,
+          now,
+          pcValue,
+        ]);
+        if (storedReason) {
+          this.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+            x.repo,
+            x.pr,
+            storedReason,
+          ]);
+        } else {
+          this.db.run("DELETE FROM dependency_pr_reasons WHERE repo=? AND pr=?", [x.repo, x.pr]);
+        }
+      })();
+    } catch (e) {
+      throw new PersistenceError("Failed to persist dependency PR state", { cause: e });
     }
     if (old?.status !== state || old.head !== x.head)
       console.log("Dependabot", x.repo, x.pr, x.head.slice(0, 8), state);
@@ -293,16 +302,9 @@ export class Dependencies {
   }
   private async reconcile(api: API, prior: Row) {
     if (Number.isSafeInteger(prior.pr) && prior.pr > 0) {
+      let p: Awaited<ReturnType<API>> | undefined;
       try {
-        const p = await api("pulls/" + prior.pr);
-        if (p?.number === prior.pr && p.state === "closed" && p.merged === true) {
-          this.save(prior, "merged");
-          return;
-        }
-        if (p?.number === prior.pr && p.state === "closed" && p.merged === false) {
-          this.save(prior, "closed");
-          return;
-        }
+        p = await api("pulls/" + prior.pr);
       } catch (e) {
         console.warn(
           "Dependabot reconcile deferred",
@@ -310,6 +312,14 @@ export class Dependencies {
           prior.pr,
           e instanceof GitHubError ? e.message : "unavailable",
         );
+      }
+      if (p?.number === prior.pr && p.state === "closed" && p.merged === true) {
+        this.save(prior, "merged");
+        return;
+      }
+      if (p?.number === prior.pr && p.state === "closed" && p.merged === false) {
+        this.save(prior, "closed");
+        return;
       }
     }
     if (running(prior.status)) this.save(prior, "blocked", undefined, "pr_unavailable");
@@ -356,6 +366,7 @@ export class Dependencies {
         const state = await this.advance(api, x, old, busy);
         if (state !== "blocked" && state !== "unresolved") break;
       } catch (e) {
+        if (e instanceof PersistenceError) throw e;
         this.save(
           x,
           "blocked",
