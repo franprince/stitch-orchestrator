@@ -76,3 +76,79 @@ Local verification covered the worker and planner with Bun, type checking, Biome
 - [x] Verify dispatch with simulated providers, concurrent claims and independent review limits locally.
 
 On Bun 1.4.5 the frozen install, Biome, typecheck, 1,536 Bun tests and 110 offline PC tests passed. Four projects started PR work while two others ran Loop tasks. The PC could take an independent review with one turn available and refused it when another PR used the last turn during preflight. No production rollout.
+
+## Oldest actionable PR in each project
+
+- [x] Verify ordering with reversed updates, a new SHA, restarts, competing approvals and bounded visits (17).
+- [x] Verify a protected handoff and a passive wait yield while active work keeps its turn (18).
+- [x] Check independent automatic task limits and dashboard reporting (19).
+- [x] Specify how holds behave after a new commit and how the task threshold interacts with group size and Loop capacity (18–19).
+- [x] Run local checks, document operator behavior and keep production rollout separate.
+
+Verified locally with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 1,546 Bun tests and 110 offline PC tests. Tests used simulated GitHub and Stitch responses and in-memory SQLite. Covered a protected revision across restart, a new head, a blocked PR returning while its successor collects a batch, running and skipped checks, and the oldest PR in the project detail. No production rollout.
+
+## Finishing approved PRs
+
+- [x] Verify oldest-first approval and CI resumption with multiple imports and stale evidence (20).
+- [x] Test passive synchronization, active updates and exact retry deadlines across restart (21).
+- [x] Test individual handoff and group fairness, update operator help and run local checks (22).
+
+Verified locally against develop at 4ab7a876 with Bun 1.4.5, strict Biome, TypeScript, 1,562 Bun tests and 110 PC tests. The local run included HTTP listeners and headless Chrome. Production verification requires the released worker and actual GitHub merge events.
+
+- [x] Reproduce the edited summary outside the ten most recent comments. Test pagination, changed heads, duplicate summaries, truncation and scoped GitHub reads (23).
+
+Verified with 1,564 Bun tests and 110 PC tests, strict Biome and TypeScript. A read-only GitHub comparison on 2026-12-30 found the clean bot summary for #156 at 5bab7eb among 59 comments. The last ten comments omitted it. The same check did not find a current summary for #169 at 25d1633.
+
+- [x] Verify optional rollup denial, error isolation and complete inventory retry in tests (24).
+
+Verified strict Biome, TypeScript, 1,565 Bun tests and 110 PC tests. Isolated in-memory reads against production GitHub confirmed that only statusCheckRollup was forbidden for Asaichi and Bookmark Save. The query without that hint succeeded in both projects. Check the full inventory again after the new worker starts.
+
+## Individual review and grouped line limits
+
+- [x] Exercise a complete 2534-line source through inspection, patch routing and result validation. Test malformed evidence, protected paths, backend inspection and grouped boundaries (25).
+- [x] Verify isolation in both orders, approved Loop selection, dashboard reasons and retirement of size-only recovery. Update help and run local CI checks (26).
+
+Verified locally on d00130d8 with Bun 1.4.5. Biome, TypeScript, 1,579 Bun tests and 111 PC tests passed, including both dashboard servers. The worker and UI still require a separate rollout.
+
+## Protected paths and change risk
+
+- [x] Exercise critical paths, benign changes, execution risks and credentials on both sides of a diff (27).
+- [x] Verify inventory, source inspection, review, integration and dashboard behavior. Update help and run local CI checks (28).
+
+Verified locally on 2b1ed2b3 with Bun 1.4.5. Strict Biome, TypeScript, 1,593 Bun tests and 111 PC tests passed. The checks covered the dashboard, local Git, simulated GitHub and reviewer responses, Loop and both integration paths. Verified the new links and shared routine length. No live reviews, routine updates or deployments were performed.
+
+## Finishing after develop advances
+
+- [x] Observe develop and revisit unchanged heads and superseded offers once per tip (29).
+- [x] Give new completion reviews precedence over repairs while allowing other PRs to advance (30).
+- [x] Verify behavior and update operator help, then run the repository checks (29, 30).
+
+Verified on e516fdd9 with Bun 1.4.5. Strict Biome, TypeScript, 1,601 Bun tests and 112 PC tests passed. The simulated GitHub and PC flow covered two base changes, approval while another task ran, missing CI, reselection and eventual merge. Production rollout and observed merges are separate checks.
+
+## Loop discovery and project turns
+
+- [x] Reproduce three spurious reservations beside a running CI (31).
+- [x] Separate scans from dispatch. Exercise queued offers, conflicting claims, four projects, reduced limits and reuse after release.
+- [x] Run the complete local checks and verify the operator guide and dashboard help.
+
+Verified locally on the change rebased onto f3805594 with Bun 1.4.5. Biome, TypeScript, 1,605 Bun tests and 112 PC tests passed. The regression failed on e516fdd9 with three reserved projects. The tests use simulated GitHub and reviewer responses. Production rollout is separate.
+
+- [x] Verify one-shot priority after the PC offer deadline, including unchanged and unavailable develop metadata (32).
+
+Verified on 283b1991. Reproduced an expired offer falling behind untouched PRs. The regression passes for three project configurations. Strict Biome, TypeScript, 1,606 Bun tests and 112 PC tests passed before rollout.
+
+## PC pickup after a worker rollout
+
+- [x] Reproduce the five-minute pause after failed pickup and verify recovery after 15 seconds (33).
+- [x] Preserve the delay for sign-in and result failures. Verify overlapping reviews and update the operator guide.
+- [x] Run the complete local checks and verify the standalone installation separately from deployment.
+
+Verified locally on 3499e58a with Bun 1.4.5. Both regression cases returned 300 seconds before the change. Simulated zero and two workers both blocked pickup and scheduled the next attempt in 15 seconds. Biome, TypeScript, 1,608 Bun tests including the standalone import and 112 PC tests passed. Live installation is separate.
+
+## Completed reviews without a verdict
+
+- [x] Reproduce a completed review holding the selection and verify passive release without approval (34).
+- [x] Cover live and cached active reviews, invalid commits and incomplete flags. Update operator and dashboard guidance.
+- [x] Verify the full local suite separately from the rollout.
+
+Verified locally on 2fa32971 with Bun 1.4.5. The completed case retained the selection before the fix. All five cases passed after the fix. Biome checks, TypeScript, 1,609 Bun tests and 112 PC tests passed. Production verification is separate.

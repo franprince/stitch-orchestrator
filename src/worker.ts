@@ -5,6 +5,7 @@ import {
   autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
+  canYieldRetry,
   failedOriginal,
   groupableRecovery,
   integrationReady,
@@ -291,6 +292,7 @@ type OpenPRs = {
 };
 
 const branch = (b: Batch) => integrationPrefix + b.id;
+const loopApprovalWait = "Falta la aprobación de Loop para el commit y la base actuales.";
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
 // Earlier versions stopped an approved selection before the first write
 // merely because one path looked like backend code. Only that checkpoint
@@ -389,7 +391,7 @@ export class Worker {
       {
         status: "eligible",
         ...(independent && { waitingForLoop: true }),
-        reason: "Falta la aprobación de Loop para el commit y la base actuales.",
+        reason: loopApprovalWait,
       },
       source,
     );
@@ -426,16 +428,21 @@ export class Worker {
     return { ...budget, activeRepos };
   }
 
-  private deferredRetryAt(b: Batch, now: number): number | undefined {
-    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+  private deferredDispatch(b: Batch, now?: number) {
     const dispatchUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
     if (
-      dispatchUntil > now &&
+      dispatchUntil > (now ?? Date.now()) &&
       (b.dispatchRejected ||
         b.dispatchRetryAt !== undefined ||
         (!b.session && b.primaryReviews?.length === b.items.length))
     )
       return dispatchUntil;
+  }
+
+  private deferredRetryAt(b: Batch, now: number): number | undefined {
+    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+    const dispatchUntil = this.deferredDispatch(b, now);
+    if (dispatchUntil !== undefined) return dispatchUntil;
     if (b.cloud && b.cloud.phase === "review" && !b.reviewFix && b.cloud.jobs.length) {
       const reviewed = b.primaryReviews ?? [];
       const unfinished = b.cloud.jobs.filter(
@@ -532,7 +539,7 @@ export class Worker {
   ) {
     const result = this.scope(api, repo, item, base);
     if (result === "allow") {
-      if (item.exampleBlobs)
+      if (item.exampleBlobs || item.screenedBlobs)
         this.recordEligibility(repo, item.pr, item.head_sha, {
           status: "eligible",
           source: "worker",
@@ -1142,9 +1149,10 @@ export class Worker {
     // A new SHA normally creates a queued job. Keep it out of ordinary
     // batches while its prior batch is being recovered or awaiting a guard.
     const reserved = reservations(this.findHeld([r]), r);
+    const retrySources = this.retrySources(r);
     const jobs = this.q.list().filter((j) => {
       if (j.repo !== r || j.state !== "queued" || j.draft || excluded.has(j.num)) return false;
-      if (!reserved.has(j.num)) return true;
+      if (!reserved.has(j.num) && !retrySources.has(j.num)) return true;
       this.recordEligibility(
         r,
         j.num,
@@ -1510,15 +1518,29 @@ export class Worker {
     return { kind: "ready", item, latest, base_sha, previousPC, failure };
   }
 
+  private retrySources(repo: Repo) {
+    return new Set(
+      this.store
+        .listPending(repo)
+        .flatMap((b) => (b.state === "retryQueued" && b.direct && b.pr ? [b.pr] : [])),
+    );
+  }
+
+  private checkRetrySources(b: Batch) {
+    const reserved = this.retrySources(b.repo);
+    if (b.items.some((item) => reserved.has(item.pr))) throw Error("Source reserved for CI retry");
+  }
+
   private async nextPlan(r: Repo, held = this.findHeld([r])): Promise<Plan | undefined> {
     // Unfinished work owns the project, but only active work uses a global slot.
     const reserved = reservations(held, r);
     const owner = projectOwner(reserved);
-    const allowed = (pr: number) => !owner || reserved.get(pr) === owner;
+    const retrySources = this.retrySources(r);
+    const allowed = (pr: number) => !retrySources.has(pr) && (!owner || reserved.get(pr) === owner);
     const requests = this.requests.pending(r).filter((x) => allowed(x.num));
     if (!owner && !requests.length) {
       const queued = this.store.queuedRepair(r);
-      if (queued) {
+      if (queued && allowed(queued.num)) {
         const api = this.client(r);
         const { rows, integrating } = await this.openPRs(r, api);
         this.q.replace(r, rows);
@@ -1586,7 +1608,7 @@ export class Worker {
       )
       .sort((a, b) => Number(a.changed) - Number(b.changed));
     for (const { b, row } of queue) {
-      if (!row.sha || requests.some((x) => x.num === row.pr)) continue;
+      if (!row.sha || retrySources.has(row.pr) || requests.some((x) => x.num === row.pr)) continue;
       candidates.push({
         request: { repo: r, num: row.pr, sha: row.sha },
         parent: b,
@@ -1599,7 +1621,7 @@ export class Worker {
       const plan = owner ? undefined : await this.plan(r, false);
       if (plan || this.planningNote(r)?.status === "blocked") return plan;
       for (const prior of this.findWaiting([r])) {
-        if (owner && prior.id !== owner.id) continue;
+        if ((owner && prior.id !== owner.id) || retrySources.has(prior.items[0]?.pr)) continue;
         if (!this.declinedRepair(prior) || !this.repairEnabled(r, prior.items[0])) continue;
         const repair = await this.repairPlan(r, prior.items[0], prior.base_sha, prior.id);
         if (repair) return repair;
@@ -1791,6 +1813,7 @@ export class Worker {
       const alternatives: typeof candidates = [];
       for (const [num, parent] of reserved) {
         if (
+          retrySources.has(num) ||
           parent === owner ||
           parent.state !== "recovering" ||
           parent.items.length !== 1 ||
@@ -1853,7 +1876,11 @@ export class Worker {
       return group;
     }
     // Preserve any per-PR waits discovered during individual recovery.
-    if ((!owner || waitingForLoop) && !requests.length && !open.integrating()) {
+    if (
+      (!owner || waitingForLoop) &&
+      (!requests.length || retrySources.size) &&
+      !open.integrating()
+    ) {
       const capacity = waitingForLoop ? maxBatchSize - inspected : maxBatchSize;
       if (capacity > 0)
         return this.fillPlan(r, api, open.rows, undefined, excluded, capacity, pullCache);
@@ -2381,6 +2408,7 @@ export class Worker {
           )
         )
           throw Error("Repair already claimed");
+        this.checkRetrySources(b);
         if (prior)
           this.recordRecovery(prior, [
             {
@@ -2595,6 +2623,7 @@ export class Worker {
       this.q.db
         .transaction(() => {
           if (!this.hasSlot(b.repo)) throw Error("Review already claimed");
+          this.checkRetrySources(b);
           this.save(b, "awaiting");
         })
         .immediate();
@@ -2710,6 +2739,7 @@ export class Worker {
             throw Error("CI retry already claimed");
           this.save(previous, "superseded");
         }
+        this.checkRetrySources(b);
         for (const { item, request } of claims) this.claimSource(b, item, request, automaticReview);
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.findById(b.recoveredFrom);
@@ -3314,14 +3344,7 @@ export class Worker {
           "hold",
           "Publicación interrumpida. Verificá el lote antes de reintentar.",
         );
-      const deferredUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
-      if (
-        deferredUntil > Date.now() &&
-        (b.dispatchRejected ||
-          b.dispatchRetryAt !== undefined ||
-          (!b.session && b.primaryReviews?.length === b.items.length))
-      )
-        return;
+      if (this.deferredDispatch(b) !== undefined) return;
       if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b[assessmentField] && !b[assessmentField].proposal)
         return this.pauseResolution(b, reviewMessages.unconfirmedAssessment);
@@ -3579,7 +3602,11 @@ export class Worker {
       }
       // Admission and scope can expire while waiting for CI. Leave the
       // original retryable until launch reserves its replacement atomically.
-      if (b.state !== "retryQueued")
+      // The gate already returns pause/pc for a live or unconfirmed
+      // fallback. A confirmed failure supersedes the old refusal receipt.
+      const staleReceipt = b.direct && b.pc;
+      if (staleReceipt) delete b.pc;
+      if (b.state !== "retryQueued" || staleReceipt)
         this.save(b, "retryQueued", reviewMessages.waitingForRepair, {
           code: "ci_retry_queued",
           ...(ciDetail ? { params: { detail: ciDetail } } : {}),
@@ -3597,11 +3624,13 @@ export class Worker {
           return this.save(b, "hold", "Candidate or inputs stale", {
             code: "candidate_or_inputs_stale",
           });
-        if (!this.admitted(api, b.repo, source.item, b.base_sha)) return;
+        if (!this.admitted(api, b.repo, source.item, b.base_sha))
+          return "awaitingAdmission" as const;
         items = [source.item];
         const failure = await sourceCI(api, b.repo, source.item, b.direct.branch);
         if (!failure || failure === "waiting") return;
-        if (!b.manual && this.loopAdmission?.(b.repo, b.pr!, b.head!, b.base_sha) === false) return;
+        if (!b.manual && this.loopAdmission?.(b.repo, b.pr!, b.head!, b.base_sha) === false)
+          return "awaitingAdmission" as const;
         inputs.failures.push(failure);
       }
       await this.launch(
@@ -4395,12 +4424,23 @@ export class Worker {
     this.planNotes.clear(r);
     const history = this.findHeld([r]);
     if (this.projectCIWait(r, history)) return;
-    const pending = this.findPending(r);
-    if (pending?.state === "retryQueued" && pending.pr) {
-      await this.step(pending, true, participants);
-      return;
+    // A verified failed original that lacks admission keeps only its source.
+    // Other waits (including live CI and uncertain effects) keep priority.
+    for (const pending of this.store.listPending(r)) {
+      if (pending.state !== "retryQueued" || !pending.pr)
+        return this.dispatchRecovery(pending, participants);
+      const result = await this.step(pending, true, participants);
+      if (result !== "awaitingAdmission" || !canYieldRetry(pending) || this.evaluating(r)) return;
+      // Publish the actual decision for this pass only. Scope already supplied
+      // its own reason. Otherwise the confirmed failure is waiting for Loop.
+      const source = { repo: r, num: pending.pr, sha: pending.head! };
+      const note = this.planningNote(source) ?? {
+        status: "eligible",
+        waitingForLoop: true,
+        reason: loopApprovalWait,
+      };
+      this.note(r, { ...note, yieldedRetry: pending.id }, source);
     }
-    if (pending) return this.dispatchRecovery(pending, participants);
     if (expired && !this.requests.pending(r).some((x) => expired.items.some((i) => i.pr === x.num)))
       return this.dispatchRecovery(expired, participants);
     const plan = await this.nextPlan(r, history);

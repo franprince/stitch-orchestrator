@@ -206,6 +206,7 @@ function addPR(
       num,
       sha: revision,
       title: titles[index][num % titles[index].length],
+      createdAt: new Date(stamp - day).toISOString(),
       updated: new Date(stamp).toISOString(),
       state,
       base,

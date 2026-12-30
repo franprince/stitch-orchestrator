@@ -194,7 +194,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
+    "El reintento tiene prioridad hasta que el worker confirme el fallo y compruebe que solo falta la aprobación de Loop o de alcance. Entonces pueden avanzar otros PRs del proyecto.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -814,7 +814,7 @@ function reason(r) {
     return cell;
   }
   if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
-    const wait = waitInfo(r.eligibility);
+    const wait = waitInfo(r.eligibility, r.preliminary);
     const cell = div(
       "eligibility-cell",
       badge(["En espera", "blue"]),
@@ -1745,6 +1745,7 @@ function renderProjectBoard(repos) {
     };
     const dismiss = button("quiet", "Cerrar detalle de " + repo, close, icon("close"));
     dismiss.dataset.focusKey = "board:close:" + repo;
+    const oldest = data.oldestPR?.[repo];
     const panel = el(
       "section",
       "board-details",
@@ -1755,6 +1756,19 @@ function renderProjectBoard(repos) {
         dismiss,
       ),
       more,
+      ...(oldest
+        ? [
+            button(
+              "text-link board-oldest",
+              "",
+              () => prDetail({ repo, num: oldest.num }),
+              "Más antiguo · #" +
+                oldest.num +
+                (oldest.createdAt ? " · abierto " + ago(oldest.createdAt) : "") +
+                (oldest.reason ? " · " + oldest.reason : ""),
+            ),
+          ]
+        : []),
       div(
         "board-grid",
         boardLoops(repo),
@@ -3661,6 +3675,7 @@ function integrationPRFields(r, batch) {
     ...(r.modified ? [["Cambios", badge(["Modificado", "orange"])]] : []),
     ["Destino", r.base],
     ["SHA actual", r.sha.slice(0, 7)],
+    ...(r.createdAt ? [["Abierto", date(r.createdAt)]] : []),
     ["Actualizado", date(r.updated)],
   );
 }
@@ -3720,6 +3735,7 @@ function renderPRDetail(detail, options = {}) {
           ...(r.modified ? [["Cambios", "Modificado"]] : []),
           ["Destino", r.base],
           ["SHA actual", r.sha.slice(0, 7)],
+          ...(r.createdAt ? [["Abierto", date(r.createdAt)]] : []),
           ["Actualizado", date(r.updated)],
         ),
   ];
@@ -3819,7 +3835,11 @@ function renderPRDetail(detail, options = {}) {
       );
     } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
       content.push(
-        el("p", "", "Sin integración para este commit. " + waitInfo(r.eligibility).detail),
+        el(
+          "p",
+          "",
+          "Sin integración para este commit. " + waitInfo(r.eligibility, r.preliminary).detail,
+        ),
       );
     } else if (!r.processing || r.processing.status === "eligible") {
       content.push(el("p", "", "Sin integración para este commit. " + batchRule()));

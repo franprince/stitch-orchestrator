@@ -1,15 +1,25 @@
-import { autonomousHold, groupableRecovery, projectOwner, reservations } from "./auto-recovery";
+import {
+  autonomousHold,
+  canYieldRetry,
+  groupableRecovery,
+  projectOwner,
+  reservations,
+} from "./auto-recovery";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { reviewMessages } from "./review/contract";
 import {
+  blocked,
+  eligible,
+  manual,
   manualReview,
   type PendingReview,
   previousAttempt,
   protectedReview,
   queuedReview,
   scopeBlock,
+  waitingForLoop,
 } from "./review/progress";
 import { exceedsGroupSize, largeChange } from "./review/review-model";
 import type { Batch, NewerBatchLookup, Worker } from "./worker";
@@ -71,18 +81,6 @@ const activeReasons: Record<string, string> = {
   merging: "Se está integrando en develop.",
   closing: "Se confirma el merge y el cierre de los PRs.",
 };
-const blocked = (reason: string): Processing => ({ status: "blocked", reason });
-const manual = (reason: string): Processing => ({ status: "manual", reason });
-const eligible = (reason: string): Processing => ({
-  status: "eligible",
-  reason,
-});
-const waitingForLoop = (reason: string): Processing => ({
-  status: "eligible",
-  reason,
-  waitingForLoop: true,
-});
-
 const localTime = new Intl.DateTimeFormat("es-AR", {
   timeZone: "America/Argentina/Buenos_Aires",
   timeStyle: "short",
@@ -106,6 +104,15 @@ const githubOnly =
   "CI pendiente en GitHub. El respaldo en la PC está desactivado para los PRs de este proyecto.";
 
 const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
+
+export function projectRetry(batches: Batch[], worker: Worker) {
+  return batches.find((b) => {
+    if (b.state !== "retryQueued") return b.state === "requeued";
+    if (!canYieldRetry(b) || !b.pr || !b.head) return true;
+    const note = worker.planningNote({ repo: b.repo, num: b.pr, sha: b.head });
+    return note?.yieldedRetry !== b.id;
+  });
+}
 
 // A queued replacement normally has project priority. Only a confirmed
 // admission wait lets the planner consider unrelated PRs in this cycle.
@@ -152,7 +159,7 @@ export function processingFor({
       const active = batches.find((b) => activeReasons[b.state]);
       const held = reservations(batches, repo);
 
-      const retry = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
+      const retry = projectRetry(batches, worker);
       const pc = !stop && !active ? worker.projectCIWait(repo, batches, hasNewerBatch) : undefined;
       const pcReason =
         pc &&
@@ -385,6 +392,8 @@ export function processingFor({
     if (batch?.state === "requeued") return eligible("El PR está en cola para otra revisión.");
     if (!scope) return blocked("Faltan datos de archivos. Esperando la sincronización de GitHub.");
     if (note) return eligible(note.reason);
+    if (row.preliminary?.individual && !row.conflict)
+      return eligible("Por su tamaño, este PR se revisa por separado.");
     return eligible(
       row.conflict
         ? "Admite revisión con conflictos. El merge requiere resolverlos."
