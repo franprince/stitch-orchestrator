@@ -126,6 +126,7 @@ panel.postMerge.snapshot = () =>
         state,
         jobs: [
           {
+            id: 20000 + i,
             name: "Verify",
             state,
             runner: state === "skipped" ? null : pc ? ("PC" as const) : ("GitHub" as const),
@@ -146,7 +147,9 @@ panel.postMerge.snapshot = () =>
                   attempt: 1,
                   name: "CI",
                   state: "failure" as const,
-                  jobs: [{ name: "Verify", state: "failure" as const, runner: null }],
+                  jobs: [
+                    { id: 19000 + i, name: "Verify", state: "failure" as const, runner: null },
+                  ],
                 },
               ]
             : [],

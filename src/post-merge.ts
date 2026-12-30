@@ -8,13 +8,25 @@ import { digest, validSha } from "./release-recovery";
 
 type Branch = "develop" | "main";
 type State = "pending" | "running" | "success" | "failure" | "cancelled" | "skipped" | "unknown";
-type Job = { name: string; state: State; runner: "GitHub" | "PC" | "unknown" | null };
+type Job = {
+  id: number;
+  name: string;
+  state: State;
+  runner: "GitHub" | "PC" | "unknown" | null;
+};
 type Workflow = { id: number; attempt: number; name: string; state: State; jobs: Job[] };
+type PostMergeErrorCode =
+  "rate_limited" | "unauthorized" | "branch_missing" | "incomplete_evidence" | "upstream_error";
+type PostMergeError = {
+  code: PostMergeErrorCode;
+  at: number;
+};
 type PostMerge = {
   branch: Branch;
-  sha: string;
+  sha: string | null;
   at: number;
   stale?: boolean;
+  error?: PostMergeError;
   runs: Workflow[];
   original: Workflow[];
 };
@@ -45,12 +57,35 @@ type ActionsJob = Outcome & {
   steps?: unknown[];
 };
 
+class IncompleteEvidenceError extends Error {
+  constructor() {
+    super("Incomplete post-merge evidence");
+  }
+}
+class BranchMissingError extends Error {
+  constructor() {
+    super("Post-merge branch not found");
+  }
+}
+
 const DEFAULT_REPO_CONCURRENCY = 3;
 const DEFAULT_JOB_CONCURRENCY = 4;
-
 const positive = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 function requireEvidence(ok: unknown): asserts ok {
-  if (!ok) throw Error("Incomplete post-merge evidence");
+  if (!ok) throw new IncompleteEvidenceError();
+}
+
+function classifyError(error: unknown, retryAt: () => number = githubRetryAt): PostMergeErrorCode {
+  if ((error instanceof GitHubError && error.status === 429) || retryAt() > 0)
+    return "rate_limited";
+  if (
+    (error instanceof GitHubError && (error.status === 401 || error.status === 403)) ||
+    (error instanceof Error && error.message === "Missing GITHUB_TOKEN")
+  )
+    return "unauthorized";
+  if (error instanceof BranchMissingError) return "branch_missing";
+  if (error instanceof IncompleteEvidenceError) return "incomplete_evidence";
+  return "upstream_error";
 }
 
 function state({ status, conclusion }: Outcome): State {
@@ -90,7 +125,12 @@ function summarize(job: ActionsJob): Job {
     else runner = "unknown";
   }
   const incomplete = result === "success" && (!runner || !job.steps?.length);
-  return { name: job.name.slice(0, 160), state: incomplete ? "unknown" : result, runner };
+  return {
+    id: job.id,
+    name: job.name.slice(0, 160),
+    state: incomplete ? "unknown" : result,
+    runner,
+  };
 }
 
 type Evidence = { run: Run; workflow: Workflow; refused: number[] };
@@ -217,8 +257,10 @@ export async function readPostMerge(
   try {
     tip = await api("branches/" + branch);
   } catch (error) {
-    if (branch === "develop" && error instanceof GitHubError && error.status === 404)
-      return readPostMerge(repo, "main", api, jobConcurrency, retryAt);
+    if (error instanceof GitHubError && error.status === 404) {
+      if (branch === "develop") return readPostMerge(repo, "main", api, jobConcurrency, retryAt);
+      throw new BranchMissingError();
+    }
     throw error;
   }
   const { commit } = tip;
@@ -264,13 +306,45 @@ export class PostMergeChecks {
     private jobConcurrency = DEFAULT_JOB_CONCURRENCY,
     private retryAt: () => number = githubRetryAt,
   ) {}
+  private recordFailure(repo: string, branch: Branch, code: PostMergeErrorCode, at = Date.now()) {
+    const previous = this.latest.get(repo);
+    const error: PostMergeError = { code, at };
+    if (previous) {
+      this.latest.set(repo, {
+        ...previous,
+        branch: previous.sha ? previous.branch : branch,
+        stale: true,
+        error,
+      });
+    } else {
+      this.latest.set(repo, {
+        branch,
+        sha: null,
+        at: 0,
+        stale: true,
+        error,
+        runs: [],
+        original: [],
+      });
+    }
+  }
   async refresh(repos: string[], publish: string[]) {
     for (const repo of this.latest.keys()) if (!repos.includes(repo)) this.latest.delete(repo);
+    if (this.retryAt()) {
+      for (const repo of repos) {
+        const branch: Branch = publish.includes(repo) ? "main" : "develop";
+        this.recordFailure(repo, branch, "rate_limited");
+      }
+      return;
+    }
+    const attempted = new Set<string>();
+    let rateLimited = false;
     await mapWithConcurrency(
       repos,
       this.repoConcurrency,
       async (repo) => {
-        const branch = publish.includes(repo) ? "main" : "develop";
+        attempted.add(repo);
+        const branch: Branch = publish.includes(repo) ? "main" : "develop";
         try {
           const entry = await readPostMerge(
             repo,
@@ -280,19 +354,34 @@ export class PostMergeChecks {
             this.retryAt,
           );
           this.latest.set(repo, entry);
-        } catch {
-          const previous = this.latest.get(repo);
-          if (previous) this.latest.set(repo, { ...previous, stale: true });
+        } catch (error) {
+          this.recordFailure(repo, branch, classifyError(error, this.retryAt));
         }
       },
-      () => Boolean(this.retryAt()),
+      () => {
+        if (this.retryAt()) {
+          rateLimited = true;
+          return true;
+        }
+        return false;
+      },
     );
+    if (rateLimited || this.retryAt()) {
+      for (const repo of repos) {
+        if (!attempted.has(repo)) {
+          const branch: Branch = publish.includes(repo) ? "main" : "develop";
+          this.recordFailure(repo, branch, "rate_limited");
+        }
+      }
+    }
   }
   snapshot(repos: string[], now = Date.now()): Record<string, PostMerge> {
     return Object.fromEntries(
       repos.flatMap((repo) => {
         const entry = this.latest.get(repo);
-        return entry ? [[repo, now - entry.at > 420000 ? { ...entry, stale: true } : entry]] : [];
+        if (!entry) return [];
+        const expired = entry.at > 0 && now - entry.at > 420000;
+        return [[repo, expired && !entry.stale ? { ...entry, stale: true } : entry]];
       }),
     );
   }

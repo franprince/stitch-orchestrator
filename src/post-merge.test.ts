@@ -81,9 +81,9 @@ test("only push jobs for the correct project, branch, merge and attempt reach th
   const report = await readPostMerge(repo, "main", api);
   expect(report.runs).toHaveLength(1);
   expect(report.runs[0].jobs).toEqual([
-    { name: "Verify", state: "success", runner: "GitHub" },
-    { name: "Publish", state: "skipped", runner: null },
-    { name: "Other", state: "success", runner: "unknown" },
+    { id: 34, name: "Verify", state: "success", runner: "GitHub" },
+    { id: 34, name: "Publish", state: "skipped", runner: null },
+    { id: 34, name: "Other", state: "success", runner: "unknown" },
   ]);
   expect(JSON.stringify(report)).not.toContain("private-step");
   attempt++;
@@ -145,6 +145,7 @@ test("managed verification follows the Python receipt and never replaces a real 
   expect((await read()).runs[0].jobs[0].runner).toBe("PC");
   queued = true;
   expect((await read()).runs[0].jobs[0]).toEqual({
+    id: 84,
     name: "Verify",
     state: "pending",
     runner: null,
@@ -152,7 +153,12 @@ test("managed verification follows the Python receipt and never replaces a real 
   failure = true;
   const failed = await read();
   expect(failed.original).toEqual([]);
-  expect(failed.runs[0].jobs[0]).toEqual({ name: "Verify", state: "failure", runner: "GitHub" });
+  expect(failed.runs[0].jobs[0]).toEqual({
+    id: 82,
+    name: "Verify",
+    state: "failure",
+    runner: "GitHub",
+  });
 });
 
 test("scoped reads expire independently and follow Nihongo's generated version commit", async () => {
@@ -186,6 +192,161 @@ test("post-merge access cannot read arbitrary paths, logs or write to a project"
   expect(() => api("actions/jobs/21/logs")).toThrow();
   expect(() => api("branches/../secrets")).toThrow();
   expect(() => postMergeAPI("../other")).toThrow();
+});
+
+test("refresh classifies errors into bounded codes, preserves prior readings, and records error-only entries", async () => {
+  const missingTokenMessage = "Missing " + ["GITHUB", "TOKEN"].join("_");
+  const errors: Record<string, () => never> = {
+    "repo-429": () => {
+      throw new GitHubError(429, "GET", "branches/main?opaque=raw-query-detail");
+    },
+    "repo-401": () => {
+      throw new GitHubError(401, "GET", "branches/main");
+    },
+    "repo-403": () => {
+      throw new GitHubError(403, "GET", "branches/main");
+    },
+    "repo-missing-auth": () => {
+      throw Error(missingTokenMessage);
+    },
+    "repo-404": () => {
+      throw new GitHubError(404, "GET", "branches/main");
+    },
+    "repo-incomplete": () => {
+      throw Error("unused");
+    },
+    "repo-upstream": () => {
+      throw Error("raw upstream failure internal-error-detail");
+    },
+  };
+  let failPrior = false;
+  const checks = new PostMergeChecks((repo) => async (path) => {
+    if (repo === "repo-incomplete") {
+      if (path === "branches/main") return { commit: { sha: "not-a-sha" } };
+    }
+    if (repo === "repo-prior") {
+      if (failPrior) throw new GitHubError(502, "GET", path);
+      if (path === "branches/main") return { commit: { sha } };
+      if (path === native) return runs({ ...run(repo, 50, "main"), conclusion: "failure" });
+      return jobs({ ...job(run(repo, 50, "main")), conclusion: "failure" });
+    }
+    errors[repo]();
+  });
+
+  const repos = [
+    "repo-429",
+    "repo-401",
+    "repo-403",
+    "repo-missing-auth",
+    "repo-404",
+    "repo-incomplete",
+    "repo-upstream",
+    "repo-prior",
+  ];
+  await checks.refresh(repos, repos);
+  const first = checks.snapshot(repos);
+
+  expect(first["repo-429"]).toMatchObject({
+    branch: "main",
+    sha: null,
+    at: 0,
+    stale: true,
+    runs: [],
+    original: [],
+    error: { code: "rate_limited" },
+  });
+  expect(first["repo-429"].error?.at).toBeGreaterThan(0);
+  expect(first["repo-401"].error?.code).toBe("unauthorized");
+  expect(first["repo-403"].error?.code).toBe("unauthorized");
+  expect(first["repo-missing-auth"].error?.code).toBe("unauthorized");
+  expect(first["repo-404"].error?.code).toBe("branch_missing");
+  expect(first["repo-incomplete"].error?.code).toBe("incomplete_evidence");
+  expect(first["repo-upstream"].error?.code).toBe("upstream_error");
+  expect(JSON.stringify(first)).not.toContain("internal-error-detail");
+  expect(JSON.stringify(first)).not.toContain("raw-query-detail");
+  expect(JSON.stringify(first)).not.toContain("raw upstream failure");
+
+  // Prior failing reading becomes stale with error metadata when subsequent refresh fails
+  expect(first["repo-prior"].stale).toBeUndefined();
+  expect(first["repo-prior"].runs[0].jobs[0].id).toBe(100);
+  failPrior = true;
+  await checks.refresh(repos, repos);
+  const second = checks.snapshot(repos);
+  expect(second["repo-prior"].sha).toBe(sha);
+  expect(second["repo-prior"].stale).toBeTrue();
+  expect(second["repo-prior"].error?.code).toBe("upstream_error");
+  expect(second["repo-prior"].error?.at).toBeGreaterThanOrEqual(first["repo-prior"].at);
+  expect(second["repo-prior"].runs[0].state).toBe("failure");
+
+  // Subsequent successful refresh clears stale and error
+  failPrior = false;
+  await checks.refresh(["repo-prior"], ["repo-prior"]);
+  const recovered = checks.snapshot(["repo-prior"]);
+  expect(recovered["repo-prior"].stale).toBeUndefined();
+  expect(recovered["repo-prior"].error).toBeUndefined();
+});
+
+test("refresh records rate_limited without polling when retryAt is active", async () => {
+  const retryUntil = Date.now() + 120_000;
+  let clientCalls = 0;
+  const checks = new PostMergeChecks(
+    () => async () => {
+      clientCalls++;
+      throw Error("should not be called while rate limited");
+    },
+    3,
+    4,
+    () => retryUntil,
+  );
+  await checks.refresh([store, bookmark], [store]);
+  expect(clientCalls).toBe(0);
+  const snap = checks.snapshot([store, bookmark]);
+  expect(snap[store]).toMatchObject({
+    branch: "main",
+    sha: null,
+    at: 0,
+    stale: true,
+    error: { code: "rate_limited" },
+  });
+  expect(snap[bookmark]).toMatchObject({
+    branch: "develop",
+    sha: null,
+    at: 0,
+    stale: true,
+    error: { code: "rate_limited" },
+  });
+});
+
+test("refresh only classifies 404 as branch_missing when the branch lookup itself fails", async () => {
+  const checks = new PostMergeChecks((repo) => async (path) => {
+    if (repo === "branch-404") throw new GitHubError(404, "GET", path);
+    if (repo === "develop-and-main-404") throw new GitHubError(404, "GET", path);
+    if (repo === "runs-404") {
+      if (path === "branches/main") return { commit: { sha } };
+      throw new GitHubError(404, "GET", path);
+    }
+    if (repo === "jobs-404") {
+      if (path === "branches/main") return { commit: { sha } };
+      if (path === native) return runs(run(repo, 61, "main"));
+      throw new GitHubError(404, "GET", path);
+    }
+    if (repo === "fallback-runs-404") {
+      if (path === "branches/develop") throw new GitHubError(404, "GET", path);
+      if (path === "branches/main") return { commit: { sha } };
+      throw new GitHubError(404, "GET", path);
+    }
+    throw Error("unexpected repo " + repo);
+  });
+
+  const repos = ["branch-404", "develop-and-main-404", "runs-404", "jobs-404", "fallback-runs-404"];
+  await checks.refresh(repos, ["branch-404", "runs-404", "jobs-404"]);
+  const snap = checks.snapshot(repos);
+
+  expect(snap["branch-404"].error?.code).toBe("branch_missing");
+  expect(snap["develop-and-main-404"].error?.code).toBe("branch_missing");
+  expect(snap["runs-404"].error?.code).toBe("upstream_error");
+  expect(snap["jobs-404"].error?.code).toBe("upstream_error");
+  expect(snap["fallback-runs-404"].error?.code).toBe("upstream_error");
 });
 
 test("refresh overlaps repos and workflow job fetches within bounded concurrency caps", async () => {
@@ -464,15 +625,19 @@ test("rate-limit retryAt mid-refresh stops new repos and jobs without writing sp
   // workflows must not dispatch jobs beyond the initial 4 concurrent workers for repo-1.
   expect(inspectedRepo1Phase2.length).toBeLessThanOrEqual(4);
 
-  // Failed in-flight repo-1 is marked stale and retains complete prior evidence (no sparse holes).
+  // Failed in-flight repo-1 is marked stale with rate_limited and retains complete prior evidence (no sparse holes).
   const after = checks.snapshot(repos);
   expect(after["repo-1"]?.stale).toBeTrue();
+  expect(after["repo-1"]?.error?.code).toBe("rate_limited");
   expect(after["repo-1"]?.runs).toHaveLength(8);
   expect(after["repo-1"]?.runs.every((r) => r && r.jobs.length === 1)).toBeTrue();
 
-  // Untouched repos keep their prior cache without being marked stale.
+  // Skipped repos keep their prior readings while being marked stale with rate_limited.
   for (const untouched of ["repo-4", "repo-5", "repo-6"]) {
-    expect(after[untouched]?.stale).toBeUndefined();
+    expect(after[untouched]?.stale).toBeTrue();
+    expect(after[untouched]?.error?.code).toBe("rate_limited");
+    expect(after[untouched]?.error?.at).toBeGreaterThanOrEqual(initial[untouched].at);
+    expect(after[untouched]?.sha).toBe(sha);
     expect(after[untouched]?.runs).toHaveLength(8);
   }
 
@@ -492,6 +657,87 @@ test("rate-limit retryAt mid-refresh stops new repos and jobs without writing sp
     status: 429,
   });
   expect(directInspected).toBe(0);
+});
+
+test("refresh mid-run rate limit marks all skipped repos stale with rate_limited while preserving prior readings", async () => {
+  let retryUntil = 0;
+  let phase = 1;
+  const phase2Polled: string[] = [];
+
+  const checks = new PostMergeChecks(
+    (repo) => async (path) => {
+      if (phase === 2) phase2Polled.push(repo);
+      if (phase === 2 && repo === "repo-trigger") {
+        retryUntil = Date.now() + 900_000;
+        throw new GitHubError(429, "GET", path);
+      }
+      if (path === "branches/main" || path === "branches/develop") return { commit: { sha } };
+      if (path === native) {
+        const branch = repo === "repo-prior-fail" || repo === "repo-no-prior" ? "main" : "develop";
+        const conclusion = repo === "repo-prior-fail" ? "failure" : "success";
+        return runs({ ...run(repo, 70, branch), conclusion });
+      }
+      const branch = repo === "repo-prior-fail" || repo === "repo-no-prior" ? "main" : "develop";
+      const conclusion = repo === "repo-prior-fail" ? "failure" : "success";
+      return jobs({ ...job(run(repo, 70, branch)), conclusion });
+    },
+    1,
+    1,
+    () => retryUntil,
+  );
+
+  // Phase 1: seed prior readings for all repos except repo-no-prior.
+  const seeded = ["repo-ok", "repo-trigger", "repo-prior-fail", "repo-prior-pass"];
+  await checks.refresh(seeded, ["repo-prior-fail"]);
+  const before = checks.snapshot(seeded);
+  expect(before["repo-prior-fail"].runs[0].state).toBe("failure");
+  expect(before["repo-prior-pass"].runs[0].state).toBe("success");
+  expect(before["repo-prior-fail"].stale).toBeUndefined();
+  expect(before["repo-prior-pass"].stale).toBeUndefined();
+
+  // Phase 2: rate limit triggers mid-refresh on repo-trigger; remaining repos are skipped.
+  phase = 2;
+  const allRepos = [...seeded, "repo-no-prior"];
+  await checks.refresh(allRepos, ["repo-prior-fail", "repo-no-prior"]);
+  const after = checks.snapshot(allRepos);
+
+  expect(phase2Polled.includes("repo-prior-fail")).toBeFalse();
+  expect(phase2Polled.includes("repo-prior-pass")).toBeFalse();
+  expect(phase2Polled.includes("repo-no-prior")).toBeFalse();
+
+  // Repo that succeeded before the rate limit stays fresh without error.
+  expect(after["repo-ok"].stale).toBeUndefined();
+  expect(after["repo-ok"].error).toBeUndefined();
+
+  // In-flight repo that hit 429 is stale with rate_limited and preserves its prior reading.
+  expect(after["repo-trigger"].stale).toBeTrue();
+  expect(after["repo-trigger"].error?.code).toBe("rate_limited");
+  expect(after["repo-trigger"].sha).toBe(sha);
+  expect(after["repo-trigger"].runs).toEqual(before["repo-trigger"].runs);
+
+  // Skipped repos with prior readings are marked stale with rate_limited and keep their readings.
+  for (const skipped of ["repo-prior-fail", "repo-prior-pass"]) {
+    expect(after[skipped].stale).toBeTrue();
+    expect(after[skipped].error?.code).toBe("rate_limited");
+    expect(after[skipped].error?.at).toBeGreaterThanOrEqual(before[skipped].at);
+    expect(after[skipped].sha).toBe(before[skipped].sha);
+    expect(after[skipped].at).toBe(before[skipped].at);
+    expect(after[skipped].branch).toBe(before[skipped].branch);
+    expect(after[skipped].runs).toEqual(before[skipped].runs);
+  }
+  expect(after["repo-prior-fail"].runs[0].state).toBe("failure");
+
+  // Skipped repo without prior reading gets an error-only rate_limited entry.
+  expect(after["repo-no-prior"]).toMatchObject({
+    branch: "main",
+    sha: null,
+    at: 0,
+    stale: true,
+    runs: [],
+    original: [],
+    error: { code: "rate_limited" },
+  });
+  expect(after["repo-no-prior"].error?.at).toBeGreaterThan(0);
 });
 
 test("post-merge tests stay isolated from environment credentials", async () => {
