@@ -174,6 +174,12 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 
 - [x] Exercise a saved wait after a delayed publication window on both the original and a new base. Check one delivery, no session replay and no reminder with missing proof.
 
+## Independent PR review and evidence renewal
+
+- [x] Exercise exact expiry, renewal, no duplicate inference, read-only dispatch and withdrawn edits with and without functional tests.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
 ## Read-only inspection and base-branch advice
 
 - [x] 50. Verify `baseBranch` preservation, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
