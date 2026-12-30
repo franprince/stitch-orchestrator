@@ -474,8 +474,6 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
 </dialog>`.replace(/\n[ \t]+/g, "\n");
 
-const compactHtml = (html: string) => html.replace(/\n[ \t]+/g, "\n");
-
 export function dashboardPage(
   data: DashboardSnapshot,
   nonce: string,
@@ -577,7 +575,7 @@ export function dashboardPage(
     <button class="text-link" data-help data-help-topic="auto" aria-haspopup="dialog">Cómo funciona ${icon("help")}</button>
   </footer>
 </main>
-${compactHtml(help)}
+${help}
 <dialog id="detail" aria-labelledby="detail-title">
   <div class="dialog-header">
     <h2 id="detail-title" tabindex="-1"></h2>

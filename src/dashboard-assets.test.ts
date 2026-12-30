@@ -1053,6 +1053,14 @@ test("live activity uses keyed in-place updates, announces only state transition
   expect(html).toContain('id="live-body"');
   expect(html.indexOf('<h1 id="title">')).toBeGreaterThan(-1);
   expect(html.indexOf('<h2 id="overview-title"')).toBeGreaterThan(html.indexOf('<h1 id="title">'));
+  expect(Buffer.byteLength(html, "utf8")).toBeLessThan(60 * 1024);
+  const helpDialog = html.match(/<dialog id="help"[\s\S]*?<\/dialog>/)?.[0];
+  expect(helpDialog).toBeDefined();
+  expect(helpDialog).not.toMatch(/\n[ \t]+/);
+
+  const pageSource = readFileSync(join(import.meta.dir, "page.ts"), "utf8");
+  expect(pageSource).not.toContain("compactHtml");
+  expect(pageSource).toMatch(/<\/main>\n\$\{help\}\n<dialog id="detail"/);
 
   const panelCss = readFileSync(join(import.meta.dir, "ui", "panel.css"), "utf8");
   const processingCss = readFileSync(join(import.meta.dir, "ui", "processing.css"), "utf8");
