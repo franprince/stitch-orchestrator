@@ -916,6 +916,8 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
     "revision",
     "split",
     "operator",
+    "unknown-close",
+    "inspection",
     "integration",
     "unsplit",
     "admission",
@@ -926,7 +928,13 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
     const sha = pulls[0].head.sha;
     const interrupted = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
     const state =
-      mode === "admission" ? "recovering" : mode === "revision" || split ? "waiting" : "observing";
+      mode === "inspection"
+        ? "hold"
+        : mode === "admission"
+          ? "recovering"
+          : mode === "revision" || split
+            ? "waiting"
+            : "observing";
     const b: Batch = {
       repo,
       id: "held",
@@ -950,13 +958,22 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
         {
           pr: 1,
           sha,
-          status: mode === "admission" ? "queued" : state === "observing" ? "observing" : "waiting",
+          status:
+            mode === "inspection"
+              ? "sensitive"
+              : mode === "admission"
+                ? "queued"
+                : state === "observing"
+                  ? "observing"
+                  : "waiting",
           reason:
-            mode === "operator"
-              ? "En observación hasta que lo retomes desde el panel."
-              : mode === "revision"
-                ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
-                : interrupted,
+            mode === "unknown-close"
+              ? "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo."
+              : mode === "operator"
+                ? "En observación hasta que lo retomes desde el panel."
+                : mode === "revision"
+                  ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
+                  : interrupted,
           timeoutRepair: split ? true : undefined,
         },
       ],
@@ -974,9 +991,10 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
         });
       worker.save(b, state, "No result after 1h", { code: "result_timeout" });
     } else worker.save(b, state, interrupted);
-    worker.loopAdmission = (_, pr) => pr !== 1;
+    if (mode === "operator") pulls[0].head.sha = "f".repeat(40);
+    worker.loopAdmission = (_, pr) => pr !== 1 || mode === "operator";
     await worker.tick([repo]);
-    if (["operator", "integration", "unsplit"].includes(mode)) {
+    if (["unknown-close", "integration", "unsplit"].includes(mode)) {
       expect(calls).toHaveLength(0);
     } else {
       expect(calls.map((call) => call.items.map((i) => i.pr))).toEqual([[2, 3]]);
@@ -1092,4 +1110,21 @@ test("a temporary planner claim cannot hide the fourth runnable project", async 
       .sort(),
   ).toEqual([...repos.slice(1), peer].sort());
   expect(projectUsage(db).reserved).toEqual([]);
+});
+
+test("frontend API clients do not turn an approved batch into a backend inspection", () => {
+  for (const file of ["apiClient.ts", "apiClient.test.ts", "ApiClient.tsx"]) {
+    const item = { paths: ["apps/frontend/src/lib/" + file], lines: 1251 };
+    expect(classifyReview([item], 1).reasons).not.toContain("backend");
+    expect(inspectionOnly(item)).toBeFalse();
+  }
+  for (const path of [
+    "apps/backend/src/apiClient.ts",
+    "src/api/index.ts",
+    "src/routes.server.ts",
+    "src/server.ts",
+  ]) {
+    expect(inspectionOnly({ paths: [path], lines: 1251 })).toBeTrue();
+    expect(inspectionOnly({ paths: [path], lines: 1250 })).toBeFalse();
+  }
 });

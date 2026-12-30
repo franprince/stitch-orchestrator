@@ -5,6 +5,7 @@ import {
   autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
+  failedOriginal,
   groupableRecovery,
   integrationReady,
   projectOwner,
@@ -15,6 +16,7 @@ import {
   reservations,
   resolveBatch,
   resultTimedOut,
+  selectedCIFailure,
   sourceCIWaiting,
   splitTimeoutRepair,
   staleApproval,
@@ -290,6 +292,41 @@ type OpenPRs = {
 
 const branch = (b: Batch) => integrationPrefix + b.id;
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
+// Earlier versions stopped an approved selection before the first write
+// merely because one path looked like backend code. Only that checkpoint
+// can be re-planned without proving an integration absent on GitHub.
+function obsoleteBackendHold(b: Batch) {
+  return (
+    b.selected &&
+    b.publication === "preparing" &&
+    b.attempt === 1 &&
+    (b.state === "hold" || b.state === "waiting") &&
+    b.reason?.code === "backend_inspection_required" &&
+    !b.pr &&
+    !b.previous_pr &&
+    !b.head &&
+    !b.direct &&
+    !b.pc &&
+    !b.session &&
+    !b.cloud &&
+    !b.localDispatchPending &&
+    !b.manual &&
+    !b.isolatedFrom &&
+    !b.recoveredFrom &&
+    !b.selectionProof &&
+    !b.reviewVerdict &&
+    !b.publishingSince &&
+    !b.scopeRepair &&
+    b.items.length > 0 &&
+    b.items.every((i) => !i.queuedReview && !inspectionOnly(i)) &&
+    !b.recovery?.some(
+      (r) =>
+        r.next ||
+        (r.status !== "sensitive" && r.status !== "waiting") ||
+        !b.items.some((i) => i.pr === r.pr && i.head_sha === r.sha),
+    )
+  );
+}
 export function resultError(b: Batch, c: any, verifiedPath?: string) {
   return resultCheck(b, c, verifiedPath)?.message;
 }
@@ -804,15 +841,18 @@ export class Worker {
   // never reached the write checkpoint. Only release this exact attempt.
   private replanSelection(b: Batch, reason: string) {
     const db = this.q.db;
+    const obsolete = obsoleteBackendHold(b);
     return db
       .transaction(() => {
         if (
           this.controls.stopped(b.repo) ||
           !b.selected ||
           (b.publication === "preparing"
-            ? b.state !== "awaiting" ||
-              this.store.snapshot(b.id) !== JSON.stringify(b) ||
-              this.hasNewerBatchForPRs(b)
+            ? obsolete
+              ? this.controls.read().paused || !this.currentLoopHold(b)
+              : b.state !== "awaiting" ||
+                this.store.snapshot(b.id) !== JSON.stringify(b) ||
+                this.hasNewerBatchForPRs(b)
             : b.publication || !this.canReplanReview(b))
         )
           return false;
@@ -832,6 +872,7 @@ export class Worker {
         this.recordRecovery(
           b,
           b.items.map(({ pr, head_sha: sha }) => ({ pr, sha, status: "skipped", reason })),
+          obsolete ? 0 : Date.now(),
         );
         return true;
       })
@@ -856,7 +897,7 @@ export class Worker {
       (b) =>
         b.items.length > 0 &&
         !this.controls.stopped(b.repo) &&
-        !(b.recoveryChecked && now - b.recoveryChecked < 5 * 60000) &&
+        (obsoleteBackendHold(b) || !b.recoveryChecked || now - b.recoveryChecked >= 5 * 60000) &&
         (b.state !== "observing" || this.changedScopeHeads(b, loopHeadFor).size > 0),
     );
     if (!due.length) return;
@@ -903,12 +944,26 @@ export class Worker {
         base: () => baseFor(b.repo),
         changedHeads: this.changedScopeHeads(b, loopHeadFor),
       });
-      if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
+      if (this.controls.stopped(b.repo)) return;
+      if (
+        failedOriginal(b) &&
+        rows.some((r) => r.status === "skipped" && !r.next) &&
+        (this.controls.read().paused || !this.currentLoopHold(b))
+      )
+        return;
+      this.recordRecovery(b, rows);
     };
     await mapWithConcurrency(due, concurrency, async (b) => {
       if (this.controls.stopped(b.repo)) return;
       try {
         if (b.selected && b.publication === "sending") return;
+        if (obsoleteBackendHold(b) && !this.hasNewerBatchForPRs(b)) {
+          this.replanSelection(
+            b,
+            "Inspección de backend desactualizada. Vuelve a selección y revisión.",
+          );
+          return;
+        }
         if (this.releaseThrottled(b)) return;
         if (
           b.selected &&
@@ -3206,7 +3261,7 @@ export class Worker {
       }
     };
     if (!current()) return defer("Revalidar la selección del proyecto.");
-    if (b.items.some((i) => inspectionOnly(i) || i.paths.some(backendPath)))
+    if (b.items.some(inspectionOnly))
       return this.save(b, "hold", "Se requiere inspección del backend.", {
         code: "backend_inspection_required",
       });
@@ -3422,7 +3477,7 @@ export class Worker {
     }
     if (
       b.items.some(inspectionOnly) ||
-      (b.items.some((i) => i.paths.some(backendPath)) && !this.reviews.isRepair(b))
+      (!b.selected && b.items.some((i) => i.paths.some(backendPath)) && !this.reviews.isRepair(b))
     )
       return this.save(b, "hold", "Se requiere inspección del backend.", {
         code: "backend_inspection_required",
@@ -3503,8 +3558,7 @@ export class Worker {
     }
     const { state: verdict, detail: ciDetail } = gate;
     if (verdict === "failed") {
-      if (b.selected)
-        return this.save(b, "hold", "Falló el CI del lote. Se requiere una corrección.");
+      if (b.selected) return this.save(b, "hold", selectedCIFailure);
       if (b.attempt >= 2)
         return this.save(
           b,
