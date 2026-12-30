@@ -124,3 +124,10 @@ Fran requested a combined map and a stable live overview. These requirements rep
 
 33. In **Lotes**, keep confirmed work above successful integrations on every page. **Fallidos** isolates failed checks, blocks and attempts requiring intervention. Keep passive waits and queued work discoverable without counting them as active or successful. Preserve **Sin lote**, project scope, advanced filters, historical searches, links, detail and bulk action scope.
 34. Keep the five-second activity updates without pushing the project list or map up and down. Show the full text and simultaneous activities on demand. Preserve disclosure, keyboard focus and the last reading on disconnect. Check desktop and phone layouts with changing content.
+
+## Full PR history
+
+Fran wants the four cards visible again and confirmed that the scope includes every synchronized Stitch PR from the first record. This replaces the on-demand PR trends in criterion 31.
+
+35. Show Abiertos, Revisados, Modificados and Rechazados below the Pull requests header on both lists. Keep the project selector, category filters and keyboard behavior. Scope the totals to source PRs across the full history, independent of list filters, pagination and Loop task linkage. Keep worker integrations separate.
+36. Cover the entire available range in the four curves. Group current matches by last update in Buenos Aires from the earliest dated PR in scope through today. Describe this basis clearly. Preserve totals for undated PRs and handle short or empty histories. Keep existing clients and workers usable during upgrades.

@@ -229,6 +229,24 @@ h1 {
   flex-wrap: wrap;
   gap: 5px 18px;
 }
+.intro:has(#metric-period:not([hidden])) {
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: start;
+}
+.intro h1 {
+  grid-column: 1 / -1;
+}
+@media (max-width: 460px) {
+  .intro:has(#metric-period:not([hidden])) {
+    grid-template-columns: auto;
+  }
+}
+#metric-period {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 #overview {
   --board-pad: clamp(18px, 1.8vw, 26px);
   display: grid;
@@ -281,7 +299,6 @@ h1 {
   color: var(--soft);
 }
 #jump-map[aria-expanded="true"] .icon:last-child,
-#metric-details[open] > summary .icon:last-child,
 .board-row[open] > summary > .icon {
   transform: rotate(180deg);
 }
@@ -402,16 +419,6 @@ h1 {
     grid-column: 1 / -1;
   }
 }
-#metric-details summary {
-  font-size: 13px;
-  width: fit-content;
-  min-height: 32px;
-  margin-block: -6px;
-}
-#metrics {
-  margin-top: var(--gap);
-}
-
 .board-row {
   border-top: 1px solid var(--border);
 }
@@ -919,9 +926,10 @@ h1 {
 .metric {
   padding: 19px 22px;
   text-align: left;
-  position: relative;
   overflow: hidden;
   display: grid;
+  grid-template-columns: minmax(max-content, 44%) minmax(0, 1fr);
+  align-items: center;
   justify-items: start;
   gap: 10px;
   border-radius: 15px;
@@ -935,6 +943,7 @@ h1 {
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 .metric-label {
+  grid-column: 1 / -1;
   color: var(--soft);
   font-weight: 540;
   font-size: 14px;
@@ -960,10 +969,9 @@ h1 {
   font-variant-numeric: tabular-nums;
 }
 .spark {
-  position: absolute;
-  width: 45%;
-  right: 7%;
-  bottom: 15%;
+  justify-self: end;
+  width: 100%;
+  max-width: 138px;
   color: var(--accent);
   overflow: visible;
 }
@@ -3808,10 +3816,6 @@ dialog .pink {
     gap: 6px;
     border-radius: 13px;
   }
-  .spark {
-    max-width: 130px;
-    bottom: 12%;
-  }
   .toolbar {
     flex-wrap: wrap;
     padding-block: 12px;
@@ -4233,10 +4237,6 @@ dialog .pink {
   }
   .metric strong {
     font-size: 27px;
-  }
-  .spark {
-    width: 47%;
-    bottom: 11%;
   }
   .toolbar {
     gap: 8px 10px;
