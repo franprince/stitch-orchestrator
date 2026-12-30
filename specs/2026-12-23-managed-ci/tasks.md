@@ -86,6 +86,11 @@ The local tests simulate GitHub billing annotations, a queued job without an ass
 
 Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
 
+## Integration gate
+
+- [x] Verify equivalent profiles under unrelated names, skipped jobs, stale inputs and replacement gate decisions.
+- [x] Run offline PC dispatcher and worker tests. Exercise installation profiles independently of repository membership.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 - [x] Verify read-only `STITCH_PC_BILLING` polling (`auto` only, ETag, 404/expiry clearing, rate-limit respect), `loop_pc` `firstSeen` wait tracking, `bookmark_groups` / `reviewUntil` status descriptions, live in-dialog timer refresh, and zero changes to `tools/pc-ci/`.

@@ -1599,7 +1599,10 @@ export class Dashboard {
       if (!this.loopApps || !this.loops) return respond("", 503);
       if (this.worker.controls.stopped("*")) return respond("", 409);
       try {
-        return json({ apps: await this.loopApps.list() });
+        const version = this.loopApps.selectionVersion();
+        const apps = await this.loopApps.list();
+        if (version !== this.loopApps.selectionVersion()) return respond("", 412);
+        return json({ apps, version });
       } catch {
         return respond("", 502);
       }
@@ -1731,6 +1734,28 @@ export class Dashboard {
     if (path === "/dashboard/loops/apps") {
       if (!this.loopApps || !this.loops) return respond("", 503);
       const action = form.get("action");
+      if (action === "select") {
+        const apps = this.loopApps;
+        const picks = form.getAll("pick"),
+          remove = form.getAll("repo");
+        const version = form.get("version") ?? "";
+        if (form.get("confirm") !== "select:" + picks.length + ":" + remove.length)
+          return respond("", 400);
+        try {
+          const result = await this.worker.activity.run("Actualizar repositorios de Loops", () =>
+            apps.selectRepositories({ picks, remove, version }, authorized),
+          );
+          return actionResponse(session, headers, result, {
+            rotate: true,
+            onSuccess: () => {
+              for (const repo of remove) this.loops!.forgetRepo(repo);
+              this.loops!.syncProjects(true);
+            },
+          });
+        } catch {
+          return respond("", 502);
+        }
+      }
       if (action === "remove") {
         const repos = form.getAll("repo");
         if (form.get("confirm") !== "remove:" + repos.length) return respond("", 400);

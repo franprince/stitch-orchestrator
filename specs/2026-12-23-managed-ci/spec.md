@@ -80,6 +80,12 @@ A current approval for the same PR, head and base may use the five minutes alrea
 
 A confirmed Stitch task may yield spare capacity for read-only review of a different, independently verified Loop PR. Exclude shared work, expired observations, unconfirmed sends and competing writes. Preserve every CI gate and the project writer.
 
+## Integration gate
+
+Use the same [IntegrationGate](../../src/integration-ci.ts) for equivalent integrations. Accept the batch, pull request, scoped API, repair state, owner and checkpoint. Return a pause, a PC request, a block with a reason, or the CI result. Only fresh successful required jobs qualify. Recheck inputs, branch protections and authorizations before merging.
+
+An unknown repository uses the default Actions gate, `ci.yml` and `Verify` unless configured otherwise. The reviewed workflow determines managed PC eligibility. A pinned fallback, direct execution, release verification or preparation privilege requires its own authorization. A missing required job or a skipped job cannot establish success.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Surface `bookmark_groups` batching/solo/pending-review states, active `loop_pc` queue wait age, and the active `STITCH_PC_BILLING` direct PC window in the private dashboard without changing `tools/pc-ci/` scripts or systemd units. Poll `STITCH_PC_BILLING` read-only with ETag revalidation only during scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` mode, and outside REST rate limits, clearing on HTTP 404 or expiry. Warn operators in orange when a PC queue wait reaches 5 minutes while explicitly stating that host temperature and memory are not reported directly, and refresh time-derived values live while **Estado del servicio** stays open.
