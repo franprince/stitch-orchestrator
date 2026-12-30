@@ -88,8 +88,8 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="map-current" title="Hasta cuatro proyectos con trabajo en curso">Actuales</button>
-      <button id="groups">Historial</button>
+      <button id="groups">Lotes</button>
+      <button id="map-failed" hidden>Fallidos <span id="failed-count"></span></button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
     <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
@@ -131,6 +131,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label id="batch-filter">Estado del lote
             <select id="stage">
               <option value="">Todos</option><option value="active">Con turno activo</option>
+              <option id="waiting-stage" value="pending">En espera y en cola</option>
               <option value="hold">Inspección manual</option><option value="done">Integrado</option>
               <option value="recovering">Recuperación en cola</option>
               <option value="observing">En observación</option>
@@ -201,11 +202,6 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       </details>
     </div>
   </div>
-  <div id="map-history-links" class="flex" hidden>
-    <button id="on-hold"></button>
-    <button id="integrated-batches" title="Ver lotes integrados"></button>
-  </div>
-  <div id="wait-summary" hidden></div>
   <details id="batch-capacity" hidden>
     <summary>
       <span class="capacity-total flex">
@@ -228,6 +224,10 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button id="next" aria-label="Siguiente" class="btn">${icon("next")}</button>
     </div>
   </footer>
+  <details id="map-waits" hidden>
+    <summary class="flex">${icon("clock")}Esperas y turnos globales ${icon("down")}</summary>
+    <div id="wait-summary" hidden></div>
+  </details>
 </section>`;
 
 const releases = `<section id="publication" class="card">
@@ -373,15 +373,15 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad en vivo</h4>
-            <p>El panel consulta al worker cada 5 segundos. Cada proyecto muestra el paso actual o el motivo de espera. Desplegalo para ver otras operaciones, los PRs y los controles. Los datos de GitHub y del mapa se actualizan cada minuto. Si falla la conexión, conservamos la última lectura con un aviso.</p>
+            <p>La actividad se actualiza cada 5 segundos y el mapa cada minuto. Abrí un proyecto para leer todas sus operaciones o <strong>Registro</strong> para ver las generales. Si se pierde la conexión, queda la última lectura.</p>
             ${reviewHelp.parallel}
           </article>
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
-            <p>Elegí <strong>Ver mapa de lotes</strong> o pulsá <kbd>/</kbd> para buscar. <strong>Actuales</strong> muestra una fila por proyecto en ejecución. Incluye tareas sin PR, revisiones, integraciones, CI y publicaciones. Los proyectos del registro comparten los mismos turnos, cuatro por defecto. La PC prioriza proyectos libres. Cada proyecto admite una sola integración a la vez. Si un PR espera otro commit, Loop puede iniciar una tarea independiente del mismo proyecto. Al liberarse un turno, el worker vuelve a evaluar la cola. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
-            <p>Una revisión aparece <strong>En cola</strong> durante cinco minutos como máximo por solicitud. Si la PC no la toma, Loop indica el vencimiento y vuelve a verificar el PR antes de enviarlo. Una revisión recibida se vuelve a comprobar antes de aplicar cambios.</p>
-            <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
-            <p><strong>Sin lote</strong> incluye los PRs en revisión hasta su selección. El historial identifica cada lote por sus PRs y muestra los checks y el commit integrado.</p>
+            <p>En <strong>Ver mapa de lotes</strong>, <strong>En proceso</strong> muestra los proyectos trabajando. Abajo quedan los <strong>Exitosos</strong> integrados en develop. Abrí <strong>en espera</strong> para ver la cola. <strong>Fallidos</strong> reúne bloqueos, fallos de CI e intentos que requieren intervención.</p>
+            <p>La PC tiene cinco minutos para tomar una revisión <strong>En cola</strong>. Si vence, Loop verifica el PR antes de reenviarlo. También comprueba el resultado antes de aplicarlo.</p>
+            <p>Abrí el lote para ver el motivo del bloqueo, los PRs afectados o el check fallido, si está disponible. <strong>CI en la PC</strong> espera las pruebas de ese commit.</p>
+            <p>Pulsá <kbd>/</kbd> en Lotes para buscar en todos los intentos disponibles. <strong>Sin lote</strong> incluye PRs aún sin seleccionar.</p>
             ${reviewHelp.history}
           </article>
         </div>
@@ -538,9 +538,8 @@ export function dashboardPage(
         <h2 id="overview-title" class="flex"><span class="dot"></span>Actividad en vivo</h2>
         <button type="button" class="quiet" data-help data-help-topic="resumen" aria-label="Cómo leer la actividad por proyecto" aria-haspopup="dialog">${icon("info")}</button>
         <span id="live-status" role="status">Conectando…</span>
-        <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
+        <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro<span id="worker-operations" hidden></span></button>
       </div>
-      <div id="worker-operations" hidden></div>
       <div id="project-board"></div>
       <div class="board-foot flex">
         <button type="button" id="jump-map" class="text-link" aria-expanded="false" aria-controls="workspace">${icon("workflow")}<span id="map-label">Ver mapa de lotes</span>${icon("down")}</button>

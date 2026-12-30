@@ -156,6 +156,17 @@ Chromium confirmed zero current rows with six Loop waits and two other candidate
 
 Verified locally with Bun 1.4.5, the frozen install, Biome, typecheck, 1,472 Bun tests and 107 offline PC tests. In Chromium, checked the demo at 16 widths from 320 to 1440 px. Verified project scope and actions, keyboard navigation, the worker log, map search and URL restoration, PR filters and disclosures. Simulated a failed activity poll and recovery with a row open and focused. Also verified that a parallel review occupies a second turn on the same project row. Production rollout is separate.
 
+## Batch results and stable live updates
+
+- [x] Compare tabs, checkboxes with compact results and a column layout in the dashboard preview (33).
+- [x] Implement and test the result groups, navigation, pagination, details and action scope (33).
+- [x] Stabilize the activity feed and measure layout changes on desktop and mobile (34).
+- [x] Update help, operator instructions and run the repository checks (33–34).
+
+Compared three layouts on the local preview (prototype/batch-map-outcomes, d686aff). Kept the separate Fallidos tab and compact success rows. Chromium showed no horizontal overflow in the map at 13 widths from 320 to 1400 px. At six widths, with a project open and closed, alternating long and short activity, global operations, reservations and a failed poll moved the project list and map by 0 px. In a simulated full refresh that moved a running batch to the success list, keyboard focus stayed on the same result and its position changed by 0.5 px at 390 and 1390 px.
+
+Verified with Bun 1.4.5, frozen install, Biome check, lint, formatting, typecheck, 1,495 Bun tests and 110 offline PC tests. The grouped view needs the updated dashboard query on the worker and the dashboard UI. No production rollout.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
 - [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `ProjectBatch.description(pr)` (`src/project-batch.ts`).

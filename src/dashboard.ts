@@ -1275,6 +1275,14 @@ export class Dashboard {
       stopped,
       { byPR, latest },
     );
+    // The snapshot already carries the planner rows and their actions in projectMap.
+    const { items, total, failedCount, waitingCount } = queryBatches(
+      batches,
+      rows,
+      new URLSearchParams("latest=1&map=overview"),
+      stopped,
+      { byPR, latest, projectMap, work },
+    );
     const initialPRs = queryPRs(
       rows,
       batches,
@@ -1351,6 +1359,7 @@ export class Dashboard {
         projectMap,
         work,
       }),
+      batchResults: { items, total, failedCount, waitingCount },
       unblockTargets: currentBatches.unblockTargets,
       unblockCount: currentBatches.unblockCount,
       summary: computeSummary(prRepos, rows, batches, latest),

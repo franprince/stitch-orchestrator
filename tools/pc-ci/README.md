@@ -122,6 +122,8 @@ Para actualizar, desplegá el worker y, entre jobs, instalá `production.py` jun
 
 ## Instalar en Linux x86-64
 
+La imagen base incluye FFmpeg y ffprobe. La prueba de arranque ejecuta ambos como `runner`. Así las pruebas multimedia evitan descargar e instalar los paquetes en cada VM. Las imágenes anteriores siguen usando la instalación de respaldo del workflow. Para aplicar el ahorro, prepará y probá una imagen nueva en otro directorio y reemplazá la base entre trabajos con el servicio detenido.
+
 Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3 con `venv` y las dependencias de `tools/pc-ci/requirements.txt` (`PyYAML`), gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
 
 Desde la raíz del orquestador, prepará un directorio privado. El checksum de Ubuntu corresponde a la imagen Noble del 15 de diciembre de 2026. Si la imagen o la versión del runner cambian, verificá los nuevos hashes antes de actualizar `checksums` y el tamaño del archivo de runner en `user-data`.
