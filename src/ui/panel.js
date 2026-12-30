@@ -1745,6 +1745,7 @@ function renderProjectBoard(repos) {
     };
     const dismiss = button("quiet", "Cerrar detalle de " + repo, close, icon("close"));
     dismiss.dataset.focusKey = "board:close:" + repo;
+    const oldest = data.oldestPR?.[repo];
     const panel = el(
       "section",
       "board-details",
@@ -1755,6 +1756,19 @@ function renderProjectBoard(repos) {
         dismiss,
       ),
       more,
+      ...(oldest
+        ? [
+            button(
+              "text-link board-oldest",
+              "",
+              () => prDetail({ repo, num: oldest.num }),
+              "Más antiguo · #" +
+                oldest.num +
+                (oldest.createdAt ? " · abierto " + ago(oldest.createdAt) : "") +
+                (oldest.reason ? " · " + oldest.reason : ""),
+            ),
+          ]
+        : []),
       div(
         "board-grid",
         boardLoops(repo),
@@ -3662,6 +3676,7 @@ function integrationPRFields(r, batch) {
     ...(r.modified ? [["Cambios", badge(["Modificado", "orange"])]] : []),
     ["Destino", r.base],
     ["SHA actual", r.sha.slice(0, 7)],
+    ...(r.createdAt ? [["Abierto", date(r.createdAt)]] : []),
     ["Actualizado", date(r.updated)],
   );
 }
@@ -3721,6 +3736,7 @@ function renderPRDetail(detail, options = {}) {
           ...(r.modified ? [["Cambios", "Modificado"]] : []),
           ["Destino", r.base],
           ["SHA actual", r.sha.slice(0, 7)],
+          ...(r.createdAt ? [["Abierto", date(r.createdAt)]] : []),
           ["Actualizado", date(r.updated)],
         ),
   ];

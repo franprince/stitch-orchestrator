@@ -1007,3 +1007,41 @@ test("CI writers accept the same exact combined tree and reject extra edits or c
     }
   }
 });
+
+test("a newer compatible pair cannot indefinitely bypass an older approved solo source", async () => {
+  const s = fixture();
+  const older = {
+    ...s.offers[0],
+    createdAt: "2026-01-01T00:00:00Z",
+    item: { ...s.offers[0].item, pr: 10, head_sha: sha(10), lines: 1900 },
+  };
+  s.heads.set(10, sha(10));
+  for (const now of [1, 300002]) {
+    const group = s.boot(now);
+    for (const o of s.offers) group.offer({ ...o, createdAt: "2026-02-01T00:00:00Z" });
+    group.offer(older);
+    await group.advance(s.heads);
+  }
+  expect(s.boot().solo(10, sha(10))).toBeTrue();
+  expect(s.calls).toEqual([]);
+});
+
+test("a blocked solo source cannot reclaim its turn while its successor collects a batch", async () => {
+  const s = fixture();
+  const [first, second] = s.offers;
+  const older = { ...first, item: { ...first.item, lines: 1900 } };
+  const initial = s.boot(1);
+  initial.individual(8, sha(8));
+  await initial.advance(s.heads);
+  const blocked = s.boot(2);
+  blocked.releasePassive(8, sha(8));
+  blocked.offer(second);
+  await blocked.advance(s.heads);
+  for (const now of [3, 300003]) {
+    const next = s.boot(now);
+    next.offer(older);
+    next.offer(second);
+    await next.advance(s.heads);
+  }
+  expect(s.boot().solo(9, sha(9))).toBeTrue();
+});

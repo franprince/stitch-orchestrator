@@ -526,6 +526,12 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
       },
     ],
     merges: { items: [], total: 0, page: 0, pageSize: 10, pages: 1, pending: prRepos },
+    oldestPR: {
+      "nihongo-renshuu": {
+        num: 4,
+        reason: "Faltan datos de archivos. Esperando la sincronización de GitHub.",
+      },
+    },
     rows: baselineInitialPRs.items,
     rowsTotal: baselineInitialPRs.total,
     unmergedTotal: baselineInitialPRs.unmergedTotal,

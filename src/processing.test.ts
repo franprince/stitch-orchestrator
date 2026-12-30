@@ -2,11 +2,12 @@ import { expect, spyOn, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import type { ClassifiedRow } from "./dashboard-query";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
 import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
-import { ensureBatchState } from "./project-evidence";
+import { batchState, ensureBatchState } from "./project-evidence";
 import { fullName, Queue } from "./queue";
 import { BATCH_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
@@ -1445,8 +1446,72 @@ async function linkedPRs(nums: number[]) {
     ownRepo,
   );
   await panel.loops.tick();
-  return { panel, status };
+  return { panel, status, worker, sync, pr };
 }
+
+test("a protected handoff clears only its exact individual selection and survives a restart", async () => {
+  const { panel, worker, sync, pr } = await linkedPRs([315, 156, 169]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  const now = Date.now();
+  const first = { pr: 315, sha: sha(315) };
+  const waiting = { member: { pr: 156, sha: sha(156) }, since: now, base: sha(1) };
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    ownRepo,
+    "w",
+    JSON.stringify({ separate: [first], since: now, waiting }),
+  ]);
+  db.run(
+    "CREATE TABLE IF NOT EXISTS loop_approvals(key TEXT PRIMARY KEY,base TEXT,task TEXT,at INTEGER)",
+  );
+  for (const n of [315, 156])
+    db.run("INSERT INTO loop_approvals VALUES(?,?,?,?)", [
+      ownRepo + "/" + n + "/" + sha(n),
+      sha(1),
+      "t",
+      now,
+    ]);
+  const visits: number[] = [];
+  panel.protectedReviews.advance = async (row) => {
+    visits.push(row.num);
+    return "protected";
+  };
+  const open = [
+    pr(169, undefined, { createdAt: "2026-12-22T00:00:00Z" }),
+    pr(156, undefined, { createdAt: "2026-12-21T00:00:00Z" }),
+    pr(315, undefined, { createdAt: "2026-12-20T00:00:00Z" }),
+  ];
+  await sync(open, ownRepo);
+  await panel.advanceLoopPRs(now);
+  expect(visits).toEqual([315]);
+  expect(batchState(db, ownRepo, "w")).toMatchObject({ separate: [], waiting });
+  expect(db.query("SELECT key FROM loop_approvals").values()).toEqual([
+    [ownRepo + "/156/" + sha(156)],
+  ]);
+  const restart = new Dashboard(
+    worker,
+    new Releases(db),
+    [ownRepo],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+    [],
+  );
+  restart.loops = panel.loops;
+  restart.lastTick = now;
+  restart.protectedReviews.advance = panel.protectedReviews.advance;
+  await restart.advanceLoopPRs(now + 30000);
+  expect(visits).toEqual([315, 156]);
+  expect(batchState(db, ownRepo, "w")?.waiting).toBeUndefined();
+  expect(restart.prDetail(ownRepo, 315)?.pr.loopManual).toBeTrue();
+  expect(restart.snapshot("").oldestPR[ownRepo]).toMatchObject({
+    num: 315,
+    createdAt: "2026-12-20T00:00:00Z",
+    reason: expect.stringContaining("biome.json"),
+  });
+  await sync([...open.slice(0, 2), { ...open[2], headRefOid: sha(877) }], ownRepo);
+  await restart.advanceLoopPRs(now + 60000);
+  expect(visits).toEqual([315, 156, 315]);
+});
 test("temporary scope and CI waits automatically advance the unchanged Loop head", async () => {
   for (const reason of ["unavailable", "backoff", "checking", "ci_failed"] as const) {
     const { panel, status } = await linkedPRs([22]);
@@ -2170,4 +2235,22 @@ test("the held sibling shows its repair requirement after a partial timeout retr
     ],
   });
   expect(status(4)).toEqual({ status: "blocked", reason: "Loop detectó un defecto." });
+});
+
+test("the final writer yields on CI failure but keeps running checks and uncertain writes reserved", async () => {
+  for (const outcome of ["ci_failed", "checking", "unknown", "updated"] as const) {
+    const { panel, worker } = await linkedPRs([24]);
+    const db = worker.q.db;
+    registeredProject(db, ownRepo);
+    const now = Date.now();
+    const first = { pr: 24, sha: sha(24) };
+    db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      ownRepo,
+      "w",
+      JSON.stringify({ separate: [first], since: now }),
+    ]);
+    panel.protectedReviews.advance = async () => outcome;
+    await panel.advanceLoopPRs(now);
+    expect(batchState(db, ownRepo, "w")?.separate).toEqual(outcome === "ci_failed" ? [] : [first]);
+  }
 });

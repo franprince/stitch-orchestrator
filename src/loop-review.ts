@@ -34,12 +34,14 @@ type ReviewResult = {
   pending?: boolean;
   queued?: boolean;
   progress?: boolean;
+  retainTurn?: boolean;
   revision?: string;
   base?: string;
   regression?: Regression;
   verified?: boolean;
 };
 const hold = (note: string): ReviewResult => ({ action: "hold", note });
+const retain = (note: string): ReviewResult => ({ ...hold(note), retainTurn: true });
 
 export class LoopReview {
   private budget;
@@ -176,6 +178,7 @@ export class LoopReview {
     if (resume && resume.state !== "retry" && t.state !== "COMPLETED")
       return {
         progress: resume.state === "sent",
+        retainTurn: resume.state === "unknown",
         ...hold(
           resume.state === "sent"
             ? "Esperando que Stitch confirme la finalización de la tarea."
@@ -266,7 +269,7 @@ export class LoopReview {
     if (clarify) {
       const prior = this.effects.receipt(repo, "repair-followup", subject, "once");
       if (prior && prior.state !== "retry")
-        return hold(
+        return (prior.state === "unknown" ? retain : hold)(
           prior.state === "sent"
             ? "Aclaración enviada. Esperando otro commit."
             : prior.state === "refused"
@@ -275,7 +278,7 @@ export class LoopReview {
         );
     }
     if (!inactive && requested && requested.state !== "retry" && !revisit && !clarify)
-      return hold(
+      return (requested.state === "unknown" ? retain : hold)(
         requested.state === "sent"
           ? "Corrección solicitada. Esperando otro commit."
           : requested.state === "refused"
@@ -393,7 +396,7 @@ export class LoopReview {
       feedback.summary?.state === "UNKNOWN" ||
       reviewStatus(row).pending
     )
-      return hold("Esperando la revisión de GitHub.");
+      return retain("Esperando la revisión de GitHub.");
     if (!taskValid) return hold("Cambió la tarea o el PR.");
     const [baseResult, proposalResult] = await Promise.allSettled([
       target !== base && !protectedPR ? verifyBase() : Promise.resolve(true),
@@ -508,6 +511,7 @@ export class LoopReview {
           return hold(splitWait);
       }
       const result = await this.reviews.inspect(api, {
+        createdAt: row.createdAt,
         identity: reviewIdentity(board, t),
         pcOnly: reviewOnly,
         repo,
@@ -683,7 +687,7 @@ export class LoopReview {
           throw Error("Unconfirmed close");
         return vote.reason;
       });
-      return hold(
+      return (receipt.state === "unknown" ? retain : hold)(
         receipt.state === "sent"
           ? "Cierre confirmado. Sincronizando con Stitch."
           : "Cierre por confirmar.",
@@ -740,7 +744,7 @@ export class LoopReview {
       const requirement = required ? await defect(note, path) : undefined;
       return repair(note, requirement, { path });
     }
-    if (feedback.verdict === "pending") return hold("Revisión de GitHub pendiente.");
+    if (feedback.verdict === "pending") return retain("Revisión de GitHub pendiente.");
     if (!handoff && (row.reviewDecision === "REVIEW_REQUIRED" || feedback.verdict === "uncertain"))
       return hold("Esperando una revisión obligatoria.");
     if (!(await check())) return stale();
@@ -800,7 +804,7 @@ export class LoopReview {
             },
           );
           if (refresh.state === "sent") return "updated";
-          return hold("Actualización de la rama sin confirmar.");
+          return retain("Actualización de la rama sin confirmar.");
         }
       }
     };
@@ -835,6 +839,7 @@ export class LoopReview {
       };
       if (privateSource && !(await sourceCheck())) return stale();
       group.offer({
+        createdAt: row.createdAt,
         item,
         base,
         check: sourceCheck,
@@ -862,11 +867,12 @@ export class LoopReview {
     const fallback = loopFallback(this.db, repo, num, item.branch!, sha, base);
     const update = await synchronize();
     if (update === "updated")
-      return hold("Actualizando la rama con develop. Se requiere nueva revisión y CI.");
+      return retain("Actualizando la rama con develop. Se requiere nueva revisión y CI.");
     if (update) return update;
     if (billing && (target !== base || !(await trustedCI(api, base, sha))))
       return hold("Falta verificar el workflow de CI.");
     // A completion message alone cannot replace fresh proof of the PC job.
+    let activeCI = false;
     const ci = await loopCI(
       api,
       repo,
@@ -874,14 +880,25 @@ export class LoopReview {
       sha,
       base,
       item.branch!,
-      fallback,
+      {
+        ...fallback,
+        onPending: () => {
+          activeCI = true;
+        },
+      },
       billing || (revisit && !!resume),
-    ).catch(() => "blocked");
-    if (billing && ci === "blocked")
-      return hold("Esperando verificación del CI de respaldo en la PC.");
-    if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
+    ).catch(() => {
+      activeCI = true;
+      return "blocked";
+    });
+    if (ci === "blocked")
+      return (activeCI ? retain : hold)(
+        billing
+          ? "Esperando verificación del CI de respaldo en la PC."
+          : "CI pendiente, omitido o sin verificar.",
+      );
     if (revisit && (ci !== "passed" || !fallback.previous || fallback.previous.custom))
-      return hold("Esperando confirmación del respaldo de CI.");
+      return retain("Esperando confirmación del respaldo de CI.");
     if (ci === "installation")
       return repair(
         "Falló la instalación de dependencias multimedia antes de ejecutar las pruebas. Verificá la tarea con develop actualizado. No cambies el workflow, la infraestructura ni las protecciones.",
@@ -913,6 +930,6 @@ export class LoopReview {
     });
     return receipt.state === "sent"
       ? { action: "merged", note: "Merge confirmado. Sincronizando con Stitch." }
-      : hold("Merge por confirmar.");
+      : retain("Merge por confirmar.");
   }
 }

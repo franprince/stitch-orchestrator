@@ -55,3 +55,11 @@ Use the existing recovery pass and transaction guards for old holds. Filter proj
 ## PR capacity
 
 Separate project ownership from PR capacity in project-planner.ts. Keep task-only claims local, retain PR leases and recheck both kinds of work at PC pickup. Test full capacity, pause and resume, pending sends and an independent review beside a task with the limit set to one.
+
+## Oldest actionable PR in each project
+
+For criterion 17, collect createdAt in Metrics. Order visits, PC offers and approved candidates within the existing scheduler. Keep the existing REST jobs ordered by creation.
+
+For [18](spec.md#holds-and-individual-selections), reconcile the individual selection and admission in SQLite. Check the operator hold by PR number and the review decision by head. Exercise restart, a new head, an expired wait and an unrelated candidate while preserving independent claims.
+
+For [19](spec.md#automatic-task-starts), count linked open sources in the advice inventory before automatic dispatch. Exercise a duplicate link, a draft, a closed PR, a custom threshold, zero and a full Loop queue. Vary batch size independently. Show the wait and PR age in the dashboard. Use in-memory SQLite fixtures and simulated GitHub responses.

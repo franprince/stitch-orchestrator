@@ -4,6 +4,7 @@ import { GITHUB_OWNER } from "./config";
 import { type API, batchPublisher, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
 import { loopFallback, trustedCI } from "./managed-ci";
+import { oldestPullFirst } from "./metrics";
 import { createVerifiedCommit, testMerge } from "./original-pr";
 import { batchState, ensureBatchState } from "./project-evidence";
 import { fullName } from "./queue";
@@ -15,6 +16,7 @@ import { oid } from "./review-patch";
 export const collectMs = 5 * 60000;
 export const separateMs = 45 * 60000;
 export type Approved = {
+  createdAt?: string;
   item: Item;
   base: string;
   check: () => Promise<unknown>;
@@ -40,6 +42,21 @@ export type BatchState = {
 const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
 const member = ({ item }: Approved) => ({ pr: item.pr, sha: item.head_sha });
 
+// Only drop the scheduling preference. The PR reservation, review history
+// and in-flight integrations are independent of this selection.
+export function releaseSelection(state: BatchState, pr: number, sha: string, now: number) {
+  if (state.active) return false;
+  const same = (m?: Member) => m?.pr === pr && m.sha === sha;
+  const waiting = same(state.waiting?.member);
+  const individual = same(state.separate?.[0]);
+  if (waiting) delete state.waiting;
+  if (individual) {
+    state.separate!.shift();
+    state.since = now;
+  }
+  return waiting || individual;
+}
+
 // A new Stitch task would occupy the project before the selected PR's
 // next poll. Keep existing reviews and CI eligible during the reservation.
 export function hasIndividualTurn(
@@ -58,10 +75,11 @@ export function hasIndividualTurn(
 
 // Check up to four already reviewed sources independently of session capacity. Try each
 // subset so one large or overlapping change cannot strand a compatible set.
-export function compatible(offers: Approved[], size: number) {
+export function compatible(offers: Approved[], size: number, anchorFirst = false) {
   const candidates = offers.slice(0, 4);
   let best: Approved[] = [];
   for (let mask = 1; mask < 1 << candidates.length; mask++) {
+    if (anchorFirst && !(mask & 1)) continue;
     const subset = candidates.filter((_, i) => mask & (1 << i));
     if (subset.length > best.length && subset.length <= size && fits(subset)) best = subset;
   }
@@ -288,12 +306,21 @@ export class ProjectBatch {
     );
   }
   private candidates(valid: (m: Member) => boolean) {
-    return compatible(
-      this.offers.filter(
-        (o) => valid(member(o)) && !this.state.separate?.some((m) => matches(m, o.item)),
-      ),
-      this.size,
-    );
+    const age = (o: Approved) => ({ num: o.item.pr, createdAt: o.createdAt });
+    const offers = this.offers
+      .filter((o) => valid(member(o)) && !this.state.separate?.some((m) => matches(m, o.item)))
+      // Finish a collection already in progress. A previously blocked
+      // source must not restart its successor's clock on every poll.
+      .sort(
+        (a, b) =>
+          Number(this.sameWait(b)) - Number(this.sameWait(a)) || oldestPullFirst(age(a), age(b)),
+      );
+    // Do not let a stream of smaller pairs displace an older solo source.
+    // An unusable source cannot anchor a batch.
+    const start = offers.findIndex((o) => fits([o]));
+    return start < 0
+      ? []
+      : compatible(offers.slice(start), this.size, !this.state.separate?.length);
   }
   // Only offers verified in this cycle can reserve the selection step.
   // advance still validates the live heads and the combined tree.
@@ -310,6 +337,10 @@ export class ProjectBatch {
       this.offers.some((o) => matches(selected, o.item)) ||
       this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
     );
+  }
+  releasePassive(pr: number, sha: string) {
+    if (!this.current() || this.integrating || this.reviewed({ pr, sha })) return;
+    if (releaseSelection(this.state, pr, sha, this.now)) this.save();
   }
   get renewedIndividual() {
     const first = this.state.separate?.[0];

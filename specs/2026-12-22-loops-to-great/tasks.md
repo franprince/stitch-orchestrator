@@ -23,6 +23,7 @@
 - [x] Reuse verified holds after unrelated target changes without carrying approvals across bases.
 - [x] Verify an approved repair and isolate the denied GitHub REST reads for the private import.
 - [x] Test and implement equivalent negative checks using the existing GitHub PR reader, then run repository verification.
+- [x] Align criteria 4 and 15 with the [integration gate](../2026-12-23-managed-ci/spec.md#integration-gate) for configured checks and direct Loop merges.
 
 ## Autonomous PR decisions
 
@@ -144,6 +145,7 @@ Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript 
 Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 Bun tests and 73 offline PC CI tests. The tests simulated provider responses. Production rollout and verification remain separate.
 
 - [x] Reproduce a suppressed repair, test same-head deduplication across restarts, saturated capacity and automatic start resumption.
+- [x] Limit the one-batch rule in criterion 33 and its plan to legacy writers without the shared planner.
 
 ## Shared repository turn
 
