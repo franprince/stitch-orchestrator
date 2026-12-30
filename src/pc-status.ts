@@ -142,39 +142,19 @@ export function pcQueueStatus(
     base: string;
     pc: string;
     updated: number;
-    created?: number | null;
   }[];
   try {
     rows = db
       .query<
-        {
-          repo: string;
-          pr: number;
-          head: string;
-          base: string;
-          pc: string;
-          updated: number;
-          created: number | null;
-        },
+        { repo: string; pr: number; head: string; base: string; pc: string; updated: number },
         (string | number)[]
       >(
-        `SELECT repo,pr,head,base,pc,updated,created FROM loop_pc WHERE pc IS NOT NULL AND updated>? AND repo IN (${placeholders}) ORDER BY updated ASC`,
+        `SELECT repo,pr,head,base,pc,updated FROM loop_pc WHERE pc IS NOT NULL AND updated>? AND repo IN (${placeholders}) ORDER BY updated ASC`,
       )
       .all(cutoff, ...allowed);
   } catch {
-    try {
-      rows = db
-        .query<
-          { repo: string; pr: number; head: string; base: string; pc: string; updated: number },
-          (string | number)[]
-        >(
-          `SELECT repo,pr,head,base,pc,updated FROM loop_pc WHERE pc IS NOT NULL AND updated>? AND repo IN (${placeholders}) ORDER BY updated ASC`,
-        )
-        .all(cutoff, ...allowed);
-    } catch {
-      firstSeen.clear();
-      return { count: 0, oldestSince: null, items: [] };
-    }
+    firstSeen.clear();
+    return { count: 0, oldestSince: null, items: [] };
   }
   const liveKeys = new Set<string>();
   const items: PCQueueItem[] = [];
@@ -190,11 +170,7 @@ export function pcQueueStatus(
     const key = pcQueueKey(row.repo, row.pr, row.head, row.base, parsed.run, parsed.attempt);
     liveKeys.add(key);
     const prev = firstSeen.get(key);
-    const initial =
-      typeof row.created === "number" && Number.isFinite(row.created) && row.created > 0
-        ? Math.min(row.created, row.updated)
-        : row.updated;
-    const observed = Math.min(initial, now);
+    const observed = Math.min(row.updated, now);
     const since = prev !== undefined ? Math.min(prev, observed) : observed;
     firstSeen.set(key, since);
     items.push({

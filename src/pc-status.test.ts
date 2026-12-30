@@ -248,61 +248,90 @@ test("pcQueueStatus resets wait age when run or attempt changes for the same PR 
   expect(seen.size).toBe(1);
 });
 
-test("loopFallback persists initial created wait timestamp across heartbeats, restarts, and legacy 7-column loop_pc tables", () => {
+test("dashboard tracks loop_pc wait age across worker loopFallback updates without altering loop_pc schema", async () => {
   const realNow = Date.now;
   let now = 1_700_000_000_000;
   Date.now = () => now;
   try {
-    const { db } = new Queue();
+    const queue = new Queue();
+    const panel = new Dashboard(
+      new Worker(queue),
+      new Releases(queue.db),
+      ["bookmark-save"],
+      [],
+      new GitHubLogin({ client: "", key: "", owner: "" }),
+    );
+    panel.billingRoute = new BillingRouteCache(
+      () => async () => {
+        throw new GitHubError(404, "GET", "actions/variables/STITCH_PC_BILLING");
+      },
+      () => 0,
+    );
     const head = "a".repeat(40);
     const base = "b".repeat(40);
     const req = { run: 400, attempt: 1, checkIds: [10], direct: true as const };
 
-    // Initial worker save at T = 0 (no dashboard visits yet)
-    loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save(req);
+    // Initial worker save at T = 0 must keep the original 7-column loop_pc schema
+    loopFallback(queue.db, "bookmark-save", 25, "stitch/fix", head, base).save(req);
+    const cols = queue.db
+      .query<{ name: string }, []>("PRAGMA table_info(loop_pc)")
+      .all()
+      .map((c) => c.name);
+    expect(cols).toEqual(["repo", "pr", "branch", "head", "base", "pc", "updated"]);
 
-    // Worker heartbeats at T = +2m, +4m, +8m without any dashboard traffic
+    // Panel observes the pending request during scheduled tick before any browser visit
+    await panel.refreshBillingRoute(now);
+
+    // Worker heartbeats at T = +2m, +4m, +8m overwrite loop_pc.updated
     for (const min of [2, 4, 8]) {
       now = 1_700_000_000_000 + min * 60_000;
-      loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save(req);
+      loopFallback(queue.db, "bookmark-save", 25, "stitch/fix", head, base).save(req);
     }
 
-    // First dashboard visit (empty firstSeen map, simulating cold visit or restart)
-    // must report the original T = 0 start time rather than the T = +8m heartbeat.
-    const coldSeen = new Map<string, number>();
-    const snap = pcQueueStatus(db, coldSeen, ["bookmark-save"], now + 10_000);
-    expect(snap.count).toBe(1);
-    expect(snap.oldestSince).toBe(1_700_000_000_000);
-    expect(snap.items[0]?.since).toBe(1_700_000_000_000);
-    expect(snap.items[0]?.updated).toBe(1_700_000_000_000 + 8 * 60_000);
+    const stored = queue.db
+      .query<{ updated: number }, [string, number]>(
+        "SELECT updated FROM loop_pc WHERE repo=? AND pr=?",
+      )
+      .get("bookmark-save", 25);
+    expect(stored?.updated).toBe(1_700_000_000_000 + 8 * 60_000);
 
-    // New attempt resets created timestamp
+    // Dashboard snapshot preserves the T = 0 wait start across worker updates
+    now = 1_700_000_000_000 + 8 * 60_000 + 10_000;
+    const snap = panel.snapshot("csrf");
+    expect(snap.pcStatus.queue.count).toBe(1);
+    expect(snap.pcStatus.queue.oldestSince).toBe(1_700_000_000_000);
+    expect(snap.pcStatus.queue.items[0]?.since).toBe(1_700_000_000_000);
+    expect(snap.pcStatus.queue.items[0]?.updated).toBe(1_700_000_000_000 + 8 * 60_000);
+
+    // New attempt resets wait age in panel tracking
     now += 60_000;
     const retryAt = now;
-    loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save({
+    loopFallback(queue.db, "bookmark-save", 25, "stitch/fix", head, base).save({
       ...req,
       attempt: 2,
     });
-    const afterRetry = pcQueueStatus(db, new Map(), ["bookmark-save"], now + 5_000);
-    expect(afterRetry.oldestSince).toBe(retryAt);
+    now += 5_000;
+    const afterRetry = panel.snapshot("csrf");
+    expect(afterRetry.pcStatus.queue.oldestSince).toBe(retryAt);
 
-    // Clearing (updated = 0) and re-saving same run/attempt resets created timestamp
-    loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save(undefined);
+    // Clearing (updated = 0) and re-saving same run/attempt resets wait age
+    loopFallback(queue.db, "bookmark-save", 25, "stitch/fix", head, base).save(undefined);
+    expect(panel.snapshot("csrf").pcStatus.queue.count).toBe(0);
     now += 60_000;
     const requeuedAt = now;
-    loopFallback(db, "bookmark-save", 25, "stitch/fix", head, base).save({
+    loopFallback(queue.db, "bookmark-save", 25, "stitch/fix", head, base).save({
       ...req,
       attempt: 2,
     });
-    const afterRequeue = pcQueueStatus(db, new Map(), ["bookmark-save"], now + 5_000);
-    expect(afterRequeue.oldestSince).toBe(requeuedAt);
+    now += 5_000;
+    const afterRequeue = panel.snapshot("csrf");
+    expect(afterRequeue.pcStatus.queue.oldestSince).toBe(requeuedAt);
 
-    // Legacy 7-column loop_pc table migrates cleanly via ALTER TABLE and preserves existing updated as initial created
+    // Existing 7-column loop_pc table is not migrated by loopFallback
     const legacy = new Queue();
     legacy.db.run(
       "CREATE TABLE loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
     );
-    const legacyStart = now - 6 * 60_000;
     legacy.db.run("INSERT INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
       "bookmark-save",
       99,
@@ -310,12 +339,14 @@ test("loopFallback persists initial created wait timestamp across heartbeats, re
       head,
       base,
       JSON.stringify(req),
-      legacyStart,
+      now - 6 * 60_000,
     ]);
     loopFallback(legacy.db, "bookmark-save", 99, "stitch/old", head, base).save(req);
-    const migrated = pcQueueStatus(legacy.db, new Map(), ["bookmark-save"], now + 5_000);
-    expect(migrated.count).toBe(1);
-    expect(migrated.oldestSince).toBe(legacyStart);
+    const legacyCols = legacy.db
+      .query<{ name: string }, []>("PRAGMA table_info(loop_pc)")
+      .all()
+      .map((c) => c.name);
+    expect(legacyCols).toEqual(["repo", "pr", "branch", "head", "base", "pc", "updated"]);
   } finally {
     Date.now = realNow;
   }

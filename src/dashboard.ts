@@ -1424,9 +1424,11 @@ export class Dashboard {
     };
   }
   refreshBillingRoute(now = Date.now()) {
+    const scopes = this.scopes;
+    pcQueueStatus(this.worker.q.db, this.pcQueueSeen, scopes, now);
     const controls = this.worker.controls.read();
     return this.billingRoute.refresh({
-      repos: this.scopes,
+      repos: scopes,
       policy: controls.projects?.[billingRepo]?.ci ?? "auto",
       stopped: this.worker.controls.stopped(billingRepo),
       now,
