@@ -44,10 +44,11 @@ const batchReasons = {
         ") y no se pudo demostrar equivalencia con develop."
       : "Faltan archivos del lote y no se pudo demostrar equivalencia con develop.") +
     " Revisá el diff manualmente.",
+  invalid_diff_size: "GitHub no informó un recuento válido de líneas para el resultado.",
   diff_too_large: (p) =>
-    "El cambio supera el límite permitido de " +
+    "El resultado supera el límite de " +
     (p?.limit ?? 2500) +
-    " líneas. Dividí el PR en cambios más pequeños.",
+    " líneas para lotes de varios PRs. Revisá los PRs por separado.",
   verified_test_changed:
     "Cambió el test cuya equivalencia se había verificado. Revisá los cambios antes de volver a integrar.",
   requeued_develop_advanced:

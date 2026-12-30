@@ -194,7 +194,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Si al PR original solo le falta la aprobación de Loop o de alcance, otros PRs del proyecto pueden avanzar.",
+    "El reintento tiene prioridad hasta que el worker confirme el fallo y compruebe que solo falta la aprobación de Loop o de alcance. Entonces pueden avanzar otros PRs del proyecto.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -814,7 +814,7 @@ function reason(r) {
     return cell;
   }
   if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
-    const wait = waitInfo(r.eligibility);
+    const wait = waitInfo(r.eligibility, r.preliminary);
     const cell = div(
       "eligibility-cell",
       badge(["En espera", "blue"]),
@@ -3835,7 +3835,11 @@ function renderPRDetail(detail, options = {}) {
       );
     } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
       content.push(
-        el("p", "", "Sin integración para este commit. " + waitInfo(r.eligibility).detail),
+        el(
+          "p",
+          "",
+          "Sin integración para este commit. " + waitInfo(r.eligibility, r.preliminary).detail,
+        ),
       );
     } else if (!r.processing || r.processing.status === "eligible") {
       content.push(el("p", "", "Sin integración para este commit. " + batchRule()));

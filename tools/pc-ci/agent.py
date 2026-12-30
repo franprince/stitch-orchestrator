@@ -58,7 +58,7 @@ def target_base(q):
                 or not all(re.fullmatch("[0-9a-f]{40}", q[k]) for k in ("head", "base"))
                 or ".." in q["branch"]):
             return None
-        if q.get("setup") is True and q["branch"] == SETUP and "dependabot" not in q:
+        if q.get("setup") is True and q["branch"] == SETUP:
             return "develop"
         if q.get("dependabot") is True and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"]):
             return "develop"
@@ -305,6 +305,16 @@ def thermal_action(q, history, content, get):
         return target
 
 
+def matching_pr_runs(q, get):
+    query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
+    runs = get("/actions/runs?" + query)
+    if runs["total_count"] != len(runs["workflow_runs"]):
+        return []
+    matches = (run for run in runs["workflow_runs"]
+               if run["path"] == q["workflow"] and run["head_branch"] == q["branch"])
+    return sorted(matches, key=lambda run: run["id"], reverse=True)
+
+
 def decide(q, get):
     repo = q["repo"]
     base = target_base(q)
@@ -324,12 +334,7 @@ def decide(q, get):
             return native.decision(q, get, LABEL in {x["name"] for x in pr["labels"]}, rejected)
         except (KeyError, ValueError, TypeError, IndexError):
             return
-    query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
-    runs = get("/actions/runs?" + query)
-    if runs["total_count"] != len(runs["workflow_runs"]):
-        return
-    matches = sorted([r for r in runs["workflow_runs"] if r["path"] == q["workflow"]
-                      and r["head_branch"] == q["branch"]], key=lambda x: x["id"], reverse=True)
+    matches = matching_pr_runs(q, get)
     if not matches or not same_run(q, matches[0]):
         return
     latest = matches[0]
@@ -598,11 +603,7 @@ def release_current(q, get):
 
 
 def release_runs(q, get, pc):
-    runs = get("/actions/runs?" + urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100}))
-    if runs["total_count"] != len(runs["workflow_runs"]):
-        return
-    matches = sorted([r for r in runs["workflow_runs"] if r["path"] == q["workflow"]
-                      and r["head_branch"] == q["branch"]], key=lambda r: r["id"], reverse=True)
+    matches = matching_pr_runs(q, get)
     if len(matches) < 2 or [r["id"] for r in matches[:2]] != [pc, q["run"]]:
         return
     latest, original = matches[:2]

@@ -37,6 +37,7 @@ import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor, projectRetry } from "./processing";
+import { runningBotReview } from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
@@ -213,7 +214,7 @@ function batchProgress(
   return turns.flatMap<BatchProgress>((turn) => {
     const { repo, eligible } = turn;
     const batches = projects.get(repo) ?? [];
-    const pending = projectRetry(batches);
+    const pending = projectRetry(batches, worker);
     const reserved = reservations(batches, repo);
     const { owner: project, loopWait } = displayReservation(reserved, worker);
     const owner = pending ?? project;
@@ -769,6 +770,8 @@ export class Dashboard {
   }
   private loopRevision = 0;
   reviewOwner() {
+    const bot = runningBotReview(this.worker.q.db, Date.now());
+    if (bot !== undefined) return bot;
     const receipts = this.protectedReviews.allReceipts();
     return this.metrics.rowsForRepos([ownRepo]).find((row) => {
       if (row.state !== "OPEN") return false;
@@ -1634,17 +1637,14 @@ export class Dashboard {
         this.metrics.merges.list(this.scopes, u.searchParams),
       );
     }
-    if (req.method === "GET" && path === "/dashboard/batches") {
+    if (req.method === "GET" && (path === "/dashboard/batches" || path === "/dashboard/prs")) {
       if (!session) return respond("", 401);
-      const version = this.stateVersion();
-      const etag = weakEtag(path, version, u.search);
-      return conditionalJson(etag, () => this.listBatches(u.searchParams));
-    }
-    if (req.method === "GET" && path === "/dashboard/prs") {
-      if (!session) return respond("", 401);
-      const version = this.stateVersion();
-      const etag = weakEtag(path, version, u.search);
-      return conditionalJson(etag, () => this.listPRs(u.searchParams));
+      const etag = weakEtag(path, this.stateVersion(), u.search);
+      return conditionalJson(etag, () =>
+        path === "/dashboard/batches"
+          ? this.listBatches(u.searchParams)
+          : this.listPRs(u.searchParams),
+      );
     }
     if (req.method === "GET" && path === "/dashboard/batch") {
       if (!session) return respond("", 401);
