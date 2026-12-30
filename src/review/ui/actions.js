@@ -110,14 +110,7 @@ function confirmReview(r) {
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
-    ...(retryAt > 0 && codex
-      ? [
-          githubRestCallout(
-            retryAt,
-            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-          ),
-        ]
-      : []),
+    ...(retryAt > 0 && codex ? [githubRestCallout(retryAt)] : []),
     ...(r.reviewAction.previous
       ? [
           el(
