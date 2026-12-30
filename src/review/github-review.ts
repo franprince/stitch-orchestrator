@@ -10,7 +10,7 @@ import { defaults } from "./review-model";
 
 // GraphQL returns Bot.login without the REST [bot] suffix. Do not trust
 // display names, ordinary issue comments or text in the PR description.
-export function codexBot(login: unknown, type: unknown) {
+function codexBot(login: unknown, type: unknown) {
   return (
     type === "Bot" &&
     (login === "chatgpt-codex-connector[bot]" || login === "chatgpt-codex-connector")
@@ -20,7 +20,7 @@ export function codexBot(login: unknown, type: unknown) {
 // Codex posts a mutable issue comment even when no formal review is
 // submitted. Only accept the observed, versioned code_review header from
 // the GitHub App. Its receipt and its reactions do not bind a full SHA.
-export function codexSummary(body: unknown, head: string) {
+function codexSummary(body: unknown, head: string) {
   if (typeof body !== "string" || !body.startsWith("<!-- codex-pull-request-review-summary -->"))
     return;
   const header =
