@@ -2,7 +2,7 @@ import type { API } from "./github";
 import type { Batch } from "./worker";
 
 // An operator may attest a single reviewed pair of test blobs. Never infer
-// equivalence from Claude's message, filenames, or the fact that CI passed.
+// equivalence from the reviewer's message, filenames, or the fact that CI passed.
 export type TestProof = {
   path: string;
   source: string;

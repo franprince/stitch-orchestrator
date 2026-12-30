@@ -37,10 +37,10 @@ export class RepoTurns {
   }
 }
 
-import { activeBookmarkGroup, runningRoutine } from "./project-evidence";
+import { activeProjectBatch, runningRoutine } from "./project-evidence";
 import { independentReview, pcCapacity, reserveProject } from "./project-planner";
 
-export { activeBookmarkGroup, runningRoutine } from "./project-evidence";
+export { activeProjectBatch, runningRoutine } from "./project-evidence";
 
 // A PC offer can predate a batch. Check again inside the claim transaction,
 // since the worker may have advanced during the PC's GitHub preflight.
@@ -53,7 +53,7 @@ export function pcReviewBlocked(
 ) {
   const independent = !!(pr && identity && independentReview(db, repo, pr, identity));
   if (!pcCapacity(db, repo, offered, independent)) return true;
-  const group = activeBookmarkGroup(db, repo);
+  const group = activeProjectBatch(db, repo);
   if (group && (independent || !group.members.some((m) => m.pr === pr))) return true;
   if (
     !independent &&

@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { batchSummaries, classify, Metrics, summarize } from "./metrics";
 import { Queue } from "./queue";
-import { classifyReview } from "./review-model";
-import { blockedReview, classifyPR, reviewVerdict } from "./review-report";
+import { classifyReview } from "./review/review-model";
+import { blockedReview, classifyPR, reviewVerdict } from "./review/review-report";
 import { type Batch, Worker } from "./worker";
 
 const item = { pr: 42, head_sha: "src", paths: ["src/button.ts"], lines: 214 };

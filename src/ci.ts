@@ -7,6 +7,7 @@ import {
   runJobsPath,
   workflows,
 } from "./ci-config";
+import { projectProfile } from "./project-profiles";
 
 export { matchesRunPR } from "./ci-config";
 
@@ -435,7 +436,7 @@ export async function actionsGate(
       run.id !== recovery ||
       run.run_attempt !== 2 ||
       !x.fresh?.pc ||
-      x.repo !== "asaichi-coffee" ||
+      !projectProfile(x.repo).releaseRunner ||
       x.base !== "main" ||
       run.triggering_actor?.login !== fullName(x.repo).split("/")[0]
     )
@@ -444,7 +445,7 @@ export async function actionsGate(
   // GitHub still reports "queued" after a required job fails when the only
   // PC runner disconnects. Only a matching release fallback can fail early.
   const pendingPC =
-    x.repo === "asaichi-coffee" &&
+    projectProfile(x.repo).releaseRunner &&
     x.base === "main" &&
     x.branch.startsWith("release/") &&
     !!x.fresh?.pc &&
@@ -548,7 +549,7 @@ export async function actionsGate(
     const pc = x.base === "main" && (await unstarted(api, x.repo, x.sha!, run));
     if (
       pc &&
-      x.repo === "asaichi-coffee" &&
+      projectProfile(x.repo).releaseRunner &&
       x.fresh &&
       !x.fresh.pc &&
       run.actor?.login === fullName(x.repo).split("/")[0] &&

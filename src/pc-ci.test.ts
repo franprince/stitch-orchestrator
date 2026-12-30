@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { checks } from "./ci";
 import { retryRun, retryWait } from "./ci-retry";
 import { Dashboard } from "./dashboard";
+import { registeredProject } from "./fixtures/project";
 import { GitHubError } from "./github";
 import { GitHubLogin } from "./oauth";
 import { inspectWorkflow } from "./onboard";
@@ -23,8 +24,13 @@ test("runner routing requires an active registered project and explicit PC selec
   const { db } = q;
   const { controls } = new Worker(q);
   const name = "bookmark-save";
-  const active = { billingRouting: ["franprince/" + name], pcOnly: [] };
-  const inactive = { billingRouting: [], pcOnly: [] };
+  registeredProject(db, name);
+  const active = {
+    billingManaged: ["franprince/" + name],
+    billingRouting: ["franprince/" + name],
+    pcOnly: [],
+  };
+  const inactive = { billingManaged: ["franprince/" + name], billingRouting: [], pcOnly: [] };
   const scopes = [repo, name];
   const save = (ci: string) =>
     controls.changeProject(
@@ -41,7 +47,7 @@ test("runner routing requires an active registered project and explicit PC selec
   expect(runnerRouting(db, scopes)).toEqual(active);
   expect(save("pc")).toBe("project");
   expect(runnerRouting(db, scopes)).toEqual({ ...active, pcOnly: active.billingRouting });
-  expect(runnerRouting(db, [repo])).toEqual(inactive);
+  expect(runnerRouting(db, [repo])).toEqual({ ...active, pcOnly: active.billingRouting });
   controls.change(new URLSearchParams("action=stop&scope=bookmark-save&revision=1"), scopes);
   expect(runnerRouting(db, scopes)).toEqual(inactive);
   controls.change(new URLSearchParams("action=start&scope=bookmark-save&revision=2"), scopes);

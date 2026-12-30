@@ -3,14 +3,15 @@ import { Dashboard } from "./dashboard";
 import type { ClassifiedRow } from "./dashboard-query";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { ownRepo, StitchLoops } from "./loop-api";
-import { fingerprint, LoopEffects } from "./loop-effects";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
+import { ensureBatchState } from "./project-evidence";
 import { fullName, Queue } from "./queue";
 import { BATCH_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
-import { blockedReview } from "./review-report";
+import { fingerprint, LoopEffects } from "./review/receipts";
+import { blockedReview } from "./review/review-report";
 import { type Batch, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -254,25 +255,26 @@ test("current map selects four working projects before pagination, even under a 
     app,
   );
   const map = () => panel.snapshot("csrf").projectMap.items;
-  expect(map().map((b) => b.pr)).toEqual([101]);
+  expect(map()).toEqual([]);
   const started = Date.now() - 3600_000;
   save(1, "checking", { started });
   save(2, "awaiting", { started, repo: other });
   save(3, "merging", { started, repo: coffee });
   save(4, "closing", { started, repo: video });
   const snapshot = panel.snapshot("csrf");
-  expect(snapshot.currentBatches).toHaveLength(6);
-  expect(snapshot.currentBatches.every((b) => b.repo === app)).toBeTrue();
-  expect(snapshot.currentBatchesTotal).toBe(16);
+  expect(snapshot.currentBatches).toHaveLength(4);
+  expect(snapshot.currentBatches.some((b) => b.repo === app)).toBeFalse();
+  expect(snapshot.currentBatchesTotal).toBe(4);
   expect(panel.listBatches(new URLSearchParams("latest=1&stage=active")).total).toBe(4);
   expect(new Set(map().map((b) => b.repo))).toEqual(new Set([repo, other, coffee, video]));
   expect(map()).toHaveLength(4);
   expect(
     panel.listBatches(new URLSearchParams("map=current&repo=" + app)).items.map((b) => b.pr),
-  ).toEqual([101]);
-  expect(panel.listBatches(new URLSearchParams("latest=1&q=108")).items[0].repo).toBe(app);
+  ).toEqual([]);
+  expect(panel.listBatches(new URLSearchParams("latest=1&q=108")).total).toBe(0);
+  expect(panel.listPRs(new URLSearchParams("loose=1&repo=" + app)).total).toBe(12);
   save(4, "done", { repo: video });
-  expect(map().map((b) => b.repo)).toContain(app);
+  expect(map().map((b) => b.repo)).not.toContain(app);
   save(3, "requeued", { repo: coffee });
   expect(map().map((b) => b.repo)).not.toContain(coffee);
   worker.controls.change(
@@ -285,8 +287,12 @@ test("current map selects four working projects before pagination, even under a 
   const base = sha(1);
   const id = fingerprint("workspace", base, members).slice(0, 32);
   const active = { id, base, members, created: 1, pr: 104, head: sha(104) };
-  worker.q.db.run("CREATE TABLE bookmark_groups(workspace TEXT PRIMARY KEY,data TEXT NOT NULL)");
-  worker.q.db.run("INSERT INTO bookmark_groups VALUES(?,?)", [
+  worker.q.db.run("CREATE TABLE loop_imports(repo TEXT PRIMARY KEY,workspace TEXT UNIQUE)");
+  worker.q.db.run("INSERT INTO loop_imports VALUES(?,?)", [app, "workspace"]);
+
+  ensureBatchState(worker.q.db);
+  worker.q.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    app,
     "workspace",
     JSON.stringify({ active }),
   ]);
@@ -436,7 +442,7 @@ test("exhausted Loop credit keeps pending reviews out of En curso even with free
   const loops = new Loops(worker.q.db, projects, google, () => false, panel.metrics, 2, undefined, {
     repos: projects,
     env,
-    cycle: { google, env, batches: [repo] },
+    cycle: { google, env, writer: (r) => r === repo },
   });
   panel.loops = loops;
   for (const r of projects)
@@ -649,7 +655,7 @@ test("routine repairs stay visible while only completed tasks can enter integrat
       cycle: {
         google,
         env,
-        batches: [repo],
+        writer: (r) => r === repo,
         client: () => async () => {
           throw Error("No GitHub response");
         },
@@ -735,7 +741,7 @@ test("the Manual filter excludes an automated orchestrator Loop PR waiting for r
   ).toEqual([91, 92, 93, 94]);
   for (const n of [94, 93, 92, 91]) expect(status(n, ownRepo)?.status).toBe("manual");
   const calls: string[] = [];
-  panel.codex.client = (n) => async (path, method) => {
+  panel.protectedReviews.client = (n) => async (path, method) => {
     expect(n).toBe(95);
     if (path === "branches/develop") return { commit: { sha: sha(100) } };
     if (path === "pulls/95")
@@ -1149,7 +1155,7 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
 
   const advanceCalls: string[] = [];
   const resultsByNum = new Map<number, string>(cases.map((c) => [c.num, c.result]));
-  panel.codex.advance = async (row) => {
+  panel.protectedReviews.advance = async (row) => {
     advanceCalls.push(`${row.num}:${row.sha}`);
     return resultsByNum.get(row.num) ?? "waiting";
   };
@@ -1213,7 +1219,7 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
   // Manual Codex review via orchestratorAction succeeds on an eligible handed-off commit
   // and rejects a stale SHA.
   const sentReviews: Array<[number, string]> = [];
-  panel.codex.send = async (num, head) => {
+  panel.protectedReviews.send = async (num, head) => {
     sentReviews.push([num, head]);
     return { result: "sent", commentId: 42 };
   };
@@ -1236,7 +1242,7 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
   // Manual merge via orchestratorAction succeeds on an eligible handed-off commit
   // and rejects a stale SHA.
   const mergedPRs: Array<[number, string]> = [];
-  panel.codex.merge = async (num, head) => {
+  panel.protectedReviews.merge = async (num, head) => {
     mergedPRs.push([num, head]);
     return { result: "merged", commit: sha(777) };
   };
@@ -1349,7 +1355,7 @@ test("transient Loop PR waits stay active without triggering manual fallback", a
   );
   await loops.tick();
 
-  panel.codex.advance = async (row) => {
+  panel.protectedReviews.advance = async (row) => {
     if (row.num === 811) return "refreshing";
     if (row.num === 812) return "updated";
     throw new Error("temporary network failure");
@@ -1445,7 +1451,7 @@ test("temporary scope and CI waits automatically advance the unchanged Loop head
   for (const reason of ["unavailable", "backoff", "checking", "ci_failed"] as const) {
     const { panel, status } = await linkedPRs([22]);
     let calls = 0;
-    panel.codex.advance = async () => (++calls === 1 ? reason : "sent");
+    panel.protectedReviews.advance = async () => (++calls === 1 ? reason : "sent");
     const now = Date.now();
     await panel.advanceLoopPRs(now);
     expect(status(22, ownRepo)?.status).toBe(reason === "ci_failed" ? "blocked" : "active");
@@ -1460,7 +1466,7 @@ test("Loop review sweeps rotate through live heads and ignore repeated worker wa
   const nums = [22, 23, 24, 25, 26];
   const { panel } = await linkedPRs(nums);
   const checked: number[] = [];
-  panel.codex.advance = async (row) => {
+  panel.protectedReviews.advance = async (row) => {
     checked.push(row.num);
     return "waiting";
   };
@@ -1782,7 +1788,7 @@ test("Astra error and ci_failed Loop blocks preserve blocked status while disabl
   const resultsByNum = new Map<number, string>(cases.map((c) => [c.num, c.result]));
   const advanceTimestamps = new Map<number, number>();
   let currentNow = Date.now();
-  panel.codex.advance = async (row) => {
+  panel.protectedReviews.advance = async (row) => {
     advanceTimestamps.set(row.num, currentNow);
     return resultsByNum.get(row.num) ?? "waiting";
   };
@@ -1825,7 +1831,7 @@ test("Astra error and ci_failed Loop blocks preserve blocked status while disabl
 
   // Internal re-check still runs once the 5-minute interval expires.
   let rechecked821 = 0;
-  panel.codex.advance = async (row) => {
+  panel.protectedReviews.advance = async (row) => {
     if (row.num === 821) rechecked821++;
     return "sent";
   };
@@ -1909,7 +1915,7 @@ test("persisted Astra error stays blocked without retry timer, makes no new prov
     [repo, other],
   );
   panel.lastTick = Date.now();
-  panel.codex.client = () => api;
+  panel.protectedReviews.client = () => api;
   panel.loops = new Loops(
     worker.q.db,
     [ownRepo],

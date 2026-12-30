@@ -1,0 +1,6 @@
+.model-name use[href="#i-claude"] {
+  stroke: #ff996e;
+}
+.model-name use[href="#i-codex"] {
+  stroke: var(--blue);
+}

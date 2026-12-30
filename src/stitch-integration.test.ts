@@ -14,11 +14,11 @@ import {
 import { LoopApps } from "./loop-apps";
 import { LoopDecisions } from "./loop-automation";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
-import { fingerprint, LoopEffects } from "./loop-effects";
 import { LoopRegressions } from "./loop-regression";
 import { LoopReview } from "./loop-review";
 import { Loops } from "./loops";
 import { notifyPolicy, syncPolicies } from "./policy";
+import { fingerprint, LoopEffects } from "./review/receipts";
 import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 
 function makeLoopsDb() {
@@ -60,7 +60,7 @@ function makeGoogleMock(overrides: Partial<CycleConfig["google"]> = {}): CycleCo
 
 function makeCycle(db: Database, google: CycleConfig["google"]) {
   return new LoopCycle(db, {
-    batches: ["nihongo-renshuu"],
+    writer: (r) => r === "nihongo-renshuu",
     env: { OPENAI_API_KEY: "test" },
     google,
   });
@@ -536,7 +536,7 @@ test("loop_approvals is persisted by LoopCycle.advance handoff, survives restart
   const db = makeLoopsDb();
   const f = makeApprovalHandoffFixture();
   const config: CycleConfig = {
-    batches: [f.repo],
+    writer: (r) => r === f.repo,
     env: { OPENAI_API_KEY: "test" },
     client: () => f.client,
     request: f.request,
@@ -735,7 +735,7 @@ test("LoopReview surfaces terminal refused receipts for fix, repair-followup, an
       throw new Refused("Stitch 400", 400);
     });
     const review = new LoopReview(db, effects, {
-      batches: [f.repo],
+      writer: (r) => r === f.repo,
       env: { OPENAI_API_KEY: "test" },
       client: () => f.client,
       request: f.request,
@@ -768,7 +768,7 @@ test("LoopReview surfaces terminal refused receipts for fix, repair-followup, an
     throw new Refused("Stitch 400", 400);
   });
   const clarifyReview = new LoopReview(clarifyDb, clarifyEffects, {
-    batches: [f.repo],
+    writer: (r) => r === f.repo,
     env: {
       OPENAI_API_KEY: "test",
       SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "routine-1",
