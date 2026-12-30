@@ -956,3 +956,40 @@ test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", asyn
   expect(await inspect()).toBe("installation");
   db.close();
 });
+
+test("an active check keeps a PR turn, a skipped or missing check only blocks that merge", async () => {
+  const db = new Database(":memory:");
+  try {
+    for (const status of ["in_progress", "queued", "completed", "missing", "other-head"]) {
+      const checks =
+        status === "missing"
+          ? []
+          : [
+              {
+                head_sha: status === "other-head" ? base : sha,
+                status: status === "other-head" ? "in_progress" : status,
+                conclusion: status === "completed" ? "skipped" : null,
+              },
+            ];
+      const api: LoopPullAPI = async (path) => {
+        if (path.startsWith("actions/workflows"))
+          return { total_count: 1, workflows: [{ path: ".github/workflows/check.yml" }] };
+        if (path.includes("check-runs")) return { total_count: checks.length, check_runs: checks };
+        if (path.includes("statuses")) return [];
+        return { total_count: 0, workflow_runs: [] };
+      };
+      let retained = false;
+      expect(
+        await loopCI(api, "imported", 52, sha, base, branch, {
+          ...loopFallback(db, "imported", 52, branch, sha, base),
+          onPending: () => {
+            retained = true;
+          },
+        }),
+      ).toBe("blocked");
+      expect(retained).toBe(status === "in_progress" || status === "queued");
+    }
+  } finally {
+    db.close();
+  }
+});

@@ -4142,6 +4142,13 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   const h = createPanelHarness({
     ...sample,
     currentBatches: [],
+    oldestPR: {
+      [repo]: {
+        num: 156,
+        createdAt: new Date(at - 3 * 86400000).toISOString(),
+        reason: "Requiere revisión manual.",
+      },
+    },
     turnBatches: { "batch-1": sample._allBatches[0] },
     turns: [{ repo, status: "pc", batchId: "batch-1", pcUntil: at + 120000 }],
     loopRepos: [repo],
@@ -4158,6 +4165,7 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   const get = (id: string) => h.elements.get(id);
   const board = get("project-board");
   const text = collectText(board);
+  expect(text).toContain("Más antiguo · #156 · abierto hace 3 días · Requiere revisión manual.");
   expect(text).toContain("Óptimos 1/3");
   expect(text).toContain("1 bloqueado · 1 tarea en curso");
   expect(text).toContain("CI en PC · no ocupa turno");

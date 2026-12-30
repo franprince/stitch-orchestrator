@@ -55,3 +55,7 @@ Use the existing recovery pass and transaction guards for old holds. Filter proj
 ## PR capacity
 
 Separate project ownership from PR capacity in project-planner.ts. Keep task-only claims local, retain PR leases and recheck both kinds of work at PC pickup. Test full capacity, pause and resume, pending sends and an independent review beside a task with the limit set to one.
+
+## Oldest actionable PR in each project
+
+For criterion 17, collect createdAt in Metrics. Order visits, PC offers and approved candidates within the existing scheduler. Keep the existing REST jobs ordered by creation. For 18, reconcile the final review decision with SQLite selection and admission state, preserving independent ownership. Distinguish passive outcomes from protected work in LoopReview. For 19, count open sources in the existing advice inventory, guard task dispatch and explain the limit and age in the dashboard. Use in-memory SQLite fixtures and simulated GitHub responses before running CI parity locally.

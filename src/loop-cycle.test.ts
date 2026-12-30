@@ -9,6 +9,7 @@ import {
   type Goal,
   type LoopAPI,
   type LoopTask,
+  ownRepo,
   Refused,
   StitchLoops,
 } from "./loop-api";
@@ -20,6 +21,7 @@ import { LoopReview } from "./loop-review";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
+import { savePRBlock } from "./pr-blocks";
 import { ProjectBatch } from "./project-batch";
 import { occupiedSlots, projectUsage, recordTasks } from "./project-planner";
 import { Queue } from "./queue";
@@ -6226,7 +6228,7 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
   review.inspect = async (_repo, _board, task) => {
     seen.push(task.pr!);
     if (task.pr === 11) throw Error("unconfirmed");
-    return { action: "hold", note: "waiting" };
+    return { action: "hold", note: "waiting", pending: true };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
   const next = async () => {
@@ -6411,9 +6413,8 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
   }
 });
 
-function bookmarkCodexRotation() {
+function bookmarkCodexRotation(project = "bookmark-save") {
   const s = parallelFixture(10);
-  const project = "bookmark-save";
   registeredProject(s.db, project, s.board.workspace);
   const effects = new LoopEffects(s.db);
   const start = Date.now() - 20000;
@@ -7023,4 +7024,83 @@ test("selecting a PC reviewer needs no other provider and cannot bypass batch ad
   expect(loop.allowsReview(repo, 8, head, "d".repeat(40))).toBeFalse();
   expect(s.pr.merged).toBeFalse();
   expect(s.events).toEqual([]);
+});
+
+test("oldest open PRs get the first pass, then untouched sources advance through passive waits", async () => {
+  for (const name of [ownRepo, "bookmark-save", "new-import"]) {
+    const { s, rows, tick, project } = bookmarkCodexRotation(name);
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, 20 - row.num)).toISOString();
+      row.updated = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+    }
+    savePRBlock(s.db, project, 17, head, { reason: "Manual", manual: true }, Date.now());
+    expect(await tick()).toEqual([16, 15, 14, 13]);
+    expect(await tick()).toEqual([12, 11, 10, 9]);
+    rows.find((r) => r.num === 17)!.sha = base;
+    expect((await tick()).slice(0, 2)).toEqual([17, 8]);
+  }
+});
+
+test("a passive individual yields to the next approved PR in the same turn", async () => {
+  for (const queued of [true, false]) {
+    const { s, project, review, effects, tick } = bookmarkCodexRotation();
+    const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+    group.individual(8, head);
+    await group.advance(new Map([[8, head]]));
+    const visited: number[] = [];
+    review.inspect = async (_repo, _board, t, _row, _prior, _current, _verified, { group }) => {
+      visited.push(t.pr!);
+      if (t.pr === 9) group!.individual(9, head);
+      return { action: "hold", note: "Esperando evidencia.", queued: t.pr === 8 && queued };
+    };
+    await tick(2);
+    expect(visited).toEqual([8, 9]);
+    const next = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+    expect(next.solo(8, head)).toBeFalse();
+    expect(next.solo(9, head)).toBeTrue();
+  }
+});
+test("the open PR limit defers automatic task creation and resumes after the backlog drains", async () => {
+  for (const limit of [undefined, "1", "0", "invalid"]) {
+    const s = fixture();
+    s.add();
+    if (limit !== undefined) s.cycle.env!.LOOP_OPEN_PR_LIMIT = limit;
+    const n = limit === "1" || limit === "0" ? 1 : 10;
+    for (let i = 0; i < n; i++) {
+      const pr = i + 8;
+      s.board.tasks.push({
+        ...s.task,
+        pr,
+        id: "task" + pr,
+        assessment: "other" + pr,
+        insights: [],
+        goals: [],
+      });
+      if (i)
+        s.db.run(
+          "INSERT INTO metrics SELECT repo,?,json_set(data,'$.num',?) FROM metrics WHERE num=8",
+          [pr, pr],
+        );
+    }
+    s.control.verdict = "wait";
+    await s.loops.tick();
+    expect(s.events.includes("start")).toBe(limit === "0");
+    if (limit !== "0") {
+      expect(s.loops.view().projects[0].solutions[0].automatic).toContain("PRs abiertos");
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.state','CLOSED') WHERE num=8");
+      await s.loops.tick();
+      expect(s.events).toContain("start");
+    }
+  }
+});
+
+test("a temporary block lets another PR advance and expires for the same revision", async () => {
+  const { s, rows, tick, project } = bookmarkCodexRotation();
+  for (const row of rows) row.createdAt = "2026-12-10T00:00:00Z";
+  const now = Date.now();
+  const block = { reason: "Retry", manual: false, retryAt: now + 60000 };
+  savePRBlock(s.db, project, 8, head, block, now);
+  expect(await tick()).toEqual([9, 10, 11, 12]);
+  savePRBlock(s.db, project, 8, head, { ...block, retryAt: now - 1 }, now);
+  expect(await tick()).toEqual([8, 13, 14, 15]);
 });

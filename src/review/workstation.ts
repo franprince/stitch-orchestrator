@@ -6,6 +6,7 @@ import { inspectSource, writablePR } from "../candidate";
 import { claimDependency, projects } from "../dependency-review";
 import { sensitivePatch } from "../eligibility";
 import { type API, loopPullAPI } from "../github";
+import { oldestPullFirst } from "../metrics";
 import {
   dispatched,
   independentReview,
@@ -61,6 +62,23 @@ export async function claimCodex(
       ORDER BY created,rowid`)
     .all(pcOfferCutoff());
   if (!rows.length) return null;
+  // Reorder only the review slots belonging to the same project. Selection,
+  // scope and second opinions keep their original places in the queue.
+  const reviews = new Map<
+    string,
+    { index: number; row: Offer; num: number; createdAt?: string }[]
+  >();
+  for (const [index, row] of rows.entries()) {
+    if (row.kind !== "routine-review") continue;
+    const { pr, createdAt } = JSON.parse(row.result) as CodexOffer;
+    const list = reviews.get(row.repo) ?? [];
+    list.push({ index, row, num: pr, createdAt });
+    reviews.set(row.repo, list);
+  }
+  for (const list of reviews.values()) {
+    const ordered = list.slice().sort(oldestPullFirst);
+    for (const [i, { index }] of list.entries()) rows[index] = ordered[i].row;
+  }
   const controls = new ReviewControls(db);
   const enabled = enabledRepos(env.ENABLED_REPOS);
   const allowed = projects(db, enabled);

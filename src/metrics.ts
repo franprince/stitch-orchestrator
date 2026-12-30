@@ -44,7 +44,7 @@ const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after
  repository(owner:"${GITHUB_OWNER}",name:$repo){
  pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{${mergeFields} headRefOid baseRefOid reviewDecision isDraft isCrossRepository
+ nodes{${mergeFields} createdAt headRefOid baseRefOid reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:${filePageSize}){${filePage}}
  commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(last:10){nodes{author{__typename login} body}}
@@ -56,6 +56,7 @@ export type Row = {
   title: string;
   sha: string;
   base: string;
+  createdAt?: string;
   updated: string;
   state: string;
   draft: boolean;
@@ -69,6 +70,18 @@ export type Row = {
   modified: boolean;
   rejected: boolean;
 };
+// GitHub's creation timestamp survives a synchronize, push or reopen.
+// Legacy snapshots have only the repository-local PR number.
+export function oldestPullFirst(
+  a: Pick<Row, "num" | "createdAt">,
+  b: Pick<Row, "num" | "createdAt">,
+) {
+  const time = (r: typeof a) => {
+    const value = Date.parse(r.createdAt ?? "");
+    return Number.isFinite(value) ? value : Infinity;
+  };
+  return time(a) - time(b) || a.num - b.num;
+}
 // GraphQL has file metadata but not the patch that the worker validates.
 // Retain the preliminary assessment only, never the file list in metrics.
 function preliminary(p: any) {
@@ -114,6 +127,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     title: p.title,
     sha: p.headRefOid,
     base: p.baseRefName,
+    createdAt: p.createdAt ?? prev?.createdAt,
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,

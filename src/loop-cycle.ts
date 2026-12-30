@@ -21,7 +21,8 @@ import {
 import { freshChecks, pendingChecks } from "./loop-checks";
 import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
-import { classify, type Row } from "./metrics";
+import { classify, oldestPullFirst, type Row } from "./metrics";
+import { defersPR, prBlocks } from "./pr-blocks";
 import { ProjectBatch } from "./project-batch";
 import { independentReviews } from "./project-planner";
 import { projectRecovery, recoveryKind, recoveryMessage } from "./project-recovery";
@@ -321,11 +322,15 @@ export class LoopCycle {
     this.pending.set(repo, pending);
     // Preserve rotation after a restart, including a session that finished
     // without a verdict. New commits have not yet had their turn.
+    const visitKey = (t: LoopTask) =>
+      repo + "/" + board.workspace + "/" + t.id + "/" + (t.pr ? (rows.get(t.pr)?.sha ?? "") : "");
+    const revisions = new Set(relevant.map(visitKey));
+    for (const key of this.recent.keys())
+      if (key.startsWith(repo + "/") && !revisions.has(key)) this.recent.delete(key);
     const seen = (t: LoopTask) => {
       const job = t.pr ? prior.get(t.pr) : undefined;
       return (
-        this.recent.get(board.workspace + "/" + t.id) ??
-        (job && rows.get(job.pr)?.sha === job.sha ? job.created : 0)
+        this.recent.get(visitKey(t)) ?? (job && rows.get(job.pr)?.sha === job.sha ? job.created : 0)
       );
     };
     // Give a verified PC response a chance before it expires. inspect()
@@ -359,13 +364,23 @@ export class LoopCycle {
     if (group?.integrating) relevant = relevant.filter((t) => t.pr && group.description(t.pr));
     else if (selected) relevant = [selected, ...relevant.filter((t) => peers.has(t.id))];
     else if (owner !== undefined) return;
-    // Resume work synchronized since its last visit or restart. This affects
-    // scheduling only. The new commit still needs an independent review.
+    const now = Date.now();
+    const deferred = new Set<number>();
+    if (!group?.integrating) {
+      const blocks = prBlocks(this.db, repo);
+      for (const row of rows.values()) {
+        if (defersPR(blocks.get(row.num + ":" + row.sha), now)) deferred.add(row.num);
+      }
+      relevant = relevant.filter((t) => !t.pr || !deferred.has(t.pr) || t === working);
+    }
+    // Snapshots from before the first GitHub sync lack creation times.
+    // Preserve their existing synchronization and review priorities until
+    // fresh timestamps arrive. A new commit still needs an independent review.
     const synchronized = new Set<number>();
     if (group)
       for (const t of relevant) {
         const row = t.pr ? rows.get(t.pr) : undefined;
-        if (row?.state !== "OPEN" || row.sha === prior.get(row.num)?.sha) continue;
+        if (row?.state !== "OPEN" || row.createdAt || row.sha === prior.get(row.num)?.sha) continue;
         const update = this.effects.latest(
           repo,
           "loop-update-branch",
@@ -379,6 +394,13 @@ export class LoopCycle {
         )
           synchronized.add(row.num);
       }
+    const byAge = (a: LoopTask, b: LoopTask) => {
+      const left = a.pr ? rows.get(a.pr) : undefined;
+      const right = b.pr ? rows.get(b.pr) : undefined;
+      if (left?.state === "OPEN" && right?.state === "OPEN") return oldestPullFirst(left, right);
+      return Number(right?.state === "OPEN") - Number(left?.state === "OPEN");
+    };
+    const rotation = (a: LoopTask, b: LoopTask) => seen(a) - seen(b) || byAge(a, b);
     // Keep space for collecting pending reviews and rotating the backlog.
     // A receipt ranks a task, never authorizes it. inspect rechecks the
     // current patch, task, feedback and base before offering it to a group.
@@ -387,12 +409,13 @@ export class LoopCycle {
     if (group) {
       for (const t of relevant
         .filter((t) => (t.state === "COMPLETED" || t.state === "FAILED") && t.pr)
-        .sort((a, b) => seen(a) - seen(b))) {
+        .sort(rotation)) {
         const n = t.pr!;
         const row = rows.get(n);
         const job = prior.get(n);
         if (
           row?.state !== "OPEN" ||
+          row.createdAt ||
           row.draft ||
           row.conflict ||
           row.rejected ||
@@ -408,7 +431,7 @@ export class LoopCycle {
           !returned &&
           job.pcResult &&
           !group.priority(n, row.sha) &&
-          (this.recent.get(board.workspace + "/" + t.id) ?? 0) <= job.created
+          (this.recent.get(visitKey(t)) ?? 0) <= job.created
         ) {
           // Reserve at most one visit for a returned repair or a failed
           // task awaiting individual checks. A new base still needs a vote.
@@ -421,7 +444,7 @@ export class LoopCycle {
     // displace a live PC confirmation or a selected group member.
     const recovery = (() => {
       if (!group || group.integrating || board.readOnly || working) return;
-      for (const t of relevant.slice().sort((a, b) => seen(a) - seen(b))) {
+      for (const t of relevant.slice().sort(rotation)) {
         const row = t.pr ? rows.get(t.pr) : undefined;
         if (
           !row ||
@@ -435,11 +458,12 @@ export class LoopCycle {
         if (plan) return { t, plan };
       }
     })();
-    const revisitAfter = Date.now() - 3 * 60000;
+    const revisitAfter = now - 3 * 60000;
     const priority = (t: LoopTask) => {
-      if (peers.size) return t === working ? 5 : 0;
-      const sha = t.pr && rows.get(t.pr)?.sha;
-      if (t.pr && sha) {
+      if (t === working) return 5;
+      const row = t.pr ? rows.get(t.pr) : undefined;
+      const sha = row?.sha;
+      if (!peers.size && t.pr && sha) {
         if (this.requested.get(repo + "/" + t.pr) === sha) return 4;
         if (ready.get(t.pr) === sha) return 3;
         if (group?.priority(t.pr, sha)) return 2;
@@ -448,27 +472,34 @@ export class LoopCycle {
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
       }
       if (recovery?.t === t) return 1.75;
+      // Inspect each revision oldest first. Rotate actual visits behind
+      // untouched sources even when a full pass takes several minutes.
+      // A new response or head makes that PR eligible again at its original age.
+      if (row?.state === "OPEN" && row.createdAt) {
+        const visited = this.recent.get(visitKey(t));
+        const job = prior.get(row.num);
+        return visited && !(job?.sha === row.sha && job.created > visited) ? 0 : 1.6;
+      }
+      if (peers.size) return 0;
+      // Legacy snapshots without creation times keep receipt priorities.
       // An incompatible approval or a result ref without a verdict can
       // otherwise take the last slot on every cycle. Keep ordinary rotation
       // after a real visit, never demote a new request or a selected member.
       if (group && t.pr && (readyMembers.has(t.id) || pending.has(t.id))) {
-        const visited = this.recent.get(board.workspace + "/" + t.id);
+        const visited = this.recent.get(visitKey(t));
         if (visited && visited > revisitAfter && visited > prior.get(t.pr)!.created) return 0;
       }
       if (readyMembers.has(t.id)) return 1.5;
       if (t.id === returned) return 1.25;
       if (pending.has(t.id)) return 1;
       if (t.pr && synchronized.has(t.pr)) return 0.9;
-      if (
-        group &&
-        t.state === "COMPLETED" &&
-        t.pr &&
-        !this.recent.has(board.workspace + "/" + t.id)
-      )
-        return 0.75;
+      if (group && t.state === "COMPLETED" && t.pr && !this.recent.has(visitKey(t))) return 0.75;
       return 0;
     };
-    relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
+    const ranks = new Map(relevant.map((t) => [t, priority(t)]));
+    relevant.sort(
+      (a, b) => ranks.get(b)! - ranks.get(a)! || (ranks.get(a) ? byAge(a, b) : rotation(a, b)),
+    );
     let checked = 0;
     let reviewed = 0;
     // Renew at most one approval per repository turn.
@@ -788,7 +819,7 @@ export class LoopCycle {
         continue;
       }
       const subject = board.workspace + "/" + t.id;
-      const visit = board.workspace + "/" + t.id;
+      const visit = visitKey(t);
       const lastVisit = this.recent.get(visit);
       this.recent.set(visit, Date.now());
       try {
@@ -1002,6 +1033,16 @@ export class LoopCycle {
           if (result.queued || result.pending) break;
           continue;
         }
+        if (
+          row &&
+          group?.priority(row.num, row.sha) &&
+          result.action === "hold" &&
+          !result.pending &&
+          !result.progress &&
+          !result.retainTurn &&
+          !this.owner(repo)
+        )
+          group.releasePassive(row.num, row.sha);
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
         pending.delete(t.id);
@@ -1132,6 +1173,7 @@ export class LoopCycle {
           return;
         }
         if (error instanceof EmptyReviewMessage && row) {
+          if (!this.owner(repo)) group?.releasePassive(row.num, row.sha);
           holdReview(
             t,
             row,
@@ -1150,6 +1192,7 @@ export class LoopCycle {
           const row = t.pr ? rows.get(t.pr) : undefined;
           // Drop idle individual turns too. Otherwise a manual PR can keep
           // a different approved source waiting for the entire solo window.
+          if (row && deferred.has(row.num)) continue;
           const claim = row && reserved.get(row.num);
           if (!group.integrating && row && claim && passiveReservation(claim, row.num)) continue;
           if (

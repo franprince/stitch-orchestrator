@@ -90,3 +90,9 @@ Three projects held four unchanged sources after their selections failed to publ
 - Return obsolete unpublished holds to selection. Handle reviewed backend changes through the verified Loop handoff, keeping protected paths and inspection above 1250 production backend lines. A frontend API client alone is not a backend route.
 - After a failed selected original, verify the same PR and branch. Only a new head returns to ordinary admission. Never reuse the failed candidate, approval or CI.
 - Recognize the fixed private/public script matrix during workflow inspection. Require successful jobs and reject unknown dynamic expressions.
+
+## Oldest actionable PR in each project
+
+17. Preserve GitHub creation time across commits. Within each imported project, visit ordinary open PRs oldest first, with PR number as a deterministic fallback. Keep explicit requests, live work, expiring evidence and fair project rotation. Do not repeatedly spend every inspection on the same passive waits. Keep the oldest compatible source in a new selection. A returning PR cannot restart its successor’s collection window.
+18. A manual or passive blocker releases the individual selection for another candidate without granting any write. Remember a protected decision for that revision across restarts. A new head needs new evidence. Never unreserve a live group, an unconfirmed write, active CI or an operator hold.
+19. Show age and the reason for waiting in the dashboard. At ten open Stitch sources per project by default, defer automatic creation of new tasks until the backlog decreases. Make the limit configurable, with zero disabling it. Continue manual orders, review, repair and reconciliation.
