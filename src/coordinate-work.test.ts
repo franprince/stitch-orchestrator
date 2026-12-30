@@ -91,3 +91,59 @@ test("an imported integration keeps its turn even when its PC request expires", 
   expect(worker.turns.claim(repo, "loop")).toBeDefined();
   expect(worker.turns.claim(other, "batch")).toBeDefined();
 });
+
+test("a queued release can use develop while only a source awaits fresh review", () => {
+  for (const mode of [
+    "stale",
+    "publishing",
+    "pending",
+    "unconfirmed",
+    "active",
+    "expired",
+    "new",
+  ]) {
+    const { worker, releases } = setup();
+    const batch: Batch = {
+      id: "attempt",
+      repo: other,
+      base_sha: "a".repeat(40),
+      state: "waiting",
+      started: Date.now() - 3 * 3600000,
+      items: [{ pr: 3, head_sha: "b".repeat(40), paths: ["src/ui/x.ts"] }],
+      attempt: 1,
+      session: "previous",
+      recovery: [{ pr: 3, status: "waiting", reason: "waiting" }],
+    };
+    if (mode === "stale" || mode === "publishing" || mode === "pending") {
+      batch.state = "recovering";
+      batch.publishingSince = mode === "publishing" ? Date.now() : batch.started;
+      batch.direct = {
+        branch: "stitch/change",
+        tree: "e".repeat(40),
+        result: "b".repeat(40),
+        ci: { start: batch.started, after: 1, pending: mode === "pending" },
+      };
+      batch.reviewVerdict = "ok";
+      batch.head = "b".repeat(40);
+      batch.pr = 3;
+      worker.save(
+        batch,
+        "recovering",
+        "Develop avanzó durante el CI. Se requiere otra revisión sobre la base actual.",
+      );
+    } else if (mode === "expired" || mode === "new") {
+      if (mode === "new") batch.started = Date.now();
+      worker.save(batch, "waiting", "No result after 1h", { code: "result_timeout" });
+    } else if (mode === "active") worker.save(batch, "checking");
+    else
+      worker.save(
+        { ...batch, selected: true, publication: "sending", session: undefined },
+        "waiting",
+        "No se pudo confirmar la publicación del lote.",
+      );
+    const done = releases.turns.claim(other, "release");
+    expect(!!done, mode).toBe(mode === "stale" || mode === "expired");
+    expect(worker.findById(batch.id)?.state).toBe(batch.state);
+    done?.();
+  }
+});
