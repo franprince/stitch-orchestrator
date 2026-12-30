@@ -38,6 +38,16 @@ export class ServiceLifecycle {
     return promise;
   }
 
+  // Startup work has no timer to retry it. Call again when the service resumes.
+  once(run: () => Promise<unknown>): () => void {
+    let pending = true;
+    return () => {
+      if (!pending || this.stopping || this.suspended()) return;
+      pending = false;
+      void this.track(run());
+    };
+  }
+
   schedule(options: PeriodicTaskOptions): PeriodicTaskHandle {
     let running = false;
     let wakeRequested = false;

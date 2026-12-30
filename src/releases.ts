@@ -1052,11 +1052,9 @@ export class Releases {
       options?.shouldStop,
     );
   }
-  draining = () => false;
   async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
     const uniqueRepos = [...new Set(repos)];
     for (const r of uniqueRepos) {
-      if (this.draining()) break;
       const v = nightly(now, this.policies.get(r));
       if (v && Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
     }

@@ -10,6 +10,9 @@ class EndPoll(BaseException):
     pass
 
 
+OUTAGE = object()
+
+
 class ProductionPolling(unittest.TestCase):
     def run_cycles(self, requests, outcomes):
         actions = []
@@ -26,6 +29,8 @@ class ProductionPolling(unittest.TestCase):
             if not item:
                 raise EndPoll
             now, merge = item
+            if merge is OUTAGE:
+                return {"fallback": [], "unavailable": True}
             return {"production": {"pr": 10, "merge": merge}} if merge else {}
 
         def step(release):
@@ -68,6 +73,13 @@ class ProductionPolling(unittest.TestCase):
         )
         self.assertEqual([e for e in events if e[0] != "ordinary"],
                          [("a", 0), ("a", 100), ("b", 160), ("b", 1060)])
+
+    def test_projects_outage_keeps_the_backoff_for_bad_evidence(self):
+        events = self.run_cycles(
+            [(0, "a"), (60, "a"), (90, OUTAGE), (100, "a"), (900, "a")],
+            [ValueError(), "done"],
+        )
+        self.assertEqual([e for e in events if e[0] != "ordinary"], [("a", 0), ("a", 900)])
 
     def test_fast_follow_up_after_progress_is_bounded_and_rechecks_pause(self):
         events = self.run_cycles(

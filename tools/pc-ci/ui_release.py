@@ -111,6 +111,10 @@ class PendingChecks(ValueError):
     """A matching push run has not reached a terminal state."""
 
 
+class Cancelled(ValueError):
+    """A push run ended without a verdict, as when a newer push displaces a pending run."""
+
+
 def verified_run(sha):
     data = api(f"/actions/runs?head_sha={sha}&event=push&branch=develop&per_page=100")
     rows = data["workflow_runs"]
@@ -125,6 +129,8 @@ def verified_run(sha):
                 "Unexpected push run")
         if row["status"] in ("queued", "in_progress", "waiting", "pending", "requested"):
             raise PendingChecks(path)
+        if row["status"] == "completed" and row["conclusion"] == "cancelled":
+            raise Cancelled("Cancelled push checks " + path + " " + sha)
         require(row["status"] == "completed" and row["conclusion"] == "success",
                 "Unsuccessful push checks")
         key = row["id"], row["run_attempt"]

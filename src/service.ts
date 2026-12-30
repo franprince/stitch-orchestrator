@@ -128,7 +128,7 @@ if (cmd === "refresh-release") {
     : undefined;
   const locked = () => !!rollout?.locked;
   const draining = () => !!rollout?.draining;
-  worker.draining = releases.draining = draining;
+  worker.draining = draining;
   panel.rollout = rollout;
   panel.role = role;
   panel.configured = configured;
@@ -433,13 +433,16 @@ if (cmd === "refresh-release") {
     // Discover PRs for every import, regardless of integration capabilities.
     panel.metrics.activity = worker.activity;
     void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
-    if (!locked())
-      void lifecycle.track(
-        worker.activity.run("Cargar historial de releases", () =>
-          releases.loadHistory(releaseRepos),
-        ),
-      );
   }
+  const releaseHistory =
+    process.env.GITHUB_TOKEN && panel.login.ready
+      ? lifecycle.once(() =>
+          worker.activity.run("Cargar historial de releases", () =>
+            releases.loadHistory(releaseRepos),
+          ),
+        )
+      : undefined;
+  releaseHistory?.();
   const server = Bun.serve({
     maxRequestBodySize: 4096,
     hostname: "0.0.0.0",
@@ -535,6 +538,7 @@ if (cmd === "refresh-release") {
     probe();
     const timer = setInterval(probe, 60_000);
     const control = serveRollout(rollout, () => {
+      releaseHistory?.();
       panel.wake();
       panel.loops?.wake();
     });

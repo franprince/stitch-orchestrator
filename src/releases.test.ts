@@ -60,6 +60,19 @@ test("nightly belongs to local day, only once, never when unchanged", async () =
   await new Releases(db).tick([repo], date);
   expect(scheduler.list().map((x) => x.state)).toEqual(["skipped"]);
 });
+test("a blocked release turn still queues the nightly inside its window", async () => {
+  const db = new Queue().db;
+  const scheduler = new Releases(db, () => async (path, method) => {
+    if (method) throw Error("unexpected write");
+    return path.startsWith("branches/") ? { commit: { sha: "same" } } : { ahead_by: 0 };
+  });
+  scheduler.turns.blocked = () => true;
+  await scheduler.tick([repo], date);
+  expect(scheduler.list().map((x) => x.state)).toEqual(["queued"]);
+  scheduler.turns.blocked = () => false;
+  await scheduler.tick([repo], new Date(+date + 2 * 3600000));
+  expect(scheduler.list().map((x) => [x.version, x.state])).toEqual([[x.version, "skipped"]]);
+});
 test("manual override queues immediately and uses the same CI gate", async () => {
   const writes: any[] = [];
   const now = new Date(+date - 600000);

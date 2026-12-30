@@ -116,18 +116,32 @@ def queue(managed=False, **operation):
     # A maintainer outage cannot veto work on other projects. Only the
     # orchestrator's own offers and verified fallback membership cross over.
     control = OWNER + "/" + CONTROL
-    primary = worker_queue(managed=managed)
+    unavailable = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
+    failure = None
+    try:
+        primary = worker_queue(managed=managed)
+    except unavailable as exc:
+        # The projects worker also goes away during its own replacement. Keep
+        # serving the orchestrator and report nothing on behalf of other projects.
+        failure = exc
+        primary = {"unavailable": True} if managed else []
     try:
         other = worker_queue(managed=managed, maintainer=True)
         if managed:
             members = [r for r in primary.get("fallback", []) if r != control]
             if control in other.get("fallback", []):
                 members.append(control)
+            if failure:
+                print("Projects queue unavailable", flush=True)
             return {**primary, "fallback": members}
         own = [q for q in other if q["repo"] == control and "groupOffer" not in q]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+    except unavailable:
+        if failure:
+            raise failure
         print("Maintainer queue unavailable", flush=True)
         own = []
+    if failure:
+        print("Projects queue unavailable", flush=True)
     if managed:
         return {**primary, "fallback": [r for r in primary.get("fallback", []) if r != control]}
     return [q for q in primary if q["repo"] != control] + own
@@ -732,12 +746,20 @@ def process_release(q, recovery=False):
     return False
 
 
+def production_request():
+    directory = queue(managed=True)
+    # A withdrawn request stops the step. An unreachable worker only delays it.
+    if directory.get("unavailable"):
+        raise OSError("Projects queue unavailable")
+    return directory.get("production")
+
+
 def production_step(q):
     # The pinned production workflows are specific to the original deployment.
     if production.REPO != RELEASE_REPO:
         return False
     return production.process(q, HOME, api, BILLING,
-                              lambda: queue(managed=True).get("production"), run_vm,
+                              production_request, run_vm,
                               lambda request, head, run: queue(completion=(request["merge"], head, run)))
 
 
@@ -941,7 +963,8 @@ def main():
                     next_check["releaseRecovery"] = time.monotonic() + 60
                     print("Release recovery deferred", type(exc).__name__, flush=True)
             release = directory.get("production")
-            if release != previous_production:
+            # An unreachable projects worker is not a pause. Keep the backoff.
+            if release != previous_production and not directory.get("unavailable"):
                 # Paused requests disappear from the live directory.
                 previous_production = release
                 production_due = 0

@@ -73,6 +73,10 @@ class Release(unittest.TestCase):
             source.verified_run(SHA)
         with patch.dict(runs[1], conclusion="failure"), self.assertRaisesRegex(ValueError, "Unsuccessful"):
             source.verified_run(SHA)
+        for index in range(len(runs)):
+            with patch.dict(runs[index], conclusion="cancelled"), \
+                    self.assertRaisesRegex(source.Cancelled, "Cancelled push checks .+ " + SHA):
+                source.verified_run(SHA)
         runs.pop()
         with self.assertRaises(ValueError):
             source.verified_run(SHA)

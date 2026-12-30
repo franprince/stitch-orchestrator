@@ -38,6 +38,23 @@ def candidate(history, live, tip):
     return (changes[0], len(changes)) if changes else None
 
 
+def published(history, sha, tip):
+    """A newer push can displace a pending run in the same concurrency group, and
+    that commit never gets an image. Every later merge up to the tip leaves the
+    backend unchanged, so the first one with completed checks carries the same backend."""
+    try:
+        return (sha, *source.release(sha, worker=True))
+    except source.Cancelled as cancelled:
+        print(cancelled)
+    chain = history.git("rev-list", "--first-parent", tip).splitlines()
+    for commit in reversed(chain[:chain.index(sha)]):
+        try:
+            return (commit, *source.release(commit, worker=True))
+        except source.Cancelled as cancelled:
+            print(cancelled)
+    raise ValueError("No completed push checks for the worker candidate " + sha)
+
+
 def remote(command):
     return source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
                       "-oConnectTimeout=8", "-oForwardAgent=no", "--", os.environ["STITCH_SSH"],
@@ -94,8 +111,9 @@ class WorkerSite:
         self.api.call("application.update", {**self.target, "dockerImage": IMAGE + "@" + new})
         self.check(new, previous)
 
-    def deploy(self, digest, title, previous):
-        self.check(digest, previous)
+    def deploy(self, title):
+        # Callers verify the target and record the attempt first. A failure
+        # here is the only one that can leave a request in flight.
         self.api.call("application.deploy", {**self.target, "title": title})
 
 
@@ -153,8 +171,9 @@ def recover(site, path, state):
     if state["phase"] == "restore":
         if site.config() != old:
             site.select(new, old, previous)
+        site.check(old, previous)
         save(path, state, "rollback")
-        site.deploy(old, title + " rollback", previous)
+        site.deploy(title + " rollback")
     require(state["phase"] == "rollback", "Unknown deployment phase")
     current, ok = wait_for(site, title + " rollback", previous)
     require(current != previous and ok, "Rollback unconfirmed")
@@ -181,11 +200,12 @@ def rollout(site, path, state, fresh):
         save(path, state, "select")
         site.select(state["old"], state["new"], state["previous"])
         require(fresh(), "Superseded before deployment")
+        site.check(state["new"], state["previous"])
     except Exception:
         recover(site, path, state)
         raise
     save(path, state, "deploy")
-    site.deploy(state["new"], "Stitch worker " + state["token"], state["previous"])
+    site.deploy("Stitch worker " + state["token"])
     recover(site, path, state)
 
 
@@ -212,11 +232,11 @@ def run(site, root, apply):
         if apply and source.tip() == tip:
             site.control(container, "clear", live)
         return
-    sha, count = change
-    if last.get("phase") == "reverted" and last["sha"] == sha:
-        print("Already reverted", sha)
+    target, count = change
+    if last.get("phase") == "reverted" and last.get("candidate", last["sha"]) == target:
+        print("Already reverted", last["sha"])
         return
-    new, key = source.release(sha, worker=True)
+    sha, new, key = published(history, target, tip)
     require(old != new and source.tip() == tip, "Stale worker selection")
     print("Verified worker candidate", sha, new, count)
     if not apply:
@@ -227,7 +247,8 @@ def run(site, root, apply):
     require(staged == "staged", "Unconfirmed worker queue")
     if last.get("phase") != "waiting" or last.get("new") != new:
         prefetch(new, sha)
-    state = dict(old=old, live=live, new=new, sha=sha, previous=previous, container=container)
+    state = dict(old=old, live=live, new=new, sha=sha, candidate=target, previous=previous,
+                 container=container)
     rollout(site, path, state, lambda: source.verified_run(sha) == key and source.tip() == tip)
 
 

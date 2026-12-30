@@ -268,6 +268,56 @@ export function groupOffers(db: Database) {
   };
 }
 
+// The planner omits paused projects and separates PR turns from background work.
+// An update has to wait for both, including PC jobs claimed on another connection.
+export function busyProjects(db: Database, now: number) {
+  const usage = projectUsage(db, now);
+  const busy = new Set([
+    ...usage.reserved,
+    ...usage.locked,
+    ...usage.active.map((p) => p.repo),
+    ...usage.background.map((p) => p.repo),
+  ]);
+  const collect = (table: string, query: string, ...params: number[]) => {
+    if (hasTable(db, table))
+      for (const row of db.query<{ repo: string }, number[]>(query).all(...params))
+        busy.add(row.repo);
+  };
+  collect(
+    "batches",
+    `SELECT json_extract(data,'$.repo') repo FROM batches WHERE json_extract(data,'$.state') IN (${activeSql})`,
+  );
+  collect(
+    "releases",
+    "SELECT repo FROM releases WHERE json_extract(data,'$.state') IN ('creating','checking','merging','monitoring')",
+  );
+  collect("pc_group_claims", "SELECT repo FROM pc_group_claims WHERE expires>?", now);
+  collect(
+    "dependency_prs",
+    "SELECT repo FROM dependency_prs WHERE status IN ('sync','review','waiting','diagnosing') AND updated>?",
+    now - 180000,
+  );
+  collect(
+    "loop_pc",
+    "SELECT repo FROM loop_pc WHERE updated>? AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)",
+    now - 180000,
+  );
+  collect("loop_orders", "SELECT repo FROM loop_orders WHERE state='UNKNOWN'");
+  collect(
+    "project_registry",
+    "SELECT repo FROM project_registry WHERE lease>? OR (status!='removed' AND (tasks>0 OR (ci_pr IS NOT NULL AND ci_at>?)))",
+    now,
+    now - 180000,
+  );
+  if (hasTable(db, "project_registry")) {
+    for (const { repo } of db
+      .query<{ repo: string }, []>("SELECT repo FROM project_registry")
+      .all())
+      if (runningRoutine(db, repo) || activeProjectBatch(db, repo)) busy.add(repo);
+  }
+  return [...busy].sort();
+}
+
 // Called inside the PC's BEGIN IMMEDIATE, just before replacing the offer.
 export function pcCapacity(
   db: Database,
@@ -277,7 +327,10 @@ export function pcCapacity(
   kind = "",
 ) {
   if (!hasTable(db, "project_registry")) return true;
-  if (rolloutLocked(db, true)) return false;
+  if (rolloutLocked(db)) return false;
+  // A drain waits for the work already running. Its reviews still have to
+  // reach the PC, or the worker would wait for a review it refuses to hand out.
+  if (rolloutLocked(db, true) && !busyProjects(db, Date.now()).includes(repo)) return false;
   if (
     offered !== undefined &&
     db.query("SELECT 1 FROM project_registry WHERE repo=? AND removed_at>=?").get(repo, offered)

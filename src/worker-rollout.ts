@@ -1,11 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { chmodSync } from "node:fs";
-import { activeProjectBatch, runningRoutine } from "./project-evidence";
-import { projectUsage } from "./project-planner";
+import { busyProjects } from "./project-planner";
 import { controlProject } from "./project-profiles";
-import { activeSql, hasTable } from "./schema";
 
 const minute = 60_000;
+const wait = 30 * minute;
+const hold = 60 * minute;
 const sha = /^[a-f0-9]{40}$/;
 const token = /^[a-f0-9]{32}$/;
 const socket = "/tmp/stitch-worker-rollout.sock";
@@ -21,56 +21,6 @@ type Candidate = {
   token: string | null;
   result: string | null;
 };
-
-// The planner omits paused projects and separates PR turns from background work.
-// An update has to wait for both, including PC jobs claimed on another connection.
-function busyProjects(db: Database, now: number) {
-  const usage = projectUsage(db, now);
-  const busy = new Set([
-    ...usage.reserved,
-    ...usage.locked,
-    ...usage.active.map((p) => p.repo),
-    ...usage.background.map((p) => p.repo),
-  ]);
-  const collect = (table: string, query: string, ...params: number[]) => {
-    if (hasTable(db, table))
-      for (const row of db.query<{ repo: string }, number[]>(query).all(...params))
-        busy.add(row.repo);
-  };
-  collect(
-    "batches",
-    `SELECT json_extract(data,'$.repo') repo FROM batches WHERE json_extract(data,'$.state') IN (${activeSql})`,
-  );
-  collect(
-    "releases",
-    "SELECT repo FROM releases WHERE json_extract(data,'$.state') IN ('creating','checking','merging','monitoring')",
-  );
-  collect("pc_group_claims", "SELECT repo FROM pc_group_claims WHERE expires>?", now);
-  collect(
-    "dependency_prs",
-    "SELECT repo FROM dependency_prs WHERE status IN ('sync','review','waiting','diagnosing') AND updated>?",
-    now - 3 * minute,
-  );
-  collect(
-    "loop_pc",
-    "SELECT repo FROM loop_pc WHERE updated>? AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)",
-    now - 3 * minute,
-  );
-  collect("loop_orders", "SELECT repo FROM loop_orders WHERE state='UNKNOWN'");
-  collect(
-    "project_registry",
-    "SELECT repo FROM project_registry WHERE lease>? OR (status!='removed' AND (tasks>0 OR (ci_pr IS NOT NULL AND ci_at>?)))",
-    now,
-    now - 3 * minute,
-  );
-  if (hasTable(db, "project_registry")) {
-    for (const { repo } of db
-      .query<{ repo: string }, []>("SELECT repo FROM project_registry")
-      .all())
-      if (runningRoutine(db, repo) || activeProjectBatch(db, repo)) busy.add(repo);
-  }
-  return [...busy].sort();
-}
 
 export class WorkerRollout {
   constructor(
@@ -149,13 +99,21 @@ export class WorkerRollout {
             throw Error("Invalid candidate");
           if (c?.result && c.sha === revision && c.live === argument) return c.result;
           const keep = c && !c.result && c.live === argument ? c : null;
+          let drain = keep?.drain ?? now + wait;
+          if (keep && drain <= now) {
+            // The queue stayed open while the controller was away, so the
+            // closure starts now. A closure that never reaches a reservation
+            // reopens the queue instead of holding it behind stuck work.
+            if (now - keep.seen > 5 * minute) drain = now;
+            else if (now - drain >= hold) drain = now + wait;
+          }
           this.db.run("INSERT OR REPLACE INTO worker_rollout VALUES(1,?,?,?,?,?,?,?,NULL,NULL)", [
             argument,
             revision,
             count,
             keep?.since ?? now,
             now,
-            keep?.drain ?? now + 30 * minute,
+            drain,
             keep?.postpone ?? 0,
           ]);
           return "staged";

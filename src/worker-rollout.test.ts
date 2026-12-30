@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Dashboard } from "./dashboard";
+import { Dependencies } from "./dependabot";
 import { registeredProject } from "./fixtures/project";
 import { GitHubLogin } from "./oauth";
 import { reserveProject } from "./project-planner";
@@ -82,6 +83,73 @@ test("reserve once across restart, reject late PC work, release only the matchin
   expect(lock(next)).toBe("locked");
   expect(gate.command(["done", next, token])).toBe("done");
   expect(gate.snapshot()).toBeUndefined();
+});
+
+test("draining keeps PC reviews for work in flight and refuses other projects", () => {
+  const { gate, db, stage, lock } = setup();
+  registeredProject(db, "garden");
+  registeredProject(db, "demo", "other");
+  new Dependencies(db, []);
+  stage();
+  expect(gate.decide(head, "drain")).toBeTrue();
+  expect(pcReviewBlocked(db, "garden")).toBeTrue();
+  const now = Date.now();
+  db.run(
+    "INSERT INTO dependency_prs VALUES('garden',7,'dependabot/bun','b','h','review',?,?,NULL)",
+    [now, now],
+  );
+  expect(gate.snapshot()?.projects).toEqual(["garden"]);
+  expect(lock()).toBe("busy");
+  expect(pcReviewBlocked(db, "garden")).toBeFalse();
+  expect(pcReviewBlocked(db, "demo")).toBeTrue();
+  db.run("UPDATE dependency_prs SET updated=?", [now - 4 * minute]);
+  expect(pcReviewBlocked(db, "garden")).toBeTrue();
+  expect(lock()).toBe("locked");
+  db.run("UPDATE dependency_prs SET updated=?", [now]);
+  expect(pcReviewBlocked(db, "garden")).toBeTrue();
+});
+
+test("closed admissions reopen after an hour without a reservation", () => {
+  const { gate, db, clock, stage, lock } = setup();
+  registeredProject(db, "garden");
+  registeredProject(db, "demo", "other");
+  // PC claims read the wall clock. Reach the limit at the present time.
+  clock.now -= 90 * minute;
+  const start = clock.now;
+  const tick = (minutes: number) => {
+    for (let i = 0; i < minutes; i++) {
+      clock.now += minute;
+      stage();
+    }
+  };
+  stage();
+  db.run("UPDATE project_registry SET tasks=1,observed=? WHERE repo='garden'", [start]);
+  tick(30);
+  expect(gate.snapshot()).toMatchObject({ phase: "draining", projects: ["garden"] });
+  tick(59);
+  expect(lock()).toBe("busy");
+  expect(gate.draining).toBeTrue();
+  expect(pcReviewBlocked(db, "demo")).toBeTrue();
+  tick(1);
+  expect(gate.snapshot()).toMatchObject({
+    phase: "pending",
+    since: start,
+    drain: clock.now + 30 * minute,
+  });
+  expect(pcReviewBlocked(db, "demo")).toBeFalse();
+  tick(30);
+  expect(gate.draining).toBeTrue();
+  expect(gate.decide(head, "postpone")).toBeTrue();
+  tick(60);
+  expect(gate.draining).toBeTrue();
+  clock.now += 3 * 60 * minute;
+  expect(gate.snapshot()?.phase).toBe("offline");
+  stage();
+  expect(gate.snapshot()).toMatchObject({ phase: "draining", drain: clock.now });
+  tick(59);
+  expect(gate.draining).toBeTrue();
+  db.run("UPDATE project_registry SET tasks=0 WHERE repo='garden'");
+  expect(lock()).toBe("locked");
 });
 
 test("batches, project leases, releases and external jobs delay the reservation", () => {
