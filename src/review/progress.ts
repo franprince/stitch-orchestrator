@@ -6,13 +6,13 @@ import { type Provider, providerFor } from "./providers";
 import { blockedReview, manualReasonCodes, mismatchedSession } from "./review-report";
 export type PendingReview =
   "codex-queued" | "codex-expired" | "codex-result" | "codex-running" | "codex-unknown";
-const blocked = (reason: string): Processing => ({ status: "blocked", reason });
-const manual = (reason: string): Processing => ({ status: "manual", reason });
-const eligible = (reason: string): Processing => ({
+export const blocked = (reason: string): Processing => ({ status: "blocked", reason });
+export const manual = (reason: string): Processing => ({ status: "manual", reason });
+export const eligible = (reason: string): Processing => ({
   status: "eligible",
   reason,
 });
-const waitingForLoop = (reason: string): Processing => ({
+export const waitingForLoop = (reason: string): Processing => ({
   status: "eligible",
   reason,
   waitingForLoop: true,

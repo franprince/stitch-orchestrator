@@ -10,12 +10,16 @@ import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { reviewMessages } from "./review/contract";
 import {
+  blocked,
+  eligible,
+  manual,
   manualReview,
   type PendingReview,
   previousAttempt,
   protectedReview,
   queuedReview,
   scopeBlock,
+  waitingForLoop,
 } from "./review/progress";
 import { exceedsGroupSize, largeChange } from "./review/review-model";
 import type { Batch, NewerBatchLookup, Worker } from "./worker";
@@ -77,18 +81,6 @@ const activeReasons: Record<string, string> = {
   merging: "Se está integrando en develop.",
   closing: "Se confirma el merge y el cierre de los PRs.",
 };
-const blocked = (reason: string): Processing => ({ status: "blocked", reason });
-const manual = (reason: string): Processing => ({ status: "manual", reason });
-const eligible = (reason: string): Processing => ({
-  status: "eligible",
-  reason,
-});
-const waitingForLoop = (reason: string): Processing => ({
-  status: "eligible",
-  reason,
-  waitingForLoop: true,
-});
-
 const localTime = new Intl.DateTimeFormat("es-AR", {
   timeZone: "America/Argentina/Buenos_Aires",
   timeStyle: "short",
