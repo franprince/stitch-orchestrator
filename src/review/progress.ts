@@ -1,9 +1,9 @@
 import { includesRevision } from "../candidate";
 import type { Processing, ProcessingPull as Pull } from "../processing";
-import { type BatchReasonCode, formatBatchReason, formatKnownBatchReason } from "../reasons";
+import { formatBatchReason, formatKnownBatchReason } from "../reasons";
 import type { Batch } from "../worker";
 import { type Provider, providerFor } from "./providers";
-import { blockedReview, mismatchedSession } from "./review-report";
+import { blockedReview, manualReasonCodes, mismatchedSession } from "./review-report";
 export type PendingReview =
   "codex-queued" | "codex-expired" | "codex-result" | "codex-running" | "codex-unknown";
 const blocked = (reason: string): Processing => ({ status: "blocked", reason });
@@ -39,12 +39,6 @@ export function manualReview(row: Pull, paused: boolean) {
     return manual("El resultado de Codex no habilita el merge. Revisá el PR en GitHub.");
   return manual("El orquestador requiere revisión de Codex y merge manual.");
 }
-
-const manualReasonCodes = new Set<BatchReasonCode>([
-  "inspection_required",
-  "backend_inspection_required",
-  "recovery_inputs_changed",
-]);
 
 export function previousAttempt(batch: Batch, row: Pull): Processing {
   const recovery = batch.recovery?.find((r) => r.pr === row.num);

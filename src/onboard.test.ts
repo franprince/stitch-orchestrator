@@ -365,3 +365,30 @@ jobs:
     expect(() => inspectWorkflow(guard.replace(term, "true"), ["Verify"])).toThrow();
   }
 });
+
+test("the label gate accepts the exact verify matrix and rejects altered scripts or conditions", () => {
+  const matrix = `on:
+  pull_request:
+    branches: [develop, main]
+    types: [opened, synchronize, reopened, labeled]
+jobs:
+  verify:
+    name: \${{ matrix.script == 'test:containers' && 'Deployment containers' || 'verify' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        script: \${{ fromJSON(github.event.repository.private && '["ci"]' || '["ci:app","test:containers"]') }}
+    if: >-
+      \${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
+      && (github.event.label.name == 'stitch-ci' || (github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true && github.actor == github.repository_owner)) && github.base_ref == 'develop'
+      && github.event.pull_request.head.repo.full_name == github.repository) }}`;
+  expect(inspectWorkflow(matrix, ["verify"])).toBeTrue();
+  for (const changed of [
+    matrix.replace('"ci"', '"lint"'),
+    matrix.replace("matrix.script", "matrix.other"),
+    matrix.replace("private == true", "private != true"),
+    matrix.replace("script: ", "exclude: []\n        script: "),
+  ])
+    expect(() => inspectWorkflow(changed, ["verify"])).toThrow();
+  expect(() => inspectWorkflow(matrix, ["Verify"])).toThrow();
+});

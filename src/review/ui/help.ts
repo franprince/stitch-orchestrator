@@ -13,7 +13,7 @@ export const reviewHelp = {
   individual:
     "<p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de integrarse. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos.</p>",
   integration:
-    "<p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Ante fallos de pruebas o conflictos, el worker puede reintentar con Opus o separar los PRs aptos; si vuelve a fallar, requiere un nuevo commit o inspección manual.</p>",
+    "<p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si falla el CI del PR original aprobado por Loop, el worker busca un nuevo commit en la misma rama y vuelve a verificarlo antes de integrar.</p><p><strong>Manual</strong> indica que ese PR requiere intervención. Los demás PRs aptos pueden avanzar. Un CI activo, una publicación sin confirmar o una pausa todavía pueden detener el proyecto.</p>",
   classification:
     "<p>Cada PR se clasifica por separado (el borde punteado indica evaluación preliminar). Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong> podés elegir los revisores por proyecto; por defecto, Haiku revisa cambios simples, Codex los demás y Opus valida posibles bloqueos. Los turnos de <strong>Resumen</strong> son globales. En <strong>Pull requests</strong>, abrí <strong>Procesamiento</strong> para filtrar la lista por estado.</p>",
   conflicts:
