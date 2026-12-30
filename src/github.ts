@@ -1,12 +1,13 @@
-import { apiQuotas } from "./api-quotas";
 import { prRunsPath } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import { jobLog } from "./dependency-log";
 import { reviewable } from "./eligibility";
 import { ownRepo } from "./loop-api";
-import { builtins, fullName, type Repo, slug, targets } from "./queue";
-import { routineRead } from "./review/claude";
-import { codexCommand } from "./review/codex";
+import { projectProfile } from "./project-profiles";
+import { fullName, type Repo, slug, targets } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
+import { reviewCommand, routineRead, selectionRead } from "./review/contract";
+
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
@@ -30,7 +31,7 @@ export function publicationAccess(
     externalWriter,
     handoff: protectedPR || externalWriter,
     combine: !protectedPR && (!!workflow || externalWriter),
-    synchronize: !protectedPR && !Object.hasOwn(builtins, repo),
+    synchronize: !protectedPR && projectProfile(repo).preparation === "verify",
   };
 }
 
@@ -127,9 +128,9 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
     if (
       method === "POST" &&
       path === comments &&
-      (body as { body?: string })?.body === codexCommand
+      (body as { body?: string })?.body === reviewCommand
     )
-      return api(comments, "POST", { body: codexCommand });
+      return api(comments, "POST", { body: reviewCommand });
     throw Error("Invalid orchestrator review operation");
   };
 }
@@ -427,11 +428,7 @@ export function selectionAPI(repo: string): API {
     if (
       method !== "GET" ||
       body !== undefined ||
-      !(
-        path === "branches/develop" ||
-        /^git\/matching-refs\/heads\/claude\/select-[a-f0-9]{32}$/.test(path) ||
-        /^commits\/[a-f0-9]{40}$/.test(path)
-      )
+      !(path === "branches/develop" || selectionRead(path) || /^commits\/[a-f0-9]{40}$/.test(path))
     )
       throw Error("Invalid selection read");
     return api(path);
@@ -508,7 +505,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
       method === "PUT" &&
       path === pull + "/update-branch" &&
       repo !== ownRepo &&
-      !Object.hasOwn(builtins, repo)
+      projectProfile(repo).preparation === "verify"
     )
       return api(path, method, { expected_head_sha: sha });
     if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)

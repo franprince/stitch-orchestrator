@@ -1,6 +1,6 @@
 import { createAnthropicMessage } from "./anthropic-messages";
 import { createOpenAIResponse } from "./openai-responses";
-import { astraKey } from "./review/review-selector";
+import { astraKey } from "./review-selector";
 
 const providers = {
   haiku: "Anthropic",

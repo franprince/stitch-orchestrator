@@ -3,8 +3,8 @@ import { mapWithConcurrency } from "./concurrency";
 import { type API, github, githubCli } from "./github";
 import { collect, type Job, type Pull, type Queue, type Repo, targets } from "./queue";
 import { quota } from "./quota";
+import { defaultRoutine } from "./review/contract";
 import { githubFeedback } from "./review/github-review";
-import { reviewCredentials } from "./review/review-model";
 import { dispatchClaimed, isTriggerId } from "./review/routine";
 
 type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
@@ -171,7 +171,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       env.GITHUB_TOKEN
         ? github(r, { timeoutMs, token: env.GITHUB_TOKEN })
         : githubCli(r, timeoutMs));
-  const getCredentials = options.credentials ?? ((r: Repo) => reviewCredentials(r, "sonnet", env));
+  const getCredentials = options.credentials ?? ((r: Repo) => defaultRoutine(r, env));
   const request = options.request ?? fetch;
   const getNow = options.now ?? Date.now;
   ensureDispatchHistoryTable(q.db);
@@ -231,7 +231,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   const jobs = q.list();
 
   // 2. Capture one shared feedback snapshot during prefetch for eligible queued jobs.
-  // Running jobs are Claude routine sessions whose completion cannot be inferred from Codex
+  // Running jobs are routine review sessions whose completion cannot be inferred from external
   // GitHub reviews; they keep their concurrency slot until closed manually (--done).
   const toPrefetch: Job[] = [];
   const seenKeys = new Set<string>();

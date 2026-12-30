@@ -17,7 +17,7 @@ const base = sha(1),
   repo = "bookmark-save",
   origin = { full_name: fullName(repo), private: true };
 const workflow = Buffer.from(
-  await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text(),
+  await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text(),
 ).toString("base64");
 function fixture() {
   const { db } = new Queue();

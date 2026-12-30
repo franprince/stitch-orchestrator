@@ -4,7 +4,8 @@ import { parsePositiveInt, runBatchReviewCycle } from "./batch-review";
 import { mapWithConcurrency } from "./concurrency";
 import { github, githubCli } from "./github";
 import { Queue, type Repo, targets } from "./queue";
-import { reviewCredentials } from "./review/review-model";
+import { defaultRoutine, sessionURL } from "./review/contract";
+
 import { dispatch } from "./review/routine";
 import { createSyncer, parseSyncConcurrency } from "./sync";
 
@@ -53,7 +54,6 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
     onSync: (r, count) => console.log(r, count),
     onError: (r, e) => console.error(r, String(e)),
   });
-
   async function sync(r: Repo) {
     if (deps.syncRepo) {
       await deps.syncRepo(r, q!, timeoutMs);
@@ -131,9 +131,9 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
       q.finish(repo, num, sha, "done");
     } else if (flag === "--fire") {
       await sync(repo);
-      const { id, token } = reviewCredentials(repo, "sonnet", env);
+      const { id, token } = defaultRoutine(repo, env);
       const session = await dispatchReview(q, repo, num, sha, id, token);
-      console.log("https://claude.ai/code/" + session);
+      console.log(sessionURL(session));
     } else throw Error("Expected --fire or --done");
   } else throw Error("Expected sync, cycle, serve, list or review REPO NUMBER SHA --fire|--done");
 }

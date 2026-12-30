@@ -3,7 +3,7 @@ import { Dashboard } from "./dashboard";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import { blockedReview } from "./review-report";
+import { blockedReview } from "./review/review-report";
 import { uiText } from "./ui/frame";
 import { Worker } from "./worker";
 
@@ -614,15 +614,17 @@ function dialogHarness(
     ". " +
     (detailText ? detailText + " " : "") +
     "Intentá de nuevo tras el reinicio.";
-  const githubRestCallout = (retryAt: number, bodyText?: string) => {
-    const box = div(
-      "github-limit-callout",
-      el("p", "github-limit-title", "Límite de consultas REST de GitHub activo hasta " + retryAt),
-      el("p", "github-limit-body", bodyText || ""),
-    );
-    box.setAttribute("role", "status");
-    return box;
-  };
+  const githubRestCallout = new Function(
+    "div",
+    "el",
+    "timeOfDay",
+    "date",
+    "return " +
+      panelSource.slice(
+        panelSource.indexOf("function githubRestCallout("),
+        panelSource.indexOf("function githubRestQueuedNote("),
+      ),
+  )(div, el, String, String);
   const githubRestQueuedNote = (retryAt: number) =>
     el(
       "p",

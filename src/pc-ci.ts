@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { attemptJobsPath, checks, matchesRunPR, workflows } from "./ci-config";
 import type { API } from "./github";
 import { fullName } from "./queue";
-import { integrationPrefix } from "./review/claude";
+import { integrationPrefix } from "./review/contract";
 import type { Batch } from "./worker";
 
 export const pcWait = "GitHub no inició los checks. Esperando verificación de cupo desde la PC.";

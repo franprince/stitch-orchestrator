@@ -11,12 +11,12 @@ import {
   canUnblock,
   discardedSource,
   fixingCI,
-  hasCodex,
+  hasFeedback,
   matchesRevision,
   openPR,
   prStateCode,
   verdictKey,
-} from "./ui/classification";
+} from "./review/ui/classification";
 import { uiText } from "./ui/frame";
 
 function loadClassicScript() {
@@ -30,7 +30,7 @@ function loadClassicScript() {
       canUnblock,
       prStateCode,
       fixingCI,
-      hasCodex,
+      hasFeedback,
       classifyVerdict,
     };`,
   )(undefined) as {
@@ -40,7 +40,7 @@ function loadClassicScript() {
     canUnblock: typeof canUnblock;
     prStateCode: typeof prStateCode;
     fixingCI: typeof fixingCI;
-    hasCodex: typeof hasCodex;
+    hasFeedback: typeof hasFeedback;
     classifyVerdict: typeof verdictKey;
   };
 }
@@ -73,7 +73,7 @@ const makeBatch = (overrides: Partial<BaseBatchSummary> = {}): BaseBatchSummary 
   }) as BaseBatchSummary;
 
 describe("shared classification module", () => {
-  test("dashboard-query re-exports the exact functions from src/ui/classification.js", () => {
+  test("dashboard-query re-exports the exact functions from src/review/ui/classification.js", () => {
     expect(queryOpenPR).toBe(openPR);
     expect(queryDiscardedSource).toBe(discardedSource);
     expect(queryCanUnblock).toBe(canUnblock);
@@ -161,11 +161,11 @@ describe("shared classification module", () => {
     expect(fixingCI(undefined)).toBe(false);
     expect(classic.fixingCI(makeBatch({ state: "awaiting", previous_pr: 42 }))).toBe(true);
 
-    expect(hasCodex({ codexReview: "CLEAN" })).toBe(true);
-    expect(hasCodex({ reviewAction: { status: "sent" } })).toBe(true);
-    expect(hasCodex({ reviewAction: { status: "idle" } })).toBe(false);
-    expect(hasCodex(undefined)).toBe(false);
-    expect(classic.hasCodex({ codexReview: "CLEAN" })).toBe(true);
+    expect(hasFeedback({ codexReview: "CLEAN" })).toBe(true);
+    expect(hasFeedback({ reviewAction: { status: "sent" } })).toBe(true);
+    expect(hasFeedback({ reviewAction: { status: "idle" } })).toBe(false);
+    expect(hasFeedback(undefined)).toBe(false);
+    expect(classic.hasFeedback({ codexReview: "CLEAN" })).toBe(true);
   });
 
   test("verdictKey shares one decision tree across server Set and browser Array + validKeys", () => {

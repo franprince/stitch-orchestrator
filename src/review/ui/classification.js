@@ -36,7 +36,7 @@ function fixingCI(b) {
   );
 }
 
-function hasCodex(item) {
+function hasFeedback(item) {
   return Boolean(item?.codexReview || item?.reviewAction?.status === "sent");
 }
 
@@ -79,7 +79,7 @@ if (typeof module !== "undefined" && module.exports) {
     canUnblock,
     prStateCode,
     fixingCI,
-    hasCodex,
+    hasFeedback,
     verdictKey: classifyVerdict,
   };
 }

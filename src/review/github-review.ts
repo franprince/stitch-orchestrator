@@ -172,3 +172,19 @@ export function reviewStatus(row: Row) {
       row.reviewDecision === "CHANGES_REQUESTED",
   };
 }
+
+export type FeedbackState =
+  "APPROVED" | "COMMENTED" | "CHANGES_REQUESTED" | ReturnType<typeof codexSummary>;
+export function feedbackSummary(p: any): FeedbackState {
+  const formal = p.reviews.nodes?.findLast(
+    (review: any) =>
+      review.commit?.oid === p.headRefOid &&
+      codexBot(review.author?.login, review.author?.__typename),
+  )?.state;
+  // For display only. The worker checks the full REST evidence separately.
+  const summaries = (p.comments?.nodes ?? [])
+    .filter((c: any) => codexBot(c?.author?.login, c?.author?.__typename))
+    .map((c: any) => codexSummary(c.body, p.headRefOid))
+    .filter(Boolean);
+  return formal ?? (summaries.length > 1 ? "UNKNOWN" : summaries[0]);
+}

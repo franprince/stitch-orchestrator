@@ -1,6 +1,7 @@
 import type { Database, Statement } from "bun:sqlite";
 import type { EligibilityStatus } from "./eligibility";
 import type { Repo } from "./queue";
+import { scopeBackoff, scopePending } from "./review/contract";
 import { activePendingSql, activeSql, pendingSql } from "./schema";
 import type { Batch } from "./worker";
 
@@ -585,7 +586,7 @@ export class BatchStore {
       `DELETE FROM pr_eligibility WHERE updated < ? AND NOT EXISTS (
       SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
       AND j.sha=pr_eligibility.sha AND j.active=1 AND j.state='queued'
-      AND json_extract(pr_eligibility.data,'$.reason') IN ('astra-pending','astra-backoff','scope-repair')
+      AND json_extract(pr_eligibility.data,'$.reason') IN ('${scopePending}','${scopeBackoff}','scope-repair')
     )`,
       [Date.now() - 5 * 60_000],
     );

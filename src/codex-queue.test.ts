@@ -5,10 +5,10 @@ import { ownRepo } from "./loop-api";
 import { LoopApps } from "./loop-apps";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
-import { claimCodex } from "./review/codex-queue";
 import { githubFeedback } from "./review/github-review";
 import { prepareReview } from "./review/primary-review";
 import { LoopEffects } from "./review/receipts";
+import { claimCodex } from "./review/workstation";
 import { fromGitHub } from "./review-patch";
 import { ensureWorkerSchema } from "./schema";
 
