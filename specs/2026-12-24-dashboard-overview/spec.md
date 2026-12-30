@@ -12,9 +12,9 @@ Use the authenticated dashboard data, including project selection, processing co
 
 ## Acceptance
 
-1. Show each selected project first on Resumen, including projects without batch processing. Cover Loops, open PRs, review and CI, and the latest release or direct deployment. Keep the detailed batch map and release history accessible below or through their existing links. Changing the map page or search must not change project totals.
+1. Show each selected import once on Resumen, including projects with no open PRs. Cover Loops, open PRs, review and CI, and the latest release or direct deployment. Keep the detailed batch map and release history accessible below or through their existing links. Changing the map page or search must not change project totals.
 2. Label Bloqueados, Manuales and PRs with available bulk actions separately. A blocked PR can be waiting for automation. A conflict may have an action even when eligible. Never add these counts together. Link to corresponding filtered queues or details and preserve the relevant project. Keep bulk operations scoped to the actual filtered list.
-3. Explain automatic waits and manual decisions using current evidence. Identify integration PRs as read-only, show PC checks separately from occupied worker slots and distinguish retries from scheduled releases. Keep global limits explicitly labeled. Show a reason or a detail link when work stalls.
+3. Explain automatic waits and manual decisions using current evidence. Identify integration PRs as read-only. Separate queued PC offers from running checks and retries from scheduled releases. Keep global limits explicitly labeled. Show a reason or a detail link when work stalls.
 4. Handle empty, stale, paused and unavailable data without implying success. Keep existing filters, URLs, dialogs, refresh, keyboard navigation and narrow screens usable.
 5. Exercise representative states with local fixtures and automated checks. Update the operator guide and keep related specs, tasks and index in sync. Make the maintenance convention discoverable to future contributors.
 
@@ -33,5 +33,87 @@ Round 1 — Fran chose project activity first, separate counts and full workflow
 
 8. Keep Resumen (`#resumen` and empty hash `""`) focused on the project board (`#overview`) and active batch flow (`#workspace`) by hiding the duplicate publication section (`#publication`) and capacity accordion (`#batch-capacity` / `#turns`). Render `#publication` (`#next-release`, `#projects`, `#history` and Dokploy deployment cards) only on `#releases`. Replace them on Resumen with:
    - A slim `Próxima ventana` strip (`#overview-schedule`) below `#summary` showing the earliest non-paused ART release window, `es-AR` day label, target repository summary (`<repo>` or `<repo> y N más`), and a `Ver releases` link to `#releases`.
-   - A slim single-line eligible-PR wait summary (`#wait-summary`) below `.toolbar` in `Lotes` mode combining `turnExplanation(data.turns)` with global free-slot counts from `data.quota`.
-9. Handle empty, paused and non-`Lotes` states cleanly: hide `#overview-schedule` outside Resumen or when no projects are visible; show `En pausa` when publishable projects in scope are all paused and `Sin horario` when none have a scheduled window; hide `#wait-summary` when `data.turns` has no waiting eligible entries (empty or idle-only), in `Sin lote` mode, or outside Resumen (such as `#prs`). Keep both strips responsive without clipping or horizontal overflow at desktop and mobile widths.
+   - A slim single-line eligible-PR wait summary (`#wait-summary`) below `.toolbar` in `Lotes` mode combining `turnExplanation(data.turns)` with global free turns from the same planner snapshot as the map.
+9. Handle empty, paused and non-`Lotes` states cleanly: hide `#overview-schedule` outside Resumen or when no projects are visible; show `En pausa` when publishable projects in scope are all paused and `Sin horario` when none have a scheduled window; keep `#wait-summary` visible when any project is running PC backup CI (`status === "pc"`) even with zero eligible PRs (showing the PC backup CI count and explanation alongside global free-slot counts), and hide `#wait-summary` when `data.turns` has neither waiting eligible entries nor active PC backup CI waits (empty or idle-only), in `Sin lote` mode, or outside Resumen (such as `#prs`). Keep both strips responsive without clipping or horizontal overflow at desktop and mobile widths.
+
+Preserve atomic batch and job changes, conditional recovery and note expiry. Check top-level snapshot fields read by classic scripts, including legacy pagination fallbacks.
+
+## Conflict proposals in Bloqueados
+
+10. For single and bulk proposals, let Git combine verified text files changed on both branches, including large files such as those in #256 and #248. Keep clean edits in the candidate. Show only actual conflicts to the model and operator. Bound local reads and reconstructed files separately from model input.
+11. Send complete conflict blocks with up to 12 surrounding lines per side and at most 300,000 serialized UTF-8 bytes overall. Shorten optional context first. Stop before inference if the conflicts alone exceed the budget. Keep proposal approval, revision checks, candidate verification and unrelated test equivalence limits intact.
+
+## Project settings (Fran's follow-up)
+
+12. Open Configuración from the project picker area or a specific overview row. Keep the repository selected across saves. Group its batch allowance, Claude activity and cap, Loop reviewer, CI policy, workflows and batch selector together. Distinguish shared limits and unavailable features. Preserve the existing worker controls and support older snapshots.
+13. Save only the named project with server-side scope, availability, field and revision checks. Keep GitHub checks mandatory. Allow suppressing new PC fallback requests for PRs independently of release and post-merge work. Keep workflow and job definitions under server control. Return recoverable inline validation errors on HTTP 400 so operators can correct and resubmit without refreshing, and reserve stale revision locks (`Actualizar panel`) for HTTP 409 conflicts while keeping non-busy navigation away from `Proyectos` unblocked (with unsaved-changes confirmation when dirty).
+14. Verify project isolation, validation/stale recovery, keyboard and phone layouts, documentation and local gates. No production changes.
+
+## All Loop projects
+
+**Gestionar apps** uses the [one import registry](../2026-12-22-loops-to-great/spec.md#one-import-registry). All six existing projects appear once under **Importadas** after migration. Remove the special **Configuradas en el servidor** category. Show each available, ambiguous or read-only association under the same rules for all repositories. Offer the same settings, pause, removal and reimport controls for every project, including the orchestrator. Explain unavailable actions using current permissions, configuration or missing evidence. A project that loses access stays visible with its reason until explicitly removed. Reconcile membership on import, removal and restart across Loops, PRs, the map, filters and worker activity. Keep historical records accessible.
+
+15. Fran requested a menu to switch Loop PR reviews across all projects. Show current reviewers and unconfigured projects. Save the exact eligible set of imports in one transaction independently of the visible filter. Reject changed membership or revision. Preserve all project limits, CI, pauses and ongoing claims. Support reverting to Claude and later single-project changes. Deploy the verified merge to both services.
+
+## Loop providers by role
+
+Offer per-project and bulk controls for each Loop role and shortcuts for all three. Leave unselected roles and unrelated settings unchanged. Show saved values and support a manual switch back after quota reset.
+
+## Recovery from stalled reviews
+
+Support an explicit, confirmed retry in the detail for a timed-out integration session without a PR. Never retry an uncertain dispatch. Recheck for late results, moved or superseded sources and pauses before enqueue and dispatch. Preserve history, approvals, CI and quotas. Show an actionable status for stalled Loop PRs.
+
+## Loops URL filter persistence
+
+16. Extend the dashboard URL query-parameter router (`buildViewUrl`, `syncUrl`, `hydrateFromUrl`) to `#loops` using `repo`, `loop` (`<repo>/<goalId>`), `tab` (`pending`, `active`, `review`, `history`), `advice` (`suggest`, `review`, `stale`, `reject`, `waiting`, separate from PR `verdict`), `history` (`tasks`, `archived`, `dismissed`), `q` (trimmed `#loop-search`), and `page` (0-based integer). Update the URL in place via `history.replaceState` without triggering extra network fetches.
+17. Omit default/automatic parameters so unfiltered `#loops` stays clean (`/dashboard#loops`), while preserving explicit tab selections — including explicit `tab=pending` when **Pendientes** is empty and `tab=active` after starting a task — and always pairing non-default `history` sub-views with `tab=history`. Enforce cross-tab rules (`advice` only on **Pendientes**, `history` only on **Historial**), safely ignore and strip invalid or cross-tab parameters, clamp out-of-range `page` values to the last available page, clear removed `loop` parameters (and `page`) after showing the existing stale-loop notice, and clear Loops-specific parameters on `#repo` or section switches. Keep `#resumen`, `#prs`, and `#releases` URL behavior unchanged.
+
+## Settings validation recovery and modal navigation
+
+18. Separate HTTP 400 validation errors from HTTP 409 stale revision conflicts across **Configuración** forms (`Proyectos`, `Límites globales`, and `Pausa`): keep submit buttons visible and enabled on HTTP 400 so operators can edit and resubmit inline, reserve the stale lock (`Actualizar panel`) for HTTP 409 conflicts, allow non-busy navigation away from stale `Proyectos` forms (`Estado`, `Límites globales`, `Pausa`, project selector, and `Selector de modelos`) with `Seguir editando` / `Descartar cambios` confirmation when dirty and lock reset on leave, and normalize leading-zero non-negative integers consistently on client inputs and server validation while enforcing all existing min/max/integer bounds and CSRF/revision checks.
+
+## Searchable contextual help modal
+
+19. Restructure the `#help` dialog (`Cómo funciona Stitch`, preserving `<dialog id="help" aria-labelledby="guide">`, `<h2 id="guide" tabindex="-1">`, `<ol class="steps">`, `#batch-rule`, and both `<dl class="guide">` glossaries) into four workflow tabs (`Resumen y configuración`, `Loops`, `Lotes y PRs`, and `Métricas y conteos`) rendered as a left navigation rail on desktop (`>= 720px`) and horizontal wrap-safe pills on narrow screens (`< 720px`) with keyboard tablist navigation (`ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`, `Home`, `End`). Annotate every `[data-help]` trigger (including the dynamic empty-state help button) with `data-help-topic` so `openHelp(topic)` activates the requested topic or infers it from the active dashboard view (`#loops` → `loops`, `#prs` → `metricas`, `#releases` → `lotes`, default → `resumen`), clears any prior search query, resets `scrollTop` on the dialog and `.dialog-body` to `0`, and focuses `#guide`.
+20. Provide a pinned, accent-insensitive live search bar (`#help-search`, `#help-clear`, `#help-status`, `#help-empty`) that filters `[data-help-item]` entries across all four topics, automatically expands matching collapsed `Detalles técnicos` `<details>` disclosures, and collapses search-opened blocks when cleared. Synchronize tab `aria-selected`, roving `tabIndex`, and panel `role` during search (`tabpanel` with the sole matching tab selected on single-topic matches; `region` with `aria-selected="false"` across tabs on zero or multi-topic matches) and restore the active topic and `tabpanel` roles on clear. Keep default visible copy concise in plain `es-AR` operator language (correcting `"reintentar descartes"` to `"Reintentar consulta"`), move internal API/retry/URL/VM/`stitch-ci` mechanics into collapsed `Detalles técnicos` `<details>` blocks, and omit internal Python AST test heuristics (`EXPECTED_*`, `pytest.raises`).
+
+## List query rollback and detail modal warning banners
+
+21. When `fetchListPage` fails in `displayList` while preserving previously loaded rows in the same view (`keepRows === true`), roll back `page`, `loose`, `category`, `processingFilter`, `repo`, `search`, `order`, and every filter select to `committedListState`, re-render repository-dependent UI (`#repo-label`, `#new`, status, overview project board/schedule, and `#metrics`) without issuing another list request when `repo` changed, and re-run `updatePressed()` and `syncListToolbar(...)` so mode buttons, metric cards, filter chips, pagination, and `location.search` match the displayed rows. In the error notice («No se pudo actualizar la lista. Se muestran los últimos datos disponibles.» or «No se pudo cargar la lista.»), keep **Reintentar** bound to `attemptedState` so clicking it reapplies the rejected query (and repository-dependent UI when `repo` changed) and retries `displayList()`, distinct from **Actualizar panel**, which refreshes the currently displayed scope.
+22. When `/dashboard/batch` or `/dashboard/pr` fails in `batchDetail` or `prDetail`, render a `.callout.orange` warning banner (`role="alert"`) with an inline **Reintentar** button: prepend it above cached summaries (explaining that live batch details and recovery links, or live PR details, scope decisions, and batch history, failed to load and the saved summary is shown) and show it in non-cached error states (preserving the GitHub link for PRs), while respecting `AbortError` and sequence guards (`listSeq` / `detailSeq`).
+
+## Loop batches in the map
+
+23. Include linked work from projects integrated by Loop in **Mapa de lotes**. Show a single row for a group or an individual PR, with the current wait and a link to the merge commit only after a confirmed worker receipt and synchronized merge. Preserve exact PR searches, filtering, details and totals. Keep unassigned PRs in **Sin lote**. Never create a second processing job, expose private review output or offer actions unsupported by the current stage and permissions.
+
+## Live worker activity
+
+Keep live worker activity pinned across views and filters, independent of batch capacity. Show all tracked operations, project work and waits with current stage, timing and a bounded event log. Distinguish an idle snapshot from failed polling. Report the current project reservation separately from occupied slots and omit older holds that no longer control dispatch.
+
+## CI and review diagnostics
+
+24. Show available failed check names on the first CI retry, affected PRs on review blocks and a clear fallback for verdict-only records. Reserve active Loop CI status for current requests. Do not treat an approval as running checks or a generic CI wait as a pause while the PC is validating that revision.
+
+## Activity and available batch slots
+
+Give running work, waits, global project turns and worker events separate views in the sticky panel. Count all current tasks, excluding queued, paused and stale work from the running count. Explain each project's capacity and blocking PR from the complete inventory. Differentiate waits that reserve only a PR. Keep the last reading visible on failed polls.
+
+Explain a mixed queue with the specific PRs waiting for Loop and the remaining candidate count, including when a deferred recovery is newer than the project inventory.
+
+The live Lotes view must list every dashboard project once, in the same order as the overview, including projects with no shared worker turn or current PR. Use the complete inventory for project attribution and counts, independent of filters and pagination. Show current integrations and checks alongside review, pause and idle states. Show the global project limit separately from the number of registered projects. Never grant a project dispatch permissions or consume a slot for displaying it.
+
+## Current projects on the batch map
+
+25. **Actuales** and **Lotes** use the same [global batch planner](../2026-12-25-batch-planner/spec.md#one-planner-for-all-projects) snapshot as **Actividad por proyecto**. Show one current row per executing project, including Stitch Orchestrator, Bookmark Save and future imports. Show the actual stage and link to the task, review, group or CI check. A project can be working before it has a PR. Never fabricate an integration batch or offer actions unsupported by the underlying workflow.
+26. Preserve the full paginated **Historial**, searches, PR details, **Sin lote**, URL restoration and scoped bulk actions. **Con turno activo** matches confirmed planner turns across all workflows. Filters restrict the visible rows only. Always compute global totals before filtering and pagination.
+27. The **Lotes** numerator counts distinct projects executing work, once each, across every path. The denominator is the configured project limit, four by default. **Tareas** counts Stitch tasks against their own limit. **Elegibles** and **En curso** count PRs. Review usage retains its 24-hour window. A running PC check counts once for its project. Queued offers, passive waits, unconfirmed sends, paused work, historical results and idle projects cannot fill the current map. Show any capacity reserved for an unconfirmed dispatch separately. Report the number of turns the planner can actually assign. If the limit drops below current use, show all existing active projects and zero free turns while they finish.
+28. With 39 eligible PRs across six projects, two running tasks and one active PR all in Bookmark Save, show **Tareas 2/10** and **Lotes 1/4** if that is the only working project. A confirmed Stitch review adds a second project before integration begins. Three independent starts alongside Bookmark Save yield **Lotes 4/4** and four distinct rows. Verify updates on handoff, release, lost polling and restart. Keep the last known reading marked stale on failure.
+29. For each idle project show the specific next step or blocker and the affected PR when known. Distinguish a queued review from a running review and a missing wait reason from confirmed readiness. The aggregate wait summary includes all project paths. With zero confirmed work, keep **Actuales** empty and show the reasons separately.
+
+## One live project overview
+
+Fran requested a simpler dashboard with a single explanation of what is happening. This revision replaces the four live tabs, the pinned list and the always-visible map in the earlier layout criteria. Use **Turnos de proyecto** for the former **Lotes** capacity reading and **Tareas de Loop** for **Tareas**. Keep the private Spanish interface, worker and permission boundaries.
+
+30. Show one expandable row per project in inventory order. Combine the five-second reading and the synchronized project context. Show the actual step, PRs or task, timing when known and a specific reason for a wait. Preserve simultaneous operations and distinguish stale data, pauses, reservations and unconfirmed activity from execution.
+31. Keep global worker capacity and the last 100 events available independently of the project filter. Count a parallel Codex review and a Stitch task as two turns on the same project row when the planner reports both. Separate PR counts and actions by scope. Expose the full batch map, history and PR trends on demand. Preserve existing URLs, scoped actions, keyboard search and detail links.
+32. Poll without collapsing open rows or disrupting keyboard focus. Keep the last good reading on disconnect. Verify mixed states and responsive layouts using the local preview. No rollout or change to scheduling.

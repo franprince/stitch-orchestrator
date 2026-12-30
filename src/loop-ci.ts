@@ -7,7 +7,7 @@ import {
   workflows,
 } from "./ci-config";
 import { mapWithConcurrency } from "./concurrency";
-import { dependencyCI } from "./dependency-ci";
+import { dependencyCI, installationFailure } from "./dependency-ci";
 import { GitHubError, type LoopPullAPI } from "./github";
 import { type loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import { fullName } from "./queue";
@@ -34,7 +34,8 @@ export async function loopCI(
   head: string,
   base: string,
   branch: string,
-  fallback?: ReturnType<typeof loopFallback>,
+  fallback?: ReturnType<typeof loopFallback> & { onPCWait?: () => void },
+  requireReplacement = false,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "blocked";
   const [catalog, runs, checksForHead, statuses] = await Promise.all([
@@ -65,6 +66,15 @@ export async function loopCI(
       0,
     );
     const last = runs.workflow_runs.find((r: { id: number }) => r.id === latest);
+    fallback.observe(
+      last?.path === managedWorkflow &&
+        last.status === "in_progress" &&
+        last.event === "pull_request" &&
+        last.head_sha === head &&
+        last.head_branch === branch &&
+        last.head_repository?.full_name === fullName(repo) &&
+        matchesRunPR(last, num, base, head),
+    );
     if (
       last?.path === managedWorkflow &&
       last.event === "pull_request" &&
@@ -83,10 +93,37 @@ export async function loopCI(
       return "blocked";
     }
     const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
+    if (
+      gate.state === "failed" &&
+      gate.thermal &&
+      fallback.previous &&
+      last?.id === gate.thermal.run &&
+      last.run_attempt === 1
+    ) {
+      const inspection = { ...fallback.previous, thermal: gate.thermal };
+      if (!fallback.declined(inspection)) {
+        fallback.save(inspection);
+        return "blocked";
+      }
+    }
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
-    if (gate.state === "failed") return "failed";
+    if (
+      gate.state === "waiting" &&
+      gate.pc &&
+      last?.path === managedWorkflow &&
+      matchesRunPR(last, num, base, head) &&
+      last.head_branch === branch &&
+      ((last.status === "completed" && last.id === gate.pc.run && last.conclusion === "failure") ||
+        (last.status === "queued" && last.id >= gate.pc.run) ||
+        (last.status === "pending" && last.id === gate.pc.run && gate.pendingJobVerified))
+    )
+      fallback.onPCWait?.();
+    if (gate.state === "failed") return installationFailure(gate) ? "installation" : "failed";
     if (gate.state !== "passed") return "blocked";
-    if (await api.confirmGreen?.(base, branch)) return "passed";
+    // A green rollup alone cannot authorize a thermal replacement.
+    const thermal = gate.replacement && fallback.previous?.thermal?.run === gate.replacement.run;
+    if (!thermal && !requireReplacement && (await api.confirmGreen?.(base, branch)))
+      return "passed";
     if (
       gate.replacement &&
       fallback.previous &&
@@ -95,6 +132,7 @@ export async function loopCI(
       return "passed";
     return "blocked";
   }
+  if (requireReplacement) return "blocked";
   // A fine-grained token can read the PR rollup but lack one or both
   // REST scopes. Never contradict available evidence or infer a pass.
   if (checksForHead === denied || statuses === denied) {

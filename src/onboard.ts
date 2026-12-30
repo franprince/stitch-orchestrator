@@ -1,20 +1,25 @@
 import { checks, inferredCI, workflows } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import type { API } from "./github";
+import { configureCI, controlProject, projectProfile } from "./project-profiles";
 import { builtins, fullName, type Pull, type Repo, slug, targets } from "./queue";
-import { reviewCredentials } from "./review-model";
+import { reservedReviewName } from "./review/contract";
 
 type Env = Record<string, string | undefined>;
 
 export function projectName(raw: string) {
-  const name = raw
-    .trim()
-    .replace(/^(?:https:\/\/github\.com\/)?franprince\//, "")
-    .replace(/\/$/, "");
+  const trimmed = raw.trim();
+  const prefix = GITHUB_OWNER + "/";
+  const github = "https://github.com/";
+  const path = trimmed.startsWith(github) ? trimmed.slice(github.length) : trimmed;
+  if (trimmed.startsWith(github) && !path.startsWith(prefix))
+    throw Error("Nombre de proyecto no válido");
+  const name = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, "");
   if (
     !/^[a-z0-9][a-z0-9-]{0,99}$/.test(name) ||
-    name.endsWith("-opus") ||
+    reservedReviewName(name) ||
     name in Object.prototype ||
-    name === "stitch-orchestrator"
+    name === controlProject
   )
     throw Error("Nombre de proyecto no válido");
   return Object.keys(builtins).find((r) => slug(r) === name) ?? name;
@@ -22,31 +27,16 @@ export function projectName(raw: string) {
 
 export function register(raw: string, env: Env = process.env) {
   const repo = projectName(raw);
-  if (Object.hasOwn(builtins, repo)) return repo;
-  const prefix = repo.toUpperCase().replaceAll("-", "_");
-  const workflow = env[prefix + "_CI_WORKFLOW"] ?? "ci.yml";
-  const jobs = (env[prefix + "_CI_JOBS"] ?? "Verify").split(",").map((n) => n.trim());
-  if (!/^[\w-]+\.ya?ml$/.test(workflow) || jobs.some((j) => !j || j.length > 128))
-    throw Error("Configuración de CI inválida");
+  const { workflow, jobs, inferred } = configureCI(repo, env);
   targets[repo] = "develop";
-  if (env[prefix + "_CI_WORKFLOW"] === undefined && env[prefix + "_CI_JOBS"] === undefined)
-    inferredCI.add(repo);
+  if (inferred) inferredCI.add(repo);
   else inferredCI.delete(repo);
   workflows[repo] = workflow;
   checks[repo] = jobs;
   return repo;
 }
 
-export function routinesReady(r: Repo, env: Env) {
-  try {
-    const sonnet = reviewCredentials(r, "sonnet", env);
-    const opus = reviewCredentials(r, "opus", env);
-    return sonnet.id !== opus.id;
-  } catch {
-    return false;
-  }
-}
-
+export { routinesReady } from "./review/manual";
 export const singleLabel = "stitch-ci";
 const singleGuard =
   "!startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled' " +
@@ -66,7 +56,7 @@ const pcVerifyName = verifyName.replace(
   "!= 'stitch-ci'",
   "!= 'stitch-ci' && github.event.label.name != 'stitch-ci-pc'",
 );
-// Asaichi's release route keeps the ordinary label on develop. Match the
+// The release route keeps the ordinary label on develop. Match the
 // complete expression, including both restrictions on the PC-only route.
 const releaseGuard = [
   "(github.event.action != 'labeled' && !startsWith(github.head_ref, 'stitch/')) || (github.event.action == 'labeled'",
@@ -223,7 +213,7 @@ export async function retarget(r: Repo, api: API) {
 }
 
 export async function prepareRepository(repo: Repo, api: API) {
-  if (Object.hasOwn(builtins, repo) || !Object.hasOwn(targets, repo))
+  if (projectProfile(repo).preparation === "verified" || !Object.hasOwn(targets, repo))
     throw Error("Se requiere un proyecto nuevo");
   const info = await api("");
   if (

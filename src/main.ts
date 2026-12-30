@@ -1,8 +1,9 @@
 import { mkdirSync } from "node:fs";
-import { github, githubCli } from "./github";
-import { collect, Queue, type Repo, targets } from "./queue";
-import { reviewCredentials } from "./review-model";
-import { dispatch } from "./routine";
+import { Queue, type Repo, targets } from "./queue";
+import { defaultRoutine, sessionURL } from "./review/contract";
+
+import { dispatch } from "./review/routine";
+import { createSyncer, parseSyncConcurrency } from "./sync";
 
 const pollMs = 900000;
 const dir = process.env.DATA_DIR || "./data";
@@ -12,26 +13,17 @@ const repos = Object.keys(targets) as Repo[];
 const [action, name, number, sha, flag] = Bun.argv.slice(2);
 const repo = name as Repo;
 const num = Number(number);
+const syncer = createSyncer(q, {
+  concurrency: parseSyncConcurrency(process.env.SYNC_CONCURRENCY),
+  onSync: (r, count) => console.log(r, count),
+  onError: (r, e) => console.error(r, String(e)),
+});
 
 async function sync(r: Repo) {
-  const api = process.env.GITHUB_TOKEN ? github(r) : githubCli(r);
-  const rows = await collect(r, (page) =>
-    api("pulls?state=open&base=" + targets[r] + "&per_page=100&page=" + page),
-  );
-  q.replace(r, rows);
-  console.log(r, rows.length);
+  await syncer.sync(r);
 }
 async function refresh() {
-  let ok = true;
-  for (const r of repos) {
-    try {
-      await sync(r);
-    } catch (e) {
-      ok = false;
-      console.error(r, String(e));
-    }
-  }
-  return ok;
+  return (await syncer.refresh(repos)).ok;
 }
 if (action === "sync") {
   if (!(await refresh())) process.exitCode = 1;
@@ -85,8 +77,8 @@ if (action === "sync") {
     q.finish(repo, num, sha, "done");
   } else if (flag === "--fire") {
     await sync(repo);
-    const { id, token } = reviewCredentials(repo, "sonnet", process.env);
+    const { id, token } = defaultRoutine(repo, process.env);
     const session = await dispatch(q, repo, num, sha, id, token);
-    console.log("https://claude.ai/code/" + session);
+    console.log(sessionURL(session));
   } else throw Error("Expected --fire or --done");
 } else throw Error("Expected sync, serve, list or review REPO NUMBER SHA --fire|--done");

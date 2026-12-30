@@ -1,16 +1,18 @@
 import { expect, test } from "bun:test";
 import { checks, inferredCI, workflows } from "./ci-config";
-import { completeCodex } from "./codex-queue";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
+import { diagnosis } from "./dependency-diagnosis";
 import { restorePlatforms } from "./dependency-lock";
-import { candidate, claimDependency, projects } from "./dependency-review";
+import { candidate, claimDependency, current, inspect, projects } from "./dependency-review";
 import type { API } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
-import { managedProjects, requests } from "./pc-queue";
+import { declineThermal, managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
+import { LoopEffects } from "./review/receipts";
+import { completeCodex } from "./review/workstation";
 import { Worker } from "./worker";
 
 const base = "a".repeat(40),
@@ -986,6 +988,7 @@ test("an explicit routine quota refusal backs off and only one accepted session 
   await f.worker.tick();
   expect(f.prompts).toHaveLength(1);
   f.db.run("UPDATE loop_effects SET created=0 WHERE kind='routine-dependency'");
+  f.db.run("UPDATE loop_provider_cooldown SET until=0");
   await f.restart().tick();
   await f.worker.tick();
   expect(f.prompts).toHaveLength(2);
@@ -1050,11 +1053,14 @@ async function imported(repo: string) {
   f.db.run("CREATE TABLE loop_imports(repo TEXT)");
   f.db.run("INSERT INTO loop_imports VALUES(?)", [repo]);
   f.run.path = managedWorkflow;
-  f.hooks.workflow = await Bun.file(
-    new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url),
-  ).text();
+  f.hooks.workflow = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
   if (repo === "bookmark-save")
+    // Reconstruct the exact pre-routing workflow from Bookmark Save #98.
     f.hooks.workflow = f.hooks.workflow
+      .replace(
+        /\(github\.event\.repository\.private[\s\S]*?\|\| (?=github\.event\.action == 'labeled')/,
+        "",
+      )
       .replace(
         / {6}- name: Install native test dependencies[\s\S]*?(?= {6}- name: Run project checks)/,
         "",
@@ -1667,4 +1673,389 @@ test("imported non-enabled apps stay in Dependabot scope, preserve dependency_pr
   expect(snap.recent).toHaveLength(10);
   expect(snap.recent[0]?.pr).toBe(212);
   expect(snap.recent.at(-1)?.pr).toBe(203);
+});
+
+function createBarrier(expected: number, label: string) {
+  let arrived = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return async () => {
+    arrived++;
+    if (arrived >= expected) release();
+    const timer = setTimeout(() => {
+      throw Error(`Expected ${expected} concurrent requests for ${label}, saw ${arrived}`);
+    }, 1500);
+    try {
+      await Promise.race([
+        gate,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                Error(`Expected ${expected} concurrent requests for ${label}, saw ${arrived}`),
+              ),
+            1000,
+          ),
+        ),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+test("current() and inspect() dispatch independent GitHub GET calls concurrently", async () => {
+  const f = fixture();
+  const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+  const currentBarrier = createBarrier(2, "current() reviews+branch");
+  const currentApi: API = async (path) => {
+    if (path.startsWith("pulls/12/reviews") || path === "branches/develop") {
+      await currentBarrier();
+    }
+    return f.api(path);
+  };
+  expect((await current(currentApi, x))?.number).toBe(12);
+
+  const composeFiles = [1, 2, 3].map((n) => ({
+    filename: `deploy/docker-compose.${n}.yml`,
+    sha: `${n}`.repeat(40),
+    patch: "-    image: postgres:15\n+    image: postgres:16",
+    status: "modified",
+    additions: 1,
+    deletions: 1,
+  }));
+  f.pr.changed_files = composeFiles.length;
+  f.diff.files = composeFiles;
+  const inspectPairBarrier = createBarrier(2, "inspect() commits+compare");
+  const composeBarrier = createBarrier(3, "inspect() compose files");
+  const inspectApi: API = async (path) => {
+    if (path.startsWith("pulls/12/commits") || path.startsWith("compare/")) {
+      await inspectPairBarrier();
+    }
+    const match = path.match(/^contents\/deploy\/docker-compose\.(\d)\.yml\?ref=/);
+    if (match) {
+      await composeBarrier();
+      const idx = Number(match[1]);
+      return {
+        type: "file",
+        encoding: "base64",
+        sha: `${idx}`.repeat(40),
+        content: Buffer.from(
+          idx === 2
+            ? "services:\n  db:\n    volumes:\n      - pg:/var/lib/postgresql/data\n"
+            : "services:\n  db:\n    image: postgres:16\n",
+        ).toString("base64"),
+      };
+    }
+    return f.api(path);
+  };
+  const evidence = await inspect(inspectApi, new LoopEffects(f.db), x);
+  expect(evidence?.change.files.map((file) => file.filename)).toEqual(
+    composeFiles.map((file) => file.filename),
+  );
+  expect(evidence?.change.files.map((file) => Boolean(file.postgresDataMount))).toEqual([
+    false,
+    true,
+    false,
+  ]);
+});
+
+test("diagnosis() dispatches failed job logs concurrently and preserves deterministic finding order", async () => {
+  const x = { repo: store, pr: 12, base, head, branch: "dependabot/docker/alpine" };
+  const start = Date.parse("2026-12-23T23:54:00Z");
+  const end = Date.parse("2026-12-23T23:54:05Z");
+  const jobs = [1, 2, 3].map((n) => ({
+    workflow: ".github/workflows/ci.yml",
+    run: 500,
+    attempt: 1,
+    id: 900 + n,
+    name: `Job ${n}`,
+    steps: [{ name: "Test", start, end }],
+  }));
+  const logBarrier = createBarrier(3, "diagnosis() job logs");
+  const api: API = async (path) => {
+    const match = path.match(/^actions\/jobs\/(\d+)\/logs$/);
+    if (!match) throw Error(`Unexpected path: ${path}`);
+    await logBarrier();
+    const id = Number(match[1]);
+    // Resolve in reverse order to verify findings remain aligned with input jobs order.
+    await new Promise((r) => setTimeout(r, (904 - id) * 5));
+    return `2026-12-23T23:54:01Z AssertionError in job ${id}\n`;
+  };
+  const result = await diagnosis(api, x, [], jobs, false, false);
+  expect(result.context.findings.map((finding) => finding.job)).toEqual([901, 902, 903]);
+  expect(result.context.findings.every((finding) => finding.testFailure)).toBe(true);
+});
+
+test("current() discards non-candidate or mismatched PRs without querying reviews or develop branch", async () => {
+  for (const mode of ["closed", "merged", "hold", "head", "branch", "number"] as const) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    if (mode === "closed") f.pr.state = "closed";
+    if (mode === "merged") f.pr.merged = true;
+    if (mode === "hold") f.pr.labels.push({ name: "hold" });
+    if (mode === "head") f.pr.head.sha = other;
+    if (mode === "branch") f.pr.head.ref = "dependabot/npm_and_yarn/other";
+    if (mode === "number") f.pr.number = 99;
+    const calls: string[] = [];
+    const api: API = async (path) => {
+      calls.push(path);
+      if (path === "pulls/12") return f.api(path);
+      throw Error(`Unexpected speculative read for invalid PR (${mode}): ${path}`);
+    };
+    expect(await current(api, x)).toBeUndefined();
+    expect(calls).toEqual(["pulls/12"]);
+  }
+});
+
+test("current() discards PRs with requested changes even when branches/develop fails", async () => {
+  const f = fixture();
+  const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+  f.reviews.push({ state: "CHANGES_REQUESTED", author_association: "OWNER", user: { id: 1 } });
+  const api: API = async (path) => {
+    if (path === "branches/develop") throw Error("branch lookup failed");
+    return f.api(path);
+  };
+  expect(await current(api, x)).toBeUndefined();
+
+  f.reviews.length = 0;
+  await expect(current(api, x)).rejects.toThrow("branch lookup failed");
+});
+
+test("current() rejects on incomplete branches/develop responses when no changes are requested", async () => {
+  for (const response of [null, undefined, {}, { commit: null }]) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    const api: API = async (path) => {
+      if (path === "branches/develop") return response;
+      return f.api(path);
+    };
+    await expect(current(api, x)).rejects.toThrow(TypeError);
+
+    f.reviews.push({ state: "CHANGES_REQUESTED", author_association: "OWNER", user: { id: 1 } });
+    expect(await current(api, x)).toBeUndefined();
+  }
+});
+
+test("inspect() discards PRs with invalid commits even when compare fails", async () => {
+  for (const mode of ["unverified", "head-mismatch", "empty", "unrecorded-human"] as const) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    if (mode === "unverified") f.commit.commit.verification.verified = false;
+    if (mode === "head-mismatch") f.commit.sha = other;
+    if (mode === "empty") f.commits.length = 0;
+    if (mode === "unrecorded-human") f.commit.author.login = "human";
+    const api: API = async (path) => {
+      if (path.startsWith("compare/")) throw Error(`compare failed (${mode})`);
+      return f.api(path);
+    };
+    expect(await inspect(api, new LoopEffects(f.db), x)).toBeUndefined();
+  }
+
+  const valid = fixture();
+  const x = { repo: store, pr: 12, base, head, branch: valid.pr.head.ref };
+  const failingCompareApi: API = async (path) => {
+    if (path.startsWith("compare/")) throw Error("compare failed");
+    return valid.api(path);
+  };
+  await expect(inspect(failingCompareApi, new LoopEffects(valid.db), x)).rejects.toThrow(
+    "compare failed",
+  );
+});
+
+test("inspect() discards PRs with an invalid earlier Compose file even when a later Compose read fails concurrently", async () => {
+  const makeComposeDiff = () => [
+    {
+      filename: "deploy/docker-compose.1.yml",
+      sha: "1".repeat(40),
+      patch: "-    image: postgres:15\n+    image: postgres:16",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+    },
+    {
+      filename: "deploy/docker-compose.2.yml",
+      sha: "2".repeat(40),
+      patch: "-    image: postgres:15\n+    image: postgres:16",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+    },
+  ];
+
+  // First Compose file is invalid while the second Compose read rejects concurrently (even faster):
+  // discard must take priority without throwing.
+  for (const mode of ["sha", "encoding", "empty", "oversized"] as const) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    const composeFiles = makeComposeDiff();
+    f.pr.changed_files = composeFiles.length;
+    f.diff.files = composeFiles;
+    const barrier = createBarrier(2, `inspect() invalid compose (${mode}) + failing later compose`);
+    const api: API = async (path) => {
+      if (path.startsWith("contents/deploy/docker-compose.1.yml?ref=")) {
+        await barrier();
+        // Resolve after the second Compose request has already rejected.
+        await new Promise((r) => setTimeout(r, 10));
+        return {
+          type: "file",
+          sha: mode === "sha" ? "9".repeat(40) : "1".repeat(40),
+          encoding: mode === "encoding" ? "utf-8" : "base64",
+          content:
+            mode === "empty"
+              ? ""
+              : mode === "oversized"
+                ? "A".repeat(256001)
+                : Buffer.from("services:\n  db:\n    image: postgres:16\n").toString("base64"),
+        };
+      }
+      if (path.startsWith("contents/deploy/docker-compose.2.yml?ref=")) {
+        await barrier();
+        throw Error(`later compose read failed (${mode})`);
+      }
+      return f.api(path);
+    };
+    expect(await inspect(api, new LoopEffects(f.db), x)).toBeUndefined();
+  }
+
+  // When the first Compose file is valid and the second fails, the error must still propagate.
+  {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    const composeFiles = makeComposeDiff();
+    f.pr.changed_files = composeFiles.length;
+    f.diff.files = composeFiles;
+    const api: API = async (path) => {
+      if (path.startsWith("contents/deploy/docker-compose.1.yml?ref=")) {
+        return {
+          type: "file",
+          sha: "1".repeat(40),
+          encoding: "base64",
+          content: Buffer.from("services:\n  db:\n    image: postgres:16\n").toString("base64"),
+        };
+      }
+      if (path.startsWith("contents/deploy/docker-compose.2.yml?ref=")) {
+        throw Error("second compose read failed");
+      }
+      return f.api(path);
+    };
+    await expect(inspect(api, new LoopEffects(f.db), x)).rejects.toThrow(
+      "second compose read failed",
+    );
+  }
+
+  // When the first Compose read fails (even slower) and the second is invalid, the first error must propagate.
+  {
+    const f = fixture();
+    const x = { repo: store, pr: 12, base, head, branch: f.pr.head.ref };
+    const composeFiles = makeComposeDiff();
+    f.pr.changed_files = composeFiles.length;
+    f.diff.files = composeFiles;
+    const barrier = createBarrier(2, "inspect() failing first compose + invalid second compose");
+    const api: API = async (path) => {
+      if (path.startsWith("contents/deploy/docker-compose.1.yml?ref=")) {
+        await barrier();
+        await new Promise((r) => setTimeout(r, 10));
+        throw Error("first compose read failed");
+      }
+      if (path.startsWith("contents/deploy/docker-compose.2.yml?ref=")) {
+        await barrier();
+        return {
+          type: "file",
+          sha: "9".repeat(40),
+          encoding: "base64",
+          content: Buffer.from("services:\n  db:\n    image: postgres:16\n").toString("base64"),
+        };
+      }
+      return f.api(path);
+    };
+    await expect(inspect(api, new LoopEffects(f.db), x)).rejects.toThrow(
+      "first compose read failed",
+    );
+  }
+});
+
+test("Loop PC failures can request a thermal inspection once and require a confirmed second attempt", async () => {
+  const branch = "stitch/integration-test";
+  for (const result of ["success", "repeat", "expired", "declined"]) {
+    const repo = result === "declined" ? "garden" : "bookmark-save";
+    const f = await imported(repo);
+    f.run.head_branch = branch;
+    const gate = () =>
+      loopCI(
+        Object.assign(f.api, { confirmGreen: async () => true }),
+        repo,
+        12,
+        head,
+        base,
+        branch,
+        loopFallback(f.db, repo, 12, branch, head, base),
+      );
+    expect(await gate()).toBe("blocked");
+    finishPC(f);
+    const job = f.jobs[0];
+    f.run.conclusion = job.conclusion = "failure";
+    const ended = Date.now() - 2000;
+    Object.assign(job, {
+      runner_name: "stitch-1234567890abcdef",
+      completed_at: new Date(ended).toISOString(),
+    });
+    job.steps = [{ ...failedStep, name: "Run project checks" }];
+    expect(await gate()).toBe("blocked");
+    const thermal = { run: 43, job: 65, until: ended + 600000 };
+    expect(requests(f.db, [])[0]).toMatchObject({ loop: true, run: 42, thermal });
+    const inspection = () => {
+      const [item] = requests(f.db, []);
+      if (!("thermalId" in item) || !item.thermalId) throw Error("Missing inspection");
+      return item.thermalId;
+    };
+    const id = inspection();
+    f.db.run("INSERT INTO pauses VALUES(?,1,NULL)", [repo]);
+    expect(requests(f.db, [])).toEqual([]);
+    expect(declineThermal(f.db, [], id)).toBeFalse();
+    f.db.run("UPDATE pauses SET ended=2");
+    if (result === "declined") {
+      f.db.run("UPDATE loop_pc SET base=?", [other]);
+      expect(declineThermal(f.db, [], id)).toBeFalse();
+      f.db.run("UPDATE loop_pc SET base=?,updated=0", [base]);
+      expect(declineThermal(f.db, [], id)).toBeFalse();
+      expect(await gate()).toBe("blocked");
+      expect(declineThermal(f.db, [], id)).toBeTrue();
+      expect(declineThermal(f.db, [], id)).toBeFalse();
+      expect(await gate()).toBe("failed");
+      expect(await gate()).toBe("failed");
+      expect(requests(f.db, [])).toEqual([]);
+      job.id++;
+      expect(await gate()).toBe("blocked");
+      expect(inspection()).not.toBe(id);
+      continue;
+    }
+    if (result === "expired") {
+      Object.assign(job, { completed_at: new Date(ended - 600000).toISOString() });
+      expect(await gate()).toBe("failed");
+      expect(requests(f.db, [])).toEqual([]);
+      continue;
+    }
+    f.run.run_attempt = job.run_attempt = 2;
+    Object.assign(f.run, { triggering_actor: { login: "franprince" } });
+    f.run.status = "queued";
+    expect(await gate()).toBe("blocked");
+    expect(requests(f.db, [])[0]).toMatchObject({ thermal });
+    job.id = 66;
+    f.run.status = "completed";
+    if (result === "repeat") {
+      expect(await gate()).toBe("failed");
+      expect(requests(f.db, [])).toEqual([]);
+      continue;
+    }
+    f.run.conclusion = job.conclusion = "success";
+    job.steps = [{ name: "Run project checks", conclusion: "success" }];
+    expect(await gate()).toBe("blocked");
+    const [request] = pendingChecks(f.db, [repo]);
+    expect(request).toMatchObject({ original: { thermal }, run: 43, job: 66 });
+    expect(confirmChecks(f.db, request.id)).toBeTrue();
+    expect(await gate()).toBe("passed");
+  }
 });

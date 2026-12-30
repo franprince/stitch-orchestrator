@@ -83,7 +83,7 @@ bun run test:pc-ci   # Run the offline tools/pc-ci Python unittest suite
 
 ## Guardrails
 
-- **Classic browser scripts in `src/ui/`**: `src/ui/batch-map.js`, `src/ui/loops.js`, `src/ui/selector.js`, `src/ui/processing.js`, `src/ui/resolution.js`, `src/ui/conflicts.js`, `src/ui/unblock.js`, and `src/ui/panel.js` are concatenated directly into an inline `<script>` tag by `src/page.ts`. Keep them as classic browser scripts (do not refactor them into ES modules with `import`/`export`). Shared globals between them and the server-injected `data` snapshot are configured in `biome.json`.
+- **Classic browser scripts in `src/ui/`**: `src/ui/batch-map.js`, `src/ui/loops.js`, `src/ui/selector.js`, `src/ui/processing.js`, `src/ui/resolution.js`, `src/ui/conflicts.js`, `src/ui/unblock.js`, and `src/ui/panel.js` are bundled at startup by `src/ui/frame.ts`. The page loads the versioned script with a per-response nonce and passes the private snapshot through the `dashboard-data` JSON element. Keep them as classic browser scripts (do not refactor them into ES modules with `import`/`export`). Shared globals between them and the server-injected `data` snapshot are configured in `biome.json`.
 - **Production image isolation**: Keep `@biomejs/biome` and other development tooling strictly in `devDependencies`. `Dockerfile` installs production dependencies with `bun install --frozen-lockfile --production --ignore-scripts`, which excludes devDependencies and skips `prepare`.
 - **Strict checks**: Do not bypass hooks or silence Biome diagnostics with rule-disabling comments. Fix the underlying lint or formatting issue.
 

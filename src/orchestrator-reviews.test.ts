@@ -9,9 +9,11 @@ import {
 } from "./github";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
-import { OrchestratorReviews } from "./orchestrator-reviews";
+import { orchestratorCI } from "./orchestrator-ci";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
+import { OrchestratorReviews } from "./review/orchestrator-reviews";
+import { claimCodex, completeCodex } from "./review/workstation";
 
 const num = 32;
 const sha = "a".repeat(40);
@@ -702,5 +704,446 @@ test("merge and send return rate_limited with retryAt on active lockout or 429 w
   } finally {
     if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
     else process.env.GITHUB_TOKEN = previousToken;
+  }
+});
+
+function scheduleAfterMicrotasks(hops: number, fn: () => void) {
+  let remaining = hops;
+  const tick = () => {
+    if (--remaining <= 0) fn();
+    else queueMicrotask(tick);
+  };
+  queueMicrotask(tick);
+}
+
+test("revoking authorization or pausing during the preflight await prevents DB reservation and execution", async () => {
+  for (const mode of ["revoke", "pause"] as const) {
+    // 1. merge(): revoke/pause in the microtask turn between preflight() returning and merge() resuming
+    const qMerge = new Queue();
+    const controlsMerge = new ReviewControls(qMerge.db);
+    const mergeWrites: unknown[] = [];
+    let mergeAuthorized = true;
+    const reviewsMerge = new OrchestratorReviews(
+      qMerge.db,
+      controlsMerge,
+      () => async (path) => {
+        if (path === "pulls/" + num) {
+          scheduleAfterMicrotasks(5, () => {
+            if (mode === "revoke") mergeAuthorized = false;
+            else controlsMerge.change(new URLSearchParams("action=pause&revision=0"), []);
+          });
+          return { ...pr, merged: false, mergeable: true, mergeable_state: "clean" };
+        }
+        if (path.includes("/reviews?"))
+          return [
+            {
+              id: 1,
+              user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+              state: "APPROVED",
+              commit_id: sha,
+            },
+          ];
+        return [];
+      },
+      async (n, head) => {
+        mergeWrites.push([n, head]);
+        return { merged: true, sha: other };
+      },
+    );
+    expect(await reviewsMerge.merge(num, sha, () => mergeAuthorized)).toEqual({ result: "stale" });
+    expect(mergeWrites).toEqual([]);
+    expect(qMerge.db.query("SELECT * FROM orchestrator_merges").all()).toEqual([]);
+
+    // 2. send(): revoke/pause in the microtask turn between preflight() returning and send() resuming
+    const qSend = new Queue();
+    const controlsSend = new ReviewControls(qSend.db);
+    const sendWrites: unknown[] = [];
+    let sendAuthorized = true;
+    const reviewsSend = new OrchestratorReviews(
+      qSend.db,
+      controlsSend,
+      () =>
+        async (path, method = "GET", body) => {
+          if (method !== "GET") {
+            sendWrites.push([method, path, body]);
+            return { id: 45, body: "@codex review" };
+          }
+          if (path === "pulls/" + num) {
+            scheduleAfterMicrotasks(5, () => {
+              if (mode === "revoke") sendAuthorized = false;
+              else controlsSend.change(new URLSearchParams("action=pause&revision=0"), []);
+            });
+            return pr;
+          }
+          return [];
+        },
+    );
+    expect(await reviewsSend.send(num, sha, () => sendAuthorized)).toEqual({ result: "stale" });
+    expect(sendWrites).toEqual([]);
+    expect(qSend.db.query("SELECT * FROM orchestrator_reviews").all()).toEqual([]);
+  }
+});
+
+test("no microtask turn separates the final authorization check from the SQLite reservation", async () => {
+  // 1. merge()
+  const qMerge = new Queue();
+  let mergePullsRead = false;
+  let mergeRevokedBeforeReserve = false;
+  let mergeMicrotaskRan = false;
+  const origMergeRun = qMerge.db.run.bind(qMerge.db);
+  qMerge.db.run = ((...args: Parameters<typeof origMergeRun>) => {
+    if (String(args[0]).includes("INSERT OR IGNORE INTO orchestrator_merges"))
+      mergeRevokedBeforeReserve = mergeMicrotaskRan;
+    return origMergeRun(...args);
+  }) as typeof qMerge.db.run;
+  const reviewsMerge = new OrchestratorReviews(
+    qMerge.db,
+    new ReviewControls(qMerge.db),
+    () => async (path) => {
+      if (path === "pulls/" + num) {
+        mergePullsRead = true;
+        return { ...pr, merged: false, mergeable: true, mergeable_state: "clean" };
+      }
+      if (path.includes("/reviews?"))
+        return [
+          {
+            id: 1,
+            user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+            state: "APPROVED",
+            commit_id: sha,
+          },
+        ];
+      return [];
+    },
+    async () => ({ merged: true, sha: other }),
+  );
+  expect(
+    await reviewsMerge.merge(num, sha, () => {
+      if (mergePullsRead) {
+        queueMicrotask(() => {
+          mergeMicrotaskRan = true;
+        });
+      }
+      return true;
+    }),
+  ).toEqual({ result: "merged", commit: other });
+  expect(mergeRevokedBeforeReserve).toBe(false);
+
+  // 2. send()
+  const qSend = new Queue();
+  let sendPullsRead = false;
+  let sendRevokedBeforeReserve = false;
+  let sendMicrotaskRan = false;
+  const origSendRun = qSend.db.run.bind(qSend.db);
+  qSend.db.run = ((...args: Parameters<typeof origSendRun>) => {
+    if (String(args[0]).includes("INSERT OR IGNORE INTO orchestrator_reviews"))
+      sendRevokedBeforeReserve = sendMicrotaskRan;
+    return origSendRun(...args);
+  }) as typeof qSend.db.run;
+  const reviewsSend = new OrchestratorReviews(
+    qSend.db,
+    new ReviewControls(qSend.db),
+    () =>
+      async (path, method = "GET") => {
+        if (method !== "GET") return { id: 45, body: "@codex review" };
+        if (path === "pulls/" + num) {
+          sendPullsRead = true;
+          return pr;
+        }
+        return [];
+      },
+  );
+  expect(
+    await reviewsSend.send(num, sha, () => {
+      if (sendPullsRead) {
+        queueMicrotask(() => {
+          sendMicrotaskRan = true;
+        });
+      }
+      return true;
+    }),
+  ).toEqual({ result: "sent", commentId: 45 });
+  expect(sendRevokedBeforeReserve).toBe(false);
+});
+
+test("concurrent merge requests under an active rate-limit lockout both return rate_limited with the same retryAt", async () => {
+  const previousToken = process.env.GITHUB_TOKEN;
+  try {
+    process.env.GITHUB_TOKEN = "orch-rate-limit-concurrent-merge-" + Date.now();
+    const resetSec = Math.floor(Date.now() / 1000) + 600;
+    const limitedApi = orchestratorReviewAPI(
+      1,
+      (async () =>
+        new Response(null, {
+          status: 429,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+        })) as unknown as typeof fetch,
+    );
+    await limitedApi("pulls/1").catch(() => {});
+    const expectedRetryAt = githubRetryAt();
+    expect(expectedRetryAt).toBeGreaterThan(Date.now());
+
+    const q = new Queue();
+    let clientCalls = 0;
+    let mergeCalls = 0;
+    const reviews = new OrchestratorReviews(q.db, new ReviewControls(q.db));
+    reviews.client = () => async () => {
+      clientCalls++;
+      return pr;
+    };
+    reviews.mergePull = async () => {
+      mergeCalls++;
+      return { merged: true, sha: other };
+    };
+
+    const [first, second] = await Promise.all([
+      reviews.merge(num, sha, () => true),
+      reviews.merge(num, sha, () => true),
+    ]);
+    expect(first).toEqual({ result: "rate_limited", retryAt: expectedRetryAt });
+    expect(second).toEqual({ result: "rate_limited", retryAt: expectedRetryAt });
+    expect(second).toEqual(first);
+    expect(clientCalls).toBe(0);
+    expect(mergeCalls).toBe(0);
+    expect(q.db.query("SELECT * FROM orchestrator_merges").all()).toEqual([]);
+  } finally {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previousToken;
+  }
+});
+
+test("Codex second opinion uses a fresh claim and rejects stale feedback before pickup", async () => {
+  const { manual, state, ok } = automatic();
+  state.reviews = [{ ...ok, state: "COMMENTED" }];
+  const { db } = new Queue();
+  const controls = new ReviewControls(db);
+  expect(
+    controls.changeReviewers(
+      new URLSearchParams({
+        action: "reviewers",
+        repo: "*",
+        targets: ownRepo,
+        revision: "0",
+        opinion: "codex",
+      }),
+      [ownRepo],
+    ),
+  ).toBe("reviewers");
+  const env = {};
+  const candidate = { ...linked, codexReview: "COMMENTED" as const };
+  let calls = 0;
+  const boot = () =>
+    new OrchestratorReviews(db, controls, manual.client, manual.mergePull, env, (async (
+      _url: string,
+      _init: RequestInit,
+    ) => {
+      calls++;
+      return new Response(null, { status: 429 });
+    }) as typeof fetch);
+  const advance = () => boot().advance(candidate, authorized, allowScope);
+  expect(await advance()).toBe("waiting");
+  const take = () => claimCodex(db, env, () => manual.client(num));
+  state.reviews = [];
+  expect(await take()).toBeNull();
+  state.reviews = [{ ...ok, state: "COMMENTED" }];
+  const job = await take();
+  expect(job?.purpose).toBe("opinion");
+  expect(await take()).toBeNull();
+  expect(
+    completeCodex(db, {
+      ...job!,
+      review: JSON.stringify({ verdict: "approve", reason: "Cambio seguro.", path: "" }),
+    }),
+  ).toBeTrue();
+  expect(await advance()).toBe("evaluated");
+  expect(db.query("SELECT model,verdict FROM orchestrator_opinions").get()).toEqual({
+    model: "Codex · PC",
+    verdict: "ok",
+  });
+  expect(calls).toBe(0);
+  expect(state.writes).toEqual([]);
+});
+
+test("advance reuses inspected PR data, revalidates feedback after CI, and parallelizes independent reads", async () => {
+  const user = { login: "chatgpt-codex-connector[bot]", type: "Bot" };
+  const cleanSummary = {
+    id: 10,
+    user,
+    body:
+      "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+      JSON.stringify({
+        code_review: {
+          status: "completed",
+          commit_sha: sha,
+          has_any_findings: false,
+          has_unresolved_findings: false,
+        },
+      }) +
+      " -->",
+  };
+
+  async function trace(kind: "send" | "refresh" | "clean" | "approved") {
+    const { manual, state, hooks, ok } = automatic();
+    const inner = manual.client(num);
+    if (kind === "send" || kind === "refresh") {
+      state.reviews = [];
+      state.comments = [];
+    } else if (kind === "clean") {
+      state.reviews = [];
+      state.comments = [cleanSummary];
+    } else {
+      state.reviews = [ok];
+      state.comments = [];
+    }
+    if (kind === "refresh") {
+      state.pull.base = { ref: "develop", sha: other };
+      manual.refreshPull = async () => ({});
+    }
+
+    const calls: { method: string; path: string }[] = [];
+    const inFlight = new Set<string>();
+    const overlappingPairs: [string, string][] = [];
+    manual.client =
+      () =>
+      async (path, method = "GET", body) => {
+        calls.push({ method, path });
+        for (const active of inFlight) overlappingPairs.push([active, path]);
+        inFlight.add(path);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        try {
+          return await inner(path, method, body);
+        } finally {
+          inFlight.delete(path);
+        }
+      };
+
+    const candidate: Row = {
+      ...linked,
+      codexReview: kind === "clean" ? "CLEAN" : kind === "approved" ? "APPROVED" : undefined,
+    };
+    const result = await manual.advance(candidate, authorized, allowScope);
+    const count = (path: string) =>
+      calls.filter((c) => c.method === "GET" && c.path === path).length;
+    const overlapCount = (a: string, b: string) =>
+      overlappingPairs.filter(([x, y]) => (x === a && y === b) || (x === b && y === a)).length;
+    return { result, calls, count, overlapCount, base: hooks.base };
+  }
+
+  const sendTrace = await trace("send");
+  expect(sendTrace.result).toBe("sent");
+  expect(sendTrace.count("pulls/32")).toBe(2);
+  expect(sendTrace.count("branches/develop")).toBe(1);
+  expect(sendTrace.overlapCount("pulls/32", "branches/develop")).toBe(1);
+
+  const refreshTrace = await trace("refresh");
+  expect(refreshTrace.result).toBe("updated");
+  expect(refreshTrace.count("pulls/32")).toBe(2);
+  expect(refreshTrace.count("branches/develop")).toBe(2);
+  expect(refreshTrace.count("issues/32/comments?per_page=100")).toBe(1);
+  expect(refreshTrace.count("pulls/32/reviews?per_page=100")).toBe(1);
+  // Both initial inspectSource+develop and final pre-write pull+develop run concurrently.
+  expect(refreshTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
+
+  const cleanTrace = await trace("clean");
+  expect(cleanTrace.result).toBe("merged");
+  expect(cleanTrace.count("pulls/32")).toBe(2);
+  expect(cleanTrace.count("branches/develop")).toBe(2);
+  expect(cleanTrace.count("issues/32/comments?per_page=100")).toBe(2);
+  expect(cleanTrace.count("pulls/32/reviews?per_page=100")).toBe(2);
+  expect(cleanTrace.count("pulls/32/comments?per_page=100")).toBe(0);
+  expect(cleanTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
+  expect(
+    cleanTrace.overlapCount("actions/runs/1/jobs?per_page=100", "actions/runs/2/jobs?per_page=100"),
+  ).toBe(0);
+
+  const approvedTrace = await trace("approved");
+  expect(approvedTrace.result).toBe("merged");
+  expect(approvedTrace.count("pulls/32")).toBe(2);
+  expect(approvedTrace.count("branches/develop")).toBe(2);
+  expect(approvedTrace.count("issues/32/comments?per_page=100")).toBe(2);
+  expect(approvedTrace.count("pulls/32/reviews?per_page=100")).toBe(2);
+  expect(approvedTrace.count("pulls/32/comments?per_page=100")).toBe(2);
+  expect(approvedTrace.overlapCount("pulls/32", "branches/develop")).toBe(2);
+  expect(
+    approvedTrace.overlapCount(
+      "actions/runs/1/jobs?per_page=100",
+      "actions/runs/2/jobs?per_page=100",
+    ),
+  ).toBe(0);
+});
+
+test("orchestratorCI detects a failed or skipped first workflow job before a pending second workflow", async () => {
+  const base = "c".repeat(40);
+  const makeRuns = (secondStatus: string) => [
+    {
+      id: 1,
+      head_sha: sha,
+      head_branch: pr.head.ref,
+      head_repository: pr.head.repo,
+      event: "pull_request",
+      path: ".github/workflows/ci.yml",
+      status: "completed",
+      conclusion: "success",
+      pull_requests: [{ number: num, base: { ref: "develop", sha: base }, head: { sha } }],
+    },
+    {
+      id: 2,
+      head_sha: sha,
+      head_branch: pr.head.ref,
+      head_repository: pr.head.repo,
+      event: "pull_request",
+      path: ".github/workflows/container-release.yml",
+      status: secondStatus,
+      conclusion: null,
+      pull_requests: [{ number: num, base: { ref: "develop", sha: base }, head: { sha } }],
+    },
+  ];
+
+  for (const [label, secondStatus, jobConclusion, expected] of [
+    ["skipped first job with in-progress second workflow", "in_progress", "skipped", "ci_failed"],
+    ["failed first job with queued second workflow", "queued", "failure", "ci_failed"],
+    ["passing first job with in-progress second workflow", "in_progress", "success", "checking"],
+  ] as const) {
+    const runs = makeRuns(secondStatus);
+    const jobCalls: string[] = [];
+    const api: API = async (path) => {
+      if (path.startsWith("actions/runs?"))
+        return { total_count: runs.length, workflow_runs: runs };
+      jobCalls.push(path);
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            name: "Verify",
+            run_id: 1,
+            head_sha: sha,
+            status: "completed",
+            conclusion: jobConclusion,
+          },
+        ],
+      };
+    };
+    const result = await orchestratorCI(api, num, sha, base, pr.head.ref);
+    expect({ label, result, jobCalls }).toEqual({
+      label,
+      result: expected,
+      jobCalls: ["actions/runs/1/jobs?per_page=100"],
+    });
+  }
+});
+
+test("automatic merge re-reads feedback after CI and aborts when an objection arrives during verification", async () => {
+  for (const codexReview of ["COMMENTED", "CLEAN"] as const) {
+    const { manual, state, hooks } = automatic();
+    hooks.afterCI = () => {
+      state.reviews.push({ id: 4, state: "CHANGES_REQUESTED", user: { login: "owner" } });
+    };
+    const candidate: Row = { ...linked, codexReview };
+    const result = await manual.advance(candidate, authorized, allowScope);
+    expect({ codexReview, result, writes: state.writes }).toEqual({
+      codexReview,
+      result: "stale",
+      writes: [],
+    });
   }
 });

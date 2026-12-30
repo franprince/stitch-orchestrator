@@ -11,7 +11,7 @@ worker=$(one_container "${WORKER_SERVICE:?}")
 snapshot=$(docker exec -i -u postgres \
   -e PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=3000" \
   "$db" psql -X -qAt -U dokploy -d dokploy -v ON_ERROR_STOP=1 \
-  -v stitch="${STITCH_APP:?}" -v bookmark="${BOOKMARK_APP:?}" <<'SQL'
+  -v worker="${STITCH_APP:?}" -v targets="${DEPLOYMENT_TARGETS:?}" <<'SQL'
 SELECT json_build_object(
   'observedAt', floor(extract(epoch from now()) * 1000)::bigint,
   'apps', json_agg(json_build_object(
@@ -19,9 +19,17 @@ SELECT json_build_object(
     'status', d.status, 'createdAt', d."createdAt"
   ))
 )
-FROM (VALUES (:'stitch', 'stitch-orchestrator'), (:'bookmark', 'bookmark-save')) target(id, repo)
-JOIN public.application a ON a."applicationId"=target.id AND a.repository=target.repo
-  AND a.owner='franprince' AND a."sourceType"='github'
+FROM jsonb_each_text(:'targets'::jsonb) target(repository, id)
+JOIN public.application a ON a."applicationId"=target.id
+  AND target.repository = a.owner || '/' || a.repository
+  AND (
+    a."sourceType"='github' OR (
+      target.id=:'worker' AND a."sourceType"='docker'
+      AND a.branch='develop' AND a."autoDeploy" IS FALSE
+      AND split_part(a."dockerImage",'@',1) = 'ghcr.io/' || target.repository
+      AND a."dockerImage" ~ '^[^@]+@sha256:[0-9a-f]{64}$'
+    )
+  )
 LEFT JOIN LATERAL (
   SELECT status,"createdAt" FROM public.deployment
   WHERE "applicationId"=a."applicationId"

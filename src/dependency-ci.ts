@@ -1,4 +1,5 @@
 import {
+  attemptJobsPath,
   checks,
   inferredCI,
   matchesRunPR,
@@ -7,14 +8,16 @@ import {
   unrelatedWorkflow,
   workflows,
 } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
-import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
+import { managedJobs, managedWorkflow, trustedWorkflow } from "./managed-ci";
 import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
-import { builtins, fullName } from "./queue";
+import { projectProfile } from "./project-profiles";
+import { fullName } from "./queue";
 
 export type FailedJob = {
   workflow: string;
@@ -29,10 +32,24 @@ type Gate =
   | {
       state: "passed" | "waiting" | "blocked";
       pc?: PCRequest;
+      pendingJobVerified?: boolean;
       replacement?: { run: number; job: number };
     }
-  | { state: "failed"; failures: FailedJob[] };
+  | { state: "failed"; failures: FailedJob[]; thermal?: PCRequest["thermal"] };
 const blocked: Gate = { state: "blocked" };
+
+// A setup failure still blocks CI, but it isn't a failed project assertion.
+export function installationFailure(gate: Gate) {
+  if (gate.state !== "failed" || gate.failures.length !== 1) return false;
+  const [failure] = gate.failures;
+  return (
+    failure.workflow === managedWorkflow &&
+    failure.name === managedJobs[0] &&
+    failure.steps.length === 1 &&
+    failure.steps[0].name === "Install media test dependencies"
+  );
+}
+
 // Only the latest run per workflow counts. A successful rollup can be
 // entirely skipped. Require an actual execution pinned to this PR and base.
 export async function dependencyCI(
@@ -48,6 +65,7 @@ export async function dependencyCI(
   } else if (workflows[repo]) required.set(".github/workflows/" + workflows[repo], checks[repo]);
   let replacement: { run: number; job: number } | undefined;
   const failures: FailedJob[] = [];
+  let thermal: PCRequest["thermal"];
   const runs = await api(prRunsPath(head));
   if (
     !Array.isArray(runs?.workflow_runs) ||
@@ -69,10 +87,12 @@ export async function dependencyCI(
       return blocked;
     latest.set(r.path, Math.max(r.id, latest.get(r.path) ?? 0));
   }
-  const managed = !Object.hasOwn(builtins, repo) && repo !== ownRepo && latest.has(managedWorkflow);
-  if (managed && !(await trustedCI(api, base, head))) return blocked;
+  const managed =
+    projectProfile(repo).fallback === "discover" && repo !== ownRepo && latest.has(managedWorkflow);
+  const workflow = managed ? await trustedWorkflow(api, base, head) : undefined;
+  if (managed && !workflow) return blocked;
   if (inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
-  const custom = !managed && repo !== "asaichi-coffee";
+  const custom = !managed && !projectProfile(repo).releaseRunner;
   for (const path of required.keys()) if (!latest.has(path)) return blocked;
   for (const cursor of floor) {
     const id = latest.get(cursor.workflow) ?? 0;
@@ -141,22 +161,64 @@ export async function dependencyCI(
       return blocked;
     const shared = managed && r.path === managedWorkflow;
     const store =
-      (shared || repo === "asaichi-coffee") &&
+      (shared || projectProfile(repo).releaseRunner) &&
       required.has(r.path) &&
       r.head_repository.private === true;
+    const retry =
+      store &&
+      previous?.thermal?.run === r.id &&
+      r.run_attempt === 2 &&
+      r.triggering_actor?.login === GITHUB_OWNER &&
+      r.pull_requests?.length === 1;
+    const direct =
+      shared &&
+      store &&
+      workflow?.direct &&
+      branch.startsWith("stitch/") &&
+      (r.run_attempt === 1 || retry) &&
+      r.pull_requests?.length === 1 &&
+      (r.actor?.login === GITHUB_OWNER ||
+        (r.actor?.login === "google-labs-stitch[bot]" && r.actor.id === 315546542));
+    // GitHub can report a pending workflow with a queued, unassigned job.
+    if (direct && !retry && (r.status === "queued" || r.status === "pending")) {
+      const pending = await api(runJobsPath(r.id));
+      const job = pending?.jobs?.[0];
+      if (
+        pending?.total_count === 1 &&
+        pending.jobs.length === 1 &&
+        job?.name === managedJobs[0] &&
+        job.run_id === r.id &&
+        job.run_attempt === 1 &&
+        job.head_sha === head &&
+        job.status === "queued" &&
+        (job.runner_id === 0 || job.runner_id === null) &&
+        !job.runner_name &&
+        Number.isSafeInteger(job.id) &&
+        job.id > 0 &&
+        job.labels?.length === 1 &&
+        job.labels[0] === "stitch-direct-" + r.id
+      ) {
+        return {
+          state: "waiting",
+          ...(r.status === "pending" && { pendingJobVerified: true }),
+          pc: { run: r.id, attempt: 1, checkIds: [job.id], direct: true },
+        };
+      }
+    }
     if (["queued", "in_progress", "waiting", "pending", "requested"].includes(r.status)) {
       return {
         state: "waiting",
-        pc: store && previous && r.id > previous.run ? previous : undefined,
+        pc:
+          store && previous && (r.id > previous.run || (previous.direct && previous.run === r.id))
+            ? previous
+            : undefined,
       };
     }
     if (r.status !== "completed") return blocked;
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
     let result: any;
     if (store && r.conclusion === "failure") {
-      result = await api(
-        "actions/runs/" + r.id + "/attempts/" + r.run_attempt + "/jobs?per_page=100",
-      );
+      result = await api(attemptJobsPath(r.id, r.run_attempt));
       const pc = result
         ? await unstarted(api, repo, head, r, required.get(r.path), result)
         : undefined;
@@ -219,10 +281,22 @@ export async function dependencyCI(
           j.labels.length !== 1
         )
           return blocked;
+        const directJob =
+          direct &&
+          j.labels[0] === "stitch-direct-" + r.id &&
+          previous?.direct &&
+          previous.attempt === 1 &&
+          previous.run === r.id &&
+          previous.checkIds.length === 1 &&
+          (retry
+            ? previous.checkIds[0] === previous.thermal?.job && j.id !== previous.thermal?.job
+            : previous.checkIds[0] === j.id);
+        if (directJob) replacement = { run: r.id, job: j.id };
         const pc =
           j.labels[0] === "stitch-pc-" + r.id &&
-          r.actor?.login === "franprince" &&
-          r.run_attempt === 1 &&
+          r.actor?.login === GITHUB_OWNER &&
+          (r.run_attempt === 1 ||
+            (retry && !previous?.direct && j.id !== previous?.thermal?.job)) &&
           store;
         if (
           pc &&
@@ -233,7 +307,24 @@ export async function dependencyCI(
           j.id > 0
         )
           replacement = { run: r.id, job: j.id };
-        if (!pc && j.labels[0] !== "ubuntu-24.04") return blocked;
+        if (!directJob && !pc && j.labels[0] !== "ubuntu-24.04") return blocked;
+        // The worker only asks for inspection. The local dispatcher must
+        // separately prove the stop, annotations and exact guest identity.
+        const ended = Date.parse(j.completed_at);
+        const now = Date.now();
+        if (
+          replacement &&
+          branch.startsWith("stitch/") &&
+          replacement.run === r.id &&
+          r.run_attempt === 1 &&
+          j.conclusion === "failure" &&
+          /^stitch-[a-f0-9]{16}$/.test(j.runner_name) &&
+          Number.isSafeInteger(ended) &&
+          ended <= now &&
+          now - ended < 10 * 60000
+        ) {
+          thermal = { run: r.id, job: j.id, until: ended + 10 * 60000 };
+        }
         if (
           j.conclusion === "success" &&
           !j.steps.some(
@@ -288,6 +379,17 @@ export async function dependencyCI(
     if (failed !== (r.conclusion === "failure")) return blocked;
   }
   if (failures.length > 5) return blocked;
-  if (failures.length) return { state: "failed", failures: failures.sort((a, b) => a.id - b.id) };
+  if (failures.length) {
+    const [failure] = failures;
+    if (
+      thermal &&
+      failures.length === 1 &&
+      failure.id === thermal.job &&
+      failure.steps.length === 1 &&
+      failure.steps[0].name === "Run project checks"
+    )
+      return { state: "failed", failures, thermal };
+    return { state: "failed", failures: failures.sort((a, b) => a.id - b.id) };
+  }
   return { state: "passed", ...(replacement && { replacement }) };
 }

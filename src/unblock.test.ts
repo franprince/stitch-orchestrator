@@ -3,7 +3,7 @@ import { Dashboard } from "./dashboard";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import { blockedReview } from "./review-report";
+import { blockedReview } from "./review/review-report";
 import { uiText } from "./ui/frame";
 import { Worker } from "./worker";
 
@@ -1417,6 +1417,11 @@ test("execute registers close guard during active run, intercepts Escape and X w
   const [keepBtn, stopAndCloseBtn] = h.findAll(confirmBanner, (n) => n.tag === "button");
   expect(keepBtn.textContent).toBe("Seguir enviando");
   expect(stopAndCloseBtn.textContent).toBe("Detener y cerrar");
+  expect(h.getFocused()).toBe(keepBtn);
+
+  // Repeated Escape while focus is inside the banner retains the original trigger origin
+  expect(h.attemptClose("cancel", keepBtn)).toBeFalse();
+  expect(confirmBanner.hidden).toBeFalse();
   expect(h.getFocused()).toBe(keepBtn);
 
   // Clicking "Seguir enviando" hides banner and restores focus

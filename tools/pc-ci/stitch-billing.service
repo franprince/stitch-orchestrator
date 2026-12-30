@@ -1,0 +1,11 @@
+[Unit]
+Description=Reconcile CI routing for managed projects
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/stitch-ci
+EnvironmentFile=%h/.local/share/stitch-ci/host.env
+ExecStart=/usr/bin/python3 -B %h/.local/share/stitch-ci/billing.py
+TimeoutStartSec=120
+UMask=0077
+NoNewPrivileges=true

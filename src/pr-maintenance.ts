@@ -1,8 +1,11 @@
+import { writablePR } from "./candidate";
+import { mapWithConcurrency } from "./concurrency";
 import type { ClassifiedRow } from "./dashboard-query";
 import { type API, changesRequested, isGitHubRefusal } from "./github";
 import { approvedBatch, batchBranch } from "./pc-ci";
 import type { Processing } from "./processing";
 import { collect, fullName, type Pull, type Repo } from "./queue";
+import { integrationId } from "./review/contract";
 import { oid } from "./review-patch";
 import { type Batch, resultError, type Worker } from "./worker";
 
@@ -92,49 +95,134 @@ async function includesOrigin(api: API, origin: string, head: string) {
 // A superseded batch is not proof of delivery. Each source must have
 // landed on develop, directly or through an exact recorded replacement.
 async function delivered(b: Batch, history: Batch[], api: API) {
-  const merged = new Set<string>();
-  for (const item of b.items) {
-    const p = await api("pulls/" + item.pr);
-    const repo = fullName(b.repo);
-    if (
-      !p.head?.ref?.startsWith("stitch/") ||
-      p.number !== item.pr ||
-      p.state !== "closed" ||
-      p.base?.ref !== "develop" ||
-      p.base.repo?.full_name !== repo ||
-      (item.branch !== undefined && p.head.ref !== item.branch) ||
-      p.head.repo?.full_name !== repo ||
-      !(await includesOrigin(api, item.head_sha, p.head.sha))
-    )
-      return false;
-    if (p.merged === true) continue;
-    if (p.merged !== false) return false;
-    const replacement = history.find(
-      (x) =>
-        x.repo === b.repo &&
-        x.state === "done" &&
-        !x.direct &&
-        x.pr !== b.pr &&
-        approvedBatch(x) &&
-        x.items.some(
-          (i) =>
-            i.pr === item.pr &&
-            i.head_sha === p.head.sha &&
-            (i.branch === undefined || i.branch === p.head.ref),
-        ),
-    );
-    if (!replacement) return false;
-    if (merged.has(replacement.id)) continue;
-    const result = await api("pulls/" + replacement.pr);
-    if (!owned(replacement, result) || result.state !== "closed" || result.merged !== true)
-      return false;
-    merged.add(replacement.id);
-  }
-  return true;
+  const repo = fullName(b.repo);
+  const replacements = new Map<string, Promise<boolean>>();
+  let undelivered = false;
+  const verifyReplacement = (replacement: Batch) => {
+    let check = replacements.get(replacement.id);
+    if (!check) {
+      check = api("pulls/" + replacement.pr).then(
+        (result) =>
+          owned(replacement, result) && result.state === "closed" && result.merged === true,
+      );
+      replacements.set(replacement.id, check);
+    }
+    return check;
+  };
+  await mapWithConcurrency(
+    b.items,
+    4,
+    async (item) => {
+      const p = await api("pulls/" + item.pr);
+      if (
+        !p.head?.ref?.startsWith("stitch/") ||
+        p.number !== item.pr ||
+        p.state !== "closed" ||
+        p.base?.ref !== "develop" ||
+        p.base.repo?.full_name !== repo ||
+        (item.branch !== undefined && p.head.ref !== item.branch) ||
+        p.head.repo?.full_name !== repo ||
+        !(await includesOrigin(api, item.head_sha, p.head.sha))
+      ) {
+        undelivered = true;
+        return;
+      }
+      if (p.merged === true) return;
+      if (p.merged !== false) {
+        undelivered = true;
+        return;
+      }
+      const replacement = history.find(
+        (x) =>
+          x.repo === b.repo &&
+          x.state === "done" &&
+          !x.direct &&
+          x.pr !== b.pr &&
+          approvedBatch(x) &&
+          x.items.some(
+            (i) =>
+              i.pr === item.pr &&
+              i.head_sha === p.head.sha &&
+              (i.branch === undefined || i.branch === p.head.ref),
+          ),
+      );
+      if (!replacement || !(await verifyReplacement(replacement))) {
+        undelivered = true;
+      }
+    },
+    () => undelivered,
+  );
+  return !undelivered;
 }
 
 const manual = (reason: string): Processing => ({ status: "manual", reason });
 const blocked = (reason: string): Processing => ({ status: "blocked", reason });
+
+// Older workers could mark an integration superseded before reserving
+// its replacement. Only an approved original source can leave that state.
+export async function resumeStranded(
+  worker: Worker,
+  b: Batch,
+  num: number,
+  sha: string,
+  base: string,
+  current: () => boolean,
+) {
+  const repo = b.repo;
+  const item = b.items.find((i) => i.pr === num && i.head_sha === sha);
+  if (
+    !item ||
+    !approvedBatch(b) ||
+    b.state !== "superseded" ||
+    b.recovery?.length ||
+    b.direct ||
+    b.manual ||
+    item.queuedReview?.manual ||
+    !oid.test(base)
+  )
+    return false;
+  const eligible = () =>
+    current() &&
+    !worker.controls.stopped(repo) &&
+    !worker.requests.pending(repo).some((r) => r.num === num) &&
+    JSON.stringify(worker.findById(b.id)) === JSON.stringify(b) &&
+    worker.listForPRs(repo, [num])[0]?.id === b.id &&
+    !worker.q.db
+      .query("SELECT 1 FROM pr_retirements WHERE repo=? AND pr=? AND head=?")
+      .get(repo, b.pr, b.head);
+  if (!eligible()) return false;
+  const api = worker.client(repo);
+  const path = "pulls/" + b.pr;
+  const conflict = (p: any) =>
+    untouched(b, p) && p.mergeable === false && p.mergeable_state === "dirty";
+  const p = await api(path);
+  if (
+    !conflict(p) ||
+    !(await quiet(api, b.pr, p.comments)) ||
+    (await changesRequested(api, b.pr)) ||
+    (await changesRequested(api, num))
+  )
+    return false;
+  const source = await api("pulls/" + num);
+  if (
+    !writablePR(source, repo, num, sha) ||
+    (item.branch && source.head.ref !== item.branch) ||
+    (await api("branches/develop")).commit.sha !== base
+  )
+    return false;
+  const latest = await api(path);
+  if (!conflict(latest) || latest.body !== p.body || latest.comments !== p.comments) return false;
+  return worker.q.db
+    .transaction(
+      () =>
+        eligible() &&
+        worker.q.db.run(
+          "UPDATE jobs SET state='queued',session=NULL WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state IN ('superseded','queued')",
+          [repo, num, sha],
+        ).changes === 1,
+    )
+    .immediate();
+}
 
 async function retire(worker: Worker, b: Batch, api: API): Promise<Processing | "closed"> {
   const { db } = worker.q;
@@ -234,7 +322,7 @@ export async function maintainPulls(worker: Worker, repo: Repo) {
   const rows = await collect(repo, async (page) => {
     const pulls = await api("pulls?state=open&per_page=100&page=" + page);
     for (const p of pulls) {
-      const id = /^claude\/stitch-([a-f0-9]{32})$/.exec(p.head?.ref)?.[1];
+      const id = integrationId(p.head?.ref);
       if (!id || p.head?.repo?.full_name !== fullName(repo)) continue;
       const b = worker.findById(id);
       if (b?.repo === repo && !b.direct && b.pr === p.number)
@@ -244,16 +332,25 @@ export async function maintainPulls(worker: Worker, repo: Repo) {
   });
   if (worker.controls.stopped(repo)) return closed;
   if (sync.get(repo)?.rowid === previous) worker.q.replace(repo, rows);
+  const entries = [...candidates.entries()];
+  const outcomes = await mapWithConcurrency(
+    entries,
+    3,
+    async ([pr, { batch: b, pull: p }]) => {
+      try {
+        return await evaluate(worker, b, p, api);
+      } catch {
+        console.warn("Integration cleanup deferred", repo, pr);
+        return blocked("No se pudo confirmar el estado de la integración en GitHub.");
+      }
+    },
+    () => worker.controls.stopped(repo),
+  );
   const open: ClassifiedRow[] = [];
-  for (const [pr, { batch: b, pull: p }] of candidates) {
-    if (worker.controls.stopped(repo)) return closed;
-    let processing: Processing | "closed";
-    try {
-      processing = await evaluate(worker, b, p, api);
-    } catch {
-      console.warn("Integration cleanup deferred", repo, pr);
-      processing = blocked("No se pudo confirmar el estado de la integración en GitHub.");
-    }
+  for (let i = 0; i < entries.length; i++) {
+    const processing = outcomes[i];
+    if (!processing) continue;
+    const [pr, { batch: b, pull: p }] = entries[i];
     if (processing === "closed") {
       closed.push(pr);
       continue;

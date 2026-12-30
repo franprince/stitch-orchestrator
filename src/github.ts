@@ -1,16 +1,38 @@
-import { apiQuotas } from "./api-quotas";
+import { prRunsPath } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import { jobLog } from "./dependency-log";
+import { reviewable } from "./eligibility";
 import { ownRepo } from "./loop-api";
-import { builtins, fullName, type Repo, slug, targets } from "./queue";
+import { projectProfile } from "./project-profiles";
+import { fullName, type Repo, slug, targets } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
+import { reviewCommand, routineRead, selectionRead } from "./review/contract";
+
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
+
+// Keep write authority at the GitHub boundary. The planner never selects
+// a reviewer or a project from a list of credentials.
+export function publicationAccess(
+  repo: string,
+  writer?: (repo: string) => boolean,
+  workflow?: string | null,
+) {
+  const protectedPR = repo === ownRepo;
+  const externalWriter = !protectedPR && !!writer?.(repo) && !workflow;
+  return {
+    protectedPR,
+    externalWriter,
+    handoff: protectedPR || externalWriter,
+    combine: !protectedPR && (!!workflow || externalWriter),
+    synchronize: !protectedPR && projectProfile(repo).preparation === "verify",
+  };
+}
 
 export function github(repo: Repo): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
   return repository(repo);
 }
-
-export const codexCommand = "@codex review";
 
 // Manual conflict resolution never registers the orchestrator as a batch
 // target. No operation here can merge a PR or update develop.
@@ -60,12 +82,23 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
   };
 }
 
-// Read the result only from a review branch and the commit it names.
-function routineRead(path: string) {
-  return (
-    /^git\/matching-refs\/heads\/claude\/review-[a-f0-9]{32}$/.test(path) ||
-    /^commits\/[a-f0-9]{40}$/.test(path)
-  );
+// Shared read allowlist for PR-scoped clients.
+function pullRead(pr: number): (path: string) => boolean {
+  const pull = "pulls/" + pr;
+  const reads = new Set([
+    pull,
+    "branches/develop",
+    "issues/" + pr + "/comments?per_page=100",
+    pull + "/reviews?per_page=100",
+    pull + "/comments?per_page=100",
+  ]);
+  const files = new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$");
+  return (path: string) =>
+    reads.has(path) ||
+    routineRead(path) ||
+    files.test(path) ||
+    /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
+    /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path);
 }
 
 // Never register the worker's own repository as a general-purpose target.
@@ -74,35 +107,24 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
   if (!Number.isSafeInteger(pr) || pr < 1) throw Error("Invalid PR");
   const api = repository(ownRepo, request);
   const comments = "issues/" + pr + "/comments";
-  const pull = "pulls/" + pr;
-  const reads = [
-    pull,
-    "branches/develop",
-    comments + "?per_page=100",
-    pull + "/reviews?per_page=100",
-    pull + "/comments?per_page=100",
-  ];
+  const sharedRead = pullRead(pr);
   return async (path, method = "GET", body) => {
     if (
       method === "GET" &&
-      (reads.includes(path) ||
-        routineRead(path) ||
+      (sharedRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
         /^contents\/\.github\/workflows\/(?:ci|container-release)\.yml\?ref=[a-f0-9]{40}$/.test(
           path,
         ) ||
-        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
-        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
-        /^actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100$/.test(path) ||
-        /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
+        /^actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100$/.test(path))
     )
       return api(path);
     if (
       method === "POST" &&
       path === comments &&
-      (body as { body?: string })?.body === codexCommand
+      (body as { body?: string })?.body === reviewCommand
     )
-      return api(comments, "POST", { body: codexCommand });
+      return api(comments, "POST", { body: reviewCommand });
     throw Error("Invalid orchestrator review operation");
   };
 }
@@ -374,7 +396,7 @@ export async function changesRequested(
 }
 
 const loopChecks = `query LoopChecks($repo: String!, $pr: Int!) {
-  repository(owner: "franprince", name: $repo) {
+  repository(owner: "${GITHUB_OWNER}", name: $repo) {
     nameWithOwner
     ref(qualifiedName: "refs/heads/develop") { target { oid } }
     pullRequest(number: $pr) {
@@ -394,11 +416,7 @@ export function selectionAPI(repo: string): API {
     if (
       method !== "GET" ||
       body !== undefined ||
-      !(
-        path === "branches/develop" ||
-        /^git\/matching-refs\/heads\/claude\/select-[a-f0-9]{32}$/.test(path) ||
-        /^commits\/[a-f0-9]{40}$/.test(path)
-      )
+      !(path === "branches/develop" || selectionRead(path) || /^commits\/[a-f0-9]{40}$/.test(path))
     )
       throw Error("Invalid selection read");
     return api(path);
@@ -422,33 +440,60 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     throw Error("Invalid Loop PR");
   const api = repository(repo, request);
   const pull = "pulls/" + pr;
+  const sharedRead = pullRead(pr);
   const reads = new Set([
-    pull,
-    "branches/develop",
-    "issues/" + pr + "/comments?per_page=100",
-    pull + "/reviews?per_page=100",
-    pull + "/comments?per_page=100",
     "actions/workflows?per_page=100",
-    "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
+    prRunsPath(sha),
     "commits/" + sha + "/check-runs?per_page=100",
     "commits/" + sha + "/statuses?per_page=100",
   ]);
+  // Only follow immutable objects reached from the comparison for this
+  // PR. Never expose general blob reads to the scoped client.
+  const compared = new Set<string>();
+  const objects = new Set<string>();
+  const object = /^[a-f0-9]{40}$/;
   const scoped: LoopPullAPI = async (path, method = "GET") => {
     if (
       method === "GET" &&
-      (reads.has(path) ||
-        routineRead(path) ||
-        /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path) ||
-        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
-        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
-        /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
-    )
-      return api(path);
+      (sharedRead(path) ||
+        reads.has(path) ||
+        objects.has(path) ||
+        /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path))
+    ) {
+      const data = await api(path);
+      if (!data) return data;
+      if (
+        path === "compare/" + data.base_commit?.sha + "..." + sha + "?per_page=1" &&
+        object.test(data.merge_base_commit?.sha) &&
+        Array.isArray(data.files)
+      ) {
+        objects.add("git/commits/" + data.base_commit.sha);
+        objects.add("git/commits/" + data.merge_base_commit.sha);
+        for (const f of data.files)
+          if (typeof f.filename === "string" && reviewable(f.filename)) compared.add(f.filename);
+      } else if (path === "git/commits/" + data.sha && object.test(data.tree?.sha)) {
+        objects.add("git/trees/" + data.tree.sha + "?recursive=1");
+      } else if (
+        path === "git/trees/" + data.sha + "?recursive=1" &&
+        data.truncated === false &&
+        Array.isArray(data.tree)
+      ) {
+        for (const f of data.tree)
+          if (
+            compared.has(f.path) &&
+            f.type === "blob" &&
+            f.mode === "100644" &&
+            object.test(f.sha)
+          )
+            objects.add("git/blobs/" + f.sha);
+      }
+      return data;
+    }
     if (
       method === "PUT" &&
       path === pull + "/update-branch" &&
       repo !== ownRepo &&
-      !Object.hasOwn(builtins, repo)
+      projectProfile(repo).preparation === "verify"
     )
       return api(path, method, { expected_head_sha: sha });
     if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)
@@ -550,6 +595,26 @@ export function dependencyAPI(repo: string, request = fetch): API {
   };
 }
 
+// Discovery may inspect a new import without granting a batch or PR writer.
+export function projectAPI(repo: string): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, fetch, true);
+  return (path, method = "GET", body) => {
+    if (
+      method !== "GET" ||
+      body ||
+      !(
+        path === "" ||
+        path === "branches/develop" ||
+        path === "actions/workflows?per_page=100" ||
+        /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path)
+      )
+    )
+      throw Error("Invalid project read");
+    return api(path);
+  };
+}
+
 // Dashboard reads include the orchestrator and imported projects without granting a writer.
 export function postMergeAPI(repo: string, request = fetch): API {
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
@@ -564,5 +629,32 @@ export function postMergeAPI(repo: string, request = fetch): API {
     )
       throw Error("Invalid post-merge read");
     return api(path);
+  };
+}
+
+// Only the integration namespace is writable. Never modify a source branch or develop.
+export function batchPublisher(repo: string, id: string, request = fetch): API {
+  if (repo === ownRepo || !/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo) || !/^[a-f0-9]{32}$/.test(id))
+    throw Error("Invalid group");
+  const api = repository(repo, request);
+  const branch = "stitch/integration-" + id;
+  const ref = "refs/heads/" + branch;
+  return (path, method = "GET", body) => {
+    const data = body as Record<string, unknown> | undefined;
+    if (
+      (method === "GET" &&
+        (path === "branches/develop" ||
+          path === "git/ref/heads/" + branch ||
+          /^git\/commits\/[a-f0-9]{40}$/.test(path) ||
+          /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path) ||
+          /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path))) ||
+      (method === "POST" &&
+        (path === "git/trees" ||
+          path === "git/commits" ||
+          (path === "git/refs" && data?.ref === ref && /^[a-f0-9]{40}$/.test(String(data.sha))) ||
+          (path === "pulls" && data?.head === branch && data.base === "develop")))
+    )
+      return api(path, method, body);
+    throw Error("Invalid integration operation");
   };
 }

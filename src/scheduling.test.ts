@@ -3,7 +3,8 @@ import { reviewable } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
-import { classifyReview, inspectionOnly } from "./review-model";
+import { loopBudget } from "./review/loop-budget";
+import { classifyReview, inspectionOnly } from "./review/review-model";
 import type { Batch } from "./worker";
 
 const repos = ["nihongo-renshuu", "spoty-stats", "asaichi-coffee", "brave-video-downloader"];
@@ -245,6 +246,7 @@ function batchQueue(count: number, repo = repos[0]) {
     () => async (path) => {
       if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
       if (path.startsWith("pulls?")) return pulls;
+      if (path.includes("/reviews?")) return [];
       if (path === "branches/develop") return { commit: { sha: "base" } };
       const p = pulls[Number(path.split("/")[1]) - 1];
       return path.includes("/files?") ? p.paths.map((filename) => ({ filename, patch: "+" })) : p;
@@ -591,6 +593,50 @@ test("four different projects progress together without duplicate ticks or dispa
   expect(dispatched).toHaveLength(4);
 });
 
+test("a finishing check refills its slot in the same cycle and wakes for newly idle projects", async () => {
+  const { worker, configure } = projects();
+  configure("limit=0&parallelBatches=1");
+  await worker.tick(repos);
+  let wakes = 0;
+  worker.onWake = () => {
+    wakes++;
+  };
+  worker.step = async (b) => {
+    await Bun.sleep(0);
+    worker.save(b, "done");
+  };
+  await worker.tick(repos);
+  expect(worker.budget(repos).activeRepos).toEqual([repos[1]]);
+  expect(wakes).toBe(1);
+  await worker.tick([repos[1]]);
+  expect(wakes).toBe(2);
+});
+
+test("a project yielding to Loop releases its turn and the next plan starts while a peer is slow", async () => {
+  const { worker, configure } = projects();
+  configure("limit=0&parallelBatches=2");
+  const plan = worker.plan.bind(worker);
+  const slow = Promise.withResolvers<void>();
+  worker.plan = async (r) => {
+    if (r === repos[0]) await slow.promise;
+    if (r === repos[1]) return;
+    return plan(r);
+  };
+  const tick = worker.tick(repos);
+  await Bun.sleep(0);
+  const active = worker.budget(repos).activeRepos;
+  const released = worker.turns.claim(repos[1], "loop");
+  const busy = worker.turns.claim(repos[0], "loop");
+  slow.resolve();
+  await tick;
+  expect(active).toEqual([repos[2]]);
+  expect(released).toBeDefined();
+  expect(busy).toBeUndefined();
+  expect(worker.turns.claim(repos[1], "loop")).toBeUndefined();
+  released?.();
+  expect(new Set(worker.budget(repos).activeRepos)).toEqual(new Set([repos[0], repos[2]]));
+});
+
 test("a slow routine does not block a second dispatch, even if its reply is lost", async () => {
   const { worker } = projects();
   const calls: string[] = [];
@@ -748,5 +794,188 @@ test("large UI and test changes get their own review without swallowing another 
     expect(plan?.items.map((i) => i.pr)).toEqual([1]);
     await worker.launch(plan!);
     expect(worker.all()[0].review?.model).toBe("opus");
+  }
+});
+test("an unfinished batch reserves only its project across restarts until completion", async () => {
+  const { worker, boot, dispatched } = projects();
+  const repo = repos[0];
+  const batch: Batch = {
+    repo,
+    id: "waiting-review",
+    state: "waiting",
+    started: Date.now(),
+    attempt: 1,
+    base_sha: "base",
+    items: [{ pr: 525, paths: ["src/other.ts"], lines: 2, head_sha: "old" }],
+    recoveryChecked: Date.now(),
+    recovery: [{ pr: 525, sha: "old", status: "waiting", reason: "Review pending" }],
+  };
+  worker.save(batch, "waiting", "Review pending");
+  const next = boot();
+  await next.tick([repo, repos[1]]);
+  expect(dispatched).toHaveLength(1);
+  expect(next.all().find((b) => b.state === "awaiting")?.repo).toBe(repos[1]);
+  const waiting = next.all().find((b) => b.id === batch.id)!;
+
+  waiting.started = Date.now() - 86400000;
+  next.save(waiting, "waiting");
+  await boot().tick([repo]);
+  expect(dispatched).toHaveLength(1);
+  next.save(waiting, "done");
+  await boot().tick([repo]);
+  expect(dispatched).toHaveLength(2);
+});
+
+test("terminal PR waits stay isolated while unrelated work starts in the same project", async () => {
+  for (const mode of [
+    "observation",
+    "revision",
+    "split",
+    "operator",
+    "integration",
+    "unsplit",
+    "admission",
+  ]) {
+    const { worker, repo, pulls, calls } = batchQueue(3);
+    pulls[1].additions = 450;
+    const split = mode === "split" || mode === "unsplit";
+    const sha = pulls[0].head.sha;
+    const interrupted = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
+    const state =
+      mode === "admission" ? "recovering" : mode === "revision" || split ? "waiting" : "observing";
+    const b: Batch = {
+      repo,
+      id: "held",
+      state,
+      started: now - 4 * 3600000,
+      attempt: 1,
+      base_sha: "base",
+      items: [
+        {
+          pr: 1,
+          paths: ["src/1.ts"],
+          lines: 1,
+          head_sha: mode === "admission" ? "a".repeat(40) : sha,
+        },
+      ],
+      manual: !split,
+      astra: split ? undefined : { interrupted: true },
+      pr: mode === "integration" ? 89 : undefined,
+      recoveryChecked: Date.now(),
+      recovery: [
+        {
+          pr: 1,
+          sha,
+          status: mode === "admission" ? "queued" : state === "observing" ? "observing" : "waiting",
+          reason:
+            mode === "operator"
+              ? "En observación hasta que lo retomes desde el panel."
+              : mode === "revision"
+                ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
+                : interrupted,
+          timeoutRepair: split ? true : undefined,
+        },
+      ],
+    };
+    if (split) {
+      b.session = "cse_expired";
+      b.items.push({ pr: 90, paths: ["src/90.ts"], head_sha: "9".repeat(40) });
+      if (mode === "split")
+        b.recovery!.push({
+          pr: 90,
+          status: "sent",
+          sha: "9".repeat(40),
+          next: "retry",
+          reason: "Enviado",
+        });
+      worker.save(b, state, "No result after 1h", { code: "result_timeout" });
+    } else worker.save(b, state, interrupted);
+    worker.loopAdmission = (_, pr) => pr !== 1;
+    await worker.tick([repo]);
+    if (["operator", "integration", "unsplit"].includes(mode)) {
+      expect(calls).toHaveLength(0);
+    } else {
+      expect(calls.map((call) => call.items.map((i) => i.pr))).toEqual([[2, 3]]);
+      expect(worker.findById(b.id)?.recovery?.[0].status).toBe(b.recovery![0].status);
+    }
+  }
+});
+
+test("a routine cooldown explains why the project cannot use its turn", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(2);
+  pulls[1].additions = 450;
+  const until = Date.now() + 60000;
+  loopBudget(worker.q.db).limitRoutine(undefined, until);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(0);
+  expect(worker.planningNote(repo)).toMatchObject({
+    status: "blocked",
+    until,
+    reason: expect.stringContaining("Claude"),
+  });
+});
+
+test("a deferred Astra head does not strand an older admitted direct recovery", async () => {
+  for (const mode of [
+    "admitted",
+    "no approval",
+    "branch changed",
+    "pending CI",
+    "owner ready",
+    "owner unconfirmed",
+  ]) {
+    const { worker, repo, pulls, calls } = batchQueue(3);
+    for (const pull of pulls) Object.assign(pull, { merged: false, additions: 450 });
+    for (const pr of [3, 2, 1]) {
+      const pull = pulls[pr - 1];
+      const owner = pr === 1;
+      const batch: Batch = {
+        repo,
+        id: "recovery-" + pr,
+        state: "recovering",
+        started: now - pr * 60000,
+        base_sha: "old",
+        attempt: 1,
+        items: [{ pr, paths: pull.paths, lines: 450, head_sha: "a".repeat(40) }],
+        recoveryChecked: Date.now(),
+        recovery: [{ pr, sha: pull.head.sha, status: "queued", reason: "New head" }],
+        ...(owner
+          ? {
+              manual: true,
+              astra: mode === "owner unconfirmed" ? undefined : { interrupted: true },
+            }
+          : {
+              pr,
+              session: "cse_done",
+              head: "b".repeat(40),
+              reviewVerdict: "ok" as const,
+              direct: {
+                branch: mode === "branch changed" ? "stitch/other" : pull.head.ref,
+                tree: "tree",
+                result: "result",
+                ci: { after: 1, start: now, pending: mode === "pending CI" },
+              },
+            }),
+      };
+      if (owner) worker.save(batch, "recovering", "Resolución de Astra interrumpida.");
+      else worker.save(batch, "recovering", "CI failed twice", { code: "ci_failed_twice" });
+    }
+    // #2 is newer than #3 but has no approval. The first recovery
+    // still has priority whenever Loop has admitted it.
+    worker.loopAdmission = (_, pr, sha, base) =>
+      base === "base" &&
+      sha === pulls[pr - 1].head.sha &&
+      (pr === 1 ? mode === "owner ready" : pr === 3 && mode !== "no approval");
+    await worker.tick([repo]);
+    if (mode === "admitted")
+      expect(
+        worker.planningNote({ repo, num: 2, sha: pulls[1].head.sha })?.waitingForLoop,
+      ).toBeTrue();
+    const expected = mode === "admitted" ? 3 : mode === "owner ready" ? 1 : 0;
+    expect(calls.map((c) => c.items.map((i) => i.pr))).toEqual(expected ? [[expected]] : []);
+    for (const pr of [1, 2, 3])
+      expect(worker.findById("recovery-" + pr)?.recovery?.[0].status).toBe(
+        pr === expected ? "sent" : "queued",
+      );
   }
 });

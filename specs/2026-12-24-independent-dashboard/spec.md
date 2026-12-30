@@ -21,3 +21,7 @@ The two-service plan was approved before this implementation request. The PR cov
 6. Preserve the previous healthy digest. On deployment or readiness failure, restore and verify it automatically. Check worker identity across the rollout. Avoid duplicate writes and defer to intervening manual changes. Prove this without inducing a production failure.
 7. The production Compose may lack registry access. Pull only the verified UI digest using the VPS Docker login and check the image revision before changing Compose. Pending GitHub jobs must defer selection without recording a failed deployment.
 8. Keep the most recent dashboard-only merge eligible across later unrelated merges only when the UI inputs still match develop. Never select an image from a mixed merge or replay an already handled rollout.
+
+9. Use the configured personal GitHub owner for worker reads, links and PC membership. Reject profile URLs and foreign projects. Use the same validated HTTPS origin for dashboard requests and OAuth. Preserve default behavior, deployment identities and the pinned Asaichi production check.
+
+10. Version CSS and classic JavaScript at startup by content. Keep the snapshot and nonce in private, uncached HTML. Serve immutable assets independently through the existing UI and worker routes even when their revisions differ.

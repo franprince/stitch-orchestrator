@@ -6,13 +6,23 @@ Fran requested automatic operation across projects, model decisions on suggestio
 
 ## Problem and inputs
 
-The import catalog and automatic dispatcher use different project lists. A project may appear manual with no switch. A slow project can monopolize dispatch, a temporary refusal can become permanent, and a model can be charged for stale work. The existing poller only starts suggestions. A completed Google task can still have an unmerged PR, and the end of the task list does not tell us whether a goal succeeded.
+Previously, configured projects, the orchestrator and saved imports could disagree about membership. The migration pins the verified workspace of each participating project. The dashboard, PC and worker all read the resulting registry.
 
 Inputs include the selected workspace, repository and develop branch, the goal's health and generation, active insights, alternatives, tasks and artifacts, current GitHub changes, reviews and CI, pauses, limits and durable receipts. Outputs include verified Google requests, model verdicts, review and repair work, merges to develop, feedback and per-goal progress.
 
+## One import registry
+
+Every participating project must have a persisted import record. The [batch planner](../2026-12-25-batch-planner/spec.md#one-planner-for-all-projects), Loop, PR synchronization, review queues, PC workers, CI, maintenance and dashboard use the same persisted membership. Keep one current association between a canonical repository and a verified Stitch workspace. Resolve trusted renames against the same identity.
+
+1. Use the same owner, repository, workspace, branch and authorization checks for migration, manual import, reimport and restart. Accept a unique matching workspace. Keep ambiguous, conflicting, inaccessible or stale associations out of dispatch and show why. Preserve read-only access where permitted until the workspace targets `develop`. Discovery alone never opts in an unrelated repository.
+2. Migrate the four existing server projects and the orchestrator through the same verified import process as Bookmark Save. Reconcile the saved Bookmark Save import. Reuse the established association when it matches. Preserve active work, settings, pauses, history, limits, provider credentials by reference and delivery receipts. Make migration and reimport idempotent. Keep an existing approval valid only for its original evidence and expiry. Repeated imports cannot duplicate work or reset budgets.
+3. Use legacy settings such as `ENABLED_REPOS`, `BATCH_REPOS`, workspace variables, built-in names and self-discovery only to migrate existing membership. Once migrated, the import record is authoritative. No hidden fallback may re-add a removed repository or grant a turn. Release permissions remain separately controlled.
+4. Give every import the same settings, pause, removal and reimport lifecycle. Revalidate the association and current authorization before reserving work and before external changes. On removal, stop new claims, invalidate queued work and reconcile any outstanding attempt without replaying it. Preserve history and leave the remote workspace intact. Explicit reimport requires fresh validation.
+5. Test a migration from four server entries, one self-discovered workspace and one saved import. Verify exactly six unique records and the same membership on every consumer. Repeat after restart, a rename, a duplicate import, a conflicting binding, paused work and removal during PC pickup. Verify a new import participates without editing a fixed list.
+
 ## Acceptance
 
-1. An imported or configured project enters the loop automatically, including on restart. Show a reason for waits. Retire Manual mode and its persisted exclusions. Only an operator pause or exhaustion of credit suspends automation. Preserve explicit pauses, quota limits, branch validation and fresh repository evidence. An unsafe action waits for new evidence without stopping other work. Do not expand release rights.
+1. Each verified import enters the loop automatically, including on restart. Show a reason for waits. Retire Manual mode and its persisted exclusions. Only an operator pause or exhaustion of credit suspends automation. Preserve explicit pauses, quota limits, branch validation and fresh repository evidence. An unsafe action waits for new evidence without stopping other work. Do not expand release rights.
 2. Decide start, discard or wait with a model for each actionable set of alternatives. Verify currency before spending and again before acting. Exclude unavailable options and duplicates. Use a shared dashboard-adjustable budget of 48 automatic model requests per rolling 24 hours, counting selection, review, escalation and uncertain sends, cool down after unproductive runs, expose usage and reuse decisions only for matching evidence. Isolate project failures and rotate scarce slots.
 3. A submitted task occupies capacity until reconciled. Request missing proposals. Confirm actionable state with Stitch and keep uncertain writes reserved across restarts. A confirmed rate limit allows delayed revalidation.
 4. Review a finished task against the current change and base. All selected projects may merge a verified Loop PR to develop after model approval. Enforce configured CI. If the project demonstrably has no CI, permit a reviewed merge. Missing runs for configured workflows, inaccessible checks, failing checks and skipped checks do not qualify for the exception. A fixable rejection goes back for a targeted repair and a new review. A changed revision, uncertain approval or skipped check cannot inherit approval.
@@ -47,7 +57,7 @@ Fran confirmed the revised spec for implementation. Native Stitch runs, batch se
 
 Fran approved extending the PR review stage to use subscription routines, preserving the API cap and avoiding repeated assessments. The worker had zero active batches while 28 PRs appeared active. All 28 needed a Loop review and the rolling API budget included historical usage. The review stage must distinguish an available Claude subscription from a paid inference key.
 
-9. For each configured project, send a scoped Claude routine the exact repository, PR, head, develop commit, review role and limited task context. Keep the existing four Opus integrations usable. Support dedicated routines for imported projects and the orchestrator. Only an independently correlated result may be used. A trigger response alone never authorizes a write.
+9. For each import configured to use Claude, send a scoped routine the exact repository, PR, head, develop commit, review role and limited task context. Preserve existing Opus integrations and support the same per-project routine configuration on every import. Only an independently correlated result may be used. A trigger response alone never authorizes a write.
 10. Persist the review claim before dispatch. Resume pending work before starting competing reviews. Reuse a verified opinion only for unchanged evidence. Changed commits or material findings need fresh review. Preserve scope restrictions, distinct Codex requirements, CI, pauses and release boundaries.
 11. Allow unlimited daily subscription sessions with operator pauses and concurrency intact. Enforce the rolling limit on every direct model call, including fallback and conflict fixes. Do not allow extra calls beyond the limit. Show a queued routine, an active session and an exhausted API budget distinctly.
 12. Verify offline first. Fran authorized updating the four existing Opus routines, adding the two missing review routines, configuring their triggers in Dokploy, shipping through a checked PR and deploying manually. Never store credentials in the repository.
@@ -72,7 +82,7 @@ Fran requested unattended decisions, fixes and closure for the configured routin
 
 Fran asked to use more subscription concurrency without duplicate assessments. Production selected one review per project and three per poll. An empty result on Bookmark Save #46 monopolized the project. Existing authorization covers the worker, tested PR, merge and checked deployment.
 
-20. Allow up to four simultaneous full subscription reviews per repository and twelve across the worker. Count recent reservations across restarts. Respect the provider's hourly trigger limits, preserve existing direct API limits and keep integration and writes serialized within a repository.
+20. Share a single project turn across Loops, reviews, repairs, CI, dependency updates and releases. Start at most one independent operation per repository at a time. Reconcile existing tasks and sessions without duplicating them. If multiple tasks are already active in the same repository, count their actual task usage and one project turn in total. Keep the global subscription review limit of twelve.
 21. Resume all matching sessions, including out-of-order completion. Maintain a separate dashboard status for each PR. A missing or invalid reply must never authorize action or cause a repeated fire. Preserve exact evidence, head, base, task and role checks. A changed target or material finding still requires a fresh decision.
 22. Test saturated and partially stalled queues, restarts, independent completions and spending. Check live distinct sessions, receipts, merges and key usage after deployment.
 
@@ -94,7 +104,128 @@ Fran authorized Codex overflow for PR reviews, preserving subscriptions, avoidin
 
 ## Repeat reviews and timeouts
 
-29. When only `develop` advances, refresh at most one approval per project per poll. Wait for the current batch and give the first pending review up to five minutes before starting another for that base. Changes to code, requirements or findings still allow parallel review. Revalidate both commits before merging.
+29. Refresh one approval per project at a time, including changed requirements. Revalidate both commits before merging.
 30. After an inconclusive retry, wait for new evidence. A timeout alone cannot justify a repair request. Preserve operator pauses, uncertain closes and active integrations. Keep a failed CI attempt queued until its replacement is reserved atomically.
 
 See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how the panel reports this work.
+
+## Independent suggestions on busy goals
+
+31. An open PR or an active task must not prevent Stitch from preparing proposals for a separate suggestion on the same eligible goal. Request at most one per goal per poll. Respect existing task reservations, pauses, model availability, freshness and delivery receipts. Keep task progress visible and require the entire goal to drain before another generation.
+
+## Batch progress with a waiting Loop review
+
+32. A confirmed CI failure on a single original PR that lacks current Loop admission keeps its retry reserved. Other PRs in that project may refresh stale approvals at the existing rate and proceed once approved. Preserve the one-active-batch limit, explicit requests, review and CI gates and integration PR locks.
+33. An automatic recovery queued for an exact PR head may obtain Loop admission on current develop. Only the worker may replace that attempt. A verified file-specific repair can return to the original task once per head, without closure or merge. Reserve one Stitch slot per request, at most one per project per poll. Bound automatic starts to one batch including open linked develop PRs and unfinished tasks. Operator holds stay reserved.
+34. A newer attempt for one sibling in a split recovery must not invalidate a different queued PR. Recheck the full parent snapshot and reject newer attempts or manual requests on the PR under review.
+
+## Python regression evidence
+
+35. Treat an executable pytest exception check or an expanded literal set used by an equality assertion as candidate regression evidence. Ignore formatting, order, unrelated constants and checks present on the rejected revision. For saved reviews that predate this detector, verify the original rejected patch before admitting newly recognized evidence. Preserve fresh review, task identity, protected paths, CI and merge requirements.
+
+## Draining stalled Loop PRs
+
+36. After a multi-source review times out before integration, let each eligible unchanged source obtain its own Loop decision and return to normal planning once. Never release a sibling, repeat a timed-out head, override an operator or reuse a stale decision.
+37. When the submission itself trips the credential screen or touches a protected template, request a safe reduction from the exact linked Stitch task once. No screened content, path or value may enter a request. A concurrent change on develop alone cannot justify a repair. Keep incomplete evidence, stale tasks, operator holds and uncertain deliveries blocked.
+38. An open source stranded by a superseded integration can rejoin planning after fresh Loop approval if the old integration is still owned, untouched, conflicting and has no successor for that source. Never close or edit the integration through this path.
+39. Keep grouped integration. Serial approvals on the same live base may feed one compatible batch. A batch owns one turn through review, repair and CI.
+40. For a single live suggestion owner without a PR, allow a single progress request to the original task after a day without updates or after a failure with no available review. Keep capacity reserved for active tasks. No duplicate task, repeated message, implied completion, automatic cancellation or extra model spend.
+
+## Agent decisions for pending suggestions
+
+41. Give the selection agent the linked open PR and active work ahead of older history, even on goals with more than ten prior tasks. A shared goal alone calls for comparison. Keep duplicate, risk and freshness checks. Show the distinction between related work, queued selection, a live consultation and an approved start waiting for Stitch capacity.
+42. Wait for the current project task before starting a selection. Preserve rotation across projects and prioritize untouched groups when a turn opens.
+
+## Repair responses without a commit
+
+43. For a confirmed repair request and a newer terminal response on the same unchanged PR head, allow one separate clarification per task if an exact regression requirement or protected-file finding remains. Give publication 15 minutes. Never accept a summary as proof, disclose the patch, replay an uncertain write or authorize a merge or closure through this path.
+
+## Verifiable comparisons on older PRs
+
+44. Keep the submitted diff complete and pinned. If the target comparison reaches 300 files, allow only exact proof that every submitted path has an unchanged regular blob and mode in both complete trees. For one missing concurrent text patch in a complete comparison, reconstruct it from verified bounded blobs. Require GitHub line totals, existing screens, review and CI. Fail closed on conflicting or incomplete evidence.
+
+## Worker stability
+
+45. Allow Codex pickup only for current imports with verified capability. Resolve aliases before checking membership. Removing any import during inspection must prevent handoff, including the orchestrator and previously configured repositories.
+46. Use a five-second SQLite busy timeout for the worker and its SSH queue commands. On SIGTERM or SIGINT stop accepting requests and scheduling polls. Drain active work, including reviews and manual refreshes, before closing SQLite. Repeated signals share the same 15-second deadline. Exit unsuccessfully on timeout.
+
+47. Evaluate Loop batch eligibility against the current repository selection on every lookup, including when the dashboard replaces the list.
+
+## Claude subscription limits
+
+48. When Claude reports the five-hour limit to the worker, defer new routine triggers across projects until reset, including after restart. Respect Retry-After and use a bounded wait when the reset is missing. Keep ordinary trigger limits scoped to the affected routine. Continue checking accepted work, preserve uncertain receipts and allow existing eligible PC handoffs. A desktop notification alone is invisible to the worker.
+
+## Stitch integration hardening
+
+49. Record Stitch HTTP 429 cooldowns in `loop_backoff` on response arrival, even during validation or concurrent failures. Honor `Retry-After` (default 5m, cap 1h) across Loops, cycle effects, feedback and policy sync. Check before queued reads, pagination and writes. Persist suggestion dismissal deadlines separately in `loop_dismissals.retry_at` so unrelated suggestions progress. Hide model retry actions during this wait. Classify permanent Loop write refusals (4xx except 408 and 429) as terminal `refused` receipts and surface “Stitch rechazó la solicitud.” across LoopCycle and LoopReview. Verify imported workspaces still target develop before sending each policy or feedback message. Recheck pause, cooldown and membership after verification. Bound assessment title fetches, cache ETags for conditional GETs, classify malformed envelopes and nested data via `StitchContractError`, persist approvals for 15 minutes across restarts and support explicit `STITCH_AUTH_MODE`.
+
+## Project review preferences (Fran's follow-up)
+
+For projects with a configured Loop routine, extend criterion 26 with an explicit Codex PC preference for review and scope. Default to the existing Claude path with quota fallback. Never dispatch to Claude when the PC is preferred but unavailable. Keep independent opinions, task selection, integration, authentication and proof checks intact. Reuse existing receipts across changes and restarts.
+
+Count sent and unconfirmed subscription routine reservations over rolling five-hour and ten-minute windows. Allow an optional per-project five-hour ceiling, including selection and independent opinions, excluding batches, Codex and paid APIs. Zero stops new Claude routine reservations in this group. This is a local count, independent of provider tokens and reset times.
+
+## Loop providers by role
+
+Extend the project preference to separate selection, PR and task review including scope, and a fresh second opinion. In Codex mode queue screened evidence for the signed-in PC even during Claude cooldowns. Never fall back to Claude, reuse a Codex approval as a second opinion or replay an accepted/uncertain request. Bind choices to the exact alternatives and opinions to the patch, feedback and commits. Preserve unrelated batch and dependency settings.
+
+## Recovery from stalled reviews
+
+After one hour, allow a confirmed Claude PR review with no result branch to transfer once to Codex if selected. Preserve the original receipt and refuse ambiguous sends, mismatched or malformed results, and stale evidence. Show confirmed CI completion requests as progress and let the operator prioritize a fresh check of a linked PR.
+
+## Interactive preemption of background Loops inference
+
+When an operator triggers **Actualizar loops** (`requestSync()`) or submits an accepted manual Loops change (starting tasks, saving limits, retrying dismissals, or cancelling queued manual orders), cooperatively preempt in-flight background automation (`LoopCycle.advance()` and `Loops.automate()`) so the interactive sync or manual dispatch is not blocked behind slow direct LLM calls while single-writer serialization in `Loops.run()` and in-flight Stitch sync coalescing remain intact.
+
+- Direct API inference calls (`loopOpinion()` via OpenAI Responses or Anthropic Messages) abort immediately on preemption and roll back uncommitted `loop_decisions` (`result IS NULL`) and `loop_effects` (`unknown`) claims so no permanent error row is left behind and the interrupted step can be attempted again on a later cycle.
+- Already-metered direct API calls remain counted against `loop_model_calls` (the rolling 24-hour API budget) and may still incur provider token usage if the HTTP request already reached the provider. Real request timeouts remain unconfirmed rather than being rolled back as cooperative aborts.
+- Claude routine triggers (`fireRoutine()`) check for cancellation only before sending the `POST` request; once a trigger request is in flight, it is deliberately allowed to finish within its 30-second timeout so its session ID, durable `loop_effects` receipt, and hourly trigger quota accounting are preserved without creating duplicate sessions.
+
+## Automatic progress across projects
+
+- Route every import, including Bookmark Save and the orchestrator itself, through the [global batch planner](../2026-12-25-batch-planner/spec.md#one-planner-for-all-projects). Task selection, task execution, review, correction and integration share the same project turn. Loop polling discovers work and submits it to the planner.
+- Offer the next authorized step before an integration approval exists. For example, a completed task can be ready for Codex review while the PR still requires approval. A PC offer becomes active only after confirmed pickup. Preserve the exact task, head, base, evidence and provider checks for each step.
+- On a fresh admission, release the local Loop claim and wake the planner promptly. Transfer or release the project turn once. Rechecking an unchanged approval must not duplicate a dispatch or cause repeated wakes. Test a Stitch review alongside a running Bookmark Save task, including a task without a PR.
+- Rotate the first eligible project on each verification pass, including across restarts and pauses, independently of which provider takes the last slot. Preserve the separate global and project limits.
+- For an automatic queued recovery, evaluate the exact source on current develop. A historical blocked verdict on the originating batch must not itself veto this admission. Recheck task, SHA, reservation, feedback and all current gates. Only relay a checked repair on the original branch. No direct merge or closure during admission. The worker owns replacement, independent review and CI.
+- Distinguish known Loop waits from eligible PRs without a recorded wait in the dashboard, including mixed queues.
+
+## Review of withdrawn test edits
+
+When the original finding concerned a modified test file and a later proposal withdraws that edit, the reviewer needs to distinguish the withdrawal from a fix to application behavior. Require the exact, screened rejected comparison and a complete current proposal, even when new regression candidates are absent. Require real new candidates for approval. Withdrawal alone supplies no coverage or approval. Preserve all existing gates and require a functional check of the original objective. Do not require a test that enforces an unrelated timeout change.
+
+## Parameterized interaction tests
+
+A new input to an interaction can expose a defect even when the expected result is already asserted. Recognize a concrete input to an action on the asserted object in a complete, enabled JavaScript or TypeScript test. Ignore title-only edits, reordering or duplicating cases, unused parameters and incomplete evidence. Existing diagnoses require the screened original rejected comparison. Only review can establish relevance.
+
+Revisit a confirmed same-head reminder only when all existing ownership, response and prior approval checks pass and the formerly unrecognized case is in the diagnosed test or the test of its sibling component. Never reinterpret a new finding as a reminder.
+
+When a pytest exception assertion checks a new literal message for a call, consider the message and call as evidence for human or automated review. Omission of the message, quoting changes, duplicate cases, nonliteral patterns and missing historical comparisons must not create coverage.
+
+## Independent task selection
+
+A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
+
+## Pending regression evidence on a completed task
+
+A wait verdict alone cannot prompt edits. If the worker has an independent regression requirement on an earlier revision and the current comparison still lacks new coverage, allow its first reminder after a 15-minute publication window on the same unambiguous completed task. Keep the existing approval, ownership, feedback, CI and delivery protections. A new commit requires fresh review.
+
+Keep stored waits passive after restart or an unrelated target change. Independently enforce a missing regression control on the live comparison if the original repair was sent before the completed response, the verified wait still describes the same task and head and all other reminder checks pass. Do not reuse any prior instruction, start another session or inherit an approval.
+
+## Independent PR review and evidence renewal
+
+Use one five-minute validity window for unclaimed PC reviews in dispatch and presentation. Report unsent, queued, expired, running and unconfirmed work separately. Recheck source, task and base before renewal. Never duplicate a claimed or uncertain session. A confirmed active Stitch task may coexist with a read-only review of an independent terminal task while spare capacity exists. Preserve one writer. A verified withdrawn test edit must stay out of future repair instructions even when the new revision has no added checks. Require functional coverage for the original task and a new verdict before integration.
+
+## Consistent project imports
+
+A saved import and a new selection with the same capabilities must follow the same integration path. Discover private managed CI from the reviewed workflow on develop. Only a verified direct route may expose a PC preference. Keep explicit native batch permissions, protected checks and publication permissions separate.
+
+A missing, ambiguous or changed workspace must remain removable without authorizing work. Removing a paused project must allow explicit reimport with its pause intact. Reject stale selections atomically. No legacy list may restore a removed import.
+
+## Shared project and review workflow
+
+Each verified repository and workspace appears once in the project map. All imports expose the same review settings. A local reviewer must work without credentials for a remote routine. Changing providers leaves a submitted request with its original provider and the same evidence requirements.
+
+## Review module boundary
+
+The dashboard, worker, CI and local agents consume one review contract. Project identity does not determine the reviewer. Provider changes preserve the receipts for work in flight.
