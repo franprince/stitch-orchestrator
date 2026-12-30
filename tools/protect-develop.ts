@@ -209,27 +209,16 @@ export function parseCliArgs(argv: string[]): CliOptions {
       deleteLegacyBranch = true;
     } else if (arg === "-h" || arg === "--help") {
       help = true;
-    } else if (arg === "--required-approvals") {
-      const raw = argv[++i];
+    } else if (arg === "--required-approvals" || arg.startsWith("--required-approvals=")) {
+      const raw =
+        arg === "--required-approvals" ? argv[++i] : arg.slice("--required-approvals=".length);
       if (raw === undefined || !/^\d+$/.test(raw)) {
         throw new Error("--required-approvals requires a non-negative integer");
       }
       requiredApprovals = Number.parseInt(raw, 10);
-    } else if (arg.startsWith("--required-approvals=")) {
-      const raw = arg.slice("--required-approvals=".length);
-      if (!/^\d+$/.test(raw)) {
-        throw new Error("--required-approvals requires a non-negative integer");
-      }
-      requiredApprovals = Number.parseInt(raw, 10);
-    } else if (arg === "--repo") {
-      const raw = argv[++i];
+    } else if (arg === "--repo" || arg.startsWith("--repo=")) {
+      const raw = arg === "--repo" ? argv[++i] : arg.slice("--repo=".length);
       if (!raw || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw)) {
-        throw new Error("--repo requires owner/repo format");
-      }
-      repo = raw;
-    } else if (arg.startsWith("--repo=")) {
-      const raw = arg.slice("--repo=".length);
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw)) {
         throw new Error("--repo requires owner/repo format");
       }
       repo = raw;
