@@ -1216,7 +1216,7 @@ function filterChip(label, clear) {
 const openQueues = ["active", "eligible", "blocked", "manual"];
 // Live polls update only the activity text. The row controls belong to the slower
 // project snapshot and stay in place while the operator is using them.
-const activityBoard = { rows: new Map(), refresh: null };
+const activityBoard = { rows: new Map(), expanded: null, refresh: null };
 let requestedState = "";
 function openQueue(repo, processing = "", state = "") {
   $("repo").value = repo;
@@ -1691,6 +1691,14 @@ function renderCapacity(usage) {
   limits.title = items.map((item) => item.textContent).join(" · ");
 }
 
+function showProjectDetail(repo) {
+  activityBoard.expanded = repo;
+  for (const [key, { head, panel }] of activityBoard.rows) {
+    head.setAttribute("aria-expanded", String(key === repo));
+    panel.hidden = key !== repo;
+  }
+}
+
 function renderProjectBoard(repos) {
   const scope = $("repo").value;
   $("pr-overview").replaceChildren(queueCounts(scope, true));
@@ -1704,7 +1712,7 @@ function renderProjectBoard(repos) {
     if (!releases.has(release.repo)) releases.set(release.repo, release);
   const sync = new Map(data.sync?.map((s) => [s.repo, s]));
   const stamps = new Map(data.stamps.map((s) => [s.repo, s.stamp]));
-  const rows = repos.map((repo) => {
+  const cards = repos.map((repo, index) => {
     const turn = turns.get(repo);
     const batch = turn?.batchId && (data.turnBatches?.[turn.batchId] || batches.get(turn.batchId));
     const entry = sync.get(repo);
@@ -1728,43 +1736,78 @@ function renderProjectBoard(repos) {
     more.tabIndex = 0;
     more.setAttribute("role", "region");
     more.setAttribute("aria-label", "Actividad de " + repo);
-    const head = el("summary", "project-head", project(repo, sub), primary, icon("down"));
+    const head = el("button", "project-head", project(repo, sub), primary, icon("down"));
     sub.title = sub.textContent;
     head.dataset.focusKey = "board:expand:" + repo;
-    const row = el(
-      "details",
-      "board-row",
-      head,
+    const close = () => {
+      showProjectDetail(null);
+      head.focus();
+    };
+    const dismiss = button("quiet", "Cerrar detalle de " + repo, close, icon("close"));
+    dismiss.dataset.focusKey = "board:close:" + repo;
+    const oldest = data.oldestPR?.[repo];
+    const panel = el(
+      "section",
+      "board-details",
       div(
-        "board-details",
-        more,
-        div(
-          "board-grid",
-          boardLoops(repo),
-          boardWork(repo, turn, batch, warning),
-          boardPostMerge(repo),
-          boardRelease(repo, releases.get(repo)),
-        ),
-        ...(!scope ? [queueCounts(repo)] : []),
-        boardActions(repo),
+        "board-detail-head flex",
+        span("project-icon " + repo, icon(repo)),
+        el("h3", "truncate", repo),
+        dismiss,
       ),
+      more,
+      ...(oldest
+        ? [
+            button(
+              "text-link board-oldest",
+              "",
+              () => prDetail({ repo, num: oldest.num }),
+              "Más antiguo · #" +
+                oldest.num +
+                (oldest.createdAt ? " · abierto " + ago(oldest.createdAt) : "") +
+                (oldest.reason ? " · " + oldest.reason : ""),
+            ),
+          ]
+        : []),
+      div(
+        "board-grid",
+        boardLoops(repo),
+        boardWork(repo, turn, batch, warning),
+        boardPostMerge(repo),
+        boardRelease(repo, releases.get(repo)),
+      ),
+      ...(!scope ? [queueCounts(repo)] : []),
+      boardActions(repo),
     );
-    row.open =
-      scope && scope !== activityBoard.scope ? true : (previousRows.get(repo)?.row.open ?? false);
-    activityBoard.rows.set(repo, { row, primary, more });
-    return row;
+    panel.id = "project-detail-" + index;
+    panel.setAttribute("aria-label", "Detalle de " + repo);
+    head.setAttribute("aria-controls", panel.id);
+    head.onclick = (event) => {
+      if (!panel.hidden) return close();
+      showProjectDetail(repo);
+      if (event.detail === 0) more.focus({ preventScroll: true });
+      panel.scrollIntoView({ block: "nearest" });
+    };
+    head.onkeydown = panel.onkeydown = (event) => {
+      if (event.key === "Escape" && !panel.hidden) close();
+    };
+    activityBoard.rows.set(repo, { head, panel, primary, more });
+    return head;
   });
-  const scrollLeft = $("project-board").scrollLeft;
-  $("project-board").replaceChildren(
-    ...(rows.length ? rows : [div("empty", "No hay proyectos habilitados.")]),
+  const board = $("project-board");
+  const scrollLeft = board.firstElementChild?.scrollLeft || 0;
+  const strip = div(
+    "project-cards",
+    ...(cards.length ? cards : [div("empty", "No hay proyectos habilitados.")]),
   );
-  $("project-board").scrollLeft = scrollLeft;
+  const expanded = scope && scope !== activityBoard.scope ? scope : activityBoard.expanded;
+  showProjectDetail(activityBoard.rows.has(expanded) ? expanded : null);
+  board.replaceChildren(strip, ...Array.from(activityBoard.rows.values(), (entry) => entry.panel));
+  strip.scrollLeft = scrollLeft;
   activityBoard.scope = scope;
   activityBoard.refresh?.();
-  for (const [repo, { row, more }] of activityBoard.rows) {
-    const offset = previousRows.get(repo)?.more.scrollTop;
-    if (row.open && offset) more.scrollTop = offset;
-  }
+  const offset = previousRows.get(expanded)?.more.scrollTop;
+  if (activityBoard.expanded && offset) activityBoard.rows.get(expanded).more.scrollTop = offset;
 }
 
 function currentSummary() {
@@ -3632,6 +3675,7 @@ function integrationPRFields(r, batch) {
     ...(r.modified ? [["Cambios", badge(["Modificado", "orange"])]] : []),
     ["Destino", r.base],
     ["SHA actual", r.sha.slice(0, 7)],
+    ...(r.createdAt ? [["Abierto", date(r.createdAt)]] : []),
     ["Actualizado", date(r.updated)],
   );
 }
@@ -3691,6 +3735,7 @@ function renderPRDetail(detail, options = {}) {
           ...(r.modified ? [["Cambios", "Modificado"]] : []),
           ["Destino", r.base],
           ["SHA actual", r.sha.slice(0, 7)],
+          ...(r.createdAt ? [["Abierto", date(r.createdAt)]] : []),
           ["Actualizado", date(r.updated)],
         ),
   ];

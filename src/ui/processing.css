@@ -653,12 +653,6 @@ dialog .processing-info {
   text-overflow: ellipsis;
   font-size: 12px;
 }
-.board-row[open] .live-primary {
-  display: none;
-}
-.board-row[open] .project-head > .icon {
-  grid-column: -2;
-}
 .live-line .live-time {
   grid-area: 1 / 2;
 }

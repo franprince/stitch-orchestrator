@@ -112,7 +112,7 @@ Scope an automation-phase `AbortController` around `LoopCycle.advance()` and `Lo
 
 ## Automatic progress across projects
 
-Use the worker parallelism setting for independent Loop verification. Keep review budgets, freshness and ownership checks. Signal a new batch handoff only after the Loop turn ends.
+Use the worker parallelism setting for independent Loop verification. Keep review budgets, freshness and ownership checks. Use local project claims for task selection and submission, and reserve global turns for PR work. Signal a new batch handoff only after the Loop turn ends.
 
 Persist the first current project before concurrent Loop visits. In LoopCycle use the existing per-source recovery guard to separate historical verdicts from live findings. Exercise both review providers, mixed budgets, missing approvals, siblings, pauses and restart. Check processing summaries against the individual PR reasons and run repository gates.
 

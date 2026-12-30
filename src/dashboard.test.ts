@@ -4121,15 +4121,18 @@ test("bulk actions overlap queues while open worker integrations stay read-only"
   }
 });
 
-test("a parallel review uses its own dashboard turn without counting another project", () => {
+test("a parallel review uses one turn and keeps Loop tasks in their own meter", () => {
   const sample = sampleSnapshot();
   const h = createPanelHarness({
     ...sample,
-    quota: { ...sample.quota, activeRepos: [repo], usedTurns: 2 },
+    quota: { ...sample.quota, activeRepos: [repo], usedTurns: 1 },
+    loopCapacity: { active: 3, limit: 10, projects: {} },
     turns: [{ repo, status: "active", eligible: 1, reason: "Codex revisa #8" }],
   });
-  expect(collectText(h.elements.get("global-limits"))).toContain("Turnos de proyecto2/2");
-  expect(h.elements.get("turn-free").textContent).toContain("Sin turnos libres");
+  const limits = collectText(h.elements.get("global-limits"));
+  expect(limits).toContain("Turnos de proyecto1/2");
+  expect(limits).toContain("Tareas de Loop3/10");
+  expect(h.elements.get("turn-free").textContent).toContain("1 turno libre");
 });
 
 test("Resumen links off-page PC checks, Loop status, direct deployments and global limits", () => {
@@ -4139,6 +4142,13 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   const h = createPanelHarness({
     ...sample,
     currentBatches: [],
+    oldestPR: {
+      [repo]: {
+        num: 156,
+        createdAt: new Date(at - 3 * 86400000).toISOString(),
+        reason: "Requiere revisión manual.",
+      },
+    },
     turnBatches: { "batch-1": sample._allBatches[0] },
     turns: [{ repo, status: "pc", batchId: "batch-1", pcUntil: at + 120000 }],
     loopRepos: [repo],
@@ -4155,6 +4165,7 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   const get = (id: string) => h.elements.get(id);
   const board = get("project-board");
   const text = collectText(board);
+  expect(text).toContain("Más antiguo · #156 · abierto hace 3 días · Requiere revisión manual.");
   expect(text).toContain("Óptimos 1/3");
   expect(text).toContain("1 bloqueado · 1 tarea en curso");
   expect(text).toContain("CI en PC · no ocupa turno");
@@ -28752,21 +28763,46 @@ test("panel.css stacks full-width .picker above #loop-settings at max-width: 600
 test("Resumen keeps all GitHub merges separate from technical and PR queries", () =>
   exerciseMergeOverview(createPanelHarness));
 
-test("the project overview keeps disclosures across refresh and scopes totals to one project", async () => {
+test("one project detail follows all cards, survives refresh and respects the project filter", async () => {
   const initial = sampleSnapshot();
   const h = createPanelHarness(initial);
   const get = (id: string) => h.elements.get(id);
-  const rows = () => get("project-board").children;
-  expect(rows().length).toBe(initial.prRepos.length);
-  expect(rows()[0].tagName).toBe("DETAILS");
-  expect(rows()[0].open).toBeFalse();
-  rows()[0].open = true;
+  const board = get("project-board");
+  const cards = () => board.children[0].children;
+  const panels = () => board.children.slice(1);
+  const selected = (index: number) => {
+    expect(board.children[0].className).toBe("project-cards");
+    expect(panels().filter((p: any) => !p.hidden)).toHaveLength(index < 0 ? 0 : 1);
+    for (const [i, card] of cards().entries()) {
+      expect(card.getAttribute("aria-controls")).toBe(panels()[i].id);
+      expect(card.getAttribute("aria-expanded")).toBe(String(i === index));
+      expect(panels()[i].hidden).toBe(i !== index);
+    }
+  };
+  expect(cards()).toHaveLength(initial.prRepos.length);
+  selected(-1);
+  cards()[1].click();
+  selected(1);
+  cards()[0].click();
+  selected(0);
+  panels()[0].children[1].scrollTop = 24;
   await h.api.refresh();
-  expect(rows()[0].open).toBeTrue();
+  selected(0);
+  expect(panels()[0].children[1].scrollTop).toBe(24);
+  panels()[0].onkeydown({ key: "Escape" });
+  selected(-1);
+  expect(h.document.activeElement).toBe(cards()[0]);
+  cards()[1].click();
+  panels()[1].children[0].lastElementChild.click();
+  selected(-1);
+  expect(h.document.activeElement).toBe(cards()[1]);
   get("repo").value = initial.prRepos[0];
   h.api.display();
-  expect(rows()).toHaveLength(1);
-  expect(rows()[0].open).toBeTrue();
+  expect(cards()).toHaveLength(1);
+  selected(0);
+  cards()[0].click();
+  h.api.display();
+  selected(-1);
   expect(collectNodes(get("project-board"), (el) => el.dataset?.status)).toHaveLength(0);
   const counts = collectNodes(get("pr-overview"), (el) => !!el.dataset?.status);
   expect(counts).toHaveLength(4);

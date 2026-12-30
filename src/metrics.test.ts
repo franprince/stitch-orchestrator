@@ -11,6 +11,7 @@ function makePR(
   overrides: Partial<{
     title: string;
     state: string;
+    createdAt: string;
     updatedAt: string | undefined;
     headRefName: string;
     headRefOid: string;
@@ -100,6 +101,7 @@ test("initial backfill without prior stamp requests first: 50 and writes eligibl
 
   await metrics.sync(repo, (async (_url: any, init: any) => {
     const body = JSON.parse(init.body);
+    expect(body.query).toContain("createdAt");
     calls.push({ first: body.variables.first, after: body.variables.after });
     if (!body.variables.after) {
       return pageResponse(
@@ -236,6 +238,7 @@ test("force-push (headRefOid change) and new commit update row and set modified:
   const metrics = new Metrics(db);
   const initialUpdated = new Date(baseTime - 120_000).toISOString();
   const initialPR = makePR(77, {
+    createdAt: "2025-11-01T09:00:00Z",
     updatedAt: initialUpdated,
     headRefOid: "sha-initial",
     mergeable: "MERGEABLE",
@@ -269,6 +272,7 @@ test("force-push (headRefOid change) and new commit update row and set modified:
 
   expect(tracker.metricsWrites).toBe(1);
   const afterForcePush = metrics.rows()[0];
+  expect(afterForcePush.createdAt).toBe("2025-11-01T09:00:00Z");
   expect(afterForcePush.sha).toBe("sha-force-pushed");
   expect(afterForcePush.modified).toBeTrue();
   expect(afterForcePush.preliminary?.reasons).toContain("conflict");

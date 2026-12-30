@@ -20,7 +20,7 @@ const reviewDisplay = {
     "Todos los proyectos se procesan automáticamente hasta Great (+3). Un PR abierto permite pedir propuestas para otras sugerencias del mismo objetivo. Usá Pausa para detener un proyecto. Las sesiones de Stitch, Codex y las integraciones tienen cupos separados.",
   unavailable: "Sin Astra ni Fable · evaluación en espera",
   parallel:
-    "Cada proyecto puede usar un turno adicional para revisar otro PR independiente con Codex mientras Stitch trabaja. Las integraciones siguen de a una por proyecto. Si bajás los límites, el trabajo en curso continúa.",
+    "Los turnos se usan para preparar PRs. Las tareas de Loop tienen su propio cupo. Cada proyecto puede integrar un PR o grupo a la vez. Si bajás los límites, el trabajo en curso continúa.",
   providerHelp:
     "Codex espera a la PC con ChatGPT. La revisión incluye tareas sin PR. Si elegís Claude para revisión, Codex puede cubrir PRs y alcance cuando se agota el cupo. Los pedidos en curso conservan su proveedor.",
   limitField: "claudeLimit",

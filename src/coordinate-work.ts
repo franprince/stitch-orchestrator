@@ -54,7 +54,9 @@ export function coordinateWork(
 ) {
   if (loops) loops.turns = worker.turns;
   releases.turns = dependencies.turns = worker.turns;
-  worker.turns.blocked = (repo, flow) => {
+  worker.turns.blocked = (repo, requested) => {
+    // Task-only work has the same project owner as Loop's PR processing.
+    const flow = requested === "task" ? "loop" : requested;
     const batch = worker.findActive().some((b) => b.repo === repo) || !!worker.projectCIWait(repo);
     if (batch) return flow !== "batch";
     if (worker.evaluating(repo)) return true;
