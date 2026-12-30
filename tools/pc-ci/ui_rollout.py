@@ -149,6 +149,21 @@ def ready(site, digest, sha, worker):
     return False
 
 
+# The flock serializes live processes. These journals extend that exclusion
+# through a crash until the owning timer has reconciled its last request.
+UI_IDLE = {"aborted", "done", "reverted", "manual"}
+WORKER_IDLE = {"waiting", "aborted", "done", "reverted"}
+
+
+def read_attempt(path):
+    if not path.exists():
+        return {}
+    state = json.loads(path.read_text())
+    require(isinstance(state, dict) and isinstance(state.get("phase"), str),
+            "Invalid deployment journal " + path.name)
+    return state
+
+
 def save(path, state, phase):
     state["phase"] = phase
     temp = path.with_suffix(".tmp")
@@ -218,11 +233,15 @@ def main():
     with (root / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = root / "attempt.json"
-        state = json.loads(path.read_text()) if path.exists() else {}
+        state = read_attempt(path)
         site = Production()
-        if state and state["phase"] not in {"aborted", "done", "reverted", "manual"}:
+        if state and state["phase"] not in UI_IDLE:
             require(args.apply, "Pending UI recovery")
             return advance(site, path, state, lambda: False)
+        worker = read_attempt(root / "worker-attempt.json")
+        if worker and worker["phase"] not in WORKER_IDLE:
+            print("Waiting for worker recovery")
+            return
         tip = source.tip()
         if args.apply and state.get("tip") == tip:
             return

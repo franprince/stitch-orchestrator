@@ -1,17 +1,20 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
 import agent
 import ui_release as source
+import ui_rollout as ui
 import worker_rollout as worker
 
 LIVE = "a" * 40
 HEAD = "b" * 40
 TIP = "c" * 40
+BEFORE = "d" * 64
 OLD = "sha256:" + "1" * 64
 NEW = "sha256:" + "2" * 64
 
@@ -217,7 +220,7 @@ class Site:
     def inspect(self, digest):
         if digest == NEW and self.failure:
             raise worker.UnhealthyWorker("unhealthy")
-        return ("before", LIVE) if digest == OLD else ("after", self.revision)
+        return (BEFORE, LIVE) if digest == OLD else ("after", self.revision)
 
     def select(self, old, new, previous):
         self.check(old, previous)
@@ -238,8 +241,16 @@ class Rollout(unittest.TestCase):
         self.root = Path(tmp.name)
         self.path = self.root / "worker-attempt.json"
         self.site = Site()
-        self.state = dict(old=OLD, new=NEW, previous="initial", container="before",
+        self.state = dict(old=OLD, new=NEW, previous="initial", container=BEFORE,
                           live=LIVE, sha=HEAD)
+
+    @patch("ui_release.tip", return_value=LIVE)
+    def test_current_manual_release_clears_old_notice_only_when_applying(self, tip):
+        worker.run(self.site, self.root, False)
+        self.assertEqual(self.site.calls, [])
+        with patch.object(self.site, "control", wraps=self.site.control) as control:
+            worker.run(self.site, self.root, True)
+            control.assert_called_once_with(BEFORE, "clear", LIVE)
 
     def read(self):
         return json.loads(self.path.read_text())
@@ -276,6 +287,13 @@ class Rollout(unittest.TestCase):
                 raise source.Cancelled(sha)
             return NEW, (1, 1)
         self.site.revision = TIP
+
+        def checks(sha):
+            if sha != TIP:
+                raise source.Cancelled(sha)
+            return (1, 1)
+
+        verify.side_effect = checks
         with patch("ui_release.release", side_effect=release):
             worker.run(self.site, self.root, True)
             self.assertEqual(tried, [HEAD, "d" * 40, TIP])
@@ -292,6 +310,40 @@ class Rollout(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "No completed push checks"):
             self.path.unlink()
             worker.run(self.site, self.root, True)
+
+    @patch("worker_rollout.candidate", return_value=worker.Candidate((HEAD, TIP), 1))
+    @patch("ui_release.History")
+    @patch("ui_release.tip", return_value=TIP)
+    def test_rerun_of_cancelled_merge_invalidates_fallback_even_when_tip_is_unchanged(self, tip, history, candidate):
+        for when in ("download", "selection"):
+            for outcome in (ValueError("failed"), source.PendingChecks("queued"), (2, 2)):
+                with self.subTest(when=when, outcome=outcome):
+                    self.site = Site()
+                    self.site.revision = TIP
+                    if self.path.exists():
+                        self.path.unlink()
+                    downloaded = False
+
+                    def prefetch(*args, **kwargs):
+                        nonlocal downloaded
+                        downloaded = True
+
+                    def checks(sha):
+                        if sha == TIP:
+                            return 1, 1
+                        if downloaded and (when == "download" or self.site.digest == NEW):
+                            if isinstance(outcome, Exception):
+                                raise outcome
+                            return outcome
+                        raise source.Cancelled("displaced")
+
+                    with patch("ui_release.release", side_effect=lambda sha, worker: (NEW, checks(sha))), \
+                            patch("worker_rollout.prefetch", prefetch), patch("ui_release.verified_run", checks), \
+                            self.assertRaises(ValueError):
+                        worker.run(self.site, self.root, True)
+                    self.assertEqual(self.site.digest, OLD)
+                    expected = [] if when == "download" else ["stage", "lock", "select", "select", "abort"]
+                    self.assertEqual(self.site.calls, expected)
 
     @patch("worker_rollout.time.sleep")
     def test_unhealthy_reverts_and_verified_rollback_releases_gate(self, sleep):
@@ -313,12 +365,47 @@ class Rollout(unittest.TestCase):
                 worker.run(self.site, self.root, True)
         self.assertEqual(self.site.calls, [])
         self.assertFalse(self.path.exists())
-        self.path.write_text(json.dumps(dict(self.state, phase="waiting")))
+        self.path.write_text(json.dumps(dict(self.state, phase="waiting", token="f" * 32)))
         with self.assertRaisesRegex(ValueError, "revision"):
             worker.run(self.site, self.root, True)
         pull.assert_called_with(NEW, HEAD, cached=True)
         self.assertEqual(self.site.calls, [])
         self.assertEqual(self.read()["phase"], "waiting")
+
+    def test_only_one_container_may_mount_the_worker_volume_and_it_must_own_the_service(self):
+        site = object.__new__(worker.WorkerSite)
+        site.service = "worker"
+        container = "1" * 64
+        second = "2" * 64
+        # Run the actual remote shell against a fake Docker CLI. Filtering
+        # by service in docker ps would conceal the other volume user.
+        script = """
+        sudo() {
+            case "$3" in
+              ps) echo "$FIRST"
+                  case "$*" in *--filter*label=*) ;; *) if [ -n "$SECOND" ]; then echo "$SECOND"; fi ;; esac ;;
+              inspect) case "$*" in
+                   *com.docker.swarm.service.name*) echo "$FIRST $IMAGE healthy $REVISION $SERVICE" ;;
+                   *) echo "$FIRST $IMAGE healthy $REVISION" ;;
+                 esac ;;
+              *) exit 2 ;;
+            esac
+        }
+        """
+
+        def remote(cmd):
+            return subprocess.check_output(["sh", "-ec", script + cmd], text=True, env=env)
+
+        env = dict(FIRST=container, SECOND="", IMAGE=source.IMAGE + "@" + OLD,
+                   REVISION=LIVE, SERVICE="worker")
+        with patch("worker_rollout.remote", remote):
+            self.assertEqual(site.replica(OLD), (container, LIVE, "healthy"))
+            env["SECOND"] = second
+            with self.assertRaises(subprocess.CalledProcessError):
+                site.replica(OLD)
+            env.update(SECOND="", SERVICE="other")
+            with self.assertRaisesRegex(ValueError, "Unexpected"):
+                site.replica(OLD)
 
     @patch("worker_rollout.time.sleep")
     @patch("worker_rollout.remote")
@@ -328,7 +415,7 @@ class Rollout(unittest.TestCase):
         site.service = "worker"
         container = "1" * 64
         for health in ("starting", "unhealthy", "healthy"):
-            remote.return_value = f"{container} {source.IMAGE}@{NEW} {health} {HEAD}"
+            remote.return_value = f"{container} {source.IMAGE}@{NEW} {health} {HEAD} worker"
             if health == "starting":
                 with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
                     worker.healthy(site, NEW, HEAD, dict(sha=HEAD, token="2" * 32))
@@ -355,6 +442,47 @@ class Rollout(unittest.TestCase):
             worker.recover(self.site, self.path, self.read())
         worker.recover(self.site, self.path, self.read())
         self.assertEqual(self.site.calls, ["lock", "select", "deploy", "done"])
+
+    @patch("sys.argv", ["rollout", "--apply"])
+    def test_interrupted_ui_finishes_verification_before_worker_can_start(self):
+        # A completed UI deploy still needs to verify the original worker.
+        from test_ui_rollout import Fixture, OLD as UI_OLD, NEW as UI_NEW, LIVE as UI_LIVE, SHA
+        panel = Fixture()
+        path = self.root / "attempt.json"
+        baseline = dict(old=UI_OLD, live=UI_LIVE, previous="base", worker="worker")
+        with patch("ui_rollout.wait_for", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            ui.rollout(panel, path, baseline, SHA, UI_NEW, lambda: True)
+        with patch.dict(os.environ, UI_STATE=str(self.root)), patch("ui_rollout.Production", return_value=panel), \
+                patch("worker_rollout.WorkerSite", return_value=self.site), patch("ui_release.tip", return_value=HEAD), \
+                patch("ui_release.History"), patch("worker_rollout.candidate", return_value=worker.Candidate((HEAD,), 1)), \
+                patch("ui_release.release", return_value=(NEW, (1, 1))), patch("worker_rollout.prefetch"), \
+                patch("ui_release.verified_run", return_value=(1, 1)):
+            worker.main()
+            self.assertEqual(self.site.calls, [])
+            ui.main()
+            self.assertEqual(json.loads(path.read_text())["phase"], "done")
+            self.assertEqual(panel.writes, [UI_NEW])
+            worker.main()
+            self.assertEqual(self.site.calls, ["stage", "lock", "select", "deploy", "done"])
+
+    @patch("sys.argv", ["rollout", "--apply"])
+    def test_ui_yields_to_interrupted_worker_but_not_a_busy_queue(self):
+        self.site.timeout = True
+        with self.assertRaises(TimeoutError):
+            worker.rollout(self.site, self.path, self.state, lambda: True)
+        with patch.dict(os.environ, UI_STATE=str(self.root)), patch("ui_rollout.Production"), \
+                patch("ui_release.tip", return_value=HEAD) as tip, patch("ui_release.History") as history:
+            history.return_value.dashboard.return_value = False
+            history.return_value.latest_ui.return_value = HEAD
+            ui.main()
+            tip.assert_not_called()
+            worker.run(self.site, self.root, True)
+            self.assertEqual(self.read()["phase"], "done")
+            self.assertEqual(self.site.calls, ["lock", "select", "deploy", "done"])
+            self.path.write_text(json.dumps(dict(self.read(), phase="waiting")))
+            ui.main()
+            tip.assert_called_once()
+            self.assertEqual(json.loads((self.root / "attempt.json").read_text())["phase"], "manual")
 
     def test_pre_dispatch_abort_follows_the_volume_but_checks_the_live_revision(self):
         with patch.object(self.site, "inspect", return_value=("replacement", LIVE)), \
@@ -388,11 +516,30 @@ class Rollout(unittest.TestCase):
         self.assertEqual(self.site.calls, ["lock", "select", "select", "abort"])
         self.assertEqual(self.read()["phase"], "aborted")
 
+    def test_manual_image_change_during_final_token_probe_never_dispatches(self):
+        control = self.site.control
+        manual = "sha256:" + "3" * 64
+
+        def changed(container, action, *args):
+            if action == "check" and container == BEFORE:
+                self.site.digest = manual
+            return control(container, action, *args)
+
+        with patch.object(self.site, "control", changed), self.assertRaisesRegex(ValueError, "manual"):
+            worker.rollout(self.site, self.path, self.state, lambda: True)
+        self.assertEqual(self.site.digest, manual)
+        self.assertEqual(self.site.calls, ["lock", "select"])
+        self.assertEqual(self.read()["phase"], "select")
+        # Only the operator can resolve a conflicting target.
+        self.site.digest = OLD
+        worker.run(self.site, self.root, True)
+        self.assertEqual(self.site.calls, ["lock", "select", "abort"])
+
     def test_lost_token_after_selection_prevents_dispatch(self):
         control = self.site.control
 
         def lost(container, action, *args):
-            if action == "check" and container == "before":
+            if action == "check" and container == BEFORE:
                 return "lost"
             return control(container, action, *args)
         with patch.object(self.site, "control", lost), self.assertRaisesRegex(ValueError, "reservation"):
@@ -435,6 +582,18 @@ class Rollout(unittest.TestCase):
             worker.recover(self.site, self.path, self.read())
         self.assertEqual(self.site.calls, ["lock", "select", "deploy", "select", "deploy", "reverted"])
         self.assertEqual(self.read()["phase"], "reverted")
+
+    def test_invalid_journal_cannot_restore_or_release_a_worker(self):
+        attempt = dict(self.state, phase="restore", token="f" * 32, candidate=HEAD)
+        for invalid in (dict(phase="unknown"), dict(token="foreign"), dict(sha="not-a-revision"),
+                        dict(new=OLD), dict(previous=""), dict(live=HEAD), dict(candidate=None), dict(container="invalid")):
+            with self.subTest(invalid=invalid):
+                contents = json.dumps(dict(attempt, **invalid))
+                self.path.write_text(contents)
+                with self.assertRaisesRegex(ValueError, "Invalid worker attempt"):
+                    worker.run(self.site, self.root, True)
+                self.assertEqual(self.path.read_text(), contents)
+                self.assertEqual(self.site.calls, [])
 
     def test_lost_reply_reconciles_the_exact_deploy_once(self):
         self.site.timeout = True

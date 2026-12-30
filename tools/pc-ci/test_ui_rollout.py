@@ -53,8 +53,7 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             history.compatible("other-branch", SHA)
 
-    @patch("ui_release.api")
-    def test_checks_match_real_attempt_and_sha(self, api):
+    def push_attempts(self, api):
         runs, responses = [], {}
         for index, (path, names) in enumerate(source.JOBS.items(), 1):
             runs.append(dict(path=path, head_sha=SHA, head_branch="develop", event="push",
@@ -65,6 +64,12 @@ class Release(unittest.TestCase):
             responses[f"/actions/runs/{index}/attempts/2/jobs?per_page=100"] = dict(
                 jobs=jobs, total_count=len(jobs))
         api.side_effect = lambda path: responses.get(path, dict(total_count=len(runs), workflow_runs=runs))
+        return runs, responses["/actions/runs/2/attempts/2/jobs?per_page=100"]
+
+    @patch("ui_release.api")
+    def test_checks_match_real_attempt_and_sha(self, api):
+        runs, release = self.push_attempts(api)
+        jobs = release["jobs"]
         self.assertEqual(source.verified_run(SHA), (2, 2))
         for key, wrong in (("run_attempt", 1), ("conclusion", "skipped"), ("head_sha", LIVE), ("steps", [])):
             with patch.dict(jobs[0], {key: wrong}), self.assertRaises(ValueError):
@@ -92,6 +97,23 @@ class Release(unittest.TestCase):
             source.verified_run(SHA)
         runs.pop()
         with self.assertRaises(ValueError):
+            source.verified_run(SHA)
+
+    @patch("ui_release.api")
+    def test_cancelled_push_must_not_hide_a_failed_skipped_or_incomplete_job(self, api):
+        runs, release = self.push_attempts(api)
+        runs[1]["conclusion"] = "cancelled"
+        first, second = release["jobs"]
+        second.update(conclusion="cancelled", steps=[])
+        with self.assertRaises(source.Cancelled):
+            source.verified_run(SHA)
+        for invalid in (dict(conclusion="failure"), dict(conclusion="skipped"), dict(steps=[]),
+                        dict(head_sha=LIVE), dict(run_attempt=1), dict(conclusion=None)):
+            with patch.dict(first, invalid), self.assertRaisesRegex(ValueError, "unsuccessful push job"):
+                source.verified_run(SHA)
+        with patch.dict(release, jobs=[first], total_count=1), self.assertRaisesRegex(ValueError, "push job"):
+            source.verified_run(SHA)
+        with patch.dict(release, jobs=[], total_count=0), self.assertRaises(source.Cancelled):
             source.verified_run(SHA)
 
     def test_checksum(self):

@@ -1,7 +1,6 @@
 """Installed on the operator's PC. Hold the worker idle across a verified replacement."""
 import argparse
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -9,18 +8,52 @@ import runpy
 import secrets
 import sys
 import time
-from typing import NamedTuple
+from typing import NamedTuple, Optional, TypedDict
 
 HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME))
 import ui_release as source
 from ui_release import DIGEST, IMAGE, SHA, require
-from ui_rollout import PROBES, TERMINAL, UnhealthyWorker, prefetch, public_health, save, wait_for
+from ui_rollout import (PROBES, TERMINAL, UI_IDLE, WORKER_IDLE, UnhealthyWorker,
+                        prefetch, public_health, read_attempt, save, wait_for)
 
 
 class Candidate(NamedTuple):
     builds: tuple[str, ...]  # Latest backend merge, then equivalent builds in order.
     count: int
+
+
+class WorkerAttempt(TypedDict):
+    phase: str
+    previous: str
+    old: str
+    new: str
+    live: str
+    sha: str
+    candidate: str
+    token: str
+    container: str
+
+
+CONTAINER = re.compile("[a-f0-9]{64}")
+RECOVERY = {"reserve", "select", "deploy", "restore", "rollback", "accept", "accept_rollback"}
+
+
+def load_attempt(path) -> Optional[WorkerAttempt]:
+    state = read_attempt(path)
+    if not state:
+        return None
+    # Before equivalent builds, the selected revision was always the candidate.
+    state.setdefault("candidate", state.get("sha"))
+    require(state["phase"] in WORKER_IDLE | RECOVERY
+            and all(isinstance(state.get(k), str) and state[k] for k in WorkerAttempt.__required_keys__)
+            and all(SHA.fullmatch(state[k]) for k in ("live", "sha", "candidate"))
+            and state["live"] not in (state["sha"], state["candidate"])
+            and all(DIGEST.fullmatch(state[k]) for k in ("old", "new"))
+            and state["old"] != state["new"] and CONTAINER.fullmatch(state["container"])
+            and re.fullmatch("[a-f0-9]{32}", state["token"]),
+            "Invalid worker attempt")
+    return state
 
 
 def backend_input(path):
@@ -102,12 +135,15 @@ class WorkerSite:
 
     def replica(self, digest):
         result = remote(
-            "id=$(sudo -n docker ps -q --no-trunc --filter volume=stitch-orchestrator-state "
-            "--filter label=com.docker.swarm.service.name=" + self.service + ")\n"
+            "ids=$(sudo -n docker ps -q --no-trunc --filter volume=stitch-orchestrator-state)\n"
+            "set -- $ids\n"
+            '[ "$#" -eq 1 ] || exit 1\n'
             "sudo -n docker inspect -f '{{.Id}} {{.Config.Image}} {{.State.Health.Status}} "
-            "{{index .Config.Labels \"org.opencontainers.image.revision\"}}' \"$id\"")
-        container, image, health, revision = result.split()
-        require(re.fullmatch("[a-f0-9]{64}", container) and image == IMAGE + "@" + digest
+            "{{index .Config.Labels \"org.opencontainers.image.revision\"}} "
+            "{{index .Config.Labels \"com.docker.swarm.service.name\"}}' \"$1\"")
+        container, image, health, revision, service = result.split()
+        require(service == self.service and CONTAINER.fullmatch(container)
+                and image == IMAGE + "@" + digest
                 and SHA.fullmatch(revision), "Unexpected running worker")
         return container, revision, health
 
@@ -120,7 +156,7 @@ class WorkerSite:
         return container, revision
 
     def control(self, container, *args):
-        require(re.fullmatch("[a-f0-9]{64}", container)
+        require(CONTAINER.fullmatch(container)
                 and all(re.fullmatch("[a-z0-9]+", a) for a in args), "Invalid worker command")
         return remote(f"sudo -n docker exec -u bun {container} bun --no-env-file "
                       "src/worker-rollout.ts " + " ".join(args))
@@ -162,7 +198,7 @@ def finish(site, path, state, container, result):
     save(path, state, "aborted" if result == "abort" else result)
 
 
-def recover(site, path, state):
+def recover(site, path, state: WorkerAttempt):
     """Before dispatch undo selection. After dispatch only reconcile the recorded title."""
     old, new, previous = state["old"], state["new"], state["previous"]
     title = "Stitch worker " + state["token"]
@@ -236,12 +272,13 @@ def rollout(site, path, state, fresh):
         save(path, state, "select")
         site.select(state["old"], state["new"], state["previous"])
         require(fresh(), "Superseded before deployment")
-        site.check(state["new"], state["previous"])
         # Selecting the next image does not change the running replica. Swarm
         # may have replaced it independently while we verified the push.
         require(site.inspect(state["old"]) == (container, state["live"]), "Worker replica changed")
         require(site.control(container, "check", state["sha"], state["token"]) == "confirmed",
                 "Unconfirmed reservation before deployment")
+        # Dokploy resolves the configured image when it receives the POST.
+        site.check(state["new"], state["previous"])
     except Exception:
         recover(site, path, state)
         raise
@@ -252,10 +289,14 @@ def rollout(site, path, state, fresh):
 
 def run(site, root, apply):
     path = root / "worker-attempt.json"
-    last = json.loads(path.read_text()) if path.exists() else {}
-    if last and last["phase"] not in {"waiting", "aborted", "done", "reverted"}:
+    last = load_attempt(path)
+    if last and last["phase"] not in WORKER_IDLE:
         require(apply, "Worker recovery pending")
         return recover(site, path, last)
+    panel = read_attempt(root / "attempt.json")
+    if panel and panel["phase"] not in UI_IDLE:
+        print("Waiting for UI recovery")
+        return
     old = site.config()
     latest = site.history()[0]
     require(latest["status"] == "done", "Worker deployment not settled")
@@ -263,18 +304,14 @@ def run(site, root, apply):
     site.check(old, previous)
     container, live = site.inspect(old)
     tip = source.tip()
-    if tip == live:
-        print("Worker current", live)
-        return
-    history = source.History(root / "history.git")
-    change = candidate(history, live, tip)
+    change = None if tip == live else candidate(source.History(root / "history.git"), live, tip)
     if not change:
-        print("Manual or no worker change", tip)
+        print("Worker current" if tip == live else "Manual or no worker change", tip)
         if apply and source.tip() == tip:
             site.control(container, "clear", live)
         return
     target = change.builds[0]
-    if last.get("phase") == "reverted" and last.get("candidate", last["sha"]) == target:
+    if last and last["phase"] == "reverted" and last["live"] == live and last["candidate"] == target:
         print("Already reverted", last["sha"])
         return
     sha, new, key = published(change.builds)
@@ -282,16 +319,29 @@ def run(site, root, apply):
     print("Verified worker candidate", sha, new, change.count)
     if not apply:
         return
-    cached = last.get("phase") == "waiting" and last.get("new") == new
+    cached = last is not None and last["phase"] == "waiting" and last["new"] == new
     prefetch(new, sha, cached=cached)
-    require(source.tip() == tip, "Superseded during download")
+
+    def fresh():
+        # A rerun can invalidate a skipped merge without moving develop.
+        for skipped in change.builds:
+            if skipped == sha:
+                return source.verified_run(sha) == key and source.tip() == tip
+            try:
+                source.verified_run(skipped)
+            except source.Cancelled:
+                continue
+            return False  # An earlier equivalent build is now eligible.
+        return False
+
+    require(fresh(), "Superseded during download")
     staged = site.control(container, "stage", sha, live, str(change.count))
     if staged in {"done", "reverted"}:
         return
     require(staged == "staged", "Unconfirmed worker queue")
     state = dict(old=old, live=live, new=new, sha=sha, candidate=target, previous=previous,
                  container=container)
-    rollout(site, path, state, lambda: source.verified_run(sha) == key and source.tip() == tip)
+    rollout(site, path, state, fresh)
 
 
 def main():

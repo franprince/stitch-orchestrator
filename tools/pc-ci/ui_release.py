@@ -134,17 +134,22 @@ def verified_run(sha):
         if row["status"] in ("queued", "in_progress", "waiting", "pending", "requested"):
             pending.append(path)
             continue
-        if row["status"] == "completed" and row["conclusion"] == "cancelled":
-            cancelled.append(path)
-            continue
-        require(row["status"] == "completed" and row["conclusion"] == "success",
+        require(row["status"] == "completed" and row["conclusion"] in ("success", "cancelled"),
                 "Unsuccessful push checks")
+        interrupted = row["conclusion"] == "cancelled"
         result = api("/actions/runs/%d/attempts/%d/jobs?per_page=100" % key)
         jobs = result["jobs"]
+        if interrupted:
+            cancelled.append(path)
+            # A displaced pending run never received a runner. Once jobs
+            # exist, check the complete attempt, including partial failures.
+            if not jobs and result["total_count"] == 0:
+                continue
         require(len(jobs) == result["total_count"] == len(JOBS[path])
                 and {j["name"] for j in jobs} == JOBS[path]
-                and all(j["conclusion"] == "success" and j["head_sha"] == sha and j["steps"]
-                        and (j["run_id"], j["run_attempt"]) == key for j in jobs),
+                and all(j["head_sha"] == sha and (j["run_id"], j["run_attempt"]) == key
+                        and ((j["conclusion"] == "success" and j["steps"])
+                             or (interrupted and j["conclusion"] == "cancelled")) for j in jobs),
                 "Missing or unsuccessful push job")
     # A cancellation only allows an equivalent later build once all other
     # evidence is accounted for, regardless of GitHub's result ordering.
