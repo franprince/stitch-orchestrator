@@ -110,6 +110,23 @@ test.each(testDirs)(
   },
 );
 
+test("commands spawned without env do not get the .env credentials", () => {
+  // The spawned Bun must not read the .env itself.
+  const { code, output } = run(`
+    const print = [process.execPath, "--no-env-file", "-e", "console.log(Object.keys(process.env).join())"];
+    const outputs = [
+      Bun.spawnSync(print).stdout.toString(),
+      Bun.spawnSync({ cmd: print }).stdout.toString(),
+      await new Response(Bun.spawn(print).stdout).text(),
+    ];
+    for (const names of outputs) {
+      expect(names).toContain("PATH");
+      expect(${JSON.stringify(dummies)}.filter((name) => names.trim().split(",").includes(name))).toEqual([]);
+    }`);
+  expect(output).toContain("1 pass");
+  expect(code).toBe(0);
+});
+
 test("the error is readable when colors are forced", () => {
   const { code, output } = run(`await fetch("${outside}");`, ".", { FORCE_COLOR: "1" });
   expect(code).not.toBe(0);

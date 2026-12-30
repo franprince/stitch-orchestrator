@@ -9,6 +9,21 @@ const credential =
   /(?:^|_)(?:TOKEN|SECRET|PASSWORD|KEY|KEY_ID|CLIENT_ID|ROUTINE_ID)$|^STITCH_SSH$/i;
 for (const name of Object.keys(process.env)) if (credential.test(name)) delete process.env[name];
 
+// Bun starts a command with the launch environment unless env is passed, so
+// default env to process.env, which no longer holds the credentials.
+type SpawnEnv = { env?: Record<string, string | undefined> };
+const reduced = <T extends SpawnEnv>(options: T) => ({
+  ...options,
+  env: options.env ?? process.env,
+});
+const { spawn, spawnSync } = Bun;
+Bun.spawn = ((first: string[] | (SpawnEnv & { cmd: string[] }), options: SpawnEnv = {}) =>
+  Array.isArray(first) ? spawn(first, reduced(options)) : spawn(reduced(first))) as typeof spawn;
+Bun.spawnSync = ((first: string[] | (SpawnEnv & { cmd: string[] }), options: SpawnEnv = {}) =>
+  Array.isArray(first)
+    ? spawnSync(first, reduced(options))
+    : spawnSync(reduced(first))) as typeof spawnSync;
+
 const localHosts = new Set(["localhost", "127.0.0.1", "[::1]", "0.0.0.0"]);
 const localSchemes = new Set(["data:", "blob:", "file:"]);
 const realFetch = globalThis.fetch;
@@ -37,30 +52,17 @@ globalThis.fetch = Object.assign(
   },
 );
 
-// Bun.fetch cannot be wrapped, so refuse to run project code that uses it.
+// Bun.fetch cannot be wrapped, so refuse to run while project code uses it.
 function refuseBunFetch(path: string, contents: string) {
   const found = bunFetches(path, contents);
   if (!found.length) return;
-  const message = found.join(", ") + " uses Bun's own fetch. Use the global fetch.";
-  blocked.push(message);
-  throw new Error(message);
+  throw new Error(found.join(", ") + " uses Bun's own fetch. Use the global fetch.");
 }
 
-// Check each TypeScript file as it loads, so a run parses only what it uses.
-Bun.plugin({
-  name: "test-guard",
-  setup(build) {
-    build.onLoad({ filter: /^(?!.*[\\/]node_modules[\\/]).*\.[cm]?tsx?$/ }, ({ path }) => {
-      const contents = readFileSync(path, "utf8");
-      refuseBunFetch(path, contents);
-      return { contents, loader: path.endsWith("x") ? "tsx" : "ts" };
-    });
-  },
-});
-
-// Bun plugins break CommonJS exports, so check the JavaScript files up front.
+// Check every project file up front. A loader plugin could check only the files
+// a run uses, but Bun stops watching files a plugin loads, which breaks --watch.
 const root = join(import.meta.dir, "..");
-for (const path of new Bun.Glob("**/*.{js,jsx,cjs,mjs}").scanSync({ cwd: root }))
+for (const path of new Bun.Glob("**/*.{js,jsx,ts,tsx,cjs,mjs,cts,mts}").scanSync({ cwd: root }))
   if (!/(?:^|[\\/])node_modules[\\/]/.test(path))
     refuseBunFetch(path, readFileSync(join(root, path), "utf8"));
 
