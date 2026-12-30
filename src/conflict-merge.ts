@@ -4,10 +4,10 @@ import { join } from "node:path";
 import { inspectConcurrency } from "./batch-limits";
 import { changesRequested, reviewable, sourceScope, writablePR } from "./candidate";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
-import type { Conflict, ConflictModels, Family } from "./conflict-model";
 import { blobHash, readBlob } from "./equivalence";
 import type { API } from "./github";
 import { publishCorrection } from "./original-pr";
+import type { Conflict, ConflictModels, Family } from "./review/conflict-model";
 import { oid } from "./review-patch";
 
 export type Target = { repo: string; num: number; sha: string };

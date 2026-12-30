@@ -4,7 +4,7 @@ import { dashboardUI } from "./dashboard-ui";
 import { GitHubLogin } from "./oauth";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
-import { dashboardAssets } from "./ui/frame";
+import { dashboardAssets, uiText } from "./ui/frame";
 import { Worker } from "./worker";
 
 const origin = "http://worker:3180";
@@ -20,7 +20,7 @@ const request = (path = "/dashboard", method = "GET") =>
     },
   });
 
-test("standalone UI uses only the worker session and matches the authenticated page", async () => {
+function authenticatedDashboard() {
   const worker = new Worker(new Queue());
   const panel = new Dashboard(
     worker,
@@ -36,6 +36,11 @@ test("standalone UI uses only the worker session and matches the authenticated p
     expect(options.headers).toEqual({ cookie, accept: "application/json" });
     return panel.handle(new Request(url, options));
   });
+  return { panel, render };
+}
+
+test("standalone UI uses only the worker session and matches the authenticated page", async () => {
+  const { panel, render } = authenticatedDashboard();
   const response = await render(request("/dashboard?repo=ignored"));
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toBe("private, no-store");
@@ -142,4 +147,159 @@ test("invalid origins, missing snapshots and unsafe form values fail closed", as
     expect(response.status).toBe(503);
     expect(await response.text()).not.toContain("private detail");
   }
+});
+
+test("bundled dashboard UI separates HTTP 400 validation errors from HTTP 409 stale locks and normalizes leading zeros", async () => {
+  const worker = new Worker(new Queue());
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    ["demo"],
+    [],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  panel.sessions.set(session, { csrf: token, expires: Date.now() + 60_000 });
+  const render = dashboardUI(origin, async (url, options) =>
+    panel.handle(new Request(url, options)),
+  );
+
+  const jsRes = await render(request(dashboardAssets.dashboardJs.queryPath));
+  expect(jsRes.status).toBe(200);
+  const js = await jsRes.text();
+  expect(js).toContain('outcome: "validation_error"');
+  expect(js).toContain("staleStatuses: [409]");
+  expect(js).not.toContain('if (form.dataset.busy === "1" || mutation.isLocked()) return;');
+
+  const postWorker = (fields: Record<string, string>) =>
+    panel.handle(
+      new Request("https://stitch.franprince.dev/dashboard/worker", {
+        method: "POST",
+        headers: {
+          cookie,
+          origin: "https://stitch.franprince.dev",
+          accept: "application/json",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ csrf: token, ...fields }),
+      }),
+    );
+
+  // Leading zero "05" normalizes cleanly to 5 without HTTP 400.
+  const okRes = await postWorker({ action: "save", revision: "0", limit: "05" });
+  expect(okRes.status).toBe(200);
+  expect((await okRes.json()).snapshot.quota.limit).toBe(5);
+
+  // Out-of-range value returns HTTP 400 with inline validation message.
+  const badRes = await postWorker({ action: "save", revision: "1", limit: "10000" });
+  expect(badRes.status).toBe(400);
+  expect(await badRes.json()).toMatchObject({ result: "invalid", error: "Límites inválidos" });
+
+  // Stale revision still returns HTTP 409.
+  const staleRes = await postWorker({ action: "save", revision: "0", limit: "6" });
+  expect(staleRes.status).toBe(409);
+  expect(await staleRes.json()).toMatchObject({ result: "stale" });
+});
+
+test("dashboard markup unifies unassigned toggle, decouples sort from filters, and renders chip container", async () => {
+  const { render } = authenticatedDashboard();
+  const html = await (await render(request())).text();
+  expect(html).not.toContain('id="unassigned"');
+  expect(html).toContain('id="map-current"');
+  expect(html).toContain('id="loose"');
+  expect(html).toContain('id="search-clear"');
+  expect(html).toContain('id="filter-chips"');
+  const orderIdx = html.indexOf('id="order"');
+  const filtersIdx = html.indexOf('id="filters"');
+  expect(orderIdx).toBeGreaterThan(-1);
+  expect(filtersIdx).toBeGreaterThan(orderIdx);
+});
+
+test("mobile filter bottom sheet markup, styles, and Loop search parity controls are rendered", async () => {
+  const { render } = authenticatedDashboard();
+  const html = await (await render(request())).text();
+  expect(html).toContain('id="filters-backdrop"');
+  expect(html).toContain('id="filters-sheet"');
+  expect(html).toContain('id="filters-title"');
+  expect(html).toContain('id="filters-close"');
+  expect(html).toContain('id="filters-apply"');
+  expect(html).toContain(">Aplicar<");
+  expect(html).toContain('id="loop-search-clear"');
+  expect(html).toContain(
+    'id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" aria-keyshortcuts="/"',
+  );
+  const css = uiText("panel.css");
+  expect(css).toContain("@media (max-width: 760px)");
+  expect(css).toContain("#filters[open] .filter-backdrop");
+  expect(css).toContain("#filters[open] .popover");
+});
+
+test("#help renders search, four topic tabs, plain-language default copy, and collapsed Detalles técnicos disclosures", async () => {
+  const { render } = authenticatedDashboard();
+  const page = await (await render(request())).text();
+
+  const helpButtons = page.match(/<button[^>]*data-help[^>]*>/g) ?? [];
+  expect(helpButtons.length).toBeGreaterThanOrEqual(4);
+  for (const tag of helpButtons) {
+    expect(tag).toContain('aria-haspopup="dialog"');
+    expect(tag).toMatch(/data-help-topic="(resumen|loops|lotes|metricas|auto)"/);
+  }
+  expect(page).toContain('data-help data-help-topic="lotes"');
+  expect(page).toContain('data-help data-help-topic="resumen"');
+
+  const helpMatch = page.match(/<dialog id="help"[\s\S]*?<\/dialog>/);
+  expect(helpMatch).toBeTruthy();
+  const helpHtml = helpMatch![0];
+
+  expect(helpHtml).toContain('id="help-search"');
+  expect(helpHtml).toContain('id="help-clear"');
+  expect(helpHtml).toContain('id="help-empty"');
+  expect(helpHtml).toContain('id="batch-rule"');
+  expect(helpHtml).toContain('<ol class="steps">');
+  expect(helpHtml.match(/<dl class="guide">/g)?.length).toBe(2);
+
+  for (const topic of ["resumen", "loops", "lotes", "metricas"]) {
+    expect(helpHtml).toContain(`data-topic="${topic}"`);
+    expect(helpHtml).toContain(`data-help-panel="${topic}"`);
+  }
+
+  // Inaccurate UI claim and internal Python AST heuristics are completely removed
+  expect(helpHtml).not.toContain("reintentar descartes");
+  expect(helpHtml).not.toContain("EXPECTED_");
+  expect(helpHtml).not.toContain("pytest.raises");
+  expect(helpHtml).toContain("Reintentar consulta");
+  expect(helpHtml).toContain("Errores de carga y reintentos");
+  expect(helpHtml).toContain("vuelve a aplicar y consultar el cambio que falló");
+  expect(helpHtml).toContain("refresca el alcance visible");
+
+  // Technical disclosures are native <details> collapsed by default
+  const detailsBlocks = helpHtml.match(/<details\b[^>]*>[\s\S]*?<\/details>/g) ?? [];
+  expect(detailsBlocks.length).toBeGreaterThanOrEqual(4);
+  for (const block of detailsBlocks) {
+    expect(block).not.toMatch(/<details\b[^>]*\bopen\b/);
+    expect(block).toContain("Detalles técnicos");
+  }
+
+  // Default visible HTML keeps closed <details> summaries and omits only collapsible bodies
+  const defaultVisibleHtml = helpHtml.replace(
+    /<details\b[^>]*>[\s\S]*?<\/details>/g,
+    (block) => block.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? "",
+  );
+  expect(defaultVisibleHtml).toContain("Detalles técnicos");
+  expect(defaultVisibleHtml).not.toContain("HTTP 429");
+  expect(defaultVisibleHtml).not.toContain("Retry-After");
+  expect(defaultVisibleHtml).not.toContain("80 °C");
+  expect(defaultVisibleHtml).not.toContain("stitch-ci");
+  expect(defaultVisibleHtml).not.toContain("<code>advice</code>");
+  expect(defaultVisibleHtml).not.toContain("<code>history</code>");
+
+  // Technical specs remain searchable inside collapsed Detalles técnicos bodies
+  const collapsedDetailsBodies = detailsBlocks
+    .map((block) => block.replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/, ""))
+    .join("\n");
+  expect(collapsedDetailsBodies).toContain("HTTP 429");
+  expect(collapsedDetailsBodies).toContain("Retry-After");
+  expect(collapsedDetailsBodies).toContain("80 °C");
+  expect(collapsedDetailsBodies).toContain("stitch-ci");
+  expect(collapsedDetailsBodies).toContain("<code>repo</code>");
+  expect(collapsedDetailsBodies).toContain("<code>page</code>");
 });

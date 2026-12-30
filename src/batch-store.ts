@@ -1,13 +1,85 @@
-import type { Database } from "bun:sqlite";
+import type { Database, Statement } from "bun:sqlite";
 import type { EligibilityStatus } from "./eligibility";
 import type { Repo } from "./queue";
+import { scopeBackoff, scopePending } from "./review/contract";
 import { activePendingSql, activeSql, pendingSql } from "./schema";
 import type { Batch } from "./worker";
 
 const heldSql = "'hold','recovering','waiting','observing'";
+const ROWID_CHUNK_SIZE = 500;
 
 interface BatchRow {
   data: string;
+}
+
+interface BatchIndexEntry {
+  id: string;
+  rowid: number;
+  repo: Repo;
+  prs: number[];
+}
+
+interface RepoPrIndex {
+  prToRowids: Map<number, Set<number>>;
+  prMaxRowid: Map<number, number>;
+  byId: Map<string, BatchIndexEntry>;
+}
+
+interface IndexTrackingStatements {
+  dataVersionStmt: Statement<{ data_version: number }, []>;
+  genStmt: Statement<{ gen: number }, []>;
+  rowidByIdStmt: Statement<{ rowid: number }, [string]>;
+  buildRepoIndexStmt: Statement<{ rowid: number; id: string; pr: number | null }, [string]>;
+}
+
+function extractBatchPrs(items: unknown): number[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<number>();
+  for (const item of items) {
+    if (item && typeof item === "object") {
+      const pr = (item as { pr?: unknown }).pr;
+      if (typeof pr === "number" && Number.isFinite(pr)) seen.add(pr);
+    }
+  }
+  return [...seen];
+}
+
+function removeBatchFromRepoIndex(index: RepoPrIndex, batchId: string): boolean {
+  const existing = index.byId.get(batchId);
+  if (!existing) return false;
+  index.byId.delete(batchId);
+  for (const pr of existing.prs) {
+    const rowids = index.prToRowids.get(pr);
+    if (!rowids) continue;
+    rowids.delete(existing.rowid);
+    if (!rowids.size) {
+      index.prToRowids.delete(pr);
+      index.prMaxRowid.delete(pr);
+    } else if (index.prMaxRowid.get(pr) === existing.rowid) {
+      let maxRowid = -Infinity;
+      for (const rowid of rowids) {
+        if (rowid > maxRowid) maxRowid = rowid;
+      }
+      index.prMaxRowid.set(pr, maxRowid);
+    }
+  }
+  return true;
+}
+
+function addBatchToRepoIndex(index: RepoPrIndex, entry: BatchIndexEntry): void {
+  index.byId.set(entry.id, entry);
+  for (const pr of entry.prs) {
+    let rowids = index.prToRowids.get(pr);
+    if (!rowids) {
+      rowids = new Set<number>();
+      index.prToRowids.set(pr, rowids);
+    }
+    rowids.add(entry.rowid);
+    const prevMax = index.prMaxRowid.get(pr);
+    if (prevMax === undefined || entry.rowid > prevMax) {
+      index.prMaxRowid.set(pr, entry.rowid);
+    }
+  }
 }
 
 export type NewerBatchLookup = (b: Batch) => boolean;
@@ -53,7 +125,148 @@ export function newerBatchLookup(history: Batch[]): NewerBatchLookup {
 }
 
 export class BatchStore {
+  private readonly repoIndexes = new Map<Repo, RepoPrIndex>();
+  private tracking: IndexTrackingStatements | undefined;
+  private cachedDataVersion = -1;
+  private cachedGen = -1;
+
   constructor(private readonly db: Database) {}
+
+  private ensureTempTracking(): IndexTrackingStatements {
+    if (this.tracking) return this.tracking;
+    this.db.run(`
+      CREATE TEMP TABLE IF NOT EXISTS _batch_store_gen(
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        gen INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO temp._batch_store_gen(id, gen) VALUES(1, 0);
+      CREATE TEMP TRIGGER IF NOT EXISTS _batch_store_gen_ins
+        AFTER INSERT ON main.batches
+        BEGIN UPDATE _batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
+      CREATE TEMP TRIGGER IF NOT EXISTS _batch_store_gen_upd
+        AFTER UPDATE ON main.batches
+        BEGIN UPDATE _batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
+      CREATE TEMP TRIGGER IF NOT EXISTS _batch_store_gen_del
+        AFTER DELETE ON main.batches
+        BEGIN UPDATE _batch_store_gen SET gen = gen + 1 WHERE id = 1; END;
+    `);
+    const tracking: IndexTrackingStatements = {
+      dataVersionStmt: this.db.query<{ data_version: number }, []>("PRAGMA data_version"),
+      genStmt: this.db.query<{ gen: number }, []>(
+        "SELECT gen FROM temp._batch_store_gen WHERE id = 1",
+      ),
+      rowidByIdStmt: this.db.query<{ rowid: number }, [string]>(
+        "SELECT rowid FROM batches WHERE id = ?",
+      ),
+      buildRepoIndexStmt: this.db.query<{ rowid: number; id: string; pr: number | null }, [string]>(
+        `SELECT
+           b.rowid AS rowid,
+           b.id AS id,
+           CASE
+             WHEN j.type = 'object' AND typeof(json_extract(j.value, '$.pr')) IN ('integer', 'real')
+             THEN json_extract(j.value, '$.pr')
+             ELSE NULL
+           END AS pr
+         FROM batches b
+         LEFT JOIN json_each(
+           CASE WHEN json_type(b.data, '$.items') = 'array' THEN json_extract(b.data, '$.items') ELSE '[]' END
+         ) AS j ON j.type = 'object'
+         WHERE json_extract(b.data, '$.repo') = ?`,
+      ),
+    };
+    if (!this.db.inTransaction) {
+      this.tracking = tracking;
+    }
+    return tracking;
+  }
+
+  private readVersions(tracking = this.ensureTempTracking()): { dataVersion: number; gen: number } {
+    const dataVersion = tracking.dataVersionStmt.get()?.data_version ?? 0;
+    const gen = tracking.genStmt.get()?.gen ?? 0;
+    return { dataVersion, gen };
+  }
+
+  private buildRepoIndex(repo: Repo, tracking = this.ensureTempTracking()): RepoPrIndex {
+    const prToRowids = new Map<number, Set<number>>();
+    const prMaxRowid = new Map<number, number>();
+    const byId = new Map<string, BatchIndexEntry>();
+    const prSetsById = new Map<string, Set<number>>();
+
+    const rows = tracking.buildRepoIndexStmt.all(repo);
+    for (const row of rows) {
+      let entry = byId.get(row.id);
+      let prSet = prSetsById.get(row.id);
+      if (!entry || !prSet) {
+        entry = { id: row.id, rowid: row.rowid, repo, prs: [] };
+        byId.set(row.id, entry);
+        prSet = new Set<number>();
+        prSetsById.set(row.id, prSet);
+      }
+      if (typeof row.pr === "number" && Number.isFinite(row.pr) && !prSet.has(row.pr)) {
+        prSet.add(row.pr);
+        entry.prs.push(row.pr);
+        let rowids = prToRowids.get(row.pr);
+        if (!rowids) {
+          rowids = new Set<number>();
+          prToRowids.set(row.pr, rowids);
+        }
+        rowids.add(row.rowid);
+        const prevMax = prMaxRowid.get(row.pr);
+        if (prevMax === undefined || row.rowid > prevMax) {
+          prMaxRowid.set(row.pr, row.rowid);
+        }
+      }
+    }
+
+    return { prToRowids, prMaxRowid, byId };
+  }
+
+  private ensureRepoIndex(repo: Repo, allowCache = !this.db.inTransaction): RepoPrIndex {
+    const tracking = this.ensureTempTracking();
+    if (!allowCache || !this.tracking) {
+      return this.buildRepoIndex(repo, tracking);
+    }
+    const { dataVersion, gen } = this.readVersions(tracking);
+    if (dataVersion !== this.cachedDataVersion || gen !== this.cachedGen) {
+      this.repoIndexes.clear();
+      this.cachedDataVersion = dataVersion;
+      this.cachedGen = gen;
+    }
+    let index = this.repoIndexes.get(repo);
+    if (!index) {
+      index = this.buildRepoIndex(repo, tracking);
+      this.repoIndexes.set(repo, index);
+    }
+    return index;
+  }
+
+  private applyBatchWrite(b: Batch, batchId = b.id): void {
+    if (this.db.inTransaction || !this.repoIndexes.size) return;
+    const { dataVersion, gen } = this.readVersions();
+    if (dataVersion !== this.cachedDataVersion || gen !== this.cachedGen + 1) {
+      this.repoIndexes.clear();
+      this.cachedDataVersion = dataVersion;
+      this.cachedGen = gen;
+      return;
+    }
+    for (const index of this.repoIndexes.values()) {
+      removeBatchFromRepoIndex(index, batchId);
+    }
+    const targetIndex = this.repoIndexes.get(b.repo);
+    if (targetIndex) {
+      const tracking = this.ensureTempTracking();
+      const row = tracking.rowidByIdStmt.get(batchId);
+      if (row) {
+        addBatchToRepoIndex(targetIndex, {
+          id: batchId,
+          rowid: row.rowid,
+          repo: b.repo,
+          prs: extractBatchPrs(b.items),
+        });
+      }
+    }
+    this.cachedGen = gen;
+  }
 
   recordEligibility(
     repo: Repo,
@@ -124,42 +337,44 @@ export class BatchStore {
   listForPRs(repo: Repo, prs: Iterable<number>): Batch[] {
     const unique = [...new Set(prs)];
     if (!unique.length) return [];
-    const buildQuery = (columns: string, count: number, orderBy = "") => {
-      const qs = Array(count).fill("?").join(",");
-      return `SELECT ${columns}
-         FROM batches b
-         WHERE json_extract(b.data, '$.repo') = ?
-           AND json_type(b.data, '$.items') = 'array'
-           AND EXISTS (
-             SELECT 1
-             FROM json_each(b.data, '$.items') AS j
-             WHERE j.type = 'object'
-               AND json_extract(j.value, '$.pr') IN (${qs})
-           )${orderBy ? `\n         ${orderBy}` : ""}`;
-    };
-    const chunkSize = 500;
-    if (unique.length <= chunkSize) {
-      return parseBatches(
-        this.db
-          .query<BatchRow, (Repo | number)[]>(
-            buildQuery("b.data", unique.length, "ORDER BY b.rowid DESC"),
+    const read = (allowCache: boolean): Batch[] => {
+      const index = this.ensureRepoIndex(repo, allowCache);
+      const matchingRowids = new Set<number>();
+      for (const pr of unique) {
+        const rowids = index.prToRowids.get(pr);
+        if (!rowids) continue;
+        for (const rowid of rowids) matchingRowids.add(rowid);
+      }
+      if (!matchingRowids.size) return [];
+      const sortedRowids = [...matchingRowids].sort((a, b) => b - a);
+      if (sortedRowids.length <= ROWID_CHUNK_SIZE) {
+        const qs = Array(sortedRowids.length).fill("?").join(",");
+        return parseBatches(
+          this.db
+            .query<BatchRow, number[]>(
+              `SELECT data FROM batches WHERE rowid IN (${qs}) ORDER BY rowid DESC`,
+            )
+            .all(...sortedRowids),
+        );
+      }
+      const results: Batch[] = [];
+      for (let i = 0; i < sortedRowids.length; i += ROWID_CHUNK_SIZE) {
+        const chunk = sortedRowids.slice(i, i + ROWID_CHUNK_SIZE);
+        const qs = Array(chunk.length).fill("?").join(",");
+        const rows = this.db
+          .query<BatchRow, number[]>(
+            `SELECT data FROM batches WHERE rowid IN (${qs}) ORDER BY rowid DESC`,
           )
-          .all(repo, ...unique),
-      );
+          .all(...chunk);
+        for (const row of rows) results.push(parseBatch(row));
+      }
+      return results;
+    };
+    if (this.db.inTransaction) {
+      return read(false);
     }
-    const byRowId = new Map<number, string>();
-    for (let i = 0; i < unique.length; i += chunkSize) {
-      const chunk = unique.slice(i, i + chunkSize);
-      const found = this.db
-        .query<{ rowid: number; data: string }, (Repo | number)[]>(
-          buildQuery("b.rowid AS rowid, b.data", chunk.length),
-        )
-        .all(repo, ...chunk);
-      for (const row of found) byRowId.set(row.rowid, row.data);
-    }
-    return [...byRowId.entries()]
-      .sort((a, b) => b[0] - a[0])
-      .map(([, data]) => JSON.parse(data) as Batch);
+    this.ensureTempTracking();
+    return this.db.transaction(() => read(true))();
   }
 
   findActive() {
@@ -291,17 +506,15 @@ export class BatchStore {
   }
 
   hasNewerBatchForPRs(b: Batch) {
-    const prs = new Set(b.items.map((i) => i.pr));
-    if (!prs.size) return false;
-    const rows = this.db
-      .query<BatchRow, [string, string]>(
-        `SELECT data FROM batches
-         WHERE json_extract(data, '$.repo') = ?
-           AND rowid > (SELECT rowid FROM batches WHERE id = ?)
-         ORDER BY rowid DESC`,
-      )
-      .all(b.repo, b.id);
-    return rows.some((row) => parseBatch(row).items.some((i) => prs.has(i.pr)));
+    if (!b.items.length) return false;
+    const index = this.ensureRepoIndex(b.repo);
+    const entry = index.byId.get(b.id);
+    if (!entry) return false;
+    for (const item of b.items) {
+      const maxRowid = index.prMaxRowid.get(item.pr);
+      if (maxRowid !== undefined && maxRowid > entry.rowid) return true;
+    }
+    return false;
   }
 
   hasPendingOrRecovering(repos: Repo[]) {
@@ -334,6 +547,7 @@ export class BatchStore {
           b.direct ? b.head! : null,
         ]);
     })();
+    this.applyBatchWrite(b);
   }
 
   replaceIfCurrent(id: string, original: string, next: Batch) {
@@ -343,6 +557,7 @@ export class BatchStore {
       original,
     ]);
     if (!result.changes) throw Error("Recovery already claimed");
+    this.applyBatchWrite(next, id);
   }
 
   tracksIntegration(repo: Repo, id: string, pr: number) {
@@ -359,7 +574,7 @@ export class BatchStore {
       `DELETE FROM pr_eligibility WHERE updated < ? AND NOT EXISTS (
       SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
       AND j.sha=pr_eligibility.sha AND j.active=1 AND j.state='queued'
-      AND json_extract(pr_eligibility.data,'$.reason') IN ('astra-pending','astra-backoff','scope-repair')
+      AND json_extract(pr_eligibility.data,'$.reason') IN ('${scopePending}','${scopeBackoff}','scope-repair')
     )`,
       [Date.now() - 5 * 60_000],
     );
@@ -388,21 +603,5 @@ export class BatchStore {
       "DELETE FROM pr_eligibility WHERE repo=? AND num=? AND sha=? AND json_extract(data,'$.reason')='scope-repair'",
       [r, num, sha],
     );
-  }
-
-  deferredScopes(repo: Repo) {
-    return this.db
-      .query<{ num: number; sha: string }, [string, number]>(
-        `SELECT j.num,j.sha FROM jobs j LEFT JOIN pr_eligibility e
-      ON e.repo=j.repo AND e.num=j.num AND e.sha=j.sha
-      WHERE j.repo=? AND j.active=1 AND j.draft=0 AND j.state='queued' AND
-      (json_extract(e.data,'$.reason') IN ('astra-pending','astra-backoff')
-       OR ((e.num IS NULL OR (e.updated<? AND
-          (json_extract(e.data,'$.reasons[0]')='astra-manual' OR json_extract(e.data,'$.reason')='scope-repair'))) AND EXISTS (
-         SELECT 1 FROM astra_scope_details d JOIN astra_scope s ON s.id=d.id
-         WHERE d.repo=j.repo AND d.num=j.num AND d.head=j.sha AND s.verdict='manual'
-       ))) ORDER BY e.updated,j.created,j.num LIMIT 15`,
-      )
-      .all(repo, Date.now() - 120000);
   }
 }

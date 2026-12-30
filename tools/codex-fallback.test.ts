@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { poll } from "./codex-fallback";
+import { dispatch, poll } from "./codex-fallback";
 
 const job = {
   id: "a".repeat(64),
@@ -87,4 +87,37 @@ test("PC accepts each Loop role and sends only the evidence to the CLI", async (
     );
     expect(status).toBe("confirmed");
   }
+});
+
+test("rolling PC dispatch fills four slots and replaces a fast review before a slow one ends", async () => {
+  const slow = Promise.withResolvers<void>();
+  let claims = 0,
+    active = 0,
+    peak = 0,
+    confirmed = 0;
+  const started: number[] = [];
+  await dispatch(
+    async (cmd) => {
+      if (cmd === "complete") {
+        confirmed++;
+        return true;
+      }
+      if (claims === 5) return null;
+      const n = ++claims;
+      return { ...job, id: n.toString().padStart(64, "0"), change: { n } };
+    },
+    async ({ change }) => {
+      const { n } = change as { n: number };
+      started.push(n);
+      peak = Math.max(peak, ++active);
+      if (n === 5) slow.resolve();
+      if (n !== 4) await slow.promise;
+      active--;
+      return { review: "{}", durationMs: 1, model: "codex" };
+    },
+    () => {},
+  );
+  expect(started).toEqual([1, 2, 3, 4, 5]);
+  expect(peak).toBe(4);
+  expect(confirmed).toBe(5);
 });

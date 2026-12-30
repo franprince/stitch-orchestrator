@@ -30,3 +30,50 @@ Reuse the protected recovery route and the worker queue, serializing with poller
 ## Loops URL filter persistence
 
 12. For criteria 16–17, add `serializeUrl(next)` and `hydrateUrl(urlParams)` to `createLoopPanel()` in `src/ui/loops.js`, track `tabExplicit` (preserving explicit `pending` and post-start `active` selections while omitting automatic tab fallback), declare `syncUrl` in `biome.json`, and delegate `#loops` serialization/hydration in `src/ui/panel.js`. Invoke `syncUrl()` inside `display()` after stale-loop validation and page clamping. Cover serialization, hydration, invalid/cross-tab cleanup, stale-loop fallback, page clamping, explicit `tab=pending`, and repo/section clearing in `src/dashboard.test.ts`, and update `README.md`, `src/page.ts` help copy, and Chōwa records.
+
+## Settings validation recovery and modal navigation
+
+13. For criteria 13–14 and 18, classify HTTP 400 as `validation_error` in `sendMutation` when `400` is not in `staleStatuses`, narrow `submitMutation` `staleStatuses` to `[409]` only for Configuración forms (`kind === "worker"`) while preserving `[400, 409]` for `recover`, `release`, and `release-settings`, route non-stale errors to `modalMutation.setError(message, { recoverable: true })`, and release guarded form controls in `finally`. Update `projectControls` `leave()` to block only while `form.dataset.busy === "1"`, keep the `Seguir editando` / `Descartar cambios` confirmation when dirty, and rebuild the form's hidden `revision`, project options, and displayed settings from the returned snapshot before unlocking (`setIdle()`, restoring `defaultSubmit.disabled = false`) once navigation proceeds (`beforeTab`, `repoSelect.onchange`, `Selector de modelos`). Add `parseNonNegativeInt` in `src/quota.ts` and leading-zero normalization in `src/dashboard.ts`, `src/loops.ts`, and `src/ui/panel.js` (`onblur` and pre-submit) while keeping existing min/max/integer bounds and CSRF/revision checks. Cover HTTP 400 recovery, non-Configuración HTTP 400 stale conflict preservation, HTTP 409 navigation escape with snapshot rebuild, busy-state blocking, and leading-zero normalization in `src/dashboard.test.ts` and `src/dashboard-ui.test.ts`, and update `README.md`, `src/page.ts` help copy, and Chōwa records.
+
+## Searchable contextual help modal
+
+14. For criteria 19–20, restructure `#help` in `src/page.ts` with a sticky `.help-header` (`#help-search`, `#help-clear`, `#help-status`), a four-topic tablist (`.help-tabs` with `data-topic="resumen|loops|lotes|metricas"`), four `[data-help-panel]` sections containing plain-language `es-AR` cards and collapsed `Detalles técnicos` `<details class="help-details" data-help-item>` disclosures, `#help-empty`, and `data-help-topic` on all `[data-help]` triggers. Implement `openHelp(topic)`, `resolveHelpTopic`/`inferHelpTopic`, `selectHelpTopic`, `filterHelp`, `syncHelpTabs`, `collapseSearchOpenedDetails`, and keyboard tablist navigation in `src/ui/panel.js` (also adding `data-help-topic="lotes"` to the dynamic empty-state help button). Widen `#help` to `min(760px, 100% - 28px)` in `src/ui/panel.css` with a two-column desktop rail (`>= 720px`) and wrap-safe horizontal pills below `720px`. Cover static copy/disclosure guardrails, contextual topic routing, active-view inference, accent-insensitive cross-topic search, `<details>` auto-expand/collapse, empty state, and ARIA tab/panel role synchronization during search in `src/dashboard.test.ts`, and update the Chōwa records.
+
+## List query rollback and detail modal warning banners
+
+15. For criteria 21–22, add `applyListState(state)` in `src/ui/panel.js` to roll back all list state fields and filter selects to `committedListState` on failed `fetchListPage` when `keepRows` is true, calling `display(undefined, true)` when `repo` changed to restore repository-dependent UI without issuing an extra list request, and re-running `updatePressed()` and `syncListToolbar(...)`; bind the error notice's **Reintentar** callback to reapply `attemptedState` (calling `display()` when `repo` changed, else `displayList()`). Add `detailWarningCallout(message, onRetry)` in `src/ui/panel.js` and layout styles (`.detail-warning`, `.detail-warning-body`, `.detail-retry`) in `src/ui/panel.css`, passing `options.warning` to `renderBatchDetail` and `renderPRDetail` for cached fallbacks and rendering the callout in non-cached error states. Cover list rollback, repository rollback, `Reintentar` restoration, and `batchDetail` / `prDetail` warning banners in `src/dashboard.test.ts`, and update `README.md`, `src/page.ts` help copy, and Chōwa records.
+
+## Loop batches in the map
+
+After worker scheduling and status calculations, project linked PRs and confirmed Loop receipts into read-only summaries. Verify group membership against the ordered revisions, base and authenticated integration records. Match reviews and PC checks by current commit. Join the existing list, search and detail indexes before pagination. Reuse the map with a Loop label, links to the sources, checks and verified merge commit. Test missing data, stale revisions, grouped and individual flows, UI rendering, correct totals and query counts. Verify production separately after the signed worker and UI releases.
+
+## Live worker activity
+
+Track concurrent operations on the worker and combine them with current job state at authenticated GET `/dashboard/activity`. Use the worker’s reservation order and exclude projects already shown in active batches or PC waits. Poll every five seconds in visible tabs. Render text only and retain 100 in-memory events without exception payloads.
+
+## CI and review diagnostics
+
+Keep the first CI failure detail alongside the queued retry. Use the structured check and per-PR review metadata for compact and expanded explanations. Match Loop PC and confirmation requests to the reviewed head and base within their three-minute lifetime, independently of the worker's admission decisions.
+
+## Project progress in live activity
+
+Compute project reasons alongside the cached global map. Match current ownership and exact planning notes before applying filters or pagination. Combine the result with the five-second activity feed. Use a single scrolling list per view, an expansion control and text-only event descriptions. Check mobile and desktop layouts, stale polling, full inventory and release compatibility.
+
+Deduplicate worker admission notes and the global PR list by project and PR. Show admission waits alongside candidates still being evaluated, even when no batch owns the project.
+
+Drive the live list and worker activity attribution from the same project inventory as Resumen. Index turns, processing counts and integrations as activity details. Retain the five-second worker feed, existing map refresh, server-side controls and real shared capacity. Exercise mixed projects, duplicate appearances, a newly registered project, pauses and narrow screens.
+
+## Current projects on the batch map
+
+For 25–26, use the complete dashboard inventory before pagination. Match native turn IDs, actual Loop integrations and running reviews to their latest rows. Select one batch per project, then limit the default map to four. Reuse the dashboard query for the snapshot, project selection and bulk actions. Add **Actuales** and **Historial** in the existing mode switch. Offset map navigation by the live panel height. Keep the previous list for older workers and for explicit history queries. Test a crowded Loop history, priority, pauses, empty results, filters, navigation and refresh.
+For 27, remove project queue rows and queued reservations from the current map. Keep the aggregate wait explanation and separate history. Verify zero through four distinct working projects, including eight pending PRs with four free slots.
+
+## Shared project turns
+
+Use the same execution snapshot for project totals, available capacity and current map. Render a task without a PR directly and keep waits outside the map.
+
+## One live project overview
+
+For 30–31, group the existing live snapshot in src/ui/activity.js, project it into expandable rows in panel.js and put scoped PR counts, global limits and release timing alongside the board. Replace the sticky tabs in page.ts and the associated styles in panel.css and processing.css. Keep the map and metrics as secondary controls and route direct searches into the correct view.
+
+For 32, exercise the activity projection and navigation in the Bun dashboard harness and check actual polling, disconnected readings, resizing, disclosure and focus in the local Chromium preview. Update help, README and the index, then run the repository gates.

@@ -1,10 +1,11 @@
+import { backendReviewCode, missingRepairCode } from "./review/contract";
 import { uiText } from "./ui/frame";
 
 export type BatchReasonCode =
   | "result_timeout"
   | "missing_session_id"
   | "review_blocked"
-  | "backend_requires_opus"
+  | typeof backendReviewCode
   | "session_mismatch"
   | "unexpected_base"
   | "invalid_result_header"
@@ -27,7 +28,7 @@ export type BatchReasonCode =
   | "external_ci_failure"
   | "required_ci_unavailable"
   | "ci_failed_twice"
-  | "missing_opus_routine"
+  | typeof missingRepairCode
   | "ci_retry_queued"
   | "ci_state_changed"
   | "review_required"
@@ -40,7 +41,7 @@ export const BATCH_REASON_CODES: readonly BatchReasonCode[] = [
   "result_timeout",
   "missing_session_id",
   "review_blocked",
-  "backend_requires_opus",
+  backendReviewCode,
   "session_mismatch",
   "unexpected_base",
   "invalid_result_header",
@@ -63,7 +64,7 @@ export const BATCH_REASON_CODES: readonly BatchReasonCode[] = [
   "external_ci_failure",
   "required_ci_unavailable",
   "ci_failed_twice",
-  "missing_opus_routine",
+  missingRepairCode,
   "ci_retry_queued",
   "ci_state_changed",
   "review_required",
@@ -162,10 +163,19 @@ export type ReleaseReason = {
   params?: ReleaseReasonParams;
 };
 
+type FormatReleaseReasonInput = {
+  state?: string;
+  reason?: ReleaseReason;
+  message?: string;
+  pr?: number;
+  merge?: string;
+  recoverable?: boolean;
+};
+
 type SharedReasonsModule = {
   formatKnownBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
   formatBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
-  formatReleaseReason: (x: { state?: string; reason?: ReleaseReason; message?: string }) => string;
+  formatReleaseReason: (x: FormatReleaseReasonInput) => string;
 };
 
 const sharedReasons = (() => {
@@ -182,11 +192,7 @@ export function formatBatchReason(b: { reason?: BatchReason; message?: string })
   return sharedReasons.formatBatchReason(b);
 }
 
-export function formatReleaseReason(x: {
-  state?: string;
-  reason?: ReleaseReason;
-  message?: string;
-}): string {
+export function formatReleaseReason(x: FormatReleaseReasonInput): string {
   return sharedReasons.formatReleaseReason(x);
 }
 

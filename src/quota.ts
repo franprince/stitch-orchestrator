@@ -1,7 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
 import type { API } from "./github";
+import { directRoutes } from "./project-registry";
 import type { Repo } from "./queue";
+import { limitField } from "./review/contract";
 import { hasTable } from "./schema";
 
 const windowMs = 86_400_000;
@@ -20,10 +22,18 @@ const ranges: Record<Setting, [number, number]> = {
   idleSeconds: [30, 240],
   singleMinutes: [0, 120],
 };
-const roles = ["reviewer", "selection", "opinion"] as const;
+
+import { type Preferences as Providers, provider, roles } from "./review/providers";
+export function parseNonNegativeInt(raw: string, min: number, max: number): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const normalized = raw.replace(/^0+(?=\d)/, "");
+  if (normalized.length > String(max).length) return null;
+  const value = Number(normalized);
+  if (!Number.isSafeInteger(value) || value < min || value > max) return null;
+  return value;
+}
 export type LoopRole = (typeof roles)[number];
-const limitPattern = /^(0|[1-9]\d{0,3})$/;
-type Providers = Partial<Record<LoopRole, "claude" | "codex">>;
+
 function validFormKeys(
   form: URLSearchParams,
   required: readonly string[],
@@ -40,8 +50,9 @@ function setCap(caps: Record<Repo, number>, repo: Repo, raw: string) {
     delete caps[repo];
     return true;
   }
-  if (!limitPattern.test(raw)) return false;
-  caps[repo] = Number(raw);
+  const parsed = parseNonNegativeInt(raw, 0, 9999);
+  if (parsed === null) return false;
+  caps[repo] = parsed;
   return true;
 }
 function providers(form: URLSearchParams, bulk: boolean) {
@@ -52,14 +63,20 @@ function providers(form: URLSearchParams, bulk: boolean) {
     if (values.length !== 1) return;
     const value = values[0];
     if (bulk && value === "keep") continue;
-    if (value !== "claude" && value !== "codex") return;
+    if (!provider(value)) return;
     patch[role] = value;
   }
   return patch;
 }
+// Keep this in sync with the reviewed direct route in billing.py and agent.direct_run.
+// Other workflows require proof of a billing failure before PC dispatch.
+export function directPCProjects(db?: Database) {
+  if (db && hasTable(db, "project_registry")) return directRoutes(db);
+  return new Set<string>();
+}
 type ProjectPolicy = Providers & {
-  claudeLimit?: number;
-  ci: "auto" | "github";
+  [limitField]?: number;
+  ci: "auto" | "github" | "pc";
 };
 type Controls = typeof scheduleDefaults & {
   projects?: Record<string, ProjectPolicy>;
@@ -176,11 +193,16 @@ export class ReviewControls {
     return this.update(form, (current) => {
       const repo = form.get("repo");
       const ci = form.get("ci");
-      if (!repo || !scopes.includes(repo) || (ci !== "auto" && ci !== "github")) return "invalid";
+      if (
+        !repo ||
+        !scopes.includes(repo) ||
+        (ci !== "auto" && ci !== "github" && !(ci === "pc" && directPCProjects(this.db).has(repo)))
+      )
+        return "invalid";
       const required = ["action", "revision", "repo", "ci"];
       if (batches.includes(repo)) required.push("batchLimit");
       if (ready(repo)) {
-        required.push("reviewer", "claudeLimit");
+        required.push("reviewer", limitField);
         for (const role of ["selection", "opinion"]) if (form.has(role)) required.push(role);
       }
       if (!validFormKeys(form, required)) return "invalid";
@@ -189,10 +211,11 @@ export class ReviewControls {
       const policy: ProjectPolicy = { ...current.projects?.[repo], ci, ...patch };
       const batchLimit = form.get("batchLimit");
       if (batchLimit !== null && !setCap(current.caps, repo, batchLimit)) return "invalid";
-      const claudeLimit = form.get("claudeLimit");
-      if (claudeLimit !== null) {
-        if (claudeLimit !== "" && !limitPattern.test(claudeLimit)) return "invalid";
-        policy.claudeLimit = claudeLimit === "" ? undefined : Number(claudeLimit);
+      const routineLimit = form.get(limitField);
+      if (routineLimit !== null) {
+        const parsed = routineLimit === "" ? null : parseNonNegativeInt(routineLimit, 0, 9999);
+        if (routineLimit !== "" && parsed === null) return "invalid";
+        policy[limitField] = parsed ?? undefined;
       }
       current.projects = { ...current.projects, [repo]: policy };
       return "project";
@@ -210,16 +233,16 @@ export class ReviewControls {
           this.db.run("INSERT OR IGNORE INTO pauses(scope,started) VALUES (?,?)", [scope, now]);
         else this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, scope]);
       } else if (action !== "pause") {
-        const limit = form.get("limit") ?? "";
-        if (!limitPattern.test(limit)) return "invalid";
-        current.limit = Number(limit);
+        const limit = parseNonNegativeInt(form.get("limit") ?? "", 0, 9999);
+        if (limit === null) return "invalid";
+        current.limit = limit;
         for (const key of Object.keys(ranges) as Setting[]) {
           const raw = form.get(key);
           if (raw === null) continue;
           const [min, max] = ranges[key];
-          if (!/^(0|[1-9]\d*)$/.test(raw) || Number(raw) < min || Number(raw) > max)
-            return "invalid";
-          current[key] = Number(raw);
+          const parsed = parseNonNegativeInt(raw, min, max);
+          if (parsed === null) return "invalid";
+          current[key] = parsed;
         }
         if (current.busySeconds > current.idleSeconds) return "invalid";
         for (const k of form.keys())

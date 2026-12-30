@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { fullName, Queue } from "./queue";
 import { buildNotes } from "./release-notes";
-import { classifyReview } from "./review-model";
+import { classifyReview } from "./review/review-model";
 import { type Batch, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";

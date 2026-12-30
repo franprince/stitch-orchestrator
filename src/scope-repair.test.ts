@@ -30,7 +30,7 @@ function loadScopeRepair(stoppedRepos: string[] = [], omitStopped = false): Scop
   )(ACTIVE_STATES, stoppedFn) as ScopeRepairApi;
 }
 
-describe("src/ui/scope-repair.js", () => {
+describe("src/review/ui/scope-repair.js", () => {
   test("is registered in dashboardJsFiles ahead of batch-map.js and panel.js and stays DOM-free", () => {
     const scopeRepairIndex = dashboardJsFiles.indexOf("scope-repair.js");
     const batchMapIndex = dashboardJsFiles.indexOf("batch-map.js");

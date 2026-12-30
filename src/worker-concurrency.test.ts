@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { baseChangedDuringCI } from "./auto-recovery";
 import { inspectConcurrency, maxBatchSize } from "./batch-limits";
-import { reviewsUnchanged } from "./cloud-review";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
 import { fullName, Queue, type Repo } from "./queue";
+import { reviewsUnchanged } from "./review/cloud-review";
 
 import { type Batch, Worker } from "./worker";
 
@@ -607,7 +607,7 @@ test("reviewsUnchanged() and Worker.verifyCorrections() execute with bounded con
       if (path.includes("/comments") || path.includes("/reviews")) return [];
       throw Error(`Unexpected path: ${path}`);
     });
-    const feedback = await import("./github-review").then((m) =>
+    const feedback = await import("./review/github-review").then((m) =>
       m.githubFeedback(async () => [], items[0]),
     );
     const batch: Batch = {

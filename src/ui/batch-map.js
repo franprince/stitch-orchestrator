@@ -1,62 +1,5 @@
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
-function mapReason(b) {
-  if (b.scopeRepair) {
-    if (isProjectPaused(b))
-      return "Corrección de alcance en pausa hasta que se reanude el proyecto.";
-    if (b.state === "superseded" && b.scopeRepair.published)
-      return "Corrección de alcance publicada por Opus en la rama del PR. Requiere revisión y CI desde cero.";
-    if (b.state === "superseded")
-      return "Intento de corrección de alcance reemplazado; ya no está vigente.";
-    if (b.state === "hold")
-      return "Corrección de alcance en pausa. Revisá el motivo antes de continuar.";
-    if (b.state === "waiting")
-      return declinedFirstScopeRepair(b)
-        ? "Opus rechazó el primer intento de corrección. El worker puede evaluar una única alternativa independiente."
-        : "Corrección de alcance detenida. No se ejecutará un reintento automático.";
-    if (b.state === "recovering")
-      return "Llegó un nuevo commit en el PR. La recuperación está en cola para reevaluar la nueva revisión.";
-    if (b.state === "awaiting" && b.scopeRepair.publishing)
-      return "Opus preparó la corrección. Confirmando publicación en la rama del PR.";
-    if (b.state === "awaiting" && b.scopeRepair.alternative)
-      return "Opus consulta una alternativa independiente para el hallazgo de alcance.";
-    if (b.state === "awaiting")
-      return "Opus prepara una corrección aislada para el hallazgo de alcance.";
-    return "Intento de corrección de alcance sin actividad en curso.";
-  }
-  if (b.astra === "manual")
-    return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
-  if (b.reassess === "inspection")
-    return "Reevaluación con Astra y Opus. El candidato requiere inspección antes del merge.";
-  if (b.reassess === "manual") return "Reevaluación con Astra · integración con Opus.";
-  if (b.astra) return "Resolución con Astra · integración con Opus.";
-  if (b.cli || b.cloud)
-    return (
-      (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
-      (b.integrationSent || b.pr || b.inspected
-        ? "Integración con " + reviewModels[b.review.model] + "."
-        : "Elegí un PR para ver su revisión.")
-    );
-  if (!b.review) return "No se registró el criterio de este intento.";
-  const { reasons, model } = b.review;
-  if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
-    const thresholds = {
-      "large-diff": (b.review.thresholds?.lines ?? 400) + " líneas",
-      "many-files": (b.review.thresholds?.files ?? 8) + " archivos",
-    };
-    if (reasons.length && reasons.every((r) => Object.hasOwn(thresholds, r)))
-      return (
-        "Todos los PRs son estándar. Juntos alcanzan " +
-        reasons.map((r) => thresholds[r]).join(" y ") +
-        ". Modelo elegido · " +
-        reviewModels[model]
-      );
-  }
-  if (!reasons.length && model === "sonnet")
-    return "Stitch eligió Sonnet porque el lote cumple los criterios de revisión estándar.";
-  return (reviewModels[model] || "Claude") + " · " + selection(b.review);
-}
-
 function mapNode(kind, phase, name, symbol, caption) {
   return div(
     "map-node " + kind + " " + phase,
@@ -72,7 +15,7 @@ function batchMap(b) {
   const { ci, merge } = progress(b);
   const ciStatus = {
     current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
-    waiting: "Sin abrir",
+    waiting: b.loop && b.pr ? "Pendiente" : "Sin abrir",
     stopped:
       b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",
@@ -98,7 +41,7 @@ function batchMap(b) {
   const sources = div("map-sources");
   const wires = join(b.items.length);
   const verdict = verdictKey(b);
-  const reviewer = modelName(b) || (repair ? "Opus" : "Sin registro");
+  const reviewer = modelName(b) || (repair ? repairLabel() : "Sin registro");
   let nodes;
   if (repair) {
     const {
@@ -160,9 +103,7 @@ function batchMap(b) {
       control.setAttribute("aria-pressed", String(i === selected));
     const item = b.items[index];
     if (!item) {
-      const count = b.review
-        ? b.review.lines + " " + plural(b.review.lines, "línea", "líneas")
-        : "Modelo";
+      const count = b.items.length + " " + plural(b.items.length, "PR", "PRs");
       note.replaceChildren(el("strong", "", count), span("", mapReason(b)));
       return;
     }
@@ -191,7 +132,9 @@ function batchMap(b) {
     const level = (Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown)[0];
     const size = item.classification
       ? item.classification.lines + " " + plural(item.classification.lines, "línea", "líneas")
-      : item.files + " " + plural(item.files, "archivo", "archivos");
+      : b.loop && !item.files
+        ? "Sin datos de tamaño"
+        : item.files + " " + plural(item.files, "archivo", "archivos");
     const control = button(
       "map-pr" + (changed ? " stale" : ""),
       "Seguir PR #" + item.pr + " · " + label + " · " + level + " · " + size,

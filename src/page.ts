@@ -1,3 +1,4 @@
+import { reviewHelp } from "./review/ui/help";
 import { antenna, avatar, rocket } from "./ui/art";
 import { brand, dashboardAssets, frame, gatePage } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
@@ -81,13 +82,14 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
 
 const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
-    <div class="flex">
+    <div class="flex workspace-heading">
       <h2 id="heading" tabindex="-1">Mapa de lotes</h2>
-      <button class="quiet" data-help aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
+      <button class="quiet" data-help data-help-topic="lotes" aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="groups">Lotes</button>
+      <button id="map-current" title="Hasta cuatro proyectos con trabajo en curso">Actuales</button>
+      <button id="groups">Historial</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
     <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
@@ -95,6 +97,10 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button id="integrated">Integrados <span id="integrated-count"></span></button>
     </div>
     <button class="btn" id="unblock" aria-haspopup="dialog" title="Conflictos, bloqueos y revisiones manuales que podés gestionar en todas las páginas" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
+    <details id="processing" class="menu" hidden>
+      <summary class="btn" id="processing-trigger"><span id="processing-title">Procesamiento</span>${icon("down")}</summary>
+      <div class="popover" id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
+    </details>
     <div class="flex tools">
       <div class="search flex">
         <label class="search-field flex" for="search">${icon("search")}
@@ -103,7 +109,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
         <kbd>/</kbd>
         <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
       </div>
-      <label class="sort-picker btn" title="Ordenar">
+      <label id="list-sort" class="sort-picker btn" title="Ordenar">
         <span class="sort-prefix">Orden:</span>
         <span id="order-label">Más recientes</span>
         ${icon("down")}
@@ -173,9 +179,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             </label>
             <label>Revisor principal
               <select id="model">
-                <option value="">Todos</option><option value="sonnet">Sonnet</option>
-                <option value="codex">Codex</option><option value="astra">Astra</option><option value="haiku">Haiku</option>
-                <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
+                <option value="">Todos</option>${reviewHelp.options}<option value="unknown">Modelo sin registrar</option>
               </select>
             </label>
             <label>Veredicto
@@ -197,14 +201,11 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       </details>
     </div>
   </div>
+  <div id="map-history-links" class="flex" hidden>
+    <button id="on-hold"></button>
+    <button id="integrated-batches" title="Ver lotes integrados"></button>
+  </div>
   <div id="wait-summary" hidden></div>
-  <section id="processing" aria-labelledby="processing-title" hidden>
-    <div class="processing-overview">
-      <strong id="processing-title">PRs sin integrar</strong>
-      <span id="processing-capacity"></span>
-    </div>
-    <div id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
-  </section>
   <details id="batch-capacity" hidden>
     <summary>
       <span class="capacity-total flex">
@@ -221,7 +222,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
-    <div class="flex">
+    <div class="flex" id="list-paging">
       <button id="prev" aria-label="Anterior" class="btn">${icon("prev")}</button>
       <span id="page"></span>
       <button id="next" aria-label="Siguiente" class="btn">${icon("next")}</button>
@@ -256,75 +257,217 @@ const releases = `<section id="publication" class="card">
 
 const close = `<button class="quiet dismiss" type="button" aria-label="Cerrar">${icon("close")}</button>`;
 const help = `<dialog id="help" aria-labelledby="guide">
-  <div class="dialog-header">
-    <h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>
-    ${close}
+  <div class="dialog-header help-header">
+    <div class="help-header-row">
+      <h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>
+      ${close}
+    </div>
+    <div class="help-search-bar">
+      <label class="help-search-field" for="help-search">
+        ${icon("search")}
+        <input type="search" id="help-search" placeholder="Buscar en la ayuda..." aria-label="Buscar en la ayuda" autocomplete="off">
+      </label>
+      <button class="search-clear" id="help-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
+    </div>
+    <p id="help-status" class="help-status" role="status" aria-live="polite" hidden></p>
   </div>
-  <div class="dialog-body">
-  <h3>Actividad por proyecto</h3>
-  <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker. Para importar una app, elegí un repositorio de esa cuenta. La dirección del perfil por sí sola no identifica un repositorio.</p>
-  <p><strong>Actualizar panel</strong> renueva los datos de los proyectos y los lotes. Para ver cambios en la interfaz, como íconos nuevos, recargá la pestaña del navegador.</p>
-  <p>Con el despliegue automático activo, los cambios exclusivos del panel se publican tras verificar el merge a <code>develop</code>. Si falla el despliegue, se restaura la versión anterior. Los lotes siguen en curso y la sesión depende del worker, que se actualiza manualmente.</p>
-  <p>En <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong>, elegí quién selecciona tareas, revisa tareas y PRs, evalúa el alcance y da segundas opiniones. Para cambiar varios proyectos juntos, elegí <strong>Todos los proyectos de Loops</strong> en el menú Proyecto y confirmá con <strong>Aplicar a N proyectos</strong>. Los proyectos sin rutina válida quedan fuera. <strong>Todo con Codex</strong> espera a la PC sin recurrir a Claude. Usá <strong>Todo con Claude</strong> para volver después de la renovación. Los lotes y Dependabot se gestionan por separado. Los pedidos ya enviados conservan su revisor. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI de PRs en la PC y mantiene los checks obligatorios.</p>
-  <p>El tope de Claude cuenta los envíos de rutinas de Loops y opiniones de Dependabot en 5 horas, incluso sin confirmar. Vacío conserva los límites horarios. Cero frena nuevos envíos de ese grupo a Claude. El consumo de la suscripción, los lotes y las consultas de API se contabilizan por separado. <strong>Límites globales</strong> reúne los ajustes compartidos.</p>
-  <p>En <strong>Resumen</strong>, elegí un proyecto para ver sus PRs abiertos o un contador para ir a esa cola. La búsqueda, los filtros y la página del mapa solo afectan la lista inferior. <strong>Global</strong> abre los límites compartidos de tareas, lotes y revisiones.</p>
-  <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si GitHub omite datos de <code>develop</code>, el worker puede comprobar archivos idénticos o reconstruir un parche de texto a partir de versiones verificadas. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones compatibles en un mismo grupo por proyecto. Si vence la revisión del lote, puede retomar cada PR por separado. Para cambios protegidos puede pedir una versión acotada. Si Stitch responde sin cambiar el commit y persiste un problema de regresión o de archivos protegidos, puede pedir una sola aclaración por tarea tras 15 minutos. Tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización en esa tarea. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección. Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora). Pausa los sondeos, inicios, políticas y envíos de feedback. Si Stitch limita el descarte de una sugerencia, solo espera esa sugerencia. El plazo se conserva tras un reinicio y la consulta al modelo sigue vigente. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos. Las políticas y el feedback solo se escriben en workspaces configurados o en workspaces importados cuya rama base se confirma como <code>develop</code> antes de cada envío. Las aprobaciones de Loop persisten 15 minutos ante reinicios. <strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, reintentar descartes o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes. La consulta interrumpida puede volver a intentarse en un ciclo posterior, pero sigue contando en el cupo de <strong>Consultas por API en 24 h</strong>; un disparo de rutina de Claude ya enviado se deja terminar para conservar su sesión y evitar duplicados. En <code>#loops</code>, los filtros activos (<code>repo</code>, <code>loop</code>, <code>tab</code>, <code>advice</code>, <code>history</code>, <code>q</code> y <code>page</code>) se reflejan en la URL para conservar la vista al recargar o compartir enlaces; la selección automática inicial omite <code>tab</code>, los valores inválidos o de otra pestaña se ignoran y se limpian, las páginas fuera de rango se ajustan y un <code>loop</code> eliminado muestra aviso y se quita de la URL.</p>
-  <p><strong>Post-merge</strong> muestra el resultado de los checks de la rama publicada y dónde se ejecutaron. Abrí el detalle para ver el commit, los jobs en GitHub o en la PC y el intento original. «Sin ejecutar» indica que el job todavía no tuvo un runner o no llegó a arrancar.</p>
-  <p>En <strong>Revisión y CI</strong> podés abrir el lote en curso. El CI en la PC libera el turno global y espera resultados para el mismo commit. <strong>Última publicación</strong> abre la release o el estado del despliegue directo en Dokploy.</p>
-  <p>El contador <strong>con acciones de lote</strong> reúne PRs de varias colas. Por ejemplo, un PR elegible puede tener conflictos y uno bloqueado puede esperar un reintento automático. Abrí el contador para revisar cuáles admiten acciones.</p>
-  <h3>Mapa de lotes</h3>
-  <p>El mapa muestra cada PR en su último lote. El ícono del revisor distingue a Codex, Claude y OpenAI. <strong>Mixto</strong> indica que el lote combina revisores. Abrí la fila para ver el lote completo. Para consultar intentos anteriores, buscá el código del lote o filtrá por <strong>Reemplazado</strong>. Los números de PR en la lista abren GitHub.</p>
-  <ol class="steps">
-    <li>${icon("layers")}<strong>Selección de PRs</strong>
-      <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
-    </li>
-    <li>${icon("workflow")}<strong>Revisión e integración</strong>
-      <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. En un lote de un solo PR con CI habilitado para <code>stitch-ci</code>, el worker usa el PR original y agrega un commit solo si hay ajustes. Los demás lotes usan un PR de integración.</p>
-    </li>
-    <li>${icon("check")}<strong>CI y merge en develop</strong>
-      <p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si se usó otro PR para integrar, el worker cierra los originales que siguen en la versión revisada. Si GitHub interrumpe la ejecución sin fallos en los jobs, el worker puede volver a pedir CI una vez para el mismo PR aprobado con <code>stitch-ci</code>. Conserva la revisión y exige checks nuevos. Si vuelve a interrumpirse, revisá Actions y usá <strong>Reintentar CI</strong> en el detalle del lote. Un fallo de pruebas admite una corrección con Opus. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
-    </li>
-    <li>${icon("rocket")}<strong>Release a main</strong>
-      <p>Según el horario de cada proyecto en Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
-    </li>
-  </ol>
-  <h3>Procesamiento de los PRs</h3>
-  <p>En <strong>Resumen</strong>, los turnos son globales aunque filtres el mapa. Si todos los PRs elegibles pertenecen a proyectos con un lote activo, los demás turnos quedan libres. El resumen de esperas sobre el mapa explica qué esperan los PRs elegibles; abrí un lote o tocá el número de elegibles en el tablero para ver el detalle.</p>
-  <p>En proyectos privados con verificaciones compatibles, buscá <strong>Stitch post-merge</strong> en el commit de GitHub para ver el resultado del respaldo después del merge. Asaichi muestra su verificación en Releases.</p>
-  <p>En los PRs de Loops con <strong>Stitch verify</strong>, GitHub puede mostrar un rechazo de facturación junto al reintento aprobado. La PC comprueba ambos jobs y los demás checks. Si cambia <code>develop</code>, se vuelve a pedir CI. Si el PR aprobado es anterior a la instalación de ese workflow, el worker puede actualizar la rama y pedir otra revisión. Ante un fallo de facturación, Stitch debe confirmar que la tarea terminó antes del merge.</p>
-  <p>Tras corregir un defecto de Loop, el PR necesita un control de regresión nuevo o reforzado. En pruebas de Python, el worker también reconoce elementos nuevos de conjuntos <code>EXPECTED_*</code> usados en aserciones de igualdad y llamadas dentro de <code>pytest.raises</code>. La revisión debe confirmar que el control cubre el defecto.</p>
-  <p>El CI de respaldo en la PC libera el turno. Para un PR original, el proyecto espera el resultado hasta dos horas desde el pedido de CI, sin contar las pausas. La hora indicada marca el límite de esa espera. Antes de iniciar el siguiente lote, el worker vuelve a comprobar la cola y el cupo.</p>
-  <p>En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores de PRs sin integrar filtran la lista en el lugar. Cada PR aparece en un solo grupo según su versión actual.</p>
-  <dl class="guide">
-    <dt>Elegible</dt><dd>Puede entrar en un lote. Puede esperar un turno, otro PR compatible o el plazo individual.</dd>
-    <dt>En curso</dt><dd>El lote está en revisión, CI, merge o cierre. El CI de respaldo en la PC puede continuar mientras otros proyectos usan los turnos disponibles.</dd>
-    <dt>Bloqueado</dt><dd>Hay una condición pendiente. El motivo indica qué debe cambiar o qué volverá a comprobar el worker.</dd>
-    <dt>Manual</dt><dd>Requiere intervención para integrar. Incluye los cambios de archivos protegidos, los que necesitan inspección y los PRs del propio orquestador fuera del flujo automático.</dd>
-    <dt>Cerrado</dt><dd>Se cerró sin integrar y ya no participa en la cola.</dd>
-  </dl>
-  <p>El panel usa la última sincronización de GitHub y las decisiones del worker. Antes de enviar una revisión se vuelven a comprobar los archivos y el CI. Buscá por motivo o usá <code>#270</code> para buscar un número de PR exacto.</p>
-  <h3>Clasificación y veredicto</h3>
-  <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
-  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong> podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
-  <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
-  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Git combina los cambios compatibles. El modelo recibe solo los bloques en conflicto con su ruta y hasta 12 líneas de contexto por lado. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
-  <p>En un PR de Loops, <strong>Volver a verificar</strong> prioriza el commit actual en el próximo ciclo. Si Stitch ya recibió un pedido de finalización, se consulta su estado sin repetir el mensaje.</p>
-  <p>Si una integración lleva una hora sin resultado, abrí el lote y elegí <strong>Reintentar lote</strong>. Solo aparece si queda un intento y la sesión está confirmada. Una nueva sesión de Claude consume cupo.</p>
-  <p><strong>Nueva revisión</strong> da prioridad al commit seleccionado. Puede compartir lote con PRs compatibles y respeta las pausas, el cupo y los controles de integración.</p>
-  <p><strong>Resolver</strong> permite pedir a Astra una propuesta para un PR bloqueado, pasarlo a observación hasta que lo retomes o descartarlo cerrándolo en GitHub sin integrarlo.</p>
-  <p>En <strong>Manuales</strong>, elegí <strong>Reevaluar con Astra</strong> o <strong>Desbloquear en lote</strong> si la revisión quedó sin una decisión. Opus verifica cada PR por separado. Si el cambio exige inspección de datos o backend, tendrás que revisar el candidato antes del merge. Las rutas protegidas quedan excluidas.</p>
-  <p><strong>Desbloquear en lote</strong> reúne los PRs de todas las páginas que coinciden con los filtros. Si hay conflictos, revisá las propuestas antes de aplicarlas. Para los bloqueos de revisión, podés pedir una corrección a Astra y Opus o confirmar el cierre en GitHub. Consultá los descartados en <strong>Cerrados</strong>.</p>
-  <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
-  <h3>Cómo se cuentan los PRs</h3>
-  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>, y los PRs de integración abiertos registrados por el worker. Las integraciones son de solo lectura y se cuentan aparte en <strong>Integraciones abiertas</strong> (filtrables por <strong>Estado del PR → Integraciones del worker</strong>): quedan excluidas de <strong>PRs abiertos</strong>, <strong>Sin lote</strong>, la métrica <strong>Abiertos</strong> y los filtros de estado <strong>Abierto</strong> y <strong>Borrador</strong>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
-  <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>
-  <dl class="guide">
-    <dt>Abiertos</dt><dd>PRs de origen abiertos en GitHub y sin integrar, incluidos los borradores; excluye los PRs de integración del worker.</dd>
-    <dt>Revisados</dt><dd>Con revisión en GitHub o resultado de lote validado.</dd>
-    <dt>Modificados</dt><dd>Con varios commits o un cambio de SHA observado.</dd>
-    <dt>Rechazados</dt><dd>Con etiqueta de rechazo o cambios solicitados vigentes.</dd>
-  </dl>
-  <p>Las curvas agrupan los PRs actuales por fecha de última actualización en los últimos 14 días. Todas las fechas usan la hora de Buenos Aires.</p>
+  <div class="help-layout">
+    <aside class="help-nav" aria-label="Temas de ayuda">
+      <div class="help-tabs" role="tablist" aria-label="Temas de ayuda">
+        <button type="button" class="help-tab" role="tab" id="help-tab-resumen" data-topic="resumen" aria-controls="help-panel-resumen" aria-selected="true">Resumen y configuración</button>
+        <button type="button" class="help-tab" role="tab" id="help-tab-loops" data-topic="loops" aria-controls="help-panel-loops" aria-selected="false">Loops</button>
+        <button type="button" class="help-tab" role="tab" id="help-tab-lotes" data-topic="lotes" aria-controls="help-panel-lotes" aria-selected="false">Lotes y PRs</button>
+        <button type="button" class="help-tab" role="tab" id="help-tab-metricas" data-topic="metricas" aria-controls="help-panel-metricas" aria-selected="false">Métricas y conteos</button>
+      </div>
+    </aside>
+    <div class="dialog-body help-body">
+      <section class="help-panel" id="help-panel-resumen" role="tabpanel" aria-labelledby="help-tab-resumen" data-help-panel="resumen" data-help-label="Resumen y configuración">
+        <header class="help-panel-head">
+          <span class="help-topic-badge" aria-hidden="true">Resumen y configuración</span>
+          <h3>Resumen y configuración</h3>
+          <p class="help-lead">Seguí el estado de cada proyecto, ajustá revisores y verificá publicaciones.</p>
+        </header>
+        <div class="help-cards">
+          <article class="help-card" data-help-item>
+            <h4>Actividad por proyecto y panel</h4>
+            <p>En <strong>Resumen → Actividad en vivo</strong> abrí un proyecto para ver qué está haciendo, por qué espera y qué acciones tenés disponibles. Los contadores de <strong>Pull requests</strong> filtran la misma lista. Un PR <strong>con acciones de lote</strong> puede ser elegible o estar bloqueado. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Configuración de revisores y límites</h4>
+            <p>En <strong>Loops → Gestionar apps</strong> podés importar o quitar proyectos sin reiniciar. Las revisiones manuales y los reintentos respetan la configuración del proyecto. Un cambio de revisor se aplica a los pedidos nuevos. El panel, el worker y la PC comparten la selección. Si una app figura <strong>Sin verificar</strong>, revisá su workspace. Si está en <strong>Solo lectura</strong>, revisá la rama develop y los permisos de GitHub. Al volver a importar se conserva la pausa.</p>
+            ${reviewHelp.settings}
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Post-merge, revisión y publicaciones</h4>
+            <p><strong>Post-merge</strong> muestra el resultado de los checks de la rama publicada y dónde corrieron («Sin ejecutar» indica que el job todavía no arrancó). En <strong>Revisión y CI</strong> abrís el lote en curso y en <strong>Última publicación</strong> consultás la release o el despliegue en Dokploy.</p>
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Cuentas y despliegue automático</h4>
+            <p>Los enlaces de GitHub y Loops usan la cuenta configurada en el worker; para importar una app elegí un repositorio completo. Con el despliegue automático activo, los cambios exclusivos del panel se publican al verificar el merge a <code>develop</code> sin interrumpir lotes en curso.</p>
+          </article>
+        </div>
+        <div class="help-details-group">
+          <details class="help-details" data-help-item>
+            <summary><span>Detalles técnicos: recursos de PC, VM y respaldo de CI</span>${icon("next")}</summary>
+            <p>En la PC, <code>python3 ~/.local/share/stitch-ci/timings.py --actions</code> muestra los tiempos por job y las pausas del monitor.</p>
+            <div class="help-details-body">
+              <p>Con el monitor activo, la PC espera un minuto seguido por debajo de 76 °C antes de iniciar cada VM. Ajusta la VM entre 2 y 6 GiB según la memoria libre, espera para iniciarla si hay menos de 4 GiB disponibles y pausa el trabajo a los 80 °C. En PRs y lotes de Loop con CI administrado, si solo fallan pruebas de Vitest por timeout durante una pausa térmica comprobada, Stitch puede repetir el CI una vez. Espera un minuto por debajo de 76 °C y exige que el nuevo intento pase. Si la PC descarta el reintento, Stitch procesa el fallo en el ciclo siguiente. Si falta información, espera hasta diez minutos desde el fallo.</p>
+              <p>Todos los proyectos usan el mismo planificador. Elegí los proveedores en Configuración. Si pasan cinco minutos sin otro PR compatible, Loop puede elegir el PR individual. Si otra tarea interrumpe la espera, conserva el tiempo para el mismo PR, commit y base. Vuelve a verificar la aprobación y elige el lote o el PR listo antes de iniciar otra corrección. Mientras se valida el lote, solo se comprueban sus integrantes. Los demás PRs y correcciones esperan. Antes de integrar vuelve a comprobar la tarea, el commit, la base y el CI. El worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. Una vez aprobado, conserva el turno para CI antes de iniciar otra tarea. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
+              <p>Cuando se retira una edición ajena en una prueba, Loop verifica el cambio y sigue pidiendo cobertura funcional de la tarea original.</p>
+              <p>Si un PR supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Si la tarea terminó y la revisión quedó en espera, puede recordar una vez la prueba pedida en un commit anterior tras comprobar que todavía falta. Al retomar una espera guardada verifica también la entrega del pedido original. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
+              <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
+              <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
+              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta ese resultado. Cuando termina el turno individual, puede actualizar las ramas aprobadas que cumplan los requisitos y pedir una revisión nueva antes del CI del lote.</p>
+              ${reviewHelp.limit}
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="help-panel" id="help-panel-loops" role="tabpanel" aria-labelledby="help-tab-loops" data-help-panel="loops" data-help-label="Loops" hidden>
+        <header class="help-panel-head">
+          <span class="help-topic-badge" aria-hidden="true">Loops</span>
+          <h3>Loops</h3>
+          <p class="help-lead">Consultá objetivos, revisá sugerencias y priorizá acciones manuales.</p>
+        </header>
+        <div class="help-cards">
+          <article class="help-card" data-help-item>
+            <h4>Estado de objetivos</h4>
+            <p>Muestra cuántos loops están en estado óptimo y cuáles tienen tareas o avisos pendientes. Abrí el detalle de cada proyecto para revisar sugerencias, tareas activas y alertas.</p>
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Acciones manuales</h4>
+            <p>Usá <strong>Actualizar loops</strong>, iniciar tareas, guardar límites, <strong>Reintentar consulta</strong> o cancelar pedidos en cola para priorizar tu acción. En un PR de Loops, <strong>Volver a verificar</strong> prioriza el commit actual en el próximo ciclo.</p>
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Vistas compartibles</h4>
+            <p>Los filtros activos se guardan en la dirección del navegador para recargar o compartir la misma vista sin perder el proyecto, la pestaña ni la búsqueda.</p>
+          </article>
+        </div>
+        <div class="help-details-group">
+          <details class="help-details" data-help-item>
+            <summary><span>Detalles técnicos: reintentos y límites de API</span>${icon("next")}</summary>
+            <div class="help-details-body">
+              ${reviewHelp.sync}
+              <p>Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora) y pausa sondeos, inicios, políticas y feedback; si se limita el descarte de una sugerencia, solo espera esa sugerencia y el plazo sobrevive a reinicios. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos.</p>
+              <p>Al revisar una prueba, Loop distingue los mensajes de error que debe comprobar y las entradas nuevas aunque se repita el resultado esperado. El revisor comprueba que la prueba detecte el defecto y el CI sigue siendo obligatorio.</p>
+              <p>Cuando se retira una edición ajena en pruebas, Loop comprueba la reversión y exige cobertura nueva de la tarea original. Si persiste un problema de regresión o de archivos protegidos sin un nuevo commit, el worker puede pedir una sola aclaración tras 15 minutos; tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización.</p>
+            </div>
+          </details>
+          <details class="help-details" data-help-item>
+            <summary><span>Detalles técnicos: parámetros de URL y persistencia</span>${icon("next")}</summary>
+            <div class="help-details-body">
+              <p>En <code>#loops</code>, los filtros activos (<code>repo</code>, <code>loop</code>, <code>tab</code>, <code>advice</code>, <code>history</code>, <code>q</code> y <code>page</code>) se reflejan en la URL. La selección automática inicial omite <code>tab</code>, los valores inválidos se limpian, las páginas fuera de rango se ajustan y un <code>loop</code> eliminado muestra aviso y se quita de la URL.</p>
+              <p>Las políticas y el feedback solo se escriben en workspaces configurados o importados cuya rama base se confirma como <code>develop</code> antes de cada envío. Las aprobaciones de Loop persisten 15 minutos ante reinicios. Si GitHub omite datos de <code>develop</code>, el worker puede reconstruir parches desde versiones verificadas y renovar aprobaciones compatibles por proyecto.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="help-panel" id="help-panel-lotes" role="tabpanel" aria-labelledby="help-tab-lotes" data-help-panel="lotes" data-help-label="Lotes y PRs" hidden>
+        <header class="help-panel-head">
+          <span class="help-topic-badge" aria-hidden="true">Lotes y PRs</span>
+          <h3>Lotes y PRs</h3>
+          <p class="help-lead">Seguí el recorrido de cada PR desde la cola hasta develop y la release a main.</p>
+        </header>
+        <div class="help-cards">
+          <article class="help-card" data-help-item>
+            <h4>Actividad en vivo</h4>
+            <p>El panel consulta al worker cada 5 segundos. Cada proyecto muestra el paso actual o el motivo de espera. Desplegalo para ver otras operaciones, los PRs y los controles. Los datos de GitHub y del mapa se actualizan cada minuto. Si falla la conexión, conservamos la última lectura con un aviso.</p>
+            ${reviewHelp.parallel}
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Mapa de lotes y búsqueda</h4>
+            <p>Elegí <strong>Ver mapa de lotes</strong> o pulsá <kbd>/</kbd> para buscar. <strong>Actuales</strong> muestra una fila por proyecto en ejecución. Incluye tareas sin PR, revisiones, integraciones, CI y publicaciones. Los proyectos del registro comparten los mismos turnos, cuatro por defecto. La PC prioriza proyectos libres. Cada proyecto admite una sola integración a la vez. Si un PR espera otro commit, Loop puede iniciar una tarea independiente del mismo proyecto. Al liberarse un turno, el worker vuelve a evaluar la cola. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
+            <p>Una revisión aparece <strong>En cola</strong> durante cinco minutos como máximo por solicitud. Si la PC no la toma, Loop indica el vencimiento y vuelve a verificar el PR antes de enviarlo. Una revisión recibida se vuelve a comprobar antes de aplicar cambios.</p>
+            <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
+            <p><strong>Sin lote</strong> incluye los PRs en revisión hasta su selección. El historial identifica cada lote por sus PRs y muestra los checks y el commit integrado.</p>
+            ${reviewHelp.history}
+          </article>
+        </div>
+        <ol class="steps">
+          <li data-help-item>${icon("layers")}<strong>Selección de PRs</strong>
+            <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>; si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
+          </li>
+          <li data-help-item>${icon("workflow")}<strong>Revisión e integración</strong>
+            ${reviewHelp.individual}
+          </li>
+          <li data-help-item>${icon("check")}<strong>CI y merge en develop</strong>
+            ${reviewHelp.integration}
+          </li>
+          <li data-help-item>${icon("rocket")}<strong>Release a main</strong>
+            <p>Según el horario de cada proyecto en Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
+          </li>
+        </ol>
+        <div class="help-cards">
+          <article class="help-card" data-help-item>
+            <h4>Clasificación, veredicto y turnos</h4>
+            ${reviewHelp.classification}
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Conflictos y acciones manuales</h4>
+            ${reviewHelp.conflicts}
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Errores de carga y reintentos</h4>
+            <p>Si falla una consulta de lista cuando ya había filas cargadas, el panel conserva esas filas y vuelve los filtros, el proyecto, los botones y la URL al último alcance cargado. En ese aviso, <strong>Reintentar</strong> vuelve a aplicar y consultar el cambio que falló, mientras que <strong>Actualizar panel</strong> refresca el alcance visible. En el detalle de un lote o PR, si falla la carga en vivo, un aviso indica qué datos faltan sobre el resumen guardado y ofrece <strong>Reintentar</strong>.</p>
+          </article>
+        </div>
+        <div class="help-glossary" data-help-item>
+          <h4>Estados del PR en la cola</h4>
+          <dl class="guide">
+            <dt>Elegible</dt><dd>Puede entrar en un lote. Puede esperar un turno, otro PR compatible o el plazo individual.</dd>
+            <dt>En curso</dt><dd>El lote está en revisión, CI, merge o cierre. El CI de respaldo en la PC puede continuar mientras otros proyectos usan los turnos disponibles.</dd>
+            <dt>Bloqueado</dt><dd>Hay una condición pendiente. El motivo indica qué debe cambiar o qué volverá a comprobar el worker.</dd>
+            <dt>Manual</dt><dd>Requiere intervención para integrar. Incluye cambios de archivos protegidos, los que necesitan inspección y los PRs del propio orquestador fuera del flujo automático.</dd>
+            <dt>Cerrado</dt><dd>Se cerró sin integrar y ya no participa en la cola.</dd>
+          </dl>
+        </div>
+        <div class="help-details-group">
+          <details class="help-details" data-help-item>
+            <summary><span>Detalles técnicos: CI, reintentos y respaldo en PC</span>${icon("next")}</summary>
+            <div class="help-details-body">
+              <p>En un lote de un solo PR con el workflow <code>stitch-ci</code> habilitado, el worker usa el PR original y agrega un commit solo si hay ajustes; los demás lotes usan un PR de integración y luego cierran los originales revisados.</p>
+              <p>Si GitHub interrumpe la ejecución sin fallos en los jobs, el worker puede volver a pedir CI una vez para el mismo PR aprobado con <code>stitch-ci</code> conservando la revisión. Si vuelve a interrumpirse, revisá Actions y usá <strong>Reintentar CI</strong> en el detalle del lote.</p>
+              <p>La espera del CI de respaldo puede durar hasta 2 horas sin contar pausas. Una oferta sin recoger no cuenta como trabajo en curso. En proyectos privados compatibles buscá <strong>Stitch post-merge</strong> en el commit; en PRs de Loops con <strong>Stitch verify</strong>, la PC comprueba ambos jobs y exige confirmar la tarea antes del merge. Tras corregir un defecto de Loop, el PR necesita un control de regresión nuevo o reforzado validado en la revisión.</p>
+              <p>En proyectos con respaldo nocturno en la PC, un fallo de un job obligatorio marca la release como <strong>Falló</strong> sin frenar <code>develop</code>; si GitHub confirma una desconexión del runner, Stitch puede repetir una vez los cuatro jobs juntos dentro del plazo.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="help-panel" id="help-panel-metricas" role="tabpanel" aria-labelledby="help-tab-metricas" data-help-panel="metricas" data-help-label="Métricas y conteos" hidden>
+        <header class="help-panel-head">
+          <span class="help-topic-badge" aria-hidden="true">Métricas y conteos</span>
+          <h3>Métricas y conteos</h3>
+          <p class="help-lead">Entendé qué pull requests entran en cada contador y cómo se agrupan las curvas.</p>
+        </header>
+        <div class="help-cards">
+          <article class="help-card" data-help-item>
+            <h4>Qué PRs se cuentan</h4>
+            <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio (incluso hacia <code>main</code>) y los PRs de integración abiertos registrados por el worker. Las integraciones son de solo lectura y se cuentan aparte en <strong>Integraciones abiertas</strong> (filtrables por <strong>Estado del PR → Integraciones del worker</strong>), excluidas de <strong>PRs abiertos</strong>, <strong>Sin lote</strong> y la métrica <strong>Abiertos</strong>.</p>
+          </article>
+          <article class="help-card" data-help-item>
+            <h4>Integrados, sin integrar y curvas</h4>
+            <p>En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA; el resto queda en <strong>Sin integrar</strong>. Desplegá <strong>Métricas de PRs</strong> para filtrar ambas listas. Un PR puede figurar en varias categorías. Las curvas agrupan los últimos 14 días según la hora de Buenos Aires.</p>
+          </article>
+        </div>
+        <div class="help-glossary" data-help-item>
+          <h4>Categorías de métricas</h4>
+          <dl class="guide">
+            <dt>Abiertos</dt><dd>PRs de origen abiertos en GitHub y sin integrar, incluidos los borradores; excluye los PRs de integración del worker.</dd>
+            <dt>Revisados</dt><dd>Con revisión en GitHub o resultado de lote validado.</dd>
+            <dt>Modificados</dt><dd>Con varios commits o un cambio de SHA observado.</dd>
+            <dt>Rechazados</dt><dd>Con etiqueta de rechazo o cambios solicitados vigentes.</dd>
+          </dl>
+        </div>
+      </section>
+
+      <div id="help-empty" class="help-empty" hidden>
+        <p>No encontramos coincidencias para tu búsqueda.</p>
+        <button type="button" class="text-link" id="help-empty-clear">Limpiar búsqueda</button>
+      </div>
+    </div>
   </div>
 </dialog>`;
 
@@ -352,7 +495,7 @@ export function dashboardPage(
     <div class="account flex">
       ${preview ? '<span class="demo" title="Datos de ejemplo">Demo</span>' : ""}
       <button class="flex" id="worker" aria-haspopup="dialog">${antenna}<span id="worker-label"></span></button>
-      <button class="quiet" data-help aria-haspopup="dialog" title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
+      <button class="quiet" data-help data-help-topic="auto" aria-haspopup="dialog" title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
@@ -380,48 +523,60 @@ export function dashboardPage(
       <label class="picker btn">${icon("layers")}<span id="repo-label">Todos los proyectos</span>${icon("down")}
         <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
       </label>
-      <button class="btn primary" id="new" aria-haspopup="dialog">${icon("plus")}Crear release</button>
+      <button class="btn primary" id="new" aria-haspopup="dialog" hidden>${icon("plus")}Crear release</button>
       <button class="btn" id="loop-settings" aria-haspopup="dialog" hidden>${icon("filters")}Configuración</button>
     </div>
   </section>
-  <section class="card" id="overview" aria-labelledby="overview-title" hidden>
-    <div class="board-head flex">
-      <div class="board-heading flex">
-        <h2 id="overview-title">Actividad por proyecto</h2>
-        <button class="quiet" data-help aria-haspopup="dialog" aria-label="Cómo leer la actividad por proyecto">${icon("info")}</button>
-        <button id="jump-map" class="text-link" type="button">Ver mapa ${icon("down")}</button>
+  <div id="live-compact" class="flex" hidden>
+    <a href="#resumen" class="flex"><span class="dot"></span>Actividad en vivo</a>
+    <span id="live-brief"></span>
+    <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
+  </div>
+  <section id="overview" aria-labelledby="overview-title" hidden>
+    <div class="card" id="live-work">
+      <div class="board-head flex">
+        <h2 id="overview-title" class="flex"><span class="dot"></span>Actividad en vivo</h2>
+        <button type="button" class="quiet" data-help data-help-topic="resumen" aria-label="Cómo leer la actividad por proyecto" aria-haspopup="dialog">${icon("info")}</button>
+        <span id="live-status" role="status">Conectando…</span>
+        <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
       </div>
-      <button id="global-limits" class="flex" title="Ver límites globales" type="button" aria-haspopup="dialog"></button>
+      <div id="worker-operations" hidden></div>
+      <div id="project-board"></div>
+      <div class="board-foot flex">
+        <button type="button" id="jump-map" class="text-link" aria-expanded="false" aria-controls="workspace">${icon("workflow")}<span id="map-label">Ver mapa de lotes</span>${icon("down")}</button>
+        <a class="text-link" href="/dashboard/ci">Logs de CI ${icon("arrow")}</a>
+      </div>
     </div>
-    <div id="project-board"></div>
-    <div id="summary" aria-label="Actividad del proyecto" role="group" hidden>
-      <div>
-        <button id="open-pr"></button>
-        <button id="integrated-pr" title="Ver PRs integrados"></button>
-        <button id="integration-pr" hidden></button>
-      </div>
-      <div>
-        <button id="on-hold"></button>
-        <button id="integrated-batches" title="Ver lotes integrados"></button>
-      </div>
-      <button id="actionable-pr" class="flex" title="Ver PRs con acciones disponibles en Desbloquear en lote"></button>
-    </div>
-    <div id="overview-schedule" class="flex" hidden>
-      <div class="schedule-summary flex">
-        ${icon("clock")}
-        <span class="schedule-label">Próxima ventana</span>
+    <aside class="overview-side" aria-label="Indicadores">
+      <section class="card" id="summary" aria-label="Pull requests" hidden>
+        <div class="summary-title flex">
+          <h2>Pull requests</h2>
+          <button id="open-pr" class="text-link" title="Ver PRs abiertos"></button>
+        </div>
+        <div id="pr-overview"></div>
+        <button id="actionable-pr" class="text-link" title="Ver PRs con acciones disponibles en Desbloquear en lote"></button>
+        <button id="integration-pr" class="text-link" hidden></button>
+        <button id="integrated-pr" class="text-link" title="Ver PRs integrados"></button>
+      </section>
+      <button id="global-limits" class="card" title="Ver límites globales" type="button" aria-haspopup="dialog"></button>
+      <div id="overview-schedule" class="card" hidden>
+        ${rocket}
+        <span>Próxima ventana</span>
         <strong id="overview-next-release"></strong>
+        <a class="text-link" id="overview-releases-link" href="#releases">Ver releases ${icon("arrow")}</a>
       </div>
-      <a class="text-link" id="overview-releases-link" href="#releases">Ver releases ${icon("arrow")}</a>
-    </div>
+    </aside>
   </section>
-  <section id="metrics" aria-label="Filtrar pull requests"></section>
+  <details id="metric-details" hidden>
+    <summary class="flex">${icon("pulse")}Métricas de PRs · 14 días ${icon("down")}</summary>
+    <section id="metrics" aria-label="Filtrar pull requests"></section>
+  </details>
   ${loops}
   ${flow}
   ${releases}
   <footer class="bottom flex">
     <span>Stitch Orchestrator</span>
-    <button class="text-link" data-help aria-haspopup="dialog">Cómo funciona ${icon("help")}</button>
+    <button class="text-link" data-help data-help-topic="auto" aria-haspopup="dialog">Cómo funciona ${icon("help")}</button>
   </footer>
 </main>
 ${help}

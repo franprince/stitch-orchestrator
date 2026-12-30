@@ -1,0 +1,10 @@
+[Unit]
+Description=Check managed project CI routing every minute
+
+[Timer]
+OnStartupSec=15
+OnUnitInactiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

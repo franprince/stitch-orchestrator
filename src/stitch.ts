@@ -1,15 +1,15 @@
 import type { Database } from "bun:sqlite";
-import { apiQuotas } from "./api-quotas";
 import { githubPrUrl, repoAliases } from "./config";
 import { slug } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
 import type { Batch } from "./worker";
 
 export const DEFAULT_STITCH_BACKOFF_MS = 300_000;
-export const MAX_STITCH_BACKOFF_MS = 3_600_000;
+const MAX_STITCH_BACKOFF_MS = 3_600_000;
 
-export type StitchAuthMode = "api-key" | "bearer";
+type StitchAuthMode = "api-key" | "bearer";
 
-export interface StitchHeaderOptions {
+interface StitchHeaderOptions {
   authMode?: StitchAuthMode;
   json?: boolean;
 }
@@ -50,7 +50,7 @@ export function stitchWorkspaceUrl(workspace: string) {
   return "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
 }
 
-export interface StitchContextResult {
+interface StitchContextResult {
   state: "sent" | "retry" | "unknown";
   status: number;
   retryAfterMs?: number;

@@ -1,15 +1,13 @@
 import { Database } from "bun:sqlite";
 import { fullName as formatFullName, slug } from "./config";
+import { presets } from "./project-profiles";
 import { ensureQueueSchema } from "./schema";
 
 export { slug };
 export const fullName = (repo: string) => formatFullName(repo);
-export const builtins = {
-  "nihongo-renshuu": "develop",
-  "asaichi-coffee": "develop",
-  "spoty-stats": "develop",
-  "brave-video-downloader": "develop",
-} as const;
+export const builtins = Object.fromEntries(
+  [...presets.keys()].map((key) => [key, "develop" as const]),
+);
 export type Repo = string;
 export const targets: Record<Repo, "develop"> = { ...builtins };
 export type Pull = {
@@ -76,7 +74,7 @@ export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) 
 
 export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
-export interface OpenDatabaseOptions {
+interface OpenDatabaseOptions {
   readonly?: boolean;
   readwrite?: boolean;
   create?: boolean;
