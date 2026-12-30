@@ -18683,7 +18683,13 @@ test("GET /dashboard/loops returns ETag 304 without running snapshot or plan and
     panel.metrics,
     4,
     (rs) => panel.worker.listForRepos(rs),
-    { repos: [repo], env: { OPENAI_API_KEY: "test-key" } },
+    {
+      repos: [repo],
+      env: { OPENAI_API_KEY: "test-key" },
+      request: Object.assign(async () => new Response(null, { status: 401 }), {
+        preconnect: fetch.preconnect,
+      }),
+    },
   );
   await panel.loops.tick();
 
