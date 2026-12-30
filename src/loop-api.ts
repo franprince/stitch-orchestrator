@@ -317,6 +317,7 @@ export class StitchLoops implements LoopAPI {
     private stopped: (repo: string) => boolean,
     private request: typeof fetch = fetch,
     private imported: (repo: string) => string | undefined = () => undefined,
+    private registration?: (repo: string) => { workspace: string; writable: boolean } | undefined,
   ) {}
 
   private rememberAssessmentTitle(key: string, title: string) {
@@ -360,6 +361,11 @@ export class StitchLoops implements LoopAPI {
     const until = this.backoffDb && stitchBackoffUntil(this.backoffDb, now);
     if (until) throw new Refused("Stitch 429", 429, until - now, now);
     const isGet = method === "GET" && !body;
+    if (!isGet) {
+      const access = this.registration?.(repo);
+      if (access && (!access.writable || !path.startsWith("workspaces/" + access.workspace + "/")))
+        throw new WrongProject();
+    }
     const headers = stitchHeaders(this.token, { json: Boolean(body) });
     const cached = isGet ? this.validators.get(path) : undefined;
     if (cached) headers["If-None-Match"] = cached.etag;
@@ -431,10 +437,15 @@ export class StitchLoops implements LoopAPI {
     return this.list("*", "", "workspaces");
   }
 
-  async workspaceBranch(repo: string, workspace: string) {
+  async workspaceBranch(repo: string, workspace: string, scope: "project" | "catalog" = "project") {
     if (!valid(workspace)) throw new WrongProject();
     const base = "workspaces/" + workspace;
-    const ws = await this.call(repo, base + "?fields=" + masks.workspaces).catch((error) => {
+    // A removed, paused import can only be restored from the catalog. Its
+    // metadata read respects the global pause, like workspaces().
+    const ws = await this.call(
+      scope === "catalog" ? "*" : repo,
+      base + "?fields=" + masks.workspaces,
+    ).catch((error) => {
       if (repo === ownRepo) this.ownWorkspace = "";
       throw error;
     });
@@ -454,8 +465,10 @@ export class StitchLoops implements LoopAPI {
   }
 
   async read(repo: string): Promise<Board> {
+    const access = this.registration?.(repo);
+    if (access && !access.workspace) throw new WrongProject();
     const configured = this.workspace(repo);
-    const imported = !configured && this.imported(repo);
+    const imported = access?.workspace ?? (!configured && this.imported(repo));
     let workspace = configured || imported || "";
     // The orchestrator can have a Loop workspace without being a worker target.
     if (!workspace && repo === ownRepo) {
@@ -596,7 +609,7 @@ export class StitchLoops implements LoopAPI {
       solutions,
       tasks,
       etags,
-      ...(!verifyRes.value && { readOnly: true }),
+      ...((!verifyRes.value || access?.writable === false) && { readOnly: true }),
     };
   }
 

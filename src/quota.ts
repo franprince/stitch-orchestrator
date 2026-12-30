@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
 import { DEFAULT_GITHUB_OWNER, GITHUB_OWNER } from "./config";
 import type { API } from "./github";
+import { directRoutes, legacyGroup } from "./project-registry";
 import type { Repo } from "./queue";
 import { hasTable } from "./schema";
 
@@ -68,8 +69,9 @@ function providers(form: URLSearchParams, bulk: boolean) {
 }
 // Keep this in sync with the reviewed direct route in billing.py and agent.direct_run.
 // Other workflows require proof of a billing failure before PC dispatch.
-export function supportsDirectPC(repo: string) {
-  return GITHUB_OWNER === DEFAULT_GITHUB_OWNER && repo === "bookmark-save";
+export function directPCProjects(db?: Database) {
+  if (db && hasTable(db, "project_registry")) return directRoutes(db);
+  return new Set(GITHUB_OWNER === DEFAULT_GITHUB_OWNER ? [legacyGroup] : []);
 }
 type ProjectPolicy = Providers & {
   claudeLimit?: number;
@@ -193,7 +195,7 @@ export class ReviewControls {
       if (
         !repo ||
         !scopes.includes(repo) ||
-        (ci !== "auto" && ci !== "github" && !(ci === "pc" && supportsDirectPC(repo)))
+        (ci !== "auto" && ci !== "github" && !(ci === "pc" && directPCProjects(this.db).has(repo)))
       )
         return "invalid";
       const required = ["action", "revision", "repo", "ci"];

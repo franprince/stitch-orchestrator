@@ -12,7 +12,7 @@ import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
-import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
+import { managedJobs, managedWorkflow, trustedWorkflow } from "./managed-ci";
 import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
@@ -87,7 +87,8 @@ export async function dependencyCI(
     latest.set(r.path, Math.max(r.id, latest.get(r.path) ?? 0));
   }
   const managed = !Object.hasOwn(builtins, repo) && repo !== ownRepo && latest.has(managedWorkflow);
-  if (managed && !(await trustedCI(api, base, head))) return blocked;
+  const workflow = managed ? await trustedWorkflow(api, base, head) : undefined;
+  if (managed && !workflow) return blocked;
   if (inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
   const custom = !managed && repo !== "asaichi-coffee";
   for (const path of required.keys()) if (!latest.has(path)) return blocked;
@@ -170,7 +171,7 @@ export async function dependencyCI(
     const direct =
       shared &&
       store &&
-      repo === "bookmark-save" &&
+      workflow?.direct &&
       branch.startsWith("stitch/") &&
       (r.run_attempt === 1 || retry) &&
       r.pull_requests?.length === 1 &&
