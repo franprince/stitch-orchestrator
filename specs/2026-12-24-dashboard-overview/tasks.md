@@ -183,3 +183,10 @@ Verified the frozen install, Biome, TypeScript, 1,500 Bun tests and 110 offline 
 - [x] Check layouts in Chromium and run repository gates.
 
 Local verification used Bun 1.4.5, the frozen install, Biome, TypeScript, 1,527 Bun tests and 110 offline PC tests. GitHub fixtures covered new and existing repositories, managed PRs, independent branches, forks, bots, pauses, malformed pages, retries and private pagination. In Chromium, checked 19 widths from 320 to 1440 px and exercised project selection, offline activity, keyboard search and detail focus, filters, order, reload, pagination and the separate diagnostic route. The six example cards took 242 px at 1440 px wide. Verification used simulated data. No live repository import or production rollout.
+
+## Project detail placement
+
+- [x] Keep the cards in place and show one full-width detail below them (40).
+- [x] Verify switching, closing, refresh and responsive layout, update help and run the local checks (40).
+
+Verified locally with the frozen install, Biome, TypeScript, 1,533 Bun tests and 110 offline PC tests. In Chromium, checked the first, middle and last cards at seven widths from 320 to 1440 px. The detail stayed below the full card area with one visible project, including after switching projects in the horizontal strip. Confirmed keyboard and pointer closing, focus return, filtering and navigation with simulated data.
