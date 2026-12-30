@@ -336,6 +336,7 @@
           "feedbackStates",
           "fixingCI",
           "formatBatchReason",
+          "formatDependabotReason",
           "formatReleaseReason",
           "formatReleaseTechnicalDetail",
           "githubReview",

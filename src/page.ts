@@ -85,7 +85,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     <div class="flex workspace-heading">
       <h2 id="heading" tabindex="-1">Merges en GitHub</h2><span class="section-count" id="merge-count" hidden></span>
       <button class="quiet" data-help data-help-topic="lotes" aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
-      <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
+      <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span id="dependabot-active-label">Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Diagnóstico de integraciones" hidden>
       <button id="groups">Intentos</button>
