@@ -98,3 +98,7 @@ Verified locally against develop at 4ab7a876 with Bun 1.4.5, strict Biome, TypeS
 - [x] Reproduce the edited summary outside the ten most recent comments. Test pagination, changed heads, duplicate summaries, truncation and scoped GitHub reads (23).
 
 Verified with 1,564 Bun tests and 110 PC tests, strict Biome and TypeScript. A read-only GitHub comparison on 2026-12-30 found the clean bot summary for #156 at 5bab7eb among 59 comments. The last ten comments omitted it. The same check did not find a current summary for #169 at 25d1633.
+
+- [x] Verify optional rollup denial, error isolation and complete inventory retry in tests (24).
+
+Verified strict Biome, TypeScript, 1,565 Bun tests and 110 PC tests. Isolated in-memory reads against production GitHub confirmed that only statusCheckRollup was forbidden for Asaichi and Bookmark Save. The query without that hint succeeded in both projects. Check the full inventory again after the new worker starts.

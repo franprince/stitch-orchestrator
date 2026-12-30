@@ -122,3 +122,5 @@ With a batch size of four and the default threshold, nine open sources allow an 
 22. Finish a verified individual handoff before starting unrelated reviews. Avoid redundant inspection when a single selection is ready. Keep compatible groups and independent approvals available when grouping is allowed.
 
 23. An in-place review summary on an older issue comment must wake a waiting PR, including when at least ten newer comments follow it. Match the bot and current head in all projects. Keep the independent final REST check. Incomplete, ambiguous or inconsistent evidence must never authorize a merge.
+
+24. When GitHub denies only the optional status check rollup, retry that project’s inventory without the hint. Never use partial GraphQL data, relax CI, request new permissions or hide unrelated errors.
