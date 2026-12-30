@@ -868,7 +868,7 @@ export class LoopReview {
         const privatePR = pull.head.repo?.private === true && pull.base.repo?.private === true;
         let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
         let adopt = false;
-        if (privatePR && changedWorkflow && repo === "bookmark-save") {
+        if (privatePR && changedWorkflow) {
           adopt = await canUpgradeCI(api, old, base, changedWorkflow);
           if (!adopt) return hold("Falta verificar el cambio del workflow de CI.");
         } else if (privatePR && !previous) {

@@ -854,9 +854,15 @@ function createLoopPanel() {
     if (imported.length) {
       const rows = imported.map((app) => {
         const name = githubRepo(app.repo);
-        const meta = app.branch
-          ? "Importada desde el panel · Rama " + app.branch
-          : "Importada desde el panel";
+        const meta = app.conflict
+          ? "Sin verificar · Revisá el workspace en Stitch o quitá la asociación"
+          : app.readOnly
+            ? app.branch === "develop"
+              ? "Solo lectura · Revisá el acceso y los workflows de GitHub"
+              : "Solo lectura · Configurá develop en Stitch"
+            : app.branch
+              ? "Importada · Rama " + app.branch
+              : "Importada";
         const removeBtn = button("btn loop-app-remove", "", null, "Quitar");
         const row = div(
           "loop-app loop-app-imported",
@@ -1179,23 +1185,24 @@ function createLoopPanel() {
     }
     if (readOnlyMode) {
       const target = activeRows[0].p;
-      const noticeCopy = target.baseBranch
-        ? el(
-            "p",
-            "loop-readonly-note muted",
-            "Este proyecto apunta a ",
-            el("strong", "", target.baseBranch),
-            ". Configurá ",
-            el("strong", "", "develop"),
-            " como rama base en Stitch para iniciar tareas.",
-          )
-        : el(
-            "p",
-            "loop-readonly-note muted",
-            "Este proyecto está en modo solo lectura. Configurá ",
-            el("strong", "", "develop"),
-            " como rama base en Stitch para iniciar tareas.",
-          );
+      const noticeCopy =
+        target.baseBranch && target.baseBranch !== "develop"
+          ? el(
+              "p",
+              "loop-readonly-note muted",
+              "Este proyecto apunta a ",
+              el("strong", "", target.baseBranch),
+              ". Configurá ",
+              el("strong", "", "develop"),
+              " como rama base en Stitch para iniciar tareas.",
+            )
+          : el(
+              "p",
+              "loop-readonly-note muted",
+              "Este proyecto está en modo solo lectura. Revisá la rama ",
+              el("strong", "", "develop"),
+              " en Stitch y el acceso a GitHub en Gestionar apps para iniciar tareas.",
+            );
       const cards = activeRows.map((rowData) => choiceCard(rowData, { readOnly: true }).card);
       const closeBtn = button("btn", "Cerrar", () => $("detail").close(), "Cerrar");
       closeBtn.type = "button";
@@ -2098,7 +2105,7 @@ function createLoopPanel() {
             "Solo lectura (" +
               names +
               branchNote +
-              "). Configurá develop como rama base en Stitch para iniciar tareas.",
+              "). Revisá la rama develop en Stitch y el acceso a GitHub en Gestionar apps para iniciar tareas.",
           ),
         );
       }

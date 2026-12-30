@@ -3,9 +3,10 @@ import { mapWithConcurrency } from "./concurrency";
 import { coordinateWork } from "./coordinate-work";
 import { Dashboard } from "./dashboard";
 import { Dependencies } from "./dependabot";
+import { projectAPI } from "./github";
 import { statusResponse } from "./health";
 import { ServiceLifecycle } from "./lifecycle";
-import { ownRepo, WrongProject } from "./loop-api";
+import { ownRepo } from "./loop-api";
 import { LoopApps } from "./loop-apps";
 import { wireLoopCoordination } from "./loop-targets";
 import { Loops } from "./loops";
@@ -102,7 +103,7 @@ if (cmd === "refresh-release") {
   const canRefreshGitHub = Boolean(process.env.GITHUB_TOKEN && panel.login.ready);
   const preparedRepos = new Set<string>();
   if (token && panel.login.ready) {
-    const apps = new LoopApps(worker.q.db, enabled, workspace, stopped, token);
+    const apps = new LoopApps(worker.q.db, enabled, workspace, stopped, token, fetch, projectAPI);
     apps.onChange = () => {
       panel.repos = apps.repos;
       batches.splice(
@@ -173,13 +174,22 @@ if (cmd === "refresh-release") {
       if (integration(worker.q.db, repo) === "protected" && apps.writable(repo))
         await panel.advanceLoopPRs();
     };
+    const selection = () =>
+      JSON.stringify(
+        registrations(worker.q.db)?.map(({ repo, workspace, status, mode }) => [
+          repo,
+          workspace,
+          status,
+          mode,
+        ]),
+      );
     const discovery = lifecycle.schedule({
       name: "registry",
       intervalMs: 120000,
       run: async () => {
-        const before = apps.repos.join(",");
+        const before = selection();
         await apps.migrate([]);
-        if (before !== apps.repos.join(",")) {
+        if (before !== selection()) {
           loops.syncProjects(true);
           panel.wake();
         }
@@ -234,6 +244,11 @@ if (cmd === "refresh-release") {
   });
   if (configured && panel.login.ready) void postMergeTask.start();
   // Background work is independent from the release/CI cycle.
+  const resolvedWorkspace = (repo: string) => panel.loopApps?.workspaceFor(repo) ?? workspace(repo);
+  const writeStopped = (r: string) =>
+    lifecycle.isStopping || stopped(r) || panel.loopApps?.writable(r) === false;
+  const verifyWritable = async (r: string, ws: string) =>
+    panel.loopApps ? panel.loopApps.verifyWritable(r, ws) : workspace(r) === ws;
   const prepared = new Map<string, number>();
   const onboardTask = lifecycle.schedule({
     name: "onboard",
@@ -253,8 +268,18 @@ if (cmd === "refresh-release") {
             }
             const ready = routinesReady(r, process.env);
             if (ready && additions.includes(r) && !batches.includes(r)) batches.push(r);
-            if (lifecycle.isStopping || stopped(r)) continue;
-            const delivery = await notifyPolicy(worker.q.db, r, workspace(r), token);
+            if (writeStopped(r)) continue;
+            const ws = resolvedWorkspace(r);
+            const delivery = await notifyPolicy(
+              worker.q.db,
+              r,
+              ws,
+              token,
+              fetch,
+              undefined,
+              () => verifyWritable(r, ws),
+              () => !writeStopped(r) && resolvedWorkspace(r) === ws,
+            );
             panel.onboarding[r] = {
               status: "ok",
               routinesReady: ready,
@@ -316,7 +341,6 @@ if (cmd === "refresh-release") {
         });
       }),
   });
-  const resolvedWorkspace = (repo: string) => panel.loopApps?.workspaceFor(repo) ?? workspace(repo);
   initFeedbackTable(worker.q.db);
   const feedbackTask = lifecycle.schedule({
     name: "feedback",
@@ -329,30 +353,20 @@ if (cmd === "refresh-release") {
           repos: policyRepos,
           configuredWorkspace: (r) => (panel.loopApps ? "" : workspace(r)),
           importedWorkspace: (r) => panel.loopApps?.workspaceFor(r) || "",
-          verifyImportedWritable: async (r, ws) =>
-            !!panel.loopApps && (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop",
+          verifyImportedWritable: verifyWritable,
           token,
-          stopped: (r) => lifecycle.isStopping || stopped(r),
+          stopped: writeStopped,
         });
         if (lifecycle.isStopping) return;
         await sweepFeedback(worker.q.db, panel.scopes, resolvedWorkspace, token, {
           request: fetch,
-          stopped: (r) => lifecycle.isStopping || stopped(r),
-          verifyWritable: async (r, ws) => {
-            if (!panel.loopApps && workspace(r)) return workspace(r) === ws;
-            if (!panel.loopApps || panel.loopApps.workspaceFor(r) !== ws) return false;
-            try {
-              return (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop";
-            } catch (err) {
-              if (err instanceof WrongProject) return false;
-              throw err;
-            }
-          },
+          stopped: writeStopped,
+          verifyWritable,
         });
       }),
   });
-  if (process.env.GITHUB_TOKEN && additions.length) void onboardTask.start();
-  if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length))
+  if (process.env.GITHUB_TOKEN && (additions.length || panel.loopApps)) void onboardTask.start();
+  if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length || panel.loopApps))
     void reconcileTask.start();
   if (process.env.GITHUB_TOKEN && token && (enabled.length || panel.loopApps))
     void feedbackTask.start();

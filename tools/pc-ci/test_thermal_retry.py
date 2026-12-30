@@ -100,6 +100,35 @@ class ThermalRetry(unittest.TestCase):
         self.assertFalse(agent.process(self.q))
         self.assertFalse(self.s.writes)
 
+    def test_failure_during_a_stop_is_not_necessarily_a_timeout(self):
+        self.trace()
+        self.q["thermalId"] = "d"*64
+        self.notes[1] = dict(annotation_level="warning", path="app.ts", message="unused import")
+        with patch.object(agent, "run_vm") as vm:
+            self.assertTrue(agent.process(self.q))
+            self.queue.assert_called_with(decline=self.q["thermalId"])
+            vm.assert_not_called()
+        self.assertFalse(self.s.writes)
+
+    def test_only_a_current_and_conclusive_negative_can_release_the_wait(self):
+        self.q["thermalId"] = "a"*64
+        self.assertIsNone(agent.decide(self.q, self.s.get))
+        self.trace()
+        self.assertEqual(agent.decide(self.q, self.s.get), "thermal-retry")
+        self.notes.clear()
+        self.assertIsNone(agent.decide(self.q, self.s.get))
+        self.notes.extend([dict(annotation_level="failure", path="test.ts", message="assertion")] * 100)
+        self.assertIsNone(agent.decide(self.q, self.s.get))
+        self.notes[1:] = []
+        with patch.dict(self.s.job, {"id": 99}):
+            self.assertIsNone(agent.decide(self.q, self.s.get))
+        with patch("agent.time.time", return_value=721):
+            self.assertIsNone(agent.decide(self.q, self.s.get))
+        self.queue.return_value = []
+        self.assertFalse(agent.process(self.q))
+        self.queue.assert_called_once_with()
+        self.assertFalse(self.s.writes)
+
     def test_direct(self):
         self.exercise([])
 

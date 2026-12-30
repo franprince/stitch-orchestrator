@@ -859,6 +859,31 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
   expect(get("detail").open).toBeFalse();
   h.api.restoreDetailFocus();
   expect(h.document.activeElement).toBe(titleBtn);
+
+  // Also verify a read-only project targeting develop (e.g., registration denied writes)
+  // can inspect solutions via Ver detalle without start controls or misleading branch copy.
+  const devRoProject = board.projects.find((p: any) => p.repo === roB)!;
+  devRoProject.baseBranch = "develop";
+  await h.api.refresh();
+  const refreshedRows = get("loop-list").children;
+  const devRoRow = refreshedRows.find((r: any) => text(r).includes("Contraste bajo en filtros"));
+  const devDetailBtn = nodes(devRoRow).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.getAttribute("aria-label") === "Ver detalle de Contraste bajo en filtros",
+  );
+  expect(devDetailBtn).toBeDefined();
+  devDetailBtn.click();
+  expect(get("detail").open).toBeTrue();
+  const devModal = get("detail-content");
+  expect(text(devModal)).toContain("Detalle de solución");
+  expect(text(devModal)).toContain("Solo lectura");
+  expect(text(devModal)).toContain("Gestionar apps");
+  expect(text(devModal)).not.toContain("Este proyecto apunta a develop");
+  expect(nodes(devModal).filter((n) => n.tagName === "FORM")).toHaveLength(0);
+  expect(
+    nodes(devModal).some((n) => n.tagName === "BUTTON" && text(n).includes("Iniciar")),
+  ).toBeFalse();
 });
 
 test("Loops read-only suggestion with API suggest verdict derives Solo lectura in row, ordering, detail modal, search, and filters without enabling start", async () => {
