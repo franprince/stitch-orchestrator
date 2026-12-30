@@ -5293,3 +5293,13 @@ dialog .selector-consent:has(input:disabled) {
     }
   }
 }
+
+.rollout-controls {
+  border-inline-start: 3px solid currentColor;
+  padding-inline-start: 1rem;
+  overflow-wrap: anywhere;
+}
+.rollout-actions {
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+}

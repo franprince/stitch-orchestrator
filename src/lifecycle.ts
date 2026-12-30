@@ -12,6 +12,10 @@ interface PeriodicTaskHandle {
 
 export class ServiceLifecycle {
   private stopping = false;
+  suspended = () => false;
+  get busy() {
+    return this.stopping || this.active.size > 0;
+  }
   private shutdownPromise?: Promise<boolean>;
   private timers = new Set<ReturnType<typeof setTimeout>>();
   private active = new Set<Promise<unknown>>();
@@ -55,6 +59,7 @@ export class ServiceLifecycle {
       let nextDelay = options.intervalMs;
       const runPromise = (async () => {
         try {
+          if (this.suspended()) return;
           const result = await options.run();
           if (typeof result === "number" && Number.isFinite(result) && result >= 0) {
             nextDelay = result;

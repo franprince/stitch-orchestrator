@@ -157,7 +157,12 @@ export class Loops {
       !!this.cycle?.owner(repo)
     );
   }
+  draining = () => false;
+  get busy() {
+    return !!this.running || !!this.githubSyncing;
+  }
   private canStart(repo: string) {
+    if (this.draining()) return false;
     return (
       !this.occupied(repo) &&
       !hasIndividualTurn(this.db, repo, this.boards.get(repo)?.board.workspace) &&

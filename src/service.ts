@@ -20,10 +20,14 @@ import { registrations, verifiedProjects } from "./project-registry";
 import { Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
+import { rolloutLocked } from "./rollout-guard";
 import { initFeedbackTable, sweepFeedback, workspaceKey } from "./stitch";
 import { Worker } from "./worker";
+import { bindRole, workerRole } from "./worker-role";
+import { serveRollout, WorkerRollout } from "./worker-rollout";
 
 const [cmd, repo, version] = Bun.argv.slice(2);
+const role = workerRole(process.env.STITCH_WORKER_ROLE);
 const dir = process.env.DATA_DIR || "./data";
 mkdirSync(dir, { recursive: true });
 const worker = new Worker(new Queue(dir + "/queue.sqlite"));
@@ -98,9 +102,38 @@ if (cmd === "refresh-release") {
     process.env.GITHUB_TOKEN &&
       (enabled.length || (process.env.STITCH_ACCESS_TOKEN && panel.login.ready)),
   );
+  if (
+    role !== "combined" &&
+    (!process.env.GITHUB_TOKEN || !process.env.STITCH_ACCESS_TOKEN || !panel.login.ready)
+  )
+    throw Error("Split workers require GitHub, Stitch and dashboard credentials");
+  bindRole(worker.q.db, role, [...seeds, ...requested, ...permittedReleases]);
+  const updates = process.env.STITCH_DEFERRED_UPDATES === "1";
+  if (updates && role !== "projects")
+    throw Error("Only the projects worker accepts deferred updates");
+  if (!updates && rolloutLocked(worker.q.db))
+    throw Error("Reconcile the pending worker deployment first");
+  const rollout = updates
+    ? new WorkerRollout(
+        worker.q.db,
+        () =>
+          lifecycle.busy ||
+          worker.turns.busy ||
+          panel.metrics.refreshingNow ||
+          !!panel.loops?.busy ||
+          worker.activity.snapshot().running.length > 0 ||
+          worker.controls.stopped("*") ||
+          panel.participants.some((repo) => !!worker.projectCIWait(repo)),
+      )
+    : undefined;
+  const locked = () => !!rollout?.locked;
+  const draining = () => !!rollout?.draining;
+  worker.draining = releases.draining = draining;
+  panel.rollout = rollout;
+  panel.role = role;
   panel.configured = configured;
   panel.deploymentSource = () => readFileSync(dir + "/deployments.json", "utf8");
-  const stopped = (r: string) => worker.controls.stopped(r);
+  const stopped = (r: string) => locked() || worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
   const canRefreshGitHub = Boolean(process.env.GITHUB_TOKEN && panel.login.ready);
@@ -169,6 +202,7 @@ if (cmd === "refresh-release") {
       stopped,
       refreshGitHub: canRefreshGitHub,
     });
+    loops.draining = draining;
     loops.activity = worker.activity;
     loops.afterProject = async (repo) => {
       if (repo === ownRepo && apps.writable(repo)) await panel.advanceLoopPRs();
@@ -219,6 +253,19 @@ if (cmd === "refresh-release") {
       limit: () => worker.controls.read().parallelBatches,
       elapsed: (r, since) => worker.controls.elapsed(r, since),
     };
+  if (rollout) {
+    const blocked = worker.turns.blocked;
+    worker.turns.blocked = (repo, flow) => {
+      if (locked() || blocked(repo, flow)) return true;
+      if (!draining()) return false;
+      if (flow === "dependency") return !dependencies.busy(repo);
+      if (flow === "release") return !releases.listActive([repo]).some((x) => x.state !== "queued");
+      if (flow === "batch") return !worker.findActive().some((b) => b.repo === repo);
+      // Keep collecting existing Loop work without starting another project.
+      return !rollout.snapshot()?.projects.includes(repo);
+    };
+    lifecycle.suspended = locked;
+  }
   panel.loops?.poll();
   const dependenciesTask = lifecycle.schedule({
     name: "dependencies",
@@ -261,7 +308,7 @@ if (cmd === "refresh-release") {
     run: () =>
       worker.activity.run("Configurar proyectos importados", async () => {
         for (const r of additions) {
-          if (lifecycle.isStopping) return;
+          if (lifecycle.isStopping || draining()) return;
           if (stopped(r)) continue;
           try {
             if (!prepared.has(r)) {
@@ -312,6 +359,7 @@ if (cmd === "refresh-release") {
     intervalMs: 300_000,
     run: () =>
       worker.activity.run("Revisar destinos de PRs e integraciones anteriores", async () => {
+        if (draining()) return;
         await mapWithConcurrency(
           [...writers],
           3,
@@ -357,6 +405,7 @@ if (cmd === "refresh-release") {
     intervalMs: 300_000,
     run: () =>
       worker.activity.run("Sincronizar políticas y comentarios de Stitch", async () => {
+        if (draining()) return;
         const policyRepos = panel.scopes.filter((r) => r !== ownRepo);
         await syncPolicies({
           db: worker.q.db,
@@ -384,21 +433,30 @@ if (cmd === "refresh-release") {
     // Discover PRs for every import, regardless of integration capabilities.
     panel.metrics.activity = worker.activity;
     void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
-    void lifecycle.track(
-      worker.activity.run("Cargar historial de releases", () => releases.loadHistory(releaseRepos)),
-    );
+    if (!locked())
+      void lifecycle.track(
+        worker.activity.run("Cargar historial de releases", () =>
+          releases.loadHistory(releaseRepos),
+        ),
+      );
   }
   const server = Bun.serve({
     maxRequestBodySize: 4096,
     hostname: "0.0.0.0",
     port: 3180,
-    fetch: (req) =>
-      new URL(req.url).pathname.startsWith("/dashboard")
-        ? panel.handle(req)
-        : statusResponse(req, panel.lastTick, {
-            configured,
-            paused: worker.controls.stopped("*"),
-          }),
+    fetch: (req) => {
+      if (new URL(req.url).pathname.startsWith("/dashboard")) {
+        if (req.method === "POST") {
+          if (locked()) return new Response("Actualización en curso", { status: 503 });
+          return lifecycle.track(panel.handle(req));
+        }
+        return panel.handle(req);
+      }
+      return statusResponse(req, panel.lastTick, {
+        configured,
+        paused: worker.controls.stopped("*"),
+      });
+    },
   });
   console.log(
     "Batches",
@@ -464,6 +522,27 @@ if (cmd === "refresh-release") {
   });
   panel.wake = () => mainTask.wake();
   worker.onWake = () => panel.wake();
+  if (rollout) {
+    // A replacement must open the original queue and run a read-only
+    // readiness pass before the controller can release it for writes.
+    const probe = () => {
+      if (!locked()) return;
+      worker.budget(panel.participants);
+      releases.listActive();
+      projectUsage(worker.q.db);
+      panel.lastTick = Date.now();
+    };
+    probe();
+    const timer = setInterval(probe, 60_000);
+    const control = serveRollout(rollout, () => {
+      panel.wake();
+      panel.loops?.wake();
+    });
+    lifecycle.onShutdown(() => {
+      clearInterval(timer);
+      return control.stop();
+    });
+  }
   if (panel.loopApps) {
     // SSH completions happen on a different SQLite connection. Coalesce
     // notifications without running a new inventory poll on an idle system.

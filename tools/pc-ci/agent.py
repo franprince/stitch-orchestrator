@@ -110,9 +110,34 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False, completion=None, ack=None, recover=None, decline=None, group=None, snapshot=False):
+def queue(managed=False, **operation):
+    if os.environ.get("STITCH_SPLIT_WORKERS") != "1" or operation:
+        return worker_queue(managed=managed, **operation)
+    # A maintainer outage cannot veto work on other projects. Only the
+    # orchestrator's own offers and verified fallback membership cross over.
+    control = OWNER + "/" + CONTROL
+    primary = worker_queue(managed=managed)
+    try:
+        other = worker_queue(managed=managed, maintainer=True)
+        if managed:
+            members = [r for r in primary.get("fallback", []) if r != control]
+            if control in other.get("fallback", []):
+                members.append(control)
+            return {**primary, "fallback": members}
+        own = [q for q in other if q["repo"] == control and "groupOffer" not in q]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        print("Maintainer queue unavailable", flush=True)
+        own = []
+    if managed:
+        return {**primary, "fallback": [r for r in primary.get("fallback", []) if r != control]}
+    return [q for q in primary if q["repo"] != control] + own
+
+
+def worker_queue(managed=False, completion=None, ack=None, recover=None, decline=None, group=None,
+                 maintainer=False, snapshot=False):
     host = os.environ.get("STITCH_SSH")
-    remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
+    volume = "stitch-maintainer-state" if maintainer else "stitch-orchestrator-state"
+    remote = (f'set -eu; id=$(sudo -n docker ps -q -f volume={volume}); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
               'sudo -n docker exec "$id" bun src/')
     if group is not None:
@@ -494,7 +519,10 @@ def process(q, eligible=None):
     if action == "thermal-declined":
         if decide(q, lambda path: api(repo, path)) != action:
             return False
-        queue(decline=q["thermalId"])
+        if os.environ.get("STITCH_SPLIT_WORKERS") == "1" and repo == OWNER + "/" + CONTROL:
+            worker_queue(decline=q["thermalId"], maintainer=True)
+        else:
+            queue(decline=q["thermalId"])
         return True
     if action == "thermal-retry":
         import thermal

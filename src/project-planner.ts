@@ -4,6 +4,7 @@ import { activeProjectBatch, runningBotReview, runningRoutine } from "./project-
 import { verifiedProjects } from "./project-registry";
 import { feedbackField, reviewMessages } from "./review/contract";
 import { fingerprint } from "./review/receipts";
+import { rolloutLocked } from "./rollout-guard";
 import { activeSql, hasTable } from "./schema";
 
 export type ProjectWork = {
@@ -276,6 +277,7 @@ export function pcCapacity(
   kind = "",
 ) {
   if (!hasTable(db, "project_registry")) return true;
+  if (rolloutLocked(db, true)) return false;
   if (
     offered !== undefined &&
     db.query("SELECT 1 FROM project_registry WHERE repo=? AND removed_at>=?").get(repo, offered)

@@ -6,6 +6,10 @@ El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesi
 
 En **Configuración → Proyectos → CI**, elegí **Solo GitHub** para excluir los PRs de ese proyecto de la cola de respaldo. **GitHub con respaldo en la PC** vuelve a habilitar la consulta. El ajuste no cancela trabajos en curso ni altera los checks necesarios, la instalación de workflows, la revisión con Codex, las releases o el post-merge.
 
+## Dos workers
+
+En [modo separado](../../docs/deferred-worker.md), agregá `STITCH_SPLIT_WORKERS=1` a `~/.local/share/stitch-ci/host.env` y actualizá `agent.py` y `src/review/tools/fallback.ts` en sus directorios instalados. Reiniciá `stitch-ci.service` y `stitch-codex.service` entre trabajos. La cola de proyectos usa el volumen `stitch-orchestrator-state`. El agente de CI solo acepta del volumen `stitch-maintainer-state` la habilitación y las ofertas del orquestador. Las revisiones de Codex alternan colas y conservan su destino al responder. Para el modo combinado omití la variable.
+
 ## Ruta directa por proyecto
 
 El worker verifica que cada proyecto privado tenga el workflow activo y la [plantilla exacta](../../src/review/pc/stitch-ci.yml) en `develop`. La cola informa por separado los proyectos habilitados para la ruta directa, los que eligieron **Siempre PC** y los que tuvieron una ruta antes. El timer solo puede retirar la variable de una ruta inactiva. Si el proyecto se quita, se pausa o pierde la plantilla, deja de recibir pedidos directos. Si falla la consulta de un proyecto, el timer sigue con los demás.

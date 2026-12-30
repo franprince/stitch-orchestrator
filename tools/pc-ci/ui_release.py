@@ -1,4 +1,4 @@
-"""Read-only release checks for the independent dashboard timer. Never checkout PR code."""
+"""Read-only release checks for the installed timers. Never check out PR code."""
 import json
 import re
 import subprocess
@@ -140,7 +140,7 @@ def verified_run(sha):
     return found[RELEASE]
 
 
-def checksum(text, sha, key):
+def checksum(text, sha, key, *, worker=False):
     fields = {}
     for line in text.splitlines():
         name, eq, value = line.partition("=")
@@ -153,15 +153,22 @@ def checksum(text, sha, key):
             and ref != fields["immutable_ref"] and fields["ui_tag"] == IMAGE + ":ui-" + sha
             and fields["commit"] == sha and (fields["run_id"], fields["run_attempt"]) == tuple(map(str, key)),
             "Unexpected UI checksum")
+    if worker:
+        ref = fields["immutable_ref"]
+        worker_digest = fields["digest"]
+        require(DIGEST.fullmatch(worker_digest) and ref == IMAGE + "@" + worker_digest
+                and fields["image"] == IMAGE and fields["tags"] == IMAGE + ":develop," + IMAGE + ":" + sha,
+                "Unexpected worker checksum")
+        return worker_digest
     return digest
 
 
-def release(sha):
+def release(sha, *, worker=False):
     key = verified_run(sha)
     artifact = "container-checksums-%d-%d" % key
     with tempfile.TemporaryDirectory() as folder:
         run("gh", "run", "download", str(key[0]), "--repo", REPO, "-n", artifact, "-D", folder)
-        digest = checksum((Path(folder) / (artifact + ".txt")).read_text(), sha, key)
+        digest = checksum((Path(folder) / (artifact + ".txt")).read_text(), sha, key, worker=worker)
     run("gh", "attestation", "verify", "oci://" + IMAGE + "@" + digest, "--repo", REPO,
         "--signer-workflow", REPO + "/" + RELEASE, "--source-ref", "refs/heads/develop",
         "--source-digest", sha, "--format", "json")

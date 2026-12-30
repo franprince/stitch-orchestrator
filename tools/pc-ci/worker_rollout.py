@@ -1,0 +1,250 @@
+"""Installed on the operator's PC. Hold the worker idle across a verified replacement."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import sys
+import time
+
+HOME = Path(__file__).resolve().parent
+sys.path.insert(0, str(HOME))
+import ui_release as source
+from ui_release import DIGEST, IMAGE, SHA, require
+from ui_rollout import PROBES, TERMINAL, prefetch, public_health, save, wait_for
+
+
+def candidate(history, live, tip):
+    """Every intervening change is accounted for, even across a PC outage."""
+    chain = history.git("rev-list", "--first-parent", tip).splitlines()
+    require(live in chain, "Worker outside develop history")
+    changes = []
+    for sha in chain[:chain.index(live)]:
+        parents = history.git("show", "-s", "--format=%P", sha).split()
+        require(source.merged(sha, parents), "Unverified develop merge " + sha)
+        paths = history.git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha).split("\0")
+        ui = any(p in source.BUILD or p.startswith(("src/ui/", "src/review/ui/")) for p in paths)
+        backend = any(p in {"Dockerfile", "bun.lock", "package.json", ".dockerignore"}
+                      or (p.startswith("src/") and not p.endswith(".test.ts")
+                          and p not in source.BUILD and not p.startswith(("src/ui/", "src/review/ui/")))
+                      for p in paths)
+        if (ui and backend) or "src/dashboard-http.ts" in paths or source.RELEASE in paths:
+            return None  # Mixed contracts and changes to publication need manual coordination.
+        if backend:
+            changes.append(sha)
+    return (changes[0], len(changes)) if changes else None
+
+
+def remote(command):
+    return source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                      "-oConnectTimeout=8", "-oForwardAgent=no", "--", os.environ["STITCH_SSH"],
+                      "set -eu\n" + command).strip()
+
+
+class WorkerSite:
+    def __init__(self):
+        self.api = runpy.run_path(os.environ["DOKPLOY_CLI"])["client"]()
+        self.target = {"applicationId": os.environ["WORKER_ID"]}
+        self.service = os.environ["WORKER_SERVICE"]
+        require(re.fullmatch(r"[a-z0-9][a-z0-9_-]+", self.service), "Invalid Swarm service")
+
+    def config(self):
+        app = self.api.call("application.one", **self.target)
+        image = app["dockerImage"]
+        digest = image.removeprefix(IMAGE + "@")
+        require(app["applicationId"] == self.target["applicationId"] and app["name"] == "stitch-worker"
+                and app["appName"] == self.service and app["environmentId"] == os.environ["ENV_ID"]
+                and app["replicas"] == 1 and app["sourceType"] == "docker" and app["autoDeploy"] is False
+                and app["branch"] == "develop" and DIGEST.fullmatch(digest)
+                and image == IMAGE + "@" + digest, "Unexpected worker configuration")
+        return digest
+
+    def history(self):
+        return self.api.call("deployment.all", **self.target)
+
+    def check(self, digest, previous):
+        rows = self.history()
+        require(rows and rows[0]["deploymentId"] == previous and all(r["status"] in TERMINAL for r in rows)
+                and self.config() == digest, "Intervening worker change")
+
+    def inspect(self, digest):
+        result = remote(
+            "id=$(sudo -n docker ps -q --no-trunc --filter volume=stitch-orchestrator-state "
+            "--filter label=com.docker.swarm.service.name=" + self.service + ")\n"
+            "sudo -n docker inspect -f '{{.Id}} {{.Config.Image}} {{.State.Health.Status}} "
+            "{{index .Config.Labels \"org.opencontainers.image.revision\"}}' \"$id\"")
+        container, image, health, revision = result.split()
+        require(re.fullmatch("[a-f0-9]{64}", container) and image == IMAGE + "@" + digest
+                and health == "healthy" and SHA.fullmatch(revision), "Unexpected running worker")
+        public_health()
+        return container, revision
+
+    def control(self, container, *args):
+        require(re.fullmatch("[a-f0-9]{64}", container)
+                and all(re.fullmatch("[a-z0-9]+", a) for a in args), "Invalid worker command")
+        return remote(f"sudo -n docker exec -u bun {container} bun --no-env-file "
+                      "src/worker-rollout.ts " + " ".join(args))
+
+    def select(self, old, new, previous):
+        require(DIGEST.fullmatch(new), "Invalid worker digest")
+        self.check(old, previous)
+        self.api.call("application.update", {**self.target, "dockerImage": IMAGE + "@" + new})
+        self.check(new, previous)
+
+    def deploy(self, digest, title, previous):
+        self.check(digest, previous)
+        self.api.call("application.deploy", {**self.target, "title": title})
+
+
+def healthy(site, digest, sha, state):
+    for _ in range(PROBES):
+        try:
+            container, revision = site.inspect(digest)
+            if (revision == sha and site.control(container, "check", state["sha"],
+                                                 state["token"]) == "confirmed"):
+                return container
+        except Exception:
+            pass  # Allow Swarm, health checks and routing to settle.
+        time.sleep(5)
+    return None
+
+
+def finish(site, path, state, container, result):
+    require(site.control(container, result, state["sha"], state["token"]) == result,
+            "Could not release worker reservation")
+    save(path, state, "aborted" if result == "abort" else result)
+
+
+def recover(site, path, state):
+    """Before dispatch undo selection. After dispatch only reconcile the recorded title."""
+    old, new, previous = state["old"], state["new"], state["previous"]
+    title = "Stitch worker " + state["token"]
+    if state["phase"] == "accept":
+        # A lost acknowledgement may mean the worker already resumed. Never
+        # turn a later network error into a rollback over new project work.
+        site.check(new, previous)
+        container, revision = site.inspect(new)
+        require(revision == state["sha"], "Worker changed after verification")
+        finish(site, path, state, container, "done")
+        return
+    if state["phase"] in {"reserve", "select"}:
+        if state["phase"] == "select" and site.config() == new:
+            site.select(new, old, previous)
+        site.check(old, previous)
+        finish(site, path, state, state["container"], "abort")
+        return
+    if state["phase"] == "deploy":
+        current, ok = wait_for(site, title, previous)
+        require(current != previous, "Unconfirmed deployment, check history for " + title)
+        site.check(new, current)
+        container = healthy(site, new, state["sha"], state) if ok else None
+        if container:
+            site.check(new, current)
+            state["previous"] = current
+            save(path, state, "accept")
+            finish(site, path, state, container, "done")
+            print("Verified worker", state["sha"])
+            return
+        state["previous"] = previous = current
+        save(path, state, "restore")
+    if state["phase"] == "restore":
+        if site.config() != old:
+            site.select(new, old, previous)
+        save(path, state, "rollback")
+        site.deploy(old, title + " rollback", previous)
+    require(state["phase"] == "rollback", "Unknown deployment phase")
+    current, ok = wait_for(site, title + " rollback", previous)
+    require(current != previous and ok, "Rollback unconfirmed")
+    container = healthy(site, old, state["live"], state)
+    require(container, "Rollback needs operator verification")
+    site.check(old, current)
+    finish(site, path, state, container, "reverted")
+    raise RuntimeError("Restored previous healthy worker " + old)
+
+
+def rollout(site, path, state, fresh):
+    state["token"] = secrets.token_hex(16)
+    container = state["container"]
+    save(path, state, "reserve")
+    result = site.control(container, "lock", state["sha"], state["token"])
+    if result == "busy":
+        save(path, state, "waiting")
+        print("Waiting for worker", state["sha"])
+        return
+    require(result == "locked", "Unconfirmed idle reservation")
+    try:
+        if not fresh() or site.inspect(state["old"]) != (container, state["live"]):
+            raise RuntimeError("Stale worker candidate")
+        save(path, state, "select")
+        site.select(state["old"], state["new"], state["previous"])
+        require(fresh(), "Superseded before deployment")
+    except Exception:
+        recover(site, path, state)
+        raise
+    save(path, state, "deploy")
+    site.deploy(state["new"], "Stitch worker " + state["token"], state["previous"])
+    recover(site, path, state)
+
+
+def run(site, root, apply):
+    path = root / "worker-attempt.json"
+    last = json.loads(path.read_text()) if path.exists() else {}
+    if last and last["phase"] not in {"waiting", "aborted", "done", "reverted"}:
+        require(apply, "Worker recovery pending")
+        return recover(site, path, last)
+    old = site.config()
+    latest = site.history()[0]
+    require(latest["status"] == "done", "Worker deployment not settled")
+    previous = latest["deploymentId"]
+    site.check(old, previous)
+    container, live = site.inspect(old)
+    tip = source.tip()
+    if tip == live:
+        print("Worker current", live)
+        return
+    history = source.History(root / "history.git")
+    change = candidate(history, live, tip)
+    if not change:
+        print("Manual or no worker change", tip)
+        if apply and source.tip() == tip:
+            site.control(container, "clear", live)
+        return
+    sha, count = change
+    if last.get("phase") == "reverted" and last["sha"] == sha:
+        print("Already reverted", sha)
+        return
+    new, key = source.release(sha, worker=True)
+    require(old != new and source.tip() == tip, "Stale worker selection")
+    print("Verified worker candidate", sha, new, count)
+    if not apply:
+        return
+    staged = site.control(container, "stage", sha, live, str(count))
+    if staged in {"done", "reverted"}:
+        return
+    require(staged == "staged", "Unconfirmed worker queue")
+    if last.get("phase") != "waiting" or last.get("new") != new:
+        prefetch(new, sha)
+    state = dict(old=old, live=live, new=new, sha=sha, previous=previous, container=container)
+    rollout(site, path, state, lambda: source.verified_run(sha) == key and source.tip() == tip)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    root = Path(os.environ.get("UI_STATE", HOME / "state"))
+    root.mkdir(mode=0o700, exist_ok=True)
+    # Install beside the UI timer so the two cannot replace services concurrently.
+    with (root / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            run(WorkerSite(), root, args.apply)
+        except source.PendingChecks:
+            print("Waiting for push checks")
+
+
+if __name__ == "__main__":
+    main()

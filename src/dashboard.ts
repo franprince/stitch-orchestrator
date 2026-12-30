@@ -73,6 +73,8 @@ import {
 } from "./review/review-requests";
 import { oid } from "./review-patch";
 import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "./worker";
+import type { WorkerRole } from "./worker-role";
+import type { WorkerRollout } from "./worker-rollout";
 
 const origin = DASHBOARD_ORIGIN;
 const random = () => randomBytes(32).toString("hex");
@@ -364,6 +366,8 @@ export class Dashboard {
   sessions = new Map<string, Session>();
   lastTick = 0;
   configured = true;
+  rollout?: WorkerRollout;
+  role: WorkerRole = "combined";
   wake = () => {};
   deploymentSource?: () => string;
   postMerge = new PostMergeChecks();
@@ -1418,6 +1422,7 @@ export class Dashboard {
     // Deployments and post-merge checks are independent of the SQLite snapshot and its query cache.
     return {
       ...this.stateVersionInfo(),
+      rollout: this.rollout?.snapshot(),
       deployments: directDeployments(this.scopes, this.deploymentSource),
       postMerge: this.postMerge.snapshot(this.scopes),
       dependabot: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos),
@@ -1446,6 +1451,8 @@ export class Dashboard {
             }
           : project,
       ),
+      workerRole: this.role === "combined" ? undefined : this.role,
+      rollout: state.rollout,
       githubOwner: GITHUB_OWNER,
       repoSlugs: REPO_SLUGS,
       releaseRunner: this.scopes.includes(releaseRunner) ? releaseRunner : undefined,
@@ -1670,6 +1677,7 @@ export class Dashboard {
         const etag = weakEtag(
           path,
           state.version,
+          JSON.stringify(state.rollout ?? null),
           JSON.stringify(state.deployments ?? null),
           JSON.stringify(state.postMerge),
           JSON.stringify(state.dependabot),
@@ -1937,6 +1945,17 @@ export class Dashboard {
         return respond(errorPage(...options.fallback.errorPage), status);
       return respond(options.fallback.text, status);
     };
+    if (path === "/dashboard/rollout") {
+      if (!this.rollout) return respond("", 404);
+      const action = form.get("action") ?? "";
+      const saved = this.rollout.decide(form.get("sha") ?? "", action);
+      if (saved) session.csrf = random();
+      return mutationResponse({
+        payload: { result: saved ? action : "stale" },
+        status: saved ? 200 : 409,
+        fallback: { redirect: "/dashboard" },
+      });
+    }
     if (path === "/dashboard/worker") {
       const result = this.changeWorker(form);
       if (result === "invalid")

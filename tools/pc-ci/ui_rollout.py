@@ -28,7 +28,7 @@ sudo -n docker inspect -f '{{.Config.Image}} {{.State.Health.Status}} {{index .C
 
 def prefetch(digest, sha):
     """Use the VPS Docker login for GHCR. Never send credentials to Compose."""
-    require(DIGEST.fullmatch(digest) and SHA.fullmatch(sha), "Invalid UI reference")
+    require(DIGEST.fullmatch(digest) and SHA.fullmatch(sha), "Invalid image reference")
     image = IMAGE + "@" + digest
     remote = ("set -eu\n"
               f"sudo -n docker pull {image} >/dev/null\n"
@@ -36,8 +36,8 @@ def prefetch(digest, sha):
               + image)
     revision = source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
                           "-oConnectTimeout=8", "-oForwardAgent=no", "--", os.environ["STITCH_SSH"], remote)
-    require(revision.strip() == sha, "Unexpected downloaded UI revision")
-    print("Verified UI image on VPS", sha)
+    require(revision.strip() == sha, "Unexpected downloaded image revision")
+    print("Verified image on VPS", sha)
 
 
 def public_health():

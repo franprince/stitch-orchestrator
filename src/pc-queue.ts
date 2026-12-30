@@ -1,6 +1,8 @@
 import { batchBranch } from "./pc-ci";
 import { groupOffers } from "./project-planner";
 import { projectProfile, releaseRunner } from "./project-profiles";
+import { rolloutLocked } from "./rollout-guard";
+import { owns, storedRole } from "./worker-role";
 // Read-only polling. Only a fresh combined request can claim a PR turn.
 // Never send patches, tokens or routine details to the runner host.
 
@@ -54,7 +56,8 @@ export function runnerRouting(db: Database, enabled: string[]) {
   const direct = directPCProjects(db);
   const eligible = activeProjects(db, enabled, true).filter((repo) => direct.has(repo));
   const policies = projectPolicies(db);
-  const routes = knownRoutes(db);
+  const role = storedRole(db);
+  const routes = knownRoutes(db)?.filter((r) => owns(role, r));
   return {
     ...(routes && { billingManaged: routes.map(fullName) }),
     billingRouting: eligible.map(fullName),
@@ -100,6 +103,7 @@ export function requests(
   const byName = new Map(repos.map((repo) => [fullName(repo), repo]));
   let offerGroup: ReturnType<typeof groupOffers> | undefined;
   const offers: (ReturnType<typeof candidates>[number] & { groupOffer?: string })[] = [];
+  if (rolloutLocked(db)) return offers;
   for (const item of candidates(db, enabled, publish, registered)) {
     const project = byName.get(item.repo);
     if (members && !project) continue;
@@ -132,6 +136,7 @@ export function requests(
 export function claimGroup(db: Database, id: string, enabled: string[]) {
   return db
     .transaction(() => {
+      if (rolloutLocked(db)) return null;
       const registered = verifiedProjects(db)?.map((m) => m.repo) ?? enabled;
       const target = requests(db, registered).find((item) => item.groupOffer === id);
       const repo = target && registered.find((r) => fullName(r) === target.repo);

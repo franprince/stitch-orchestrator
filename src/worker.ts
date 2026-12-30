@@ -4049,6 +4049,7 @@ export class Worker {
     });
     return ticket;
   }
+  draining = () => false;
   tick(enabled: Repo[], participants = enabled) {
     this.running ??= this.run(enabled, participants).finally(() => {
       this.running = undefined;
@@ -4088,7 +4089,7 @@ export class Worker {
           });
         checks.add(check);
       }
-      if (free.length) {
+      if (free.length && !this.draining()) {
         await this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
           this.schedule(free, participants, checks),
         );
@@ -4324,7 +4325,7 @@ export class Worker {
     const planning = new Map<Repo, Promise<void>>();
     const errors: unknown[] = [];
     try {
-      while (queue.size) {
+      while (queue.size && !this.draining()) {
         const budget = this.budget(participants);
         // Once launch persists its reservation it already counts in both limits,
         // even if the remote acknowledgement is still in flight.
@@ -4347,7 +4348,7 @@ export class Worker {
           if (candidate) slots--;
           const run = async () => {
             const expired = prepared ?? (await this.prepareRecoveries([repo], participants));
-            if (candidate && this.canLaunch(repo, participants))
+            if (!this.draining() && candidate && this.canLaunch(repo, participants))
               await this.planProject(repo, participants, expired.get(repo));
           };
           const task = run()

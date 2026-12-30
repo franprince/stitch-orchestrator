@@ -9,6 +9,8 @@ Usá dos destinos independientes en **Stitch Orchestrator → production**. La i
 
 Después del merge en `develop`, **Container release** prueba las dos imágenes, las publica por separado y registra sus digests y comprobantes de procedencia. El tag `develop` sigue correspondiendo al worker. Mantené **Auto deploy** desactivado en ambos destinos. Seleccioná por digest y verificá la procedencia antes de usar cada imagen.
 
+Para aislar los PRs del orquestador, seguí la [guía de mantenimiento y despliegue diferido](deferred-worker.md). El maintainer usa otro origen y volumen. El panel existente conserva su conexión a `stitch-worker`.
+
 ## Primera activación
 
 1. Conservá la aplicación `stitch-worker`, su dominio HTTPS, DNS, certificado, variables, almacenamiento y una sola réplica. El worker actual ya ofrece `GET /dashboard/data`. No hace falta actualizarlo para activar un panel compatible. Verificá que el endpoint responda 401 sin sesión y que el panel actual funcione con tu sesión.
