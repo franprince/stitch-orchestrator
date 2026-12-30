@@ -88,8 +88,8 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="map-current" title="Hasta cuatro proyectos con trabajo en curso">Actuales</button>
-      <button id="groups">Historial</button>
+      <button id="groups">Lotes</button>
+      <button id="map-failed" hidden>Fallidos <span id="failed-count"></span></button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
     <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
@@ -131,6 +131,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label id="batch-filter">Estado del lote
             <select id="stage">
               <option value="">Todos</option><option value="active">Con turno activo</option>
+              <option id="waiting-stage" value="pending">En espera y en cola</option>
               <option value="hold">Inspección manual</option><option value="done">Integrado</option>
               <option value="recovering">Recuperación en cola</option>
               <option value="observing">En observación</option>
@@ -201,11 +202,6 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       </details>
     </div>
   </div>
-  <div id="map-history-links" class="flex" hidden>
-    <button id="on-hold"></button>
-    <button id="integrated-batches" title="Ver lotes integrados"></button>
-  </div>
-  <div id="wait-summary" hidden></div>
   <details id="batch-capacity" hidden>
     <summary>
       <span class="capacity-total flex">
@@ -228,6 +224,10 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button id="next" aria-label="Siguiente" class="btn">${icon("next")}</button>
     </div>
   </footer>
+  <details id="map-waits" hidden>
+    <summary class="flex">${icon("clock")}Esperas y turnos globales ${icon("down")}</summary>
+    <div id="wait-summary" hidden></div>
+  </details>
 </section>`;
 
 const releases = `<section id="publication" class="card">
@@ -317,7 +317,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
               <p>Si un PR supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Si la tarea terminó y la revisión quedó en espera, puede recordar una vez la prueba pedida en un commit anterior tras comprobar que todavía falta. Al retomar una espera guardada verifica también la entrega del pedido original. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
               <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
-              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta ese resultado. Cuando termina el turno individual, puede actualizar las ramas aprobadas que cumplan los requisitos y pedir una revisión nueva antes del CI del lote.</p>
+              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta el resultado. Puede actualizar la rama aprobada con develop si el proyecto cumple los requisitos. El nuevo commit requiere revisión y CI. Si la preparación falla antes de publicar, el proyecto cede el turno y el mismo commit espera cinco minutos. Un envío sin confirmar conserva la reserva.</p>
               ${reviewHelp.limit}
             </div>
           </details>
@@ -373,15 +373,15 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad en vivo</h4>
-            <p>El panel consulta al worker cada 5 segundos. Cada proyecto muestra el paso actual o el motivo de espera. Desplegalo para ver otras operaciones, los PRs y los controles. Los datos de GitHub y del mapa se actualizan cada minuto. Si falla la conexión, conservamos la última lectura con un aviso.</p>
+            <p>La actividad se actualiza cada 5 segundos y el mapa cada minuto. Abrí un proyecto para leer todas sus operaciones o <strong>Registro</strong> para ver las generales. Si se pierde la conexión, queda la última lectura.</p>
             ${reviewHelp.parallel}
           </article>
           <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
-            <p>Elegí <strong>Ver mapa de lotes</strong> o pulsá <kbd>/</kbd> para buscar. <strong>Actuales</strong> muestra una fila por proyecto en ejecución. Incluye tareas sin PR, revisiones, integraciones, CI y publicaciones. Los proyectos del registro comparten los mismos turnos, cuatro por defecto. La PC prioriza proyectos libres. Cada proyecto admite una sola integración a la vez. Si un PR espera otro commit, Loop puede iniciar una tarea independiente del mismo proyecto. Al liberarse un turno, el worker vuelve a evaluar la cola. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
-            <p>Una revisión aparece <strong>En cola</strong> durante cinco minutos como máximo por solicitud. Si la PC no la toma, Loop indica el vencimiento y vuelve a verificar el PR antes de enviarlo. Una revisión recibida se vuelve a comprobar antes de aplicar cambios.</p>
-            <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
-            <p><strong>Sin lote</strong> incluye los PRs en revisión hasta su selección. El historial identifica cada lote por sus PRs y muestra los checks y el commit integrado.</p>
+            <p>En <strong>Ver mapa de lotes</strong>, <strong>En proceso</strong> muestra los proyectos trabajando. Abajo quedan los <strong>Exitosos</strong> integrados en develop. Abrí <strong>en espera</strong> para ver la cola. <strong>Fallidos</strong> reúne bloqueos, fallos de CI e intentos que requieren intervención.</p>
+            <p>La PC tiene cinco minutos para tomar una revisión <strong>En cola</strong>. Si vence, Loop verifica el PR antes de reenviarlo. También comprueba el resultado antes de aplicarlo.</p>
+            <p>Abrí el lote para ver el motivo del bloqueo, los PRs afectados o el check fallido, si está disponible. <strong>CI en la PC</strong> espera las pruebas de ese commit.</p>
+            <p>Pulsá <kbd>/</kbd> en Lotes para buscar en todos los intentos disponibles. <strong>Sin lote</strong> incluye PRs aún sin seleccionar.</p>
             ${reviewHelp.history}
           </article>
         </div>
@@ -445,11 +445,12 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Qué PRs se cuentan</h4>
-            <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio (incluso hacia <code>main</code>) y los PRs de integración abiertos registrados por el worker. Las integraciones son de solo lectura y se cuentan aparte en <strong>Integraciones abiertas</strong> (filtrables por <strong>Estado del PR → Integraciones del worker</strong>), excluidas de <strong>PRs abiertos</strong>, <strong>Sin lote</strong> y la métrica <strong>Abiertos</strong>.</p>
+            <p>Las cuatro tarjetas incluyen todos los PRs de ramas <code>stitch/</code> del mismo repositorio desde el primero registrado, incluso hacia <code>main</code> o sin tarea de Loop. Elegí un proyecto para ver sus totales. Las integraciones del worker son de solo lectura y se cuentan aparte en <strong>Integraciones abiertas</strong>. Consultalas en <strong>Estado del PR → Integraciones del worker</strong>.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Integrados, sin integrar y curvas</h4>
-            <p>En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA; el resto queda en <strong>Sin integrar</strong>. Desplegá <strong>Métricas de PRs</strong> para filtrar ambas listas. Un PR puede figurar en varias categorías. Las curvas agrupan los últimos 14 días según la hora de Buenos Aires.</p>
+            <p>En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. El resto queda en <strong>Sin integrar</strong>. Tocá una tarjeta para filtrar y volvé a tocarla para quitar el filtro. Un PR puede figurar en varias categorías.</p>
+            <p>Las curvas agrupan los PRs de cada categoría por su última actualización en Buenos Aires, desde la más antigua disponible hasta hoy. Si el historial supera los 28 días, cada punto agrupa varios días. Los PRs sin fecha solo cuentan en el total.</p>
           </article>
         </div>
         <div class="help-glossary" data-help-item>
@@ -518,6 +519,7 @@ export function dashboardPage(
     <div class="intro">
       <h1 id="title">Resumen</h1>
       <button class="flex" id="refresh" title="Actualizar datos del panel">${icon("refresh")}<span id="stamp"></span></button>
+      <span id="metric-period" hidden></span>
     </div>
     <div class="actions flex">
       <label class="picker btn">${icon("layers")}<span id="repo-label">Todos los proyectos</span>${icon("down")}
@@ -527,6 +529,7 @@ export function dashboardPage(
       <button class="btn" id="loop-settings" aria-haspopup="dialog" hidden>${icon("filters")}Configuración</button>
     </div>
   </section>
+  <section id="metrics" aria-label="Filtrar pull requests" aria-describedby="metric-period" hidden></section>
   <div id="live-compact" class="flex" hidden>
     <a href="#resumen" class="flex"><span class="dot"></span>Actividad en vivo</a>
     <span id="live-brief"></span>
@@ -538,9 +541,8 @@ export function dashboardPage(
         <h2 id="overview-title" class="flex"><span class="dot"></span>Actividad en vivo</h2>
         <button type="button" class="quiet" data-help data-help-topic="resumen" aria-label="Cómo leer la actividad por proyecto" aria-haspopup="dialog">${icon("info")}</button>
         <span id="live-status" role="status">Conectando…</span>
-        <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
+        <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro<span id="worker-operations" hidden></span></button>
       </div>
-      <div id="worker-operations" hidden></div>
       <div id="project-board"></div>
       <div class="board-foot flex">
         <button type="button" id="jump-map" class="text-link" aria-expanded="false" aria-controls="workspace">${icon("workflow")}<span id="map-label">Ver mapa de lotes</span>${icon("down")}</button>
@@ -567,10 +569,6 @@ export function dashboardPage(
       </div>
     </aside>
   </section>
-  <details id="metric-details" hidden>
-    <summary class="flex">${icon("pulse")}Métricas de PRs · 14 días ${icon("down")}</summary>
-    <section id="metrics" aria-label="Filtrar pull requests"></section>
-  </details>
   ${loops}
   ${flow}
   ${releases}
