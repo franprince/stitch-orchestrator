@@ -208,3 +208,8 @@ Verified locally on develop `f7311e8e` with Bun 1.4.5, frozen dependencies, stri
 - [x] Update panel help, README and the architecture index. Render the Mermaid diagram locally.
 
 Local verification uses simulated workspace and GitHub data. Live verification reads membership without saving a new selection.
+
+## Read-only inspection and base-branch advice
+
+- [x] 50. Verify `baseBranch` preservation, read-only write blocking when `baseBranch !== "develop"` or registration denies writes, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 51. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard-loops-readonly.test.ts`.
