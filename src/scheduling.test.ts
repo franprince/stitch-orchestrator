@@ -1082,13 +1082,31 @@ test("a deferred Astra head does not strand an older admitted direct recovery", 
   }
 });
 
+test("four PR projects start while Loop tasks own two other projects", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  for (const repo of [...repos, "first", "second"])
+    registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET tasks=1 WHERE repo='first'");
+  db.run("UPDATE project_registry SET tasks=2,task_pr=4 WHERE repo='second'");
+  worker.turns.planner = { db, limit: () => 4 };
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(4);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos].sort());
+});
+
 test("a temporary planner claim cannot hide the fourth runnable project", async () => {
   const { worker, configure, dispatched } = projects();
   const { db } = worker.q;
   configure("limit=0&parallelBatches=4");
   const peer = "bookmark-save";
   for (const repo of [...repos, peer]) registeredProject(db, repo, "ws-" + repo, false);
-  db.run("UPDATE project_registry SET tasks=1 WHERE repo=?", [peer]);
+  db.run("UPDATE project_registry SET ci_pr=1,ci_at=? WHERE repo=?", [Date.now(), peer]);
   worker.turns.planner = { db, limit: () => 4 };
   const plan = worker.plan.bind(worker);
   const slow = Promise.withResolvers<void>();

@@ -34,7 +34,7 @@ export async function loopCI(
   head: string,
   base: string,
   branch: string,
-  fallback?: ReturnType<typeof loopFallback> & { onPCWait?: () => void },
+  fallback?: ReturnType<typeof loopFallback> & { onPCWait?: () => void; onPending?: () => void },
   requireReplacement = false,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "blocked";
@@ -51,6 +51,18 @@ export async function loopCI(
     runs.total_count !== runs.workflow_runs.length
   )
     return "blocked";
+  // Only live work keeps an individual selection. Skipped or missing
+  // checks still block the merge but let another source have a turn.
+  const pending = (status: string) =>
+    ["in_progress", "queued", "pending", "requested", "waiting"].includes(status);
+  if (
+    Array.isArray(checksForHead?.check_runs) &&
+    checksForHead.check_runs.some(
+      (check: { head_sha: string; status: string }) =>
+        check?.head_sha === head && pending(check.status),
+    )
+  )
+    fallback?.onPending?.();
   // Imported Loop PRs use the same deployment-independent, pinned workflow.
   // Keep other projects on their own checks and require a clean rollup too.
   if (
@@ -66,6 +78,14 @@ export async function loopCI(
       0,
     );
     const last = runs.workflow_runs.find((r: { id: number }) => r.id === latest);
+    if (
+      last &&
+      pending(last.status) &&
+      last.head_branch === branch &&
+      last.head_sha === head &&
+      matchesRunPR(last, num, base, head)
+    )
+      fallback.onPending?.();
     fallback.observe(
       last?.path === managedWorkflow &&
         last.status === "in_progress" &&
@@ -90,6 +110,7 @@ export async function loopCI(
       (await trustedCI(api, base, head))
     ) {
       fallback.confirm({ refresh: latest });
+      fallback.onPending?.();
       return "blocked";
     }
     const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
@@ -103,10 +124,12 @@ export async function loopCI(
       const inspection = { ...fallback.previous, thermal: gate.thermal };
       if (!fallback.declined(inspection)) {
         fallback.save(inspection);
+        fallback.onPending?.();
         return "blocked";
       }
     }
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
+    if (gate.state === "waiting" && gate.pc) fallback.onPending?.();
     if (
       gate.state === "waiting" &&
       gate.pc &&
@@ -161,6 +184,7 @@ export async function loopCI(
     if (!status?.context) return "blocked";
     if (legacy.has(status.context)) continue;
     legacy.add(status.context);
+    if (status.state === "pending") fallback?.onPending?.();
     if (status.state !== "success") return "blocked";
   }
   let failedCheck = false;
@@ -204,6 +228,7 @@ export async function loopCI(
   for (const run of runs.workflow_runs) {
     if (latest.get(run.path) !== run.id) continue;
     latestRuns.push(run);
+    if (pending(run.status)) fallback?.onPending?.();
     if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion)) break;
     jobRuns.push(run);
   }

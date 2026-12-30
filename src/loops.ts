@@ -109,10 +109,21 @@ const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) =>
   /^\d+$/.test(raw) && /^([1-9]|1[0-9]|20)$/.test(raw.replace(/^0+(?=\d)/, ""));
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
+function backlogLimit(env: Record<string, string | undefined> = process.env) {
+  const raw = env.LOOP_OPEN_PR_LIMIT?.trim();
+  if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) return 10;
+  return Number(raw);
+}
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
-type AutomaticPlan = { repo: string; githubAt: number; plan: Plan; tasks: SelectionTask[] };
+type AutomaticPlan = {
+  draining: boolean;
+  repo: string;
+  githubAt: number;
+  plan: Plan;
+  tasks: SelectionTask[];
+};
 const local = (o: Order): LoopTask => ({
   id: o.item.key,
   title: o.item.title,
@@ -702,6 +713,7 @@ export class Loops {
       : [];
     const byRepo = Map.groupBy(pulls, (r) => r.repo);
     const allDismissals = this.decisions?.allDismissals();
+    const limit = backlogLimit(this.automation?.env);
     const projects = inventory.projects.map((p) => {
       const prs = pending.includes(p.repo) ? (byRepo.get(p.repo) ?? []) : undefined;
       const advise = advisorFor(p, prs, now);
@@ -713,6 +725,8 @@ export class Loops {
           ?.filter((r) => r.base === "develop" && r.state === "OPEN" && !r.integrated)
           .map((r) => [r.num, r.title]),
       );
+      const sources = new Set(p.tasks.flatMap((t) => (t.pr && openPRs.has(t.pr) ? [t.pr] : [])));
+      const draining = limit > 0 && sources.size >= limit;
       const solutions = p.solutions.map((s) => {
         const advice = advise(s);
         return {
@@ -801,7 +815,25 @@ export class Loops {
             continue;
           }
           const plan = this.decisions!.plan(p.repo, board!, tasks, options, now);
-          if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan, tasks });
+          // Collect outstanding decisions even while new automatic starts are
+          // suspended. Manual orders and the PR cycle use independent paths.
+          if (
+            draining &&
+            (plan.action === "start" || (plan.action === "ask" && !plan.question.routine?.poll))
+          ) {
+            for (const option of options)
+              notes.set(
+                option.key,
+                "Primero se procesan los PRs abiertos de Stitch (" +
+                  sources.size +
+                  "/" +
+                  limit +
+                  ").",
+              );
+            continue;
+          }
+          if (plan.action !== "wait")
+            actions?.push({ repo: p.repo, githubAt, plan, tasks, draining });
           const label = {
             start:
               inventory.active >= inventory.limit ? "Espera turno de Stitch" : "Inicio automático",
@@ -1278,7 +1310,7 @@ export class Loops {
     for (const order of snap.pending) {
       const { repo, item } = order;
       if (!this.canStart(repo)) continue;
-      const done = this.turns.claim(repo, "loop");
+      const done = this.turns.claim(repo, "task");
       if (!done) continue;
       try {
         const snapshot = this.boards.get(repo);
@@ -1388,8 +1420,13 @@ export class Loops {
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
             started = true;
           }
+          // An existing integration can outlive the tasks in the latest board.
           const done = this.turns.planner
-            ? await this.turns.acquire(repo, "loop", current)
+            ? await this.turns.acquire(
+                repo,
+                p.tasks.some((t) => t.pr) || activeProjectBatch(this.db, repo) ? "loop" : "task",
+                current,
+              )
             : this.turns.claim(repo, "loop");
           if (!done) return;
           let batchReady = false;
@@ -1548,7 +1585,7 @@ export class Loops {
       }
     }
     const startsByRepo = new Map<string, Solution[]>();
-    for (const { repo, githubAt, plan: initial, tasks } of actions) {
+    for (const { repo, githubAt, plan: initial, tasks, draining } of actions) {
       if (signal?.aborted) break;
       if (initial.action === "start" && active >= snap.limit) continue;
       const poll = initial.action === "ask" && initial.question.routine?.poll;
@@ -1563,7 +1600,7 @@ export class Loops {
       if (!snapshot || !this.repos.includes(repo)) continue;
       const { board } = snapshot;
       if (!poll && !this.canStart(repo)) continue;
-      const done = this.turns.claim(repo, "loop");
+      const done = this.turns.claim(repo, "task");
       if (!done) continue;
       try {
         const first = initial.options[0];
@@ -1653,6 +1690,7 @@ export class Loops {
           }
           if (
             plan.action !== "start" ||
+            draining ||
             !this.canStart(repo) ||
             active >= snap.limit ||
             started.length >= (room.get(repo) ?? Infinity)
