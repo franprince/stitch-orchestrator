@@ -66,6 +66,10 @@ export class ProjectReviews {
     return this.effects.codexState(repo, pr, sha);
   }
   busy(row: Row) {
+    if (row.developOid) {
+      const previous = this.effects.resumableReview(row.repo, row.num, row.sha);
+      if (previous && previous.base !== row.developOid) return false;
+    }
     const status = this.state(row.repo, row.num, row.sha);
     return !!status && status !== "codex-expired";
   }

@@ -21,6 +21,7 @@ function createLoopPanel() {
     SENT: ["Descartada", "muted"],
     REFUSED: ["Rechazada", "pink"],
     UNKNOWN: ["Sin confirmar", "orange"],
+    ACKNOWLEDGED: ["Aviso oculto", "muted"],
   };
   const dismissalState = (d) => dismissalStates[d.state] || ["Estado pendiente", "muted"];
   const risk = {
@@ -125,6 +126,7 @@ function createLoopPanel() {
       return;
     }
     board = r.data.board;
+    saving = false;
     onSuccess?.(r.data);
     if (location.hash === "#loops") display();
   }
@@ -174,6 +176,105 @@ function createLoopPanel() {
       await refresh();
       restoreButton();
     }
+  }
+  async function mutateDismissal(action, p, d, btn, { closeDetail = false, siblings = [] } = {}) {
+    if (saving || !board || !p.ready || p.readOnly) return;
+    saving = true;
+    let needsRefresh = false;
+    const isRetry = action === "retry_dismissal";
+    const controls = siblings.length ? siblings : btn ? [btn] : [];
+    const restoreControls = () => {
+      for (const control of controls) {
+        if (!control?.isConnected) continue;
+        control.disabled = !p.ready || !!p.readOnly || !!error;
+      }
+      if (btn?.isConnected) {
+        if (isRetry) btn.replaceChildren(icon("refresh"), "Reintentar descarte");
+        else btn.replaceChildren("Ocultar aviso");
+      }
+    };
+    for (const control of controls) {
+      if (control) control.disabled = true;
+    }
+    if (btn) {
+      if (isRetry) btn.replaceChildren(icon("refresh"), "Reintentando…");
+      else btn.replaceChildren("Ocultando…");
+    }
+    try {
+      const body = new URLSearchParams({
+        action,
+        revision: String(board.revision),
+        repo: p.repo,
+        insight: d.insight,
+        confirm: action + ":" + p.repo + ":" + d.insight,
+      });
+      await postLoopMutation(body, {
+        onStale() {
+          needsRefresh = true;
+          loopNotice(
+            "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
+            true,
+          );
+        },
+        onSuccess() {
+          if (closeDetail) $("detail")?.close?.();
+          loopNotice(
+            isRetry
+              ? "Descarte reencolado para " + p.repo + ". El worker volverá a intentarlo."
+              : "Aviso de descarte ocultado para " + p.repo + ".",
+          );
+        },
+      });
+    } catch {
+      restoreControls();
+      loopNotice(
+        "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
+        true,
+      );
+    } finally {
+      saving = false;
+    }
+    if (needsRefresh) {
+      await refresh();
+      restoreControls();
+    }
+  }
+  function dismissalRecoveryButtons(p, d, { detail = false } = {}) {
+    if (d.state !== "REFUSED" && d.state !== "UNKNOWN") return [];
+    const labelTitle = d.title || d.insight;
+    const keyPrefix = detail ? "loop-detail-dismissal-" : "loop-dismissal-";
+    const disabled = saving || !p.ready || !!p.readOnly || !!error;
+    const retryBtn = button(
+      detail ? "btn loop-dismissal-retry flex" : "loop-alert-dismissal-retry flex",
+      "Reintentar descarte de " + labelTitle,
+      () =>
+        mutateDismissal("retry_dismissal", p, d, retryBtn, {
+          closeDetail: detail,
+          siblings: [retryBtn, clearBtn],
+        }),
+      icon("refresh"),
+      "Reintentar descarte",
+    );
+    retryBtn.type = "button";
+    retryBtn.disabled = disabled;
+    retryBtn.dataset.focusKey = keyPrefix + "retry:" + p.repo + ":" + d.insight;
+    retryBtn.dataset.focusFallback =
+      keyPrefix + "clear:" + p.repo + ":" + d.insight + (detail ? "" : ",loop-tab:0,loop-search");
+    const clearBtn = button(
+      detail ? "text-link loop-dismissal-clear" : "text-link loop-alert-dismissal-clear",
+      "Ocultar aviso de " + labelTitle,
+      () =>
+        mutateDismissal("clear_dismissal", p, d, clearBtn, {
+          closeDetail: detail,
+          siblings: [retryBtn, clearBtn],
+        }),
+      "Ocultar aviso",
+    );
+    clearBtn.type = "button";
+    clearBtn.disabled = disabled;
+    clearBtn.dataset.focusKey = keyPrefix + "clear:" + p.repo + ":" + d.insight;
+    if (!detail) clearBtn.dataset.focusFallback = "loop-tab:0,loop-search";
+    return [retryBtn, clearBtn];
   }
   function recommendation(p, s, allowRetry = false) {
     const { verdict, reason, pr } = s.advice;
@@ -1564,6 +1665,19 @@ function createLoopPanel() {
         el("p", "", "Stitch rechazó el descarte automático. Revisá la sugerencia en Stitch."),
       );
     }
+    if (d.state === "ACKNOWLEDGED") {
+      body.push(
+        el(
+          "p",
+          "",
+          "El aviso de este descarte fue ocultado. El worker no volverá a intentarlo automáticamente.",
+        ),
+      );
+    }
+    const recovery = dismissalRecoveryButtons(p, d, { detail: true });
+    if (recovery.length) {
+      body.push(div("loop-dismissal-actions flex", ...recovery));
+    }
     const stitchLink = stitchInsightLink(
       p.repo,
       d.goals?.[0],
@@ -2147,11 +2261,12 @@ function createLoopPanel() {
           });
         }
         for (const d of p.dismissalErrors || []) {
-          const alert = el(
-            "p",
-            "loop-alert-dismissal",
-            p.repo + " · " + (d.title || d.insight) + " · " + d.error,
+          const copy = span(
+            "loop-alert-copy flex",
+            icon("warning"),
+            span("", p.repo + " · " + (d.title || d.insight) + " · " + d.error),
           );
+          const actions = span("loop-alert-actions flex", ...dismissalRecoveryButtons(p, d));
           const stitchLink = stitchInsightLink(
             p.repo,
             d.goals?.[0],
@@ -2159,7 +2274,8 @@ function createLoopPanel() {
             "loop-stitch-link",
             "Ver en Stitch",
           );
-          if (stitchLink) alert.append(" ", stitchLink);
+          if (stitchLink) actions.append(stitchLink);
+          const alert = el("p", "loop-alert-dismissal flex", copy, actions);
           projectAlerts.push(alert);
         }
       }
