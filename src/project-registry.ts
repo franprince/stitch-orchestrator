@@ -1,11 +1,11 @@
 import type { Database } from "bun:sqlite";
+import { ensureBatchState } from "./project-evidence";
 import { hasTable } from "./schema";
 
-export type Integration = "batch" | "protected" | "group" | "individual";
 type Registration = {
   repo: string;
   workspace: string;
-  mode: Integration;
+  workflow_sha?: string | null;
   last_turn: number;
   removed_at: number;
   status: "pending" | "ready" | "readonly" | "conflict" | "removed";
@@ -15,7 +15,7 @@ export function registrations(db: Database, includeRemoved = false) {
   if (!hasTable(db, "project_registry")) return;
   return db
     .query<Registration, []>(
-      `SELECT repo,workspace,mode,status,last_turn,removed_at FROM project_registry
+      `SELECT * FROM project_registry
        ${includeRemoved ? "" : "WHERE status!='removed'"} ORDER BY rowid`,
     )
     .all();
@@ -27,24 +27,23 @@ export function verifiedProjects(db: Database) {
   if (!hasTable(db, "project_registry")) return;
   return db
     .query<Registration, []>(
-      "SELECT r.repo,r.workspace,r.status,r.mode,r.last_turn,r.removed_at FROM project_registry r JOIN loop_imports i USING(repo,workspace) WHERE status='ready' ORDER BY r.last_turn,r.rowid",
+      "SELECT r.* FROM project_registry r JOIN loop_imports i USING(repo,workspace) WHERE status='ready' ORDER BY r.last_turn,r.rowid",
     )
     .all();
 }
 
-export function integration(db: Database, repo: string) {
-  if (!hasTable(db, "project_registry")) return;
-  return db
-    .query<{ mode: Integration }, [string]>(
-      "SELECT mode FROM project_registry JOIN loop_imports USING(repo,workspace) WHERE repo=? AND status='ready'",
-    )
-    .get(repo)?.mode;
+// The only directory of writable imports. An empty directory means no access.
+export function projectMap(db: Database) {
+  const members = verifiedProjects(db);
+  return members && new Map(members.map((entry) => [entry.repo, entry]));
 }
 
-// Only pre-registry databases used a fixed repository for grouped work.
-export const legacyGroup = "bookmark-save";
-export function groupedIntegration(db: Database, repo: string, mode: Integration | undefined) {
-  return mode === "group" || (!mode && repo === legacyGroup && !hasTable(db, "project_registry"));
+export function currentProject(db: Database, project: Registration) {
+  return !!db
+    .query(
+      "SELECT 1 FROM project_registry JOIN loop_imports USING(repo,workspace) WHERE repo=? AND workspace=? AND workflow_sha IS ? AND status='ready'",
+    )
+    .get(project.repo, project.workspace, project.workflow_sha ?? null);
 }
 
 // Remember past direct routes so a paused or removed project can have its
@@ -66,7 +65,7 @@ export function directRoutes(db: Database) {
       []
     >(`SELECT repo FROM project_routes JOIN project_registry USING(repo,workspace)
     JOIN loop_imports USING(repo,workspace)
-    WHERE status='ready' AND mode='group' AND enabled=1`)
+    WHERE status='ready' AND enabled=1`)
     .all();
   return new Set(rows.map((r) => r.repo));
 }
@@ -82,7 +81,7 @@ export function knownRoutes(db: Database) {
 type Binding = { repo: string; workspace: string };
 export type ProjectImport = Binding & {
   status: "ready" | "readonly";
-  mode: Integration;
+  workflow_sha?: string;
   direct: boolean;
 };
 
@@ -95,25 +94,34 @@ export function bindings(db: Database) {
 export function initializeRegistry(
   db: Database,
   seeds: Iterable<string>,
-  native: string[],
   configured: (repo: string) => string,
 ) {
   db.transaction(() => {
+    ensureBatchState(db);
     db.run(
       "CREATE TABLE IF NOT EXISTS project_routes(repo TEXT PRIMARY KEY,workspace TEXT NOT NULL,enabled INTEGER NOT NULL)",
     );
-    if (hasTable(db, "project_registry")) return;
+    if (hasTable(db, "project_registry")) {
+      const columns = db.query<{ name: string }, []>("PRAGMA table_info(project_registry)").all();
+      if (columns.some(({ name }) => name === "mode")) {
+        // Old mode was an import-time guess. Preserve leases, turns, bindings and
+        // live integration receipts. Rediscover workflows on the next refresh.
+        db.run("ALTER TABLE project_registry DROP COLUMN mode");
+        db.run("ALTER TABLE project_registry ADD COLUMN workflow_sha TEXT");
+        db.run("UPDATE project_routes SET enabled=0");
+      }
+      return;
+    }
     db.run(`CREATE TABLE project_registry(
-      repo TEXT PRIMARY KEY, workspace TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
+      repo TEXT PRIMARY KEY, workspace TEXT NOT NULL, workflow_sha TEXT, status TEXT NOT NULL,
       last_turn INTEGER NOT NULL DEFAULT 0, lease INTEGER NOT NULL DEFAULT 0, flow TEXT,
       tasks INTEGER NOT NULL DEFAULT 0, task_pr INTEGER, observed INTEGER NOT NULL DEFAULT 0,
       removed_at INTEGER NOT NULL DEFAULT 0,ci_pr INTEGER,ci_at INTEGER,completed INTEGER NOT NULL DEFAULT 0)`);
     const saved = new Map(bindings(db).map(({ repo, workspace }) => [repo, workspace]));
     for (const repo of new Set([...seeds, ...saved.keys()])) {
-      db.run("INSERT INTO project_registry(repo,workspace,mode,status) VALUES(?,?,?,'pending')", [
+      db.run("INSERT INTO project_registry(repo,workspace,status) VALUES(?,?,'pending')", [
         repo,
         configured(repo) || saved.get(repo) || "",
-        native.includes(repo) ? "batch" : "individual",
       ]);
     }
   }).immediate();
@@ -122,11 +130,11 @@ export function initializeRegistry(
 // Manual import, migration and refresh all commit the same verified result.
 // Never replace the row containing the planner's leases and history.
 function saveProject(db: Database, project: ProjectImport) {
-  const { repo, workspace, status, mode, direct } = project;
+  const { repo, workspace, status, workflow_sha, direct } = project;
   db.run(
-    `INSERT INTO project_registry(repo,workspace,mode,status) VALUES(?,?,?,?)
-    ON CONFLICT(repo) DO UPDATE SET workspace=excluded.workspace,status=excluded.status,mode=excluded.mode`,
-    [repo, workspace, mode, status],
+    `INSERT INTO project_registry(repo,workspace,workflow_sha,status) VALUES(?,?,?,?)
+    ON CONFLICT(repo) DO UPDATE SET workspace=excluded.workspace,status=excluded.status,workflow_sha=excluded.workflow_sha`,
+    [repo, workspace, workflow_sha ?? null, status],
   );
   recordRoute(db, repo, workspace, direct);
 }
@@ -198,6 +206,8 @@ export function removeProjects(db: Database, repos: string[], legacyEnabled: Set
             now,
             repo,
           ]);
+          if (hasTable(db, "loop_approvals"))
+            db.run("DELETE FROM loop_approvals WHERE key GLOB ?", [repo + "/*"]);
           // Expire dispatches but keep their exact job evidence for reconciliation.
           if (hasTable(db, "loop_pc")) db.run("UPDATE loop_pc SET updated=0 WHERE repo=?", [repo]);
           if (hasTable(db, "dependency_prs"))

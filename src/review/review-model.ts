@@ -3,8 +3,8 @@ import {
   maxAutoMergeLines,
   maxBatchFiles,
   maxBatchLines,
-} from "./batch-limits";
-import type { Repo } from "./queue";
+} from "../batch-limits";
+import type { Repo } from "../queue";
 import { isTriggerId } from "./routine";
 
 export type PrimaryModel = "haiku" | "codex" | "astra" | "sonnet" | "opus";

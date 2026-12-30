@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { BaseBatchSummary, ClassifiedRow } from "./dashboard-query";
-import { ownRepo } from "./loop-api";
-import { fingerprint } from "./loop-effects";
-import { groupedIntegration, integration } from "./project-registry";
+import { batchState } from "./project-evidence";
+import { projectMap } from "./project-registry";
 import { fullName } from "./queue";
+import { type Provider, receiptProvider } from "./review/providers";
+import { fingerprint } from "./review/receipts";
 import { oid } from "./review-patch";
 import { hasTable } from "./schema";
 
@@ -81,7 +82,7 @@ function checks(db: Database, repo: string) {
 function reviews(db: Database, repo: string, project: Map<number, ClassifiedRow>) {
   const votes = new Map<
     number,
-    { reviewer: "codex" | "claude"; verdict: string; created: number; base?: string }
+    { reviewer: Provider; verdict: string; created: number; base?: string }
   >();
   const latest = db
     .query<{ pr: number; result: string; created: number }, [string, string]>(
@@ -95,7 +96,7 @@ function reviews(db: Database, repo: string, project: Map<number, ClassifiedRow>
     const v: Vote = JSON.parse(result.result);
     if (v?.pr !== result.pr || v.sha !== project.get(result.pr)?.sha || !v.vote?.verdict) continue;
     votes.set(v.pr, {
-      reviewer: v.provider === "codex" ? "codex" : "claude",
+      reviewer: receiptProvider(v.provider),
       verdict: v.vote.verdict,
       base: v.base,
       created: result.created,
@@ -169,6 +170,7 @@ function groups(
   rows: Map<number, ClassifiedRow>,
   receipts: Receipt[],
   checks: Map<number, Check>,
+  bound?: string,
 ) {
   const batches: BaseBatchSummary[] = [];
   const add = (workspace: string, g: Group, merged?: Receipt) => {
@@ -223,22 +225,8 @@ function groups(
       ),
     );
   };
-  if (hasTable(db, "bookmark_groups")) {
-    const bound = hasTable(db, "project_registry")
-      ? db
-          .query<{ workspace: string }, [string]>("SELECT workspace FROM loop_imports WHERE repo=?")
-          .get(repo)?.workspace
-      : undefined;
-    for (const { workspace, data } of db
-      .query<{ workspace: string; data: string }, []>(
-        "SELECT workspace,data FROM bookmark_groups WHERE json_valid(data)",
-      )
-      .all()) {
-      if (bound && workspace !== bound) continue;
-      const active = JSON.parse(data)?.active;
-      if (active) add(workspace, active);
-    }
-  }
+  const selection = bound ? batchState(db, repo, bound) : undefined;
+  if (bound && selection?.active) add(bound, selection.active);
   const merges = new Map(
     receipts.filter((r) => r.kind === "group-merge" && oid.test(r.result)).map((r) => [r.id, r]),
   );
@@ -271,17 +259,17 @@ function groups(
         merged,
       );
   }
-  return batches;
+  return { batches, selected: selection?.separate?.[0] as Member | undefined };
 }
 
 // Only dashboard copies get links. No Batch is enqueued, reserved or retried.
-export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonly string[]) {
+export function loopBatches(db: Database, rows: ClassifiedRow[]) {
   const batches: BaseBatchSummary[] = [];
+  const directory = projectMap(db);
   const projects = new Map<string, Map<number, ClassifiedRow>>();
   for (const row of rows) {
     if (
-      row.repo === ownRepo ||
-      native.includes(row.repo) ||
+      (directory && !directory.has(row.repo)) ||
       row.batchId ||
       row.originBatchId ||
       row.integration ||
@@ -307,8 +295,17 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
       .all(repo);
     const votes = reviews(db, repo, project);
     const ci = checks(db, repo);
-    if (groupedIntegration(db, repo, integration(db, repo)))
-      batches.push(...groups(db, repo, project, receipts, ci));
+    const bound =
+      directory?.get(repo)?.workspace ??
+      (hasTable(db, "loop_imports")
+        ? db
+            .query<{ workspace: string }, [string]>(
+              "SELECT workspace FROM loop_imports WHERE repo=?",
+            )
+            .get(repo)?.workspace
+        : undefined);
+    const grouped = groups(db, repo, project, receipts, ci, bound);
+    batches.push(...grouped.batches);
     const merges = new Map<number, Receipt>();
     for (const receipt of receipts) {
       const num = receipt.subject.match(/^.+\/pr\/(\d+)$/)?.[1];
@@ -331,6 +328,10 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
         !row.rejected &&
         vote?.verdict === "approve" &&
         (fresh(check?.updated) || fresh(check?.requested));
+      // A review or a task alone is not a batch. Only the selected source,
+      // a verified CI request or a confirmed merge may leave Sin lote.
+      const selected = grouped.selected;
+      if (!merge && !verifying && !(selected?.pr === row.num && selected.sha === row.sha)) continue;
       const blocked = row.processing?.status === "blocked" || row.processing?.status === "manual";
       const repair = vote?.verdict === "repair";
       const active = row.processing?.status === "active";
