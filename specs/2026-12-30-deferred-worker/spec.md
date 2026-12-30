@@ -16,9 +16,14 @@ Fran approved the proposed maintainer, project worker, external deployment contr
 7. A draining worker continues polling previously admitted PC batches, shows them in the dashboard and never plans new batches. A nightly enqueued during that interval keeps its version and gets its full timeout on admission. The PC and worker agree at exactly five minutes without contact.
 8. Only changes to packaged backend inputs qualify. Check every required push workflow before treating a cancellation as eligible for a later build. Failures and incomplete evidence take precedence. Verify the downloaded image before refreshing a pending candidate.
 9. If a replica changes before dispatch, validate its identity and release the original reservation on the current replica. Lost connectivity keeps recovery pending. Roll back only on a confirmed deployment or health failure.
+10. Close managed PC offers and late acknowledgements during a reservation. Recheck admission after planning and before each new dependency PR. Preserve ongoing work. Alternate successful CI pickups between the two workers when both have ready requests.
+11. Recover a missed nightly window on release, including after a restart. Keep the existing single active release per repository and coalesce a multi-day outage to the latest scheduled version.
+12. Verify the cached image before refreshing a candidate. Recheck the serving replica and reservation immediately before dispatch. Reconcile a lost rollback acknowledgement without deploying again or requiring the released token.
 
 ## Spec refinement
 
 The plan was already approved in the implementation request. Live installation, editing production and merging the PR are outside this change.
 
 Fran requested the review fixes and a rebase of PR #427 onto develop. The protected repository does not combine PRs, so the maintainer continues to exclude group offers. The 60-minute admission limit and 30-minute reopening are defaults for this implementation.
+
+Fran authorized the second review fixes, regression tests and PR update on the same branch.

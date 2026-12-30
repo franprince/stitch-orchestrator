@@ -305,7 +305,8 @@ const help = `<dialog id="help" aria-labelledby="guide">
           <article class="help-card" data-help-item>
             <h4>Cuentas y despliegue automático</h4>
             <p>GitHub y Loops usan la cuenta del worker. Para importar una app elegí el repositorio completo. El temporizador del panel publica cambios exclusivos de la UI tras verificar el merge a <code>develop</code>.</p>
-            <p>Con el controlador opcional, el worker de proyectos se actualiza al quedar libre. En <strong>Worker → Estado</strong>, <strong>Actualizar al finalizar</strong> frena nuevos trabajos y <strong>Posponer 1 h</strong> permite seguir tomándolos.</p>
+            <p>Con el controlador opcional, el worker de proyectos se actualiza al quedar libre. En <strong>Worker → Estado</strong>, <strong>Actualizar al finalizar</strong> frena nuevos lotes y PRs de Dependabot. <strong>Posponer 1 h</strong> permite seguir tomando trabajo.</p>
+            <p>La PC puede seguir atendiendo al maintainer mientras el worker de proyectos está reservado. Al reanudarse, cada proyecto recupera la última publicación nocturna pendiente.</p>
           </article>
         </div>
         <div class="help-details-group">
