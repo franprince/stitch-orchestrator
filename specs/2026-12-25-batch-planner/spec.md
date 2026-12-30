@@ -74,3 +74,12 @@ Two unrelated imports with identical CI settings require the same jobs. A skippe
 Plan from the verified [project map](../../src/project-registry.ts). Apply the same compatibility window, turn accounting, pauses and concurrency limits to all projects. A project name, import path or selected reviewer cannot choose an integration mode. Use current write authority and workflow evidence to decide which actions are safe. A pending review alone does not establish an active batch.
 
 Changing a profile cannot enroll a repository. Removing a project invalidates new claims, including PC pickup. A previously submitted external action still requires reconciliation.
+
+## Unpublished selections and turn refill
+
+Three projects held four unchanged sources after their selections failed to publish. GitHub reported older develop snapshots on three of them. The planner also dropped later candidates when temporary claims filled the global limit.
+
+- Reconcile a legacy selection only on fresh, unambiguous evidence of an absent integration. Preserve published branches, PR history, uncertain writes, operator decisions, pauses and newer work.
+- Separate preparation from publication. A failed preflight must yield the project. An approved source behind develop can be synchronized by the existing writer after ancestry and source checks, with a durable receipt and the expected head. Every new commit needs independent review and CI.
+- Let a queued release use the already integrated develop tip during passive source recovery. Protect pending writes, active CI and operator decisions.
+- When a check or unsuccessful plan yields, try remaining projects in the same cycle. Reach four simultaneous turns given four runnable projects. Never bypass the configured limit or count waiting work as running.

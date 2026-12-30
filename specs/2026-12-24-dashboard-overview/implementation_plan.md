@@ -83,3 +83,7 @@ For 32, exercise the activity projection and navigation in the Bun dashboard har
 For 33, combine the tabs from prototype A with the compact successful rows from B. Use the planner projection above separately paginated results. Partition the latest attempts before pagination and reuse the existing query for filters and bulk selection. Preserve the old worker response and URL paths. Verify transitions, scopes and error recovery with Bun and the local preview.
 
 For 34, reserve space for project summaries, timing and capacity. Keep variable-length operation lists inside bounded disclosures and the existing worker log. Simulate short, long, simultaneous and missing readings in Chromium and measure row and map positions. Update in-app help, operator instructions and verification notes.
+
+## Full PR history
+
+For 35–36, extend computeCharts in src/dashboard-query.ts with a bounded full-history series per project and for all projects. Reuse the classified snapshot and existing category predicates. Keep the recent series for older clients. In page.ts and ui/panel.js, restore the visible cards, label the period and scale each curve to fit. Verify dates, counts, filters, compatibility and responsive layouts. Update the guide and help.

@@ -166,3 +166,11 @@ Verified locally with Bun 1.4.5, the frozen install, Biome, typecheck, 1,472 Bun
 Compared three layouts on the local preview (prototype/batch-map-outcomes, d686aff). Kept the separate Fallidos tab and compact success rows. Chromium showed no horizontal overflow in the map at 13 widths from 320 to 1400 px. At six widths, with a project open and closed, alternating long and short activity, global operations, reservations and a failed poll moved the project list and map by 0 px. In a simulated full refresh that moved a running batch to the success list, keyboard focus stayed on the same result and its position changed by 0.5 px at 390 and 1390 px.
 
 Verified with Bun 1.4.5, frozen install, Biome check, lint, formatting, typecheck, 1,495 Bun tests and 110 offline PC tests. The grouped view needs the updated dashboard query on the worker and the dashboard UI. No production rollout.
+
+## Full PR history
+
+- [x] Test and compute full-history counts and shared date intervals within each project scope (35–36).
+- [x] Restore visible cards on both PR lists and verify filters, fallback and responsive rendering (35–36).
+- [x] Update the operator guide and help and run local checks (35–36).
+
+Verified the frozen install, Biome, TypeScript, 1,500 Bun tests and 110 offline PC tests on Bun 1.4.5. The query tests cover 200 days of history, Buenos Aires midnight, undated PRs and project scope. In the local Chromium preview, checked 15 widths from 320 to 1440 px, five-digit totals, keyboard filtering, both lists and project selection after reload. The updated worker supplies the full curves. The new UI labels an older worker's 14-day curves separately. No production rollout.

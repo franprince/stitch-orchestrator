@@ -54,3 +54,11 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 
 - [x] Verify turn allocation, restart, removal and equivalent scheduling for unrelated imports.
 - [x] Check that a profile alone grants neither a project turn nor release authority.
+
+## Unpublished selections and turn refill
+
+- [x] Reproduce held selections and a missed fourth turn with real registry claims.
+- [x] Test guarded recovery, restart, stale base, lost replies and fresh admission.
+- [x] Verify refill without exceeding the cap and run the repository checks.
+
+Local verification covered the worker and planner with Bun, type checking, Biome and the offline PC suite. After deployment, verify recovery of the old selections, release progress and project usage against the configured limit.

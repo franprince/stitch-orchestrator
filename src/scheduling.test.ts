@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { reviewable } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
+import { projectUsage } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
 import { loopBudget } from "./review/loop-budget";
@@ -1060,4 +1062,34 @@ test("a deferred Astra head does not strand an older admitted direct recovery", 
         pr === expected ? "sent" : "queued",
       );
   }
+});
+
+test("a temporary planner claim cannot hide the fourth runnable project", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  const peer = "bookmark-save";
+  for (const repo of [...repos, peer]) registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET tasks=1 WHERE repo=?", [peer]);
+  worker.turns.planner = { db, limit: () => 4 };
+  const plan = worker.plan.bind(worker);
+  const slow = Promise.withResolvers<void>();
+  worker.plan = async (r) => {
+    if (r === repos[0]) return;
+    if (r === repos[1]) await slow.promise;
+    return plan(r);
+  };
+  const tick = worker.tick(repos);
+  await Bun.sleep(0);
+  const before = dispatched.length;
+  slow.resolve();
+  await tick;
+  expect(before).toBe(2);
+  expect(dispatched).toHaveLength(3);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos.slice(1), peer].sort());
+  expect(projectUsage(db).reserved).toEqual([]);
 });
