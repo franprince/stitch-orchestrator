@@ -162,6 +162,8 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 
 ## Shared project turns
 
+- [x] Verify that manual and automatic task starts still use Loop capacity while another project occupies the only PR turn (20).
+
 - [x] Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
 
 ## Independent task selection

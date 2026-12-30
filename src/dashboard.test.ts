@@ -4121,15 +4121,18 @@ test("bulk actions overlap queues while open worker integrations stay read-only"
   }
 });
 
-test("a parallel review uses its own dashboard turn without counting another project", () => {
+test("a parallel review uses one turn and keeps Loop tasks in their own meter", () => {
   const sample = sampleSnapshot();
   const h = createPanelHarness({
     ...sample,
-    quota: { ...sample.quota, activeRepos: [repo], usedTurns: 2 },
+    quota: { ...sample.quota, activeRepos: [repo], usedTurns: 1 },
+    loopCapacity: { active: 3, limit: 10, projects: {} },
     turns: [{ repo, status: "active", eligible: 1, reason: "Codex revisa #8" }],
   });
-  expect(collectText(h.elements.get("global-limits"))).toContain("Turnos de proyecto2/2");
-  expect(h.elements.get("turn-free").textContent).toContain("Sin turnos libres");
+  const limits = collectText(h.elements.get("global-limits"));
+  expect(limits).toContain("Turnos de proyecto1/2");
+  expect(limits).toContain("Tareas de Loop3/10");
+  expect(h.elements.get("turn-free").textContent).toContain("1 turno libre");
 });
 
 test("Resumen links off-page PC checks, Loop status, direct deployments and global limits", () => {
