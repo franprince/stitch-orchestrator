@@ -21,6 +21,7 @@ function createLoopPanel() {
     SENT: ["Descartada", "muted"],
     REFUSED: ["Rechazada", "pink"],
     UNKNOWN: ["Sin confirmar", "orange"],
+    ACKNOWLEDGED: ["Aviso oculto", "muted"],
   };
   const dismissalState = (d) => dismissalStates[d.state] || ["Estado pendiente", "muted"];
   const risk = {
@@ -104,15 +105,20 @@ function createLoopPanel() {
   }
   const verdicts = {
     suggest: ["Sugerida", "green", "check"],
+    readonly: ["Solo lectura", "muted", "info"],
     review: ["Revisar", "orange", "warning"],
     stale: ["Sin verificar", "muted", "clock"],
     reject: ["Descartar", "pink", "reject"],
     waiting: ["Sin solución", "muted", "clock"],
   };
   const order = Object.keys(verdicts);
-  const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3 };
-  const adviceOrder = (a, b) =>
-    error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
+  const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3, readonly: 4 };
+  const adviceVerdict = (p, s) => {
+    const raw = s?.advice?.verdict;
+    return p?.readOnly && raw === "suggest" ? "readonly" : raw;
+  };
+  const adviceOrder = (pA, a, pB, b) =>
+    error ? 0 : order.indexOf(adviceVerdict(pA, a)) - order.indexOf(adviceVerdict(pB, b));
   async function postLoopMutation(body, { onStale, onSuccess }) {
     const r = await postForm("/dashboard/loops", body, {
       timeoutMs: 15000,
@@ -125,6 +131,7 @@ function createLoopPanel() {
       return;
     }
     board = r.data.board;
+    saving = false;
     onSuccess?.(r.data);
     if (location.hash === "#loops") display();
   }
@@ -175,10 +182,112 @@ function createLoopPanel() {
       restoreButton();
     }
   }
+  async function mutateDismissal(action, p, d, btn, { closeDetail = false, siblings = [] } = {}) {
+    if (saving || !board || !p.ready || p.readOnly) return;
+    saving = true;
+    let needsRefresh = false;
+    const isRetry = action === "retry_dismissal";
+    const controls = siblings.length ? siblings : btn ? [btn] : [];
+    const restoreControls = () => {
+      for (const control of controls) {
+        if (!control?.isConnected) continue;
+        control.disabled = !p.ready || !!p.readOnly || !!error;
+      }
+      if (btn?.isConnected) {
+        if (isRetry) btn.replaceChildren(icon("refresh"), "Reintentar descarte");
+        else btn.replaceChildren("Ocultar aviso");
+      }
+    };
+    for (const control of controls) {
+      if (control) control.disabled = true;
+    }
+    if (btn) {
+      if (isRetry) btn.replaceChildren(icon("refresh"), "Reintentando…");
+      else btn.replaceChildren("Ocultando…");
+    }
+    try {
+      const body = new URLSearchParams({
+        action,
+        revision: String(board.revision),
+        repo: p.repo,
+        insight: d.insight,
+        confirm: action + ":" + p.repo + ":" + d.insight,
+      });
+      await postLoopMutation(body, {
+        onStale() {
+          needsRefresh = true;
+          loopNotice(
+            "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
+            true,
+          );
+        },
+        onSuccess() {
+          if (closeDetail) $("detail")?.close?.();
+          loopNotice(
+            isRetry
+              ? "Descarte reencolado para " + p.repo + ". El worker volverá a intentarlo."
+              : "Aviso de descarte ocultado para " + p.repo + ".",
+          );
+        },
+      });
+    } catch {
+      restoreControls();
+      loopNotice(
+        "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
+        true,
+      );
+    } finally {
+      saving = false;
+    }
+    if (needsRefresh) {
+      await refresh();
+      restoreControls();
+    }
+  }
+  function dismissalRecoveryButtons(p, d, { detail = false } = {}) {
+    if (d.state !== "REFUSED" && d.state !== "UNKNOWN") return [];
+    const labelTitle = d.title || d.insight;
+    const keyPrefix = detail ? "loop-detail-dismissal-" : "loop-dismissal-";
+    const disabled = saving || !p.ready || !!p.readOnly || !!error;
+    const retryBtn = button(
+      detail ? "btn loop-dismissal-retry flex" : "loop-alert-dismissal-retry flex",
+      "Reintentar descarte de " + labelTitle,
+      () =>
+        mutateDismissal("retry_dismissal", p, d, retryBtn, {
+          closeDetail: detail,
+          siblings: [retryBtn, clearBtn],
+        }),
+      icon("refresh"),
+      "Reintentar descarte",
+    );
+    retryBtn.type = "button";
+    retryBtn.disabled = disabled;
+    retryBtn.dataset.focusKey = keyPrefix + "retry:" + p.repo + ":" + d.insight;
+    retryBtn.dataset.focusFallback =
+      keyPrefix + "clear:" + p.repo + ":" + d.insight + (detail ? "" : ",loop-tab:0,loop-search");
+    const clearBtn = button(
+      detail ? "text-link loop-dismissal-clear" : "text-link loop-alert-dismissal-clear",
+      "Ocultar aviso de " + labelTitle,
+      () =>
+        mutateDismissal("clear_dismissal", p, d, clearBtn, {
+          closeDetail: detail,
+          siblings: [retryBtn, clearBtn],
+        }),
+      "Ocultar aviso",
+    );
+    clearBtn.type = "button";
+    clearBtn.disabled = disabled;
+    clearBtn.dataset.focusKey = keyPrefix + "clear:" + p.repo + ":" + d.insight;
+    if (!detail) clearBtn.dataset.focusFallback = "loop-tab:0,loop-search";
+    return [retryBtn, clearBtn];
+  }
   function recommendation(p, s, allowRetry = false) {
-    const { verdict, reason, pr } = s.advice;
+    const { reason, pr } = s.advice;
+    const key = adviceVerdict(p, s);
     const [label, color, symbol] =
-      s.sharedGoalPR && s.automatic ? ["Mismo objetivo", "muted", "info"] : verdicts[verdict];
+      s.sharedGoalPR && s.automatic
+        ? ["Mismo objetivo", "muted", "info"]
+        : (key && verdicts[key]) || verdicts.review;
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
     if (s.automatic) {
@@ -1262,7 +1371,111 @@ function createLoopPanel() {
   }
 
   function confirm(rows) {
-    const ordered = [...rows].sort(
+    const readOnlyMode = rows.length > 0 && rows.every(({ p }) => p.readOnly);
+    const activeRows = readOnlyMode ? rows : rows.filter(({ p }) => !p.readOnly);
+    if (!activeRows.length) return;
+    function detailTitle() {
+      const first = $("detail-content").children[0];
+      return first?.id === "detail-title" ? first : $("detail-title") || null;
+    }
+    function choiceCard(rowData, { readOnly, onChange, onRemove } = {}) {
+      const { p, options, selected } = rowData;
+      const select = el("select");
+      if (!readOnly) select.name = "pick";
+      select.setAttribute("aria-label", "Solución para " + selected.problem);
+      const summary = el("p", "loop-choice-summary");
+      const meta = div("flex loop-choice-meta");
+      const advice = div("loop-choice-advice");
+      const links = div("flex loop-choice-links");
+      for (const s of options) select.add(new Option(s.title, s.key));
+      select.value = selected.key;
+      const removeBtn = readOnly
+        ? null
+        : button(
+            "text-link loop-choice-remove",
+            "Quitar " + selected.problem,
+            () => onRemove?.(),
+            "Quitar",
+          );
+      if (removeBtn) removeBtn.type = "button";
+      const header = div(
+        "loop-choice-head flex",
+        div(
+          "loop-choice-title",
+          span("muted", p.repo + " · " + description(p, selected)),
+          el("strong", "", selected.problem),
+        ),
+        ...(removeBtn ? [removeBtn] : []),
+      );
+      const card = div("loop-choice", header, select, meta, summary, advice, links);
+      select.onchange = () => {
+        if (saving) return;
+        const s = options[select.selectedIndex] || selected;
+        summary.textContent = s.summary;
+        advice.replaceChildren(recommendation(p, s));
+        meta.replaceChildren(
+          badge(risk[s.risk] || ["Riesgo sin evaluar", "muted"]),
+          scopePill(s.size),
+          span("muted", "Opción " + (select.selectedIndex + 1) + " de " + options.length),
+        );
+        const insightIds = s.insights || [];
+        const goalId = s.goals?.[0];
+        const stitchLinks = insightIds
+          .map((insightId, idx) =>
+            stitchInsightLink(
+              p.repo,
+              goalId,
+              insightId,
+              "text-link loop-choice-link",
+              insightIds.length > 1
+                ? "Ver sugerencia " + (idx + 1) + " en Stitch"
+                : "Ver sugerencia en Stitch",
+            ),
+          )
+          .filter(Boolean);
+        links.hidden = !stitchLinks.length;
+        links.replaceChildren(...stitchLinks);
+        onChange?.(s);
+      };
+      select.onchange();
+      return { card, removeBtn };
+    }
+    if (readOnlyMode) {
+      const target = activeRows[0].p;
+      const noticeCopy =
+        target.baseBranch && target.baseBranch !== "develop"
+          ? el(
+              "p",
+              "loop-readonly-note muted",
+              "Este proyecto apunta a ",
+              el("strong", "", target.baseBranch),
+              ". Configurá ",
+              el("strong", "", "develop"),
+              " como rama base en Stitch para iniciar tareas.",
+            )
+          : el(
+              "p",
+              "loop-readonly-note muted",
+              "Este proyecto está en modo solo lectura. Revisá la rama ",
+              el("strong", "", "develop"),
+              " en Stitch y el acceso a GitHub en Elegir repositorios para iniciar tareas.",
+            );
+      const cards = activeRows.map((rowData) => choiceCard(rowData, { readOnly: true }).card);
+      const closeBtn = button("btn", "Cerrar", () => $("detail").close(), "Cerrar");
+      closeBtn.type = "button";
+      const footer = div("loop-modal-footer", div("dialog-actions flex", closeBtn));
+      showDetail(
+        "Detalle de solución",
+        div("loop-form loop-readonly-modal", div("dialog-body", noticeCopy, ...cards), footer),
+      );
+      const heading = detailTitle();
+      if (heading) {
+        heading.className = "loop-readonly-heading flex";
+        heading.append(span("badge muted loop-readonly-badge", "Solo lectura"));
+      }
+      return;
+    }
+    const ordered = [...activeRows].sort(
       (a, b) =>
         (riskOrder[a.selected.advice?.verdict] ?? 3) - (riskOrder[b.selected.advice?.verdict] ?? 3),
     );
@@ -1277,10 +1490,6 @@ function createLoopPanel() {
     const entries = [];
     let form;
     const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
-    function detailTitle() {
-      const first = $("detail-content").children[0];
-      return first?.id === "detail-title" ? first : $("detail-title") || null;
-    }
 
     function updateModal() {
       if (saving) return;
@@ -1292,7 +1501,7 @@ function createLoopPanel() {
       }
       const nextTitle = modalTitle(count);
       confirmInput.value = String(count);
-      const heading = detailTitle(true);
+      const heading = detailTitle();
       if (heading) heading.textContent = nextTitle;
       form?.setSubmitLabel?.(nextTitle);
       let rejectCount = 0;
@@ -1379,7 +1588,7 @@ function createLoopPanel() {
       updateModal();
       if (entries.length) {
         display();
-        const nextFocus = entries[0].removeBtn || detailTitle(false);
+        const nextFocus = entries[0].removeBtn || detailTitle();
         nextFocus?.focus?.({ preventScroll: true });
       }
     }
@@ -1394,74 +1603,25 @@ function createLoopPanel() {
       warning,
     ];
     for (const rowData of ordered) {
-      const { p, options, selected } = rowData;
-      const select = el("select");
-      select.name = "pick";
-      select.setAttribute("aria-label", "Solución para " + selected.problem);
-      const summary = el("p", "loop-choice-summary");
-      const meta = div("flex loop-choice-meta");
-      const advice = div("loop-choice-advice");
-      const links = div("flex loop-choice-links");
-      for (const s of options) select.add(new Option(s.title, s.key));
-      select.value = selected.key;
+      const { selected } = rowData;
       const entry = {
         pickKey: rowData.t ? rowData.t.key : selected.key,
         current: selected,
         card: null,
         removeBtn: null,
       };
-      const removeBtn = button(
-        "text-link loop-choice-remove",
-        "Quitar " + selected.problem,
-        () => removeEntries((item) => item === entry),
-        "Quitar",
-      );
-      removeBtn.type = "button";
-      entry.removeBtn = removeBtn;
-      const header = div(
-        "loop-choice-head flex",
-        div(
-          "loop-choice-title",
-          span("muted", p.repo + " · " + description(p, selected)),
-          el("strong", "", selected.problem),
-        ),
-        removeBtn,
-      );
-      const card = div("loop-choice", header, select, meta, summary, advice, links);
-      entry.card = card;
-      select.onchange = () => {
-        if (saving) return;
-        const s = options[select.selectedIndex] || selected;
-        entry.current = s;
-        summary.textContent = s.summary;
-        advice.replaceChildren(recommendation(p, s));
-        meta.replaceChildren(
-          badge(risk[s.risk] || ["Riesgo sin evaluar", "muted"]),
-          scopePill(s.size),
-          span("muted", "Opción " + (select.selectedIndex + 1) + " de " + options.length),
-        );
-        const insightIds = s.insights || [];
-        const goalId = s.goals?.[0];
-        const stitchLinks = insightIds
-          .map((insightId, idx) =>
-            stitchInsightLink(
-              p.repo,
-              goalId,
-              insightId,
-              "text-link loop-choice-link",
-              insightIds.length > 1
-                ? "Ver sugerencia " + (idx + 1) + " en Stitch"
-                : "Ver sugerencia en Stitch",
-            ),
-          )
-          .filter(Boolean);
-        links.hidden = !stitchLinks.length;
-        links.replaceChildren(...stitchLinks);
-        if (form) updateModal();
-      };
-      select.onchange();
+      const built = choiceCard(rowData, {
+        readOnly: false,
+        onChange: (s) => {
+          entry.current = s;
+          if (form) updateModal();
+        },
+        onRemove: () => removeEntries((item) => item === entry),
+      });
+      entry.card = built.card;
+      entry.removeBtn = built.removeBtn;
       entries.push(entry);
-      fields.push(card);
+      fields.push(built.card);
     }
     const title = modalTitle(entries.length);
     // The hidden confirmation field tracks removals in this form.
@@ -1563,6 +1723,19 @@ function createLoopPanel() {
       body.push(
         el("p", "", "Stitch rechazó el descarte automático. Revisá la sugerencia en Stitch."),
       );
+    }
+    if (d.state === "ACKNOWLEDGED") {
+      body.push(
+        el(
+          "p",
+          "",
+          "El aviso de este descarte fue ocultado. El worker no volverá a intentarlo automáticamente.",
+        ),
+      );
+    }
+    const recovery = dismissalRecoveryButtons(p, d, { detail: true });
+    if (recovery.length) {
+      body.push(div("loop-dismissal-actions flex", ...recovery));
     }
     const stitchLink = stitchInsightLink(
       p.repo,
@@ -1671,7 +1844,9 @@ function createLoopPanel() {
     const title = button("loop-name", name, show, name);
     title.dataset.focusKey = "loop-row:" + rowId;
     title.dataset.focusFallback = "loop-search";
-    if (pending) {
+    const readOnly = !!p.readOnly;
+    if (pending) title.disabled = !p.ready || !!error;
+    if (pending && !readOnly) {
       const pick = Object.assign(el("input"), {
         type: "checkbox",
         checked: picks.has(t.key) || (!!error && options.some((o) => picks.has(o.key))),
@@ -1679,7 +1854,7 @@ function createLoopPanel() {
       pick.setAttribute("aria-label", "Seleccionar " + name);
       pick.dataset.focusKey = "loop-pick:" + rowId;
       pick.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
-      pick.disabled = title.disabled = !p.ready || !!p.readOnly || !!error;
+      pick.disabled = title.disabled;
       pick.onchange = () => {
         if (pick.checked && picks.size >= 50) {
           pick.checked = false;
@@ -1720,16 +1895,18 @@ function createLoopPanel() {
         ),
       );
       if (!error) info.append(recommendation(p, t, true));
-      const start = button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
-      start.disabled = title.disabled;
-      start.dataset.focusKey = "loop-start:" + rowId;
-      start.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
+      const actionBtn = readOnly
+        ? button("btn", "Ver detalle de " + name, show, "Ver detalle")
+        : button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
+      actionBtn.disabled = title.disabled;
+      actionBtn.dataset.focusKey = (readOnly ? "loop-detail:" : "loop-start:") + rowId;
+      actionBtn.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
       const badges = div(
         "loop-badges flex",
         scopePill(t.size),
         badge(risk[t.risk] || ["Sin evaluar", "muted"]),
       );
-      line.append(info, badges, start);
+      line.append(info, badges, actionBtn);
     } else if (dismissed) {
       if (t.reason) info.append(span("loop-solution", t.reason));
       const more = button("quiet", "Detalles de " + name, show, icon("next"));
@@ -1776,7 +1953,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia develop. Los modelos deciden qué iniciar y descartar. Podés pausar el proyecto desde Configuración.",
+        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia la rama base del proyecto (develop por defecto). Los modelos deciden qué iniciar y descartar. Podés pausar el proyecto desde Configuración.",
       ),
       el(
         "p",
@@ -1797,7 +1974,12 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Cada sugerencia se cuenta una vez. Podés comparar las alternativas al confirmar. Las que figuran sin solución se pueden iniciar cuando Stitch publique una opción disponible.",
+        "Solo lectura · El proyecto no usa develop como rama base en Stitch o el registro no habilita escritura en GitHub (revisá el acceso en Elegir repositorios). Podés revisar las soluciones y coincidencias de PRs en su rama base, pero no iniciar tareas.",
+      ),
+      el(
+        "p",
+        "",
+        "Cada sugerencia se cuenta una vez. Podés comparar las alternativas al confirmar o desde Ver detalle en proyectos de solo lectura. Las que figuran sin solución se pueden iniciar cuando Stitch publique una opción disponible.",
       ),
     );
   }
@@ -1806,14 +1988,18 @@ function createLoopPanel() {
     const filters = div("loop-filters flex");
     filters.setAttribute("role", "group");
     filters.setAttribute("aria-label", "Filtrar por recomendación");
-    const present = new Set(items.map(({ t }) => t.advice.verdict));
+    const present = new Set(items.map(({ p, t }) => adviceVerdict(p, t)));
     for (const key of [
       "",
-      ...order.filter((k) => !["stale", "waiting"].includes(k) || present.has(k) || verdict === k),
+      ...order.filter(
+        (k) => !["stale", "readonly", "waiting"].includes(k) || present.has(k) || verdict === k,
+      ),
     ]) {
       const [label, color] = key ? verdicts[key] : ["Todas", "purple"];
       const name = key === "suggest" ? "Sugeridas" : label;
-      const count = key ? items.filter(({ t }) => t.advice.verdict === key).length : items.length;
+      const count = key
+        ? items.filter(({ p, t }) => adviceVerdict(p, t) === key).length
+        : items.length;
       const b = button(
         color,
         name + " (" + count + ")",
@@ -1840,7 +2026,7 @@ function createLoopPanel() {
     help.dataset.focusKey = "loop-advisor-help";
     help.dataset.focusFallback = "loop-tab:0,loop-search";
     $("loop-advisor").replaceChildren(help, filters);
-    return verdict ? items.filter(({ t }) => t.advice.verdict === verdict) : items;
+    return verdict ? items.filter(({ p, t }) => adviceVerdict(p, t) === verdict) : items;
   }
 
   function catalog(projects, counts) {
@@ -1863,7 +2049,7 @@ function createLoopPanel() {
       const blockedCount = p.goals.filter((g) => g.blocked).length;
       const group = el("details", "loop-group" + (projectCount === 0 ? " is-empty" : ""));
       const opt = Object.assign(el("optgroup"), {
-        label: p.repo + " (" + projectCount + ")",
+        label: p.repo + (p.readOnly ? " · Solo lectura" : "") + " (" + projectCount + ")",
       });
       const key = p.repo;
       const active = p.goals.some((g) => loop === p.repo + "/" + g.id);
@@ -1872,6 +2058,7 @@ function createLoopPanel() {
         "",
         span("project-icon " + p.repo, icon(p.repo)),
         Object.assign(span("loop-group-name", p.repo), { title: p.repo }),
+        ...(p.readOnly ? [span("badge muted loop-readonly-pill", "Solo lectura")] : []),
         ...(blockedCount
           ? [
               span(
@@ -2033,6 +2220,7 @@ function createLoopPanel() {
         pending: queued,
       };
       const automated = projects.filter((p) => board.automation?.[p.repo]?.enabled).length;
+      const readOnlyCount = projects.filter((p) => p.readOnly).length;
       $("loop-capacity").textContent =
         board.active +
         " en curso · Límite " +
@@ -2046,7 +2234,10 @@ function createLoopPanel() {
             : automated
               ? " · Inicio automático"
               : " · Esperando configuración"
-          : " · Inicio automático en " + automated + " proyectos");
+          : " · Inicio automático en " +
+            automated +
+            " proyectos" +
+            (readOnlyCount ? " · " + readOnlyCount + " en solo lectura" : ""));
       $("loop-capacity").title =
         "En proyectos con integración automática, las tareas en curso o pendientes y los PRs abiertos de Loop a develop cuentan para la próxima integración. Las correcciones verificadas reutilizan la rama original.";
       const globalAlerts = [];
@@ -2088,6 +2279,7 @@ function createLoopPanel() {
               ". Stitch sigue sincronizando.",
           ),
         );
+      const readOnlyProjects = [];
       for (const p of projects) {
         if (p.paused) {
           projectAlerts.push(el("p", "", p.repo + " · En pausa"));
@@ -2123,15 +2315,7 @@ function createLoopPanel() {
         }
         const stitchStale = !p.error && Boolean(p.at && Date.now() - p.at > 6 * 60_000);
         if (p.error) projectAlerts.push(el("p", "", p.repo + " · " + p.error));
-        if (p.readOnly)
-          projectAlerts.push(
-            el(
-              "p",
-              "",
-              p.repo +
-                " · Solo lectura. Revisá la rama develop en Stitch y el acceso a GitHub en Elegir repositorios.",
-            ),
-          );
+        if (p.readOnly) readOnlyProjects.push(p);
         const githubStale = !p.githubError && Boolean(p.githubStale);
         if (p.githubError) {
           const detail =
@@ -2147,11 +2331,12 @@ function createLoopPanel() {
           });
         }
         for (const d of p.dismissalErrors || []) {
-          const alert = el(
-            "p",
-            "loop-alert-dismissal",
-            p.repo + " · " + (d.title || d.insight) + " · " + d.error,
+          const copy = span(
+            "loop-alert-copy flex",
+            icon("warning"),
+            span("", p.repo + " · " + (d.title || d.insight) + " · " + d.error),
           );
+          const actions = span("loop-alert-actions flex", ...dismissalRecoveryButtons(p, d));
           const stitchLink = stitchInsightLink(
             p.repo,
             d.goals?.[0],
@@ -2159,9 +2344,27 @@ function createLoopPanel() {
             "loop-stitch-link",
             "Ver en Stitch",
           );
-          if (stitchLink) alert.append(" ", stitchLink);
+          if (stitchLink) actions.append(stitchLink);
+          const alert = el("p", "loop-alert-dismissal flex", copy, actions);
           projectAlerts.push(alert);
         }
+      }
+      if (readOnlyProjects.length) {
+        const names = readOnlyProjects.map((p) => p.repo).join(", ");
+        const branchNote =
+          readOnlyProjects.length === 1 && readOnlyProjects[0].baseBranch
+            ? " · rama " + readOnlyProjects[0].baseBranch
+            : "";
+        projectAlerts.push(
+          el(
+            "p",
+            "loop-alert-readonly",
+            "Solo lectura (" +
+              names +
+              branchNote +
+              "). Revisá la rama develop en Stitch y el acceso a GitHub en Elegir repositorios para iniciar tareas.",
+          ),
+        );
       }
       staleRefreshBtn = null;
       staleRefreshLabel = null;
@@ -2338,7 +2541,7 @@ function createLoopPanel() {
         group.options.sort(
           (a, b) =>
             (b.automatic ? 1 : 0) - (a.automatic ? 1 : 0) ||
-            adviceOrder(a, b) ||
+            adviceOrder(group.p, a, group.p, b) ||
             (a.rank ?? 999) - (b.rank ?? 999),
         );
         group.t = group.options[0];
@@ -2410,7 +2613,7 @@ function createLoopPanel() {
                   t.pr && "#" + t.pr,
                   ...(!error && t.advice
                     ? [
-                        verdicts[t.advice.verdict]?.[0],
+                        verdicts[adviceVerdict(p, t)]?.[0],
                         t.advice.reason,
                         t.advice.pr && "#" + t.advice.pr,
                       ]
@@ -2469,7 +2672,7 @@ function createLoopPanel() {
       const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
       items.sort(
         (a, b) =>
-          (index === 0 && adviceOrder(a.t, b.t)) ||
+          (index === 0 && adviceOrder(a.p, a.t, b.p, b.t)) ||
           (b.t.updated ?? b.t.created ?? 0) - (a.t.updated ?? a.t.created ?? 0),
       );
       const history = $("loop-history");

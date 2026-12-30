@@ -7657,3 +7657,40 @@ test("expired PC offers return once by age even without another develop change",
     expect(s.events).toEqual([]);
   }
 });
+
+test("only a completed review without a verdict yields its individual turn without approving", async () => {
+  for (const mode of ["completed", "running", "malformed", "partial", "cached-running"]) {
+    const s = await independentFixture();
+    s.board.tasks.pop();
+    const effects = new LoopEffects(s.db);
+    const batch = () => new ProjectBatch(s.db, effects, repo, s.board.workspace, 1, () => true);
+    const group = batch();
+    group.individual(8, head);
+    await group.advance(new Map([[8, head]]));
+    expect(batch().solo(8, head)).toBeTrue();
+    const code_review = {
+      commit_sha: mode === "malformed" ? head.slice(0, 7) : head,
+      status: mode === "running" ? "running" : "completed",
+      has_any_findings: null,
+      has_unresolved_findings: mode === "partial" ? undefined : null,
+    };
+    const comment = {
+      id: 1,
+      user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+      body:
+        "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+        JSON.stringify({ code_review }) +
+        " -->",
+    };
+    if (mode === "cached-running")
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','RUNNING') WHERE num=8");
+    const client = s.cycle.client!(repo, 8, head);
+    s.cycle.client = () => async (path, method, data) =>
+      path === "issues/8/comments?per_page=100" ? [comment] : client(path, method, data);
+    await s.boot().tick();
+    expect(batch().solo(8, head), mode).toBe(mode !== "completed");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.events).toEqual([]);
+    expect(await s.take()).toBeNull();
+  }
+});

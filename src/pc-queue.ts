@@ -430,6 +430,29 @@ export function productionRequest(
   };
 }
 
+export function snapshot(
+  db: Database,
+  enabled: string[],
+  active: string[] = enabled,
+  releases: string[] = [],
+) {
+  const managed = managedProjects(db, enabled);
+  return {
+    ...runnerRouting(db, enabled),
+    loopChecks: pendingChecks(db, managed),
+    projects: managed.map(fullName),
+    production: productionRequest(db, enabled, releases),
+    releaseRecovery: disconnectRequest(db, enabled, releases),
+    fallback: activeProjects(db, enabled).map(fullName),
+    requests: requests(
+      db,
+      enabled.filter((r) => active.includes(r)),
+      enabled.filter((r) => releases.includes(r)),
+      enabled,
+    ),
+  };
+}
+
 export function declineThermal(db: Database, enabled: string[], id: string) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid thermal inspection");
   return db
@@ -477,21 +500,23 @@ if (import.meta.main) {
       const releases = (process.env.RELEASE_REPOS ?? "").split(",");
       console.log(
         JSON.stringify(
-          process.argv[2] === "managed"
-            ? {
-                ...runnerRouting(db, enabled),
-                loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-                projects: managedProjects(db, enabled).map(fullName),
-                production: productionRequest(db, enabled, releases),
-                releaseRecovery: disconnectRequest(db, enabled, releases),
-                fallback: activeProjects(db, enabled).map(fullName),
-              }
-            : requests(
-                db,
-                enabled.filter((r) => active.includes(r)),
-                enabled.filter((r) => releases.includes(r)),
-                enabled,
-              ).filter((item) => mode === "offers" || !item.groupOffer),
+          mode === "snapshot"
+            ? snapshot(db, enabled, active, releases)
+            : mode === "managed"
+              ? {
+                  ...runnerRouting(db, enabled),
+                  loopChecks: pendingChecks(db, managedProjects(db, enabled)),
+                  projects: managedProjects(db, enabled).map(fullName),
+                  production: productionRequest(db, enabled, releases),
+                  releaseRecovery: disconnectRequest(db, enabled, releases),
+                  fallback: activeProjects(db, enabled).map(fullName),
+                }
+              : requests(
+                  db,
+                  enabled.filter((r) => active.includes(r)),
+                  enabled.filter((r) => releases.includes(r)),
+                  enabled,
+                ).filter((item) => mode === "offers" || !item.groupOffer),
         ),
       );
     }
