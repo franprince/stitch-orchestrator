@@ -1711,7 +1711,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Solo lectura · El proyecto no usa develop como rama base en Stitch. Podés revisar las soluciones y coincidencias de PRs en su rama base, pero no iniciar tareas.",
+        "Solo lectura · El proyecto no usa develop como rama base en Stitch o el registro no habilita escritura en GitHub (revisá el acceso en Gestionar apps). Podés revisar las soluciones y coincidencias de PRs en su rama base, pero no iniciar tareas.",
       ),
       el(
         "p",

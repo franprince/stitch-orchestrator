@@ -1158,6 +1158,16 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
   expect(helpCopy).toContain("Solo lectura");
   expect(helpCopy).toContain("Ver detalle");
 
+  const helpParagraphs = nodes(get("detail-content"))
+    .filter((n) => n.tagName === "P")
+    .map((n) => text(n));
+  const readOnlyHelp = helpParagraphs.find((p) => p.includes("Solo lectura ·"));
+  expect(readOnlyHelp).toBeDefined();
+  expect(readOnlyHelp).toContain("develop como rama base en Stitch");
+  expect(readOnlyHelp).toContain("registro");
+  expect(readOnlyHelp).toContain("escritura");
+  expect(readOnlyHelp).toContain("Gestionar apps");
+
   const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
   const loopsSectionStart = readme.indexOf("### Loops del panel privado");
   const loopsSectionEnd = readme.indexOf("## Panel privado", loopsSectionStart);
@@ -1168,6 +1178,7 @@ test("Loops advisorHelp, README operator guide, and Loops spec document base-bra
   expect(loopsGuide).toContain("**Ver detalle**");
   expect(loopsGuide).toContain("**Detalle de solución**");
   expect(loopsGuide).toContain("rama base del proyecto");
+  expect(loopsGuide).toContain("escritura en GitHub");
   expect(loopsGuide).not.toContain("abierto o integrado en `develop`");
 
   const loopsSpec = await Bun.file(
