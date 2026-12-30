@@ -3,8 +3,9 @@ import { type API, loopPullAPI } from "../github";
 import type { Row } from "../metrics";
 import { loopModelAvailable, loopOpinion, preferFable } from "./api";
 import { readyForReview } from "./claude";
-import { decision, decisionSchema, executionRisk } from "./primary-review";
+import { decision, decisionSchema } from "./primary-review";
 import { fingerprint, type LoopEffects } from "./receipts";
+import { executionRisk } from "./review-cli";
 import { routineReview } from "./sessions";
 
 const verdicts = ["approve", "complete", "repair", "obsolete", "wait"] as const;

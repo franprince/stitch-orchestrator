@@ -1,5 +1,4 @@
-import { executionRisk } from "../primary-review";
-import { runCLI, subscription } from "../review-cli";
+import { executionRisk, runCLI, subscription } from "../review-cli";
 
 // No PR content, credentials or decisions in argv, service logs or the
 // remote shell. The only inputs to the static reviewer are screened data.
