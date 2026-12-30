@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
+import { type API, GitHubError, postMergeAPI } from "./github";
 import { PostMergeChecks, readPostMerge } from "./post-merge";
 import { fullName } from "./queue";
 
@@ -360,32 +360,29 @@ test("workflows validates all run ids and attempts before dispatching inspect re
   expect(inspected).toEqual([]);
 });
 
-test("githubRetryAt mid-refresh stops new repos and jobs without writing sparse or partial evidence", async () => {
-  const previousToken = process.env.GITHUB_TOKEN;
-  const triggerRateLimit = async () => {
-    const resetSec = Math.floor(Date.now() / 1000) + 900;
-    const limited = postMergeAPI(
-      "stitch-orchestrator",
-      (async () =>
-        new Response(null, {
-          status: 429,
-          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
-        })) as unknown as typeof fetch,
-    );
-    await limited("branches/main").catch(() => {});
-    expect(githubRetryAt()).toBeGreaterThan(Date.now());
+test("rate-limit retryAt mid-refresh stops new repos and jobs without writing sparse or partial evidence", async () => {
+  let retryUntil = 0;
+  const retryAt = () => retryUntil;
+  const triggerRateLimit = () => {
+    retryUntil = Date.now() + 900_000;
+    expect(retryAt()).toBeGreaterThan(Date.now());
   };
 
-  try {
-    process.env.GITHUB_TOKEN = "post-merge-rate-limit-test-" + Date.now();
-    expect(githubRetryAt()).toBe(0);
+  expect(retryAt()).toBe(0);
 
-    const repos = ["repo-1", "repo-2", "repo-3", "repo-4", "repo-5", "repo-6"];
-    let phase = 1;
-    const startedPhase2Repos = new Set<string>();
-    const inspectedRepo1Phase2: number[] = [];
+  const repos = ["repo-1", "repo-2", "repo-3", "repo-4", "repo-5", "repo-6"];
+  let phase = 1;
+  const startedPhase2Repos = new Set<string>();
+  const activePhase2Repos = new Set<string>();
+  const activePhase2JobsByRepo = new Map<string, number>();
+  let maxPhase2ActiveRepos = 0;
+  let maxPhase2ActiveJobsPerRepo = 0;
+  let phase2TotalInFlight = 0;
+  let maxPhase2TotalInFlight = 0;
+  const inspectedRepo1Phase2: number[] = [];
 
-    const checks = new PostMergeChecks((repo) => {
+  const checks = new PostMergeChecks(
+    (repo) => {
       const repoIndex = repos.indexOf(repo);
       const repoRuns = Array.from({ length: 8 }, (_, i) => ({
         ...run(repo, (repoIndex + 1) * 100 + i + 1, "develop"),
@@ -394,79 +391,113 @@ test("githubRetryAt mid-refresh stops new repos and jobs without writing sparse 
       const byId = new Map(repoRuns.map((r) => [r.id, r]));
 
       return async (path) => {
-        if (phase === 2) startedPhase2Repos.add(repo);
-        if (path === "branches/develop") {
-          if (phase === 2) await Bun.sleep(10);
-          return { commit: { sha } };
-        }
-        if (path === native) return runs(...repoRuns);
-        const match = /^actions\/runs\/(\d+)\/attempts\/\d+\/jobs/.exec(path);
-        if (match) {
-          const id = Number(match[1]);
-          if (phase === 2 && repo === "repo-1") {
-            inspectedRepo1Phase2.push(id);
-            if (inspectedRepo1Phase2.length === 1) await triggerRateLimit();
+        const isJobs = path.includes("/jobs?per_page=100");
+        if (phase === 2) {
+          startedPhase2Repos.add(repo);
+          activePhase2Repos.add(repo);
+          maxPhase2ActiveRepos = Math.max(maxPhase2ActiveRepos, activePhase2Repos.size);
+          phase2TotalInFlight++;
+          maxPhase2TotalInFlight = Math.max(maxPhase2TotalInFlight, phase2TotalInFlight);
+          if (isJobs) {
+            const nextJobs = (activePhase2JobsByRepo.get(repo) ?? 0) + 1;
+            activePhase2JobsByRepo.set(repo, nextJobs);
+            maxPhase2ActiveJobsPerRepo = Math.max(maxPhase2ActiveJobsPerRepo, nextJobs);
           }
-          if (phase === 2) await Bun.sleep(10);
-          return jobs(job(byId.get(id)!, `Job-${id}`));
         }
-        throw Error(path);
+        try {
+          if (path === "branches/develop") {
+            if (phase === 2) await Bun.sleep(10);
+            return { commit: { sha } };
+          }
+          if (path === native) return runs(...repoRuns);
+          const match = /^actions\/runs\/(\d+)\/attempts\/\d+\/jobs/.exec(path);
+          if (match) {
+            const id = Number(match[1]);
+            if (phase === 2 && repo === "repo-1") {
+              inspectedRepo1Phase2.push(id);
+              if (inspectedRepo1Phase2.length === 1) triggerRateLimit();
+            }
+            if (phase === 2) await Bun.sleep(10);
+            return jobs(job(byId.get(id)!, `Job-${id}`));
+          }
+          throw Error(path);
+        } finally {
+          if (phase === 2) {
+            phase2TotalInFlight--;
+            if (isJobs) {
+              const remaining = (activePhase2JobsByRepo.get(repo) ?? 1) - 1;
+              activePhase2JobsByRepo.set(repo, remaining);
+            }
+            if ((activePhase2JobsByRepo.get(repo) ?? 0) === 0) activePhase2Repos.delete(repo);
+          }
+        }
       };
-    });
+    },
+    3,
+    4,
+    retryAt,
+  );
 
-    // Phase 1: seed complete cached entries for all 6 repos.
-    await checks.refresh(repos, []);
-    const initial = checks.snapshot(repos);
-    for (const repo of repos) {
-      expect(initial[repo]?.runs).toHaveLength(8);
-      expect(initial[repo]?.stale).toBeUndefined();
-    }
-
-    // Phase 2: trigger githubRetryAt() during repo-1's first job inspect.
-    phase = 2;
-    await checks.refresh(repos, []);
-
-    // PostMergeChecks.refresh must not start repos beyond the initial 3 concurrent workers.
-    expect(startedPhase2Repos.size).toBeLessThanOrEqual(3);
-    expect(startedPhase2Repos.has("repo-4")).toBeFalse();
-    expect(startedPhase2Repos.has("repo-5")).toBeFalse();
-    expect(startedPhase2Repos.has("repo-6")).toBeFalse();
-
-    // workflows must not dispatch jobs beyond the initial 4 concurrent workers for repo-1.
-    expect(inspectedRepo1Phase2.length).toBeLessThanOrEqual(4);
-
-    // Failed in-flight repo-1 is marked stale and retains complete prior evidence (no sparse holes).
-    const after = checks.snapshot(repos);
-    expect(after["repo-1"]?.stale).toBeTrue();
-    expect(after["repo-1"]?.runs).toHaveLength(8);
-    expect(after["repo-1"]?.runs.every((r) => r && r.jobs.length === 1)).toBeTrue();
-
-    // Untouched repos keep their prior cache without being marked stale.
-    for (const untouched of ["repo-4", "repo-5", "repo-6"]) {
-      expect(after[untouched]?.stale).toBeUndefined();
-      expect(after[untouched]?.runs).toHaveLength(8);
-    }
-
-    // Direct readPostMerge call rejects with GitHubError(429) when githubRetryAt() is active.
-    const directRuns = Array.from({ length: 6 }, (_, i) => ({
-      ...run(bookmark, 500 + i, "develop"),
-      path: `.github/workflows/w-${i}.yml`,
-    }));
-    let directInspected = 0;
-    const directApi: API = async (path) => {
-      if (path === "branches/develop") return { commit: { sha } };
-      if (path === native) return runs(...directRuns);
-      directInspected++;
-      throw Error("should not call inspect while rate limited");
-    };
-    await expect(readPostMerge(bookmark, "develop", directApi)).rejects.toMatchObject({
-      status: 429,
-    });
-    expect(directInspected).toBe(0);
-  } finally {
-    process.env.GITHUB_TOKEN = "post-merge-rate-limit-cleared-" + Date.now();
-    expect(githubRetryAt()).toBe(0);
-    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
-    else process.env.GITHUB_TOKEN = previousToken;
+  // Phase 1: seed complete cached entries for all 6 repos.
+  await checks.refresh(repos, []);
+  const initial = checks.snapshot(repos);
+  for (const repo of repos) {
+    expect(initial[repo]?.runs).toHaveLength(8);
+    expect(initial[repo]?.stale).toBeUndefined();
   }
+
+  // Phase 2: trigger synthetic retryAt during repo-1's first job inspect.
+  phase = 2;
+  await checks.refresh(repos, []);
+
+  // Concurrency caps remain enforced while pausing on rate limit.
+  expect(maxPhase2ActiveRepos).toBeLessThanOrEqual(3);
+  expect(maxPhase2ActiveJobsPerRepo).toBeLessThanOrEqual(4);
+  expect(maxPhase2TotalInFlight).toBeLessThanOrEqual(12);
+
+  // PostMergeChecks.refresh must not start repos beyond the initial 3 concurrent workers.
+  expect(startedPhase2Repos.size).toBeLessThanOrEqual(3);
+  expect(startedPhase2Repos.has("repo-4")).toBeFalse();
+  expect(startedPhase2Repos.has("repo-5")).toBeFalse();
+  expect(startedPhase2Repos.has("repo-6")).toBeFalse();
+
+  // workflows must not dispatch jobs beyond the initial 4 concurrent workers for repo-1.
+  expect(inspectedRepo1Phase2.length).toBeLessThanOrEqual(4);
+
+  // Failed in-flight repo-1 is marked stale and retains complete prior evidence (no sparse holes).
+  const after = checks.snapshot(repos);
+  expect(after["repo-1"]?.stale).toBeTrue();
+  expect(after["repo-1"]?.runs).toHaveLength(8);
+  expect(after["repo-1"]?.runs.every((r) => r && r.jobs.length === 1)).toBeTrue();
+
+  // Untouched repos keep their prior cache without being marked stale.
+  for (const untouched of ["repo-4", "repo-5", "repo-6"]) {
+    expect(after[untouched]?.stale).toBeUndefined();
+    expect(after[untouched]?.runs).toHaveLength(8);
+  }
+
+  // Direct readPostMerge call rejects with GitHubError(429) when retryAt() is active.
+  const directRuns = Array.from({ length: 6 }, (_, i) => ({
+    ...run(bookmark, 500 + i, "develop"),
+    path: `.github/workflows/w-${i}.yml`,
+  }));
+  let directInspected = 0;
+  const directApi: API = async (path) => {
+    if (path === "branches/develop") return { commit: { sha } };
+    if (path === native) return runs(...directRuns);
+    directInspected++;
+    throw Error("should not call inspect while rate limited");
+  };
+  await expect(readPostMerge(bookmark, "develop", directApi, 4, retryAt)).rejects.toMatchObject({
+    status: 429,
+  });
+  expect(directInspected).toBe(0);
+});
+
+test("post-merge tests stay isolated from environment credentials", async () => {
+  const source = await Bun.file(new URL(import.meta.url)).text();
+  const envAccess = new RegExp(["process", "env"].join("\\."));
+  const tokenName = ["GITHUB", "TOKEN"].join("_");
+  expect(source).not.toMatch(envAccess);
+  expect(source).not.toContain(tokenName);
 });
