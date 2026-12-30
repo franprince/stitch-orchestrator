@@ -1151,3 +1151,13 @@ test("automatic merge re-reads feedback after CI and aborts when an objection ar
     });
   }
 });
+
+test("required review is a temporary wait until approval on the same SHA", async () => {
+  const { manual, state } = automatic();
+  expect(
+    await manual.advance({ ...linked, reviewDecision: "REVIEW_REQUIRED" }, () => true, allowScope),
+  ).toBe("review_pending");
+  expect(state.writes).toEqual([]);
+  await manual.advance({ ...linked, reviewDecision: "APPROVED" }, () => true, allowScope);
+  expect(state.writes).toEqual([[num, sha]]);
+});

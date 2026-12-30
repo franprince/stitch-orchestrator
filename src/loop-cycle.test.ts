@@ -7104,3 +7104,114 @@ test("a temporary block lets another PR advance and expires for the same revisio
   savePRBlock(s.db, project, 8, head, { ...block, retryAt: now - 1 }, now);
   expect(await tick()).toEqual([8, 13, 14, 15]);
 });
+
+test("a direct import honors an explicit workflow or job after restart without becoming a writer", async () => {
+  for (const settings of [
+    { SAMPLE_APP_CI_WORKFLOW: "required.yml" },
+    { SAMPLE_APP_CI_JOBS: "Unit" },
+  ]) {
+    const s = fixture();
+    registeredProject(s.db, repo, "w", false);
+    s.cycle.writer = () => false;
+    Object.assign(s.cycle.env!, settings);
+    await s.boot().tick();
+    await s.boot().tick();
+    expect(s.events).toContain("loop_review");
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a historical PR leaves a stalled task eligible when all PR turns are in use", async () => {
+  for (const merged of [true, false]) {
+    const s = reviewFixture();
+    registeredProject(s.db, repo, "w", false);
+    registeredProject(s.db, "peer", "other", false);
+    s.db.run("UPDATE project_registry SET ci_pr=11,ci_at=? WHERE repo='peer'", [Date.now()]);
+    s.pr.merged = merged;
+    s.sync();
+    s.board.tasks.push({ ...s.task, id: "earlier", assessment: "a-old", insights: ["past"] });
+    delete s.task.pr;
+    s.task.state = "ACTIVE";
+    s.task.updated = Date.now() - 90_000_000;
+    s.loops.turns.planner = { db: s.db, limit: () => 1 };
+    await s.loops.tick();
+    expect(s.events).toEqual(merged ? ["fix t"] : []);
+    expect(occupiedSlots(projectUsage(s.db))).toBe(1);
+  }
+});
+
+test("task admission counts distinct linked PRs including drafts, separately from integration and task limits", async () => {
+  for (const mode of ["multiple", "duplicate", "draft", "disabled", "full"]) {
+    const s = fixture();
+    s.add();
+    registeredProject(s.db, repo, "w", false);
+    s.loops.turns.planner = { db: s.db, limit: () => 1 };
+    s.cycle.batchSize = () => 4;
+    s.cycle.writer = () => true;
+    if (mode === "disabled" || mode === "full") s.cycle.env!.LOOP_OPEN_PR_LIMIT = "0";
+    s.cycle.client = () => async (path, method, body) => {
+      const match = /^pulls\/(\d+)$/.exec(path);
+      if (match)
+        return {
+          ...s.pr,
+          number: Number(match[1]),
+          head: { ...s.pr.head, ref: "stitch/source-" + match[1] },
+        };
+      return s.api(path.replace(/^pulls\/\d+\//, "pulls/8/"), method, body);
+    };
+    if (mode === "multiple") {
+      const client = new StitchLoops(
+        "test",
+        () => "w",
+        () => false,
+        (async () =>
+          Response.json({
+            name: "workspaces/w/tasks/multi",
+            state: "COMPLETED",
+            artifacts: [8, 9].map((n) => ({
+              pullRequest: { url: "https://github.com/franprince/" + repo + "/pull/" + n },
+            })),
+          })) as unknown as typeof fetch,
+      );
+      const task = await client.readTask(repo, s.board, "multi");
+      expect(task.ambiguousPR).toBeTrue();
+      s.board.tasks.push(task);
+    }
+    for (let pr = 8; pr < 18; pr++) {
+      if (pr > 8)
+        s.db.run(
+          "INSERT INTO metrics SELECT repo,?,json_set(data,'$.num',?) FROM metrics WHERE num=8",
+          [pr, pr],
+        );
+      if (mode === "draft" && pr === 17)
+        s.db.run("UPDATE metrics SET data=json_set(data,'$.draft',json('true')) WHERE num=17");
+      if (mode === "multiple" && pr < 10) continue;
+      s.board.tasks.push({
+        ...s.task,
+        id: "task" + pr,
+        pr: mode === "duplicate" && pr === 17 ? 16 : pr,
+        assessment: "other" + pr,
+        goals: [],
+        insights: [],
+      });
+    }
+    if (mode === "full") {
+      s.loops.saveLimit(1, 0, 0);
+      s.board.tasks.push({
+        ...s.task,
+        pr: undefined,
+        id: "older",
+        goals: [],
+        insights: [],
+        state: "ACTIVE",
+        updated: Date.now(),
+      });
+    }
+    s.control.verdict = "wait";
+    await s.loops.tick();
+    expect({ mode, started: s.events.includes("start") }).toEqual({
+      mode,
+      started: mode === "duplicate" || mode === "disabled",
+    });
+  }
+});

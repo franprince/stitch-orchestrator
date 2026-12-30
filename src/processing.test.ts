@@ -7,6 +7,7 @@ import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
+import { prBlocks, savePRBlock } from "./pr-blocks";
 import { batchState, ensureBatchState } from "./project-evidence";
 import { fullName, Queue } from "./queue";
 import { BATCH_REASON_CODES } from "./reasons";
@@ -371,7 +372,7 @@ test("private snapshot explains the current revision separately from GitHub stat
     pr(271, "scripts/check-live-regions.ts"),
     pr(272, undefined, { state: "CLOSED" }),
     pr(273, undefined, { additions: 1350 }),
-    pr(274, undefined, { state: "MERGED" }),
+    pr(274, undefined, { state: "MERGED", mergedAt: "2026-12-16T02:00:00Z" }),
     pr(275, undefined, { isDraft: true }),
     pr(276, undefined, { baseRefName: "main" }),
     pr(277, undefined, { reviewDecision: "CHANGES_REQUESTED" }),
@@ -2253,4 +2254,41 @@ test("the final writer yields on CI failure but keeps running checks and uncerta
     await panel.advanceLoopPRs(now);
     expect(batchState(db, ownRepo, "w")?.separate).toEqual(outcome === "ci_failed" ? [] : [first]);
   }
+});
+
+test("a required GitHub review can complete on the same commit", async () => {
+  const { panel, pr, sync } = await linkedPRs([32]);
+  const now = Date.now();
+  const visits: (string | undefined)[] = [];
+  panel.protectedReviews.advance = async (row) => {
+    visits.push(row.reviewDecision ?? undefined);
+    return row.reviewDecision === "REVIEW_REQUIRED" ? "review_pending" : "checking";
+  };
+  await sync([pr(32, undefined, { reviewDecision: "REVIEW_REQUIRED" })], ownRepo);
+  await panel.advanceLoopPRs(now);
+  await sync(
+    [pr(32, undefined, { reviewDecision: "APPROVED", updatedAt: "2026-12-17T02:00:00Z" })],
+    ownRepo,
+  );
+  await panel.advanceLoopPRs(now + 60_001);
+  expect(visits).toEqual(["REVIEW_REQUIRED", "APPROVED"]);
+});
+
+test("a temporary wait on a new head preserves the previous manual decision across migration", () => {
+  const { db } = new Queue();
+  db.run(
+    "CREATE TABLE loop_pr_blocks(repo TEXT,pr INTEGER,sha TEXT,data TEXT,PRIMARY KEY(repo,pr))",
+  );
+  const manual = { reason: "protected", manual: true };
+  db.run("INSERT INTO loop_pr_blocks VALUES(?,?,?,?)", [
+    ownRepo,
+    32,
+    sha(1),
+    JSON.stringify(manual),
+  ]);
+  savePRBlock(db, ownRepo, 32, sha(2), { reason: "retry", manual: false, retryAt: 100 }, 1);
+  expect(prBlocks(db, ownRepo).get("32:" + sha(1))).toEqual(manual);
+  expect(prBlocks(db, ownRepo).size).toBe(2);
+  savePRBlock(db, ownRepo, 32, sha(1), undefined, 2);
+  expect([...prBlocks(db, ownRepo).keys()]).toEqual(["32:" + sha(2)]);
 });
