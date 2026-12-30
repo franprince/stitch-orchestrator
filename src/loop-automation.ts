@@ -3,25 +3,26 @@ import { createHash } from "node:crypto";
 import type { API } from "./github";
 import type { LoopAdvice } from "./loop-advisor";
 import { type Board, type LoopTask, type Solution, terminal } from "./loop-api";
-import { loopBudget } from "./loop-budget";
 import type { CycleConfig } from "./loop-cycle";
-import { fingerprint, isAbortError, LoopEffects } from "./loop-effects";
 import {
-  escalationModel,
-  hasAstra,
+  decisionLabel,
+  fallbackAvailable,
   loopModelAvailable,
   loopOpinion,
   modelFailure,
-  preferFable,
-} from "./loop-model";
-import { routineCredentials, usesReviewRoutine } from "./loop-routine";
+  preferEscalation,
+  primaryAvailable,
+} from "./review/api";
+import { reviewMessages } from "./review/contract";
+import { loopBudget } from "./review/loop-budget";
+import { fingerprint, isAbortError, LoopEffects } from "./review/receipts";
 import {
   type Decision,
   parseDecision,
   type Selection,
   selectionPlan,
   selectWithRoutine,
-} from "./loop-selection";
+} from "./review/selection";
 
 export type LoopAutomation = {
   selectionClient?: (repo: string) => API;
@@ -191,7 +192,7 @@ export class LoopDecisions {
   }
 
   subscription(repo: string) {
-    return this.effects.prefersCodex(repo, "selection") || usesReviewRoutine(repo, this.routineEnv);
+    return this.effects.usesSession(repo, "selection", this.routineEnv);
   }
 
   available(repo: string) {
@@ -360,13 +361,11 @@ export class LoopDecisions {
     const rateLimited =
       row &&
       recorded?.failure === "http_429" &&
-      (!strong || retried || !hasAstra(repo, this.config.env ?? {}));
+      (!strong || retried || !primaryAvailable(repo, this.config.env ?? {}));
     const env = this.config.env ?? {};
-    const fable = env.ANTHROPIC_API_KEY?.trim();
     // A prior refusal authorizes no action. Rebuild the evidence for a
     // separate provider on a later poll, with a separate budget reservation.
-    const fallback =
-      rateLimited && !strong && fable && !loopBudget(this.db).cooling("Anthropic", fable, now);
+    const fallback = rateLimited && !strong && fallbackAvailable(env, loopBudget(this.db), now);
     if (!subscription && rateLimited && !fallback && now - row.created < 300000)
       return wait("El modelo limitó los pedidos. Se reintentará en cinco minutos.");
     // Old completed escalations stored only {error:true}. A NULL receipt
@@ -433,14 +432,9 @@ export class LoopDecisions {
       if (result.action === "discard") return discard(reason);
       return wait(reason);
     };
-    if (cached && cached.action !== "defer") return apply(cached, recorded.label ?? "Astra");
+    if (cached && cached.action !== "defer")
+      return apply(cached, recorded.label ?? reviewMessages.primaryLabel);
     if (subscription) {
-      let trigger: string;
-      try {
-        trigger = routineCredentials(repo, this.routineEnv).id;
-      } catch {
-        return wait("Configuración de la rutina de Claude incompleta.");
-      }
       // Bind the decision to all alternatives (including excluded duplicates),
       // insight versions and goals, even when their display text is unchanged.
       const revision = fingerprint(
@@ -449,9 +443,8 @@ export class LoopDecisions {
         options[0].insights.map((id) => board.etags?.get(id)),
         options[0].goals.map((id) => board.goals.find((g) => g.id === id)?.updated),
       );
-      const state = selectionPlan(this.effects, repo, key, revision, q.input, now, trigger);
-      if ("decision" in state)
-        return apply(state.decision, state.codex ? "Codex · PC" : "Claude · rutina");
+      const state = selectionPlan(this.effects, repo, key, revision, q.input, now, this.routineEnv);
+      if ("decision" in state) return apply(state.decision, state.label);
       if (!("selection" in state)) return wait(state.reason);
       q.routine = state.selection;
       return { options, action: "ask", question: q, reason: state.reason };
@@ -466,23 +459,21 @@ export class LoopDecisions {
         options,
         action: "ask",
         question: q,
-        reason: fallback
-          ? "Fable tras el límite de Astra."
-          : "Reintento tras el límite del modelo.",
+        reason: fallback ? reviewMessages.fallbackLabel : "Reintento tras el límite del modelo.",
       };
     }
     if (retry) {
       // Rebuild the evidence and reserve an independent assessment. A
       // failure is never a vote and cannot teach a preference.
-      if (!hasAstra(repo, this.config.env ?? {}) || q.input.length > 32000)
-        return wait("Sin Astra disponible o contexto demasiado extenso.");
+      if (!primaryAvailable(repo, this.config.env ?? {}) || q.input.length > 32000)
+        return wait(reviewMessages.noPrimary);
       q.key = retryKey;
       q.retry = true;
       q.strong = true;
       return { options, action: "ask", question: q, reason: "Pendiente de " + this.label(q) };
     }
     if (cached) {
-      if (strong) return apply(cached, recorded.label ?? "Astra");
+      if (strong) return apply(cached, recorded.label ?? reviewMessages.primaryLabel);
       q.doubt = true;
     }
     if (strong) return wait("Cambió el contexto tras la segunda evaluación.");
@@ -493,18 +484,13 @@ export class LoopDecisions {
       !!this.db
         .query("SELECT 1 FROM loop_preferences WHERE profile=? AND learned>?")
         .get(q.profile, now - 30 * 86_400_000);
-    q.strong = !!first || q.learned || preferFable(repo, env, loopBudget(this.db), now);
+    q.strong = !!first || q.learned || preferEscalation(repo, env, loopBudget(this.db), now);
     if (q.strong) q.key = "strong:" + key;
     return { options, action: "ask", question: q, reason: "Pendiente de " + this.label(q) };
   }
 
   private label(q: Question) {
-    if (q.retry) return "Astra (razonamiento alto) · Reintento";
-    if (!q.strong) return "Astra";
-    return (
-      escalationModel(this.config.env ?? {}) +
-      (q.learned ? " · Según el historial" : q.doubt ? " · Segunda opinión" : "")
-    );
+    return decisionLabel(q, this.config.env ?? {});
   }
 
   retry(repo: string, workspace: string, optionKeys: string[]): boolean {

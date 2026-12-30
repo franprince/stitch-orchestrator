@@ -3,7 +3,7 @@ import { Dashboard } from "./dashboard";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import { blockedReview } from "./review-report";
+import { blockedReview } from "./review/review-report";
 import { uiText } from "./ui/frame";
 import { Worker } from "./worker";
 

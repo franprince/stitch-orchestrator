@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { hasIndividualTurn } from "./bookmark-group";
 import { mapWithConcurrency } from "./concurrency";
 import { githubRetryAt } from "./github";
 import { advisorFor, recentSync, titleKey } from "./loop-advisor";
@@ -10,6 +9,7 @@ import {
   closed,
   type LoopAPI,
   type LoopTask,
+  occupiesTurn,
   Refused,
   type Solution,
   StitchContractError,
@@ -23,14 +23,21 @@ import {
   type Plan,
   type SelectionTask,
 } from "./loop-automation";
-import { loopBudget } from "./loop-budget";
 import { LoopCycle } from "./loop-cycle";
-import { reviewSlots } from "./loop-effects";
-import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
-import { dispatched, recordTasks, rotateProjects } from "./project-planner";
-import { activeBookmarkGroup, RepoTurns } from "./repo-turns";
+import { hasIndividualTurn } from "./project-batch";
+import {
+  clearIndependentReviews,
+  dispatched,
+  recordTasks,
+  rotateProjects,
+} from "./project-planner";
+import { activeProjectBatch, RepoTurns } from "./repo-turns";
+import { isFinalReview, reviewActivity } from "./review";
+import { assessmentField, feedbackField, routineRetryField } from "./review/contract";
+import { loopBudget } from "./review/loop-budget";
+import { reviewSlots } from "./review/receipts";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
   recordStitchLimit,
@@ -54,7 +61,7 @@ type LoopPRStatus = {
   base?: string;
   batchStage?: string;
   waitingOnPC?: boolean;
-  codexReview?: string;
+  [feedbackField]?: string;
   stale?: boolean;
 };
 
@@ -102,8 +109,6 @@ const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) =>
   /^\d+$/.test(raw) && /^([1-9]|1[0-9]|20)$/.test(raw.replace(/^0+(?=\d)/, ""));
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
-const occupiesTurn = (t: LoopTask) =>
-  !terminal.has(t.state) && !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state);
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -135,14 +140,14 @@ export class Loops {
             o.state !== "PENDING" &&
             !tasks.some((t) => t.assessment === o.assessment),
         ) ||
-      !!activeBookmarkGroup(this.db, repo) ||
+      !!activeProjectBatch(this.db, repo) ||
       !!this.cycle?.owner(repo)
     );
   }
   private canStart(repo: string) {
     return (
       !this.occupied(repo) &&
-      !hasIndividualTurn(this.db, this.boards.get(repo)?.board.workspace) &&
+      !hasIndividualTurn(this.db, repo, this.boards.get(repo)?.board.workspace) &&
       !this.batches?.([repo]).some((batch) => {
         if (batch.repo !== repo) return false;
         if (batch.state !== "waiting" && batch.state !== "recovering")
@@ -385,6 +390,14 @@ export class Loops {
       this.cycle?.timeoutRepair(snapshot.board, batch, num, sha, base)
     );
   }
+  selected(repo: string, num: number, sha: string, base: string) {
+    const snapshot = this.boards.get(repo);
+    return (
+      !!snapshot &&
+      !!this.cycle?.admitted(snapshot.board, repo, num, sha, base) &&
+      this.allowsReview(repo, num, sha, base)
+    );
+  }
   allowsReview(repo: string, num: number, sha: string, base: string) {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
@@ -401,7 +414,7 @@ export class Loops {
   // For display on a freshly linked PR. A handoff may still proceed after
   // spending the last credit. Dispatch also checks the current base above.
   routineEnabled(repo: string) {
-    return !!this.cycle && usesReviewRoutine(repo, this.automation?.cycle?.env ?? {});
+    return !!this.cycle?.usesQueue(repo);
   }
   recheck(repo: string, num: number, sha: string) {
     const project = this.dashboardPRs(repo);
@@ -415,8 +428,8 @@ export class Loops {
     if (!this.routineEnabled(repo)) return "api" as const;
     const task = board.tasks.find((t) => t.pr === num);
     if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
-    const fallback = this.cycle.codexState(repo, num, sha);
-    if (fallback) return fallback;
+    const fallback = this.cycle.reviewState(repo, num, sha);
+    if (fallback && !isFinalReview(fallback)) return fallback;
     if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
     const hold = task && this.cycle.held(repo, task.id, sha);
     if (hold?.progress && task?.state === "COMPLETED")
@@ -424,7 +437,7 @@ export class Loops {
         progress: true,
         reason: "Stitch confirmó la tarea. Se volverán a verificar el commit y el CI.",
       };
-    return hold ?? ("routine" as const);
+    return hold ?? fallback ?? ("routine" as const);
   }
 
   automaticPRs(repo: string, now = Date.now()) {
@@ -447,8 +460,8 @@ export class Loops {
           r,
           {
             enabled: true,
-            astra: this.decisions!.available(r),
-            ...(usesReviewRoutine(r, this.automation?.cycle?.env ?? {}) && { reviewRoutine: true }),
+            [assessmentField]: this.decisions!.available(r),
+            ...(this.routineEnabled(r) && { reviewRoutine: true }),
           },
         ]),
     );
@@ -526,7 +539,7 @@ export class Loops {
           ...(info?.base ? { base: info.base } : {}),
           ...(batch?.state ? { batchStage: batch.state } : {}),
           ...(batch && waitingOnPC(batch) ? { waitingOnPC: true } : {}),
-          ...(info?.codexReview ? { codexReview: info.codexReview } : {}),
+          ...(info?.[feedbackField] ? { [feedbackField]: info[feedbackField] } : {}),
           ...(!isFresh ? { stale: true } : {}),
         };
         return { readyForReview: true, prStatus };
@@ -663,7 +676,7 @@ export class Loops {
       automation: this.modes(),
       credit: this.budget.usage(now),
       stitchRetryAt: this.retryAt(now),
-      claudeRetryAt: this.budget.routineRetryAt(undefined, now),
+      [routineRetryField]: this.budget.routineRetryAt(undefined, now),
     };
   }
 
@@ -1163,7 +1176,7 @@ export class Loops {
       this.db.transaction(() => {
         // The PC claims offers from another process. Keep the last successful
         // observation through restarts and failed polls.
-        recordTasks(this.db, repo, board.tasks);
+        recordTasks(this.db, repo, board.tasks, board);
         if (board.tasks.some(occupiesTurn))
           this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
         else this.db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
@@ -1393,6 +1406,7 @@ export class Loops {
             await this.cycle!.advance({
               onFeedback: () => {
                 // The task can turn active before we see it in the board.
+                clearIndependentReviews(this.db, repo);
                 this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
               },
               onAdmission: () => {
@@ -1515,7 +1529,7 @@ export class Loops {
       for (const { repo, tasks } of snap.projects) {
         // The integration size is not a project or task budget. In the shared
         // planner a held source PR cannot prevent an independent task.
-        if (this.turns.planner || !cycle.batches.includes(repo)) continue;
+        if (this.turns.planner || !cycle.writer?.(repo)) continue;
         const open = new Set(
           this.metrics
             .openPullRows(repo)
@@ -1643,7 +1657,7 @@ export class Loops {
           )
             continue;
           // Recheck all alternatives for a delayed decision. A rejected or
-          // superseded alternative changes the question Claude answered.
+          // superseded alternative changes the question the reviewer answered.
           const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
           if (
             !(await this.verifyParallel([
@@ -1881,16 +1895,11 @@ export class Loops {
           const title = completed.get(row.num);
           if (title === undefined) continue;
           const review = this.pendingReview(repo, row.num, row.sha);
-          if (review !== "running" && review !== "codex-running" && review !== "codex-queued")
-            continue;
+          const state = reviewActivity(review);
+          if (!state) continue;
           jobs.push({
             title: "#" + row.num + " · " + title,
-            state:
-              review === "running"
-                ? "CLAUDE_REVIEW"
-                : review === "codex-running"
-                  ? "CODEX_REVIEW"
-                  : "CODEX_QUEUED",
+            state,
             // Task completion predates the review. Don't report it as the review start.
             updated: 0,
             stale: stale || !github.fresh.has(repo),

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type ts from "typescript";
-import { fingerprint } from "./loop-effects";
+import { fingerprint } from "./review/receipts";
 import type { Patch } from "./review-patch";
 
 export type Regression = {
@@ -330,6 +330,46 @@ export async function regressionChecks(files: Patch[]) {
     }));
 }
 
+export const originalCoverage =
+  "La edición de la prueba ya se retiró. Conservá los controles de develop y agregá o reforzá una prueba funcional del comportamiento solicitado en la tarea original.";
+
+export async function withdrawnTests(
+  files: Pick<Patch, "filename" | "previous_filename">[],
+  head: string,
+  context: Pick<Regression, "path" | "head">,
+  rejectedFiles?: (sha: string, kind: "python" | "inline") => Promise<Patch[]>,
+) {
+  // The reviewer cannot see a test edit that disappeared from the proposal.
+  // Only report screened modifications from the diagnosed revision. They
+  // never count towards checks, the baseline or an inline-rule recheck.
+  if (
+    context?.path &&
+    context.head !== head &&
+    tests.test(context.path) &&
+    /\.(?:py|[cm]?[jt]sx?)$/.test(context.path) &&
+    rejectedFiles
+  ) {
+    const touched = new Set(files.flatMap((f) => [f.filename, f.previous_filename]));
+    if (!touched.has(context.path)) {
+      const old = await rejectedFiles(
+        context.head,
+        context.path.endsWith(".py") ? "python" : "inline",
+      );
+      const withdrawn = old
+        .filter(
+          (f) =>
+            f.status === "modified" &&
+            !f.previous_filename &&
+            tests.test(f.filename) &&
+            !touched.has(f.filename) &&
+            f.additions + f.deletions > 0,
+        )
+        .map((f) => f.filename);
+      if (withdrawn.includes(context.path)) return withdrawn;
+    }
+  }
+}
+
 // Only the reviewer can establish relevance to the reported behavior.
 // Supply candidate paths and the original diagnosis, never the stored hashes.
 export async function regressionReview(
@@ -389,35 +429,9 @@ export async function regressionReview(
     path: prior.path,
     checks: [...new Set(paths)],
   };
-  // The reviewer cannot see a test edit that disappeared from the proposal.
-  // Only report screened modifications from the diagnosed revision. They
-  // never count towards checks, the baseline or an inline-rule recheck.
-  if (
-    context?.path &&
-    context.checks.length &&
-    context.head !== head &&
-    tests.test(context.path) &&
-    /\.(?:py|[cm]?[jt]sx?)$/.test(context.path) &&
-    rejectedFiles
-  ) {
-    const touched = new Set(files.flatMap((f) => [f.filename, f.previous_filename]));
-    if (!touched.has(context.path)) {
-      const old = await rejectedFiles(
-        context.head,
-        context.path.endsWith(".py") ? "python" : "inline",
-      );
-      const withdrawn = old
-        .filter(
-          (f) =>
-            f.status === "modified" &&
-            !f.previous_filename &&
-            tests.test(f.filename) &&
-            !touched.has(f.filename) &&
-            f.additions + f.deletions > 0,
-        )
-        .map((f) => f.filename);
-      if (withdrawn.includes(context.path)) context.withdrawnTests = withdrawn;
-    }
+  if (context) {
+    const withdrawn = await withdrawnTests(files, head, context, rejectedFiles);
+    if (withdrawn) context.withdrawnTests = withdrawn;
   }
   const defect = async (reason: string, path?: string): Promise<Regression> => {
     for (const check of candidates ?? (await regressionChecks(files))) baseline.add(check.hash);

@@ -3,10 +3,10 @@ import type { FailedJob, RetryCursor } from "./dependency-ci";
 import { type DependencyFile, failureKey } from "./dependency-diagnosis";
 import { type Dependency, diagnosisFor, subject } from "./dependency-review";
 import type { API } from "./github";
-import { fingerprint, type LoopEffects } from "./loop-effects";
 import { managedWorkflow } from "./managed-ci";
 import { singlePRWorkflow } from "./onboard";
 import { prepareLabel, requestCI } from "./original-pr";
+import { fingerprint, type LoopEffects } from "./review/receipts";
 
 type Evidence = { signature: string; transient: boolean; proof: string };
 // Download and screen failed step logs once per attempt. No raw logs,

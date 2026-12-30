@@ -252,7 +252,7 @@ function createLoopPanel() {
     if (info?.rejected) return ["Cambios pedidos", "pink"];
     if (info?.waitingOnPC || ["checking", "merging", "closing"].includes(info?.batchStage))
       return ["Validando CI", "blue"];
-    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+    if (info?.batchStage === "awaiting" || info?.[loopReview.feedbackField] === "RUNNING")
       return ["En revisión", "purple"];
     return ["Listo para revisar", "green"];
   };
@@ -266,7 +266,7 @@ function createLoopPanel() {
     if (info?.waitingOnPC) return "CI de respaldo en curso";
     if (["checking", "merging", "closing"].includes(info?.batchStage))
       return "Checks de CI en curso";
-    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+    if (info?.batchStage === "awaiting" || info?.[loopReview.feedbackField] === "RUNNING")
       return "Revisión automática en curso";
     return "Abierto hacia " + base;
   };
@@ -846,9 +846,15 @@ function createLoopPanel() {
     if (imported.length) {
       const rows = imported.map((app) => {
         const name = githubRepo(app.repo);
-        const meta = app.branch
-          ? "Importada desde el panel · Rama " + app.branch
-          : "Importada desde el panel";
+        const meta = app.conflict
+          ? "Sin verificar · Revisá el workspace en Stitch o quitá la asociación"
+          : app.readOnly
+            ? app.branch === "develop"
+              ? "Solo lectura · Revisá el acceso y los workflows de GitHub"
+              : "Solo lectura · Configurá develop en Stitch"
+            : app.branch
+              ? "Importada · Rama " + app.branch
+              : "Importada";
         const removeBtn = button("btn loop-app-remove", "", null, "Quitar");
         const row = div(
           "loop-app loop-app-imported",
@@ -1530,10 +1536,7 @@ function createLoopPanel() {
       };
       line.append(pick);
       line.classList.add("can-pick");
-    } else
-      line.append(
-        span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
-      );
+    } else line.append(span("project-icon " + p.repo, icon(p.repo)));
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
     if (pending || dismissed || t.state === "AWAITING_SOLUTION") {
       const stitchLink = stitchInsightLink(
@@ -1624,11 +1627,7 @@ function createLoopPanel() {
         "",
         "Sugerida · No se detectó trabajo en curso para ese objetivo ni coincidencias de título. El riesgo es bajo o medio.",
       ),
-      el(
-        "p",
-        "",
-        "Revisar · Un PR del mismo objetivo aporta contexto. El agente decide si iniciar, descartar o esperar. Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
-      ),
+      el("p", "", loopReview.selectionHelp),
       el(
         "p",
         "",
@@ -1715,7 +1714,7 @@ function createLoopPanel() {
       const header = el(
         "summary",
         "",
-        span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
+        span("project-icon " + p.repo, icon(p.repo)),
         Object.assign(span("loop-group-name", p.repo), { title: p.repo }),
         ...(blockedCount
           ? [
@@ -1912,20 +1911,12 @@ function createLoopPanel() {
             (credit.nextAt
               ? " Próxima consulta a partir de " + date(credit.nextAt).replace(/\.$/, "") + "."
               : "") +
-            " Las etapas con Claude usan su cupo de suscripción. Codex usa ChatGPT en la PC.",
+            loopReview.stages,
         );
         globalAlerts.push(warning);
       }
-      if (board.claudeRetryAt > Date.now())
-        globalAlerts.push(
-          el(
-            "p",
-            "",
-            "Cupo de Claude agotado. Las nuevas rutinas de Claude esperan hasta " +
-              date(board.claudeRetryAt) +
-              ".",
-          ),
-        );
+      if (board[loopReview.retryField] > Date.now())
+        globalAlerts.push(el("p", "", loopReview.quota + date(board[loopReview.retryField]) + "."));
       if (board.stitchRetryAt > Date.now())
         globalAlerts.push(
           el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),
@@ -1982,7 +1973,7 @@ function createLoopPanel() {
               "p",
               "",
               p.repo +
-                " · Solo lectura. Configurá develop como rama base en Stitch para iniciar tareas.",
+                " · Solo lectura. Revisá la rama develop en Stitch y el acceso a GitHub en Gestionar apps.",
             ),
           );
         const githubStale = !p.githubError && Boolean(p.githubStale);

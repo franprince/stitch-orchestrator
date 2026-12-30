@@ -3,7 +3,7 @@ import { type Item, reviewable } from "./candidate";
 import { concurrentPatch } from "./concurrent-patch";
 import { numericExample, sensitivePatch } from "./eligibility";
 import type { API } from "./github";
-import { classifyReview, defaults, primaryTier } from "./review-model";
+import { classifyReview, defaults, primaryTier } from "./review/review-model";
 
 export type Patch = {
   filename: string;

@@ -1,11 +1,17 @@
 import { autonomousHold, groupableRecovery, projectOwner, reservations } from "./auto-recovery";
-import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
-import { type BatchReasonCode, formatBatchReason, formatKnownBatchReason } from "./reasons";
-import { exceedsGroupSize, largeChange } from "./review-model";
-import { blockedReview, mismatchedSession } from "./review-report";
+import { reviewMessages } from "./review/contract";
+import {
+  manualReview,
+  type PendingReview,
+  previousAttempt,
+  protectedReview,
+  queuedReview,
+  scopeBlock,
+} from "./review/progress";
+import { exceedsGroupSize, largeChange } from "./review/review-model";
 import type { Batch, NewerBatchLookup, Worker } from "./worker";
 
 export type Processing = {
@@ -25,7 +31,7 @@ type Turn = {
   pcUntil?: number;
 };
 
-type Pull = Row & {
+export type ProcessingPull = Row & {
   integrated: boolean;
   batchId?: string;
   reviewAction?: { status: string; error?: string | null };
@@ -33,9 +39,7 @@ type Pull = Row & {
   conflictFix?: { result: string };
   canMerge: boolean;
   pendingReview?:
-    | "codex-queued"
-    | "codex-running"
-    | "codex-unknown"
+    | PendingReview
     | "api"
     | "routine"
     | "running"
@@ -48,10 +52,11 @@ type Pull = Row & {
   loopManual?: boolean;
   loopReassess?: boolean;
 };
+type Pull = ProcessingPull;
 type Context = {
   history: Batch[];
   batchRepos: string[];
-  quota: ReturnType<Worker["budget"]>;
+  quota: ReturnType<Worker["budget"]> & { usedTurns?: number; reservedRepos?: string[] };
   credit?: { remaining: number; nextAt: number | null };
   stopped: string[];
   publishing: string[];
@@ -77,75 +82,6 @@ const waitingForLoop = (reason: string): Processing => ({
   reason,
   waitingForLoop: true,
 });
-
-function manualReview(row: Pull, paused: boolean) {
-  if (row.draft)
-    return manual("Está en borrador. Marcalo como listo para pedir la revisión de Codex.");
-  if (row.base !== "develop")
-    return manual("Apunta a " + row.base + ". El panel solo permite el merge manual en develop.");
-  if (row.rejected || row.codexReview === "FINDINGS" || row.codexReview === "CHANGES_REQUESTED")
-    return manual("Revisá los cambios solicitados en GitHub antes del merge manual.");
-  if (row.conflict) return manual("Resolvé los conflictos con develop antes del merge manual.");
-  if (row.canMerge)
-    return manual("Codex no dejó problemas pendientes. Falta confirmar el merge manual.");
-  if (paused) return manual("El pedido a Codex y el merge manual están en pausa.");
-  if (row.reviewAction?.status === "sent")
-    return manual("Se pidió la revisión de Codex. El merge es manual.");
-  if (row.reviewAction?.status === "unknown")
-    return manual("No se pudo confirmar el pedido a Codex. Revisá el PR en GitHub.");
-  if (row.reviewDecision === "REVIEW_REQUIRED")
-    return manual("GitHub requiere una revisión antes del merge manual.");
-  if (row.codexReview)
-    return manual("El resultado de Codex no habilita el merge. Revisá el PR en GitHub.");
-  return manual("El orquestador requiere revisión de Codex y merge manual.");
-}
-
-const manualReasonCodes = new Set<BatchReasonCode>([
-  "inspection_required",
-  "backend_inspection_required",
-  "recovery_inputs_changed",
-]);
-
-function previousAttempt(batch: Batch, row: Pull): Processing {
-  const recovery = batch.recovery?.find((r) => r.pr === row.num);
-  if (recovery?.sha ? recovery.sha !== row.sha : !includesRevision(batch, row.num, row.sha))
-    return blocked("El worker está comprobando el intento de la versión anterior.");
-  if (recovery?.timeoutRepair) return blocked(recovery.reason);
-  if (recovery?.status === "sensitive") return manual(recovery.reason);
-  const code = batch.reason?.code;
-  const message = batch.message ?? "";
-  if (code === "review_blocked" || (!code && message === blockedReview)) {
-    if (recovery?.reason.includes("Opus")) return blocked(recovery.reason);
-    const model =
-      batch.review?.model === "opus"
-        ? "Opus"
-        : batch.review?.model === "sonnet"
-          ? "Sonnet"
-          : "Claude";
-    return blocked(model + " bloqueó la revisión. Se espera un cambio o una nueva revisión.");
-  }
-  if (code === "session_mismatch") return blocked(formatBatchReason(batch));
-  if (!code && message === mismatchedSession)
-    return blocked(message + " Se descartó el resultado para este commit.");
-  if (
-    batch.primaryReviews?.some(
-      (v) => v.pr === row.num && v.head_sha === row.sha && v.verdict === "manual",
-    )
-  )
-    return manual("La revisión de este commit quedó sin una decisión concluyente.");
-  if (code) {
-    const reason = formatBatchReason(batch);
-    if (manualReasonCodes.has(code)) return manual(recovery?.reason || reason);
-    return blocked(reason || recovery?.reason || "El lote anterior sigue en espera.");
-  }
-  if (/manual|inspección/i.test(message)) return manual(recovery?.reason ?? message);
-  return blocked(
-    formatKnownBatchReason({ message }) ||
-      recovery?.reason ||
-      message ||
-      "El lote anterior sigue en espera.",
-  );
-}
 
 const localTime = new Intl.DateTimeFormat("es-AR", {
   timeZone: "America/Argentina/Buenos_Aires",
@@ -199,6 +135,8 @@ export function processingFor({
   policies,
   hasNewerBatch,
 }: Context) {
+  const occupied =
+    (quota.usedTurns ?? quota.activeRepos.length) + (quota.reservedRepos?.length ?? 0);
   const byId = new Map(history.map((b) => [b.id, b]));
   const byRepo = Map.groupBy(history, (batch) => batch.repo);
   const projects = new Map(
@@ -265,22 +203,7 @@ export function processingFor({
         status: "active",
         reason: "Stitch está trabajando en la tarea del PR. Se verificará el próximo commit.",
       };
-    if (pending === "codex-queued") return waitingForLoop("En cola para Codex en la PC.");
-    if (pending === "codex-running")
-      return {
-        status: "active",
-        reason: "Codex está revisando el PR con la suscripción de ChatGPT.",
-      };
-    if (pending === "codex-unknown")
-      return blocked("Revisión de Codex sin confirmar. No se repetirá.");
-    if (pending === "running")
-      return { status: "active", reason: "Esperando el resultado de la rutina de Claude." };
-    if (pending === "routine")
-      return waitingForLoop(
-        policies?.[repo]?.reviewer === "codex"
-          ? "En cola de revisión con Codex en la PC."
-          : "En cola de revisión con la rutina de Claude.",
-      );
+    return queuedReview(pending, policies?.[repo]?.reviewer);
   }
   function processing(row: Pull): Processing | undefined {
     if (row.integrated) return;
@@ -321,28 +244,7 @@ export function processingFor({
       return blocked(row.loopBlock);
     }
     const reviewWait = reviewProgress(row.pendingReview, row.repo);
-    if (repo === ownRepo && row.loopPR) {
-      if (row.reviewAction?.status === "unknown")
-        return blocked("Pedido a Codex sin confirmar. No se repetirá.");
-      if (row.reviewDecision === "REVIEW_REQUIRED")
-        return blocked("GitHub requiere una revisión para integrar.");
-      if (reviewWait && row.codexReview !== "RUNNING" && row.reviewAction?.status !== "sent")
-        return reviewWait;
-      if (row.codexReview === "CLEAN" || row.codexReview === "APPROVED")
-        return {
-          status: "active",
-          reason:
-            "Revisión aprobada. Se verifican ambos controles de CI antes de integrar en develop.",
-        };
-      if (row.codexReview === "COMMENTED" || row.codexReview === "UNKNOWN")
-        return {
-          status: "active",
-          reason: "Se verifica el resultado de Codex y se evalúa una segunda opinión.",
-        };
-      if (row.reviewAction?.status === "sent" || row.codexReview === "RUNNING")
-        return { status: "active", reason: "Esperando la revisión de Codex para este commit." };
-      return eligible("El worker pedirá la revisión de Codex antes de integrar en develop.");
-    }
+    if (repo === ownRepo && row.loopPR) return protectedReview(row, reviewWait);
     if (repo === ownRepo)
       return manualReview(row, quota.paused || stopped.includes("*") || stopped.includes(repo));
     const project = projects.get(repo);
@@ -407,20 +309,8 @@ export function processingFor({
           ? "GitHub registra cambios solicitados."
           : "El PR tiene una etiqueta de rechazo.",
       );
-    if (row.eligibility?.status === "excluded") {
-      if (row.eligibility.reasons.includes("astra-error"))
-        return blocked(
-          "No se pudo confirmar la evaluación de Astra por un error del proveedor. Podés reintentarla manualmente.",
-        );
-      if (row.eligibility.reasons.includes("astra-manual"))
-        return manual(
-          row.eligibility.astraReason
-            ? (row.eligibility.astraModel ?? "Astra") +
-                " solicitó revisión manual: " +
-                row.eligibility.astraReason
-            : "Astra no confirmó que el diff pueda procesarse automáticamente.",
-        );
-    }
+    const exclusion = scopeBlock(row);
+    if (exclusion) return exclusion;
     if (scope?.status === "sensitive") return manual(scope.reason);
     if (scope?.status === "waiting") return blocked(scope.reason);
     const previous = project.held.get(row.num);
@@ -441,7 +331,7 @@ export function processingFor({
     if (reviewWait && !row.reviewAction?.error && (recovering || !batch)) return reviewWait;
     if (row.eligibility?.status === "waiting" && row.eligibility.reason === "scope-repair")
       return eligible(
-        "Corrección aislada en cola con Opus. " +
+        reviewMessages.queuedCorrection +
           (pcReason ?? "Se verificará de nuevo el alcance antes de actualizar el PR."),
       );
     if (pcReason) return eligible(pcReason);
@@ -461,15 +351,12 @@ export function processingFor({
         until: note.until,
         reason: note.reason + " las " + localTime.format(note.until) + " ART.",
       };
-    if (quota.activeRepos.length >= quota.parallelBatches) return eligible(full);
+    if (occupied >= quota.parallelBatches) return eligible(full);
     if (queued) {
-      if (row.loopReassess)
-        return eligible("Segunda opinión automática con Astra e integración con Opus.");
+      if (row.loopReassess) return eligible(reviewMessages.automaticOpinion);
       if (row.resolution?.status === "queued")
         return eligible(
-          row.resolution.reassess
-            ? "Reevaluación con Astra en cola."
-            : "Resolución con Astra en cola.",
+          row.resolution.reassess ? reviewMessages.reassessing : reviewMessages.resolving,
         );
       if (note) return eligible(note.reason);
       const size = row.preliminary;
@@ -553,8 +440,7 @@ export function processingFor({
           status: "waiting",
           reason: `#${loop[0].num} · ${loop[0].processing!.reason}`,
         };
-      if (quota.activeRepos.length >= quota.parallelBatches)
-        return { ...base, status: "full", reason: full };
+      if (occupied >= quota.parallelBatches) return { ...base, status: "full", reason: full };
       const timed = candidates.find((r) => r.processing?.until);
       if (timed)
         return {

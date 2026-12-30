@@ -1,4 +1,6 @@
-// Read-only command invoked over the owner's existing SSH connection.
+import { batchBranch } from "./pc-ci";
+import { projectProfile, releaseRunner } from "./project-profiles";
+// Read-only by default. A negative receipt can only end a live inspection.
 // Never send patches, tokens or routine details to the runner host.
 
 import type { Database } from "bun:sqlite";
@@ -8,28 +10,24 @@ import { actionsRunUrl, checks, workflows } from "./ci";
 import { DEFAULT_GITHUB_OWNER, GITHUB_OWNER } from "./config";
 import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
-import { pendingChecks } from "./loop-checks";
+import { pendingChecks, thermalDeclined, thermalId } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
-import { verifiedProjects } from "./project-registry";
-import { builtins, fullName, openDatabase } from "./queue";
-import { projectPolicies, supportsDirectPC } from "./quota";
+import { knownRoutes, verifiedProjects } from "./project-registry";
+import { fullName, openDatabase } from "./queue";
+import { directPCProjects, projectPolicies } from "./quota";
 import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
-import { activeBookmarkGroup } from "./repo-turns";
+import { activeProjectBatch } from "./repo-turns";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
 // Only explicit registry entries can authorize additional PC targets.
 // Read controls without initializing a writer on this read-only connection.
 export function managedProjects(db: Database, enabled: string[]) {
-  const members = verifiedProjects(db);
-  if (members)
-    return activeProjects(db, enabled).filter((repo) =>
-      members.some((m) => m.repo === repo && (m.mode === "group" || m.mode === "individual")),
-    );
+  if (verifiedProjects(db)) return activeProjects(db, enabled);
   return activeProjects(db, enabled).filter(
-    (repo) => repo !== ownRepo && !Object.hasOwn(builtins, repo),
+    (repo) => repo !== ownRepo && !(projectProfile(repo).fallback === "pinned"),
   );
 }
 
@@ -50,9 +48,12 @@ function activeProjects(db: Database, enabled: string[], forPRs = false) {
 }
 
 export function runnerRouting(db: Database, enabled: string[]) {
-  const eligible = activeProjects(db, enabled, true).filter(supportsDirectPC);
+  const direct = directPCProjects(db);
+  const eligible = activeProjects(db, enabled, true).filter((repo) => direct.has(repo));
   const policies = projectPolicies(db);
+  const routes = knownRoutes(db);
   return {
+    ...(routes && { billingManaged: routes.map(fullName) }),
     billingRouting: eligible.map(fullName),
     pcOnly: eligible.filter((repo) => policies[repo]?.ci === "pc").map(fullName),
   };
@@ -92,12 +93,12 @@ export function requests(
 ) {
   const members = verifiedProjects(db);
   const seen = new Set<string>();
+  const repos = members?.map((m) => m.repo) ?? [...projects(db, registered)];
+  const byName = new Map(repos.map((repo) => [fullName(repo), repo]));
   return candidates(db, enabled, publish, registered).filter((item) => {
-    const project =
-      members?.find((m) => fullName(m.repo) === item.repo)?.repo ??
-      (!members && item.repo === fullName("bookmark-save") ? "bookmark-save" : undefined);
+    const project = byName.get(item.repo);
     if (members && !project) return false;
-    const group = project ? activeBookmarkGroup(db, project) : undefined;
+    const group = project ? activeProjectBatch(db, project) : undefined;
     if (group && item.pr !== group.pr) return false;
     if (seen.has(item.repo)) return false;
     seen.add(item.repo);
@@ -117,6 +118,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
   // This setting only controls new PR dispatches. Release and post-merge
   // verification have independent authorization and must keep running.
   const active = new Set(activeProjects(db, registered, true));
+  const routes = directPCProjects(db);
   const eligibleRepos = [...active].filter((r) => enabled.includes(r));
   if (eligibleRepos.length && hasTable(db, "batches")) {
     const rows = db
@@ -124,11 +126,12 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
       .all(...eligibleRepos);
     for (const row of rows) {
       const b = JSON.parse(row.data) as Batch;
-      if (!waitingOnPC(b) || (!Object.hasOwn(builtins, b.repo) && !b.pc.custom)) continue;
+      if (!waitingOnPC(b) || (!(projectProfile(b.repo).fallback === "pinned") && !b.pc.custom))
+        continue;
       ready.push({
         repo: fullName(b.repo),
         pr: b.pr,
-        branch: b.direct?.branch ?? "claude/stitch-" + b.id,
+        branch: batchBranch(b),
         base: b.base_sha,
         head: b.head,
         ...(b.pc.custom
@@ -139,9 +142,9 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
     }
   }
   ready.reverse();
-  const repo = "asaichi-coffee";
+  const repo = releaseRunner;
   for (const project of active) {
-    const store = project === repo;
+    const store = projectProfile(project).releaseRunner;
     if (paused.has(project) || (store && !registered.includes(project))) continue;
     for (const table of ["dependency_prs", "loop_pc"]) {
       if (!hasTable(db, table)) continue;
@@ -160,10 +163,20 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
         )
         .all(project, Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
-        const { run, attempt, checkIds, custom, inactive, direct, thermal } = JSON.parse(pc);
-        if (inactive) continue;
-        if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
+        const request = JSON.parse(pc);
+        const { run, attempt, checkIds, custom, inactive, direct, thermal } = request;
+        if (inactive || (direct === true && !routes.has(project))) continue;
+        if (
+          !custom &&
+          !store &&
+          (project === ownRepo || projectProfile(project).fallback === "pinned")
+        )
           continue;
+        const inspection =
+          !dependency && thermal
+            ? thermalId({ repo: project, pr, branch, head, base }, request)
+            : undefined;
+        if (inspection && thermalDeclined(db, inspection)) continue;
         ready.push({
           repo: fullName(project),
           pr,
@@ -181,7 +194,7 @@ function candidates(db: Database, enabled: string[], publish: string[] = [], reg
           attempt,
           checkIds,
           ...(direct === true && { direct: true }),
-          ...(!dependency && thermal && { thermal }),
+          ...(inspection && { thermal, thermalId: inspection }),
         });
       }
     }
@@ -207,7 +220,7 @@ function eligibleLatestRelease(
   db: Database,
   enabled: string[],
   publish: string[],
-  repo = "asaichi-coffee",
+  repo = releaseRunner,
 ): Release | undefined {
   if (
     GITHUB_OWNER !== DEFAULT_GITHUB_OWNER ||
@@ -220,7 +233,7 @@ function eligibleLatestRelease(
 }
 
 function releaseRequest(x: Release) {
-  const repo = "asaichi-coffee";
+  const repo = releaseRunner;
   if (
     x.repo !== repo ||
     !x.pc ||
@@ -257,7 +270,7 @@ export function disconnectRequest(
   publish: string[],
   now = Date.now(),
 ) {
-  const repo = "asaichi-coffee";
+  const repo = releaseRunner;
   const x = eligibleLatestRelease(db, enabled, publish, repo);
   if (!x) return;
   if (
@@ -322,7 +335,7 @@ export function productionRequest(
   publish: string[],
   dir = process.env.DATA_DIR ?? "./data",
 ) {
-  const repo = "asaichi-coffee";
+  const repo = releaseRunner;
   const x = eligibleLatestRelease(db, enabled, publish, repo);
   if (!x) return;
   if (
@@ -353,36 +366,63 @@ export function productionRequest(
   };
 }
 
+export function declineThermal(db: Database, enabled: string[], id: string) {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid thermal inspection");
+  return db
+    .transaction(() => {
+      // Re-read policy, pauses, active group and both commits under the write lock.
+      const item = requests(db, [], [], enabled).find(
+        (q) => "thermalId" in q && q.thermalId === id,
+      );
+      const now = Date.now();
+      const until = item?.thermal?.until;
+      if (!Number.isSafeInteger(until) || until <= now || until > now + 600000) return false;
+      db.run(
+        "CREATE TABLE IF NOT EXISTS loop_thermal_declines(id TEXT PRIMARY KEY, until INTEGER NOT NULL)",
+      );
+      db.run("DELETE FROM loop_thermal_declines WHERE until<=?", [now]);
+      return (
+        db.run("INSERT OR IGNORE INTO loop_thermal_declines VALUES(?,?)", [id, until]).changes === 1
+      );
+    })
+    .immediate();
+}
+
 if (import.meta.main) {
-  const db = openDatabase((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
-    readonly: true,
-  });
+  const declining = process.argv[2] === "decline-thermal";
+  const db = openDatabase(
+    (process.env.DATA_DIR ?? "./data") + "/queue.sqlite",
+    declining ? { readwrite: true, create: false } : { readonly: true },
+  );
   try {
     const members = verifiedProjects(db);
     const enabled = members?.map((m) => m.repo) ?? (process.env.ENABLED_REPOS ?? "").split(",");
-    const active =
-      members?.filter((m) => m.mode === "batch").map((m) => m.repo) ??
-      (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
-    const releases = (process.env.RELEASE_REPOS ?? "").split(",");
-    console.log(
-      JSON.stringify(
-        process.argv[2] === "managed"
-          ? {
-              ...runnerRouting(db, enabled),
-              loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-              projects: managedProjects(db, enabled).map(fullName),
-              production: productionRequest(db, enabled, releases),
-              releaseRecovery: disconnectRequest(db, enabled, releases),
-              fallback: activeProjects(db, enabled).map(fullName),
-            }
-          : requests(
-              db,
-              enabled.filter((r) => active.includes(r)),
-              enabled.filter((r) => releases.includes(r)),
-              enabled,
-            ),
-      ),
-    );
+    if (declining) {
+      if (!declineThermal(db, enabled, process.argv[3])) throw Error("Expired thermal inspection");
+    } else {
+      const active =
+        members?.map((m) => m.repo) ?? (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
+      const releases = (process.env.RELEASE_REPOS ?? "").split(",");
+      console.log(
+        JSON.stringify(
+          process.argv[2] === "managed"
+            ? {
+                ...runnerRouting(db, enabled),
+                loopChecks: pendingChecks(db, managedProjects(db, enabled)),
+                projects: managedProjects(db, enabled).map(fullName),
+                production: productionRequest(db, enabled, releases),
+                releaseRecovery: disconnectRequest(db, enabled, releases),
+                fallback: activeProjects(db, enabled).map(fullName),
+              }
+            : requests(
+                db,
+                enabled.filter((r) => active.includes(r)),
+                enabled.filter((r) => releases.includes(r)),
+                enabled,
+              ),
+        ),
+      );
+    }
   } finally {
     db.close();
   }

@@ -192,7 +192,7 @@ When an operator triggers **Actualizar loops** (`requestSync()`) or submits an a
 
 ## Review of withdrawn test edits
 
-When the original finding concerned a modified test file and a later proposal withdraws that edit, the reviewer needs to distinguish the withdrawal from a fix to application behavior. Require the exact, screened rejected comparison and a complete current proposal with real new regression candidates. Withdrawal alone supplies no coverage or approval. Preserve all existing gates and require a functional check of the original objective. Do not require a test that enforces an unrelated timeout change.
+When the original finding concerned a modified test file and a later proposal withdraws that edit, the reviewer needs to distinguish the withdrawal from a fix to application behavior. Require the exact, screened rejected comparison and a complete current proposal, even when new regression candidates are absent. Require real new candidates for approval. Withdrawal alone supplies no coverage or approval. Preserve all existing gates and require a functional check of the original objective. Do not require a test that enforces an unrelated timeout change.
 
 ## Parameterized interaction tests
 
@@ -211,3 +211,21 @@ A recovery waiting for another commit reserves its source PR. It must not block 
 A wait verdict alone cannot prompt edits. If the worker has an independent regression requirement on an earlier revision and the current comparison still lacks new coverage, allow its first reminder after a 15-minute publication window on the same unambiguous completed task. Keep the existing approval, ownership, feedback, CI and delivery protections. A new commit requires fresh review.
 
 Keep stored waits passive after restart or an unrelated target change. Independently enforce a missing regression control on the live comparison if the original repair was sent before the completed response, the verified wait still describes the same task and head and all other reminder checks pass. Do not reuse any prior instruction, start another session or inherit an approval.
+
+## Independent PR review and evidence renewal
+
+Use one five-minute validity window for unclaimed PC reviews in dispatch and presentation. Report unsent, queued, expired, running and unconfirmed work separately. Recheck source, task and base before renewal. Never duplicate a claimed or uncertain session. A confirmed active Stitch task may coexist with a read-only review of an independent terminal task while spare capacity exists. Preserve one writer. A verified withdrawn test edit must stay out of future repair instructions even when the new revision has no added checks. Require functional coverage for the original task and a new verdict before integration.
+
+## Consistent project imports
+
+A saved import and a new selection with the same capabilities must follow the same integration path. Discover private managed CI from the reviewed workflow on develop. Only a verified direct route may expose a PC preference. Keep explicit native batch permissions, protected checks and publication permissions separate.
+
+A missing, ambiguous or changed workspace must remain removable without authorizing work. Removing a paused project must allow explicit reimport with its pause intact. Reject stale selections atomically. No legacy list may restore a removed import.
+
+## Shared project and review workflow
+
+Each verified repository and workspace appears once in the project map. All imports expose the same review settings. A local reviewer must work without credentials for a remote routine. Changing providers leaves a submitted request with its original provider and the same evidence requirements.
+
+## Review module boundary
+
+The dashboard, worker, CI and local agents consume one review contract. Project identity does not determine the reviewer. Provider changes preserve the receipts for work in flight.

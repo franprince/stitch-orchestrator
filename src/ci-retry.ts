@@ -5,8 +5,9 @@ import { singlePRWorkflow } from "./onboard";
 import { mergeTree, prepareLabel, requestCI } from "./original-pr";
 import { approvedBatch, batchBranch, pcWait } from "./pc-ci";
 import { fullName } from "./queue";
+import { reviewMessages } from "./review/contract";
+import { rejectionLabel } from "./review/review-report";
 import { oid } from "./review-patch";
-import { rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
 export const retryWait = "Reintento solicitado. Esperando una nueva ejecución de CI.";
@@ -22,7 +23,7 @@ export function retryable(b: Batch) {
       "CI timeout",
       "Required CI unavailable",
       "External or infrastructure failure",
-      "Missing Opus routine",
+      reviewMessages.missingRepair,
       "CI failed twice",
     ].includes(m) ||
       m.startsWith("Required CI unavailable") ||

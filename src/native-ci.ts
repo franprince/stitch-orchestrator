@@ -12,6 +12,18 @@ const selectors = new Set([
   "65877035f41515e8714eaf03fffa1e42882a63c7e912d1e107df5a4655a2e4c6",
   "71e3224325087a57473236e597b264fbd7c2fb254ab9ddefcf441d5fa8cdde9c",
 ]);
+// Workflows without integration or bootstrap branches accept only source PRs.
+const sourceSelectors = new Set([
+  "59b2d5b75f6cb23ab9a01d239505fa4a08758269d79c799fd84a4428b8fbf904",
+  "14d39d4127dd07ba8b9c26b2de45e05bf4ea8857adaa761dae89ecab3c07e89f",
+]);
+function supportsBranch(runner: unknown, branch: string) {
+  if (typeof runner !== "string") return false;
+  const hash = createHash("sha256").update(runner).digest("hex");
+  return (
+    selectors.has(hash) || (sourceSelectors.has(hash) && /^(stitch|dependabot)\//.test(branch))
+  );
+}
 const path = /^\.github\/workflows\/[\w.-]+\.ya?ml$/;
 const pending = new Set(["pending", "queued", "waiting", "in_progress", "requested"]);
 
@@ -67,11 +79,7 @@ async function definition(api: API, x: Dependency, workflow: string) {
     // The host independently reconstructs the exact selector and matrix. Never
     // evaluate Actions expressions in the worker or trust a matching job name.
     const runner = job["runs-on"];
-    if (
-      typeof runner !== "string" ||
-      !selectors.has(createHash("sha256").update(runner).digest("hex"))
-    )
-      routed = false;
+    if (!supportsBranch(runner, x.branch)) routed = false;
     if (job.needs && !job.strategy?.matrix) dependent.add(name);
     if (!job.strategy?.matrix && !name.includes("$")) names.push(name);
   }

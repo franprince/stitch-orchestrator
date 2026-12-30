@@ -4,7 +4,7 @@ Status — Done
 
 ## One planner for all projects
 
-**Always work on the maximum possible number of distinct projects at once.** The default target is four. A project with a runnable review, correction or task can take a turn before it has an approved integration PR. Each project occupies at most one turn across all workflows.
+**Always work on the maximum possible number of distinct projects at once.** The default target is four. A project with a runnable review, correction or task can take a turn before it has an approved integration PR. Each project has at most one writer. One independent read-only PR review can use spare capacity beside a confirmed Stitch task.
 
 The worker and PC use persisted imports and a shared admission transaction. Review, grouping and protected integration remain separate capabilities. A completion on the PC wakes the worker. During a temporary claim the project holds capacity until it yields or records a durable result. A restart reconciles outstanding claims against receipts before admitting a peer.
 
@@ -38,7 +38,7 @@ Include task selection and execution, scope checks, PR review, second opinions, 
 11. Use one admission decision for all project paths. Before starting work, reconcile confirmed activity and outstanding claims. Fill the remaining `parallelBatches` capacity with as many distinct runnable projects as the combined limits allow. Four runnable projects with capacity must progress concurrently, even if all four begin with reviews or Loop tasks. Independent timers and PC workers must respect the same decision. Given six runnable projects and four turns, the total across all workflows must stay at four.
 12. Determine the next permitted action per project. Missing integration approval can make a review runnable. A confirmed defect can make an authorized repair runnable. A pending PR, old approval, blocked task or manual decision alone cannot justify a start. When a wait binds only one PR, consider independent work in that project. When it binds the project, immediately try another project.
 13. Respect existing manual priority, fair rotation, pauses, provider budgets, task limits, CI capacity and repository-specific restrictions. Rotate among equally ready projects across restarts. Neither the largest PR queue nor a preferred execution path may monopolize admission. A limit that applies only to one action cannot stop unrelated work. Keep existing accounting for provider calls, task capacity, rolling session quotas and uncertain sends. A project turn alone does not debit a model request or an integration session.
-14. Claim the project and global capacity together before dispatch. Revalidate both at execution, including PC pickup. A handoff between task, review, integration and CI retains at most one turn. Prevent concurrent independent starts in the same project. Reconcile overlapping polls, already running tasks, restarts and uncertain sends before allowing conflicting work. Reserve capacity for unresolved dispatches separately from confirmed running work. If the limit falls below current use, let existing work drain and prevent new starts until capacity returns.
+14. Claim the project and global capacity together before dispatch. Revalidate both at execution, including PC pickup. A handoff between task, review, integration and CI retains at most one turn. Keep changes exclusive and count an independent PC review as a separate turn. Reconcile overlapping polls, already running tasks, restarts and uncertain sends before allowing conflicting work. Reserve capacity for unresolved dispatches separately from confirmed running work. If the limit falls below current use, let existing work drain and prevent new starts until capacity returns.
 15. Refill immediately when a project finishes, yields or cannot start. Reconsider the complete registry on new work, review results, CI completion, resume and changes in available capacity. Never wait for a slower peer or an idle polling interval when another project can progress. A queued offer or passive wait releases execution capacity while retaining any required PR or repository lock.
 16. Publish the planner's decisions to the dashboard. For each project report current work, stage, supporting task or PR when present, and the reason for any wait. Distinguish a known blocker, a future retry, a manual decision and missing evidence. If capacity remains idle, account for every skipped project. Include the next retry time or the event that can unblock the work. Mark missing evidence explicitly and retry discovery.
 
@@ -56,3 +56,15 @@ Verify actual dispatch, persisted ownership and [dashboard counts](../2026-12-24
 ## Independent task selection
 
 A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
+
+## Independent PR review and evidence renewal
+
+Keep one writer per project. Allow one additional read-only Codex PR review beside a confirmed Stitch task when there is a free turn. Use the same policy in every verified import. Require independent task ownership and a fresh board, enforce the global limit and prioritize distinct projects. Never grant a concurrent selection, change, release, CI start or merge.
+
+## Shared project and review workflow
+
+Every verified binding uses the same turn allocation, compatibility checks and collection window. A queued review alone stays out of the batch map. Existing publication permissions, branch protections and required CI still apply.
+
+## Independent integration checks
+
+Two unrelated imports with identical CI settings require the same jobs. A skipped required job never grants merge authority. An import alone grants no release rights.
