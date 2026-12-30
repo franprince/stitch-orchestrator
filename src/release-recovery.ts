@@ -26,6 +26,8 @@ export type Release = {
   blocker?: number;
   onlyPR?: number;
   pc?: PCRequest;
+  // The only PC workflow allowed a second attempt on this release candidate.
+  recoveryRun?: number;
   policy?: { timeoutMinutes: number; retries: number; retryMinutes: number };
   failures?: number;
   retryAt?: number;
@@ -119,6 +121,7 @@ export function applyRefresh(x: Release, sha: string) {
   delete x.write;
   delete x.ciUrl;
   delete x.pc;
+  delete x.recoveryRun;
 }
 
 // Resolve only positive evidence. A missing ref, PR or merge can still be
@@ -144,7 +147,8 @@ export async function reconcile(x: Release, api: API) {
       const commit = await api("commits/" + tip);
       if (commit.sha !== tip || !mergeOf(commit, x.sha, w.target)) return;
     } else if (!(await forward(api, x.sha, tip))) return;
-    if (!openCandidate({ ...x, sha: tip }, await api("pulls/" + x.pr))) return;
+    const pull = x.pr ? await api("pulls/" + x.pr) : undefined;
+    if (!openCandidate({ ...x, sha: tip }, pull)) return;
     applyRefresh(x, tip);
     return "checking";
   }
@@ -153,24 +157,26 @@ export async function reconcile(x: Release, api: API) {
     if (tip !== x.dev) return;
     x.sha = tip;
     x.resumeCreation = w.sync ? "sync" : "pull";
-  } else if (w.op === "sync") {
+    delete x.write;
+    return "creating";
+  }
+  if (w.op === "sync") {
     const commit = await api("commits/" + tip);
     if (commit.sha !== tip || !mergeOf(commit, x.dev, x.main)) return;
     x.sha = tip;
     x.resumeCreation = "pull";
-  } else {
-    if (tip !== x.sha || !w.body) return;
-    const open = await openReleases(api, x.repo);
-    if (open.length !== 1) return;
-    const pr = open[0].number;
-    if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;
-    const p = await api("pulls/" + pr);
-    if (!matchesCandidateDigest({ ...x, pr }, p, w.body)) return;
-    x.pr = pr;
-    delete x.notesFrom;
     delete x.write;
-    return "checking";
+    return "creating";
   }
+  if (tip !== x.sha || !w.body) return;
+  const open = await openReleases(api, x.repo);
+  if (open.length !== 1) return;
+  const pr = open[0].number;
+  if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;
+  const p = await api("pulls/" + pr);
+  if (!matchesCandidateDigest({ ...x, pr }, p, w.body)) return;
+  x.pr = pr;
+  delete x.notesFrom;
   delete x.write;
-  return "creating";
+  return "checking";
 }

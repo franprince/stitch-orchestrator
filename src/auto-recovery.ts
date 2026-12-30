@@ -4,17 +4,25 @@ import { isOpenDevelopPR } from "./ci";
 import { retryWait } from "./ci-retry";
 import { mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
-import { pcWait } from "./pc-ci";
+import { approvedBatch, pcWait } from "./pc-ci";
 import { fullName } from "./queue";
-import { inspectionOnly, primaryTier } from "./review-model";
-import { oid } from "./review-patch";
+import {
+  assessmentField,
+  integrationPrefix,
+  missingRepairCode,
+  reviewMessages,
+  scopeRejected,
+} from "./review/contract";
+import { repairModel } from "./review/manual";
+import { deferredReviews, unchangedReviewBlock } from "./review/recovery";
+import { inspectionOnly } from "./review/review-model";
 import {
   blockedReview,
   mismatchedSession,
   rejectionLabel,
-  remoteReviewFailed,
   remoteReviewTimeout,
-} from "./review-report";
+} from "./review/review-report";
+import { oid } from "./review-patch";
 import type { Batch } from "./worker";
 
 export type Resolution = {
@@ -24,67 +32,8 @@ export type Resolution = {
   reason: string;
   next?: string;
   loopHead?: string;
+  timeoutRepair?: true;
 };
-
-export const astraReviewWait = "Astra limitó la revisión. Se reintentará cuando haya cupo.";
-
-// A retryAt is written only after a confirmed refusal. Never release a
-// project while a mention, validation or integration may still be running.
-export function throttledReviews(b: Batch) {
-  if (
-    b.manual ||
-    b.items.some((i) => i.queuedReview?.manual) ||
-    b.cloud?.phase !== "review" ||
-    b.cloud.jobs.length !== b.items.length ||
-    !b.primaryReviews ||
-    b.session ||
-    b.pr ||
-    b.direct ||
-    b.previous_pr ||
-    b.head ||
-    b.reviewVerdict ||
-    b.reviewFix ||
-    b.scopeRepair ||
-    b.astra ||
-    b.sourceFailures?.length ||
-    b.reason ||
-    b.localDispatchPending ||
-    b.dispatchRejected
-  )
-    return;
-  const refused = new Map<number, { retryAt: number; tier: ReturnType<typeof primaryTier> }>();
-  for (const { pr, head_sha } of b.items) {
-    const job = b.cloud.jobs.find((j) => j.pr === pr && j.head_sha === head_sha);
-    if (!job) return;
-    const vote = b.primaryReviews.find((v) => v.pr === pr && v.head_sha === head_sha);
-    if (vote) {
-      if (vote.verdict !== "ok" || !job.primary || vote.sha256 !== job.sha256) return;
-      continue;
-    }
-    if (
-      job.reviewer !== "astra" ||
-      !job.retryAt ||
-      job.retryAt < 0 ||
-      !Number.isSafeInteger(job.retryAt) ||
-      job.primary ||
-      job.task ||
-      job.commentId ||
-      job.validating
-    )
-      return;
-    refused.set(pr, { retryAt: job.retryAt, tier: primaryTier(job.reasons) });
-  }
-  if (refused.size) return refused;
-}
-
-export function deferredReviews(b: Batch) {
-  if (
-    b.message === astraReviewWait ||
-    b.message === remoteReviewTimeout ||
-    b.message === remoteReviewFailed
-  )
-    return throttledReviews(b);
-}
 
 export const held = (b: Batch) => ["hold", "recovering", "waiting", "observing"].includes(b.state);
 
@@ -124,16 +73,14 @@ export function autonomousHold(b: Batch, pr: number) {
   if (!r || r.next) return false;
   if (b.state === "observing" && r.status === "observing")
     return (
-      (!!b.astra?.interrupted &&
+      (!!b[assessmentField]?.interrupted &&
         r.reason === b.message &&
         [
-          "No se pudo confirmar la resolución de Astra. Revisar manualmente.",
-          "Astra no pudo determinar una solución segura. Revisar manualmente.",
-          "Las condiciones cambiaron durante la revisión de Astra. Revisar manualmente.",
-        ].includes(r.reason)) ||
-      r.reason === "Astra requiere revisión manual del diff." ||
-      r.reason.startsWith("Astra requiere revisión manual del diff: ") ||
-      r.reason === "No se pudo confirmar la evaluación de Astra."
+          reviewMessages.failedRepair,
+          reviewMessages.uncertainRepair,
+          reviewMessages.changedRepair,
+        ].some((reason) => reason === r.reason)) ||
+      scopeRejected(r.reason)
     );
   return (
     b.state === "waiting" &&
@@ -159,6 +106,79 @@ export function reservations(history: Batch[], repo: string) {
   }
   return reserved;
 }
+
+const revisionWait = "Se espera una nueva revisión del PR para evitar repetir una sesión.";
+
+// Only the already split timeout can wait for a repair without retaining
+// the project. An unresolved session on its own is never proof of a split.
+export function splitTimeoutRepair(b: Batch, pr: number): boolean {
+  const row = b.recovery?.find((r) => r.pr === pr);
+  return Boolean(
+    b.state === "waiting" &&
+      b.attempt === 1 &&
+      b.session &&
+      resultTimedOut(b) &&
+      !b.manual &&
+      !b.timeoutRetry &&
+      !b.pr &&
+      !b.previous_pr &&
+      !b.direct &&
+      !b.head &&
+      !b.reviewVerdict &&
+      !b.reviewFix &&
+      !b.scopeRepair &&
+      !b.publishingSince &&
+      !b.cloud &&
+      !b.localDispatchPending &&
+      !b.pc &&
+      row?.timeoutRepair &&
+      row.status === "waiting" &&
+      !row.next &&
+      row.sha &&
+      b.items.some((i) => i.pr === pr && i.head_sha === row.sha && !i.queuedReview?.manual) &&
+      b.recovery?.some(
+        (r) =>
+          r.pr !== pr &&
+          r.status === "sent" &&
+          r.next &&
+          r.next !== b.id &&
+          b.items.some((i) => i.pr === r.pr && i.head_sha === r.sha),
+      ),
+  );
+}
+
+// Preserve the individual claim, even across new commits. Only a confirmed
+// terminal machine decision may yield the project to an unrelated batch.
+export function passiveReservation(b: Batch, pr: number): boolean {
+  if (splitTimeoutRepair(b, pr)) return true;
+  if (
+    !b[assessmentField]?.interrupted ||
+    b.session ||
+    b.pr ||
+    b.previous_pr ||
+    b.direct ||
+    b.scopeRepair ||
+    b.head ||
+    b.pc ||
+    b.cloud?.jobs.length ||
+    b.localDispatchPending ||
+    b.publishingSince ||
+    b.reviewVerdict ||
+    b.items.length !== 1 ||
+    b.items[0].pr !== pr
+  )
+    return false;
+  const row = b.recovery?.find((r) => r.pr === pr);
+  if (!row || row.next || !row.sha || row.sha !== b.items[0].head_sha) return false;
+  return b.state === "observing"
+    ? autonomousHold(b, pr)
+    : b.state === "waiting" && row.status === "waiting" && row.reason === revisionWait;
+}
+
+export function projectOwner(reserved: Map<number, Batch>) {
+  for (const [pr, b] of reserved) if (!passiveReservation(b, pr)) return b;
+}
+
 export const sourceCIWaiting =
   "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export const baseChangedDuringCI =
@@ -166,8 +186,7 @@ export const baseChangedDuringCI =
 
 export function approvedOriginalCI(b: Batch, sha: string) {
   return (
-    b.reviewVerdict === "ok" &&
-    !!b.session &&
+    approvedBatch(b) &&
     !!b.direct?.ci &&
     !b.direct.ci.pending &&
     b.items.length === 1 &&
@@ -202,7 +221,11 @@ export function canRefreshBase(b: Batch, sha: string, base: string) {
 // need to isolate the failed source or replace a specific integration PR.
 export function groupableRecovery(b: Batch, sha: string) {
   return (
-    staleApproval(b, sha) && !b.previous_pr && !b.sourceFailures?.length && !b.astra && !b.proof
+    staleApproval(b, sha) &&
+    !b.previous_pr &&
+    !b.sourceFailures?.length &&
+    !b[assessmentField] &&
+    !b.proof
   );
 }
 export function recoveryState(rows: Resolution[]) {
@@ -214,6 +237,9 @@ export function recoveryState(rows: Resolution[]) {
   return "superseded";
 }
 
+export function resultTimedOut(b: Batch) {
+  return b.reason ? b.reason.code === "result_timeout" : b.message === "No result after 1h";
+}
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
@@ -223,12 +249,7 @@ export function recheckExisting(b: Batch) {
     (!b.reason && b.message === "Review required")
   )
     return !!(b.pr || b.session);
-  if (
-    !b.pr &&
-    b.session &&
-    (b.reason?.code === "result_timeout" || (!b.reason && b.message === "No result after 1h"))
-  )
-    return true;
+  if (!b.pr && b.session && resultTimedOut(b)) return true;
   if (!b.pr) return false;
   if (b.reason)
     return [
@@ -236,7 +257,7 @@ export function recheckExisting(b: Batch) {
       "too_many_checks",
       "external_ci_failure",
       "required_ci_unavailable",
-      "missing_opus_routine",
+      missingRepairCode,
       "merge_declined",
       "ci_state_changed",
     ].includes(b.reason.code);
@@ -249,7 +270,7 @@ export function recheckExisting(b: Batch) {
       "Too many checks",
       "External or infrastructure failure",
       "Required CI unavailable",
-      "Missing Opus routine",
+      reviewMessages.missingRepair,
       "Merge declined",
       "Cambió el estado del CI durante la espera. Revisar el PR.",
     ].includes(m) || m.startsWith("Required CI unavailable · ")
@@ -298,7 +319,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
       isOpenDevelopPR(p, fullName(b.repo), prior.pr) &&
       !p.auto_merge &&
       !p.labels?.some(rejectionLabel) &&
-      p.head.ref === "claude/stitch-" + prior.id &&
+      p.head.ref === integrationPrefix + prior.id &&
       p.head.sha === prior.head
     );
   }
@@ -309,7 +330,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
     isOpenDevelopPR(p, fullName(b.repo), b.pr) &&
     (b.direct
       ? p.head.ref === b.direct.branch && !p.auto_merge && !p.labels?.some(rejectionLabel)
-      : p.head.ref === "claude/stitch-" + b.id && p.head.sha === b.head) &&
+      : p.head.ref === integrationPrefix + b.id && p.head.sha === b.head) &&
     !(await changesRequested(api, b.pr))
   );
 }
@@ -381,13 +402,13 @@ function priorInspection(b: Batch, sha: string) {
     original.lines !== undefined &&
     original.lines > 0 &&
     original.lines <= maxAutoMergeLines &&
-    b.review?.model === "opus" &&
+    b.review?.model === repairModel &&
     b.reviewVerdict === "ok" &&
     !!b.session &&
     !b.pr &&
     !b.previous_pr &&
     !b.direct &&
-    !b.astra?.interrupted &&
+    !b[assessmentField]?.interrupted &&
     !!b.head &&
     oid.test(b.head) &&
     oid.test(b.base_sha)
@@ -448,33 +469,6 @@ type ResolveBatchOptions = {
   changedHeads?: ReadonlyMap<number, string>;
 };
 
-// Isolation and escalation add nothing if Opus already blocked this PR
-// alone against the same base. A manual request can still retry it.
-export async function unchangedOpusBlock(
-  api: API,
-  b: Batch,
-  sha: string,
-  base?: string | (() => Promise<string>),
-): Promise<Resolution | undefined> {
-  if (
-    b.message === blockedReview &&
-    b.review?.model === "opus" &&
-    b.items.length === 1 &&
-    b.items[0].head_sha === sha &&
-    b.base_sha ===
-      (typeof base === "function"
-        ? await base()
-        : (base ?? (await api("branches/develop")).commit.sha))
-  )
-    return {
-      pr: b.items[0].pr,
-      sha,
-      status: "waiting",
-      reason:
-        "Opus ya bloqueó este PR por separado. Se espera un cambio en el PR o en develop, o una revisión manual.",
-    };
-}
-
 async function assess(
   api: API,
   b: Batch,
@@ -491,6 +485,10 @@ async function assess(
   const item = source.item;
   const sha = item.head_sha;
   const same = includesRevision(b, pr, sha);
+  const repair = b.recovery?.find(
+    (r) => r.pr === pr && r.timeoutRepair && r.sha === sha && r.status === "waiting",
+  );
+  if (same && repair && resultTimedOut(b)) return repair;
   if (same && b.scopeRepair)
     return { pr, sha, status: "waiting", reason: b.message || "Se espera un cambio en el PR." };
   const reassess = same && !inspectionOnly(item) && (await obsoleteInspection(api, b, item));
@@ -537,7 +535,7 @@ async function assess(
       pr,
       sha,
       status: "waiting",
-      reason: "Se espera una nueva revisión del PR para evitar repetir una sesión.",
+      reason: revisionWait,
     };
   if (await changesRequested(api, pr))
     return {
@@ -546,7 +544,7 @@ async function assess(
       status: "waiting",
       reason: "GitHub registra cambios solicitados.",
     };
-  const blocked = await unchangedOpusBlock(api, b, sha, base ?? getBase);
+  const blocked = await unchangedReviewBlock(api, b, sha, base ?? getBase);
   if (blocked) return blocked;
   return {
     pr,

@@ -39,16 +39,18 @@ function createLoopPanel() {
     const [label, color] = scopeInfo(value);
     return span("badge " + color + " loop-scope", label);
   };
-  function stitchGoalUrl(repo, goalId) {
-    if (!goalId) return "";
-    return "https://stitch.google.com/loop/franprince/" + githubRepo(repo) + "/loops/" + goalId;
-  }
-  function stitchGoalLink(repo, goalId, className, label) {
-    const href = stitchGoalUrl(repo, goalId);
+  function stitchExternalLink(href, className, label) {
     if (!href) return null;
     const a = externalLink(href, label, icon("external"));
     a.className = className;
     return a;
+  }
+  function stitchGoalUrl(repo, goalId) {
+    if (!goalId) return "";
+    return "https://stitch.google.com/loop/" + githubPath(repo) + "/loops/" + goalId;
+  }
+  function stitchGoalLink(repo, goalId, className, label) {
+    return stitchExternalLink(stitchGoalUrl(repo, goalId), className, label);
   }
   function goalHealthInfo(health) {
     if (typeof health !== "number") return null;
@@ -95,21 +97,10 @@ function createLoopPanel() {
   }
   function stitchInsightUrl(repo, goalId, insightId) {
     if (!goalId || !insightId) return "";
-    return (
-      "https://stitch.google.com/loop/franprince/" +
-      githubRepo(repo) +
-      "/loops/" +
-      goalId +
-      "/insights/" +
-      insightId
-    );
+    return stitchGoalUrl(repo, goalId) + "/insights/" + insightId;
   }
   function stitchInsightLink(repo, goalId, insightId, className, label) {
-    const href = stitchInsightUrl(repo, goalId, insightId);
-    if (!href) return null;
-    const a = externalLink(href, label, icon("external"));
-    a.className = className;
-    return a;
+    return stitchExternalLink(stitchInsightUrl(repo, goalId, insightId), className, label);
   }
   const verdicts = {
     suggest: ["Sugerida", "green", "check"],
@@ -122,13 +113,34 @@ function createLoopPanel() {
   const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3 };
   const adviceOrder = (a, b) =>
     error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
+  async function postLoopMutation(body, { onStale, onSuccess }) {
+    const r = await postForm("/dashboard/loops", body, {
+      timeoutMs: 15000,
+      staleStatuses: [400, 409],
+    });
+    if (r.reloaded) return;
+    boardEtag = null;
+    if (r.stale) {
+      onStale?.();
+      return;
+    }
+    board = r.data.board;
+    onSuccess?.(r.data);
+    if (location.hash === "#loops") display();
+  }
   async function retryConsultation(p, s, btn) {
     if (saving || !board) return;
     saving = true;
+    let needsRefresh = false;
     const label = "Reintentar consulta";
+    const restoreButton = () => {
+      if (!btn?.isConnected) return;
+      btn.replaceChildren(icon("refresh"), label);
+      btn.disabled = false;
+    };
     if (btn) {
       btn.disabled = true;
-      btn.textContent = "Reintentando…";
+      btn.replaceChildren(icon("refresh"), "Reintentando…");
     }
     try {
       const body = new URLSearchParams({
@@ -137,30 +149,30 @@ function createLoopPanel() {
         pick: s.key,
         confirm: "retry:" + s.key,
       });
-      const r = await postForm("/dashboard/loops", body, {
-        timeoutMs: 15000,
-        staleStatuses: [400, 409],
+      await postLoopMutation(body, {
+        onStale() {
+          needsRefresh = true;
+          loopNotice(
+            "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
+            true,
+          );
+        },
+        onSuccess() {
+          loopNotice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
+        },
       });
-      if (r.reloaded) return;
-      if (r.stale) {
-        notice("Cambió el estado del panel. Actualizá los loops antes de volver a intentar.", true);
-        void refresh();
-        return;
-      }
-      board = r.data.board;
-      notice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
-      if (location.hash === "#loops") display();
     } catch {
-      if (btn?.isConnected) {
-        btn.textContent = label;
-        btn.disabled = false;
-      }
-      notice(
+      restoreButton();
+      loopNotice(
         "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
         true,
       );
     } finally {
       saving = false;
+    }
+    if (needsRefresh) {
+      await refresh();
+      restoreButton();
     }
   }
   function recommendation(p, s, allowRetry = false) {
@@ -179,7 +191,7 @@ function createLoopPanel() {
         const retryBtn = button(
           "text-link loop-consult-retry",
           "Reintentar consulta de " + s.problem,
-          () => void retryConsultation(p, s, retryBtn),
+          () => retryConsultation(p, s, retryBtn),
           icon("refresh"),
           "Reintentar consulta",
         );
@@ -192,6 +204,8 @@ function createLoopPanel() {
     return note;
   }
   const tabs = ["Pendientes", "En curso", "Por revisar", "Historial"];
+  const tabKeys = ["pending", "active", "review", "history"];
+  const historyViews = ["tasks", "archived", "dismissed"];
   const metrics = [
     "Sugerencias pendientes",
     "Tareas en curso",
@@ -217,11 +231,13 @@ function createLoopPanel() {
   let loop = "",
     verdict = "",
     tab,
+    tabExplicit = false,
     page = 0,
     historyView = "tasks",
     staleExpanded = false,
     staleRefreshBtn = null,
-    staleRefreshLabel = null;
+    staleRefreshLabel = null,
+    reviewSyncBtn = null;
   const picks = new Map();
   let visibleKeys = new Set();
   const goals = (p, s) => p.goals.filter((g) => (s.goals || []).includes(g.id));
@@ -236,7 +252,7 @@ function createLoopPanel() {
     if (info?.rejected) return ["Cambios pedidos", "pink"];
     if (info?.waitingOnPC || ["checking", "merging", "closing"].includes(info?.batchStage))
       return ["Validando CI", "blue"];
-    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+    if (info?.batchStage === "awaiting" || info?.[loopReview.feedbackField] === "RUNNING")
       return ["En revisión", "purple"];
     return ["Listo para revisar", "green"];
   };
@@ -250,7 +266,7 @@ function createLoopPanel() {
     if (info?.waitingOnPC) return "CI de respaldo en curso";
     if (["checking", "merging", "closing"].includes(info?.batchStage))
       return "Checks de CI en curso";
-    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+    if (info?.batchStage === "awaiting" || info?.[loopReview.feedbackField] === "RUNNING")
       return "Revisión automática en curso";
     return "Abierto hacia " + base;
   };
@@ -302,18 +318,31 @@ function createLoopPanel() {
   function cooldownSeconds() {
     return cooldownRemainingMs > 0 ? Math.ceil(cooldownRemainingMs / 1000) : 0;
   }
-  function syncStaleRefreshControl() {
-    if (!staleRefreshBtn?.isConnected) return;
+  function syncRefreshControls() {
     const seconds = cooldownSeconds();
-    staleRefreshBtn.disabled = syncing || seconds > 0;
-    if (syncing) staleRefreshBtn.setAttribute("aria-busy", "true");
-    else staleRefreshBtn.removeAttribute("aria-busy");
-    if (staleRefreshLabel) {
-      staleRefreshLabel.replaceChildren(syncing ? "Actualizando…" : "Actualizar");
+    if (staleRefreshBtn?.isConnected) {
+      staleRefreshBtn.disabled = syncing || seconds > 0;
+      if (syncing) staleRefreshBtn.setAttribute("aria-busy", "true");
+      else staleRefreshBtn.removeAttribute("aria-busy");
+      if (staleRefreshLabel) {
+        staleRefreshLabel.replaceChildren(syncing ? "Actualizando…" : "Actualizar");
+      }
+      staleRefreshBtn.setAttribute(
+        "aria-label",
+        syncing ? "Actualizando loops" : "Actualizar loops",
+      );
+      staleRefreshBtn.title =
+        seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "Actualizar loops";
     }
-    staleRefreshBtn.setAttribute("aria-label", syncing ? "Actualizando loops" : "Actualizar loops");
-    staleRefreshBtn.title =
-      seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "Actualizar loops";
+    if (reviewSyncBtn?.isConnected) {
+      const label = syncing ? "Sincronizando…" : "Sincronizar ahora";
+      reviewSyncBtn.disabled = syncing || seconds > 0;
+      if (syncing) reviewSyncBtn.setAttribute("aria-busy", "true");
+      else reviewSyncBtn.removeAttribute("aria-busy");
+      reviewSyncBtn.replaceChildren(label);
+      reviewSyncBtn.setAttribute("aria-label", label);
+      reviewSyncBtn.title = seconds > 0 ? "Esperá " + seconds + " s para volver a actualizar" : "";
+    }
   }
   function applyRefreshCooldown() {
     const seconds = cooldownSeconds();
@@ -325,7 +354,7 @@ function createLoopPanel() {
       btn.disabled = false;
       if (location.hash === "#loops") btn.title = "Actualizar loops";
     }
-    syncStaleRefreshControl();
+    syncRefreshControls();
   }
   function clearCooldown({ dismissNotice = false } = {}) {
     clearTimeout(cooldownTimer);
@@ -340,7 +369,7 @@ function createLoopPanel() {
     } else {
       cooldownNotice = false;
     }
-    syncStaleRefreshControl();
+    syncRefreshControls();
   }
   function startCooldown(ms) {
     clearTimeout(cooldownTimer);
@@ -400,11 +429,13 @@ function createLoopPanel() {
       staleExpanded = false;
       staleRefreshBtn = null;
       staleRefreshLabel = null;
+      reviewSyncBtn = null;
     } else if (location.hash !== "#loops") {
       syncPoll = null;
       staleExpanded = false;
       staleRefreshBtn = null;
       staleRefreshLabel = null;
+      reviewSyncBtn = null;
       clearPoll();
       clearCooldown();
       clearLoopNotice();
@@ -413,10 +444,61 @@ function createLoopPanel() {
     loop = "";
     verdict = "";
     tab = undefined;
+    tabExplicit = false;
     historyView = "tasks";
     picks.clear();
     $("loop-search").value = "";
     $("loop-search-clear").hidden = true;
+  }
+
+  function serializeUrl(next) {
+    const set = (k, v) => {
+      if (v) next.set(k, v);
+    };
+    set("loop", loop);
+    const includeHistoryTab = tab === 3 && historyView !== "tasks";
+    const tabIndex = includeHistoryTab ? 3 : tabExplicit ? tab : undefined;
+    if (tabIndex !== undefined && tabKeys[tabIndex]) {
+      next.set("tab", tabKeys[tabIndex]);
+    }
+    if ((tab === undefined || tab === 0) && verdict && Object.hasOwn(verdicts, verdict)) {
+      next.set("advice", verdict);
+    }
+    if (tab === 3 && historyView !== "tasks" && historyViews.includes(historyView)) {
+      next.set("history", historyView);
+    }
+    set("q", $("loop-search").value.trim());
+    if (page > 0) next.set("page", String(page));
+  }
+
+  function hydrateUrl(urlParams) {
+    const loopParam = (urlParams.get("loop") || "").trim();
+    if (loopParam) loop = loopParam;
+    const tabParam = urlParams.get("tab");
+    const tabIdx = tabParam ? tabKeys.indexOf(tabParam) : -1;
+    if (tabIdx >= 0) {
+      tab = tabIdx;
+      tabExplicit = true;
+    }
+    const adviceParam = urlParams.get("advice");
+    if ((tab === undefined || tab === 0) && adviceParam && Object.hasOwn(verdicts, adviceParam)) {
+      verdict = adviceParam;
+      if (tab === undefined) tab = 0;
+    }
+    const historyParam = urlParams.get("history");
+    if (tab === 3 && historyParam && historyViews.includes(historyParam)) {
+      historyView = historyParam;
+    }
+    const q = (urlParams.get("q") || "").trim();
+    if (q) {
+      $("loop-search").value = q;
+      $("loop-search-clear").hidden = false;
+    }
+    const rawPage = urlParams.get("page") || "";
+    if (/^\d+$/.test(rawPage)) {
+      const parsed = Number.parseInt(rawPage, 10);
+      if (Number.isSafeInteger(parsed) && parsed > 0) page = parsed;
+    }
   }
 
   function clearPoll() {
@@ -435,15 +517,14 @@ function createLoopPanel() {
       () => {
         pollScheduled = false;
         timer = undefined;
-        if (
-          location.hash === "#loops" &&
-          !document.hidden &&
-          !document.querySelector("dialog[open]")
-        ) {
-          void load().then((changed) => {
-            if (changed !== false) display();
-          });
+        if (location.hash !== "#loops" || document.hidden) return;
+        if (document.querySelector("dialog[open]")) {
+          schedulePoll();
+          return;
         }
+        void load().then((changed) => {
+          if (changed !== false) display();
+        });
       },
       pending || syncPoll ? 4000 : 20_000,
     );
@@ -549,6 +630,7 @@ function createLoopPanel() {
 
   async function sync() {
     if (syncing) return loading;
+    if (cooldownSeconds() > 0) return;
     return runBoardRequest(
       async (isCurrent) => {
         const r = await postForm("/dashboard/loops", { action: "sync" }, { timeoutMs: 15000 });
@@ -582,12 +664,12 @@ function createLoopPanel() {
           boardEtag = null;
           syncing = true;
           $("refresh").setAttribute("aria-busy", "true");
-          syncStaleRefreshControl();
+          syncRefreshControls();
         },
         onFinally() {
           syncing = false;
           $("refresh").removeAttribute("aria-busy");
-          syncStaleRefreshControl();
+          syncRefreshControls();
         },
       },
     );
@@ -672,7 +754,7 @@ function createLoopPanel() {
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
     );
     status.textContent = available.length
-      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      ? "Las apps seleccionadas entran al mismo planificador de lotes y se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
       : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
     submit.hidden = !available.length;
     if (!available.length) cancel.textContent = "Cerrar";
@@ -764,9 +846,15 @@ function createLoopPanel() {
     if (imported.length) {
       const rows = imported.map((app) => {
         const name = githubRepo(app.repo);
-        const meta = app.branch
-          ? "Importada desde el panel · Rama " + app.branch
-          : "Importada desde el panel";
+        const meta = app.conflict
+          ? "Sin verificar · Revisá el workspace en Stitch o quitá la asociación"
+          : app.readOnly
+            ? app.branch === "develop"
+              ? "Solo lectura · Revisá el acceso y los workflows de GitHub"
+              : "Solo lectura · Configurá develop en Stitch"
+            : app.branch
+              ? "Importada · Rama " + app.branch
+              : "Importada";
         const removeBtn = button("btn loop-app-remove", "", null, "Quitar");
         const row = div(
           "loop-app loop-app-imported",
@@ -779,7 +867,7 @@ function createLoopPanel() {
           const note = el(
             "small",
             "loop-app-confirm-note",
-            "¿Quitar del panel? No modifica Stitch.",
+            "¿Quitar del planificador y del panel? Se conserva el historial y el workspace de Stitch.",
           );
           const closeConfirm = (focusBack, { force = false } = {}) => {
             if (saving && !force) return;
@@ -979,36 +1067,30 @@ function createLoopPanel() {
         }
         setState("submitting");
         send.textContent = "Enviando…";
-        const r = await postForm("/dashboard/loops", body, {
-          timeoutMs: 15000,
-          staleStatuses: [400, 409],
+        await postLoopMutation(body, {
+          onStale() {
+            enterStaleRecovery();
+            if (!isCurrent()) loopNotice(feedback.textContent, true);
+          },
+          onSuccess(result) {
+            picks.clear();
+            if (isCurrent()) $("detail").close();
+            if (action === "start") {
+              tab = 1;
+              tabExplicit = true;
+              page = 0;
+            }
+            loopNotice(
+              {
+                queued: "Solicitud en cola. Se validará de nuevo antes de enviarla a Stitch.",
+                saved: "Configuración de Loops guardada.",
+                cancelled: "Se quitó la tarea de la cola local.",
+                archived: "Tareas archivadas. Podés restaurarlas desde el historial.",
+                restored: "Tareas restauradas en el historial.",
+              }[result.result],
+            );
+          },
         });
-        if (r.reloaded) return;
-        if (r.stale) {
-          boardEtag = null;
-          enterStaleRecovery();
-          if (!isCurrent()) loopNotice(feedback.textContent, true);
-          return;
-        }
-        const result = r.data;
-        boardEtag = null;
-        board = result.board;
-        picks.clear();
-        if (isCurrent()) $("detail").close();
-        if (action === "start") {
-          tab = 1;
-          page = 0;
-        }
-        loopNotice(
-          {
-            queued: "Solicitud en cola. Se validará de nuevo antes de enviarla a Stitch.",
-            saved: "Configuración de Loops guardada.",
-            cancelled: "Se quitó la tarea de la cola local.",
-            archived: "Tareas archivadas. Podés restaurarlas desde el historial.",
-            restored: "Tareas restauradas en el historial.",
-          }[result.result],
-        );
-        if (location.hash === "#loops") display();
       } catch {
         enterRecovery(
           "error",
@@ -1258,6 +1340,18 @@ function createLoopPanel() {
       );
       body.push(viewPR);
     }
+    const outcome = typeof t.outcome === "string" ? t.outcome.trim() : "";
+    if (outcome) {
+      const failed = t.state === "FAILED";
+      body.push(
+        el(
+          "section",
+          "loop-task-outcome" + (failed ? " loop-task-outcome-error" : ""),
+          el("h3", "loop-task-outcome-title", failed ? "Motivo del fallo" : "Resumen de Stitch"),
+          el("p", "loop-task-outcome-text", outcome),
+        ),
+      );
+    }
     if (t.problem && t.title !== t.problem) body.push(el("p", "", t.title));
     if (t.progress) body.push(el("p", "", t.progress));
     if (t.automatic) body.push(el("p", "", "Inicio automático · " + t.automatic));
@@ -1442,10 +1536,7 @@ function createLoopPanel() {
       };
       line.append(pick);
       line.classList.add("can-pick");
-    } else
-      line.append(
-        span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
-      );
+    } else line.append(span("project-icon " + p.repo, icon(p.repo)));
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
     if (pending || dismissed || t.state === "AWAITING_SOLUTION") {
       const stitchLink = stitchInsightLink(
@@ -1536,11 +1627,7 @@ function createLoopPanel() {
         "",
         "Sugerida · No se detectó trabajo en curso para ese objetivo ni coincidencias de título. El riesgo es bajo o medio.",
       ),
-      el(
-        "p",
-        "",
-        "Revisar · Un PR del mismo objetivo aporta contexto. El agente decide si iniciar, descartar o esperar. Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
-      ),
+      el("p", "", loopReview.selectionHelp),
       el(
         "p",
         "",
@@ -1626,9 +1713,9 @@ function createLoopPanel() {
       const active = p.goals.some((g) => loop === p.repo + "/" + g.id);
       const header = el(
         "summary",
-        "flex",
-        span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
-        span("", p.repo),
+        "",
+        span("project-icon " + p.repo, icon(p.repo)),
+        Object.assign(span("loop-group-name", p.repo), { title: p.repo }),
         ...(blockedCount
           ? [
               span(
@@ -1689,7 +1776,7 @@ function createLoopPanel() {
     if (location.hash !== "#loops") return;
     withFocusPreserved($("loop-panel"), () => {
       $("loop-import").hidden = !data.canImportLoops;
-      $("loop-settings").disabled = !board || !!error;
+      $("loop-settings").disabled = !data.projectSettings?.length && (!board || !!error);
       applyRefreshCooldown();
       $("stamp").textContent = "Consultando Stitch…";
       if (!data.loopRepos.length || (!board && error)) {
@@ -1804,6 +1891,8 @@ function createLoopPanel() {
               ? " · Inicio automático"
               : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
+      $("loop-capacity").title =
+        "En proyectos con lotes, las tareas en curso o pendientes y los PRs abiertos de Loop a develop ocupan espacio en el próximo lote. Las correcciones verificadas reutilizan la rama original.";
       const globalAlerts = [];
       const urgentGoalAlerts = [];
       const projectAlerts = [];
@@ -1822,10 +1911,12 @@ function createLoopPanel() {
             (credit.nextAt
               ? " Próxima consulta a partir de " + date(credit.nextAt).replace(/\.$/, "") + "."
               : "") +
-            " La selección de tareas y la revisión de PRs con rutinas de Claude usan la suscripción y pueden continuar.",
+            loopReview.stages,
         );
         globalAlerts.push(warning);
       }
+      if (board[loopReview.retryField] > Date.now())
+        globalAlerts.push(el("p", "", loopReview.quota + date(board[loopReview.retryField]) + "."));
       if (board.stitchRetryAt > Date.now())
         globalAlerts.push(
           el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),
@@ -1882,7 +1973,7 @@ function createLoopPanel() {
               "p",
               "",
               p.repo +
-                " · Solo lectura. Configurá develop como rama base en Stitch para iniciar tareas.",
+                " · Solo lectura. Revisá la rama develop en Stitch y el acceso a GitHub en Gestionar apps.",
             ),
           );
         const githubStale = !p.githubError && Boolean(p.githubStale);
@@ -2025,7 +2116,7 @@ function createLoopPanel() {
         ...(staleSummary ? [staleSummary] : []),
         ...goalStatuses,
       );
-      syncStaleRefreshControl();
+      syncRefreshControls();
       const groups = new Map();
       const lists = tabs.map(() => []);
       const archived = [];
@@ -2129,6 +2220,7 @@ function createLoopPanel() {
             "",
             () => {
               tab = i;
+              tabExplicit = true;
               page = 0;
               verdict = "";
               historyView = "tasks";
@@ -2176,6 +2268,7 @@ function createLoopPanel() {
             .toLowerCase()
             .includes(query),
       );
+      reviewSyncBtn = null;
       const reviewBanner = $("loop-review-banner");
       if (reviewBanner) {
         const staleRepos = activeProjects.filter((p) => p.githubStale || p.githubError);
@@ -2193,10 +2286,13 @@ function createLoopPanel() {
           const syncBtn = button(
             "text-link loop-review-sync",
             syncing ? "Sincronizando…" : "Sincronizar ahora",
-            () => void sync().then(display),
+            () => {
+              if (syncing || cooldownSeconds() > 0) return;
+              void refresh({ manual: true });
+            },
             syncing ? "Sincronizando…" : "Sincronizar ahora",
           );
-          syncBtn.disabled = syncing;
+          syncBtn.type = "button";
           syncBtn.dataset.focusKey = "loop-review-sync";
           syncBtn.dataset.focusFallback = "loop-tab:2,loop-search";
           reviewBanner.replaceChildren(
@@ -2207,6 +2303,8 @@ function createLoopPanel() {
             ),
             syncBtn,
           );
+          reviewSyncBtn = syncBtn;
+          syncRefreshControls();
         } else {
           reviewBanner.replaceChildren();
         }
@@ -2291,6 +2389,7 @@ function createLoopPanel() {
       }
       const pages = Math.max(1, Math.ceil(items.length / size));
       page = Math.min(page, pages - 1);
+      if (typeof syncUrl === "function") syncUrl();
       $("loop-count").textContent =
         items.length +
         (index === 0 || isDismissed
@@ -2371,7 +2470,20 @@ function createLoopPanel() {
     display();
     $("loop-search").focus();
   };
-  $("loop-settings").onclick = () => healthDetail({ tab: "limits" });
+  function activeSettingsRepo() {
+    if (location.hash === "#loops" && loop) {
+      const match = (board?.projects || []).find(
+        (p) => loop === p.repo || loop.startsWith(p.repo + "/"),
+      );
+      if (match) return match.repo;
+    }
+    return $("repo").value;
+  }
+  $("loop-settings").onclick = () =>
+    healthDetail({
+      tab: data.projectSettings?.length ? "projects" : "limits",
+      repo: activeSettingsRepo(),
+    });
   $("loop-import").onclick = importApps;
   $("loop-prev").onclick = () => {
     page--;
@@ -2387,6 +2499,8 @@ function createLoopPanel() {
     sync,
     reset,
     invalidate,
+    serializeUrl,
+    hydrateUrl,
     polling: () => pollScheduled || Boolean(loading),
   };
 }

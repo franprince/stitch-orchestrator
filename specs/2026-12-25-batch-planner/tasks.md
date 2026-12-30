@@ -1,0 +1,51 @@
+# Batch planner tasks
+
+- [x] 1. Share `validPullIdentity` and `isCandidatePull` between `src/queue.ts` and `src/candidate.ts`.
+- [x] 2. Add `runOrderedWithConcurrency` in `src/concurrency.ts` with sliding-window concurrency, ordered consumption, `AbortSignal` early exit, drain deadlock prevention, and `shouldSkip` re-evaluation before propagating speculative errors.
+- [x] 3. Add per-run `PullCache` and `AbortSignal` support to `inspectSource` in `src/candidate.ts`.
+- [x] 4. Refactor `Worker.nextPlan`, `Worker.inspectIndividualCandidate`, `Worker.fillPlan`, and `Worker.repairPlan` in `src/worker.ts` for bounded concurrency, separated commit-time side effects, pull reuse, and single `mergeable === null` re-reads.
+- [x] 5. Add unit and planner regression tests in `src/concurrency.test.ts` and `src/worker-concurrency.test.ts`.
+- [x] 6. Record Chōwa specification artifacts and update `specs/INDEX.md`.
+
+## Local verification
+
+- Verified locally with Bun `1.4.5` on `develop` merge `a2553f7`:
+  - `bun run check` — passed with 0 errors and 0 warnings.
+  - `bun run typecheck` — passed (`tsc --noEmit`, 0 errors).
+  - `bun test` — passed (`1055 pass, 0 fail, 17007 expect() calls` across 58 files), including `src/concurrency.test.ts` (sliding-window execution, deterministic out-of-order consumption, early-stop aborting, same-tick drain deadlock regression, and `shouldSkip` error suppression) and `src/worker-concurrency.test.ts` (15-candidate `nextPlan` and `fillPlan` within `<= 14` waves and `< 80ms` at 5ms RTT, `maxInFlight <= inspectConcurrency`, single-candidate early-exit without lower-priority mutation, at most one `GET pulls/{num}` per `(repo, pr, sha)` when `mergeable` is resolved, single targeted re-read when `mergeable === null`, and deterministic priority/FIFO ordering under inverted delays).
+  - `bun run test:pc-ci` — passed (`55 tests`, OK).
+- Local verification is distinct from production worker rollout, which remains manual after merge to `develop`.
+
+- [x] Reproduced a speculative scope check for PR 101 ahead of PR 100 in a one-item batch. Moved admission and repair selection to ordered consumption. The regression verifies both read-only inspections can run but only the selected PR reaches scope review.
+
+- [x] Verify project ownership across waits, retries, restarts and completion with other projects progressing. Worker deployment remains manual.
+
+- [x] Reproduce the empty-turn failure. Test automatic observation, changed revisions, base refresh, provider cooldown, split repair, restarts and negative cases for manual holds, unresolved sessions and integration attempts.
+- [x] Reproduce the three queued recoveries in production. Test an approved older revision, an unapproved peer, branch drift, pending CI, an uncertain owner and the preferred owner's restored admission.
+
+## Maximum simultaneous project progress
+
+- [x] Reproduce delayed refill on completion and behind a slow plan. Verify independent release and maximum occupancy within limits, including the next cycle when all projects were busy.
+- [x] Verify locally with Bun 1.4.5, frozen install, Biome, typecheck, lint, formatting, 1,428 Bun tests and 105 PC tests. Verify both runtime images and the first worker cycle separately during manual deployment.
+
+## Shared project turns
+
+- [x] Admit work from the complete registry through a single SQLite transaction shared by worker and PC. Rotate on dispatch and refill from waiting projects. Count execution separately from reservations.
+
+## Independent task selection
+
+- [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.
+
+## Independent PR review and evidence renewal
+
+- [x] Verify independent pickup across all modes, full capacity, task changes, pause, restart and claims racing with timers.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
+## Shared project and review workflow
+
+- [x] Verify migration twice, workspace reuse, equal turns, stale evidence rejection, interrupted collection, actual batch display and publication without a second model session.
+
+## Independent integration checks
+
+- [x] Verify the same gate on two arbitrary project names, invalid modes, mandatory checks and both exact runner selectors. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.

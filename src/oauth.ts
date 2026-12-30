@@ -5,8 +5,9 @@ import {
   randomBytes,
   timingSafeEqual,
 } from "node:crypto";
+import { OAUTH_CALLBACK_URL } from "./config";
 
-const callback = "https://stitch.franprince.dev/dashboard/callback";
+const callback = OAUTH_CALLBACK_URL;
 const flowCookie = "__Host-stitch-oauth";
 const flowKeyDomain = "stitch-oauth-flow-v1\0";
 const secret = () => randomBytes(32).toString("base64url");

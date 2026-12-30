@@ -4,8 +4,6 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ts from "typescript";
-import { apiQuotas } from "./api-quotas";
-import { BlockResolutions } from "./block-resolution";
 import { Dashboard, dashboardRelease } from "./dashboard";
 import {
   computeCharts,
@@ -21,15 +19,17 @@ import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { batchSummaries, classify } from "./metrics";
 import { GitHubLogin } from "./oauth";
-import { OrchestratorReviews } from "./orchestrator-reviews";
 import { pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
 import { processingFor } from "./processing";
 import { Queue } from "./queue";
 import { quota } from "./quota";
 import { publishing, Releases } from "./releases";
-import { preliminaryWith } from "./review-report";
-import { indexHistory, reviewTarget } from "./review-requests";
+import { apiQuotas } from "./review/api-quotas";
+import { BlockResolutions } from "./review/block-resolution";
+import { OrchestratorReviews } from "./review/orchestrator-reviews";
+import { preliminaryWith } from "./review/review-report";
+import { indexHistory, reviewTarget } from "./review/review-requests";
 import { initFeedbackTable } from "./stitch";
 import { type Batch, newerBatchLookup, type RetryCIContext, Worker } from "./worker";
 
@@ -525,6 +525,14 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
   }
   const baselineSnapshot = {
     prRepos,
+    projectSettings: [
+      { repo: "nihongo-renshuu", ci: "auto", workflows: [{ file: "ci.yml", jobs: ["Verify"] }] },
+      {
+        repo: "spoty-stats",
+        ci: "auto",
+        workflows: [{ file: "deployment-persistence.yml", jobs: ["verify"] }],
+      },
+    ],
     rows: baselineInitialPRs.items,
     rowsTotal: baselineInitialPRs.total,
     unmergedTotal: baselineInitialPRs.unmergedTotal,
@@ -532,8 +540,27 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     prBatches: baselineInitialPRs.batches,
     turns: baselineTurns,
     turnBatches: baselineTurnBatches,
+    batchProgress: [
+      {
+        repo: "spoty-stats",
+        eligible: 0,
+        waitingForLoop: 0,
+        reason: "El proyecto está preparando una release.",
+        blocked: true,
+      },
+    ],
     currentBatches: baselineCurrentBatches.items,
     currentBatchesTotal: baselineCurrentBatches.total,
+    // This inventory has completed attempts and a hold, with no ongoing batch.
+    projectMap: {
+      items: [],
+      total: 0,
+      page: 0,
+      pageSize: 4,
+      pages: 1,
+      unblockCount: 0,
+      unblockTargets: [],
+    },
     unblockTargets: baselineCurrentBatches.unblockTargets,
     unblockCount: baselineCurrentBatches.unblockCount,
     summary: computeSummary(prRepos, baselineRows, baselineBatches),
@@ -556,6 +583,8 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     publish: ["nihongo-renshuu"],
     releaseSettings: releases.policies.view(["nihongo-renshuu"]),
     releases: baselineReleases,
+    githubOwner: "franprince",
+    repoSlugs: { "brave-video-downloader": "video-downloader-plugin" },
     dependabot: { active: [], recent: [], deferredRepos: [] },
     apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
@@ -2573,7 +2602,7 @@ test("loopTargets scans and parses O(active) rows regardless of 2,000 closed PRs
   const origRowsForRepos = panel.metrics.rowsForRepos.bind(panel.metrics);
   const origListForRepos = worker.listForRepos.bind(worker);
   const origEligibility = worker.eligibility.bind(worker);
-  const origCodexReceipts = panel.codex.allReceipts.bind(panel.codex);
+  const origCodexReceipts = panel.protectedReviews.allReceipts.bind(panel.protectedReviews);
   const origAllByKey = worker.requests.allByKey.bind(worker.requests);
   panel.metrics.rowsForRepos = (...args) => {
     rowsForReposCalls++;
@@ -2587,7 +2616,7 @@ test("loopTargets scans and parses O(active) rows regardless of 2,000 closed PRs
     eligibilityCalls++;
     return origEligibility(...args);
   };
-  panel.codex.allReceipts = (...args) => {
+  panel.protectedReviews.allReceipts = (...args) => {
     codexReceiptsCalls++;
     return origCodexReceipts(...args);
   };
@@ -2703,6 +2732,7 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
   const worker = new Worker(q);
   const deps = new Dependencies(q.db, repos);
   const importedRepo = "imported-app";
+  const importedDepRepo = "imported-dep-app";
   const now = Date.now();
 
   // Initialize loop_pc table and its index via writer path.
@@ -2721,6 +2751,12 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
   );
   q.db.run("INSERT OR REPLACE INTO projects VALUES(?,?,?,?)", [
     importedRepo,
+    "franprince",
+    "develop",
+    now,
+  ]);
+  q.db.run("INSERT OR REPLACE INTO projects VALUES(?,?,?,?)", [
+    importedDepRepo,
     "franprince",
     "develop",
     now,
@@ -2749,7 +2785,7 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
     const insDep = q.db.prepare("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)");
     for (let i = 0; i < 200; i++) {
       insDep.run(
-        "asaichi-coffee",
+        importedDepRepo,
         100 + i,
         `dependabot/npm-${i}`,
         "b".repeat(40),
@@ -2847,9 +2883,9 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
       q.db,
       ["asaichi-coffee", "nihongo-renshuu"],
       [],
-      ["asaichi-coffee", "nihongo-renshuu", importedRepo],
+      ["asaichi-coffee", "nihongo-renshuu", importedRepo, importedDepRepo],
     );
-    expect(deps.busy("asaichi-coffee")).toBe(true);
+    expect(deps.busy(importedDepRepo)).toBe(true);
   } finally {
     q.db.query = origQuery;
   }
@@ -2859,8 +2895,8 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
   expect(result.map((r) => ({ repo: r.repo, pr: r.pr, run: r.run }))).toEqual([
     { repo: "franprince/asaichi-coffee", pr: 12, run: 120 },
     { repo: "franprince/nihongo-renshuu", pr: 14, run: 140 },
-    { repo: "franprince/asaichi-coffee", pr: 299, run: 88 },
     { repo: "franprince/imported-app", pr: 99, run: 77 },
+    { repo: "franprince/imported-dep-app", pr: 299, run: 88 },
   ]);
 
   // Verify EXPLAIN QUERY PLAN for the batches CTE query (candidates + superseding check),

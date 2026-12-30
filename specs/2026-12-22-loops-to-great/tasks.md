@@ -90,3 +90,109 @@ Local verification for 44 on e955ead passed with Bun 1.4.5, frozen install, Biom
 - [x] 46. Verify CLI timeouts, worker shutdown, pending reviews and refreshes, and run the repository gates.
 
 Local verification for 45–46 passed on Bun 1.4.5 with a frozen install, Biome, typecheck, 1,058 Bun tests and 55 PC CI tests. A clean worker exited successfully on each signal and both temporary databases passed integrity checks. Verify the published image, replica and first tick separately in production.
+
+- [x] 47. Test removal and restoration of the batch list with an already bound selector.
+
+- [x] 48. Verify shared subscription waits, per-trigger backoff, safe recovery and dashboard guidance. Run repository checks.
+
+Local verification for 48 passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,070 Bun tests and 55 PC CI tests. A temporary copy including PR #274 at 5b80b7e also passed typecheck and 321 focused tests. The provider responses were simulated. No live trigger or deployment was performed.
+
+- [x] 49. Verify Stitch integration hardening fixes (read-only policy guard, polling halt on shared cooldown, `Retry-After` persistence in `loop_effect_retries` and `loop_dismissals`, response-time cooldown anchors, terminal `refused` messages across `LoopCycle` and `LoopReview`, real `LoopCycle.advance()` approval persistence, specs, and dashboard help). Run repository checks.
+
+Local verification for 49 passed with Bun 1.4.5, Biome (`247` files clean), `tsc --noEmit`, `1,106` Bun tests across `65` files, and `56` PC CI Python tests. Provider responses were simulated; no live trigger or deployment was performed.
+
+- [x] 49 follow-up. Exercise concurrent errors, preflight and pagination cooldowns, changed import branches, malformed responses and dismissal controls. Verify operator guidance and run repository checks.
+
+Local verification for the follow-up passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,113 Bun tests and 56 PC CI tests. The full Bun suite ran in an isolated checkout. Stitch requests used simulated responses. No production rollout.
+
+## Project review preferences
+
+- [x] Route review and scope through the saved preference without replay.
+- [x] Apply and verify the rolling local limit and usage counts.
+- [x] Document behavior and local validation.
+
+Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,140 Bun tests and 56 offline PC tests. Chromium preview covered project selection, section navigation, save and reload, switching back from the batch model selector, unsaved edits and widths from 320 to 1350 px. Provider calls were simulated. No deployment or production setting change.
+
+## Loop providers by role
+
+- [x] Implement and test provider controls.
+- [x] Verify documentation and local gates. Track rollout separately in the PR delivery.
+
+Local checks covered 1,146 Bun tests and 56 PC CI tests. A Chromium preview verified switching all six projects, keeping one role unchanged, reloading and individual settings at widths from 320 to 1350 px. Production activation requires updating the PC service between jobs before selecting the new roles.
+
+## Recovery from stalled reviews
+
+- [x] Verified timeout consent, late results, restart safety, Codex handoff, CI expiry, linked PR actions and dashboard states. Local checks passed with 1,150 Bun tests, 56 PC CI tests, Biome and TypeScript.
+
+Production rollout is separate. Deploy worker and dashboard after CI and verify the existing batch without requesting a retry.
+
+## Interactive preemption of background Loops inference
+
+- [x] Preempt in-flight direct API inference (`loopOpinion()`) on **Actualizar loops** (`requestSync()`) and accepted manual Loops mutations (`queued`, `saved`, `retried`, `cancelled`) while preserving single-writer serialization and Stitch sync coalescing.
+- [x] Roll back uncommitted `loop_decisions` (`result IS NULL`) and `loop_effects` (`unknown`) claims on cooperative abort while preserving `loop_model_calls` budget accounting, keeping real timeouts unconfirmed, and letting already-sent Claude routine triggers finish within their 30-second timeout.
+- [x] Update the Loops spec, implementation plan, spec index, README operator guide, and dashboard help (`#help`) to document preemption behavior, `loop_model_calls` accounting, and in-flight routine completion.
+
+Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript (`tsc --noEmit`), `1,167` Bun tests (`18,072` assertions across `66` files), and `56` PC CI Python tests. Provider responses were simulated; production worker and dashboard rollout is separate.
+
+## Automatic progress across projects
+
+- [x] Verify four independent project checks, a lower configured limit and one wake per fresh admission after release.
+- [x] Verify rotation under simultaneous direct and subscription budgets.
+- [x] Reproduce the blocked recovery cycle and test admission with current evidence.
+- [x] Check the displayed waits, operator documentation and repository gates.
+
+Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 Bun tests and 73 offline PC CI tests. The tests simulated provider responses. Production rollout and verification remain separate.
+
+- [x] Reproduce a suppressed repair, test same-head deduplication across restarts, saturated capacity and automatic start resumption.
+
+## Shared repository turn
+
+- [x] Serialize project work across timers, including PC pickup and scope evaluation. Verify batch grouping, sequential Loop approvals and independent projects locally. Worker deployment remains separate.
+
+## Review of withdrawn test edits
+
+- [x] Exercise distinct assertions, missing historical evidence, current edits, renames and unchanged tests. Verify evidence remains advisory, with no change to review, repair or CI authorization.
+
+## Parameterized interaction tests
+
+- [x] Verify rejected cases, new inputs, repeated and reordered values, missing historical evidence, disabled tests and incomplete callbacks.
+- [x] Verify a confirmed reminder can reach fresh review only for previously missed evidence on the matching component.
+
+- [x] Verify pytest literal messages, old baselines, a change of quoting, duplicate checks, missing comparisons, incomplete guards and removal of message validation.
+
+## Shared project turns
+
+- [x] Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
+
+## Independent task selection
+
+- [x] Verify an independent start with two parked sources and no start during active CI, a pending retry or an unresolved dispatch.
+
+## Pending regression evidence on a completed task
+
+- [x] Reproduce and cover the missed reminder on a reviewed revision, with single delivery and no CI, merge or task changes on insufficient evidence.
+
+- [x] Exercise a saved wait after a delayed publication window on both the original and a new base. Check one delivery, no session replay and no reminder with missing proof.
+
+## Independent PR review and evidence renewal
+
+- [x] Exercise exact expiry, renewal, no duplicate inference, read-only dispatch and withdrawn edits with and without functional tests.
+
+Local verification passed on Bun 1.4.5 with the frozen install, strict Biome checks, typechecking, 1,452 Bun tests and 105 PC CI tests. Production rollout is verified separately.
+
+## Consistent project imports
+
+- [x] Verify identical capabilities for migrated, new and reimported projects across restarts.
+- [x] Verify safe removal and recovery for paused or conflicting registrations.
+- [x] Exercise consistent project selection, CI and runner policy across the worker, panel and PC.
+- [x] Update operator guidance and run the offline checks.
+
+Verified locally on develop `f7311e8e` with Bun 1.4.5, frozen dependencies, strict Biome, TypeScript, 1,470 Bun tests and 107 offline PC tests. The import scenarios use simulated Stitch and GitHub responses. Deploy the worker, dashboard, PC agent and routing timer together during a separate rollout.
+
+## Shared project and review workflow
+
+- [x] Verify import, removal, reimport and restart, a fresh PC review without remote credentials, and switching providers during an outstanding review.
+
+## Review module boundary
+
+- [x] Check the source boundary, public settings, private snapshot scope, dashboard asset bundle and offline PC dispatcher. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.

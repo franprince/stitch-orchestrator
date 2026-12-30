@@ -1,7 +1,7 @@
-import { apiQuotas } from "./api-quotas";
 import type { Dependency } from "./dependency-review";
 import { type API, githubRetryAt } from "./github";
 import { fullName } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
 import { oid } from "./review-patch";
 
 // Match whole records in the pinned develop...head diff. The only

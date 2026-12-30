@@ -1,9 +1,20 @@
-"""Asaichi production verification. Never write to main or trigger deployment."""
+"""Pinned production verification. Never write to main or trigger deployment."""
 import base64
 import hashlib
 import re
 
-REPO = "franprince/asaichi-coffee"
+import json
+from pathlib import Path
+
+# This verifier also runs independently with only the standard library.
+_catalog = Path(__file__).resolve().with_name("project-profiles.json")
+if not _catalog.is_file():
+    _catalog = _catalog.parent.parent.parent / "src" / "project-profiles.json"
+_projects = json.loads(_catalog.read_text())["projects"]
+RUNNER, = (key for key, value in _projects.items() if value.get("releaseRunner"))
+RELEASE = _projects[RUNNER]
+
+REPO = RELEASE["releaseOwner"] + "/" + RUNNER
 STORE = ".github/workflows/checks.yml"
 SMOKE = ".github/workflows/post-deploy-smoke.yml"
 SOURCES = {
@@ -15,7 +26,7 @@ JOBS = {STORE: {"Verify", "Security audit", "Integration tests", "Container imag
         SMOKE: {SMOKE_JOB}}
 ALL = JOBS[STORE] | JOBS[SMOKE]
 LABEL = "${{ format('stitch-pc-{0}', github.run_id) }}"
-GUARD = "${{ github.repository == 'franprince/asaichi-coffee' && github.event.repository.private == true && github.actor == github.repository_owner && vars.BACKUP_GATED_DEPLOY != 'true' }}"
+GUARD = "${{ github.repository == '" + REPO + "' && github.event.repository.private == true && github.actor == github.repository_owner && vars.BACKUP_GATED_DEPLOY != 'true' }}"
 
 
 def require(ok):
@@ -46,11 +57,12 @@ def runs(sha, get):
     return result["workflow_runs"]
 
 
-def jobs(run, names, get):
+def jobs(run, names, get, *, partial=False):
     data = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (run["id"], run["run_attempt"]))
     rows = data["jobs"]
-    require(len(rows) == data["total_count"] == len(names)
-            and {j["name"] for j in rows} == names
+    seen = {j["name"] for j in rows}
+    require(len(rows) == data["total_count"] == len(seen)
+            and (seen <= names if partial else seen == names)
             and all(j["run_id"] == run["id"] and j["head_sha"] == run["head_sha"]
                     and j["run_attempt"] == run["run_attempt"] for j in rows))
     return rows
@@ -110,7 +122,7 @@ def definition(q, branch, get):
                   r"\1        with:" + "\n          ref: " + q["merge"] + "\n", body)
     body = body.replace("${{ github.event.pull_request.base.sha || github.event.before }}", q["main"])
     require(body.count(GUARD) == body.count(LABEL) == body.count("ref: " + q["merge"]) == 5)
-    return ("name: Asaichi production verification\non:\n  push:\n    branches: [" + branch +
+    return ("name: " + RELEASE["verificationName"] + "\non:\n  push:\n    branches: [" + branch +
             "]\npermissions:\n  contents: read\njobs:\n" + body)
 
 
@@ -120,11 +132,38 @@ def prepare(q, branch, get, write):
     require(commit["sha"] == q["merge"])
     tree = write("/git/trees", {"base_tree": commit["tree"]["sha"], "tree": [
         {"path": STORE, "mode": "100644", "type": "blob", "content": workflow}]})
-    return write("/git/commits", {"message": "ci: verify Asaichi production " + q["merge"],
+    return write("/git/commits", {"message": "ci: verify " + RUNNER + " production " + q["merge"],
                                   "tree": tree["sha"], "parents": [q["merge"]]})["sha"]
 
 
-def inspect_run(q, branch, head, get):
+def verify_failure(rows, label, *, pending=False):
+    """Only Verify failed, so its dependent production smoke job never ran."""
+    runners = set()
+    for job in rows:
+        require(job["labels"] == [label])
+        if pending and job["name"] in JOBS[STORE] - {"Verify"} and job["conclusion"] is None:
+            require(job["status"] in ("queued", "in_progress"))
+            continue
+        require(job["status"] == "completed")
+        if job["name"] == SMOKE_JOB:
+            require(job["conclusion"] == "skipped" and job["steps"] == []
+                    and job["runner_id"] in (None, 0) and job["runner_name"] in (None, ""))
+            continue
+        runner = job["runner_id"]
+        require(type(runner) is int and runner > 0 and runner not in runners
+                and re.fullmatch(r"stitch-[a-f0-9]{16}", job["runner_name"] or "")
+                and any(s["name"].startswith("Run actions/checkout@") and s["conclusion"] == "success"
+                        for s in job["steps"]))
+        runners.add(runner)
+        failures = [(s["name"], s["conclusion"]) for s in job["steps"]
+                    if s["conclusion"] not in ("success", "skipped")]
+        if job["name"] == "Verify":
+            require(job["conclusion"] == "failure" and failures == [("Run bun run verify", "failure")])
+        else:
+            require(job["conclusion"] == "success" and not failures)
+
+
+def inspect_run(q, branch, head, get, recheck=None):
     require(re.fullmatch("[a-f0-9]{40}", head))
     commit = get("/git/commits/" + head)
     require([p["sha"] for p in commit["parents"]] == [q["merge"]])
@@ -132,32 +171,45 @@ def inspect_run(q, branch, head, get):
     raw = base64.b64decode(get("/contents/" + STORE + "?ref=" + head)["content"])
     require(raw == definition(q, branch, get).encode())
     found = runs(head, get)
-    require(found)
     require(len(found) == 1)
     run = found[0]
-    require(matches(run, branch, head) and run["path"] == STORE and run["run_attempt"] == 1)
+    require(matches(run, branch, head) and run["path"] == STORE
+            and type(run["id"]) is int and run["id"] > 0
+            and type(run["run_attempt"]) is int and run["run_attempt"] in (1, 2))
     label = "stitch-pc-%d" % run["id"]
     complete = run["status"] == "completed"
-    rows = jobs(run, ALL, get) if complete else pending(run, get)
+    if run["run_attempt"] == 2:
+        require(recheck is not None and run["id"] == q["recheckRun"]
+                and recheck.is_file() and recheck.read_text() == head)
+    rows = jobs(run, ALL, get, partial=not complete)
+    if complete and run["conclusion"] == "failure":
+        require(run["run_attempt"] == 1 and recheck is not None and run["id"] == q["recheckRun"])
+        verify_failure(rows, label)
+        if recheck.exists():
+            require(recheck.read_text() == head)
+            return None, None
+        return "rerun", run["id"]
+    require(complete or (run["status"] in ("queued", "in_progress", "pending") and run["conclusion"] is None))
+    if not complete and run["run_attempt"] == 2 and any(j["conclusion"] == "failure" for j in rows):
+        # GitHub keeps the run open until all independent store jobs finish.
+        # They share one label with smoke, so reject any runnable smoke job.
+        require(JOBS[STORE] <= {j["name"] for j in rows})
+        verify_failure(rows, label, pending=True)
+        return next_runner(rows, label)
     for job in rows:
         require(job["labels"] == [label] and job["conclusion"] in (None, "success"))
         if job["conclusion"] == "success":
-            require(job["runner_name"].startswith("stitch-") and job["steps"])
+            require(job["status"] == "completed" and job["runner_name"].startswith("stitch-") and job["steps"])
     if complete:
         require(run["conclusion"] == "success" and all(j["conclusion"] == "success" for j in rows))
         return "done", run["id"]
+    return next_runner(rows, label)
+
+
+def next_runner(rows, label):
     if any(j["status"] == "queued" for j in rows) and not any(j["status"] == "in_progress" for j in rows):
         return "vm", label
     return None, None
-
-
-def pending(run, get):
-    data = get("/actions/runs/%d/jobs?per_page=100" % run["id"])
-    rows = data["jobs"]
-    require(len(rows) == data["total_count"] == len({j["name"] for j in rows})
-            and all(j["name"] in ALL and j["run_id"] == run["id"] and j["run_attempt"] == 1
-                    and j["head_sha"] == run["head_sha"] for j in rows))
-    return rows
 
 
 def process(q, home, api, billing, live, run_vm, finish):
@@ -182,7 +234,26 @@ def process(q, home, api, billing, live, run_vm, finish):
         write("/git/refs", {"ref": "refs/heads/" + branch, "sha": head})
         return "submitted"
     head = receipt.read_text()
-    action, target = inspect_run(q, branch, head, get)
+    allowed = q.get("recheckRun")
+    recheck = receipts / ("recheck-%d" % allowed) if type(allowed) is int and allowed > 0 else None
+    action, target = inspect_run(q, branch, head, get, recheck)
+    if action == "rerun":
+        identity(q, get)
+        require(get("/git/ref/heads/" + branch)["object"]["sha"] == head)
+        # A run may have advanced while we were checking the first attempt.
+        latest = get("/actions/runs/%d" % target)
+        require(matches(latest, branch, head) and latest["path"] == STORE and latest["id"] == target
+                and latest["run_attempt"] == 1 and latest["status"] == "completed"
+                and latest["conclusion"] == "failure")
+        require(live() == q)
+        # A lost response or concurrent poll must never issue another full rerun.
+        try:
+            with recheck.open("x") as file:
+                file.write(head)
+        except FileExistsError:
+            return "waiting"
+        write("/actions/runs/%d/rerun" % target, None)
+        return "submitted"
     if action:
         require(live() == q)
         identity(q, get)

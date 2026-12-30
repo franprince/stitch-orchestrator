@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createAbortingLimiter, createLimiter, mapWithConcurrency } from "./concurrency";
+import {
+  createAbortingLimiter,
+  createLimiter,
+  mapWithConcurrency,
+  runOrderedWithConcurrency,
+} from "./concurrency";
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -233,5 +238,219 @@ describe("mapWithConcurrency", () => {
       () => stop,
     );
     expect(started).toEqual([0, 1]);
+  });
+});
+
+describe("runOrderedWithConcurrency", () => {
+  test("starts next item immediately without chunk barriers and consumes in deterministic index order", async () => {
+    const items = [0, 1, 2, 3, 4, 5];
+    const started: number[] = [];
+    const consumed: number[] = [];
+    let active = 0;
+    let peak = 0;
+
+    await runOrderedWithConcurrency(
+      items,
+      3,
+      async (item) => {
+        started.push(item);
+        active++;
+        peak = Math.max(peak, active);
+        const delay = item === 0 ? 35 : (items.length - item) * 2;
+        await Bun.sleep(delay);
+        active--;
+        return item * 10;
+      },
+      (value) => {
+        consumed.push(value);
+        return "continue";
+      },
+      { maxAhead: () => items.length },
+    );
+
+    expect(peak).toBe(3);
+    expect(consumed).toEqual([0, 10, 20, 30, 40, 50]);
+    expect(started.slice(0, 3)).toEqual([0, 1, 2]);
+  });
+
+  test("stops scheduling and aborts in-flight signal when consume returns stop", async () => {
+    const started: number[] = [];
+    const consumed: number[] = [];
+    let sawAbort = false;
+
+    await runOrderedWithConcurrency(
+      [0, 1, 2, 3, 4, 5, 6, 7],
+      3,
+      async (n, _index, signal) => {
+        started.push(n);
+        await Bun.sleep(n === 0 ? 5 : 25);
+        if (signal.aborted) sawAbort = true;
+        return n;
+      },
+      (n) => {
+        consumed.push(n);
+        return n === 0 ? "stop" : "continue";
+      },
+    );
+
+    expect(consumed).toEqual([0]);
+    expect(started).toEqual([0, 1, 2]);
+    expect(sawAbort).toBe(true);
+  });
+
+  test("ignores lower-priority errors when an earlier item stops, and propagates errors ahead of stop", async () => {
+    const consumed: number[] = [];
+    await runOrderedWithConcurrency(
+      [0, 1, 2],
+      3,
+      async (n) => {
+        if (n === 1) throw Error("lower-priority boom");
+        await Bun.sleep(10);
+        return n;
+      },
+      (n) => {
+        consumed.push(n);
+        return n === 0 ? "stop" : "continue";
+      },
+    );
+    expect(consumed).toEqual([0]);
+
+    await expect(
+      runOrderedWithConcurrency(
+        [0, 1, 2],
+        3,
+        async (n) => {
+          if (n === 1) throw Error("needed-item boom");
+          await Bun.sleep(5);
+          return n;
+        },
+        (n) => (n === 2 ? "stop" : "continue"),
+      ),
+    ).rejects.toThrow("needed-item boom");
+  });
+
+  test("does not deadlock when 5 items settle in the same tick with index 0 last and more items remain", async () => {
+    const items = [0, 1, 2, 3, 4, 5];
+    const gates = items.map(() => deferred<void>());
+    const consumed: number[] = [];
+
+    const run = runOrderedWithConcurrency(
+      items,
+      5,
+      async (n) => {
+        await gates[n].promise;
+        return n;
+      },
+      (n) => {
+        consumed.push(n);
+        return "continue";
+      },
+    );
+
+    // Wait a tick for the 5 workers to claim indices 0..4 and suspend on their gates.
+    await Promise.resolve();
+    gates[5].resolve();
+    // Resolve 1..4 before 0 in the same turn so index 0 settles while the
+    // initial drain from index 1 has already exited its loop.
+    gates[1].resolve();
+    gates[2].resolve();
+    gates[3].resolve();
+    gates[4].resolve();
+    gates[0].resolve();
+
+    const status = await Promise.race([run.then(() => "done"), Bun.sleep(250).then(() => "hung")]);
+    expect(status).toBe("done");
+    expect(consumed).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  test("re-evaluates shouldSkip before propagating speculative errors and still propagates non-skipped errors", async () => {
+    type Candidate = { id: number; isolated: boolean };
+    const gate0 = deferred<void>();
+    const gate1 = deferred<void>();
+    const gate2 = deferred<void>();
+    let firstSelected = false;
+    const consumed: number[] = [];
+    const started: number[] = [];
+
+    const run = runOrderedWithConcurrency<Candidate, number>(
+      [
+        { id: 0, isolated: false },
+        { id: 1, isolated: true },
+        { id: 2, isolated: false },
+      ],
+      3,
+      async (item) => {
+        started.push(item.id);
+        if (item.id === 0) await gate0.promise;
+        if (item.id === 1) {
+          await gate1.promise;
+          throw Error("speculative isolated boom");
+        }
+        if (item.id === 2) await gate2.promise;
+        return item.id;
+      },
+      (id) => {
+        consumed.push(id);
+        if (id === 0) firstSelected = true;
+        return "continue";
+      },
+      { shouldSkip: (item) => firstSelected && item.isolated },
+    );
+
+    // Wait for all 3 candidates to be dispatched speculatively while firstSelected is false.
+    await Promise.resolve();
+    expect(started).toEqual([0, 1, 2]);
+
+    // Item 1 fails speculatively before item 0 completes and enables skipping isolated items.
+    gate1.resolve();
+    await Promise.resolve();
+    gate0.resolve();
+    gate2.resolve();
+
+    await run;
+    expect(consumed).toEqual([0, 2]);
+
+    // Non-skipped errors must still propagate even after an earlier item enabled shouldSkip.
+    const g0 = deferred<void>();
+    const g1 = deferred<void>();
+    const g2 = deferred<void>();
+    let selected = false;
+    const consumed2: number[] = [];
+
+    const failingRun = runOrderedWithConcurrency<Candidate, number>(
+      [
+        { id: 0, isolated: false },
+        { id: 1, isolated: true },
+        { id: 2, isolated: false },
+      ],
+      3,
+      async (item) => {
+        if (item.id === 0) await g0.promise;
+        if (item.id === 1) {
+          await g1.promise;
+          throw Error("skipped isolated boom");
+        }
+        if (item.id === 2) {
+          await g2.promise;
+          throw Error("non-skipped boom");
+        }
+        return item.id;
+      },
+      (id) => {
+        consumed2.push(id);
+        if (id === 0) selected = true;
+        return "continue";
+      },
+      { shouldSkip: (item) => selected && item.isolated },
+    );
+
+    await Promise.resolve();
+    g1.resolve();
+    g2.resolve();
+    await Promise.resolve();
+    g0.resolve();
+
+    await expect(failingRun).rejects.toThrow("non-skipped boom");
+    expect(consumed2).toEqual([0]);
   });
 });

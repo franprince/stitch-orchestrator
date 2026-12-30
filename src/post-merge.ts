@@ -1,4 +1,7 @@
+import { attemptJobsPath } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
+import { projectProfile } from "./project-profiles";
 import { fullName } from "./queue";
 import { digest, validSha } from "./release-recovery";
 
@@ -88,9 +91,7 @@ function summarize(job: ActionsJob): Job {
 
 type Evidence = { run: Run; workflow: Workflow; refused: number[] };
 async function inspect(api: API, run: Run): Promise<Evidence> {
-  const result = await api(
-    "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-  );
+  const result = await api(attemptJobsPath(run.id, run.run_attempt));
   const rows: ActionsJob[] = result.jobs;
   requireEvidence(Array.isArray(rows) && rows.length === result.total_count);
   const refused: number[] = [];
@@ -136,7 +137,7 @@ function retryRef(repo: string, prefix: string, source: Evidence[]) {
     )
       return;
   }
-  if (repo === "asaichi-coffee") {
+  if (projectProfile(repo).releaseRunner) {
     if (
       source.length !== 2 ||
       source[0].run.path !== ".github/workflows/checks.yml" ||
@@ -176,8 +177,8 @@ async function workflows(api: API, repo: string, sha: string, ref: string, verif
           (r) =>
             r.head_sha === head &&
             r.head_repository.private &&
-            r.actor?.login === "franprince" &&
-            r.triggering_actor?.login === "franprince",
+            r.actor?.login === GITHUB_OWNER &&
+            r.triggering_actor?.login === GITHUB_OWNER,
         ),
     );
     const commit = await api("git/commits/" + head);
@@ -203,9 +204,9 @@ export async function readPostMerge(repo: string, branch: Branch, api: API): Pro
     throw error;
   }
   const { commit } = tip;
-  // Nihongo's semantic-release fast-forwards main with a single generated child.
+  // A semantic release fast-forwards main with a single generated child.
   const semantic =
-    repo === "nihongo-renshuu" &&
+    projectProfile(repo).release?.kind === "semantic" &&
     branch === "main" &&
     commit.parents?.length === 1 &&
     commit.commit?.message?.startsWith("chore(release):");
@@ -213,7 +214,7 @@ export async function readPostMerge(repo: string, branch: Branch, api: API): Pro
   requireEvidence(validSha(sha));
   const prefix = "stitch-pc/post-" + branch + "-" + sha;
   let source = await workflows(api, repo, sha, branch, false);
-  if (!source.length && repo !== "asaichi-coffee")
+  if (!source.length && !projectProfile(repo).releaseRunner)
     source = await workflows(api, repo, sha, prefix, true);
   const ref = retryRef(repo, prefix, source);
   const retry = ref ? await workflows(api, repo, sha, ref, true) : [];

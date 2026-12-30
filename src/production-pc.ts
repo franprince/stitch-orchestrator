@@ -2,15 +2,17 @@
 // completed Actions run. Re-read all evidence with the worker's own client.
 import type { Database } from "bun:sqlite";
 import { actionsRunUrl } from "./ci";
-import { checks } from "./ci-config";
+import { attemptJobsPath, checks } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import { type API, github } from "./github";
 import { refusedJobs } from "./pc-ci";
 import { productionRequest } from "./pc-queue";
+import { projectProfile, releaseRunner } from "./project-profiles";
 import { fullName, openDatabase } from "./queue";
 import { digest, mergeOf, samePull, validSha } from "./release-recovery";
 import { Releases } from "./releases";
 
-const repo = "asaichi-coffee";
+const repo = releaseRunner;
 const store = ".github/workflows/checks.yml";
 const smoke = ".github/workflows/post-deploy-smoke.yml";
 const smokeName = "Post-deploy smoke";
@@ -19,7 +21,36 @@ type Request = NonNullable<ReturnType<typeof productionRequest>>;
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 
 function validate(ok: unknown): asserts ok {
-  if (!ok) throw Error("Unverified Asaichi production evidence");
+  if (!ok) throw Error("Unverified production evidence");
+}
+
+type PushRun = {
+  id: number;
+  run_attempt: number;
+  head_branch: string;
+  head_sha: string;
+  event: string;
+  path: string;
+  head_repository: { full_name: string; private: boolean };
+  actor: { login: string };
+  triggering_actor: { login: string };
+  status: string;
+  conclusion: string;
+};
+
+function verifyPush(run: PushRun, sha: string, branch: string) {
+  validate(
+    run?.head_branch === branch &&
+      run.head_sha === sha &&
+      run.event === "push" &&
+      run.head_repository?.full_name === fullName(repo) &&
+      run.head_repository.private === true &&
+      run.actor?.login === GITHUB_OWNER &&
+      run.triggering_actor?.login === GITHUB_OWNER &&
+      positive(run.id) &&
+      positive(run.run_attempt) &&
+      run.status === "completed",
+  );
 }
 
 async function pushRuns(api: API, sha: string, branch: string) {
@@ -27,21 +58,9 @@ async function pushRuns(api: API, sha: string, branch: string) {
   validate(
     Array.isArray(result.workflow_runs) && result.total_count === result.workflow_runs.length,
   );
-  for (const run of result.workflow_runs) {
-    validate(
-      run.head_branch === branch &&
-        run.head_sha === sha &&
-        run.event === "push" &&
-        run.head_repository?.full_name === fullName(repo) &&
-        run.head_repository.private === true &&
-        run.actor?.login === "franprince" &&
-        run.triggering_actor?.login === "franprince" &&
-        positive(run.id) &&
-        positive(run.run_attempt) &&
-        run.status === "completed",
-    );
-  }
-  return result.workflow_runs;
+  const runs: PushRun[] = result.workflow_runs;
+  for (const run of runs) verifyPush(run, sha, branch);
+  return runs;
 }
 
 async function sourceBranch(api: API, q: Request) {
@@ -50,12 +69,10 @@ async function sourceBranch(api: API, q: Request) {
   const key: number[] = [];
   let refused = false;
   for (const path of [store, smoke]) {
-    const run = runs.find((r: { path: string }) => r.path === path);
+    const run = runs.find((r) => r.path === path);
     validate(run);
     key.push(run.id, run.run_attempt);
-    const jobs = await api(
-      "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-    );
+    const jobs = await api(attemptJobsPath(run.id, run.run_attempt));
     const required = path === store ? checks[repo] : [smokeName];
     validate(jobs.total_count === required.length && jobs.jobs.length === required.length);
     if (run.conclusion === "success") {
@@ -83,7 +100,11 @@ async function sourceBranch(api: API, q: Request) {
 // job dependencies and checkouts. Only the release-specific IDs may vary.
 export function approvedWorkflow(text: string, branch: string, merge: string, base: string) {
   const prefix =
-    "name: Asaichi production verification\non:\n  push:\n    branches: [" + branch + "]\n";
+    "name: " +
+    projectProfile(repo).verificationName +
+    "\non:\n  push:\n    branches: [" +
+    branch +
+    "]\n";
   if (!text.startsWith(prefix) || !validSha(merge) || !validSha(base)) return false;
   const body = text.slice(prefix.length);
   if (
@@ -104,8 +125,8 @@ type Job = {
   head_sha: string;
   status: string;
   conclusion: string;
-  runner_name: string;
-  runner_id: number;
+  runner_name: string | null;
+  runner_id: number | null;
   labels: string[];
   steps: { name: string; conclusion: string }[];
 };
@@ -129,29 +150,109 @@ const steps: Record<string, string[]> = {
     "Run post-deploy smoke suite",
   ],
 };
-export function verifyJobs(rows: Job[], run: number, head: string) {
+type Evidence = "initial" | "failed" | "recheck";
+
+export function verifyJobs(rows: Job[], run: number, head: string, expected: Evidence = "initial") {
   validate(
-    rows.length === names.length && new Set(rows.map((j) => j.runner_id)).size === names.length,
+    Array.isArray(rows) &&
+      rows.length === names.length &&
+      new Set(rows.map((j) => j.runner_id)).size === names.length,
   );
   for (const name of names) {
     const job = rows.find((j) => j.name === name);
     validate(
       job?.run_id === run &&
-        job.run_attempt === 1 &&
+        job.run_attempt === (expected === "recheck" ? 2 : 1) &&
         job.head_sha === head &&
         job.status === "completed" &&
-        job.conclusion === "success" &&
-        positive(job.runner_id) &&
-        /^stitch-[a-f0-9]{16}$/.test(job.runner_name) &&
-        job.labels.length === 1 &&
+        Array.isArray(job.steps) &&
+        job.labels?.length === 1 &&
         job.labels[0] === "stitch-pc-" + run,
     );
-    const passed = job.steps.filter((s) => s.conclusion === "success").map((s) => s.name);
+    if (expected === "failed" && name === smokeName) {
+      validate(
+        job.conclusion === "skipped" &&
+          (job.runner_id === null || job.runner_id === 0) &&
+          (job.runner_name === null || job.runner_name === "") &&
+          job.steps.length === 0,
+      );
+      continue;
+    }
     validate(
-      passed.some((s) => s.startsWith("Run actions/checkout@")) &&
-        steps[name].every((s) => passed.includes(s)),
+      job.runner_id !== null &&
+        positive(job.runner_id) &&
+        /^stitch-[a-f0-9]{16}$/.test(job.runner_name ?? ""),
     );
+    const passed = job.steps.filter((s) => s.conclusion === "success").map((s) => s.name);
+    validate(passed.some((s) => s.startsWith("Run actions/checkout@")));
+    const failed = job.steps.filter(
+      (s) => s.conclusion !== "success" && s.conclusion !== "skipped",
+    );
+    if (expected === "failed" && name === "Verify") {
+      validate(
+        job.conclusion === "failure" &&
+          failed.length === 1 &&
+          failed[0].name === "Run bun run verify" &&
+          failed[0].conclusion === "failure",
+      );
+    } else {
+      validate(
+        job.conclusion === "success" &&
+          !failed.length &&
+          steps[name].every((s) => passed.includes(s)),
+      );
+    }
   }
+}
+
+export async function verifyProductionRun(
+  api: API,
+  id: number,
+  head: string,
+  branch: string,
+  recheckRun?: number,
+) {
+  const runs = await pushRuns(api, head, branch);
+  const run = runs[0];
+  validate(
+    runs.length === 1 &&
+      run.id === id &&
+      run.path === store &&
+      run.conclusion === "success" &&
+      (run.run_attempt === 1 || (run.run_attempt === 2 && recheckRun === id)),
+  );
+
+  // The approval is tied to one failed run. Never combine evidence from two attempts.
+  if (run.run_attempt === 2) {
+    const first: PushRun = await api("actions/runs/" + id + "/attempts/1");
+    verifyPush(first, head, branch);
+    validate(
+      first.id === id &&
+        first.run_attempt === 1 &&
+        first.path === store &&
+        first.conclusion === "failure",
+    );
+    const previous = await api(attemptJobsPath(id, 1));
+    validate(previous.total_count === names.length);
+    verifyJobs(previous.jobs, id, head, "failed");
+  }
+  const jobs = await api(attemptJobsPath(id, run.run_attempt));
+  validate(jobs.total_count === names.length);
+  verifyJobs(jobs.jobs, id, head, run.run_attempt === 2 ? "recheck" : "initial");
+  const url = actionsRunUrl(repo, { id });
+  validate(url);
+  if (run.run_attempt === 1) return url;
+
+  // The second attempt must still be current after reading both sets of jobs.
+  const latest = await pushRuns(api, head, branch);
+  validate(
+    latest.length === 1 &&
+      latest[0].id === id &&
+      latest[0].path === store &&
+      latest[0].run_attempt === 2 &&
+      latest[0].conclusion === "success",
+  );
+  return url + "/attempts/2";
 }
 
 export async function complete(
@@ -180,15 +281,6 @@ export async function complete(
       pr.head.repo.private === true,
   );
   const branch = await sourceBranch(api, q);
-  const runs = await pushRuns(api, head, branch);
-  const run = runs[0];
-  validate(
-    runs.length === 1 &&
-      run.id === id &&
-      run.run_attempt === 1 &&
-      run.path === store &&
-      run.conclusion === "success",
-  );
   const ref = await api("branches/" + branch);
   validate(
     ref.commit.sha === head &&
@@ -199,9 +291,7 @@ export async function complete(
   validate(
     approvedWorkflow(Buffer.from(source.content, "base64").toString(), branch, merge, q.main),
   );
-  const jobs = await api("actions/runs/" + id + "/attempts/1/jobs?per_page=100");
-  validate(jobs.total_count === names.length);
-  verifyJobs(jobs.jobs, id, head);
+  const ciUrl = await verifyProductionRun(api, id, head, branch, q.recheckRun);
   // A hosted retry during verification invalidates the old pair of attempts.
   validate((await sourceBranch(api, q)) === branch);
   const main = (await api("branches/main")).commit;
@@ -212,7 +302,7 @@ export async function complete(
         JSON.stringify(r.listRecentPerRepo([repo], 1)[0]) === original &&
         !r.listActive([repo]).length,
     );
-    x.ciUrl = actionsRunUrl(repo, run);
+    x.ciUrl = ciUrl;
     r.save(x, "done", "PC · Store checks y Post-deploy smoke pasaron en el commit publicado.");
   }).immediate();
 }

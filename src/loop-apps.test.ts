@@ -106,7 +106,11 @@ function fixture() {
       undefined,
       {
         repos: registry.repos,
-        cycle: { google: registry.api, batches: enabled, env: { OPENAI_API_KEY: "test" } },
+        cycle: {
+          google: registry.api,
+          writer: (r) => enabled.includes(r),
+          env: { OPENAI_API_KEY: "test" },
+        },
         env: { OPENAI_API_KEY: "test" },
         request: (async (_url: string) =>
           Response.json({

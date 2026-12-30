@@ -1,20 +1,28 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { runOrderedWithConcurrency } from "./concurrency";
+import { GITHUB_OWNER } from "./config";
 import { dependencyCI, type FailedJob } from "./dependency-ci";
 import { type DependencyFile, diagnosis, failureKey } from "./dependency-diagnosis";
 import { sensitivePatch } from "./eligibility";
 import { type API, changesRequested, dependencyAPI } from "./github";
 import { ownRepo } from "./loop-api";
-import { fingerprint, LoopEffects } from "./loop-effects";
 import { projectName } from "./onboard";
+import { rotateProjects } from "./project-planner";
+import { verifiedProjects } from "./project-registry";
 import { fullName } from "./queue";
 import { ReviewControls } from "./quota";
+import { pcReviewBlocked } from "./repo-turns";
+import { workstationProvider } from "./review/contract";
+import { fingerprint, LoopEffects, pcOfferCutoff } from "./review/receipts";
+import { rejectionLabel } from "./review/review-report";
 import { oid, type Patch } from "./review-patch";
-import { rejectionLabel } from "./review-report";
 
 export type Dependency = { repo: string; pr: number; branch: string; base: string; head: string };
 export const subject = (x: Dependency) => x.repo + "/" + x.pr;
 export function projects(db: Database, enabled: string[]) {
+  const members = verifiedProjects(db);
+  if (members) return new Set(members.map((r) => r.repo));
   const imports = db
     .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_imports'")
     .get()
@@ -62,15 +70,23 @@ export function candidate(p: any, repo: string) {
 export async function current(api: API, x: Dependency) {
   const p = await api("pulls/" + x.pr);
   if (
-    candidate(p, x.repo) &&
-    p.number === x.pr &&
-    p.merged === false &&
-    p.head.ref === x.branch &&
-    p.head.sha === x.head &&
-    !(await changesRequested(api, x.pr)) &&
-    (await api("branches/develop")).commit.sha === x.base
+    !(
+      candidate(p, x.repo) &&
+      p.number === x.pr &&
+      p.merged === false &&
+      p.head.ref === x.branch &&
+      p.head.sha === x.head
+    )
   )
-    return p;
+    return;
+  const [blockedResult, branchResult] = await Promise.allSettled([
+    changesRequested(api, x.pr),
+    api("branches/develop"),
+  ]);
+  if (blockedResult.status === "rejected") throw blockedResult.reason;
+  if (blockedResult.value) return;
+  if (branchResult.status === "rejected") throw branchResult.reason;
+  if (branchResult.value.commit.sha === x.base) return p;
 }
 
 const manifest =
@@ -119,7 +135,12 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
   const p = await current(api, x);
   if (!p || !(p.commits > 0 && p.commits <= 100 && p.changed_files > 0 && p.changed_files <= 100))
     return;
-  const commits = await api("pulls/" + x.pr + "/commits?per_page=100");
+  const [commitsResult, diffResult] = await Promise.allSettled([
+    api("pulls/" + x.pr + "/commits?per_page=100"),
+    api("compare/" + x.base + "..." + x.head + "?per_page=1"),
+  ]);
+  if (commitsResult.status === "rejected") throw commitsResult.reason;
+  const commits = commitsResult.value;
   if (!Array.isArray(commits) || commits.length !== p.commits || commits.at(-1)?.sha !== x.head)
     return;
   let previous: string | undefined;
@@ -131,7 +152,7 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     )
       return;
     if (!bot(c.author) || c.parents?.length !== 1) {
-      if (!previous || c.author?.login !== "franprince" || c.parents?.[0]?.sha !== previous) return;
+      if (!previous || c.author?.login !== GITHUB_OWNER || c.parents?.[0]?.sha !== previous) return;
       if (c.parents.length === 1) {
         const recorded = ["dependency-lock", "dependency-fix"].some((kind) => {
           const receipt = effects.receipt(x.repo, kind, subject(x), "once");
@@ -152,7 +173,8 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     }
     previous = c.sha;
   }
-  const diff = await api("compare/" + x.base + "..." + x.head + "?per_page=1");
+  if (diffResult.status === "rejected") throw diffResult.reason;
+  const diff = diffResult.value;
   if (
     diff.base_commit?.sha !== x.base ||
     !oid.test(diff.merge_base_commit?.sha) ||
@@ -161,24 +183,40 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     !diff.files.every(permitted)
   )
     return;
-  const files = [];
-  for (const { filename, sha, patch } of diff.files as Patch[]) {
-    let postgresDataMount = false;
-    if (/compose.*\.ya?ml$/i.test(filename) && /postgres:\d+/.test(patch)) {
-      const file = await api("contents/" + filename + "?ref=" + x.head);
-      if (
-        file.sha !== sha ||
-        file.encoding !== "base64" ||
-        !file.content ||
-        file.content.length > 256000
-      )
-        return;
-      postgresDataMount = /:\/var\/lib\/postgresql\/data\b/.test(
-        Buffer.from(file.content, "base64").toString(),
-      );
-    }
-    files.push({ filename, sha, patch, ...(postgresDataMount ? { postgresDataMount } : {}) });
+  const composeFiles = (diff.files as Patch[]).filter(
+    ({ filename, patch }) => /compose.*\.ya?ml$/i.test(filename) && /postgres:\d+/.test(patch),
+  );
+  const mounts = new Map<string, boolean>();
+  let invalidCompose = false;
+  if (composeFiles.length) {
+    await runOrderedWithConcurrency(
+      composeFiles,
+      4,
+      ({ filename }) => api("contents/" + filename + "?ref=" + x.head),
+      (file, { filename, sha }) => {
+        if (
+          file.sha !== sha ||
+          file.encoding !== "base64" ||
+          !file.content ||
+          file.content.length > 256000
+        ) {
+          invalidCompose = true;
+          return "stop";
+        }
+        mounts.set(
+          filename,
+          /:\/var\/lib\/postgresql\/data\b/.test(Buffer.from(file.content, "base64").toString()),
+        );
+      },
+    );
+    if (invalidCompose) return;
   }
+  const files = (diff.files as Patch[]).map(({ filename, sha, patch }) => ({
+    filename,
+    sha,
+    patch,
+    ...(mounts.get(filename) ? { postgresDataMount: true } : {}),
+  }));
   const change = { repo: x.repo, files };
   if (JSON.stringify(change).length > 180000) return;
   return { p, stale: diff.merge_base_commit.sha !== x.base, change, patch: fingerprint(change) };
@@ -212,7 +250,7 @@ export function offer(db: Database, x: Dependency, patch: string, failure?: Fail
     failure: failure?.attempt,
     signature: failure?.signature,
     offered: Date.now(),
-    provider: "codex",
+    provider: workstationProvider,
     purpose: failure ? "dependency-ci" : "dependabot",
   });
   // Only unsent proposals can be refreshed. A rebase that preserves the
@@ -227,19 +265,20 @@ export function offer(db: Database, x: Dependency, patch: string, failure?: Fail
 
 export async function claimDependency(db: Database, enabled: string[], client = dependencyAPI) {
   const rows = db
-    .query<{ id: string; result: string }, [number]>(
-      "SELECT id,result FROM loop_effects WHERE kind IN ('dependency-review','dependency-diagnosis') AND state='retry' AND created>? ORDER BY rowid LIMIT 12",
+    .query<{ id: string; result: string; repo: string; created: number }, [number]>(
+      "SELECT id,result,repo,created FROM loop_effects WHERE kind IN ('dependency-review','dependency-diagnosis') AND state='retry' AND created>? ORDER BY rowid",
     )
-    .all(Date.now() - 300000);
+    .all(pcOfferCutoff());
   if (!rows.length) return null;
   const controls = new ReviewControls(db);
   const effects = new LoopEffects(db);
-  for (const row of rows) {
+  for (const row of rotateProjects(db, rows)) {
     const x: Dependency & { patch: string; failure?: string; signature?: string } = JSON.parse(
       row.result,
     );
     const ready = () => projects(db, enabled).has(x.repo) && active(controls, x.repo);
     if (
+      row.repo !== x.repo ||
       !ready() ||
       !oid.test(x.head) ||
       !oid.test(x.base) ||
@@ -285,9 +324,11 @@ export async function claimDependency(db: Database, enabled: string[], client = 
           .transaction(
             () =>
               ready() &&
+              row.created > pcOfferCutoff() &&
+              !pcReviewBlocked(db, x.repo, undefined, row.created) &&
               db.run(
-                "UPDATE loop_effects SET state='sent',result=? WHERE id=? AND state='retry' AND result=?",
-                [result, row.id, row.result],
+                "UPDATE loop_effects SET state='sent',result=? WHERE id=? AND state='retry' AND result=? AND created=?",
+                [result, row.id, row.result, row.created],
               ).changes === 1,
           )
           .immediate()

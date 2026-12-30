@@ -83,3 +83,79 @@ For the manual switch to the attested worker image, retain deployment reporting 
 
 - 45. Use the dependency review project set before inspection and inside the immediate Codex claim transaction. Test removal during the final GitHub read and pickup after reauthorization.
 - 46. Share connection setup in queue.ts. Track periodic tasks and detached work in ServiceLifecycle, stop the HTTP server and pollers, then drain through the last pending job. Test busy timeouts, signals, late work, cancellation and the deadline. Verify the attested worker separately after merge.
+
+47. Pass live membership and linked PR callbacks to the target selector. Bind the worker once on service startup and keep default dashboard construction compatible.
+
+48. Parse Claude's refusal at the trigger boundary and store the latest deadline in the existing SQLite provider cooldown table. Check admission before reserving Loop and batch work. Preserve review time while waiting on a refusal. Show subscription waits in Loops and test reset parsing, restarts, independent work, PC claims and revalidation.
+
+## Stitch integration hardening
+
+49. Use shared `loop_backoff` helpers in `src/stitch.ts` with response-time `Retry-After` parsing (`clock()` after `await request(...)`), `fields` projection, truncation safety, and `repoAliases`. Gate imported workspace policy writes in `src/policy.ts` (`syncPolicies`) and feedback sweeps in `src/stitch.ts` (`sweepFeedback`) / `src/service.ts` on verified `develop` writability after checking already-sent policy rows, rechecking cooldown, pause, and active workspace membership immediately before sending. Propagate HTTP 429 from `missingTitleIds` lookups to halt the batch and record `loop_backoff`, classify all permanent 4xx writes (except 408 and 429) as `Refused`, and validate JSON/collection envelopes with `StitchContractError`. Persist `retry_at` in `loop_effect_retries` (keeping `loop_effects` at 8 columns for compatibility) and `loop_dismissals`, halt `Loops.run()`/`Loops.sync()` while `loop_backoff` is active, and display terminal `refused` receipts consistently in `LoopCycle` and `LoopReview`. Persist Loop approvals in `loop_approvals` via `LoopCycle.advance()` and cover the real handoff path, read-only policy guards, polling halt, `Retry-After`, persistent dismissals, response-time anchoring, and dashboard help.
+
+For the review follow-up, enforce shared cooldowns at the Stitch transport boundary and before claiming work. Preserve per-suggestion dismissal waits. Revalidate feedback after scanning tasks, validate nested responses, and cover races with controlled transports and SQLite.
+
+## Project review preferences
+
+Use the project controls from the dashboard follow-up inside the existing LoopEffects immediate transaction. Reuse the PC lease and receipt, check the rolling budget before new Claude claims, and keep polling existing sessions. Exercise both providers, concurrency, expiry and restart behavior.
+
+## Loop providers by role
+
+Use the existing LoopEffects transaction and Codex queue. Validate proposals before pickup, strip selection/task text on claim, validate the first answer, then recheck live inputs before acting. Test paused projects, bad answers, both directions of provider changes and quota isolation.
+
+## Recovery from stalled reviews
+
+Pin the handoff to the current revision using a separate durable PC receipt. Handle late replies before transferring. Prioritize CI completion and manual refreshes through the normal Loop scheduler without erasing earlier requests.
+
+## Interactive preemption of background Loops inference
+
+Scope an automation-phase `AbortController` around `LoopCycle.advance()` and `Loops.automate()` inside `Loops.run()`, and track active Stitch inventory syncs (`syncing`) separately from `running` so `syncProjects()` wakes the next tick during automation or manual dispatch while preserving in-flight Stitch sync coalescing. Abort `automationAbort` on `requestSync()` and accepted manual mutations (`queued`, `saved`, `retried`, `cancelled`). Thread optional `AbortSignal` through `LoopCycle`, `LoopReview`, `LoopDecisions`, `LoopSelection`, `LoopRoutine`, `triggerRoutine()`, `loopOpinion()`, `createOpenAIResponse()`, `createAnthropicMessage()`, `LoopEffects.once()`, and `fireRoutine()`. Roll back uncommitted `loop_effects` (`unknown`) and `loop_decisions` (`result IS NULL`) claims only when `isAbortError(error, signal)` confirms `signal?.aborted`, leaving real 180s/30s timeouts unconfirmed and keeping `loop_model_calls` metering intact. In `fireRoutine()`, check `signal?.throwIfAborted()` only before sending `POST` so an already-sent routine trigger completes within its 30-second timeout. Verify with offline unit and integration tests covering stalled direct API calls, pre-aborted and in-flight routine triggers, manual start preemption, clean retry recovery, and full local CI gates.
+
+## Automatic progress across projects
+
+Use the worker parallelism setting for independent Loop verification. Keep review budgets, freshness and ownership checks. Signal a new batch handoff only after the Loop turn ends.
+
+Persist the first current project before concurrent Loop visits. In LoopCycle use the existing per-source recovery guard to separate historical verdicts from live findings. Exercise both review providers, mixed budgets, missing approvals, siblings, pauses and restart. Check processing summaries against the individual PR reasons and run repository gates.
+
+Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix receipt and regression checks, and reserve capacity before sending. Limit automatic selection and starts by remaining batch space.
+
+## Shared repository turn
+
+Share repository claims across service timers and dashboard actions. Consult persisted sessions and PC checks before admission. Keep compatible PR grouping in the batch planner. Verify concurrent claims, restart, recovery and cross-project progress.
+
+Compare the test paths of a pinned rejected change and the reviewed proposal. Include only verified, withdrawn modifications in the review evidence, separate from new assertions. Keep the diagnosis and hashes intact. Teach the static reviewers how to evaluate a withdrawn test edit while rejecting weakened controls. Run unit, integration and PC verification, then check production receipts separately.
+
+Use the existing syntax tree to pair literal action arguments with subsequent assertions in the same test. Compare concrete values rather than table order, case labels or the parameter's name. Keep this evidence separate from the assertion-only hashes. Reconstruct historical keys before crediting a new input, then require fresh review and CI.
+
+Persist the detector version with each diagnosis. Exercise the same-head recheck with a sibling test, unrelated files, known inputs and missing acknowledgements.
+
+Version the Python check baseline and rebuild older keys from the screened rejected patch before crediting a message assertion. Preserve the exception and call key even when a message is present. Accept a conservative literal subset of match without executing Python or constructing a regex from the proposal.
+
+## Shared project turns
+
+Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
+
+## Independent task selection
+
+Reproduce the production case with queued and waiting PR repairs. Keep each PR reservation in place and distinguish it from a live project claim before task selection.
+
+## Pending regression evidence on a completed task
+
+In the grouped integration path, recognize a missing control independently of the wait reason. Revalidate ownership, source and base before using the one-shot repair receipt. Never forward the wait verdict as a diagnosis. Exercise a signed return, unsigned response, ordinary wait, shared task, changed source, pause, time window and restart.
+
+Distinguish verified holds from pending and uncertain responses without returning a reusable verdict. Check the original repair receipt, completed task chronology and fresh comparison before sending the existing first reminder. Exercise a stored wait across restart and unrelated base change, missing and uncertain receipts, and a task that predates delivery.
+
+## Independent PR review and evidence renewal
+
+Use shared claim validity and current task evidence in the review, dashboard and planner. Limit the concurrent path to read-only offers. Preserve all result checks in normal processing. Reconstruct prior test edits even without new checks and carry the original coverage requirement without reissuing a stale diagnosis.
+
+## Consistent project imports
+
+Use the existing registry as the authority for verified membership, integration and runner capabilities. Share workspace verification between migration, refresh and selection. Recheck live CI and project identity at dispatch. Preserve group ownership on refresh and exclude read-only projects from writes. Test offline with SQLite and simulated Stitch and GitHub responses. Exercise the dashboard, worker and PC queue through their public interfaces, then run the repository checks. Deployment stays separate.
+
+## Shared project and review workflow
+
+Resolve review, selection and opinion through the review module. Keep provider credentials, transports and receipts there. Build dashboard options from its public catalog. Verify the binding before each admitted publication.
+
+## Review module boundary
+
+Keep provider identifiers, wire formats, commands and user-facing labels in the review module. Package its dashboard assets separately. Share the operator project catalog with the PC.

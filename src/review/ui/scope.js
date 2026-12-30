@@ -1,0 +1,121 @@
+const exclusionLabels = {
+  "restricted-paths": "Ruta protegida",
+  "astra-manual": "Revisión solicitada por Astra",
+  "astra-error": "Error al consultar Astra",
+  "too-many-files": "Más de 299 archivos",
+  "too-many-lines": "Más de 2500 líneas",
+  "renamed-files": "Archivo renombrado",
+};
+function exclusionSummary(e) {
+  const primary = e.reasons?.[0];
+  const base =
+    primary === "astra-manual" && e.astraModel
+      ? "Revisión solicitada por " + e.astraModel
+      : exclusionLabels[primary] || "Excluido de lotes";
+  let detail = "";
+  if (primary === "too-many-files" && e.files) detail = e.files + " archivos";
+  else if (primary === "too-many-lines" && e.lines) detail = e.lines + " líneas";
+  else if (primary === "restricted-paths" && e.restricted > 1) detail = e.restricted + " archivos";
+  else if (primary === "renamed-files" && e.renamed > 1) detail = e.renamed + " archivos";
+  const extra = e.reasons?.length > 1 ? "+" + (e.reasons.length - 1) + " más" : "";
+  return [base, detail, extra].filter(Boolean).join(" · ");
+}
+function exclusionDetail(code, e) {
+  if (code === "astra-error")
+    return "No se pudo confirmar la evaluación de Astra por un error del proveedor. Podés reintentarla manualmente.";
+  if (code === "astra-manual")
+    return e.astraReason
+      ? (e.astraModel ?? "Astra") + " solicitó revisión manual: " + e.astraReason
+      : "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
+  if (code === "restricted-paths") {
+    return e.restricted > 1
+      ? "Modifica " + e.restricted + " rutas protegidas o no válidas."
+      : "Toca una ruta protegida o no válida.";
+  }
+  if (code === "too-many-files")
+    return (
+      "Supera el máximo de 299 archivos modificados" +
+      (e.files ? " (" + e.files + " archivos)." : ".")
+    );
+  if (code === "too-many-lines")
+    return (
+      "Supera el máximo de 2500 líneas modificadas" + (e.lines ? " (" + e.lines + " líneas)." : ".")
+    );
+  if (code === "renamed-files") {
+    return e.renamed > 1
+      ? "Incluye " + e.renamed + " archivos renombrados, que no se agrupan automáticamente."
+      : "Incluye un archivo renombrado, que no se agrupa automáticamente.";
+  }
+  return "No cumple las reglas de agrupación automática.";
+}
+const waitCopy = {
+  "scope-repair": {
+    summary: "Corrección automática en cola",
+    detail:
+      "El diff original sigue rechazado. Opus deberá proponer una corrección aislada y el worker volverá a comprobar el riesgo antes de actualizar la rama.",
+  },
+  "astra-backoff": {
+    summary: "Reintento automático pendiente",
+    detail: "El proveedor limitó las consultas. El worker volverá a evaluar el mismo diff.",
+  },
+  "astra-pending": {
+    summary: "Astra está evaluando el diff",
+    detail: "Astra evaluará el diff antes de la revisión configurada.",
+  },
+  "astra-unavailable": {
+    summary: "Evaluación sin confirmar",
+    detail: "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.",
+  },
+  integrating: {
+    summary: "Lote en integración",
+    detail:
+      "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.",
+  },
+  "file-overlap": {
+    summary: "Comparte archivos con otro PR",
+    detail:
+      "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.",
+  },
+  "batch-capacity": {
+    summary: "Sin espacio en el lote actual",
+    detail:
+      "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.",
+  },
+  reserved: {
+    summary: "En recuperación de lote previo",
+    detail: "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.",
+  },
+  "incomplete-files": {
+    summary: "Archivos pendientes de validar",
+    detail:
+      "GitHub no devolvió el listado completo de archivos para validar este PR. El worker volverá a comprobarlo.",
+  },
+};
+function waitInfo(e) {
+  if (e.reason === "astra-pending" || e.reason === "astra-unavailable") return waitCopy[e.reason];
+  if (e.status === "eligible") {
+    return {
+      summary: "Apto · próximo ciclo",
+      detail: "Este PR es apto para agrupación automática. " + batchRule(),
+    };
+  }
+  if (e.reason === "solo-wait") {
+    const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
+    return left > 0
+      ? {
+          summary: "En espera · faltan " + left + " min",
+          detail:
+            "Este PR es apto para agrupación. Está en espera (faltan " +
+            left +
+            " min) por si aparece otro PR compatible antes de revisarlo solo.",
+        }
+      : {
+          summary: "Listo para el próximo ciclo",
+          detail: "Este PR ya cumplió la espera y puede entrar en el próximo ciclo.",
+        };
+  }
+  if (Object.hasOwn(waitCopy, e.reason)) return waitCopy[e.reason];
+  return { summary: "En espera", detail: batchRule() };
+}
+
+Object.assign(globalThis, { exclusionDetail, exclusionSummary, waitInfo });

@@ -1,7 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
 import type { API } from "./github";
+import { directRoutes } from "./project-registry";
 import type { Repo } from "./queue";
+import { limitField } from "./review/contract";
+import { hasTable } from "./schema";
 
 const windowMs = 86_400_000;
 const scheduleDefaults = {
@@ -19,7 +22,64 @@ const ranges: Record<Setting, [number, number]> = {
   idleSeconds: [30, 240],
   singleMinutes: [0, 120],
 };
+
+import { type Preferences as Providers, provider, roles } from "./review/providers";
+export function parseNonNegativeInt(raw: string, min: number, max: number): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const normalized = raw.replace(/^0+(?=\d)/, "");
+  if (normalized.length > String(max).length) return null;
+  const value = Number(normalized);
+  if (!Number.isSafeInteger(value) || value < min || value > max) return null;
+  return value;
+}
+export type LoopRole = (typeof roles)[number];
+
+function validFormKeys(
+  form: URLSearchParams,
+  required: readonly string[],
+  optional: readonly string[] = [],
+) {
+  const allowed = new Set(["csrf", ...required, ...optional]);
+  return (
+    required.every((k) => form.getAll(k).length === 1) &&
+    [...form.keys()].every((k) => allowed.has(k))
+  );
+}
+function setCap(caps: Record<Repo, number>, repo: Repo, raw: string) {
+  if (raw === "") {
+    delete caps[repo];
+    return true;
+  }
+  const parsed = parseNonNegativeInt(raw, 0, 9999);
+  if (parsed === null) return false;
+  caps[repo] = parsed;
+  return true;
+}
+function providers(form: URLSearchParams, bulk: boolean) {
+  const patch: Providers = {};
+  for (const role of roles) {
+    const values = form.getAll(role);
+    if (!values.length) continue;
+    if (values.length !== 1) return;
+    const value = values[0];
+    if (bulk && value === "keep") continue;
+    if (!provider(value)) return;
+    patch[role] = value;
+  }
+  return patch;
+}
+// Keep this in sync with the reviewed direct route in billing.py and agent.direct_run.
+// Other workflows require proof of a billing failure before PC dispatch.
+export function directPCProjects(db?: Database) {
+  if (db && hasTable(db, "project_registry")) return directRoutes(db);
+  return new Set<string>();
+}
+type ProjectPolicy = Providers & {
+  [limitField]?: number;
+  ci: "auto" | "github" | "pc";
+};
 type Controls = typeof scheduleDefaults & {
+  projects?: Record<string, ProjectPolicy>;
   limit: number;
   caps: Record<Repo, number>;
   paused: boolean;
@@ -32,6 +92,13 @@ const defaults: Controls = {
   paused: false,
   revision: 0,
 };
+
+// Queue readers and standalone Loop tools must not initialize a writer.
+export function projectPolicies(db: Database): Partial<Record<string, ProjectPolicy>> {
+  if (!hasTable(db, "review_controls")) return {};
+  const row = db.query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1").get();
+  return row ? (JSON.parse(row.data).projects ?? {}) : {};
+}
 
 export class ReviewControls {
   constructor(private db: Database) {
@@ -83,50 +150,111 @@ export class ReviewControls {
     }
     return total + Math.max(0, now - cursor);
   }
-  change(form: URLSearchParams, repos: Repo[], scopes = repos, now = Date.now()) {
+  private update<T extends string>(
+    form: URLSearchParams,
+    apply: (current: Controls) => T | "stale" | "invalid",
+  ): T | "stale" | "invalid" {
     return this.db
       .transaction(() => {
         const current = this.read();
         if (form.get("revision") !== String(current.revision)) return "stale";
-        const action = form.get("action");
-        if (!action || !["pause", "save", "resume", "stop", "start"].includes(action))
-          return "invalid";
-        if (action === "stop" || action === "start") {
-          const scope = form.get("scope");
-          if (!scope || (scope !== "*" && !scopes.includes(scope))) return "invalid";
-          if (action === "stop")
-            this.db.run("INSERT OR IGNORE INTO pauses(scope,started) VALUES (?,?)", [scope, now]);
-          else
-            this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, scope]);
-        } else if (action !== "pause") {
-          const limit = form.get("limit") ?? "";
-          if (!/^(0|[1-9]\d{0,3})$/.test(limit)) return "invalid";
-          current.limit = Number(limit);
-          for (const key of Object.keys(ranges) as Setting[]) {
-            const raw = form.get(key);
-            if (raw === null) continue;
-            const [min, max] = ranges[key];
-            if (!/^(0|[1-9]\d*)$/.test(raw) || Number(raw) < min || Number(raw) > max)
-              return "invalid";
-            current[key] = Number(raw);
-          }
-          if (current.busySeconds > current.idleSeconds) return "invalid";
-          for (const k of form.keys())
-            if (k.startsWith("cap.") && !repos.includes(k.slice(4))) return "invalid";
-          for (const r of repos) {
-            const raw = form.get("cap." + r);
-            if (raw === null) continue;
-            if (raw === "") delete current.caps[r];
-            else if (/^(0|[1-9]\d{0,3})$/.test(raw)) current.caps[r] = Number(raw);
-            else return "invalid";
-          }
-        }
-        if (action === "pause" || action === "resume") current.paused = action === "pause";
+        const result = apply(current);
+        if (result === "stale" || result === "invalid") return result;
         current.revision++;
         this.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(current)]);
-        return action;
+        return result;
       })
       .immediate();
+  }
+  changeReviewers(form: URLSearchParams, targets: string[]) {
+    return this.update(form, (current) => {
+      const required = ["action", "revision", "repo", "targets"];
+      const patch = providers(form, true);
+      if (
+        !validFormKeys(form, required, roles) ||
+        form.get("repo") !== "*" ||
+        !patch ||
+        !Object.keys(patch).length
+      )
+        return "invalid";
+      if (!targets.length || form.get("targets") !== targets.toSorted().join(",")) return "stale";
+      current.projects ??= {};
+      for (const repo of targets)
+        current.projects[repo] = { ...(current.projects[repo] ?? { ci: "auto" }), ...patch };
+      return "reviewers";
+    });
+  }
+  changeProject(
+    form: URLSearchParams,
+    scopes: string[],
+    batches: string[],
+    ready: (repo: string) => boolean,
+  ) {
+    return this.update(form, (current) => {
+      const repo = form.get("repo");
+      const ci = form.get("ci");
+      if (
+        !repo ||
+        !scopes.includes(repo) ||
+        (ci !== "auto" && ci !== "github" && !(ci === "pc" && directPCProjects(this.db).has(repo)))
+      )
+        return "invalid";
+      const required = ["action", "revision", "repo", "ci"];
+      if (batches.includes(repo)) required.push("batchLimit");
+      if (ready(repo)) {
+        required.push("reviewer", limitField);
+        for (const role of ["selection", "opinion"]) if (form.has(role)) required.push(role);
+      }
+      if (!validFormKeys(form, required)) return "invalid";
+      const patch = providers(form, false);
+      if (!patch) return "invalid";
+      const policy: ProjectPolicy = { ...current.projects?.[repo], ci, ...patch };
+      const batchLimit = form.get("batchLimit");
+      if (batchLimit !== null && !setCap(current.caps, repo, batchLimit)) return "invalid";
+      const routineLimit = form.get(limitField);
+      if (routineLimit !== null) {
+        const parsed = routineLimit === "" ? null : parseNonNegativeInt(routineLimit, 0, 9999);
+        if (routineLimit !== "" && parsed === null) return "invalid";
+        policy[limitField] = parsed ?? undefined;
+      }
+      current.projects = { ...current.projects, [repo]: policy };
+      return "project";
+    });
+  }
+  change(form: URLSearchParams, repos: Repo[], scopes = repos, now = Date.now()) {
+    return this.update(form, (current) => {
+      const action = form.get("action");
+      if (!action || !["pause", "save", "resume", "stop", "start"].includes(action))
+        return "invalid";
+      if (action === "stop" || action === "start") {
+        const scope = form.get("scope");
+        if (!scope || (scope !== "*" && !scopes.includes(scope))) return "invalid";
+        if (action === "stop")
+          this.db.run("INSERT OR IGNORE INTO pauses(scope,started) VALUES (?,?)", [scope, now]);
+        else this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, scope]);
+      } else if (action !== "pause") {
+        const limit = parseNonNegativeInt(form.get("limit") ?? "", 0, 9999);
+        if (limit === null) return "invalid";
+        current.limit = limit;
+        for (const key of Object.keys(ranges) as Setting[]) {
+          const raw = form.get(key);
+          if (raw === null) continue;
+          const [min, max] = ranges[key];
+          const parsed = parseNonNegativeInt(raw, min, max);
+          if (parsed === null) return "invalid";
+          current[key] = parsed;
+        }
+        if (current.busySeconds > current.idleSeconds) return "invalid";
+        for (const k of form.keys())
+          if (k.startsWith("cap.") && !repos.includes(k.slice(4))) return "invalid";
+        for (const r of repos) {
+          const raw = form.get("cap." + r);
+          if (raw !== null && !setCap(current.caps, r, raw)) return "invalid";
+        }
+      }
+      if (action === "pause" || action === "resume") current.paused = action === "pause";
+      return action;
+    });
   }
 }
 

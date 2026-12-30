@@ -48,7 +48,7 @@
   },
   "overrides": [
     {
-      "includes": ["src/ui/classification.js"],
+      "includes": ["src/review/ui/classification.js"],
       "javascript": {
         "globals": ["module"]
       },
@@ -75,12 +75,14 @@
           "join",
           "levels",
           "link",
+          "mapReason",
           "modelIcon",
           "modelName",
           "nodeStatus",
           "otherPRs",
           "plural",
           "progress",
+          "repairLabel",
           "reviewModels",
           "selection",
           "sourceLabel",
@@ -115,21 +117,24 @@
           "externalLink",
           "fetchDashboard",
           "fields",
+          "githubPath",
           "githubRepo",
           "guardControls",
           "healthDetail",
           "icon",
           "isFocusableCandidate",
           "link",
+          "loopReview",
           "notice",
+          "postForm",
           "prDetail",
           "refresh",
           "restoreFocusTarget",
           "selectedRepo",
           "showDetail",
           "span",
-          "time",
-          "postForm"
+          "syncUrl",
+          "time"
         ]
       },
       "linter": {
@@ -141,7 +146,7 @@
       }
     },
     {
-      "includes": ["src/ui/selector.js"],
+      "includes": ["src/review/ui/selector.js"],
       "javascript": {
         "globals": [
           "$",
@@ -198,7 +203,7 @@
       }
     },
     {
-      "includes": ["src/ui/resolution.js"],
+      "includes": ["src/review/ui/resolution.js"],
       "javascript": {
         "globals": [
           "$",
@@ -246,7 +251,7 @@
           "div",
           "el",
           "fields",
-          "githubRepo",
+          "githubBase",
           "icon",
           "link",
           "refresh",
@@ -266,7 +271,7 @@
       }
     },
     {
-      "includes": ["src/ui/unblock.js"],
+      "includes": ["src/review/ui/unblock.js"],
       "javascript": {
         "globals": [
           "$",
@@ -302,7 +307,7 @@
       }
     },
     {
-      "includes": ["src/ui/reasons.js"],
+      "includes": ["src/review/ui/reasons.js"],
       "linter": {
         "rules": {
           "correctness": {
@@ -317,19 +322,28 @@
         "globals": [
           "batchMap",
           "batchSources",
+          "batchStage",
           "canUnblock",
+          "classification",
           "classifyVerdict",
+          "cliDescription",
           "conflictAction",
           "createLoopPanel",
           "data",
           "discardedSource",
+          "exclusionDetail",
+          "exclusionSummary",
+          "feedbackStates",
+          "fixingCI",
           "formatBatchReason",
           "formatReleaseReason",
           "formatReleaseTechnicalDetail",
-          "fixingCI",
-          "hasCodex",
+          "githubReview",
+          "hasFeedback",
           "mapReason",
           "matchesRevision",
+          "modelLabel",
+          "modelName",
           "prStateCode",
           "processingFilter",
           "processingInfo",
@@ -340,9 +354,149 @@
           "renderWaitSummary",
           "requestedProcessing",
           "resolutionAction",
+          "retryScopeAction",
+          "reviewAction",
+          "reviewDisplay",
           "reviewNode",
+          "selection",
           "selectorDetail",
-          "unblockDialog"
+          "unblockDialog",
+          "verdictKey",
+          "verdictLabel",
+          "verdictReason",
+          "waitInfo"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/review/ui/loop-labels.js"],
+      "javascript": {
+        "globals": []
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/review/ui/map-reason.js"],
+      "javascript": {
+        "globals": ["isProjectPaused", "reviewModels", "selection"]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/review/ui/activity-stages.js"],
+      "javascript": {
+        "globals": []
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/review/ui/display.js"],
+      "javascript": {
+        "globals": []
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/review/ui/actions.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "badge",
+          "button",
+          "createDetachedNotifier",
+          "createModalMutation",
+          "data",
+          "display",
+          "div",
+          "el",
+          "fields",
+          "githubRateLimitMessage",
+          "githubRestCallout",
+          "githubRestQueuedNote",
+          "githubRestRetryAt",
+          "icon",
+          "link",
+          "notice",
+          "postForm",
+          "prState",
+          "previousRequest",
+          "refresh",
+          "requestLink",
+          "showDetail",
+          "span",
+          "syncGithubRetryAt",
+          "updateCsrf",
+          "wirePrDialogTrigger"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/review/ui/scope.js"],
+      "javascript": {
+        "globals": ["batchRule"]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/review/ui/models.js"],
+      "javascript": {
+        "globals": [
+          "active",
+          "classifyVerdict",
+          "data",
+          "fixingCI",
+          "formatBatchReason",
+          "hasFeedback",
+          "icon",
+          "mapReason",
+          "outsideWorker",
+          "span",
+          "stages",
+          "stopped"
         ]
       },
       "linter": {

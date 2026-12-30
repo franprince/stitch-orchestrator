@@ -1,16 +1,13 @@
 import { Database } from "bun:sqlite";
+import { fullName as formatFullName, slug } from "./config";
+import { presets } from "./project-profiles";
 import { ensureQueueSchema } from "./schema";
 
-// Keep the stable key for SQLite, Dokploy and routine credentials after a GitHub rename.
-export const slug = (repo: string) =>
-  repo === "brave-video-downloader" ? "video-downloader-plugin" : repo;
-export const fullName = (repo: string) => "franprince/" + slug(repo);
-export const builtins = {
-  "nihongo-renshuu": "develop",
-  "asaichi-coffee": "develop",
-  "spoty-stats": "develop",
-  "brave-video-downloader": "develop",
-} as const;
+export { slug };
+export const fullName = (repo: string) => formatFullName(repo);
+export const builtins = Object.fromEntries(
+  [...presets.keys()].map((key) => [key, "develop" as const]),
+);
 export type Repo = string;
 export const targets: Record<Repo, "develop"> = { ...builtins };
 export type Pull = {
@@ -33,19 +30,41 @@ type Job = {
   active: number;
 };
 
+export function validPullIdentity(p: { number?: unknown; head?: { sha?: unknown } }) {
+  return (
+    typeof p.number === "number" &&
+    Number.isSafeInteger(p.number) &&
+    p.number > 0 &&
+    typeof p.head?.sha === "string" &&
+    /^[a-f0-9]{40}$/.test(p.head.sha)
+  );
+}
+
+export function isCandidatePull(
+  p: {
+    base?: { ref?: unknown };
+    head?: { ref?: unknown; repo?: { full_name?: unknown } | null };
+  },
+  repo: Repo,
+  base: string | undefined = targets[repo],
+) {
+  return (
+    Boolean(base) &&
+    p.head?.repo?.full_name === fullName(repo) &&
+    p.base?.ref === base &&
+    typeof p.head?.ref === "string" &&
+    p.head.ref.startsWith("stitch/")
+  );
+}
+
 export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) {
   const pulls: Pull[] = [];
   for (let n = 1; ; n++) {
     const rows = await page(n);
     if (!Array.isArray(rows)) throw Error("Invalid GitHub response");
     for (const p of rows) {
-      if (
-        p.head.repo?.full_name === fullName(repo) &&
-        p.base.ref === targets[repo] &&
-        p.head.ref.startsWith("stitch/")
-      ) {
-        if (!Number.isSafeInteger(p.number) || !/^[a-f0-9]{40}$/.test(p.head.sha))
-          throw Error("Invalid PR identity");
+      if (isCandidatePull(p, repo)) {
+        if (!validPullIdentity(p)) throw Error("Invalid PR identity");
         pulls.push(p);
       }
     }
@@ -55,7 +74,7 @@ export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) 
 
 export const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
-export interface OpenDatabaseOptions {
+interface OpenDatabaseOptions {
   readonly?: boolean;
   readwrite?: boolean;
   create?: boolean;

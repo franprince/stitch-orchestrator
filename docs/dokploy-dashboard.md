@@ -33,6 +33,8 @@ curl -sS -o /dev/null -w '%{http_code}\\n' https://stitch.franprince.dev/dashboa
 curl -fsS https://stitch.franprince.dev/health
 ```
 
+La UI sirve CSS y JavaScript con nombres derivados del contenido en `/dashboard?asset=<nombre>`. Conservá el parámetro en el proxy y en la clave de caché. El worker y la vista previa sirven sus propias versiones en `/assets/<nombre>`. Al actualizar, recargá el panel si una pestaña solicita una versión anterior y recibe 404. Solo los recursos versionados se almacenan como inmutables durante un año. El HTML y los datos privados del panel quedan fuera de la caché.
+
 Esperá la cabecera de la UI, un 401 y el estado del worker, respectivamente. Recargá el panel con la sesión anterior, abrí el lote y comprobá la continuidad del estado, el cupo, los ciclos y la identidad de la tarea. La UI devuelve 503 si falla la lectura autenticada o faltan datos esenciales. Una sesión vencida vuelve a la pantalla de acceso.
 
 ## Cambios posteriores y reversión
@@ -95,3 +97,7 @@ journalctl --user -u stitch-ui.service -n 30
 ```
 
 Para pausar, ejecutá `systemctl --user disable --now stitch-ui.timer` y esperá a que termine el servicio antes de intervenir. El archivo `state/attempt.json` registra el último intento sin credenciales. Una interrupción se concilia por el título `Stitch UI <token>` o `Stitch UI <token> rollback`. El servicio espera hasta diez minutos por consulta de historial y hace hasta veinte comprobaciones de salud. Una reversión verificada deja un error en el diario y evita reintentar ese SHA. Si queda una operación sin confirmar, revisá el historial en Dokploy, los dos digest y la salud de ambos servicios. Solo después de resolverla manualmente, archivá el archivo de intento con el temporizador detenido y verificá que la punta sea segura antes de reactivarlo.
+
+### Archivos de revisión del panel
+
+La imagen de UI incluye los recursos de `src/review/ui/`. Los cambios que afecten al contrato del panel y al worker requieren desplegar las dos imágenes verificadas del mismo commit. El temporizador reconoce esa carpeta como entrada de la imagen y reserva los cambios de lógica para despliegue manual.
