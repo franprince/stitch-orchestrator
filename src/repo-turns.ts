@@ -3,7 +3,7 @@ import { activeSql, hasTable } from "./schema";
 
 // A single worker replica runs independent timers. Claim synchronously before
 // the first await. Persisted workflow state protects work between callbacks.
-type Workflow = "batch" | "loop" | "dependency" | "release" | "repair" | "review";
+type Workflow = "batch" | "loop" | "dependency" | "release" | "repair" | "review" | "task";
 
 export class RepoTurns {
   private owners = new Set<string>();
@@ -50,9 +50,10 @@ export function pcReviewBlocked(
   pr?: number,
   offered?: number,
   identity?: string,
+  kind?: string,
 ) {
   const independent = !!(pr && identity && independentReview(db, repo, pr, identity));
-  if (!pcCapacity(db, repo, offered, independent)) return true;
+  if (!pcCapacity(db, repo, offered, independent, kind)) return true;
   const group = activeProjectBatch(db, repo);
   if (group && (independent || !group.members.some((m) => m.pr === pr))) return true;
   if (

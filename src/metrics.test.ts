@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { Metrics } from "./metrics";
+import { Metrics, summarize } from "./metrics";
 import type { Repo } from "./queue";
 
 const repo: Repo = "nihongo-renshuu";
@@ -11,6 +11,7 @@ function makePR(
   overrides: Partial<{
     title: string;
     state: string;
+    createdAt: string;
     updatedAt: string | undefined;
     headRefName: string;
     headRefOid: string;
@@ -100,6 +101,7 @@ test("initial backfill without prior stamp requests first: 50 and writes eligibl
 
   await metrics.sync(repo, (async (_url: any, init: any) => {
     const body = JSON.parse(init.body);
+    expect(body.query).toContain("createdAt");
     calls.push({ first: body.variables.first, after: body.variables.after });
     if (!body.variables.after) {
       return pageResponse(
@@ -236,6 +238,7 @@ test("force-push (headRefOid change) and new commit update row and set modified:
   const metrics = new Metrics(db);
   const initialUpdated = new Date(baseTime - 120_000).toISOString();
   const initialPR = makePR(77, {
+    createdAt: "2025-11-01T09:00:00Z",
     updatedAt: initialUpdated,
     headRefOid: "sha-initial",
     mergeable: "MERGEABLE",
@@ -269,6 +272,7 @@ test("force-push (headRefOid change) and new commit update row and set modified:
 
   expect(tracker.metricsWrites).toBe(1);
   const afterForcePush = metrics.rows()[0];
+  expect(afterForcePush.createdAt).toBe("2025-11-01T09:00:00Z");
   expect(afterForcePush.sha).toBe("sha-force-pushed");
   expect(afterForcePush.modified).toBeTrue();
   expect(afterForcePush.preliminary?.reasons).toContain("conflict");
@@ -1102,5 +1106,87 @@ test("loopPRStates and loopPRRows batch queries in chunks of 500 per repo with z
   } finally {
     JSON.parse = origParse;
     spy.restore();
+  }
+});
+
+test("a green rollup only hints at readiness on the exact latest head", () => {
+  const pr = makePR(156);
+  for (const [oid, state] of [
+    [pr.headRefOid, "SUCCESS"],
+    [pr.headRefOid, "PENDING"],
+    ["old", "SUCCESS"],
+  ]) {
+    const row = summarize(
+      {
+        ...pr,
+        commits: { totalCount: 1, nodes: [{ commit: { oid, statusCheckRollup: { state } } }] },
+      },
+      repo,
+    );
+    expect(row.ciHead).toBe(
+      oid === pr.headRefOid && state === "SUCCESS" ? pr.headRefOid : undefined,
+    );
+    expect(summarize(pr, repo, row).ciHead).toBeUndefined();
+  }
+});
+
+test("a denied optional CI rollup retries the same page without partial data, only in that project", async () => {
+  const metrics = new Metrics(new Database(":memory:"));
+  const calls: unknown[] = [];
+  const denied = {
+    type: "FORBIDDEN",
+    path: [
+      "repository",
+      "pullRequests",
+      "nodes",
+      0,
+      "commits",
+      "nodes",
+      0,
+      "commit",
+      "statusCheckRollup",
+    ],
+  };
+  const request = (async (_url: unknown, init: RequestInit) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    const hint = query.includes("statusCheckRollup");
+    calls.push([variables.repo, variables.first, variables.after, hint]);
+    if (hint && variables.repo === repo)
+      return Response.json({
+        errors: [denied],
+        data: {
+          repository: { pullRequests: { nodes: [makePR(77)], pageInfo: { hasNextPage: false } } },
+        },
+      });
+    return pageResponse([makePR(8)]);
+  }) as typeof fetch;
+  await metrics.sync(repo, request);
+  expect(metrics.rows().map((r) => [r.num, r.ciHead])).toEqual([[8, undefined]]);
+  await metrics.sync(repo, request);
+  await metrics.sync("spoty-stats", request);
+  expect(calls).toEqual([
+    [repo, 50, null, true],
+    [repo, 50, null, false],
+    [repo, 10, null, false],
+    // Older open PRs are refreshed in a second pass.
+    [repo, 50, null, false],
+    ["spoty-stats", 50, null, true],
+  ]);
+  for (const errors of [
+    [denied, { type: "FORBIDDEN", path: ["repository"] }],
+    [{ ...denied, type: "NOT_FOUND" }],
+    [{ type: "FORBIDDEN", path: ["repository", "statusCheckRollup"] }],
+    [denied],
+  ]) {
+    const other = new Metrics(new Database(":memory:"));
+    let tries = 0;
+    await expect(
+      other.sync(repo, (async () => {
+        tries++;
+        return Response.json({ errors });
+      }) as unknown as typeof fetch),
+    ).rejects.toThrow("GraphQL metrics unavailable");
+    expect(tries).toBe(errors.length === 1 && errors[0] === denied ? 2 : 1);
+    expect(other.rows()).toEqual([]);
   }
 });

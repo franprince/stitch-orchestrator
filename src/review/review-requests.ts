@@ -127,6 +127,17 @@ export function indexHistory(history: Batch[]): HistoryIndex {
   return { byPr, byId };
 }
 
+function retryableDispatchHold(b: Batch) {
+  return (
+    (b.reason?.code === "routine_dispatch_rejected" ||
+      b.reason?.code === "routine_retry_exhausted") &&
+    !b.session &&
+    !b.pr &&
+    !b.head &&
+    !b.reviewVerdict
+  );
+}
+
 // A manual retry may repeat a known failed revision. It must still respect
 // uncertain dispatches, inspections, and the original integration candidate.
 export function reviewTarget(
@@ -147,7 +158,7 @@ export function reviewTarget(
   if (astraBatch !== undefined)
     return last?.id === astraBatch ? astraTarget(last, request) : undefined;
   if (!last || last.state === "done") return { parent: undefined };
-  if (!held(last) || !recoverable(last)) return;
+  if (!held(last) || (!recoverable(last) && !retryableDispatchHold(last))) return;
   const row = last.recovery?.find((i) => i.pr === num);
   if (row?.status === "observing" || row?.status === "discarded") return;
   if (row?.status === "sensitive" && row.sha === sha) return;

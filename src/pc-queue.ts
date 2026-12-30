@@ -1,4 +1,5 @@
 import { batchBranch } from "./pc-ci";
+import { groupOffers } from "./project-planner";
 import { projectProfile, releaseRunner } from "./project-profiles";
 // Read-only by default. A negative receipt can only end a live inspection.
 // Never send patches, tokens or routine details to the runner host.
@@ -95,12 +96,24 @@ export function requests(
   const seen = new Set<string>();
   const repos = members?.map((m) => m.repo) ?? [...projects(db, registered)];
   const byName = new Map(repos.map((repo) => [fullName(repo), repo]));
+  let offerGroup: ReturnType<typeof groupOffers> | undefined;
   return candidates(db, enabled, publish, registered).filter((item) => {
     const project = byName.get(item.repo);
     if (members && !project) return false;
     const group = project ? activeProjectBatch(db, project) : undefined;
-    if (group && item.pr !== group.pr) return false;
+    if (
+      group &&
+      (item.pr !== group.pr ||
+        item.head !== group.head ||
+        item.base !== group.base ||
+        item.branch !== "stitch/integration-" + group.id)
+    )
+      return false;
     if (seen.has(item.repo)) return false;
+    if (group && project) {
+      offerGroup ??= groupOffers(db);
+      if (!offerGroup(project)) return false;
+    }
     seen.add(item.repo);
     return true;
   });

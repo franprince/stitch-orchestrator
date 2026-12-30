@@ -29,14 +29,15 @@ import type { LoopApps } from "./loop-apps";
 import { loopBatches } from "./loop-map";
 import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
-import { batchSummaries, classify, Metrics, type Row } from "./metrics";
+import { batchSummaries, classify, Metrics, oldestPullFirst, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
+import { prBlocks, savePRBlock } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor } from "./processing";
-import { occupiedSlots, projectUsage } from "./project-planner";
+import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
 import { directPCProjects, parseNonNegativeInt } from "./quota";
@@ -229,7 +230,7 @@ function batchProgress(
     if (turn.status === "blocked" && turn.reason)
       return [{ ...base, reason: turn.reason, blocked: true }];
     if (turn.status === "active")
-      return [{ ...base, reason: turn.reason || "El proyecto ya tiene un lote activo." }];
+      return [{ ...base, reason: turn.reason || "El proyecto ya tiene una integración en curso." }];
     if (turn.status === "pc" || turn.status === "full") return [{ ...base, reason: turn.reason! }];
     if (!owner && waiting.size) {
       const others = candidates.filter((r) => !waiting.has(r.num));
@@ -298,11 +299,11 @@ function batchProgress(
         owner.state === "retryQueued"
           ? "Falló el CI. La corrección está en cola."
           : owner.state === "requeued"
-            ? "Otra revisión del lote está en cola."
+            ? "Hay otra revisión en cola."
             : owner.state === "observing"
               ? "En observación. Falta una decisión manual."
               : formatKnownBatchReason(owner) ||
-                "El lote anterior reserva el proyecto. Falta confirmar el estado actual del PR.";
+                "La integración anterior reserva el proyecto. Falta confirmar el estado actual del PR.";
       return [
         {
           ...base,
@@ -314,7 +315,7 @@ function batchProgress(
     }
     const reason =
       turn.status === "planning"
-        ? "El worker evalúa el próximo lote."
+        ? "El worker evalúa los próximos PRs."
         : turn.reason ||
           (candidates.length === 1
             ? "El PR #" + candidates[0].num + " espera la próxima evaluación del worker."
@@ -502,6 +503,9 @@ export class Dashboard {
     const linked = new Map(
       [...new Set(rows.map((r) => r.repo))].map((repo) => [repo, this.loops?.dashboardPRs(repo)]),
     );
+    const loopBlocks = linked.get(ownRepo)?.linked.size
+      ? prBlocks(this.worker.q.db, ownRepo)
+      : undefined;
     const hasOpenBatchRow = classified.some(
       (row) =>
         row.state === "OPEN" &&
@@ -562,7 +566,7 @@ export class Dashboard {
           (row.repo !== ownRepo && !batchRepoSet.has(row.repo) && active));
       const commitBlock =
         row.repo === ownRepo && loopPR && !project?.wait && !feedbackPaused
-          ? this.loopBlocks.get(row.num + ":" + row.sha)
+          ? loopBlocks?.get(row.num + ":" + row.sha)
           : undefined;
       const loopManual = Boolean(commitBlock?.manual);
       const canMerge =
@@ -722,7 +726,10 @@ export class Dashboard {
     const row = this.metrics.pullRows(repo, num)[0];
     if (!row || row.sha !== sha || row.state !== "OPEN") return "stale";
     if (!this.worker.retryScope(repo, num, sha)) return "stale";
-    if (repo === ownRepo && this.loopBlocks.delete(num + ":" + sha)) this.loopRevision++;
+    if (repo === ownRepo) {
+      savePRBlock(this.worker.q.db, repo, num, sha, undefined, Date.now());
+      this.loopRevision++;
+    }
     return "retried";
   }
   async orchestratorAction(
@@ -760,10 +767,6 @@ export class Dashboard {
       done();
     }
   }
-  private loopBlocks = new Map<
-    string,
-    { reason: string; manual: boolean; retryAt?: number; failed?: boolean; hideRetry?: boolean }
-  >();
   private loopRevision = 0;
   reviewOwner() {
     const receipts = this.protectedReviews.allReceipts();
@@ -805,7 +808,7 @@ export class Dashboard {
       const keyFor = (row: Row) => row.num + ":" + row.sha;
       const live = new Set(rows.map(keyFor));
       for (const key of this.loopChecked.keys()) if (!live.has(key)) this.loopChecked.delete(key);
-      const blocks = new Map([...this.loopBlocks].filter(([key]) => live.has(key)));
+      const blocks = prBlocks(this.worker.q.db, ownRepo);
       const owner = this.reviewOwner();
       const candidates = rows
         .filter((row) => {
@@ -814,7 +817,9 @@ export class Dashboard {
           return block?.retryAt !== undefined ? now >= block.retryAt : !block?.manual;
         })
         .sort(
-          (a, b) => (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0),
+          (a, b) =>
+            (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0) ||
+            oldestPullFirst(a, b),
         );
       for (const row of candidates.slice(0, 1)) {
         if (githubRetryAt()) break;
@@ -833,6 +838,7 @@ export class Dashboard {
 
         this.nextLoopCheck = now + 30_000;
         this.loopChecked.set(key, now);
+        const previous = blocks.get(key);
         blocks.delete(key);
         try {
           const result = await this.worker.activity.run(
@@ -851,11 +857,18 @@ export class Dashboard {
               reason: "La evaluación del diff no autorizó el procesamiento automático.",
               manual: true,
             });
-          if (result === "refreshing" || result === "updated")
+          if (result === "refreshing")
+            blocks.set(key, {
+              reason: "Esperando el próximo turno para actualizar la rama con develop.",
+              manual: false,
+              retryAt: this.protectedReviews.nextRefreshAt() || now + 30_000,
+            });
+          if (result === "updated")
             blocks.set(key, {
               reason: "Esperando la actualización de la rama con develop y el nuevo CI.",
               manual: false,
               retryAt: now + 30_000,
+              retainTurn: true,
             });
           if (result === "protected")
             blocks.set(key, {
@@ -881,11 +894,18 @@ export class Dashboard {
               manual: false,
               retryAt: now + 5 * 60_000,
             });
+          if (result === "review_pending")
+            blocks.set(key, {
+              reason: "Esperando la revisión requerida en GitHub.",
+              manual: false,
+              retryAt: now + 60_000,
+            });
           if (result === "checking")
             blocks.set(key, {
               reason: "Se volverán a verificar la base y los dos controles de CI en GitHub.",
               manual: false,
               retryAt: now + 60_000,
+              retainTurn: true,
             });
           if (result === "ci_failed")
             blocks.set(key, {
@@ -899,6 +919,7 @@ export class Dashboard {
             blocks.set(key, {
               reason: "Falta confirmar la revisión o los controles de GitHub para este commit.",
               manual: true,
+              retainTurn: result === "unknown",
             });
           if (result === "error")
             blocks.set(key, {
@@ -915,9 +936,12 @@ export class Dashboard {
             manual: false,
             retryAt: now + 60_000,
           });
+        } finally {
+          const block = blocks.get(key);
+          if (block || previous)
+            savePRBlock(this.worker.q.db, ownRepo, row.num, row.sha, block, now);
         }
       }
-      this.loopBlocks = blocks;
       this.loopRevision++;
     } finally {
       done();
@@ -1058,7 +1082,7 @@ export class Dashboard {
       ...this.worker.budget(this.participants, controlState),
       ...(usage && {
         activeRepos: usage.active.map((p) => p.repo),
-        usedTurns: occupiedSlots(usage) - usage.reserved.length,
+        usedTurns: usage.active.length,
         reservedRepos: usage.reserved,
       }),
     };
@@ -1167,11 +1191,7 @@ export class Dashboard {
         const work = running.get(repo);
         if (work) {
           turn.status = "active";
-          turn.reason =
-            work.stage +
-            (work.pr ? " · #" + work.pr : "") +
-            (work.reviewPR ? reviewMessages.feedbackActivity + work.reviewPR : "") +
-            (work.stale ? " · Última lectura sin actualizar" : "");
+          turn.reason = work.stage + (work.pr ? " · #" + work.pr : "");
           if (
             !history.some(
               (b) =>
@@ -1316,6 +1336,19 @@ export class Dashboard {
         if (b) turnBatches[turn.batchId] = b;
       }
     }
+    const oldest = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) {
+      if (row.state !== "OPEN" || row.integrated || row.base !== "develop" || row.integration)
+        continue;
+      const previous = oldest.get(row.repo);
+      if (!previous || oldestPullFirst(row, previous) < 0) oldest.set(row.repo, row);
+    }
+    const oldestPR = Object.fromEntries(
+      [...oldest].map(([repo, row]) => [
+        repo,
+        { num: row.num, createdAt: row.createdAt, reason: row.processing?.reason },
+      ]),
+    );
     // Reuse the global Loop map on its normal refresh, before list filters or pagination.
     const loopIntegrations = batches.flatMap((b) =>
       b.loop && loopIntegration(b)
@@ -1334,6 +1367,8 @@ export class Dashboard {
       prRepos,
       projectSettings,
       reviewProviders: ready.size ? options : undefined,
+      merges: this.metrics.merges.list(prRepos),
+      oldestPR,
       rows: initialPRs.items,
       rowsTotal: initialPRs.total,
       unmergedTotal: initialPRs.unmergedTotal,
@@ -1592,6 +1627,12 @@ export class Dashboard {
       const notes = this.releases.notes(repo, version);
       if (!notes) return respond("", 404);
       return json(notes);
+    }
+    if (req.method === "GET" && path === "/dashboard/merges") {
+      if (!session) return respond("", 401);
+      return conditionalJson(weakEtag(path, this.stateVersion(), u.search), () =>
+        this.metrics.merges.list(this.scopes, u.searchParams),
+      );
     }
     if (req.method === "GET" && path === "/dashboard/batches") {
       if (!session) return respond("", 401);
@@ -1947,7 +1988,9 @@ export class Dashboard {
         const res =
           form.get("retry") === "timeout" && !proof
             ? await this.worker.activity.run(
-                batch.repo + " · Reintentar lote " + batch.id.slice(0, 7),
+                batch.repo +
+                  " · Reintentar integración de " +
+                  batch.items.map((i) => "#" + i.pr).join(", "),
                 () =>
                   this.worker.retryTimeout(
                     id,
@@ -1958,7 +2001,9 @@ export class Dashboard {
                   ),
               )
             : await this.worker.activity.run(
-                batch.repo + " · Recuperar lote " + batch.id.slice(0, 7),
+                batch.repo +
+                  " · Recuperar integración de " +
+                  batch.items.map((i) => "#" + i.pr).join(", "),
                 () => this.worker.recover(batch, proof, authorized),
               );
         code = res.code;

@@ -53,4 +53,7 @@ Local verification passed with 1,473 Bun tests, 109 dispatcher tests, Biome and 
 
 - [x] Run strict Biome, typecheck and both test suites. All 1,494 Bun and 110 Python tests passed. Check that a failing parallel command returns a nonzero status.
 - [x] Include FFmpeg in the disposable image and check both media binaries at smoke time. Parse the cloud config and syntax-check both Bash scripts.
-- [ ] At the next image refresh, build and smoke a separate base before switching the runner. The existing base keeps the per-job fallback.
+
+## Rollout
+
+- [ ] At the next image refresh, build a separate base and record the image identifier and successful smoke checks for `ffmpeg` and `ffprobe` before switching the runner. Keep the per-job fallback on the existing base until then.

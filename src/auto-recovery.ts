@@ -4,6 +4,7 @@ import { isOpenDevelopPR } from "./ci";
 import { retryWait } from "./ci-retry";
 import { mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
+import { originalSource } from "./original-pr";
 import { approvedBatch, pcWait } from "./pc-ci";
 import { fullName } from "./queue";
 import {
@@ -18,7 +19,9 @@ import { deferredReviews, unchangedReviewBlock } from "./review/recovery";
 import { inspectionOnly } from "./review/review-model";
 import {
   blockedReview,
+  manualReasonCodes,
   mismatchedSession,
+  operatorObservation,
   rejectionLabel,
   remoteReviewTimeout,
 } from "./review/review-report";
@@ -147,10 +150,72 @@ export function splitTimeoutRepair(b: Batch, pr: number): boolean {
   );
 }
 
-// Preserve the individual claim, even across new commits. Only a confirmed
-// terminal machine decision may yield the project to an unrelated batch.
+export const selectedCIFailure = "Falló el CI del lote. Se requiere una corrección.";
+
+// This PR is itself the failed candidate. A separate integration, an
+// uncertain label request or an operator decision must never be replaced.
+export function failedOriginal(b: Batch) {
+  return (
+    b.selected &&
+    !b.reason &&
+    b.message === selectedCIFailure &&
+    (b.state === "hold" || b.state === "waiting") &&
+    !b.manual &&
+    !b.previous_pr &&
+    !b.publication &&
+    !b.isolatedFrom &&
+    !b.recoveredFrom &&
+    !b.session &&
+    !b.publishingSince &&
+    !b.localDispatchPending &&
+    !b.scopeRepair &&
+    !b.cloud &&
+    !!b.direct?.ci &&
+    !b.direct.ci.pending &&
+    b.items.length === 1 &&
+    b.pr === b.items[0].pr &&
+    b.head === b.items[0].head_sha &&
+    b.direct.result === b.head &&
+    b.direct.branch === b.items[0].branch &&
+    !b.items[0].queuedReview &&
+    !b.recovery?.some((r) => r.status !== "waiting" || r.next)
+  );
+}
+
+// Keep the PR claim across revisions. An idle manual decision alone is
+// never a project lock. Outstanding writes still own the project.
+function manualWait(b: Batch, pr: number) {
+  if (
+    !held(b) ||
+    b.pr ||
+    b.previous_pr ||
+    b.direct ||
+    b.pc ||
+    b.publishingSince ||
+    b.publication === "sending" ||
+    b.localDispatchPending ||
+    b.scopeRepair?.publishing ||
+    b.cloud?.phase === "sending" ||
+    recheckExisting(b)
+  )
+    return false;
+  const row = b.recovery?.find((r) => r.pr === pr);
+  if (row?.next) return false;
+  if (row?.status === "observing")
+    return row.reason === operatorObservation || scopeRejected(row.reason);
+  if (row && row.status !== "waiting" && row.status !== "sensitive") return false;
+  if (b.session && !b.reviewVerdict) return false;
+  return (
+    row?.status === "sensitive" ||
+    (b.reason && manualReasonCodes.has(b.reason.code)) ||
+    b.primaryReviews?.some((v) => v.pr === pr && v.verdict === "manual") ||
+    (b.message === remoteReviewTimeout && b.cloud?.phase === "review")
+  );
+}
+
 export function passiveReservation(b: Batch, pr: number): boolean {
   if (splitTimeoutRepair(b, pr)) return true;
+  if (manualWait(b, pr) || (failedOriginal(b) && approvedBatch(b))) return true;
   if (
     !b[assessmentField]?.interrupted ||
     b.session ||
@@ -294,6 +359,20 @@ function canReplace(b: Batch) {
 }
 export async function integrationReady(api: API, b: Batch, prior?: Batch) {
   if (b.direct?.ci?.pending) return false;
+  if (failedOriginal(b)) {
+    const p = await api("pulls/" + b.pr);
+    const head = p.head?.sha;
+    return (
+      approvedBatch(b) &&
+      p.base?.repo?.full_name === fullName(b.repo) &&
+      oid.test(head) &&
+      head !== b.head &&
+      originalSource(b, p, head) &&
+      p.requested_reviewers?.length === 0 &&
+      p.requested_teams?.length === 0 &&
+      !(await changesRequested(api, b.pr))
+    );
+  }
   if (b.previous_pr && (await changesRequested(api, b.previous_pr))) return false;
   // A session lost while fixing a previous integration is still a CI
   // repair. Only resume a known single-source attempt against its exact PR.
@@ -614,6 +693,18 @@ export async function resolveBatch(
         reason: "Ya existe un intento posterior.",
         next: next.id,
       };
+    if (failedOriginal(b))
+      return ready
+        ? {
+            pr,
+            status: "skipped" as const,
+            reason: "Nuevo commit del PR original. Requiere revisión y CI propios.",
+          }
+        : {
+            pr,
+            status: "waiting" as const,
+            reason: "Falló el CI. Se espera una revisión nueva del PR original.",
+          };
     if (!ready)
       return {
         pr,

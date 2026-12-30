@@ -238,7 +238,7 @@ async function retire(worker: Worker, b: Batch, api: API): Promise<Processing | 
   if (!approvedBatch(b)) {
     const result = await api("commits/" + b.head);
     if (result.sha !== b.head || resultError(b, result, b.proof?.path))
-      return manual("No se pudo verificar la aprobación del lote original.");
+      return manual("No se pudo verificar la aprobación de la integración original.");
   }
   const history = worker.listForPRs(
     b.repo,
@@ -265,7 +265,7 @@ async function retire(worker: Worker, b: Batch, api: API): Promise<Processing | 
     "INSERT OR IGNORE INTO pr_retirements SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM batches WHERE id=? AND data=?)",
     [...key, Date.now(), b.id, JSON.stringify(b)],
   );
-  if (!claim.changes) return blocked("Cambió el lote o ya se reservó el cierre.");
+  if (!claim.changes) return blocked("Cambió la integración o ya se reservó el cierre.");
   try {
     const closed = await api(path, "PATCH", { state: "closed" });
     if (!owned(b, closed) || closed.state !== "closed" || closed.merged !== false)
@@ -299,11 +299,11 @@ async function evaluate(
   api: API,
 ): Promise<Processing | "closed"> {
   if (p.draft) return manual("La integración está en borrador.");
-  if (!owned(b, p)) return manual("La integración ya no coincide con el lote registrado.");
+  if (!owned(b, p)) return manual("La integración ya no coincide con los PRs registrados.");
   if (b.state === "superseded") return retire(worker, b, api);
   if (["checking", "merging", "closing"].includes(b.state))
-    return { status: "active", reason: "El worker comprueba el CI y la integración del lote." };
-  return blocked("El lote sigue pendiente. Revisá el intento de integración.");
+    return { status: "active", reason: "El worker comprueba el CI y el estado de la integración." };
+  return blocked("La integración sigue pendiente. Revisá el último intento.");
 }
 
 // Independent of review capacity. Finish reading every page before
