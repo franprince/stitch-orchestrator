@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { ownRepo } from "./loop-api";
 import type { BatchState } from "./project-batch";
 import { hasTable } from "./schema";
 // Migrate once, with the binding that owned each selection at upgrade time.
@@ -36,6 +37,20 @@ export function activeProjectBatch(db: Database, repo: string) {
     .get(repo);
   const state: BatchState | undefined = row ? JSON.parse(row.data) : undefined;
   return state?.active;
+}
+
+// Use the same freshness window as running CI. A new head or a closed PR
+// supersedes this observation even if GitHub has not updated the summary.
+export function runningBotReview(db: Database, now: number) {
+  if (!hasTable(db, "orchestrator_running") || !hasTable(db, "metrics")) return;
+  return db
+    .query<
+      { num: number },
+      [string, number]
+    >(`SELECT r.num FROM orchestrator_running r JOIN metrics m ON m.repo=? AND m.num=r.num
+      WHERE r.observed>? AND json_extract(m.data,'$.state')='OPEN'
+        AND json_extract(m.data,'$.sha')=r.sha ORDER BY r.observed DESC LIMIT 1`)
+    .get(ownRepo, now - 180000)?.num;
 }
 
 // Both PC claimants and the worker consult the same receipts. Queued offers

@@ -8,6 +8,7 @@ import { claimGroup, declineThermal, releaseGroup, requests } from "./pc-queue";
 import { type Approved, compatible, ProjectBatch } from "./project-batch";
 import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { publishSelection } from "./project-publication";
+import { removeProjects } from "./project-registry";
 import { fullName, Queue } from "./queue";
 import { ReviewControls } from "./quota";
 import { LoopEffects } from "./review/receipts";
@@ -999,7 +1000,7 @@ test("queued combined PC jobs keep the repository locked without taking a global
   expect(reserveProject(s.db, "peer", "batch", 1)).toBeUndefined();
 });
 
-test("a PC pickup reserves the only turn until completion and rejects stale, duplicate or late pickups", async () => {
+async function pickupFixture() {
   const s = fixture();
   registeredProject(s.db, repo);
   registeredProject(s.db, "peer", "other");
@@ -1007,6 +1008,11 @@ test("a PC pickup reserves the only turn until completion and rejects stale, dup
   s.db.run("UPDATE review_controls SET data=json_set(data,'$.parallelBatches',1)");
   await s.tick();
   await s.tick();
+  return s;
+}
+
+test("a PC pickup reserves the only turn until completion and rejects stale, duplicate or late pickups", async () => {
+  const s = await pickupFixture();
   const id = requests(s.db, [repo])[0].groupOffer!;
   expect(id).toMatch(/^[a-f0-9]{64}$/);
   const peer = reserveProject(s.db, "peer", "batch", 1);
@@ -1033,4 +1039,27 @@ test("a PC pickup reserves the only turn until completion and rejects stale, dup
   expect(projectUsage(s.db).active).toMatchObject([{ repo, pr: 20 }]);
   expect(releaseGroup(s.db, next)).toBeTrue();
   expect(reserveProject(s.db, "peer", "batch", 1)).toBeUndefined();
+});
+
+test("removing an import preserves its outstanding VM turn until release", async () => {
+  const { db } = await pickupFixture();
+  const token = claimGroup(db, requests(db, [repo])[0].groupOffer!, [repo])!;
+  expect(removeProjects(db, [repo], new Set())).toBeTrue();
+  expect(projectUsage(db)).toMatchObject({ active: [], reserved: [repo] });
+  expect(reserveProject(db, "peer", "batch", 1)).toBeUndefined();
+  expect(releaseGroup(db, token)).toBeTrue();
+  expect(reserveProject(db, "peer", "batch", 1)).toBeFunction();
+});
+
+test("only a matching VM release signals the worker to refill a turn", async () => {
+  const { db } = await pickupFixture();
+  const id = requests(db, [repo])[0].groupOffer!;
+  const token = claimGroup(db, id, [repo])!;
+  const completed = () =>
+    db.query<{ n: number }, []>("SELECT sum(completed) n FROM project_registry").get()!.n;
+  expect(releaseGroup(db, id)).toBeFalse();
+  expect(completed()).toBe(0);
+  expect(releaseGroup(db, token)).toBeTrue();
+  expect(releaseGroup(db, token)).toBeFalse();
+  expect(completed()).toBe(1);
 });

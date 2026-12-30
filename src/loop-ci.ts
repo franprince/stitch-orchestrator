@@ -64,6 +64,29 @@ export async function loopCI(
     )
   )
     fallback?.onPending?.();
+  // Observe each workflow before any failed status or missing permission
+  // can stop the merge check. Never grant a pass from partial run evidence.
+  const latest = new Map<string, { id: number; status: string }>();
+  let invalidRun = false;
+  for (const run of runs.workflow_runs) {
+    if (
+      !Number.isSafeInteger(run?.id) ||
+      run.id < 1 ||
+      !run.path ||
+      run.head_sha !== head ||
+      run.head_branch !== branch ||
+      run.event !== "pull_request" ||
+      run.head_repository?.full_name !== fullName(repo) ||
+      !matchesRunPR(run, num, base, head)
+    ) {
+      invalidRun = true;
+      continue;
+    }
+    if (run.id > (latest.get(run.path)?.id ?? 0)) latest.set(run.path, run);
+  }
+  const current = [...latest.values()];
+  if (current.some((run) => pending(run.status))) fallback?.onPending?.();
+  fallback?.observe(current.some((run) => run.status === "in_progress"));
   // The newest status per context wins, including on managed/private PRs.
   // Check activity before any workflow can short-circuit the decision.
   let statusBlocked = false;
@@ -87,28 +110,11 @@ export async function loopCI(
   ) {
     // A sibling merge can leave only runs on the old base. Ask for a
     // hosted check first. Never use that result or refusal on this base.
-    const latest = runs.workflow_runs.reduce(
+    const latestId = runs.workflow_runs.reduce(
       (id: number, r: { id: number }) => Math.max(id, r.id),
       0,
     );
-    const last = runs.workflow_runs.find((r: { id: number }) => r.id === latest);
-    if (
-      last &&
-      pending(last.status) &&
-      last.head_branch === branch &&
-      last.head_sha === head &&
-      matchesRunPR(last, num, base, head)
-    )
-      fallback.onPending?.();
-    fallback.observe(
-      last?.path === managedWorkflow &&
-        last.status === "in_progress" &&
-        last.event === "pull_request" &&
-        last.head_sha === head &&
-        last.head_branch === branch &&
-        last.head_repository?.full_name === fullName(repo) &&
-        matchesRunPR(last, num, base, head),
-    );
+    const last = runs.workflow_runs.find((r: { id: number }) => r.id === latestId);
     if (statusBlocked) return "blocked";
     if (
       last?.path === managedWorkflow &&
@@ -124,7 +130,7 @@ export async function loopCI(
       matchesRunPR(last, num, last.pull_requests[0].base.sha, head) &&
       (await trustedCI(api, base, head))
     ) {
-      fallback.confirm({ refresh: latest });
+      fallback.confirm({ refresh: latestId });
       fallback.onPending?.();
       return "blocked";
     }
@@ -176,7 +182,7 @@ export async function loopCI(
       return "passed";
     return "blocked";
   }
-  if (statusBlocked || requireReplacement) return "blocked";
+  if (invalidRun || statusBlocked || requireReplacement) return "blocked";
   // A fine-grained token can read the PR rollup but lack one or both
   // REST scopes. Never contradict available evidence or infer a pass.
   if (checksForHead === denied || statuses === denied) {
@@ -211,21 +217,6 @@ export async function loopCI(
       ? "absent"
       : "blocked";
   }
-  const latest = new Map<string, number>();
-  for (const run of runs.workflow_runs) {
-    if (
-      !Number.isSafeInteger(run?.id) ||
-      run.id < 1 ||
-      !run.path ||
-      run.head_sha !== head ||
-      run.head_branch !== branch ||
-      run.event !== "pull_request" ||
-      run.head_repository?.full_name !== fullName(repo) ||
-      !matchesRunPR(run, num, base, head)
-    )
-      return "blocked";
-    latest.set(run.path, Math.max(run.id, latest.get(run.path) ?? 0));
-  }
   const missingFlows: string[] = [];
   for (const flow of catalog.workflows) {
     if (typeof flow?.path !== "string") return "blocked";
@@ -236,9 +227,8 @@ export async function loopCI(
   const latestRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
   const jobRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
   for (const run of runs.workflow_runs) {
-    if (latest.get(run.path) !== run.id) continue;
+    if (latest.get(run.path)?.id !== run.id) continue;
     latestRuns.push(run);
-    if (pending(run.status)) fallback?.onPending?.();
     if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion)) break;
     jobRuns.push(run);
   }
