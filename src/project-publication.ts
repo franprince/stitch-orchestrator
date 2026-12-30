@@ -1,16 +1,19 @@
+import type { Database } from "bun:sqlite";
 import { changesRequested, writablePR } from "./candidate";
-import type { API } from "./github";
+import { GITHUB_OWNER } from "./config";
+import { type API, publicationAccess } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import { createVerifiedCommit, mergeTree } from "./original-pr";
 import { combinedTree, compatible } from "./project-batch";
-import { fullName } from "./queue";
+import { currentProject, projectMap } from "./project-registry";
+import { fullName, targets } from "./queue";
+import { LoopEffects } from "./review/receipts";
+import { oid } from "./review-patch";
 import type { Batch } from "./worker";
 
-// Projects with an existing CI writer keep its workflow, runner, and label
-// protocol. It can only publish the exact approved GitHub test merges.
-export async function publishSelection(api: API, b: Batch, branch: string, current: () => boolean) {
+function selectionSources(api: API, b: Batch) {
   const base = b.base_sha;
-  const sources = b.items.map((item) => ({
+  return b.items.map((item) => ({
     item,
     base,
     check: async () => {
@@ -28,6 +31,19 @@ export async function publishSelection(api: API, b: Batch, branch: string, curre
       return p;
     },
   }));
+}
+
+// Projects with an existing CI writer keep its workflow, runner, and label
+// protocol. It can only publish the exact approved GitHub test merges.
+export async function publishSelection(
+  api: API,
+  b: Batch,
+  branch: string,
+  current: () => boolean,
+  beforeRef: () => void = () => {},
+) {
+  const base = b.base_sha;
+  const sources = selectionSources(api, b);
   const live = async () =>
     current() && (await api("branches/develop")).commit.sha === base && current();
   if (
@@ -65,6 +81,7 @@ export async function publishSelection(api: API, b: Batch, branch: string, curre
   )
     return;
   const ref = "refs/heads/" + branch;
+  beforeRef();
   const tip = await api("git/refs", "POST", { ref, sha: head });
   if (tip.ref !== ref || tip.object.sha !== head || !(await live())) return;
   const p = await api("pulls", "POST", {
@@ -84,4 +101,130 @@ export async function publishSelection(api: API, b: Batch, branch: string, curre
   )
     return;
   return { pr: p.number as number, head };
+}
+
+export const unconfirmedSelection = "No se pudo confirmar la publicación del lote.";
+
+// Older selections used the same message for a failed preflight and
+// an ambiguous publication. Require independent evidence from both
+// endpoints, including any closed PR whose branch was later removed.
+export async function absentSelection(api: API, b: Batch, branch: string) {
+  if (
+    b.selected !== true ||
+    b.publication ||
+    b.message !== unconfirmedSelection ||
+    !["waiting", "hold"].includes(b.state) ||
+    b.attempt !== 1 ||
+    b.manual ||
+    b.pr ||
+    b.head ||
+    b.previous_pr ||
+    b.pc ||
+    b.direct ||
+    b.selectionProof ||
+    b.reviewVerdict ||
+    b.session ||
+    b.cloud ||
+    b.localDispatchPending ||
+    b.publishingSince ||
+    b.scopeRepair ||
+    b.reason ||
+    !/^[a-f0-9]{32}$/.test(b.id) ||
+    !oid.test(b.base_sha) ||
+    !Number.isSafeInteger(b.started) ||
+    Date.now() - b.started < 300000 ||
+    !b.items.length ||
+    b.items.length > 4 ||
+    b.items.some((i) => i.queuedReview || !i.branch?.startsWith("stitch/") || !oid.test(i.head_sha))
+  )
+    return false;
+  const [refs, prs] = await Promise.all([
+    api("git/matching-refs/heads/" + branch),
+    api("pulls?state=all&head=" + GITHUB_OWNER + ":" + branch),
+  ]);
+  if (!Array.isArray(refs) || refs.length || !Array.isArray(prs) || prs.length) return false;
+  const pulls = await Promise.all(b.items.map((i) => api("pulls/" + i.pr)));
+  return (
+    pulls.every((p, index) => {
+      const item = b.items[index];
+      return (
+        writablePR(p, b.repo, item.pr, item.head_sha) &&
+        p.head.ref === item.branch &&
+        oid.test(p.base.sha)
+      );
+    }) && pulls.some((p) => p.base.sha !== b.base_sha)
+  );
+}
+
+// Only the worker already authorized to publish this selection may
+// synchronize an approved source. Never accept its old test merge as CI.
+export async function refreshSelection(db: Database, api: API, b: Batch, current: () => boolean) {
+  const wait = "Esperando que GitHub confirme la base actual del PR.";
+  const projects = projectMap(db);
+  if (!projects) return;
+  const project = projects.get(b.repo);
+  if (!project || !current()) return wait;
+  const access = publicationAccess(
+    b.repo,
+    (repo) => Object.hasOwn(targets, repo),
+    project.workflow_sha,
+  );
+  if (!access.externalWriter) return wait;
+  const valid = () => current() && currentProject(db, project);
+  if (
+    !oid.test(b.base_sha) ||
+    !b.selected ||
+    b.publication !== "preparing" ||
+    !b.items.length ||
+    compatible(selectionSources(api, b), b.items.length).length !== b.items.length
+  )
+    return wait;
+  for (const item of b.items) {
+    const path = "pulls/" + item.pr;
+    const p = await api(path);
+    const previous = p.base?.sha;
+    if (previous === b.base_sha) continue;
+    const safe = (pull: typeof p) =>
+      writablePR(pull, b.repo, item.pr, item.head_sha) &&
+      pull.head.ref === item.branch &&
+      item.branch?.startsWith("stitch/") &&
+      !item.branch.startsWith("stitch/integration-") &&
+      pull.base.repo?.full_name === fullName(b.repo) &&
+      pull.base.sha === previous &&
+      pull.mergeable === true &&
+      pull.mergeable_state !== "dirty" &&
+      pull.requested_reviewers?.length === 0 &&
+      pull.requested_teams?.length === 0;
+    if (!oid.test(previous) || !safe(p) || !valid()) return wait;
+    const history = await api("compare/" + previous + "..." + b.base_sha + "?per_page=1");
+    if (
+      history?.status !== "ahead" ||
+      history.base_commit?.sha !== previous ||
+      history.merge_base_commit?.sha !== previous ||
+      history.behind_by !== 0 ||
+      !Number.isSafeInteger(history.ahead_by) ||
+      history.ahead_by < 1 ||
+      (await changesRequested(api, item.pr)) ||
+      !safe(await api(path)) ||
+      (await api("branches/develop")).commit.sha !== b.base_sha ||
+      !valid()
+    )
+      return wait;
+    const effects = new LoopEffects(db);
+    const result = await effects.once(
+      b.repo,
+      "loop-update-branch",
+      project.workspace + "/pr/" + item.pr,
+      item.head_sha,
+      async () => {
+        await api(path + "/update-branch", "PUT", { expected_head_sha: item.head_sha });
+        return item.head_sha;
+      },
+    );
+    return result.state === "sent"
+      ? "Se pidió actualizar el PR #" +
+          item.pr +
+          " con develop. El nuevo commit requiere revisión y CI."
+      : "Falta confirmar la actualización del PR #" + item.pr + " con develop.";
+  }
 }
