@@ -204,6 +204,9 @@ test("dashboard markup unifies unassigned toggle, decouples sort from filters, a
   const { render } = authenticatedDashboard();
   const html = await (await render(request())).text();
   expect(html).not.toContain('id="unassigned"');
+  expect(html).not.toContain('id="metric-details"');
+  expect(html).toContain('id="metrics"');
+  expect(html.indexOf('id="metrics"')).toBeLessThan(html.indexOf('id="live-compact"'));
   expect(html).toContain('id="map-failed"');
   expect(html).not.toContain('id="map-current"');
   expect(html).toContain('id="loose"');
