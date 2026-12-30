@@ -175,6 +175,15 @@ Verified with Bun 1.4.5, frozen install, Biome check, lint, formatting, typechec
 
 Verified the frozen install, Biome, TypeScript, 1,500 Bun tests and 110 offline PC tests on Bun 1.4.5. The query tests cover 200 days of history, Buenos Aires midnight, undated PRs and project scope. In the local Chromium preview, checked 15 widths from 320 to 1440 px, five-digit totals, keyboard filtering, both lists and project selection after reload. The updated worker supplies the full curves. The new UI labels an older worker's 14-day curves separately. No production rollout.
 
+## Project cards and integrated PRs
+
+- [x] Make project activity compact and retain scoped actions and stable refresh (37).
+- [x] Import all GitHub merges into one paginated, read-only PR list (38).
+- [x] Separate technical details, test navigation and sync operator guidance (39).
+- [x] Check layouts in Chromium and run repository gates.
+
+Local verification used Bun 1.4.5, the frozen install, Biome, TypeScript, 1,527 Bun tests and 110 offline PC tests. GitHub fixtures covered new and existing repositories, managed PRs, independent branches, forks, bots, pauses, malformed pages, retries and private pagination. In Chromium, checked 19 widths from 320 to 1440 px and exercised project selection, offline activity, keyboard search and detail focus, filters, order, reload, pagination and the separate diagnostic route. The six example cards took 242 px at 1440 px wide. Verification used simulated data. No live repository import or production rollout.
+
 ## PC backup, billing window, and Bookmark Save batching visibility
 
 - [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `ProjectBatch.description(pr)` (`src/project-batch.ts`).

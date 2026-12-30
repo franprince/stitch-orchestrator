@@ -4447,6 +4447,187 @@ test("Codex handles tasks without PRs without direct model calls", async () => {
   expect(s.loops.capacity().credit.used).toBe(0);
 });
 
+test("LoopCycle.regenerateGoals guards unknown and sent receipts identically with and without generation", async () => {
+  const s = fixture();
+  const goals: Goal[] = [
+    { id: "no-gen-unknown", title: "No gen unknown", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "no-gen-sent", title: "No gen sent", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "gen-unknown", title: "Gen unknown", health: 2, updated: "2026-12-24T00:00:00Z" },
+    { id: "gen-sent", title: "Gen sent", health: 2, updated: "2026-12-24T00:00:00Z" },
+  ];
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  const now = Date.now();
+  const insertReceipt = (goalId: string, revision: string, state: "unknown" | "sent") => {
+    const subject = `${s.board.workspace}/${goalId}`;
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+      fingerprint(repo, "generate", subject, revision),
+      repo,
+      "generate",
+      subject,
+      now,
+      1,
+      state,
+      state === "sent" ? "exec-next" : null,
+    ]);
+  };
+  insertReceipt("no-gen-unknown", "initial", "unknown");
+  insertReceipt("no-gen-sent", "initial", "sent");
+  insertReceipt("gen-unknown", "exec-u", "unknown");
+  insertReceipt("gen-sent", "exec-s", "sent");
+
+  let readCalls = 0;
+  let generateCalls = 0;
+  s.google.read = async () => {
+    readCalls++;
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    if (id === "gen-unknown") return { executionId: "exec-u", state: "COMPLETED" };
+    if (id === "gen-sent") return { executionId: "exec-s", state: "COMPLETED" };
+    return undefined;
+  };
+  s.google.generate = async () => {
+    generateCalls++;
+    return "unexpected";
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  expect(readCalls).toBe(0);
+  expect(generateCalls).toBe(0);
+  expect(goals.find((g) => g.id === "no-gen-unknown")).toMatchObject({
+    progress: "Envío sin confirmar. Esperando a Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "no-gen-sent")).toMatchObject({
+    progress: "Esperando la sincronización con Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "gen-unknown")).toMatchObject({
+    progress: "Envío sin confirmar. Esperando a Stitch.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "gen-sent")).toMatchObject({
+    progress: "Esperando la sincronización con Stitch.",
+    progressTone: "info",
+  });
+});
+
+test("LoopCycle.regenerateGoals preserves prior.created exponential backoff when generation has no active receipt or retry receipt", async () => {
+  for (const mode of ["absent", "retry"] as const) {
+    const s = fixture();
+    const goal: Goal = {
+      id: `g-${mode}`,
+      title: `Backoff ${mode}`,
+      health: 2,
+      updated: "2026-12-24T00:00:00Z",
+    };
+    s.board.tasks = [];
+    s.board.activeInsights = [];
+    s.board.waiting = [];
+    s.board.goals = [goal];
+
+    const subject = `${s.board.workspace}/${goal.id}`;
+    const now = Date.now();
+    // Prior sent receipt from an earlier execution drives exponential backoff via prior.created.
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+      fingerprint(repo, "generate", subject, "exec-old"),
+      repo,
+      "generate",
+      subject,
+      now - 10_000,
+      1,
+      "sent",
+      "exec-new",
+    ]);
+    if (mode === "retry") {
+      // A newer retry receipt on the current execution does not short-circuit the receipt guard,
+      // and prior.created still enforces backoff.
+      s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,?,?,?)", [
+        fingerprint(repo, "generate", subject, "exec-new"),
+        repo,
+        "generate",
+        subject,
+        now - 5_000,
+        1,
+        "retry",
+        null,
+      ]);
+    }
+    s.db.run("INSERT INTO loop_streaks VALUES(?,?,?,?)", [
+      subject,
+      fingerprint(goal.health, []),
+      1,
+      "exec-new",
+    ]);
+
+    let readCalls = 0;
+    let generateCalls = 0;
+    s.google.read = async () => {
+      readCalls++;
+      return structuredClone(s.board);
+    };
+    s.google.generation = async () => ({ executionId: "exec-new", state: "COMPLETED" });
+    s.google.generate = async () => {
+      generateCalls++;
+      return "exec-after-backoff";
+    };
+
+    const cycle = new LoopCycle(s.db, s.cycle);
+    await cycle.advance({
+      claimReview: () => true,
+      repo,
+      board: s.board,
+      tasks: [],
+      rows: [],
+      history: [],
+      current: () => true,
+    });
+
+    expect(readCalls).toBe(0);
+    expect(generateCalls).toBe(0);
+    expect(goal).toMatchObject({
+      progress: "Esperando el próximo análisis.",
+      progressTone: "info",
+    });
+
+    // Once prior.created is older than delay(1) (5 minutes), regeneration proceeds.
+    s.db.run("UPDATE loop_effects SET created=? WHERE kind='generate' AND subject=?", [
+      now - 301_000,
+      subject,
+    ]);
+    await cycle.advance({
+      claimReview: () => true,
+      repo,
+      board: s.board,
+      tasks: [],
+      rows: [],
+      history: [],
+      current: () => true,
+    });
+
+    expect(readCalls).toBe(1);
+    expect(generateCalls).toBe(1);
+    expect(goal).toMatchObject({
+      progress: "Nuevo análisis solicitado.",
+      progressTone: "info",
+    });
+  }
+});
+
 test("LoopReview.inspect holds revisit when any disapproval condition holds, before wait/complete", async () => {
   for (const mode of ["repair", "wait", "blocked", "repairOnly", "missingRegression"] as const) {
     const s = reviewFixture(mode === "repair" || mode === "wait" ? mode : "approve");
@@ -6277,7 +6458,7 @@ function bookmarkCodexRotation() {
     return { action: "hold", note: "Need current base and checks" };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
-  const tick = async (expected = 4) => {
+  const tick = async (expected = 4, history: Batch[] = []) => {
     visited.length = 0;
     let claims = 0;
     await cycle.advance({
@@ -6285,7 +6466,7 @@ function bookmarkCodexRotation() {
       rows,
       board: s.board,
       tasks: s.board.tasks,
-      history: [],
+      history,
       claimReview: () => ++claims <= 4,
       current: () => true,
     });
@@ -6294,6 +6475,34 @@ function bookmarkCodexRotation() {
   };
   return { s, effects, project, insert, tick, rows, review };
 }
+
+test("a manual PR releases a saved individual turn without releasing its reservation", async () => {
+  const { s, effects, project, tick } = bookmarkCodexRotation();
+  const group = new ProjectBatch(s.db, effects, project, "w", 4, () => true);
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  expect(group.solo(8, head)).toBeTrue();
+  const held: Batch = {
+    id: "manual",
+    repo: project,
+    base_sha: base,
+    started: Date.now(),
+    attempt: 1,
+    state: "observing",
+    items: [{ pr: 8, head_sha: head, paths: ["src/item.ts"] }],
+    recovery: [
+      {
+        pr: 8,
+        sha: head,
+        status: "observing",
+        reason: "En observación hasta que lo retomes desde el panel.",
+      },
+    ],
+  };
+  expect(await tick(4, [held])).not.toContain(8);
+  expect(new ProjectBatch(s.db, effects, project, "w", 4, () => true).solo(8, head)).toBeFalse();
+  expect(held.recovery?.[0].status).toBe("observing");
+});
 
 test("sending task feedback holds the project until the next successful board read", async () => {
   const s = fixture();

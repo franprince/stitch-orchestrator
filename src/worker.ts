@@ -5,6 +5,7 @@ import {
   autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
+  failedOriginal,
   groupableRecovery,
   integrationReady,
   projectOwner,
@@ -15,6 +16,7 @@ import {
   reservations,
   resolveBatch,
   resultTimedOut,
+  selectedCIFailure,
   sourceCIWaiting,
   splitTimeoutRepair,
   staleApproval,
@@ -78,7 +80,9 @@ import {
   advanceCloud,
   type CloudBatch,
   type CloudState,
+  MAX_ROUTINE_DISPATCH_RETRIES,
   reviewsUnchanged,
+  routineDispatchRetryAt,
 } from "./review/cloud-review";
 import { ConflictModels } from "./review/conflict-model";
 import {
@@ -135,7 +139,7 @@ import {
 } from "./review/review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review/review-requests";
 import { ReviewSelectors } from "./review/review-selector";
-import { isRejected } from "./review/routine";
+import { isRejected, routineLimited } from "./review/routine";
 import {
   correctedSource,
   fromGitHub,
@@ -154,6 +158,8 @@ export type Batch = {
   primaryReviews?: PrimaryReview[];
   localDispatchPending?: boolean;
   dispatchRejected?: boolean;
+  dispatchRetryAt?: number;
+  dispatchFailures?: number;
   routineWait?: { until: number; elapsed: number };
   cloud?: CloudState;
   reviewFix?: boolean;
@@ -286,6 +292,41 @@ type OpenPRs = {
 
 const branch = (b: Batch) => integrationPrefix + b.id;
 const workflowHold = "Revisar la configuración de CI para stitch-ci.";
+// Earlier versions stopped an approved selection before the first write
+// merely because one path looked like backend code. Only that checkpoint
+// can be re-planned without proving an integration absent on GitHub.
+function obsoleteBackendHold(b: Batch) {
+  return (
+    b.selected &&
+    b.publication === "preparing" &&
+    b.attempt === 1 &&
+    (b.state === "hold" || b.state === "waiting") &&
+    b.reason?.code === "backend_inspection_required" &&
+    !b.pr &&
+    !b.previous_pr &&
+    !b.head &&
+    !b.direct &&
+    !b.pc &&
+    !b.session &&
+    !b.cloud &&
+    !b.localDispatchPending &&
+    !b.manual &&
+    !b.isolatedFrom &&
+    !b.recoveredFrom &&
+    !b.selectionProof &&
+    !b.reviewVerdict &&
+    !b.publishingSince &&
+    !b.scopeRepair &&
+    b.items.length > 0 &&
+    b.items.every((i) => !i.queuedReview && !inspectionOnly(i)) &&
+    !b.recovery?.some(
+      (r) =>
+        r.next ||
+        (r.status !== "sensitive" && r.status !== "waiting") ||
+        !b.items.some((i) => i.pr === r.pr && i.head_sha === r.sha),
+    )
+  );
+}
 export function resultError(b: Batch, c: any, verifiedPath?: string) {
   return resultCheck(b, c, verifiedPath)?.message;
 }
@@ -385,16 +426,56 @@ export class Worker {
     return { ...budget, activeRepos };
   }
 
+  private deferredRetryAt(b: Batch, now: number): number | undefined {
+    if (b.state !== "awaiting" || b.scopeRepair) return undefined;
+    const dispatchUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
+    if (
+      dispatchUntil > now &&
+      (b.dispatchRejected ||
+        b.dispatchRetryAt !== undefined ||
+        (!b.session && b.primaryReviews?.length === b.items.length))
+    )
+      return dispatchUntil;
+    if (b.cloud && b.cloud.phase === "review" && !b.reviewFix && b.cloud.jobs.length) {
+      const reviewed = b.primaryReviews ?? [];
+      const unfinished = b.cloud.jobs.filter(
+        (job) => !reviewed.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
+      );
+      if (unfinished.length && unfinished.every((job) => (job.retryAt ?? 0) > now))
+        return Math.min(...unfinished.map((job) => job.retryAt!));
+    }
+    return undefined;
+  }
+
   delayMs(repos: Repo[], publishing = false, budget = this.budget(repos)) {
-    const { busySeconds, idleSeconds, order, activeRepos } = budget;
+    const now = Date.now();
+    const { busySeconds, idleSeconds, order } = budget;
     const ready = new Set(order);
+    const active = this.findActive().filter(
+      (b) => repos.includes(b.repo) && !this.controls.stopped(b.repo),
+    );
+    let hasImmediateActive = false;
+    let earliestRetryAt = Number.POSITIVE_INFINITY;
+    for (const b of active) {
+      const retryAt = this.deferredRetryAt(b, now);
+      if (retryAt === undefined) {
+        hasImmediateActive = true;
+        break;
+      }
+      if (retryAt < earliestRetryAt) earliestRetryAt = retryAt;
+    }
     const busy =
       publishing ||
-      activeRepos.some((r) => repos.includes(r) && !this.controls.stopped(r)) ||
+      hasImmediateActive ||
       order.some((r) => this.requests.pending(r).length) ||
       this.hasPendingOrRecovering(order) ||
       this.q.list().some((j) => ready.has(j.repo) && !j.draft && j.state === "queued");
-    return (busy ? busySeconds : idleSeconds) * 1000;
+    if (busy) return busySeconds * 1000;
+    const idleMs = idleSeconds * 1000;
+    if (Number.isFinite(earliestRetryAt)) {
+      return Math.min(idleMs, Math.max(busySeconds * 1000, earliestRetryAt - now));
+    }
+    return idleMs;
   }
 
   private hasSlot(repo: Repo, budget = this.budget([])) {
@@ -760,15 +841,18 @@ export class Worker {
   // never reached the write checkpoint. Only release this exact attempt.
   private replanSelection(b: Batch, reason: string) {
     const db = this.q.db;
+    const obsolete = obsoleteBackendHold(b);
     return db
       .transaction(() => {
         if (
           this.controls.stopped(b.repo) ||
           !b.selected ||
           (b.publication === "preparing"
-            ? b.state !== "awaiting" ||
-              this.store.snapshot(b.id) !== JSON.stringify(b) ||
-              this.hasNewerBatchForPRs(b)
+            ? obsolete
+              ? this.controls.read().paused || !this.currentLoopHold(b)
+              : b.state !== "awaiting" ||
+                this.store.snapshot(b.id) !== JSON.stringify(b) ||
+                this.hasNewerBatchForPRs(b)
             : b.publication || !this.canReplanReview(b))
         )
           return false;
@@ -788,6 +872,7 @@ export class Worker {
         this.recordRecovery(
           b,
           b.items.map(({ pr, head_sha: sha }) => ({ pr, sha, status: "skipped", reason })),
+          obsolete ? 0 : Date.now(),
         );
         return true;
       })
@@ -812,7 +897,7 @@ export class Worker {
       (b) =>
         b.items.length > 0 &&
         !this.controls.stopped(b.repo) &&
-        !(b.recoveryChecked && now - b.recoveryChecked < 5 * 60000) &&
+        (obsoleteBackendHold(b) || !b.recoveryChecked || now - b.recoveryChecked >= 5 * 60000) &&
         (b.state !== "observing" || this.changedScopeHeads(b, loopHeadFor).size > 0),
     );
     if (!due.length) return;
@@ -859,12 +944,26 @@ export class Worker {
         base: () => baseFor(b.repo),
         changedHeads: this.changedScopeHeads(b, loopHeadFor),
       });
-      if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
+      if (this.controls.stopped(b.repo)) return;
+      if (
+        failedOriginal(b) &&
+        rows.some((r) => r.status === "skipped" && !r.next) &&
+        (this.controls.read().paused || !this.currentLoopHold(b))
+      )
+        return;
+      this.recordRecovery(b, rows);
     };
     await mapWithConcurrency(due, concurrency, async (b) => {
       if (this.controls.stopped(b.repo)) return;
       try {
         if (b.selected && b.publication === "sending") return;
+        if (obsoleteBackendHold(b) && !this.hasNewerBatchForPRs(b)) {
+          this.replanSelection(
+            b,
+            "Inspección de backend desactualizada. Vuelve a selección y revisión.",
+          );
+          return;
+        }
         if (this.releaseThrottled(b)) return;
         if (
           b.selected &&
@@ -1878,6 +1977,14 @@ export class Worker {
       if (stopped()) return false;
       checkDeadline();
       if (b.cloud) {
+        if (b.cloud.phase === "review" && b.cloud.jobs.length) {
+          const now = Date.now();
+          const unfinished = b.cloud.jobs.filter(
+            (job) => !reviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
+          );
+          if (unfinished.length && unfinished.every((job) => (job.retryAt ?? 0) > now))
+            return false;
+        }
         const beforeSend = async (item?: Item) => {
           if (!this.reviews.queued(b.repo) || stopped()) throw Error("Revisión interrumpida");
           // Revalidate the target at each dispatch, then the full batch before integration.
@@ -1898,6 +2005,10 @@ export class Worker {
             api,
             budget: loopBudget(this.q.db),
             deferRoutine: (until) => this.deferRoutine(b, until),
+            hold: (message, reason) => {
+              checkpoint("hold", message, reason);
+              throw superseded;
+            },
             request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
             beforeSend,
@@ -2741,17 +2852,45 @@ export class Worker {
       if (isRejected(error)) {
         console.warn("Routine dispatch rejected", b.repo, b.id, error.message);
         delete b.localDispatchPending;
+        if (!routineLimited(error)) {
+          delete b.dispatchRejected;
+          delete b.dispatchRetryAt;
+          delete b.dispatchFailures;
+          if (b.cloud) b.cloud.phase = "review";
+          return this.save(
+            b,
+            "hold",
+            "Se rechazó el envío de la rutina (" +
+              error.message +
+              "). Revisá credenciales o configuración de la rutina.",
+            { code: "routine_dispatch_rejected", params: { detail: error.message } },
+          );
+        }
+        const failures = (b.dispatchFailures ?? 0) + 1;
+        if (failures > MAX_ROUTINE_DISPATCH_RETRIES) {
+          delete b.dispatchRejected;
+          delete b.dispatchRetryAt;
+          b.dispatchFailures = failures;
+          if (b.cloud) b.cloud.phase = "review";
+          return this.save(
+            b,
+            "hold",
+            "Se agotaron los reintentos de rutina (" + error.message + ").",
+            { code: "routine_retry_exhausted", params: { detail: error.message } },
+          );
+        }
+        const retryAt = routineDispatchRetryAt(failures, Date.now(), error.retryAt);
+        b.dispatchFailures = failures;
+        b.dispatchRetryAt = retryAt;
         // Reviewed batches resume through reviewSources. The others need a marker.
         if (b.primaryReviews && !b.reviewFix) {
           if (b.cloud) b.cloud.phase = "review";
         } else b.dispatchRejected = true;
-        if (error.retryAt) this.deferRoutine(b, error.retryAt);
+        this.deferRoutine(b, retryAt);
         return this.save(
           b,
           "awaiting",
-          error.retryAt
-            ? reviewMessages.exhaustedUntil + new Date(error.retryAt).toUTCString() + "."
-            : reviewMessages.dispatchRejected,
+          reviewMessages.exhaustedUntil + new Date(retryAt).toUTCString() + ".",
         );
       }
       if (!b.localDispatchPending) throw error;
@@ -2759,6 +2898,9 @@ export class Worker {
     }
     if (session) {
       delete b.localDispatchPending;
+      delete b.dispatchRejected;
+      delete b.dispatchRetryAt;
+      delete b.dispatchFailures;
       b.session = session;
       if (b.cloud) b.cloud.phase = b.reviewFix ? "review" : "integration";
       this.save(b, "awaiting");
@@ -2783,6 +2925,7 @@ export class Worker {
   // The routine rejected the previous request, so no session exists. Clear the
   // marker before sending again: a lost response must not be repeated.
   private async retryRejected(b: Batch, api: API) {
+    if (Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0) > Date.now()) return;
     const { superseded, checkpoint, stopped, checkDeadline } = this.reviewSession(b);
     try {
       if (stopped()) return;
@@ -3118,7 +3261,7 @@ export class Worker {
       }
     };
     if (!current()) return defer("Revalidar la selección del proyecto.");
-    if (b.items.some((i) => inspectionOnly(i) || i.paths.some(backendPath)))
+    if (b.items.some(inspectionOnly))
       return this.save(b, "hold", "Se requiere inspección del backend.", {
         code: "backend_inspection_required",
       });
@@ -3171,10 +3314,12 @@ export class Worker {
           "hold",
           "Publicación interrumpida. Verificá el lote antes de reintentar.",
         );
+      const deferredUntil = Math.max(b.dispatchRetryAt ?? 0, b.routineWait?.until ?? 0);
       if (
-        b.routineWait &&
-        b.routineWait.until > Date.now() &&
-        (b.dispatchRejected || (!b.session && b.primaryReviews?.length === b.items.length))
+        deferredUntil > Date.now() &&
+        (b.dispatchRejected ||
+          b.dispatchRetryAt !== undefined ||
+          (!b.session && b.primaryReviews?.length === b.items.length))
       )
         return;
       if (b.dispatchRejected) return this.retryRejected(b, api);
@@ -3332,7 +3477,7 @@ export class Worker {
     }
     if (
       b.items.some(inspectionOnly) ||
-      (b.items.some((i) => i.paths.some(backendPath)) && !this.reviews.isRepair(b))
+      (!b.selected && b.items.some((i) => i.paths.some(backendPath)) && !this.reviews.isRepair(b))
     )
       return this.save(b, "hold", "Se requiere inspección del backend.", {
         code: "backend_inspection_required",
@@ -3413,8 +3558,7 @@ export class Worker {
     }
     const { state: verdict, detail: ciDetail } = gate;
     if (verdict === "failed") {
-      if (b.selected)
-        return this.save(b, "hold", "Falló el CI del lote. Se requiere una corrección.");
+      if (b.selected) return this.save(b, "hold", selectedCIFailure);
       if (b.attempt >= 2)
         return this.save(
           b,
@@ -3928,8 +4072,9 @@ export class Worker {
 
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
-      await this.activity.run(b.repo + " · Verificar lote " + b.id.slice(0, 7), () =>
-        this.step(b, false, participants),
+      await this.activity.run(
+        b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
+        () => this.step(b, false, participants),
       );
     } catch (error) {
       if (!(error instanceof CIReadUnavailable)) throw error;
@@ -4198,7 +4343,7 @@ export class Worker {
   private async planProject(repo: Repo, participants: Repo[], expired?: Batch) {
     this.planNotes.startPlanning(repo);
     try {
-      await this.activity.run(repo + " · Evaluar PRs y preparar el próximo lote", () =>
+      await this.activity.run(repo + " · Evaluar PRs para la próxima integración", () =>
         this.dispatch(repo, participants, expired),
       );
     } catch (error) {
@@ -4206,7 +4351,8 @@ export class Worker {
       if (this.budget(participants).activeRepos.includes(repo)) throw error;
       this.note(repo, {
         status: "blocked",
-        reason: "El worker no pudo preparar el lote. Volverá a intentarlo en el próximo ciclo.",
+        reason:
+          "El worker no pudo preparar la integración. Volverá a intentarlo en el próximo ciclo.",
       });
       console.warn(
         "Cannot prepare batch",

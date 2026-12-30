@@ -11,7 +11,7 @@ function exclusionSummary(e) {
   const base =
     primary === "astra-manual" && e.astraModel
       ? "Revisión solicitada por " + e.astraModel
-      : exclusionLabels[primary] || "Excluido de lotes";
+      : exclusionLabels[primary] || "Requiere revisión manual";
   let detail = "";
   if (primary === "too-many-files" && e.files) detail = e.files + " archivos";
   else if (primary === "too-many-lines" && e.lines) detail = e.lines + " líneas";
@@ -67,23 +67,22 @@ const waitCopy = {
     detail: "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.",
   },
   integrating: {
-    summary: "Lote en integración",
+    summary: "Integración en curso",
     detail:
       "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.",
   },
   "file-overlap": {
     summary: "Comparte archivos con otro PR",
     detail:
-      "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.",
+      "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Stitch lo volverá a evaluar más adelante.",
   },
   "batch-capacity": {
-    summary: "Sin espacio en el lote actual",
-    detail:
-      "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.",
+    summary: "Sin lugar en este ciclo",
+    detail: "Este PR es apto. Espera al próximo ciclo porque se alcanzó el límite de PRs.",
   },
   reserved: {
-    summary: "En recuperación de lote previo",
-    detail: "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.",
+    summary: "Recuperación en curso",
+    detail: "Este PR está reservado mientras se recupera una integración anterior.",
   },
   "incomplete-files": {
     summary: "Archivos pendientes de validar",
