@@ -23,6 +23,20 @@ bun --version
 
 > Older Bun releases (for example `1.2.x`) do not include `Bun.YAML.parse`, which is required by `src/onboard.test.ts`.
 
+## Scratch space and memory on the development PC
+
+`/tmp` is RAM-backed (`tmpfs`) on the development PC, so every clone, worktree and `node_modules` placed there uses memory until it is deleted or the PC reboots.
+
+- Put scratch clones, worktrees and dependency installs on disk, for example under `/var/tmp` or `${XDG_CACHE_HOME:-$HOME/.cache}`. Keep `/tmp` for small logs and screenshots.
+- Remove scratch directories when the task ends. Use `git worktree remove <path>` for worktrees, then `git worktree prune`.
+- Cap the memory of builds and test suites from managed projects (for example `next build`, Playwright or a full unit suite). A runaway process then fails on its own instead of exhausting the PC:
+
+```sh
+systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 -- bun run test:unit
+```
+
+This repository's own checks need no cap. The full suite runs in about ten seconds.
+
 ## Local Checks (CI Parity)
 
 Run the exact commands executed by the `Verify` job in `.github/workflows/ci.yml`:
