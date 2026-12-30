@@ -5,7 +5,9 @@ import { type API, bookmarkPublisher } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { LoopEffects } from "./loop-effects";
 import { managedWorkflow } from "./managed-ci";
+import { declineThermal, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
+import { ReviewControls } from "./quota";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
 const base = sha(1),
@@ -17,6 +19,7 @@ const workflow = Buffer.from(
 ).toString("base64");
 function fixture() {
   const { db } = new Queue();
+  const completed = new Date(Date.now() - 1000).toISOString();
   const effects = new LoopEffects(db);
   const calls: string[] = [];
   let branch = "";
@@ -149,7 +152,7 @@ function fixture() {
           {
             id: 49 + config.attempt,
             runner_name: config.runner,
-            completed_at: new Date(Date.now() - 1000).toISOString(),
+            completed_at: completed,
             run_id: 40,
             run_attempt: config.attempt,
             head_sha: head,
@@ -369,6 +372,26 @@ test("an unstarted hosted attempt can wait for the PC but cannot authorize merge
   s.config.base = sha(44);
   await s.tick(2, 70 * 60000);
   expect(s.calls.slice(4)).toEqual(["PATCH pulls/20"]);
+});
+
+test("a verified non-timeout releases the failed group on the next cycle without a rerun", async () => {
+  const s = fixture();
+  new ReviewControls(s.db);
+  await s.tick();
+  await s.tick();
+  s.config.runner = "stitch-abcdef1234567890";
+  s.config.job = "failure";
+  await s.tick();
+  const [request] = requests(s.db, [repo]);
+  if (!("thermalId" in request) || !request.thermalId) throw Error("No thermal inspection");
+  expect(request.thermalId).toMatch(/^[a-f0-9]{64}$/);
+  expect(s.calls).toHaveLength(4);
+  expect(declineThermal(s.db, [repo], request.thermalId)).toBeTrue();
+  expect(requests(s.db, [repo])).toEqual([]);
+  expect(pendingChecks(s.db, [repo])).toEqual([]);
+  await s.tick();
+  expect(s.calls.slice(4)).toEqual(["PATCH pulls/20"]);
+  expect(s.boot().solo(8, sha(8))).toBeTrue();
 });
 
 test("a direct PC timeout keeps the group intact until a real, separately verified retry succeeds", async () => {

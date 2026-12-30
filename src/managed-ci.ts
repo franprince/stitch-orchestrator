@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { matchesRunPR, prRunsPath } from "./ci-config";
 import type { Dependency } from "./dependency-review";
 import { type API, GitHubError } from "./github";
-import { type LoopCheck, requestChecks } from "./loop-checks";
+import { type LoopCheck, requestChecks, thermalDeclined, thermalId } from "./loop-checks";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { fullName } from "./queue";
 
@@ -144,6 +144,8 @@ export function loopFallback(
         ]);
     },
     confirm: (check: LoopCheck) => requestChecks(db, { repo, pr, branch, head, base }, check),
+    declined: (pc: PCRequest) =>
+      thermalDeclined(db, thermalId({ repo, pr, branch, head, base }, pc)),
     previous: row ? (JSON.parse(row.pc) as PCRequest) : undefined,
     save: (pc?: PCRequest) => {
       // Release the runner immediately but retain the original job set for
