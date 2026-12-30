@@ -1,4 +1,4 @@
-import { maxBatchFiles, maxBatchLines, maxSourceFiles } from "./batch-limits";
+import { maxBatchFiles, maxSourceFiles } from "./batch-limits";
 import { type Item, reviewable } from "./candidate";
 import { concurrentPatch } from "./concurrent-patch";
 import { numericExample, sensitivePatch } from "./eligibility";
@@ -257,7 +257,6 @@ export function route(source: Source, attempt = 1, selector = defaults) {
     new Set(paths).size !== paths.length ||
     !Number.isSafeInteger(item.lines) ||
     item.lines! < 1 ||
-    item.lines! > maxBatchLines ||
     files.reduce((sum, f) => sum + f.additions + f.deletions, 0) !== item.lines
   )
     throw Error("Alcance o tamaño de revisión inválido");

@@ -814,7 +814,7 @@ function reason(r) {
     return cell;
   }
   if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
-    const wait = waitInfo(r.eligibility);
+    const wait = waitInfo(r.eligibility, r.preliminary);
     const cell = div(
       "eligibility-cell",
       badge(["En espera", "blue"]),
@@ -3835,7 +3835,11 @@ function renderPRDetail(detail, options = {}) {
       );
     } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
       content.push(
-        el("p", "", "Sin integración para este commit. " + waitInfo(r.eligibility).detail),
+        el(
+          "p",
+          "",
+          "Sin integración para este commit. " + waitInfo(r.eligibility, r.preliminary).detail,
+        ),
       );
     } else if (!r.processing || r.processing.status === "eligible") {
       content.push(el("p", "", "Sin integración para este commit. " + batchRule()));

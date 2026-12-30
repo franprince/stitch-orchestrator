@@ -88,7 +88,9 @@ test("GitHub sync records the worker's scope decision without retaining file nam
   expect(scope("src/ui.ts", 1350)?.status).toBe("ok");
   expect(scope("src/server/db.ts", 1350)?.status).toBe("inspection");
   expect(scope("src/server/importer/backup.ts")?.status).toBe("ok");
-  expect(scope("src/server/db.ts", 2501)?.reason).toContain("2500");
+  expect(scope("src/server/db.ts", 2534)?.status).toBe("inspection");
+  expect(scope("src/ui.ts", 2534)?.status).toBe("ok");
+  expect(scope("scripts/check.ts", 2534)?.status).toBe("sensitive");
   expect(
     summarize({ ...pr, files: { totalCount: 300, nodes: [] } }, batch.repo).scope?.reason,
   ).toMatch(/300.*299/);

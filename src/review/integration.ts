@@ -76,9 +76,15 @@ export function resultCheck(
       reason: { code: "missing_files", params: { paths: missing } },
     };
   }
-  if (!(c.stats?.total <= maxBatchLines))
+  const total = c.stats?.total;
+  if (!Number.isSafeInteger(total) || total < 0)
     return {
-      message: `Tamaño del cambio inválido o superior a ${maxBatchLines} líneas.`,
+      message: "El resultado tiene un recuento de líneas inválido.",
+      reason: { code: "invalid_diff_size" },
+    };
+  if (b.items.length > 1 && total > maxBatchLines)
+    return {
+      message: `El resultado del lote de varios PRs supera las ${maxBatchLines} líneas.`,
       reason: { code: "diff_too_large", params: { limit: maxBatchLines } },
     };
 }

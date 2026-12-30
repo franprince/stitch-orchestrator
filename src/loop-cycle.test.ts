@@ -5797,13 +5797,10 @@ function stalledBookmark(scenario: "size" | "response" | "wait" | "reminder" | "
   s.task.outcome = "private summary canary";
   if (scenario === "size") {
     rows[0].scope = { status: "waiting", reason: "size" };
-    rows[0].eligibility = {
-      status: "excluded",
-      source: "preliminary",
-      reasons: ["too-many-lines"],
-      lines: 2511,
-      files: 1,
-    };
+    // Stored by a previous worker before the next GitHub refresh.
+    rows[0].eligibility = JSON.parse(
+      '{"status":"excluded","source":"preliminary","reasons":["too-many-lines"],"lines":2511,"files":1}',
+    );
     pull.additions = s.files[0].additions = 2510;
   } else if (scenario === "response") {
     record("fix", "w/t", fingerprint(8, head), "fix");
@@ -5957,16 +5954,25 @@ test("a saved wait keeps a missing regression visible only after a confirmed ori
   }
 });
 
+test("a legacy size exclusion never requests a smaller patch or grants approval", async () => {
+  const s = stalledBookmark("size");
+  await s.next();
+  await s.next();
+  expect(s.messages).toEqual([]);
+  expect(s.pr.merged).toBeFalse();
+  expect(pendingChecks(s.db, ["bookmark-save"])).toEqual([]);
+});
+
 test("stalled Bookmark Save tasks receive one scoped request with no CI or approval across restart", async () => {
-  for (const kind of ["size", "response", "wait"] as const) {
+  for (const kind of ["response", "wait"] as const) {
     const s = stalledBookmark(kind);
+    if (kind === "wait") s.pull.additions = s.files[0].additions = 2533;
     await s.next();
     await s.next();
     expect(s.messages).toHaveLength(1);
     expect(s.messages[0]).toContain(head);
-    expect(s.messages[0]).toContain(
-      kind === "size" ? "2500" : kind === "response" ? "cálculo" : "evidencia",
-    );
+    expect(s.messages[0]).toContain(kind === "response" ? "cálculo" : "evidencia");
+    expect(s.messages[0]).not.toContain("Reducí el diff");
     expect(s.messages[0]).not.toContain("canary");
     expect(s.pr.merged).toBeFalse();
     expect(s.effects.latest("bookmark-save", "merge", "w/pr/8")).toBeNull();
@@ -5991,7 +5997,7 @@ test("Bookmark Save cannot contact a stale, shared, protected or ambiguous task"
     "feedback",
     "other",
   ]) {
-    const s = stalledBookmark(mode === "unknown" ? "response" : "size");
+    const s = stalledBookmark("response");
     if (mode === "head")
       s.google.readTask = async () => {
         s.pull.head.sha = "d".repeat(40);

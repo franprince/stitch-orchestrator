@@ -99,6 +99,7 @@ function fits(offers: Approved[]) {
       inspectionOnly(item) ||
       item.paths.some((p) => !reviewable(p)) ||
       !Number.isSafeInteger(item.lines) ||
+      item.lines! < 0 ||
       !item.branch?.startsWith("stitch/") ||
       item.branch.startsWith("stitch/integration-")
     )
@@ -106,7 +107,6 @@ function fits(offers: Approved[]) {
     if (
       group.length &&
       (group[0].base !== base ||
-        largeChange(group[0].item) ||
         group.some((x) => x.item.pr === item.pr || x.item.head_sha === item.head_sha) ||
         batchExclusion(
           group.map((x) => x.item),
@@ -273,6 +273,7 @@ export class ProjectBatch {
     const { waiting } = this.state;
     return (
       this.size === 1 ||
+      largeChange(value.item) ||
       (!!waiting && this.sameWait(value) && this.now - waiting.since >= collectMs)
     );
   }

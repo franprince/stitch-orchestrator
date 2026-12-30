@@ -1,4 +1,4 @@
-import { maxBatchLines, maxSourceFiles } from "./batch-limits";
+import { maxSourceFiles } from "./batch-limits";
 import {
   type scopeBackoff,
   type scopeError,
@@ -12,12 +12,7 @@ import {
 const maxCandidateFiles = maxSourceFiles;
 
 type EligibilityReason =
-  | "too-many-files"
-  | "too-many-lines"
-  | "renamed-files"
-  | "restricted-paths"
-  | typeof scopeManual
-  | typeof scopeError;
+  "too-many-files" | "renamed-files" | "restricted-paths" | typeof scopeManual | typeof scopeError;
 
 type WaitReason =
   | "integrating"
@@ -175,9 +170,6 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
 
   if (Number.isSafeInteger(fileCount) && fileCount > maxCandidateFiles) {
     reasons.push("too-many-files");
-  }
-  if (Number.isSafeInteger(lines) && lines > maxBatchLines) {
-    reasons.push("too-many-lines");
   }
 
   let restricted = 0;

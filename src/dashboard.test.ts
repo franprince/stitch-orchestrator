@@ -1284,19 +1284,22 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
 test("dashboard UI renders eligibility badges, blocker details without 1h wait text, and eligibility filter", async () => {
   const { panel, send, login } = setup();
   const db = panel.worker.q.db;
+  const openPR = {
+    repo,
+    base: "develop",
+    state: "OPEN",
+    draft: false,
+    reviewed: false,
+    modified: false,
+    rejected: false,
+  };
   const rows = [
     {
-      repo,
+      ...openPR,
       num: 201,
       title: "Touches restricted file",
       sha: "a".repeat(40),
-      base: "develop",
       updated: "2026-12-17T10:00:00Z",
-      state: "OPEN",
-      draft: false,
-      reviewed: false,
-      modified: false,
-      rejected: false,
       eligibility: {
         status: "excluded",
         reasons: ["restricted-paths"],
@@ -1307,20 +1310,14 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       },
     },
     {
-      repo,
+      ...openPR,
       num: 202,
       title: "Too large and renamed",
       sha: "b".repeat(40),
-      base: "develop",
       updated: "2026-12-17T10:01:00Z",
-      state: "OPEN",
-      draft: false,
-      reviewed: false,
-      modified: false,
-      rejected: false,
       eligibility: {
         status: "excluded",
-        reasons: ["too-many-files", "too-many-lines", "renamed-files"],
+        reasons: ["too-many-files", "renamed-files"],
         files: 305,
         lines: 2700,
         renamed: 2,
@@ -1328,17 +1325,11 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       },
     },
     {
-      repo,
+      ...openPR,
       num: 203,
       title: "Waiting solo PR",
       sha: "c".repeat(40),
-      base: "develop",
       updated: "2026-12-17T10:02:00Z",
-      state: "OPEN",
-      draft: false,
-      reviewed: false,
-      modified: false,
-      rejected: false,
       eligibility: {
         status: "waiting",
         reason: "solo-wait",
@@ -1347,17 +1338,11 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       },
     },
     {
-      repo,
+      ...openPR,
       num: 204,
       title: "Blocked by integration PR",
       sha: "d".repeat(40),
-      base: "develop",
       updated: "2026-12-17T10:03:00Z",
-      state: "OPEN",
-      draft: false,
-      reviewed: false,
-      modified: false,
-      rejected: false,
       eligibility: {
         status: "waiting",
         reason: "integrating",
@@ -1530,7 +1515,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   api.prDetail(r202);
   const detail202 = getEl("detail-content").textContent;
   expect(detail202).toContain("299 archivos");
-  expect(detail202).toContain("2500 líneas");
+  expect(detail202).not.toContain("2500 líneas");
   expect(detail202).toContain("renombrados");
   expect(detail202).not.toContain("después de una hora");
 
@@ -1587,7 +1572,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   assertWaitState(
     { status: "waiting", source: "worker", reason: "batch-capacity" },
     "Sin lugar en este ciclo",
-    "Este PR es apto. Espera al próximo ciclo porque se alcanzó el límite de PRs.",
+    "Este PR es apto. No entra en el lote actual y queda para otro ciclo.",
   );
   assertWaitState(
     { status: "waiting", source: "worker", reason: "reserved" },
@@ -1610,8 +1595,30 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   const soloCell = api.reason({ ...r203, eligibility: soloPositive });
   expect(soloCell.textContent).toContain("En espera · faltan 7 min");
   expect(soloCell.title).toBe(
-    "Este PR es apto para agrupación. Está en espera (faltan 7 min) por si aparece otro PR compatible antes de revisarlo solo.",
+    "Este PR está en espera (faltan 7 min) por si aparece otro PR compatible antes de revisarlo solo.",
   );
+  const large = {
+    ...r203,
+    preliminary: {
+      level: "complex",
+      reasons: ["large-diff"],
+      individual: true,
+      lines: 2534,
+      files: 4,
+    },
+  };
+  expect(api.reason({ ...large, eligibility: soloPositive }).title).toContain(
+    "plazo de revisión individual",
+  );
+  for (const eligibility of [
+    { status: "eligible", source: "preliminary" },
+    { status: "waiting", reason: "batch-capacity", source: "worker" },
+  ]) {
+    const row = { ...large, eligibility };
+    expect(api.reason(row).textContent).toContain("Revisión individual");
+    api.prDetail(row);
+    expect(getEl("detail-content").textContent).toContain("2534 líneas");
+  }
   api.prDetail({ ...r203, eligibility: soloPositive });
   expect(getEl("detail-content").textContent).toContain(
     `Sin integración para este commit. ${soloCell.title}`,
@@ -1636,16 +1643,12 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
     "Apto · próximo ciclo",
     "Este PR es apto para agrupación automática. Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
   );
-  assertWaitState(
-    { status: "waiting", source: "worker", reason: "unknown-reason" },
-    "En espera",
-    "Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
-  );
-  assertWaitState(
-    { status: "waiting", source: "worker", reason: "toString" },
-    "En espera",
-    "Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
-  );
+  for (const reason of ["unknown-reason", "toString"])
+    assertWaitState(
+      { status: "waiting", source: "worker", reason },
+      "En espera",
+      "Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
+    );
   api.data.quota = { ...prevQuota, batchSize: 1, singleMinutes: 0 };
   assertWaitState(
     { status: "eligible", source: "worker" },

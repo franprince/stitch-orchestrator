@@ -1595,6 +1595,13 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
   saveDecision(109, "allow", old, "Astra", "Safe change");
   saveDecision(110, "allow", old, "Astra", "Safe change");
   saveDecision(111, "allow", old, "Astra", "Safe change");
+  db.run("INSERT INTO pr_eligibility VALUES(?,?,?,?,?)", [
+    repo,
+    110,
+    sha(110),
+    JSON.stringify({ status: "excluded", source: "worker", reasons: ["too-many-lines"] }),
+    fresh,
+  ]);
   for (const num of [101, 102, 103, 105, 106, 107, 108]) saveExpiredEligibility(num);
 
   await sync([
@@ -1606,7 +1613,7 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
     pr(106),
     pr(107),
     pr(108),
-    // Permanent GraphQL exclusions with a persisted allow receipt must remain excluded.
+    // Only the previous line-only exclusion is obsolete.
     pr(109, "web/.env"),
     pr(110, "src/demo.ts", { additions: 5000, deletions: 0 }),
     pr(111, "src/demo.ts", {
@@ -1665,12 +1672,10 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
     reasons: ["restricted-paths"],
   });
   expect(status(109)?.status).toBe("manual");
-  expect(row(110).eligibility).toMatchObject({
-    status: "excluded",
-    source: "preliminary",
-    reasons: ["too-many-lines"],
-  });
-  expect(status(110)?.status).toBe("blocked");
+  expect(row(110).eligibility).toEqual({ status: "eligible", source: "worker" });
+  expect(row(110).preliminary?.individual).toBeTrue();
+  expect(status(110)?.status).toBe("eligible");
+  expect(status(110)?.reason).toContain("por separado");
   expect(row(111).eligibility).toMatchObject({
     status: "excluded",
     source: "preliminary",
@@ -1678,10 +1683,9 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
   });
   expect(status(111)?.status).toBe("manual");
 
-  // turns() excludes manual (101), error (102), timed-out sent (103), and GraphQL exclusions (109-111).
-  // Eligible rows: 104, 105, 106, 107, 108 -> 5.
+  // The large PR joins 104–108. Protected paths and renames stay excluded.
   const turn = panel.snapshot("csrf").turns.find((t) => t.repo === repo);
-  expect(turn?.eligible).toBe(5);
+  expect(turn?.eligible).toBe(6);
 });
 
 test("waiting PR on PC backup CI exposes the pause-aware ART deadline and falls back cleanly", async () => {

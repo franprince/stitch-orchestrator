@@ -1,4 +1,4 @@
-import { filePageSize, maxAutoMergeLines, maxBatchLines, maxSourceFiles } from "./batch-limits";
+import { filePageSize, maxAutoMergeLines, maxSourceFiles } from "./batch-limits";
 import type { PreviousPC } from "./ci";
 import {
   type EligibilityStatus,
@@ -66,11 +66,6 @@ function sizeLimit(count: number, lines: number): Exclusion | undefined {
     return {
       status: "waiting",
       reason: `Cambia ${count} archivos. El máximo por PR es ${maxSourceFiles}.`,
-    };
-  if (lines > maxBatchLines)
-    return {
-      status: "waiting",
-      reason: `Cambia ${lines} líneas. El máximo por lote es ${maxBatchLines}.`,
     };
 }
 
