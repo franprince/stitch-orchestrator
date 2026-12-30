@@ -1634,17 +1634,14 @@ export class Dashboard {
         this.metrics.merges.list(this.scopes, u.searchParams),
       );
     }
-    if (req.method === "GET" && path === "/dashboard/batches") {
+    if (req.method === "GET" && (path === "/dashboard/batches" || path === "/dashboard/prs")) {
       if (!session) return respond("", 401);
-      const version = this.stateVersion();
-      const etag = weakEtag(path, version, u.search);
-      return conditionalJson(etag, () => this.listBatches(u.searchParams));
-    }
-    if (req.method === "GET" && path === "/dashboard/prs") {
-      if (!session) return respond("", 401);
-      const version = this.stateVersion();
-      const etag = weakEtag(path, version, u.search);
-      return conditionalJson(etag, () => this.listPRs(u.searchParams));
+      const etag = weakEtag(path, this.stateVersion(), u.search);
+      return conditionalJson(etag, () =>
+        path === "/dashboard/batches"
+          ? this.listBatches(u.searchParams)
+          : this.listPRs(u.searchParams),
+      );
     }
     if (req.method === "GET" && path === "/dashboard/batch") {
       if (!session) return respond("", 401);
