@@ -68,8 +68,8 @@ type PreflightResult =
 function feedbackWait(feedback: Feedback) {
   if (feedback.requested || feedback.verdict === "block" || feedback.summary?.state === "UNKNOWN")
     return "blocked";
+  if (feedback.summary?.state === "RUNNING") return "waiting";
   if (feedback.verdict === "pending") return "review_pending";
-  if (feedback.summary?.state === "FINDINGS") return "blocked";
 }
 
 // Codex mentions have no batch, integration candidate or recovery path.

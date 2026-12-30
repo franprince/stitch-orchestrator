@@ -9,6 +9,8 @@ import {
   closed,
   type LoopAPI,
   type LoopTask,
+  linkedPRs,
+  linksPR,
   occupiesTurn,
   Refused,
   type Solution,
@@ -370,12 +372,16 @@ export class Loops {
     if (!snapshot || !this.canAutomate(repo)) return;
     const linked = new Set<number>();
     for (const task of snapshot.board.tasks) {
-      if (!task.pr || task.ambiguousPR) continue;
+      if (
+        !task.pr ||
+        task.ambiguousPR ||
+        snapshot.board.tasks.some((other) => other.id !== task.id && linksPR(other, task.pr))
+      )
+        continue;
       if (
         task.state === "COMPLETED" ||
         (display &&
-          ["ACTIVE", "PENDING", "FAILED", "BLOCKED", "AWAITING_USER_INPUT"].includes(task.state) &&
-          !snapshot.board.tasks.some((other) => other.id !== task.id && other.pr === task.pr))
+          ["ACTIVE", "PENDING", "FAILED", "BLOCKED", "AWAITING_USER_INPUT"].includes(task.state))
       )
         linked.add(task.pr);
     }
@@ -413,7 +419,7 @@ export class Loops {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
     if (!snap || snap.error || !recentSync(snap.at, Date.now())) return false;
-    if (!snap.board.tasks.some((t) => t.pr === num)) return true;
+    if (!snap.board.tasks.some((t) => linksPR(t, num))) return true;
     const project = this.loopPRs(repo);
     return (
       !!project &&
@@ -437,7 +443,7 @@ export class Loops {
     const board = this.boards.get(repo)?.board;
     if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
     if (!this.routineEnabled(repo)) return "api" as const;
-    const task = board.tasks.find((t) => t.pr === num);
+    const task = board.tasks.find((t) => linksPR(t, num));
     if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
     const fallback = this.cycle.reviewState(repo, num, sha);
     if (fallback && !isFinalReview(fallback)) return fallback;
@@ -725,11 +731,10 @@ export class Loops {
           ?.filter((r) => r.base === "develop" && r.state === "OPEN" && !r.integrated)
           .map((r) => [r.num, r.title]),
       );
-      const sources = new Set<number>();
-      for (const task of p.tasks) {
-        if (task.pr && openPRs.has(task.pr)) sources.add(task.pr);
-        for (const pr of task.otherPRs ?? []) if (openPRs.has(pr)) sources.add(pr);
-      }
+      const other = prs && this.metrics?.otherOpenPRs(p.repo);
+      const sources = new Set(
+        p.tasks.flatMap(linkedPRs).filter((pr) => openPRs.has(pr) || other?.has(pr)),
+      );
       const draining = limit > 0 && sources.size >= limit;
       const solutions = p.solutions.map((s) => {
         const advice = advise(s);
@@ -1433,7 +1438,7 @@ export class Loops {
           const done = this.turns.planner
             ? await this.turns.acquire(
                 repo,
-                p.tasks.some((t) => t.pr && !finished.has(t.pr)) ||
+                p.tasks.some((t) => linkedPRs(t).some((pr) => !finished.has(pr))) ||
                   activeProjectBatch(this.db, repo)
                   ? "loop"
                   : "task",
@@ -1587,11 +1592,13 @@ export class Loops {
             .filter((r) => r.base === "develop")
             .map((r) => r.num),
         );
+        for (const pr of this.metrics.otherOpenPRs(repo)) open.add(pr);
         const branches = new Set<number>();
         let preparing = 0;
         for (const task of tasks) {
-          if (task.pr && open.has(task.pr)) branches.add(task.pr);
-          else if (busy(task) || task.state === "PENDING") preparing++;
+          const linked = linkedPRs(task).filter((pr) => open.has(pr));
+          for (const pr of linked) branches.add(pr);
+          if (!linked.length && (busy(task) || task.state === "PENDING")) preparing++;
         }
         room.set(repo, cycle.batchSize() - branches.size - preparing);
       }

@@ -388,6 +388,7 @@ export class Metrics {
       CREATE INDEX IF NOT EXISTS idx_metrics_repo_open
         ON metrics(repo, num)
         WHERE json_extract(data, '$.state') = 'OPEN';
+      CREATE TABLE IF NOT EXISTS loop_other_pulls(repo TEXT PRIMARY KEY, nums TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
       CREATE TABLE IF NOT EXISTS sync_status(repo TEXT PRIMARY KEY,state TEXT NOT NULL,stamp TEXT NOT NULL,error TEXT);
     `);
@@ -424,6 +425,18 @@ export class Metrics {
       .all(repo, num)
       .map((x) => JSON.parse(x.data) as Row);
   }
+  // Count valid links outside the worker's branch scope without making
+  // their contents available for review, integration or dashboard actions.
+  private otherInventory(repo: Repo) {
+    const row = this.db
+      .query<{ nums: string }, [string]>("SELECT nums FROM loop_other_pulls WHERE repo=?")
+      .get(repo);
+    return row ? new Set<number>(JSON.parse(row.nums)) : undefined;
+  }
+  otherOpenPRs(repo: Repo) {
+    return this.otherInventory(repo) ?? new Set<number>();
+  }
+
   openPullRows(repo: Repo, nums?: Iterable<number>): Row[] {
     if (nums === undefined) {
       return this.db
@@ -657,6 +670,9 @@ export class Metrics {
     let after: string | null = null;
     const pending = new Map<number, any>();
     const merged: MergedPull[] = [];
+    const seenCursors = new Set<string>();
+    const other = new Set<number>();
+    const knownOther = this.otherInventory(repo);
     let openOnly = false;
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
@@ -699,10 +715,14 @@ export class Metrics {
               break;
             }
           }
+          knownOther?.delete(p.number);
           if (p.state === "MERGED") merged.push(mergeMetadata(p));
           if (!p.isCrossRepository && p.headRefName.startsWith("stitch/")) pending.set(p.number, p);
+          else if (p.state === "OPEN" && p.baseRefName === "develop") other.add(p.number);
         }
         after = nextCursor(pageInfo, after);
+        if (after && seenCursors.has(after)) throw Error("Repeated GitHub merge cursor");
+        if (after) seenCursors.add(after);
         if (!openOnly && stale) {
           // A change to the base can introduce or resolve a conflict without
           // touching the source PR's updatedAt. Refresh older open PRs too.
@@ -711,7 +731,9 @@ export class Metrics {
               "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
             )
             .all(repo);
-          if (open.every((r) => pending.has(r.num))) break;
+          if (knownOther?.size === 0 && open.every((r) => pending.has(r.num))) break;
+          seenCursors.clear();
+          other.clear();
           openOnly = true;
           after = null;
           continue;
@@ -795,6 +817,10 @@ export class Metrics {
       let written = 0;
       this.db.transaction(() => {
         this.merges.save(repo, merged);
+        this.db.run("INSERT OR REPLACE INTO loop_other_pulls VALUES(?,?)", [
+          repo,
+          JSON.stringify([...other]),
+        ]);
         if (!prev) this.merges.recordCursor(repo, null);
         for (const p of pending.values()) {
           const existing = old.get(repo, p.number) as { data: string } | null;

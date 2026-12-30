@@ -2,7 +2,7 @@ import os
 import subprocess
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import agent as a
 
 
@@ -147,7 +147,6 @@ assert not agent.production_step({})
     def test_no_duplicate_write_after_lost_receipt(self):
         import tempfile
         import pathlib
-        from unittest.mock import patch
         writes = []
         def request(repo, path, data=None, method="GET"):
             if method == "POST":
@@ -221,3 +220,20 @@ assert not agent.production_step({})
                 get = Mock(return_value=bad_notes)
                 self.assertFalse(a.rejected(self.q, self.run, [job], get))
                 get.assert_called_once_with("/check-runs/50/annotations")
+
+
+class GroupPickup(unittest.TestCase):
+    def test_offer_claim_and_release_commands_are_scoped_to_one_receipt(self):
+        offer, token = "a" * 64, "b" * 64
+        with patch.dict(os.environ, {"STITCH_SSH": "test-host"}), patch.object(
+                subprocess, "check_output", side_effect=[b"[]", ('"' + token + '"').encode(), b"true"]) as ssh:
+            self.assertEqual(a.queue(), [])
+            self.assertEqual(a.queue(group=("claim-group", offer)), token)
+            self.assertTrue(a.queue(group=("release-group", token)))
+            for invocation, suffix in zip(ssh.call_args_list, [
+                    "offers", "claim-group " + offer, "release-group " + token]):
+                self.assertTrue(invocation.args[0][-1].endswith("pc-queue.ts " + suffix))
+            for operation, key in [("claim-group", "bad"), ("other", offer)]:
+                with self.assertRaises(ValueError):
+                    a.queue(group=(operation, key))
+            self.assertEqual(ssh.call_count, 3)

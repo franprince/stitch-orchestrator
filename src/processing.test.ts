@@ -2239,7 +2239,14 @@ test("the held sibling shows its repair requirement after a partial timeout retr
 });
 
 test("the final writer yields on CI failure but keeps running checks and uncertain writes reserved", async () => {
-  for (const outcome of ["ci_failed", "checking", "unknown", "updated"] as const) {
+  for (const outcome of [
+    "ci_failed",
+    "checking",
+    "unknown",
+    "updated",
+    "waiting",
+    "review_pending",
+  ] as const) {
     const { panel, worker } = await linkedPRs([24]);
     const db = worker.q.db;
     registeredProject(db, ownRepo);
@@ -2252,7 +2259,9 @@ test("the final writer yields on CI failure but keeps running checks and uncerta
     ]);
     panel.protectedReviews.advance = async () => outcome;
     await panel.advanceLoopPRs(now);
-    expect(batchState(db, ownRepo, "w")?.separate).toEqual(outcome === "ci_failed" ? [] : [first]);
+    expect(batchState(db, ownRepo, "w")?.separate).toEqual(
+      outcome === "ci_failed" || outcome === "review_pending" ? [] : [first],
+    );
   }
 });
 
@@ -2325,4 +2334,18 @@ test("a synchronization cooldown yields until its real deadline while an accepte
     expect(block?.retryAt).toBe(now + (result === "updated" ? 30000 : 240000));
     expect(seen).toEqual([319]);
   }
+});
+
+test("a direct repair awaiting admission does not advertise a project-wide reservation", async () => {
+  const { pr, sync, save, status } = fixture();
+  await sync([pr(1), pr(2)]);
+  save(1, "retryQueued", {
+    pr: 1,
+    head: sha(1),
+    direct: { branch: "stitch/1", result: sha(3), tree: sha(4) },
+  });
+  expect(status(2)?.status).toBe("eligible");
+  expect(status(2)?.reason).not.toContain("integración de #1");
+  save(1, "retryQueued", { pr: 10 });
+  expect(status(2)?.reason).toContain("integración de #1");
 });

@@ -37,9 +37,18 @@ export function taskRoutine(kind: string) {
   return kind === "routine-selection" || kind === "review";
 }
 
+function claimedGroups(db: Database, now: number) {
+  return new Set(
+    db
+      .query<{ repo: string }, [number]>("SELECT repo FROM pc_group_claims WHERE expires>?")
+      .all(now)
+      .map((row) => row.repo),
+  );
+}
+
 // Only active and reserved PR work consumes global capacity. Other work
 // still owns the project and must be checked again at pickup.
-export function projectUsage(db: Database, now = Date.now()) {
+export function projectUsage(db: Database, now = Date.now(), claims?: Set<string>) {
   const active: ProjectWork[] = [],
     reserved: string[] = [],
     background: BackgroundWork[] = [],
@@ -52,6 +61,7 @@ export function projectUsage(db: Database, now = Date.now()) {
       .all()
       .map((r) => r.name),
   );
+  claims ??= tables.has("pc_group_claims") ? claimedGroups(db, now) : new Set<string>();
   const paused = new Set(
     tables.has("pauses")
       ? db
@@ -127,8 +137,13 @@ export function projectUsage(db: Database, now = Date.now()) {
           .get(repo, group.pr, group.head, group.base, "stitch/integration-" + group.id);
       if (queued && !(entry.ci_pr === group.pr && entry.ci_at && entry.ci_at > now - 180000)) {
         locked.push(repo);
-        if (entry.lease > now && entry.flow !== "task") reserved.push(repo);
+        if (claims.has(repo) || (entry.lease > now && entry.flow !== "task")) reserved.push(repo);
       } else add("Integración conjunta", group.pr);
+      continue;
+    }
+    if (claims.has(repo)) {
+      reserved.push(repo);
+      locked.push(repo);
       continue;
     }
     const release =
@@ -203,7 +218,12 @@ function available(
   )
     return false;
   const usage = projectUsage(db);
-  if (flow !== "loop" && usage.locked.includes(repo) && activeProjectBatch(db, repo)) return false;
+  if (
+    flow !== "loop" &&
+    usage.locked.includes(repo) &&
+    (usage.reserved.includes(repo) || activeProjectBatch(db, repo))
+  )
+    return false;
   if (usage.reserved.includes(repo) || usage.active.some((a) => a.repo === repo))
     return !pc && flow !== "task";
   const work = usage.background.find((a) => a.repo === repo);
@@ -225,9 +245,12 @@ function prLimit(db: Database) {
 
 // Recheck free turns on each PC poll. Active groups already own their turn.
 export function groupOffers(db: Database) {
-  const usage = projectUsage(db);
+  const now = Date.now();
+  const claims = hasTable(db, "pc_group_claims") ? claimedGroups(db, now) : new Set<string>();
+  const usage = projectUsage(db, now, claims);
   let free = prLimit(db) - occupiedSlots(usage);
   return (repo: string) => {
+    if (claims.has(repo)) return false;
     if (!usage.locked.includes(repo)) return true;
     if (usage.reserved.includes(repo) || free <= 0) return false;
     free--;

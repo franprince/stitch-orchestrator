@@ -14,6 +14,7 @@ import {
   type Generation,
   type Goal,
   type LoopTask,
+  linksPR,
   type StitchLoops,
   soleLoopTask,
   terminal,
@@ -133,7 +134,7 @@ export class LoopCycle {
     }
   >();
   timeoutRepair(board: Board, batch: Batch, num: number, sha: string, base: string) {
-    const tasks = board.tasks.filter((t) => t.pr === num);
+    const tasks = board.tasks.filter((t) => linksPR(t, num));
     if (tasks.length !== 1 || tasks[0].ambiguousPR || tasks[0].state !== "COMPLETED") return false;
     const hold = this.holds.get(batch.repo + "/" + tasks[0].id);
     return (
@@ -232,7 +233,7 @@ export class LoopCycle {
   private admittedBase(board: Board, repo: string, num: number, sha: string) {
     const value = this.getApproved(repo + "/" + num + "/" + sha);
     if (!value || Date.now() - value.at >= admissionLifetime) return;
-    const matches = board.tasks.filter((t) => t.pr === num);
+    const matches = board.tasks.filter((t) => linksPR(t, num));
     if (
       matches.length === 1 &&
       !matches[0].ambiguousPR &&
@@ -545,7 +546,7 @@ export class LoopCycle {
         return ["awaiting", "checking", "merging", "closing", "requeued"].includes(b.state);
       // An original retry awaiting Loop admission leaves the project free
       // for independent approved PRs, which may need a fresh base review.
-      if (b.direct && !b.manual && b.pr && b.head && board.tasks.some((t) => t.pr === b.pr))
+      if (b.direct && !b.manual && b.pr && b.head && board.tasks.some((t) => linksPR(t, b.pr)))
         return this.admitted(board, repo, b.pr, b.head, b.base_sha);
       return true;
     });
@@ -734,7 +735,7 @@ export class LoopCycle {
         return { wait: t.state === "UNKNOWN" ? unknown : "Esperando la tarea en Stitch." };
       if (
         t.ambiguousPR ||
-        (t.pr && board.tasks.some((o) => o !== t && o.id !== t.id && o.pr === t.pr))
+        (t.pr && board.tasks.some((o) => o !== t && o.id !== t.id && linksPR(o, t.pr)))
       )
         return { wait: "La asociación del PR es ambigua." };
       const row = t.pr ? rows.get(t.pr) : undefined;
@@ -1246,7 +1247,7 @@ export class LoopCycle {
             row.rejected ||
             t.ambiguousPR ||
             row.base !== "develop" ||
-            board.tasks.filter((other) => other.pr === row.num).length !== 1
+            board.tasks.filter((other) => linksPR(other, row.num)).length !== 1
           )
             continue;
           if (t.state === "COMPLETED" || t.state === "FAILED") heads.set(row.num, row.sha);

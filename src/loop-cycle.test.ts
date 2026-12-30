@@ -7281,3 +7281,114 @@ test("an accepted write waits for its poll without inspecting the same revision 
   savePRBlock(s.db, project, 8, head, { ...block, retryAt: Date.now() - 1 }, Date.now());
   expect((await tick())[0]).toBe(8);
 });
+
+test("both orders of conflicting multi-PR links block review, admission and direct merge", async () => {
+  for (const primary of [8, 9]) {
+    const s = fixture();
+    registeredProject(s.db, repo, "w", false);
+    s.cycle.writer = () => false;
+    const client = new StitchLoops(
+      "test",
+      () => "w",
+      () => false,
+      (async () =>
+        Response.json({
+          name: "workspaces/w/tasks/multi",
+          state: "COMPLETED",
+          artifacts: [primary, 17 - primary].map((n) => ({
+            pullRequest: { url: "https://github.com/franprince/" + repo + "/pull/" + n },
+          })),
+        })) as unknown as typeof fetch,
+    );
+    s.board.tasks.push(await client.readTask(repo, s.board, "multi"));
+    for (let i = 0; i < 2; i++) {
+      const loop = s.boot();
+      loop.turns.planner = { db: s.db, limit: () => 1 };
+      await loop.tick();
+      for (const num of [8, 9]) expect(loop.allowsReview(repo, num, head, base)).toBeFalse();
+    }
+    expect(s.events).not.toContain("loop_review");
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("the tenth linked draft counts outside the writer branch scope without gaining eligibility", async () => {
+  const s = fixture();
+  s.add();
+  registeredProject(s.db, repo, "w", false);
+  s.loops.turns.planner = { db: s.db, limit: () => 1 };
+  const metrics = new Metrics(s.db);
+  const pulls = Array.from({ length: 10 }, (_, i) => ({
+    number: 23 + i,
+    title: "Open",
+    state: "OPEN",
+    updatedAt: new Date().toISOString(),
+    baseRefName: "develop",
+    headRefName: (i === 9 ? "feature/" : "stitch/") + i,
+    isCrossRepository: false,
+    headRefOid: head,
+    isDraft: true,
+    additions: 1,
+    deletions: 1,
+    files: { totalCount: 1, nodes: [{ path: "file.ts", changeType: "MODIFIED" }] },
+    commits: { totalCount: 1 },
+    reviews: { totalCount: 0, nodes: [] },
+    labels: { nodes: [] },
+  }));
+  for (const row of pulls)
+    s.board.tasks.push({
+      ...s.task,
+      pr: row.number,
+      id: "task" + row.number,
+      goals: [],
+      insights: [],
+      assessment: "other" + row.number,
+    });
+  const sync = () =>
+    metrics.sync(repo, (async () =>
+      Response.json({
+        data: { repository: { pullRequests: { nodes: pulls, pageInfo: { hasNextPage: false } } } },
+      })) as unknown as typeof fetch);
+  await sync();
+  expect(metrics.pullRows(repo, 32)).toEqual([]);
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  pulls[9].state = "CLOSED";
+  await sync();
+  await s.loops.tick();
+  expect(s.events).toContain("start");
+});
+
+test("legacy batch capacity counts every distinct open task artifact", async () => {
+  const s = fixture();
+  s.add();
+  s.cycle.writer = () => true;
+  s.cycle.batchSize = () => 2;
+  s.db.run("INSERT INTO metrics SELECT repo,9,json_set(data,'$.num',9) FROM metrics WHERE num=8");
+  s.board.tasks.push({
+    ...s.task,
+    id: "else",
+    goals: [],
+    insights: [],
+    assessment: "else",
+    ambiguousPR: true,
+    otherPRs: [9],
+  });
+  s.control.verdict = "wait";
+  await s.loops.tick();
+  expect(s.events).not.toContain("start");
+  s.db.run("UPDATE metrics SET data=json_set(data,'$.state','CLOSED') WHERE num=9");
+  await s.loops.tick();
+  expect(s.events).toContain("start");
+});
+
+test("a matching approval still wakes once on green CI more than an hour after the offer", async () => {
+  const { s, rows, insert, tick } = bookmarkCodexRotation("new-import");
+  for (const row of rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+  insert(9, "approve");
+  expect((await tick())[0]).toBe(9);
+  s.db.run("UPDATE loop_effects SET created=? WHERE id='receipt9'", [Date.now() - 61 * 60000]);
+  rows.find((r) => r.num === 9)!.ciHead = head;
+  expect(await tick()).toEqual([9, 12, 13, 14]);
+  expect((await tick())[0]).toBe(15);
+});

@@ -1028,3 +1028,31 @@ test("an independent pending status retains the turn regardless of failure order
   }
   db.close();
 });
+
+test("managed CI retains pending external statuses even when the required run is missing", async () => {
+  const db = new Database(":memory:");
+  for (const status of ["pending", "success"]) {
+    const api: LoopPullAPI = async (path) => {
+      if (path.includes("/statuses?"))
+        return [
+          { context: "unit", state: "failure" },
+          { context: "integration", state: status },
+          { context: "integration", state: "pending" },
+        ];
+      if (path.startsWith("actions/workflows?"))
+        return { total_count: 1, workflows: [{ path: managedWorkflow, state: "active" }] };
+      return { total_count: 0, check_runs: [], workflow_runs: [] };
+    };
+    let retained = false;
+    expect(
+      await loopCI(api, "imported", 52, sha, base, branch, {
+        ...loopFallback(db, "imported", 52, branch, sha, base),
+        onPending: () => {
+          retained = true;
+        },
+      }),
+    ).toBe("blocked");
+    expect(retained).toBe(status === "pending");
+  }
+  db.close();
+});
