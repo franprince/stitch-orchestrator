@@ -926,6 +926,14 @@ export class Loops {
   private runChange(form: URLSearchParams, withBoard: boolean) {
     const action = form.get("action");
     const expectedRevision = form.get("revision");
+    function findReadySolution(snap: ReturnType<Loops["snapshot"]>, key: string) {
+      for (const p of snap.projects) {
+        if (!p.ready) continue;
+        const item = p.solutions.find((s) => s.key === key);
+        if (item) return { p, item };
+      }
+      return {};
+    }
     let archivedState:
       | {
           inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">;
@@ -1027,10 +1035,7 @@ export class Loops {
       } else {
         const version = this.dbVersion();
         const snap = this.snapshot(false);
-        const p = snap.projects.find(
-          (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-        );
-        const item = p?.solutions.find((s) => s.key === key);
+        const { p, item } = findReadySolution(snap, key);
         const board = p ? this.boards.get(p.repo)?.board : undefined;
         if (
           expectedRevision !== String(snap.revision) ||
@@ -1068,10 +1073,7 @@ export class Loops {
           const selected: { repo: string; item: Solution }[] = [];
           let validation: "ok" | "stale" | "invalid" = "ok";
           for (const key of picks) {
-            const p = snap.projects.find(
-              (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-            );
-            const item = p?.solutions.find((s) => s.key === key);
+            const { p, item } = findReadySolution(snap, key);
             if (!p || p.readOnly || !item) {
               validation = "stale";
               break;
