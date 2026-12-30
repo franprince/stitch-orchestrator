@@ -28752,21 +28752,46 @@ test("panel.css stacks full-width .picker above #loop-settings at max-width: 600
 test("Resumen keeps all GitHub merges separate from technical and PR queries", () =>
   exerciseMergeOverview(createPanelHarness));
 
-test("the project overview keeps disclosures across refresh and scopes totals to one project", async () => {
+test("one project detail follows all cards, survives refresh and respects the project filter", async () => {
   const initial = sampleSnapshot();
   const h = createPanelHarness(initial);
   const get = (id: string) => h.elements.get(id);
-  const rows = () => get("project-board").children;
-  expect(rows().length).toBe(initial.prRepos.length);
-  expect(rows()[0].tagName).toBe("DETAILS");
-  expect(rows()[0].open).toBeFalse();
-  rows()[0].open = true;
+  const board = get("project-board");
+  const cards = () => board.children[0].children;
+  const panels = () => board.children.slice(1);
+  const selected = (index: number) => {
+    expect(board.children[0].className).toBe("project-cards");
+    expect(panels().filter((p: any) => !p.hidden)).toHaveLength(index < 0 ? 0 : 1);
+    for (const [i, card] of cards().entries()) {
+      expect(card.getAttribute("aria-controls")).toBe(panels()[i].id);
+      expect(card.getAttribute("aria-expanded")).toBe(String(i === index));
+      expect(panels()[i].hidden).toBe(i !== index);
+    }
+  };
+  expect(cards()).toHaveLength(initial.prRepos.length);
+  selected(-1);
+  cards()[1].click();
+  selected(1);
+  cards()[0].click();
+  selected(0);
+  panels()[0].children[1].scrollTop = 24;
   await h.api.refresh();
-  expect(rows()[0].open).toBeTrue();
+  selected(0);
+  expect(panels()[0].children[1].scrollTop).toBe(24);
+  panels()[0].onkeydown({ key: "Escape" });
+  selected(-1);
+  expect(h.document.activeElement).toBe(cards()[0]);
+  cards()[1].click();
+  panels()[1].children[0].lastElementChild.click();
+  selected(-1);
+  expect(h.document.activeElement).toBe(cards()[1]);
   get("repo").value = initial.prRepos[0];
   h.api.display();
-  expect(rows()).toHaveLength(1);
-  expect(rows()[0].open).toBeTrue();
+  expect(cards()).toHaveLength(1);
+  selected(0);
+  cards()[0].click();
+  h.api.display();
+  selected(-1);
   expect(collectNodes(get("project-board"), (el) => el.dataset?.status)).toHaveLength(0);
   const counts = collectNodes(get("pr-overview"), (el) => !!el.dataset?.status);
   expect(counts).toHaveLength(4);

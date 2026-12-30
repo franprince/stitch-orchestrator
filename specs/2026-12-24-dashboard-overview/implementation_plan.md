@@ -91,3 +91,5 @@ For 35–36, extend computeCharts in src/dashboard-query.ts with a bounded full-
 ## Project cards and integrated PRs
 
 For 37, use the existing activity feed and inventory in panel.js and activity.js. Replace the board and sidebar layout in page.ts, panel.css and processing.css with a responsive card grid and compact controls. For 38, store GitHub merges separately during metrics sync, backfill existing installations in bounded pages and serve a private, paginated query. Render the project, PR, author, branch and merge time. For 39, move the old processing map to a technical route linked from help. Test the dashboard harness, mixed merges, old links, live refresh and responsive layouts. Update help and README, then run the local gates.
+
+For 40, separate the project buttons from their controlled regions in panel.js. Place those regions below the card container in normal document flow. Keep the active project by repository name when rendering updated data. Test the first, middle and last positions, switching, closing, keyboard focus, refresh and the phone strip.
