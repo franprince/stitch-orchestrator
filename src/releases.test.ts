@@ -129,6 +129,8 @@ test("manual and maintenance releases held by a drain keep their timeout", async
     expect(scheduler.policies.change(repo, policy)).toBe("saved");
     let draining = during;
     scheduler.draining = () => draining;
+    // The service refuses the turn of a queued release for the whole drain.
+    scheduler.turns.blocked = () => draining;
     expect(scheduler.enqueue(repo, version, date)).toBeTrue();
     const waited = during ? 0 : 5 * 60000;
     draining = true;

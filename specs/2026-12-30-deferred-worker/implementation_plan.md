@@ -16,3 +16,4 @@
 14. Exercise worker and UI timers together with persisted attempts, simulated remote probes and a manual image replacement. Reconcile stale SQLite state.
 15. Test cancellation evidence and reruns during download, verify setup and recovery docs, run both suites and smoke tests, and review the published PR.
 16. Report a missing or starting replica as its own verdict and persist the first full window in the attempt journal. Record when a drain first holds a queued release and shift its start on admission. Add a control command that renews an unreserved candidate, and send it from the controller only on pending checks.
+17. Clear the failed-start marker before any remote read and validate it on load. Record held releases from the tick, where the refused turn cannot hide them. Read the rollout phase from SQLite for retries and runner recovery. Count accepted Loop orders in the reservation evidence.

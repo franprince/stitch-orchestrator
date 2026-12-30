@@ -59,7 +59,8 @@ def load_attempt(path) -> Optional[WorkerAttempt]:
             and state["live"] not in (state["sha"], state["candidate"])
             and all(DIGEST.fullmatch(state[k]) for k in ("old", "new"))
             and state["old"] != state["new"] and CONTAINER.fullmatch(state["container"])
-            and re.fullmatch("[a-f0-9]{32}", state["token"]),
+            and re.fullmatch("[a-f0-9]{32}", state["token"])
+            and state.get("stalled", True) is True,
             "Invalid worker attempt")
     return state
 
@@ -246,14 +247,14 @@ def recover(site, path, state: WorkerAttempt):
         finish(site, path, state, container, "abort")
         return
     if state["phase"] == "deploy":
-        current, ok = wait_for(site, title, previous)
-        require(current != previous, "Unconfirmed deployment, check history for " + title)
         # One window is shorter than Docker's own health verdict. Confirm a
         # failed start with a second full window on the very next run, so an
-        # outage in between starts the count again.
+        # outage of SSH or Dokploy in between starts the count again.
         stalled = state.pop("stalled", False)
         if stalled:
             save(path, state, "deploy")
+        current, ok = wait_for(site, title, previous)
+        require(current != previous, "Unconfirmed deployment, check history for " + title)
         site.check(new, current)
         try:
             container = healthy(site, new, state["sha"], state) if ok else None

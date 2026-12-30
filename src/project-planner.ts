@@ -303,7 +303,8 @@ export function busyProjects(db: Database, now: number) {
     "SELECT repo FROM loop_pc WHERE updated>? AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)",
     now - 180000,
   );
-  collect("loop_orders", "SELECT repo FROM loop_orders WHERE state='UNKNOWN'");
+  // Loop may have accepted a task that its board does not list yet.
+  collect("loop_orders", "SELECT repo FROM loop_orders WHERE state IN ('ACCEPTED','UNKNOWN')");
   if (tables.has("project_registry")) {
     for (const entry of db
       .query<Entry & { status: string }, []>("SELECT * FROM project_registry")

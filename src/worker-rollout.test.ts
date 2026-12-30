@@ -442,6 +442,13 @@ test("batches, project leases, releases and external jobs delay the reservation"
   db.run("INSERT INTO pc_group_claims VALUES('other',?)", [Date.now() + minute]);
   expect(lock()).toBe("busy");
   db.run("DELETE FROM pc_group_claims");
+  db.run(
+    "CREATE TABLE loop_orders(repo TEXT,workspace TEXT,assessment TEXT,item TEXT,created INTEGER,state TEXT)",
+  );
+  db.run("INSERT INTO loop_orders VALUES('garden','w','a','{}',0,'ACCEPTED')");
+  expect(gate.snapshot()?.projects).toContain("garden");
+  expect(lock()).toBe("busy");
+  db.run("UPDATE loop_orders SET state='SEEN'");
   expect(lock()).toBe("locked");
 });
 

@@ -22,9 +22,11 @@ Fran approved the proposed maintainer, project worker, external deployment contr
 13. Recheck manual and automatic Loop admission after validation. Preserve pending PC work across catalog outages and reject late Codex and expired group writes during a reservation. Use one freshness rule for dependency work.
 14. Enforce one container per volume. Validate stored attempts, serialize recovery across timers, and verify the selected target after remote probes before dispatch and recovery acknowledgements. Retire stale candidates after manual updates.
 15. Inspect partial job results on cancellation and revalidate every skipped merge before dispatch. Document the correct manual targets and queue modes.
-16. Treat a new replica as failed to start only on Docker's own reports. The volume has no container, or the container is still starting, for most of two consecutive verification windows and at the end of each. Then restore the previous digest. Lost SSH, an unexpected container and any other error keep the same deployment pending and restart the count.
-17. A queued release that a drain or reservation keeps from its first GitHub read gets back the time it was held, whatever its kind. A restart preserves the held time.
+16. Treat a new replica as failed to start only on Docker's own reports. The volume has no container, or the container is still starting, for most of two consecutive verification windows and at the end of each. Then restore the previous digest. Lost SSH, an unexpected container and any other error, including a failed Dokploy read, keep the same deployment pending and restart the count. A stored attempt whose marker is anything but the boolean the controller writes is invalid.
+17. A queued release that a drain or reservation keeps from its first GitHub read gets back the time it was held, whatever its kind. A restart preserves the held time. The worker records it even though the drain refuses the turn of a queued release.
 18. While the push checks of a newer merge are pending, the controller renews the candidate it already verified. The renewal keeps the revision, the accumulated wait, a postponement and the admission deadline, and still reopens admissions after the 60-minute limit. Failed checks, a failed download, a dry run and a reserved worker renew nothing. An older worker that rejects the command behaves as before.
+19. A task that Loop accepted counts as work in flight before its board lists it, so it delays the reservation and keeps its project's PC reviews.
+20. A manual release retry and the PC's runner recovery resume past the queue. Refuse both while admissions are closed or the worker is reserved, and leave the release unchanged so it can be retried afterwards.
 
 ## Spec refinement
 
@@ -37,3 +39,5 @@ Fran authorized the second review fixes, regression tests and PR update on the s
 Fran requested fixes and regression tests for the third review, a PR update and a final review.
 
 Fran verified the fourth review locally and requested fixes with regression tests for the failed start, held releases and the heartbeat. The Codex backoff and the maintainer Loop checks need no change. The orchestrator uses its native workflows and Codex polling already retries after 15 seconds.
+
+Fran sent five findings from a further review. All five were confirmed in the code and fixed with regression tests.

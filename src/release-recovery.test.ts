@@ -485,6 +485,32 @@ async function disconnectedRelease() {
   };
 }
 
+test("manual retries and runner recovery wait while a worker update closes admissions", async () => {
+  const s = await disconnectedRelease();
+  registeredProject(s.db, store);
+  const prior = s.latest();
+  const writes = [...s.writes];
+  const local = new Releases(s.db, () => s.api);
+  local.draining = () => true;
+  expect(local.retry(store, prior.version, s.now)).toBeFalse();
+  const rollout = new WorkerRollout(
+    s.db,
+    () => false,
+    () => s.now,
+  );
+  rollout.command(["stage", dev, main, "1"]);
+  expect(rollout.decide(dev, "drain")).toBeTrue();
+  expect(s.r.retry(store, prior.version, s.now)).toBeFalse();
+  expect(await s.recover()).toBeFalse();
+  const inFlight = s.recover();
+  expect(await inFlight).toBeFalse();
+  expect(s.latest()).toEqual(prior);
+  expect(s.writes).toEqual(writes);
+  expect(rollout.decide(dev, "postpone")).toBeTrue();
+  expect(s.r.retry(store, prior.version, s.now)).toBeTrue();
+  expect(s.latest().state).not.toBe("failed");
+});
+
 test("a rollout rejects both new recovery offers and one already verifying the runner", async () => {
   const s = await disconnectedRelease();
   registeredProject(s.db, store);

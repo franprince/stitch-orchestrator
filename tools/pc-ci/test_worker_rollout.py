@@ -475,6 +475,18 @@ class Rollout(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
                     worker.recover(self.site, self.path, worker.load_attempt(self.path))
                 self.assertEqual((self.read()["phase"], self.site.digest), ("deploy", NEW))
+            with patch.object(self.site, "history", side_effect=OSError("Dokploy unavailable")), \
+                    self.assertRaises(OSError):
+                worker.recover(self.site, self.path, worker.load_attempt(self.path))
+            self.assertNotIn("stalled", self.read())
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                worker.recover(self.site, self.path, worker.load_attempt(self.path))
+            self.assertEqual((self.read()["phase"], self.site.digest), ("deploy", NEW))
+            for forged in ("false", "true", 1, False, None):
+                self.path.write_text(json.dumps(dict(self.read(), stalled=forged)))
+                with self.assertRaisesRegex(ValueError, "Invalid worker attempt"):
+                    worker.load_attempt(self.path)
+            self.path.write_text(json.dumps({k: v for k, v in self.read().items() if k != "stalled"}))
             self.assertEqual(self.site.calls, ["lock", "select", "deploy"])
             answers.clear()
             worker.recover(self.site, self.path, worker.load_attempt(self.path))

@@ -37,7 +37,7 @@ import {
   validSha,
 } from "./release-recovery";
 import { RepoTurns } from "./repo-turns";
-import { rolloutLocked } from "./rollout-guard";
+import { rolloutLocked, rolloutPhase } from "./rollout-guard";
 
 export { nightly };
 
@@ -392,7 +392,13 @@ export class Releases {
     const repo = releaseRunner;
     const current = () => disconnectRequest(this.db, [repo], [repo], now);
     const q = current();
-    if (!q || q.run !== hostedRun || q.disconnectRun !== pcRun || this.listActive([repo]).length)
+    if (
+      !q ||
+      q.run !== hostedRun ||
+      q.disconnectRun !== pcRun ||
+      this.listActive([repo]).length ||
+      this.closed(now)
+    )
       return false;
     const [x] = this.listRecentPerRepo([repo], 1);
     const original = JSON.stringify(x);
@@ -483,6 +489,7 @@ export class Releases {
       .transaction(() => {
         if (
           JSON.stringify(current()) !== JSON.stringify(q) ||
+          this.closed(now) ||
           this.listActive([repo]).length ||
           JSON.stringify(this.listRecentPerRepo([repo], 1)[0]) !== original
         )
@@ -499,12 +506,19 @@ export class Releases {
       })
       .immediate();
   }
+  // A retry resumes past the queue, so it cannot start while admissions are
+  // closed. The PC acknowledgement runs in its own process and reads SQLite.
+  private closed(now: number) {
+    const phase = rolloutPhase(this.db, now);
+    return this.draining() || phase === "draining" || phase === "deploying";
+  }
   // A retry of a completed merge can only monitor that merge. For other
   // retries preserve the exact candidate and any unconfirmed write.
   retry(repo: string, version: string, now = Date.now()) {
     return this.db
       .transaction(() => {
-        if (this.controls.stopped(repo) || this.listActive([repo]).length) return false;
+        if (this.controls.stopped(repo) || this.listActive([repo]).length || this.closed(now))
+          return false;
         const prior = latestRelease(this.db, repo);
         if (!prior) return false;
         if (prior.version !== version || !["blocked", "failed"].includes(prior.state)) return false;
@@ -1074,8 +1088,8 @@ export class Releases {
     );
   }
   draining = () => false;
-  // A reservation suspends the release tick, so a release queued just before
-  // it never saw the drain. Count its wait from the reservation.
+  // Record once when a drain or a reservation starts holding a queued release.
+  // A reservation suspends the release tick, so its hook records the lock time.
   hold(since: number) {
     for (const x of this.listActive())
       if (x.state === "queued" && !x.deferredByRollout && x.heldByRollout === undefined) {
@@ -1092,6 +1106,8 @@ export class Releases {
   async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
     const uniqueRepos = [...new Set(repos)];
     this.enqueueNightlies(uniqueRepos, now);
+    // The drain refuses the turn of a queued release, so its step never runs.
+    if (this.draining()) this.hold(now.getTime());
     const byRepo = new Map<Repo, Release[]>();
     for (const x of this.listActive(uniqueRepos)) {
       const items = byRepo.get(x.repo);
