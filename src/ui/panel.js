@@ -917,7 +917,10 @@ function projectWorkRow(work) {
   if (!work.pr) detail.href = "?repo=" + encodeURIComponent(work.repo) + "#loops";
   return div(
     "batch-row project-work",
-    project(work.repo, span("batch-id", work.stage)),
+    project(
+      work.repo,
+      span("batch-id", work.stage + (work.reviewPR ? " · Codex revisa #" + work.reviewPR : "")),
+    ),
     div("work-link", detail),
     badge(work.stale ? ["Última lectura", "orange"] : ["En curso", "blue"]),
   );
@@ -1958,7 +1961,12 @@ function renderProjectBoard(repos) {
     ...(loopCapacity ? [meter("Tareas", loopCapacity.active, loopCapacity.limit, "purple")] : []),
     ...(quota
       ? [
-          meter("Lotes", quota.activeRepos.length, quota.parallelBatches, "blue"),
+          meter(
+            "Turnos",
+            quota.usedTurns ?? quota.activeRepos.length,
+            quota.parallelBatches,
+            "blue",
+          ),
           quota.limit === 0 || quota.remaining === null
             ? span(
                 "limit flex",
@@ -5272,7 +5280,7 @@ function reviewControls(...intro) {
       "parallelBatches",
       "Lotes simultáneos",
       "",
-      activeRepos.length + " en curso · 1 por repo",
+      (data.quota.usedTurns ?? activeRepos.length) + " en curso · 1 integración por proyecto",
     ),
     setting("batchSize", "Máximo de PRs por lote", "", "Solo PRs compatibles"),
   );
@@ -5398,7 +5406,7 @@ function reviewControls(...intro) {
           : "";
     capacityNote.textContent =
       (note ? note + " " : "") +
-      "Cada proyecto comparte un turno entre Loops, revisiones, correcciones y CI. Un lote puede incluir varios PRs. Si bajás los límites, el trabajo en curso continúa.";
+      "Cada proyecto puede usar un turno adicional para revisar otro PR independiente con Codex mientras Stitch trabaja. Las integraciones siguen de a una por proyecto. Si bajás los límites, el trabajo en curso continúa.";
     idleSeconds.setCustomValidity(
       idleSeconds.valueAsNumber < busySeconds.valueAsNumber
         ? "La espera en reposo debe ser igual o mayor que la espera con trabajo."
@@ -5592,7 +5600,7 @@ function dependabotSection(expand = false) {
     el(
       "p",
       "dependabot-note muted",
-      "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+      "El mantenimiento incluye los proyectos verificados y activos del registro.",
     ),
     ...(deferredRepos.length
       ? [

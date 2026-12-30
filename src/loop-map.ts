@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { BaseBatchSummary, ClassifiedRow } from "./dashboard-query";
 import { ownRepo } from "./loop-api";
 import { fingerprint } from "./loop-effects";
-import { integration } from "./project-registry";
+import { groupedIntegration, integration } from "./project-registry";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 import { hasTable } from "./schema";
@@ -307,7 +307,7 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
       .all(repo);
     const votes = reviews(db, repo, project);
     const ci = checks(db, repo);
-    if ((integration(db, repo) ?? (repo === "bookmark-save" ? "group" : "individual")) === "group")
+    if (groupedIntegration(db, repo, integration(db, repo)))
       batches.push(...groups(db, repo, project, receipts, ci));
     const merges = new Map<number, Receipt>();
     for (const receipt of receipts) {
@@ -333,16 +333,19 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
         (fresh(check?.updated) || fresh(check?.requested));
       const blocked = row.processing?.status === "blocked" || row.processing?.status === "manual";
       const repair = vote?.verdict === "repair";
+      const active = row.processing?.status === "active";
       const waiting = row.processing?.waitingForLoop || repair || vote?.verdict === "wait";
       const state = merge
         ? "done"
         : verifying
           ? "checking"
-          : blocked
-            ? "hold"
-            : waiting || vote?.verdict === "approve"
-              ? "waiting"
-              : "awaiting";
+          : active
+            ? "awaiting"
+            : blocked
+              ? "hold"
+              : waiting || vote?.verdict === "approve"
+                ? "waiting"
+                : "awaiting";
       const detail = merge
         ? "Loop integró este PR en develop."
         : verifying
@@ -375,7 +378,7 @@ export function loopBatches(db: Database, rows: ClassifiedRow[], native: readonl
             kind: "individual",
             reviewer: vote?.reviewer,
             merge: merge?.result,
-            detail: !merge && repair ? "La revisión pidió cambios. " + detail : detail,
+            detail: !merge && repair && !active ? "La revisión pidió cambios. " + detail : detail,
           },
           check,
         ),

@@ -10,6 +10,7 @@ import {
   closed,
   type LoopAPI,
   type LoopTask,
+  occupiesTurn,
   Refused,
   type Solution,
   StitchContractError,
@@ -29,7 +30,12 @@ import { reviewSlots } from "./loop-effects";
 import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
-import { dispatched, recordTasks, rotateProjects } from "./project-planner";
+import {
+  clearIndependentReviews,
+  dispatched,
+  recordTasks,
+  rotateProjects,
+} from "./project-planner";
 import { activeBookmarkGroup, RepoTurns } from "./repo-turns";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
@@ -102,8 +108,6 @@ const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) =>
   /^\d+$/.test(raw) && /^([1-9]|1[0-9]|20)$/.test(raw.replace(/^0+(?=\d)/, ""));
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
-const occupiesTurn = (t: LoopTask) =>
-  !terminal.has(t.state) && !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state);
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -143,20 +147,26 @@ export class Loops {
     return (
       !this.occupied(repo) &&
       !hasIndividualTurn(this.db, this.boards.get(repo)?.board.workspace) &&
-      !this.batches?.([repo]).some(
-        (b) =>
-          b.repo === repo &&
-          [
-            "awaiting",
-            "checking",
-            "merging",
-            "closing",
-            "waiting",
-            "recovering",
-            "retryQueued",
-            "requeued",
-          ].includes(b.state),
-      )
+      !this.batches?.([repo]).some((batch) => {
+        if (batch.repo !== repo) return false;
+        if (batch.state !== "waiting" && batch.state !== "recovering")
+          return ["awaiting", "checking", "merging", "closing", "retryQueued", "requeued"].includes(
+            batch.state,
+          );
+        // A parked recovery owns the original PR, not every future task.
+        // Keep real CI and dispatch fences even when a recovery row exists.
+        return (
+          !this.turns.planner ||
+          !batch.recovery?.length ||
+          !!batch.localDispatchPending ||
+          (batch.publishingSince !== undefined &&
+            (this.turns.planner.elapsed?.(repo, batch.publishingSince) ??
+              Date.now() - batch.publishingSince) < 120000) ||
+          !!batch.scopeRepair?.publishing ||
+          !!batch.direct?.ci?.pending ||
+          waitingOnPC(batch)
+        );
+      })
     );
   }
   activity?: import("./activity").Activity;
@@ -410,7 +420,7 @@ export class Loops {
     const task = board.tasks.find((t) => t.pr === num);
     if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
     const fallback = this.cycle.codexState(repo, num, sha);
-    if (fallback) return fallback;
+    if (fallback && fallback !== "codex-result") return fallback;
     if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
     const hold = task && this.cycle.held(repo, task.id, sha);
     if (hold?.progress && task?.state === "COMPLETED")
@@ -418,7 +428,7 @@ export class Loops {
         progress: true,
         reason: "Stitch confirmó la tarea. Se volverán a verificar el commit y el CI.",
       };
-    return hold ?? ("routine" as const);
+    return hold ?? fallback ?? ("routine" as const);
   }
 
   automaticPRs(repo: string, now = Date.now()) {
@@ -1157,7 +1167,7 @@ export class Loops {
       this.db.transaction(() => {
         // The PC claims offers from another process. Keep the last successful
         // observation through restarts and failed polls.
-        recordTasks(this.db, repo, board.tasks);
+        recordTasks(this.db, repo, board.tasks, board);
         if (board.tasks.some(occupiesTurn))
           this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
         else this.db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
@@ -1387,6 +1397,7 @@ export class Loops {
             await this.cycle!.advance({
               onFeedback: () => {
                 // The task can turn active before we see it in the board.
+                clearIndependentReviews(this.db, repo);
                 this.db.run("INSERT OR IGNORE INTO loop_busy VALUES(?)", [repo]);
               },
               onAdmission: () => {
@@ -1478,8 +1489,8 @@ export class Loops {
     const manualRevision = this.manualRevision;
     const now = Date.now();
     this.withAdvice(snap, this.githubFreshness(now), now, actions);
-    // Honor explicit requests and cached decisions first. Rotate the single
-    // new selection per poll across the live registry, including after restart.
+    // Honor explicit requests and cached decisions first. Rotate selection
+    // across the live registry, including after restart.
     const priority = (plan: Plan) =>
       plan.action === "ask" && plan.question.routine?.poll
         ? 2

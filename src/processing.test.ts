@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import type { ClassifiedRow } from "./dashboard-query";
 import { ApprovedWorker } from "./fixtures/approved-worker";
@@ -507,6 +507,45 @@ test("exhausted Loop credit keeps pending reviews out of En curso even with free
   expect(status(1, app)?.reason).not.toContain("Cupo de modelos");
 });
 
+test("a cached dashboard drops an unclaimed review exactly at expiry without another write", async () => {
+  const { panel, worker, pr, sync, status } = fixture();
+  const db = worker.q.db;
+  const effects = new LoopEffects(db);
+  const loops = new Loops(
+    db,
+    [repo],
+    new StitchLoops(
+      "test",
+      (r) => r,
+      () => false,
+    ),
+    () => false,
+    panel.metrics,
+  );
+  panel.loops = loops;
+  loops.dashboardPRs = () => ({ linked: new Set([1]) });
+  loops.pendingReview = (r, n, h) => effects.codexState(r, n, h);
+  await sync([pr(1)]);
+  const now = Math.floor(Date.now() / 300000) * 300000 + 60000;
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    panel.lastTick = now;
+    db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'retry',?)", [
+      "offer",
+      repo,
+      "routine-review",
+      repo + "/1",
+      now - 299999,
+      JSON.stringify({ provider: "codex", pr: 1, sha: sha(1) }),
+    ]);
+    expect(status(1)?.reason).toContain("En cola para Codex");
+    clock.mockReturnValue(now + 1);
+    expect(status(1)?.reason).toContain("5 minutos");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test("queued Loop reviews explain free batch slots and keep manual requests independent", async () => {
   const { panel, worker, pr, sync, save, status } = fixture();
   const loops = new Loops(
@@ -548,6 +587,14 @@ test("queued Loop reviews explain free batch slots and keep manual requests inde
   expect(status(3)).toEqual({ status: "blocked", reason: "Falta confirmar el CI." });
   expect(status(4)?.status).toBe("active");
   expect(status(5)?.reason).toContain("API");
+  const pending = loops.pendingReview;
+  loops.pendingReview = (_, n) => (n === 1 ? "codex-expired" : "routine");
+  panel.lastTick++;
+  expect(status(1)?.reason).toContain("5 minutos");
+  expect(status(1)?.reason).not.toContain("En cola");
+  expect(status(2)?.reason).toContain("Pendiente de verificación");
+  loops.pendingReview = pending;
+  panel.lastTick++;
 
   worker.requests.enqueue({ repo, num: 1, sha: sha(1) });
   expect(status(1)?.reason).toContain("batch-4");

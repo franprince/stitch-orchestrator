@@ -267,6 +267,37 @@ test("a mismatch in the merge parents, extra files, pauses and missing approval 
   await s.tick(1, 300001);
   expect(s.boot().solo(8, sha(8))).toBeTrue();
 });
+test("only a matching fresh offer can reuse time spent collecting before an interruption", async () => {
+  for (const mode of ["same", "busy", "unmatched", "head", "base", "lost", "pair"]) {
+    const s = fixture();
+    const first = s.offers[0];
+    if (mode === "lost") {
+      const interrupted = s.boot();
+      interrupted.offer(first);
+      interrupted.rememberCollection();
+    } else await s.tick(1);
+    const later = 20 * 60000;
+    if (mode === "busy" || mode === "unmatched")
+      await s.boot(later).advance(s.heads, undefined, mode === "busy");
+    const next = s.boot(later + 60000);
+    const revision = mode === "head" ? sha(18) : sha(8);
+    s.heads.set(8, revision);
+    expect(next.readyToSelect).toBeFalse();
+    next.offer({
+      ...first,
+      item: { ...first.item, head_sha: revision },
+      base: mode === "base" ? sha(19) : base,
+    });
+    if (mode === "pair") next.offer(s.offers[1]);
+    const ready = ["same", "busy", "lost", "pair"].includes(mode);
+    expect(next.readyToSelect, mode).toBe(ready);
+    await next.advance(s.heads);
+    expect(s.boot().solo(8, revision), mode).toBe(ready && mode !== "pair");
+    expect(s.boot().integrating, mode).toBe(mode === "pair");
+    if (mode !== "pair") expect(s.calls).toEqual([]);
+  }
+});
+
 test("the integration writer cannot update source refs, publish to another base or merge", () => {
   const api = bookmarkPublisher("a".repeat(32));
   for (const path of ["git/refs", "pulls", "pulls/8/merge", "git/refs/heads/develop"])

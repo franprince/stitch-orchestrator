@@ -23,3 +23,11 @@ Track active checks and new dispatch attempts per repository. Recompute free slo
 ## Shared project turns
 
 Admit work from the complete registry through a single SQLite transaction shared by worker and PC. Rotate on dispatch and refill from waiting projects. Count execution separately from reservations.
+
+## Independent task selection
+
+Reproduce the production case with queued and waiting PR repairs. Keep each PR reservation in place and distinguish it from a live project claim before task selection.
+
+## Independent PR review and evidence renewal
+
+Record independent review candidates with the last confirmed board. Check availability twice, including inside the PC transaction. Count the additional read-only session in usage and show both actions together.

@@ -4116,6 +4116,17 @@ test("bulk actions overlap queues while open worker integrations stay read-only"
   }
 });
 
+test("a parallel review uses its own dashboard turn without counting another project", () => {
+  const sample = sampleSnapshot();
+  const h = createPanelHarness({
+    ...sample,
+    quota: { ...sample.quota, activeRepos: [repo], usedTurns: 2 },
+    turns: [{ repo, status: "active", eligible: 1, reason: "Codex revisa #8" }],
+  });
+  expect(collectText(h.elements.get("global-limits"))).toContain("Turnos2/2");
+  expect(h.elements.get("turn-free").textContent).toContain("Sin turnos libres");
+});
+
 test("Resumen links off-page PC checks, Loop status, direct deployments and global limits", () => {
   const sample = sampleSnapshot();
   const at = Date.now();
@@ -4146,7 +4157,7 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   expect(text).toContain("Próxima · ");
   expect(text).toContain("Sin actualizar");
   expect(text).not.toContain("Desplegado");
-  expect(collectText(get("global-limits"))).toContain("Lotes0/2");
+  expect(collectText(get("global-limits"))).toContain("Turnos0/2");
   get("jump-map").click();
   expect(h.document.activeElement).toBe(get("heading"));
   collectNodes(board, (n) => n.className === "board-loops")[0].click();
@@ -4455,7 +4466,7 @@ test("global capacity survives map filters and links to the exact project queue"
   await get("repo").onchange();
   await new Promise((r) => setTimeout(r, 0));
   expect(get("count").textContent).toBe("0 resultados");
-  expect(get("turn-count").textContent).toContain("1/2 lotes activos");
+  expect(get("turn-count").textContent).toContain("1/2 turnos en uso");
   expect(get("turn-free").textContent).toContain("1 turno libre");
   const [active, waiting] = get("turns").children;
   expect(active.children[1].getAttribute("aria-label")).toContain("Validando CI");
@@ -22531,7 +22542,7 @@ test("Resumen #wait-summary and #batch-capacity surface PC backup CI count and e
     "1 proyecto en CI de respaldo · Sin otros PRs elegibles · 2 turnos libres",
   );
   expect(solo.elements.get("turn-free").textContent).toBe(
-    "2 turnos libres · 1 por proyecto · 1 en CI de respaldo",
+    "2 turnos libres · 1 integración por proyecto · 1 en CI de respaldo",
   );
   expect(solo.elements.get("turn-explanation").textContent).toBe(
     "1 proyecto en CI de respaldo · Sin otros PRs elegibles",
@@ -22572,7 +22583,7 @@ test("Resumen #wait-summary and #batch-capacity surface PC backup CI count and e
     { hash: "#resumen", manualTimers: true },
   );
   expect(withSiblings.elements.get("turn-free").textContent).toBe(
-    "2 turnos libres · 1 por proyecto · 1 en CI de respaldo",
+    "2 turnos libres · 1 integración por proyecto · 1 en CI de respaldo",
   );
   expect(withSiblings.elements.get("turn-explanation").textContent).toBe(
     "PRs elegibles · 2 esperan el CI en la PC",
@@ -23907,7 +23918,7 @@ test("Dashboard.snapshot exposes Dependabot active runs (including imported apps
   expect(detailText).toContain("Mantenimiento de Dependabot");
   expect(detailText).toContain("4 activos · 1 lote diferido");
   expect(detailText).toContain(
-    "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+    "El mantenimiento incluye los proyectos verificados y activos del registro.",
   );
   expect(detailText).toContain("Lotes diferidos temporalmente en: " + repo + ".");
 

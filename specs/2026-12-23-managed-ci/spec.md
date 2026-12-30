@@ -68,8 +68,14 @@ For every import using grouped integration, the shared planner must consider com
 
 An active group owns the repository until its CI and integration finish. Only its members may advance. Other repositories remain independent.
 
-A queued PC review must wait while the last successful Stitch sync reports an active task for that repository, including after restart. Other repositories remain eligible.
+A queued PC review must wait while its own task is active, or while ownership cannot be verified, including after restart. Independent read-only reviews share the global capacity limit.
 
 A set of compatible PRs revalidated together in this cycle must reach batch selection before a different task can take the project for a repair. Keep the one-project turn, all current-source checks and the limit of four reviewed sources. An old approval or an overlapping pair cannot defer a repair on its own.
 
 An individual CI reservation with fresh approval after a worker sync must reach selection before any other task can take the turn. Do not start another task on the same repository while an individual reservation is live or after dispatching feedback until a successful board read. Other repositories remain eligible. A reservation alone never authorizes CI or a merge.
+
+A current approval for the same PR, head and base may use the five minutes already spent collecting a group across a restart, a long active task or an unrelated repair. The clock alone cannot reserve a project or authorize a check. Expire an old unmatched wait after an available pass. A fresh compatible set still has priority. Select a ready individual before handing the project to another repair, including a verified individual billing request.
+
+## Independent PR review and evidence renewal
+
+A confirmed Stitch task may yield spare capacity for read-only review of a different, independently verified Loop PR. Exclude shared work, expired observations, unconfirmed sends and competing writes. Preserve every CI gate and the project writer.

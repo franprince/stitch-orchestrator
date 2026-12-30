@@ -28,7 +28,7 @@ import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
-import { routineActivity } from "./loop-effects";
+import { firstPendingOffer, routineActivity } from "./loop-effects";
 import { loopBatches } from "./loop-map";
 import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
@@ -40,9 +40,9 @@ import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor } from "./processing";
-import { projectUsage } from "./project-planner";
+import { occupiedSlots, projectUsage } from "./project-planner";
 import type { Repo } from "./queue";
-import { parseNonNegativeInt, supportsDirectPC } from "./quota";
+import { directPCProjects, parseNonNegativeInt } from "./quota";
 import { formatKnownBatchReason, type OnboardingStatus } from "./reasons";
 import type { Release } from "./release-recovery";
 import { isCreationInterruptedRelease, publishing, type Releases } from "./releases";
@@ -971,6 +971,7 @@ export class Dashboard {
       totalChanges,
       this.worker.planningRevision,
       this.worker.nextPlanningExpiry(now),
+      this.loops && firstPendingOffer(this.worker.q.db, now),
       this.oldestEligibilityStmt.get(now - 5 * 60000)?.oldest,
       this.conflicts.revision,
       this.lastTick,
@@ -1029,8 +1030,14 @@ export class Dashboard {
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
     const controlState = this.worker.controls.read();
     const usage = this.worker.turns.planner ? projectUsage(this.worker.q.db) : undefined;
-    const quota = this.worker.budget(this.batchRepos, controlState);
-    if (usage) quota.activeRepos = usage.active.map((p) => p.repo);
+    const quota = {
+      ...this.worker.budget(this.batchRepos, controlState),
+      ...(usage && {
+        activeRepos: usage.active.map((p) => p.repo),
+        usedTurns: occupiedSlots(usage) - usage.reserved.length,
+        reservedRepos: usage.reserved,
+      }),
+    };
     const stopSet = new Set(stopped);
     const isStopped = (repo: Repo) => stopSet.has("*") || stopSet.has(repo);
     const hasNewerBatch = newerBatchLookup(history);
@@ -1139,6 +1146,7 @@ export class Dashboard {
           turn.reason =
             work.stage +
             (work.pr ? " · #" + work.pr : "") +
+            (work.reviewPR ? " · Codex revisa #" + work.reviewPR : "") +
             (work.stale ? " · Última lectura sin actualizar" : "");
           if (
             !history.some(
@@ -1181,7 +1189,7 @@ export class Dashboard {
       prRepos,
       enabled,
       policies: controlState.projects,
-      quota: { ...quota, ...(usage && { reservedRepos: usage.reserved }) },
+      quota,
       stopped,
       selectors,
       rows,
@@ -1244,10 +1252,14 @@ export class Dashboard {
     );
     const ready = new Set(prRepos.filter((repo) => this.worker.routineReady(repo)));
     const activity = ready.size ? routineActivity(this.worker.q.db) : undefined;
+    const direct = directPCProjects(this.loopApps?.unified ? this.worker.q.db : undefined);
     const projectSettings = prRepos.map((repo) => ({
       repo,
-      ci: policies?.[repo]?.ci ?? "auto",
-      ...(supportsDirectPC(repo) && { directPC: true }),
+      ci:
+        policies?.[repo]?.ci === "pc" && !direct.has(repo)
+          ? "auto"
+          : (policies?.[repo]?.ci ?? "auto"),
+      ...(direct.has(repo) && { directPC: true }),
       workflows:
         repo === ownRepo
           ? orchestratorJobs.map(([file, job]) => ({ file, jobs: [job] }))

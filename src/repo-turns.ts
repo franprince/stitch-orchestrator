@@ -9,7 +9,11 @@ export class RepoTurns {
   private owners = new Set<string>();
   blocked = (_repo: string, _flow: Workflow) => false;
 
-  planner?: { db: Database; limit: () => number };
+  planner?: {
+    db: Database;
+    limit: () => number;
+    elapsed?: (repo: string, since: number) => number;
+  };
   private waiting = new Set<() => void>();
   async acquire(repo: string, flow: Workflow, current: () => boolean) {
     while (current()) {
@@ -34,17 +38,28 @@ export class RepoTurns {
 }
 
 import { activeBookmarkGroup, runningRoutine } from "./project-evidence";
-import { pcCapacity, reserveProject } from "./project-planner";
+import { independentReview, pcCapacity, reserveProject } from "./project-planner";
 
 export { activeBookmarkGroup, runningRoutine } from "./project-evidence";
 
 // A PC offer can predate a batch. Check again inside the claim transaction,
 // since the worker may have advanced during the PC's GitHub preflight.
-export function pcReviewBlocked(db: Database, repo: string, pr?: number, offered?: number) {
-  if (!pcCapacity(db, repo, offered)) return true;
+export function pcReviewBlocked(
+  db: Database,
+  repo: string,
+  pr?: number,
+  offered?: number,
+  identity?: string,
+) {
+  const independent = !!(pr && identity && independentReview(db, repo, pr, identity));
+  if (!pcCapacity(db, repo, offered, independent)) return true;
   const group = activeBookmarkGroup(db, repo);
-  if (group && !group.members.some((m) => m.pr === pr)) return true;
-  if (hasTable(db, "loop_busy") && db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))
+  if (group && (independent || !group.members.some((m) => m.pr === pr))) return true;
+  if (
+    !independent &&
+    hasTable(db, "loop_busy") &&
+    db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo)
+  )
     return true;
   if (
     hasTable(db, "loop_orders") &&
