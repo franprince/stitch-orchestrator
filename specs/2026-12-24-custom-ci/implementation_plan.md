@@ -36,3 +36,7 @@ Use the supervisor's existing continuous temperature flag for every new guest. R
 ## Early end to a thermal inspection
 
 Identify the pending inspection by the project, PR, branch, both commits, original assignment and failed run, job and deadline. The dispatcher rechecks eligibility and sends a negative decision over its existing SSH channel. Store it apart from successful check receipts and expire it with that inspection. Preserve the existing retry proof and fall back to the original deadline with older agents or uncertain evidence.
+
+## CI runtime follow-up
+
+Install FFmpeg at image creation and check both binaries at smoke time. Overlap independent checks in Verify, retain the separate push publication gate and verify the runner contract and all suites.

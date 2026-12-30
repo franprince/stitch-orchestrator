@@ -155,3 +155,45 @@ Chromium confirmed zero current rows with six Loop waits and two other candidate
 - [x] Cover mixed activity, disconnects, focus and narrow layouts. Update operator guidance and run local checks (32).
 
 Verified locally with Bun 1.4.5, the frozen install, Biome, typecheck, 1,472 Bun tests and 107 offline PC tests. In Chromium, checked the demo at 16 widths from 320 to 1440 px. Verified project scope and actions, keyboard navigation, the worker log, map search and URL restoration, PR filters and disclosures. Simulated a failed activity poll and recovery with a row open and focused. Also verified that a parallel review occupies a second turn on the same project row. Production rollout is separate.
+
+## Batch results and stable live updates
+
+- [x] Compare tabs, checkboxes with compact results and a column layout in the dashboard preview (33).
+- [x] Implement and test the result groups, navigation, pagination, details and action scope (33).
+- [x] Stabilize the activity feed and measure layout changes on desktop and mobile (34).
+- [x] Update help, operator instructions and run the repository checks (33–34).
+
+Compared three layouts on the local preview (prototype/batch-map-outcomes, d686aff). Kept the separate Fallidos tab and compact success rows. Chromium showed no horizontal overflow in the map at 13 widths from 320 to 1400 px. At six widths, with a project open and closed, alternating long and short activity, global operations, reservations and a failed poll moved the project list and map by 0 px. In a simulated full refresh that moved a running batch to the success list, keyboard focus stayed on the same result and its position changed by 0.5 px at 390 and 1390 px.
+
+Verified with Bun 1.4.5, frozen install, Biome check, lint, formatting, typecheck, 1,495 Bun tests and 110 offline PC tests. The grouped view needs the updated dashboard query on the worker and the dashboard UI. No production rollout.
+
+## Full PR history
+
+- [x] Test and compute full-history counts and shared date intervals within each project scope (35–36).
+- [x] Restore visible cards on both PR lists and verify filters, fallback and responsive rendering (35–36).
+- [x] Update the operator guide and help and run local checks (35–36).
+
+Verified the frozen install, Biome, TypeScript, 1,500 Bun tests and 110 offline PC tests on Bun 1.4.5. The query tests cover 200 days of history, Buenos Aires midnight, undated PRs and project scope. In the local Chromium preview, checked 15 widths from 320 to 1440 px, five-digit totals, keyboard filtering, both lists and project selection after reload. The updated worker supplies the full curves. The new UI labels an older worker's 14-day curves separately. No production rollout.
+
+## Project cards and integrated PRs
+
+- [x] Make project activity compact and retain scoped actions and stable refresh (37).
+- [x] Import all GitHub merges into one paginated, read-only PR list (38).
+- [x] Separate technical details, test navigation and sync operator guidance (39).
+- [x] Check layouts in Chromium and run repository gates.
+
+Local verification used Bun 1.4.5, the frozen install, Biome, TypeScript, 1,527 Bun tests and 110 offline PC tests. GitHub fixtures covered new and existing repositories, managed PRs, independent branches, forks, bots, pauses, malformed pages, retries and private pagination. In Chromium, checked 19 widths from 320 to 1440 px and exercised project selection, offline activity, keyboard search and detail focus, filters, order, reload, pagination and the separate diagnostic route. The six example cards took 242 px at 1440 px wide. Verification used simulated data. No live repository import or production rollout.
+
+## Project detail placement
+
+- [x] Keep the cards in place and show one full-width detail below them (40).
+- [x] Verify switching, closing, refresh and responsive layout, update help and run the local checks (40).
+
+Verified locally with the frozen install, Biome, TypeScript, 1,533 Bun tests and 110 offline PC tests. In Chromium, checked the first, middle and last cards at seven widths from 320 to 1440 px. The detail stayed below the full card area with one visible project, including after switching projects in the horizontal strip. Confirmed keyboard and pointer closing, focus return, filtering and navigation with simulated data.
+
+## PR turns and Loop tasks
+
+- [x] Check the initial quota and live refresh with tasks alone and alongside confirmed PR work (41).
+- [x] Keep task visibility, update help and verify the local dashboard tests (41).
+
+Local dashboard fixtures reproduced 2/4 with tasks alone. Verified 0/4 for three tasks across two projects, 1/4 during PR checks and one turn for a review alongside a task. Covered the previous worker's activity format and disconnected polling. Production was unchanged.

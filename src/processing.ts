@@ -1,15 +1,25 @@
-import { autonomousHold, groupableRecovery, projectOwner, reservations } from "./auto-recovery";
+import {
+  autonomousHold,
+  canYieldRetry,
+  groupableRecovery,
+  projectOwner,
+  reservations,
+} from "./auto-recovery";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { reviewMessages } from "./review/contract";
 import {
+  blocked,
+  eligible,
+  manual,
   manualReview,
   type PendingReview,
   previousAttempt,
   protectedReview,
   queuedReview,
   scopeBlock,
+  waitingForLoop,
 } from "./review/progress";
 import { exceedsGroupSize, largeChange } from "./review/review-model";
 import type { Batch, NewerBatchLookup, Worker } from "./worker";
@@ -66,23 +76,11 @@ type Context = {
 };
 
 const activeReasons: Record<string, string> = {
-  awaiting: "El lote está en revisión.",
+  awaiting: "El PR está en revisión.",
   checking: "Se comprueban el CI y las condiciones de merge.",
   merging: "Se está integrando en develop.",
   closing: "Se confirma el merge y el cierre de los PRs.",
 };
-const blocked = (reason: string): Processing => ({ status: "blocked", reason });
-const manual = (reason: string): Processing => ({ status: "manual", reason });
-const eligible = (reason: string): Processing => ({
-  status: "eligible",
-  reason,
-});
-const waitingForLoop = (reason: string): Processing => ({
-  status: "eligible",
-  reason,
-  waitingForLoop: true,
-});
-
 const localTime = new Intl.DateTimeFormat("es-AR", {
   timeZone: "America/Argentina/Buenos_Aires",
   timeStyle: "short",
@@ -106,6 +104,15 @@ const githubOnly =
   "CI pendiente en GitHub. El respaldo en la PC está desactivado para los PRs de este proyecto.";
 
 const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
+
+export function projectRetry(batches: Batch[], worker: Worker) {
+  return batches.find((b) => {
+    if (b.state !== "retryQueued") return b.state === "requeued";
+    if (!canYieldRetry(b) || !b.pr || !b.head) return true;
+    const note = worker.planningNote({ repo: b.repo, num: b.pr, sha: b.head });
+    return note?.yieldedRetry !== b.id;
+  });
+}
 
 // A queued replacement normally has project priority. Only a confirmed
 // admission wait lets the planner consider unrelated PRs in this cycle.
@@ -152,7 +159,7 @@ export function processingFor({
       const active = batches.find((b) => activeReasons[b.state]);
       const held = reservations(batches, repo);
 
-      const retry = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
+      const retry = projectRetry(batches, worker);
       const pc = !stop && !active ? worker.projectCIWait(repo, batches, hasNewerBatch) : undefined;
       const pcReason =
         pc &&
@@ -255,7 +262,7 @@ export function processingFor({
           reason: "Loop verifica el cambio, la revisión y el CI antes de integrar en develop.",
         }
       );
-    if (!project) return manual("Este proyecto tiene los lotes automáticos desactivados.");
+    if (!project) return manual("La integración automática está desactivada para este proyecto.");
     if (row.resolution?.status === "closing") return manual("Verificando el cierre en GitHub.");
     const idle = project.held.get(row.num);
     if (
@@ -341,10 +348,18 @@ export function processingFor({
     if (note?.waitingForLoop) return waitingForLoop(note.reason);
     if (note?.status === "blocked") return note;
     if (active)
-      return eligible("Espera a que termine el lote " + active.id.slice(0, 7) + " del proyecto.");
+      return eligible(
+        "Espera a que termine la integración de " +
+          active.items.map((i) => "#" + i.pr).join(", ") +
+          ".",
+      );
     const owner = project.retry;
     if (owner && !owner.items.some((i) => i.pr === row.num))
-      return eligible("Espera a que termine el lote " + owner.id.slice(0, 7) + " del proyecto.");
+      return eligible(
+        "Espera a que termine la integración de " +
+          owner.items.map((i) => "#" + i.pr).join(", ") +
+          ".",
+      );
     if (!queued && note?.until)
       return {
         status: "eligible",
@@ -370,17 +385,19 @@ export function processingFor({
       return eligible(
         individual
           ? "Revisión individual en cola. El worker verificará el commit antes de enviarlo."
-          : "Revisión en cola. El worker comprobará si puede compartir lote con otros PRs.",
+          : "Revisión en cola. El worker comprobará si puede revisarse junto con otros PRs.",
       );
     }
     if (batch?.state === "retryQueued") return eligible("Falló el CI. La corrección está en cola.");
-    if (batch?.state === "requeued") return eligible("El lote está en cola para otra revisión.");
+    if (batch?.state === "requeued") return eligible("El PR está en cola para otra revisión.");
     if (!scope) return blocked("Faltan datos de archivos. Esperando la sincronización de GitHub.");
     if (note) return eligible(note.reason);
+    if (row.preliminary?.individual && !row.conflict)
+      return eligible("Por su tamaño, este PR se revisa por separado.");
     return eligible(
       row.conflict
         ? "Admite revisión con conflictos. El merge requiere resolverlos."
-        : "Puede entrar en el próximo lote compatible.",
+        : "El PR está listo para la próxima revisión.",
     );
   }
 
@@ -431,7 +448,7 @@ export function processingFor({
           ...base,
           status: "waiting",
           batchId: retry.id,
-          reason: "El proyecto queda reservado hasta que termine este lote.",
+          reason: "El proyecto queda reservado hasta que termine la integración.",
         };
       if (!candidates.length) return { ...base, status: "idle" };
       if (loop.length === candidates.length)

@@ -120,6 +120,8 @@ Para actualizar, desplegá el worker y, entre jobs, instalá `production.py` jun
 
 ## Instalar en Linux x86-64
 
+La imagen base incluye FFmpeg y ffprobe. La prueba de arranque ejecuta ambos como `runner`. Así las pruebas multimedia evitan descargar e instalar los paquetes en cada VM. Las imágenes anteriores siguen usando la instalación de respaldo del workflow. Para aplicar el ahorro, prepará y probá una imagen nueva en otro directorio y reemplazá la base entre trabajos con el servicio detenido.
+
 Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3 con `venv` y las dependencias de `tools/pc-ci/requirements.txt` (`PyYAML`), gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
 
 Desde la raíz del orquestador, prepará un directorio privado. El checksum de Ubuntu corresponde a la imagen Noble del 15 de diciembre de 2026. Si la imagen o la versión del runner cambian, verificá los nuevos hashes antes de actualizar `checksums` y el tamaño del archivo de runner en `user-data`.
@@ -142,7 +144,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now stitch-ci.service
 ```
 
-El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
+El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. Para las integraciones conjuntas, el agente consulta `offers` y reserva un turno con `claim-group` antes de lanzar la VM. El worker vuelve a comprobar el proyecto, la base, la rama, el commit, los jobs y el cupo en la misma transacción. Si se retira el proyecto mientras la VM sigue en ejecución, la reserva se conserva hasta su devolución o vencimiento. El agente devuelve el turno con `release-group` al terminar. El worker vuelve a evaluar los proyectos en espera al recibir la devolución válida. Si se pierde la conexión, la reserva vence a los 70 minutos. El CI en ejecución mantiene su propio turno. Para actualizar, desplegá el worker y después instalá el nuevo `agent.py` y reiniciá `stitch-ci.service` entre jobs. Un agente antiguo no recibe ofertas conjuntas. Sin el monitor, la VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
 ## Confirmación de Loops
 

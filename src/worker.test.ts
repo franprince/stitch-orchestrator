@@ -82,6 +82,8 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
     stats: { total: 5 },
   };
   expect(resultError(batch(), c)).toBeUndefined();
+  expect(resultError(batch(), { ...c, stats: { total: 2500 } })).toBeUndefined();
+  expect(resultError(batch(), { ...c, stats: { total: 2501 } })).toContain("2500");
   expect(resultError(batch(), { ...c, parents: [{ sha: "wrong" }] })).toBeString();
   expect(resultError(batch(), { ...c, files: c.files.slice(1) })).toBeString();
   expect(
@@ -613,7 +615,7 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
     evaluateEligibility({
       fileCount: 2,
       lines: 120,
-      files: [{ path: "src/a.ts" }, { path: "package.json" }],
+      files: [{ path: "src/a.ts" }, { path: ".npmrc" }],
       complete: true,
       source: "preliminary",
     }),
@@ -651,29 +653,27 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
       source: "worker",
     }),
   ).toEqual({
-    status: "excluded",
-    reasons: ["too-many-lines"],
-    files: 4,
-    lines: 2501,
+    status: "waiting",
+    reason: "incomplete-files",
     source: "worker",
   });
 
-  // Large non-backend PRs up to 2500 lines are eligible for isolated Opus review
+  // Eligibility is independent of the budget for combining PRs.
   expect(
     evaluateEligibility({
       fileCount: 2,
-      lines: 1251,
+      lines: 2534,
       files: [{ path: "src/ui.ts" }, { path: "src/view.ts" }],
       complete: true,
       source: "worker",
     }),
   ).toEqual({ status: "eligible", source: "worker" });
 
-  // Backend PRs are allowed up to 2500 lines
+  // Backend inspection is decided separately from eligibility.
   expect(
     evaluateEligibility({
       fileCount: 2,
-      lines: 1400,
+      lines: 5000,
       files: [{ path: "src/server/api.ts" }, { path: "src/view.ts" }],
       complete: true,
       source: "worker",
@@ -730,7 +730,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
     },
   });
 
-  // 1. Exclusions (restricted-paths, too-many-files, too-many-lines, renamed-files) + solo-wait
+  // 1. Exclusions, incomplete file data and solo-wait
   const q1 = new Queue();
   const w1 = new ApprovedWorker(q1, () => async (path) => {
     if (path.startsWith("pulls?state=open")) {
@@ -750,7 +750,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 10,
         deletions: 2,
       };
-    if (path.startsWith("pulls/10/files")) return [{ filename: "package.json", patch: "+" }];
+    if (path.startsWith("pulls/10/files")) return [{ filename: ".npmrc", patch: "+" }];
     if (path === "pulls/11")
       return {
         ...openPull(11, sha("b"), old),
@@ -767,6 +767,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 2000,
         deletions: 600,
       };
+    if (path.startsWith("pulls/12/files")) return [{ filename: "src/only-one.ts", patch: "+" }];
     if (path === "pulls/14")
       return {
         ...openPull(14, sha("e"), old),
@@ -805,9 +806,8 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
     source: "worker",
   });
   expect(map1.get(`${repo}:12:${sha("c")}`)).toMatchObject({
-    status: "excluded",
-    reasons: ["too-many-lines"],
-    lines: 2600,
+    status: "waiting",
+    reason: "incomplete-files",
     source: "worker",
   });
   expect(map1.get(`${repo}:14:${sha("e")}`)).toMatchObject({

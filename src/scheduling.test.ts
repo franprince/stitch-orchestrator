@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { reviewable } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
+import { projectUsage } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
 import { loopBudget } from "./review/loop-budget";
@@ -147,7 +149,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
     draft: false,
     title: "Archive",
     changed_files: 3,
-    additions: 1300,
+    additions: 2274,
     deletions: 260,
     base: { ref: "develop" },
     head: { ref: "stitch/change", sha, repo: { full_name: fullName(repo) } },
@@ -169,7 +171,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
           message: "Stitch-Result: id ok\nClaude-Session: https://claude.ai/code/session_123",
         },
         parents: [{ sha: "base" }],
-        stats: { total: 1560 },
+        stats: { total: 2534 },
         files,
       };
     throw Error(path);
@@ -789,13 +791,95 @@ test("large UI and test changes get their own review without swallowing another 
     if (change === "files") {
       pulls[0].paths = Array.from({ length: 46 }, (_, i) => "tests/server/suite" + i + ".test.ts");
       pulls[0].changed_files = 46;
-    } else pulls[0].additions = 1350;
+    } else pulls[0].additions = 2534;
     const plan = await worker.plan(repo);
     expect(plan?.items.map((i) => i.pr)).toEqual([1]);
     await worker.launch(plan!);
     expect(worker.all()[0].review?.model).toBe("opus");
   }
 });
+
+test("delayMs returns idleSeconds when active batches only wait on future routine retries", () => {
+  const { worker } = projects();
+  const baseNow = Date.now();
+  const baseBatch = {
+    id: "deferred-1",
+    repo: repos[0],
+    base_sha: "b".repeat(40),
+    items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["app.ts"] }],
+    attempt: 1,
+    started: baseNow,
+    state: "awaiting",
+    dispatchRejected: true,
+    dispatchFailures: 1,
+    dispatchRetryAt: baseNow + 300_000,
+  };
+  worker.save(baseBatch, "awaiting");
+  expect(worker.delayMs(repos)).toBe(120_000);
+
+  // Respect an earlier due retry between busySeconds and idleSeconds.
+  worker.save({ ...baseBatch, dispatchRetryAt: baseNow + 60_000 }, "awaiting");
+  const soon = worker.delayMs(repos);
+  expect(soon).toBeGreaterThanOrEqual(55_000);
+  expect(soon).toBeLessThanOrEqual(60_000);
+
+  // A cloud-review batch whose only unfinished job has a future retryAt also stays idle.
+  worker.save(
+    {
+      id: "deferred-1",
+      repo: repos[0],
+      base_sha: "b".repeat(40),
+      items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["app.ts"] }],
+      attempt: 1,
+      started: baseNow,
+      state: "awaiting",
+      primaryReviews: [],
+      cloud: {
+        phase: "review",
+        jobs: [
+          {
+            pr: 1,
+            head_sha: "a".repeat(40),
+            reviewer: "haiku",
+            reasons: [],
+            sha256: "0".repeat(64),
+            requestCodex: false,
+            feedback: {
+              requested: false,
+              summary: { id: 0, state: undefined },
+              digest: "d",
+              ids: [],
+              comments: [],
+              path: "",
+              verdict: undefined,
+            },
+            retryAt: baseNow + 300_000,
+            failures: 1,
+          },
+        ],
+      },
+    },
+    "awaiting",
+  );
+  expect(worker.delayMs(repos)).toBe(120_000);
+
+  // Another active non-deferred batch still requires busySeconds polling.
+  worker.save(
+    {
+      id: "active-2",
+      repo: repos[1],
+      base_sha: "b".repeat(40),
+      items: [{ pr: 2, head_sha: "c".repeat(40), paths: ["app.ts"] }],
+      attempt: 1,
+      started: baseNow,
+      state: "awaiting",
+      session: "cse_running",
+    },
+    "awaiting",
+  );
+  expect(worker.delayMs(repos)).toBe(30_000);
+});
+
 test("an unfinished batch reserves only its project across restarts until completion", async () => {
   const { worker, boot, dispatched } = projects();
   const repo = repos[0];
@@ -832,6 +916,8 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
     "revision",
     "split",
     "operator",
+    "unknown-close",
+    "inspection",
     "integration",
     "unsplit",
     "admission",
@@ -842,7 +928,13 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
     const sha = pulls[0].head.sha;
     const interrupted = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
     const state =
-      mode === "admission" ? "recovering" : mode === "revision" || split ? "waiting" : "observing";
+      mode === "inspection"
+        ? "hold"
+        : mode === "admission"
+          ? "recovering"
+          : mode === "revision" || split
+            ? "waiting"
+            : "observing";
     const b: Batch = {
       repo,
       id: "held",
@@ -866,13 +958,22 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
         {
           pr: 1,
           sha,
-          status: mode === "admission" ? "queued" : state === "observing" ? "observing" : "waiting",
+          status:
+            mode === "inspection"
+              ? "sensitive"
+              : mode === "admission"
+                ? "queued"
+                : state === "observing"
+                  ? "observing"
+                  : "waiting",
           reason:
-            mode === "operator"
-              ? "En observación hasta que lo retomes desde el panel."
-              : mode === "revision"
-                ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
-                : interrupted,
+            mode === "unknown-close"
+              ? "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo."
+              : mode === "operator"
+                ? "En observación hasta que lo retomes desde el panel."
+                : mode === "revision"
+                  ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
+                  : interrupted,
           timeoutRepair: split ? true : undefined,
         },
       ],
@@ -890,9 +991,10 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
         });
       worker.save(b, state, "No result after 1h", { code: "result_timeout" });
     } else worker.save(b, state, interrupted);
-    worker.loopAdmission = (_, pr) => pr !== 1;
+    if (mode === "operator") pulls[0].head.sha = "f".repeat(40);
+    worker.loopAdmission = (_, pr) => pr !== 1 || mode === "operator";
     await worker.tick([repo]);
-    if (["operator", "integration", "unsplit"].includes(mode)) {
+    if (["unknown-close", "integration", "unsplit"].includes(mode)) {
       expect(calls).toHaveLength(0);
     } else {
       expect(calls.map((call) => call.items.map((i) => i.pr))).toEqual([[2, 3]]);
@@ -977,5 +1079,70 @@ test("a deferred Astra head does not strand an older admitted direct recovery", 
       expect(worker.findById("recovery-" + pr)?.recovery?.[0].status).toBe(
         pr === expected ? "sent" : "queued",
       );
+  }
+});
+
+test("four PR projects start while Loop tasks own two other projects", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  for (const repo of [...repos, "first", "second"])
+    registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET tasks=1 WHERE repo='first'");
+  db.run("UPDATE project_registry SET tasks=2,task_pr=4 WHERE repo='second'");
+  worker.turns.planner = { db, limit: () => 4 };
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(4);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos].sort());
+});
+
+test("a temporary planner claim cannot hide the fourth runnable project", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  const peer = "bookmark-save";
+  for (const repo of [...repos, peer]) registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET ci_pr=1,ci_at=? WHERE repo=?", [Date.now(), peer]);
+  worker.turns.planner = { db, limit: () => 4 };
+  const plan = worker.plan.bind(worker);
+  const slow = Promise.withResolvers<void>();
+  worker.plan = async (r) => {
+    if (r === repos[0]) return;
+    if (r === repos[1]) await slow.promise;
+    return plan(r);
+  };
+  const tick = worker.tick(repos);
+  await Bun.sleep(0);
+  const before = dispatched.length;
+  slow.resolve();
+  await tick;
+  expect(before).toBe(2);
+  expect(dispatched).toHaveLength(3);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos.slice(1), peer].sort());
+  expect(projectUsage(db).reserved).toEqual([]);
+});
+
+test("frontend API clients do not turn an approved batch into a backend inspection", () => {
+  for (const file of ["apiClient.ts", "apiClient.test.ts", "ApiClient.tsx"]) {
+    const item = { paths: ["apps/frontend/src/lib/" + file], lines: 1251 };
+    expect(classifyReview([item], 1).reasons).not.toContain("backend");
+    expect(inspectionOnly(item)).toBeFalse();
+  }
+  for (const path of [
+    "apps/backend/src/apiClient.ts",
+    "src/api/index.ts",
+    "src/routes.server.ts",
+    "src/server.ts",
+  ]) {
+    expect(inspectionOnly({ paths: [path], lines: 1251 })).toBeTrue();
+    expect(inspectionOnly({ paths: [path], lines: 1250 })).toBeFalse();
   }
 });

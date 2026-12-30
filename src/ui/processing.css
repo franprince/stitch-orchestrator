@@ -537,7 +537,6 @@ dialog .processing-info {
   font-variant-numeric: tabular-nums;
 }
 #live-compact {
-  flex-wrap: wrap;
   gap: 4px 14px;
   margin-block: -6px;
 }
@@ -565,15 +564,40 @@ dialog .processing-info {
 #live-work[data-state="offline"] .live-line {
   --activity-color: var(--muted);
 }
+/* Give polling a stable footprint, including before the first reading. */
+.board-head [data-log] {
+  position: relative;
+}
 #worker-operations {
-  padding: 12px var(--board-pad);
-  background: var(--inset);
+  position: absolute;
+  inset: -3px -12px auto auto;
+  min-width: 17px;
+  padding: 1px 4px;
+  border-radius: 9px;
+  background: var(--purple);
+  color: var(--canvas);
+  font-size: 10px;
+  font-weight: 650;
+}
+#live-status,
+#live-brief {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#live-compact a,
+#live-compact button {
+  flex-shrink: 0;
 }
 .live-primary {
+  grid-column: 1 / -1;
+  height: 42px;
+  overflow: hidden;
   display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 13px;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
   min-width: 0;
 }
 .live-line {
@@ -607,14 +631,27 @@ dialog .processing-info {
   grid-column: 1 / -1;
   padding-left: 23px;
 }
-.live-primary .live-description {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
+.live-primary .live-line {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 6px;
 }
-.board-row[open] .live-description {
+.live-primary strong {
+  font-size: 13px;
   display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-primary strong .icon {
+  margin-right: 7px;
+  vertical-align: -3px;
+}
+.live-primary .live-description {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
 }
 .live-line .live-time {
   grid-area: 1 / 2;
@@ -628,11 +665,12 @@ dialog .processing-info {
   border-radius: 6px;
   padding: 3px 7px;
 }
-.board-row[open] .live-extra {
-  display: none;
+.live-more {
+  max-height: 9rem;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
-.live-more .live-line,
-#worker-operations .live-line + .live-line {
+.live-more .live-line {
   padding-block: 12px;
   border-bottom: 1px solid var(--border);
 }
@@ -660,24 +698,31 @@ dialog .processing-info {
 #detail:has(.live-records) {
   width: min(760px, 100% - 28px);
 }
-@media (min-width: 1001px) and (max-width: 1160px), (max-width: 790px) {
+@media (max-width: 790px) {
   .live-line {
     grid-template-columns: minmax(0, 1fr);
     gap: 3px;
   }
-  .live-line .live-time {
+  :is(.live-more, .live-record) .live-line .live-time {
     grid-area: auto;
     padding-left: 23px;
   }
 }
 @media (max-width: 690px) {
-  #live-status,
+  #live-compact {
+    flex-wrap: wrap;
+  }
+  #live-status {
+    flex-basis: 100%;
+    order: 1;
+  }
   #live-brief {
     order: 1;
     flex-basis: 100%;
+    height: 36px;
+    white-space: normal;
   }
   .live-primary {
-    align-items: start;
     gap: 6px;
   }
   .live-line strong {
@@ -692,11 +737,5 @@ dialog .processing-info {
   }
   .live-event span:last-child {
     grid-column: 1 / -1;
-  }
-}
-@media (max-width: 360px) {
-  #live-status {
-    order: 0;
-    flex-basis: auto;
   }
 }

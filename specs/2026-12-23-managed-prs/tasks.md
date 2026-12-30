@@ -35,3 +35,17 @@ The three scheduler scenarios cover a ready priority request, a reserved source 
 ## Manual review and recovery
 
 - [x] Exercise manual assessment, timeout, blocked PR, queued repair and cross-project session isolation. Verified locally with Bun and the offline Python suite. Deployment is verified separately after merge.
+
+## Review adapters and receipts
+
+- [x] Exercise manual and automatic review recovery and persisted ownership.
+- [x] Check that runtime source, browser code, workstation tools, preview and workflows do not embed provider identifiers outside the review module. Compatibility fixtures can exercise existing stored values.
+
+## Bounded routine dispatch retries and permanent rejection holds
+
+- [x] Stop permanent 4xx routine dispatch rejections with immediate `hold` (`routine_dispatch_rejected`) and cap HTTP 429 retries with exponential backoff (`2m → 4m → 8m → 16m → 30m`, max 5 retries) before holding (`routine_retry_exhausted`).
+- [x] Defer `Worker.delayMs()`, `inputs()`, and cloud-review prefetching while waiting on future retry timestamps, and clear retry fields when dispatch succeeds.
+- [x] Allow explicit **Nueva revisión** retries via `reviewTarget()` for `routine_dispatch_rejected` and `routine_retry_exhausted` holds while keeping automatic recovery stopped.
+- [x] Update operator guidance (`README.md`, `tools/cloud-review.md`) and managed-PRs specification/plan, then run full local checks.
+
+Local verification passed with Bun 1.4.5, strict Biome checks, TypeScript, 1,518 Bun tests and 110 offline PC CI tests using simulated GitHub and Claude responses. Production rollout and live verification remain separate.

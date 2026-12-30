@@ -110,14 +110,7 @@ function confirmReview(r) {
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
-    ...(retryAt > 0 && codex
-      ? [
-          githubRestCallout(
-            retryAt,
-            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
-          ),
-        ]
-      : []),
+    ...(retryAt > 0 && codex ? [githubRestCallout(retryAt)] : []),
     ...(r.reviewAction.previous
       ? [
           el(
@@ -133,7 +126,7 @@ function confirmReview(r) {
       "",
       codex
         ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
-        : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
+        : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada intento de integración consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
     ),
     ...(retryAt > 0 && !codex ? [githubRestQueuedNote(retryAt)] : []),
     ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo)
