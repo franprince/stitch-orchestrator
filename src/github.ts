@@ -588,6 +588,26 @@ export function dependencyAPI(repo: string, request = fetch): API {
   };
 }
 
+// Discovery may inspect a new import without granting a batch or PR writer.
+export function projectAPI(repo: string): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, fetch, true);
+  return (path, method = "GET", body) => {
+    if (
+      method !== "GET" ||
+      body ||
+      !(
+        path === "" ||
+        path === "branches/develop" ||
+        path === "actions/workflows?per_page=100" ||
+        /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path)
+      )
+    )
+      throw Error("Invalid project read");
+    return api(path);
+  };
+}
+
 // Dashboard reads include the orchestrator and imported projects without granting a writer.
 export function postMergeAPI(repo: string, request = fetch): API {
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
@@ -605,11 +625,10 @@ export function postMergeAPI(repo: string, request = fetch): API {
   };
 }
 
-// The managed Loop integrator can publish a new candidate only in Bookmark
-// Save's dedicated namespace. Source branches and develop have no ref writer.
-export function bookmarkPublisher(id: string, request = fetch): API {
+// Only the integration namespace is writable. Never modify a source branch or develop.
+export function bookmarkPublisher(id: string, request = fetch, repo = "bookmark-save"): API {
   if (!/^[a-f0-9]{32}$/.test(id)) throw Error("Invalid group");
-  const api = repository("bookmark-save", request);
+  const api = repository(repo, request);
   const branch = "stitch/integration-" + id;
   const ref = "refs/heads/" + branch;
   return (path, method = "GET", body) => {

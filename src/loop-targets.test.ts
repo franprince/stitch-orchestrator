@@ -162,6 +162,17 @@ test("wireLoopCoordination connects dashboard, worker, loops, and loopApps expli
 
   expect(dashboard.loopApps).toBe(loopApps);
   expect(dashboard.loops).toBe(loops);
+  expect(loops.parallelProjects?.()).toBe(4);
+  worker.controls.change(new URLSearchParams("action=save&revision=0&limit=0&parallelBatches=2"), [
+    repo,
+  ]);
+  expect(loops.parallelProjects?.()).toBe(2);
+  let wakes = 0;
+  worker.onWake = () => {
+    wakes++;
+  };
+  loops.onBatchReady?.();
+  expect(wakes).toBe(1);
   expect(worker.loopTargets?.(repo)).toEqual([
     { repo, num: 101, sha: sha1, astraBatch: undefined },
   ]);

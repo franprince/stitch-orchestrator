@@ -112,6 +112,42 @@ Scope an automation-phase `AbortController` around `LoopCycle.advance()` and `Lo
 
 ## Automatic progress across projects
 
+Use the worker parallelism setting for independent Loop verification. Keep review budgets, freshness and ownership checks. Signal a new batch handoff only after the Loop turn ends.
+
 Persist the first current project before concurrent Loop visits. In LoopCycle use the existing per-source recovery guard to separate historical verdicts from live findings. Exercise both review providers, mixed budgets, missing approvals, siblings, pauses and restart. Check processing summaries against the individual PR reasons and run repository gates.
 
 Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix receipt and regression checks, and reserve capacity before sending. Limit automatic selection and starts by remaining batch space.
+
+## Shared repository turn
+
+Share repository claims across service timers and dashboard actions. Consult persisted sessions and PC checks before admission. Keep compatible PR grouping in the batch planner. Verify concurrent claims, restart, recovery and cross-project progress.
+
+Compare the test paths of a pinned rejected change and the reviewed proposal. Include only verified, withdrawn modifications in the review evidence, separate from new assertions. Keep the diagnosis and hashes intact. Teach the static reviewers how to evaluate a withdrawn test edit while rejecting weakened controls. Run unit, integration and PC verification, then check production receipts separately.
+
+Use the existing syntax tree to pair literal action arguments with subsequent assertions in the same test. Compare concrete values rather than table order, case labels or the parameter's name. Keep this evidence separate from the assertion-only hashes. Reconstruct historical keys before crediting a new input, then require fresh review and CI.
+
+Persist the detector version with each diagnosis. Exercise the same-head recheck with a sibling test, unrelated files, known inputs and missing acknowledgements.
+
+Version the Python check baseline and rebuild older keys from the screened rejected patch before crediting a message assertion. Preserve the exception and call key even when a message is present. Accept a conservative literal subset of match without executing Python or constructing a regex from the proposal.
+
+## Shared project turns
+
+Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
+
+## Independent task selection
+
+Reproduce the production case with queued and waiting PR repairs. Keep each PR reservation in place and distinguish it from a live project claim before task selection.
+
+## Pending regression evidence on a completed task
+
+In the grouped integration path, recognize a missing control independently of the wait reason. Revalidate ownership, source and base before using the one-shot repair receipt. Never forward the wait verdict as a diagnosis. Exercise a signed return, unsigned response, ordinary wait, shared task, changed source, pause, time window and restart.
+
+Distinguish verified holds from pending and uncertain responses without returning a reusable verdict. Check the original repair receipt, completed task chronology and fresh comparison before sending the existing first reminder. Exercise a stored wait across restart and unrelated base change, missing and uncertain receipts, and a task that predates delivery.
+
+## Independent PR review and evidence renewal
+
+Use shared claim validity and current task evidence in the review, dashboard and planner. Limit the concurrent path to read-only offers. Preserve all result checks in normal processing. Reconstruct prior test edits even without new checks and carry the original coverage requirement without reissuing a stale diagnosis.
+
+## Consistent project imports
+
+Use the existing registry as the authority for verified membership, integration and runner capabilities. Share workspace verification between migration, refresh and selection. Recheck live CI and project identity at dispatch. Preserve group ownership on refresh and exclude read-only projects from writes. Test offline with SQLite and simulated Stitch and GitHub responses. Exercise the dashboard, worker and PC queue through their public interfaces, then run the repository checks. Deployment stays separate.

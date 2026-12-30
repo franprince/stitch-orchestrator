@@ -7,14 +7,23 @@ import { claimDependency, projects } from "./dependency-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, loopPullAPI } from "./github";
 import { githubFeedback } from "./github-review";
-import { loopRole } from "./loop-effects";
+import { loopRole, pcOfferCutoff } from "./loop-effects";
 import { type CodexOffer, routineVote, selectionReady } from "./loop-routine";
 import { safeSelection, selectionAnswer } from "./loop-selection";
 import { decision, prepareReview } from "./primary-review";
+import {
+  dispatched,
+  independentReview,
+  occupiedSlots,
+  projectUsage,
+  rotateProjects,
+} from "./project-planner";
 import { openDatabase } from "./queue";
 import { ReviewControls } from "./quota";
+import { pcReviewBlocked } from "./repo-turns";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
+import { hasTable } from "./schema";
 
 type Offer = {
   id: string;
@@ -28,7 +37,6 @@ const latest = `rowid=(SELECT rowid FROM loop_effects
   WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
   ORDER BY created DESC,rowid DESC LIMIT 1)`;
 const digest = /^[a-f0-9]{64}$/;
-const cutoff = () => Date.now() - 300000;
 
 function enabledRepos(raw = "") {
   return raw
@@ -47,8 +55,8 @@ export async function claimCodex(
       SELECT id,repo,subject,kind,created,result FROM loop_effects e
       WHERE kind IN ('routine-review','routine-scope','routine-selection','routine-opinion','review') AND state='retry' AND created>?
         AND json_extract(result,'$.provider')='codex' AND ${latest}
-      ORDER BY created,rowid LIMIT 12`)
-    .all(cutoff());
+      ORDER BY created,rowid`)
+    .all(pcOfferCutoff());
   if (!rows.length) return null;
   const controls = new ReviewControls(db);
   const enabled = enabledRepos(env.ENABLED_REPOS);
@@ -68,10 +76,33 @@ export async function claimCodex(
     !settings.paused &&
     settings.caps[repo] !== 0 &&
     !controls.stopped(repo);
+  const usage = projectUsage(db);
+  const occupied = new Set([...usage.active.map((p) => p.repo), ...usage.reserved]);
+  if (occupiedSlots(usage) >= snapshotSettings.parallelBatches) return null;
   const developShas = new Map<string, string>();
-  for (const row of rows) {
+  // Give idle projects first use of the remaining turns.
+  for (const row of rotateProjects(db, rows).sort(
+    (a, b) => Number(occupied.has(a.repo)) - Number(occupied.has(b.repo)),
+  )) {
     const { repo, id } = row;
     if (!readySnapshot(repo)) continue;
+    const candidate = JSON.parse(row.result);
+    const identity =
+      row.kind === "routine-review" &&
+      candidate.purpose === "review" &&
+      candidate.autonomous === true &&
+      Number.isSafeInteger(candidate.pr) &&
+      typeof candidate.identity === "string" &&
+      digest.test(candidate.identity)
+        ? candidate.identity
+        : undefined;
+    if (
+      occupied.has(repo) &&
+      (snapshotSettings.projects?.[repo]?.reviewer !== "codex" ||
+        !identity ||
+        !independentReview(db, repo, candidate.pr, identity))
+    )
+      continue;
     const claim = randomBytes(16).toString("hex");
     const take = (result: string) =>
       db
@@ -79,6 +110,13 @@ export async function claimCodex(
           const role = loopRole(row.kind);
           const settings = controls.read();
           if (
+            pcReviewBlocked(
+              db,
+              repo,
+              candidate.pr,
+              row.created,
+              settings.projects?.[repo]?.reviewer === "codex" ? identity : undefined,
+            ) ||
             !ready(repo, settings) ||
             !role ||
             (row.kind !== "routine-review" &&
@@ -86,14 +124,15 @@ export async function claimCodex(
               settings.projects?.[repo]?.[role] !== "codex")
           )
             return false;
-          return (
+          const claimed =
             db.run(
               `
               UPDATE loop_effects AS e SET state='sent',result=?
               WHERE id=? AND state='retry' AND result=? AND created=? AND created>? AND ${latest}`,
-              [result, id, row.result, row.created, cutoff()],
-            ).changes === 1
-          );
+              [result, id, row.result, row.created, pcOfferCutoff()],
+            ).changes === 1;
+          if (claimed) dispatched(db, repo);
+          return claimed;
         })
         .immediate();
     if (row.kind === "routine-selection" || row.kind === "review") {
@@ -235,6 +274,11 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
       }
       if (task[field]) return JSON.stringify(task[field]) === JSON.stringify(vote);
       const result = JSON.stringify({ ...task, ...(vote ? { [field]: vote } : { failed: true }) });
+      if (hasTable(db, "project_registry"))
+        db.run(
+          "UPDATE project_registry SET completed=completed+1 WHERE repo=(SELECT repo FROM loop_effects WHERE id=?)",
+          [id],
+        );
       return (
         db.run("UPDATE loop_effects SET result=? WHERE id=? AND state='sent' AND result=?", [
           result,

@@ -66,6 +66,15 @@ export async function loopCI(
       0,
     );
     const last = runs.workflow_runs.find((r: { id: number }) => r.id === latest);
+    fallback.observe(
+      last?.path === managedWorkflow &&
+        last.status === "in_progress" &&
+        last.event === "pull_request" &&
+        last.head_sha === head &&
+        last.head_branch === branch &&
+        last.head_repository?.full_name === fullName(repo) &&
+        matchesRunPR(last, num, base, head),
+    );
     if (
       last?.path === managedWorkflow &&
       last.event === "pull_request" &&
@@ -106,8 +115,7 @@ export async function loopCI(
         (last.status === "pending" && last.id === gate.pc.run && gate.pendingJobVerified))
     )
       fallback.onPCWait?.();
-    if (gate.state === "failed")
-      return repo === "bookmark-save" && installationFailure(gate) ? "installation" : "failed";
+    if (gate.state === "failed") return installationFailure(gate) ? "installation" : "failed";
     if (gate.state !== "passed") return "blocked";
     // A green rollup alone cannot authorize a thermal replacement.
     const thermal = gate.replacement && fallback.previous?.thermal?.run === gate.replacement.run;

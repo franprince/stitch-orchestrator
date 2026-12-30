@@ -87,7 +87,8 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button class="dependabot-chip" id="dependabot-active" type="button" aria-haspopup="dialog" hidden><span class="dot" aria-hidden="true"></span><span>Dependabot activo</span></button>
     </div>
     <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
-      <button id="groups">Lotes</button>
+      <button id="map-current" title="Hasta cuatro proyectos con trabajo en curso">Actuales</button>
+      <button id="groups">Historial</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
     <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
@@ -103,7 +104,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
         <kbd>/</kbd>
         <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
       </div>
-      <label class="sort-picker btn" title="Ordenar">
+      <label id="list-sort" class="sort-picker btn" title="Ordenar">
         <span class="sort-prefix">Orden:</span>
         <span id="order-label">Más recientes</span>
         ${icon("down")}
@@ -175,7 +176,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               <select id="model">
                 <option value="">Todos</option><option value="sonnet">Sonnet</option>
                 <option value="codex">Codex</option><option value="astra">Astra</option><option value="haiku">Haiku</option>
-                <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
+                <option value="opus">Opus</option><option value="claude">Claude (Loop)</option><option value="unknown">Modelo sin registrar</option>
               </select>
             </label>
             <label>Veredicto
@@ -221,7 +222,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
-    <div class="flex">
+    <div class="flex" id="list-paging">
       <button id="prev" aria-label="Anterior" class="btn">${icon("prev")}</button>
       <span id="page"></span>
       <button id="next" aria-label="Siguiente" class="btn">${icon("next")}</button>
@@ -293,7 +294,8 @@ const help = `<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
-            <p>Desde <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong> elegís quién selecciona y revisa tareas y PRs, o aplicás cambios a varios proyectos con <strong>Todos los proyectos de Loops</strong>. <strong>Global</strong> abre los límites compartidos; <strong>Todo con Codex</strong> espera a la PC sin usar Claude y <strong>Todo con Claude</strong> vuelve al esquema anterior. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI en la PC. En Bookmark Save, <strong>Siempre PC</strong> envía los nuevos checks de PRs y lotes de Stitch a la PC desde el primer intento. Volvé a <strong>Automático</strong> para usar GitHub con respaldo por facturación.</p>
+            <p>En <strong>Loops → Gestionar apps</strong> podés importar o quitar proyectos sin reiniciar. El panel, el worker y la PC comparten la selección. Si una app figura <strong>Sin verificar</strong>, revisá su workspace. Si está en <strong>Solo lectura</strong>, revisá la rama develop y los permisos de GitHub. Al volver a importar se conserva la pausa.</p>
+            <p>Desde <strong>Resumen → Configurar</strong> o <strong>Configuración → Proyectos</strong> elegís quién selecciona y revisa tareas y PRs, o aplicás cambios a varios proyectos con <strong>Todos los proyectos de Loops</strong>. <strong>Global</strong> abre los límites compartidos; <strong>Todo con Codex</strong> espera a la PC sin usar Claude y <strong>Todo con Claude</strong> vuelve al esquema anterior. <strong>Solo GitHub</strong> desactiva nuevos respaldos de CI en la PC. Con la plantilla de ruta directa verificada, <strong>Siempre PC</strong> envía los nuevos checks de PRs y lotes de Stitch a la PC desde el primer intento. Volvé a <strong>Automático</strong> para usar GitHub con respaldo por facturación.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Post-merge, revisión y publicaciones</h4>
@@ -309,11 +311,13 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <summary><span>Detalles técnicos: recursos de PC, VM y respaldo de CI</span>${icon("next")}</summary>
             <p>En la PC, <code>python3 ~/.local/share/stitch-ci/timings.py --actions</code> muestra los tiempos por job y las pausas del monitor.</p>
             <div class="help-details-body">
-              <p>Con el monitor activo, la PC ajusta la VM entre 2 y 6 GiB según la memoria libre, espera para iniciarla si hay menos de 4 GiB disponibles y pausa el trabajo a los 80 °C. En PRs y lotes de Loop con CI administrado, si solo fallan pruebas de Vitest por timeout durante una pausa térmica comprobada, Stitch puede repetir el CI una vez. Espera un minuto por debajo de 76 °C y exige que el nuevo intento pase.</p>
-              <p>En Bookmark Save, el worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
-              <p>Si un PR de Bookmark Save supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
+              <p>Con el monitor activo, la PC espera un minuto seguido por debajo de 76 °C antes de iniciar cada VM. Ajusta la VM entre 2 y 6 GiB según la memoria libre, espera para iniciarla si hay menos de 4 GiB disponibles y pausa el trabajo a los 80 °C. En PRs y lotes de Loop con CI administrado, si solo fallan pruebas de Vitest por timeout durante una pausa térmica comprobada, Stitch puede repetir el CI una vez. Espera un minuto por debajo de 76 °C y exige que el nuevo intento pase.</p>
+              <p>En los proyectos con integración agrupada, Loop también prioriza las revisiones que Codex ya terminó en la PC. Si pasan cinco minutos sin otro PR compatible, Loop puede elegir el PR individual. Si otra tarea interrumpe la espera, conserva el tiempo para el mismo PR, commit y base. Vuelve a verificar la aprobación y elige el lote o el PR listo antes de iniciar otra corrección. Mientras se valida el lote, solo se comprueban sus integrantes. Los demás PRs y correcciones esperan. Antes de integrar vuelve a comprobar la tarea, el commit, la base y el CI. El worker puede agrupar hasta cuatro PRs compatibles por lote (con 1 hora desde la última espera confirmada de la PC y 24 horas máximo). Cuando Stitch actualiza con develop el PR que tiene el turno individual, lo reserva hasta 15 minutos para una nueva revisión. Una vez aprobado, conserva el turno para CI antes de iniciar otra tarea. El commit nuevo requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante 1 hora para PRs de Loop, salvo que esté activo <strong>Solo GitHub</strong>.</p>
+              <p>Cuando se retira una edición ajena en una prueba, Loop verifica el cambio y sigue pidiendo cobertura funcional de la tarea original.</p>
+              <p>Si un PR de un proyecto con integración agrupada supera las 2500 líneas, falta evidencia en una tarea fallida o sigue pendiente una prueba después de la aclaración, el worker puede pedir cambios en la tarea original tras 15 minutos. Si la tarea terminó y la revisión quedó en espera, puede recordar una vez la prueba pedida en un commit anterior tras comprobar que todavía falta. Al retomar una espera guardada verifica también la entrega del pedido original. Registra el envío por commit. Un fallo al instalar dependencias también impide integrar el PR hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
               <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido y da turno a otros PRs. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
+              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta ese resultado. Cuando termina el turno individual, puede actualizar las ramas aprobadas que cumplan los requisitos y pedir una revisión nueva antes del CI del lote.</p>
               <p>El tope de Claude cuenta los envíos de rutinas de Loops y opiniones de Dependabot en 5 horas (vacío conserva límites horarios; cero frena nuevos envíos). En <strong>Configuración</strong>, los enteros no negativos normalizan ceros a la izquierda; si otra pestaña guardó cambios, el formulario pide <strong>Actualizar panel</strong> antes de volver a guardar.</p>
             </div>
           </details>
@@ -346,7 +350,8 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <div class="help-details-body">
               <p><strong>Actualizar loops</strong> y las acciones manuales en Loops (iniciar tareas, guardar límites, <strong>Reintentar consulta</strong> o cancelar pedidos en cola) interrumpen las consultas automáticas a APIs de modelos en curso para responder antes. La consulta interrumpida puede volver a intentarse en un ciclo posterior, pero sigue contando en el cupo de <strong>Consultas por API en 24 h</strong>; un disparo de rutina de Claude ya enviado se deja terminar para conservar su sesión y evitar duplicados.</p>
               <p>Ante HTTP 429 de Stitch, el worker respeta <code>Retry-After</code> desde la respuesta (5 minutos por defecto, hasta 1 hora) y pausa sondeos, inicios, políticas y feedback; si se limita el descarte de una sugerencia, solo espera esa sugerencia y el plazo sobrevive a reinicios. Los rechazos permanentes 4xx de Loop quedan registrados sin reintentos automáticos.</p>
-              <p>Si persiste un problema de regresión o de archivos protegidos sin un nuevo commit, el worker puede pedir una sola aclaración tras 15 minutos; tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización.</p>
+              <p>Al revisar una prueba, Loop distingue los mensajes de error que debe comprobar y las entradas nuevas aunque se repita el resultado esperado. El revisor comprueba que la prueba detecte el defecto y el CI sigue siendo obligatorio.</p>
+              <p>Cuando se retira una edición ajena en pruebas, Loop comprueba la reversión y exige cobertura nueva de la tarea original. Si persiste un problema de regresión o de archivos protegidos sin un nuevo commit, el worker puede pedir una sola aclaración tras 15 minutos; tras 24 horas sin novedades en una tarea activa sin PR, puede pedir una actualización.</p>
             </div>
           </details>
           <details class="help-details" data-help-item>
@@ -367,7 +372,15 @@ const help = `<dialog id="help" aria-labelledby="guide">
         </header>
         <div class="help-cards">
           <article class="help-card" data-help-item>
+            <h4>Actividad en vivo</h4>
+            <p><strong>En curso</strong> muestra tareas y operaciones del worker. <strong>En espera</strong> reúne colas, pausas y PRs que requieren atención. <strong>Lotes</strong> incluye todos los proyectos de Resumen. El contador suma los turnos en uso. Si hay lugar, Codex puede ocupar otro turno para revisar un PR independiente mientras Stitch trabaja en el mismo proyecto. Las reservas todavía sin confirmar se muestran por separado. Un PR elegible todavía puede necesitar la aprobación de Loop. Si una recuperación individual puede esperar sin reservar el proyecto, el worker busca otra con aprobación vigente y después evalúa PRs nuevos. <strong>Registro</strong> conserva los últimos 100 eventos desde el reinicio del worker. Usá Ampliar para leer listas largas. La actividad se consulta cada 5 segundos. Los datos del mapa se actualizan cada minuto. Si falla la conexión, se conserva la última lectura.</p>
+          </article>
+          <article class="help-card" data-help-item>
             <h4>Mapa de lotes y búsqueda</h4>
+            <p><strong>Actuales</strong> muestra una fila por proyecto en ejecución. Incluye tareas sin PR, revisiones, integraciones, CI y publicaciones. Los seis proyectos iniciales y cada nueva importación comparten los mismos turnos, cuatro por defecto. La PC prioriza proyectos libres. Cada proyecto admite una sola integración a la vez. Si un PR espera otro commit, Loop puede iniciar una tarea independiente del mismo proyecto. Al liberarse un turno, el worker vuelve a evaluar la cola. <strong>Historial</strong> incluye los demás lotes. La búsqueda y los filtros de lote consultan todo el historial.</p>
+            <p>Una revisión aparece <strong>En cola</strong> durante cinco minutos como máximo por solicitud. Si la PC no la toma, Loop indica el vencimiento y vuelve a verificar el PR antes de enviarlo. Una revisión recibida se vuelve a comprobar antes de aplicar cambios.</p>
+            <p>Si ves <strong>CI fallido</strong>, abrí el lote para consultar el check que falló y su enlace cuando estén disponibles. <strong>Bloqueado</strong> indica un problema en la revisión. El detalle identifica los PRs afectados o aclara si solo se recibió el veredicto. <strong>CI en la PC</strong> indica que el orquestador espera el resultado de las pruebas para ese commit.</p>
+            <p>Los lotes de <strong>Loop</strong> incluyen los PRs que el orquestador procesa individualmente y los que agrupa. Filtrá por proyecto o buscá el número de PR. El detalle muestra la espera, los checks y el commit en <code>develop</code> cuando se confirma la integración. Es de solo lectura.</p>
             <p>El mapa muestra cada PR en su último lote e identifica si revisó Codex, Claude, OpenAI o un lote <strong>Mixto</strong>. Abrí una fila para ver el detalle completo, buscá por motivo o usá <code>#270</code> para un número exacto de PR, y filtrá por <strong>Reemplazado</strong> para consultar intentos anteriores.</p>
           </article>
         </div>
@@ -415,7 +428,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
             <div class="help-details-body">
               <p>En un lote de un solo PR con el workflow <code>stitch-ci</code> habilitado, el worker usa el PR original y agrega un commit solo si hay ajustes; los demás lotes usan un PR de integración y luego cierran los originales revisados.</p>
               <p>Si GitHub interrumpe la ejecución sin fallos en los jobs, el worker puede volver a pedir CI una vez para el mismo PR aprobado con <code>stitch-ci</code> conservando la revisión. Si vuelve a interrumpirse, revisá Actions y usá <strong>Reintentar CI</strong> en el detalle del lote.</p>
-              <p>El CI de respaldo en la PC libera el turno global y espera resultados hasta 2 horas sin contar pausas. En proyectos privados compatibles buscá <strong>Stitch post-merge</strong> en el commit; en PRs de Loops con <strong>Stitch verify</strong>, la PC comprueba ambos jobs y exige confirmar la tarea antes del merge. Tras corregir un defecto de Loop, el PR necesita un control de regresión nuevo o reforzado validado en la revisión.</p>
+              <p>La espera del CI de respaldo puede durar hasta 2 horas sin contar pausas. Una oferta sin recoger no cuenta como trabajo en curso. En proyectos privados compatibles buscá <strong>Stitch post-merge</strong> en el commit; en PRs de Loops con <strong>Stitch verify</strong>, la PC comprueba ambos jobs y exige confirmar la tarea antes del merge. Tras corregir un defecto de Loop, el PR necesita un control de regresión nuevo o reforzado validado en la revisión.</p>
               <p>En el respaldo nocturno de Asaichi en la PC, un fallo de un job obligatorio marca la release como <strong>Falló</strong> sin frenar <code>develop</code>; si GitHub confirma una desconexión del runner, Stitch puede repetir una vez los cuatro jobs juntos dentro del plazo.</p>
             </div>
           </details>
@@ -500,6 +513,26 @@ export function dashboardPage(
     <div id="notice-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
   </div>
   <div id="notice" class="flex" hidden><span></span>${close}</div>
+  <section class="card" id="live-work" aria-labelledby="live-heading">
+    <div class="live-head">
+      <h2 id="live-heading"><span class="dot" aria-hidden="true"></span>Actividad en vivo</h2>
+      <div id="live-views" role="group" aria-label="Vista de actividad">
+        <button type="button" aria-controls="live-jobs" aria-pressed="true">En curso <span id="live-count">–</span></button>
+        <button type="button" aria-controls="live-waits" aria-pressed="false">En espera <span id="live-wait-count">–</span></button>
+        <button type="button" aria-controls="live-projects" aria-pressed="false">Lotes <span id="live-slots">–</span></button>
+        <button type="button" aria-controls="live-log" aria-pressed="false">Registro</button>
+      </div>
+      <span id="live-status" role="status">Conectando…</span>
+      <button type="button" id="live-expand" aria-expanded="false" aria-controls="live-content">Ampliar</button>
+    </div>
+    <div id="live-content">
+      <div class="live-list" id="live-jobs" tabindex="0" role="region" aria-label="Trabajo en curso"></div>
+      <div class="live-list" id="live-waits" tabindex="0" role="region" aria-label="Esperas y pausas" hidden></div>
+      <div class="live-list" id="live-projects" tabindex="0" role="region" aria-label="Lotes por proyecto" hidden></div>
+      <div class="live-list" id="live-log" tabindex="0" role="region" aria-label="Últimos 100 eventos del worker" hidden></div>
+    </div>
+    <button type="button" id="live-summary" aria-controls="live-projects" hidden><span></span><strong>Ver por proyecto →</strong></button>
+  </section>
   <section class="hero" id="hero">
     <div class="intro">
       <h1 id="title">Resumen</h1>

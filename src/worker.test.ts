@@ -213,6 +213,10 @@ test("failed check schedules one reconstruction, second failure stops", async ()
   w.loopAdmission = () => false;
   await w.step(b);
   expect(w.findById(b.id)?.state).toBe("retryQueued");
+  expect(w.findById(b.id)?.reason).toEqual({
+    code: "ci_retry_queued",
+    params: { detail: "Verify" },
+  });
   expect(w.supersededPRs(repo).has(3)).toBeFalse();
   expect(calls).toHaveLength(0);
   w.loopAdmission = () => true;

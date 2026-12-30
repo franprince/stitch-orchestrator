@@ -160,6 +160,79 @@ export function reservations(history: Batch[], repo: string) {
   }
   return reserved;
 }
+
+const revisionWait = "Se espera una nueva revisión del PR para evitar repetir una sesión.";
+
+// Only the already split timeout can wait for a repair without retaining
+// the project. An unresolved session on its own is never proof of a split.
+export function splitTimeoutRepair(b: Batch, pr: number): boolean {
+  const row = b.recovery?.find((r) => r.pr === pr);
+  return Boolean(
+    b.state === "waiting" &&
+      b.attempt === 1 &&
+      b.session &&
+      resultTimedOut(b) &&
+      !b.manual &&
+      !b.timeoutRetry &&
+      !b.pr &&
+      !b.previous_pr &&
+      !b.direct &&
+      !b.head &&
+      !b.reviewVerdict &&
+      !b.reviewFix &&
+      !b.scopeRepair &&
+      !b.publishingSince &&
+      !b.cloud &&
+      !b.localDispatchPending &&
+      !b.pc &&
+      row?.timeoutRepair &&
+      row.status === "waiting" &&
+      !row.next &&
+      row.sha &&
+      b.items.some((i) => i.pr === pr && i.head_sha === row.sha && !i.queuedReview?.manual) &&
+      b.recovery?.some(
+        (r) =>
+          r.pr !== pr &&
+          r.status === "sent" &&
+          r.next &&
+          r.next !== b.id &&
+          b.items.some((i) => i.pr === r.pr && i.head_sha === r.sha),
+      ),
+  );
+}
+
+// Preserve the individual claim, even across new commits. Only a confirmed
+// terminal machine decision may yield the project to an unrelated batch.
+export function passiveReservation(b: Batch, pr: number): boolean {
+  if (splitTimeoutRepair(b, pr)) return true;
+  if (
+    !b.astra?.interrupted ||
+    b.session ||
+    b.pr ||
+    b.previous_pr ||
+    b.direct ||
+    b.scopeRepair ||
+    b.head ||
+    b.pc ||
+    b.cloud?.jobs.length ||
+    b.localDispatchPending ||
+    b.publishingSince ||
+    b.reviewVerdict ||
+    b.items.length !== 1 ||
+    b.items[0].pr !== pr
+  )
+    return false;
+  const row = b.recovery?.find((r) => r.pr === pr);
+  if (!row || row.next || !row.sha || row.sha !== b.items[0].head_sha) return false;
+  return b.state === "observing"
+    ? autonomousHold(b, pr)
+    : b.state === "waiting" && row.status === "waiting" && row.reason === revisionWait;
+}
+
+export function projectOwner(reserved: Map<number, Batch>) {
+  for (const [pr, b] of reserved) if (!passiveReservation(b, pr)) return b;
+}
+
 export const sourceCIWaiting =
   "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export const baseChangedDuringCI =
@@ -540,7 +613,7 @@ async function assess(
       pr,
       sha,
       status: "waiting",
-      reason: "Se espera una nueva revisión del PR para evitar repetir una sesión.",
+      reason: revisionWait,
     };
   if (await changesRequested(api, pr))
     return {

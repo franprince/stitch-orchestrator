@@ -1,5 +1,5 @@
 [Unit]
-Description=Switch Bookmark Save CI after a verified billing refusal
+Description=Reconcile CI routing for managed projects
 
 [Service]
 Type=oneshot

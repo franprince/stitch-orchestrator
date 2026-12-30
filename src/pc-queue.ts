@@ -1,5 +1,6 @@
 // Read-only command invoked over the owner's existing SSH connection.
 // Never send patches, tokens or routine details to the runner host.
+
 import type { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,16 +11,23 @@ import { ownRepo } from "./loop-api";
 import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
+import { knownRoutes, legacyGroup, verifiedProjects } from "./project-registry";
 import { builtins, fullName, openDatabase } from "./queue";
-import { projectPolicies, supportsDirectPC } from "./quota";
+import { directPCProjects, projectPolicies } from "./quota";
 import { defaultPolicy } from "./release-policy";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
+import { activeBookmarkGroup } from "./repo-turns";
 import { hasTable } from "./schema";
 import type { Batch } from "./worker";
 
 // Only explicit registry entries can authorize additional PC targets.
 // Read controls without initializing a writer on this read-only connection.
 export function managedProjects(db: Database, enabled: string[]) {
+  const members = verifiedProjects(db);
+  if (members)
+    return activeProjects(db, enabled).filter((repo) =>
+      members.some((m) => m.repo === repo && (m.mode === "group" || m.mode === "individual")),
+    );
   return activeProjects(db, enabled).filter(
     (repo) => repo !== ownRepo && !Object.hasOwn(builtins, repo),
   );
@@ -42,9 +50,12 @@ function activeProjects(db: Database, enabled: string[], forPRs = false) {
 }
 
 export function runnerRouting(db: Database, enabled: string[]) {
-  const eligible = activeProjects(db, enabled, true).filter(supportsDirectPC);
+  const direct = directPCProjects(db);
+  const eligible = activeProjects(db, enabled, true).filter((repo) => direct.has(repo));
   const policies = projectPolicies(db);
+  const routes = knownRoutes(db);
   return {
+    ...(routes && { billingManaged: routes.map(fullName) }),
     billingRouting: eligible.map(fullName),
     pcOnly: eligible.filter((repo) => policies[repo]?.ci === "pc").map(fullName),
   };
@@ -82,6 +93,22 @@ export function requests(
   publish: string[] = [],
   registered = enabled,
 ) {
+  const members = verifiedProjects(db);
+  const seen = new Set<string>();
+  return candidates(db, enabled, publish, registered).filter((item) => {
+    const project =
+      members?.find((m) => fullName(m.repo) === item.repo)?.repo ??
+      (!members && item.repo === fullName(legacyGroup) ? legacyGroup : undefined);
+    if (members && !project) return false;
+    const group = project ? activeBookmarkGroup(db, project) : undefined;
+    if (group && item.pr !== group.pr) return false;
+    if (seen.has(item.repo)) return false;
+    seen.add(item.repo);
+    return true;
+  });
+}
+
+function candidates(db: Database, enabled: string[], publish: string[] = [], registered = enabled) {
   const ready = [];
   const paused = new Set(
     db
@@ -93,6 +120,7 @@ export function requests(
   // This setting only controls new PR dispatches. Release and post-merge
   // verification have independent authorization and must keep running.
   const active = new Set(activeProjects(db, registered, true));
+  const routes = directPCProjects(db);
   const eligibleRepos = [...active].filter((r) => enabled.includes(r));
   if (eligibleRepos.length && hasTable(db, "batches")) {
     const rows = db
@@ -137,7 +165,7 @@ export function requests(
         .all(project, Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
         const { run, attempt, checkIds, custom, inactive, direct, thermal } = JSON.parse(pc);
-        if (inactive) continue;
+        if (inactive || (direct === true && !routes.has(project))) continue;
         if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
           continue;
         ready.push({
@@ -357,8 +385,11 @@ if (import.meta.main) {
     readonly: true,
   });
   try {
-    const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
-    const active = (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
+    const members = verifiedProjects(db);
+    const enabled = members?.map((m) => m.repo) ?? (process.env.ENABLED_REPOS ?? "").split(",");
+    const active =
+      members?.filter((m) => m.mode === "batch").map((m) => m.repo) ??
+      (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
     const releases = (process.env.RELEASE_REPOS ?? "").split(",");
     const mode = process.argv[2];
     console.log(

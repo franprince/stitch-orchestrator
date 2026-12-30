@@ -1,6 +1,10 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
 const depActiveBtn = $("dependabot-active");
+const currentMapButton = $("map-current");
+const listSort = $("list-sort");
+const listPaging = $("list-paging");
+const mapFilters = ["search", "order", "stage", "level", "model", "verdict"].map($);
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
   node.className = className;
@@ -194,6 +198,7 @@ const stages = {
   ],
 };
 const reviewModels = {
+  claude: "Claude",
   sonnet: "Sonnet",
   opus: "Opus",
   haiku: "Haiku",
@@ -217,6 +222,14 @@ function declinedFirstScopeRepair(batch) {
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.loop) {
+    if (batch.waitingOnPC) return ["CI en la PC", "blue", batch.loop.detail];
+    if (batch.state === "awaiting") return ["En proceso", "purple", batch.loop.detail];
+    if (batch.state === "waiting" && batch.verdict === "blocked")
+      return ["Cambios pedidos", "orange", batch.loop.detail];
+    const [label, color] = stages[batch.state] || ["En espera", "muted"];
+    return [label, color, batch.loop.detail];
+  }
   if (batch.scopeRepair) {
     if (batch.state === "awaiting") {
       if (batch.scopeRepair.publishing)
@@ -371,6 +384,7 @@ function classification(item) {
   return chip;
 }
 function modelName(batch, item) {
+  if (batch?.loop) return reviewModels[batch.loop.reviewer] || "Loop";
   if (batch?.scopeRepair) return reviewModels[batch.review?.model] || reviewModels.opus;
   if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
@@ -383,6 +397,7 @@ function modelName(batch, item) {
     : reviewModels[[...models][0]] || (batch.cloud ? "Cloud" : "CLI");
 }
 function modelIcon(name) {
+  if (name === reviewModels.claude) return "claude";
   if (name === reviewModels.codex) return "codex";
   if ([reviewModels.astra, reviewModels.luna, reviewModels.terra].includes(name)) return "openai";
   if (
@@ -416,6 +431,10 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", icon(modelIcon(name)), name);
+  if (batch?.loop) {
+    label.title = mapReason(batch);
+    return label;
+  }
   label.title = batch?.scopeRepair
     ? batch.review
       ? "Corrección de alcance con " + name + " · " + selection(batch.review)
@@ -433,6 +452,31 @@ function modelLabel(batch, item) {
 }
 function verdictKey(batch, item) {
   return classifyVerdict(batch, item, data.repos, verdicts);
+}
+function verdictReason(batch, key) {
+  if (batch?.loop) return batch.loop.detail;
+  if (key === "failed")
+    return formatBatchReason(batch) || "Falló el CI. Abrí el lote para ver los checks.";
+  if (key !== "blocked") return "";
+  const sources = batch.items.filter((i) => i.primary?.verdict === "blocked");
+  if (sources.length)
+    return (
+      "La revisión pidió corregir " +
+      sources.map((i) => "#" + i.pr).join(", ") +
+      ". " +
+      (sources.every((i) => i.primary.validation === "confirm")
+        ? "Opus confirmó el hallazgo."
+        : "Revisá el detalle del lote.")
+    );
+  const conflicts = batch.items.filter((i) => i.conflict);
+  if (conflicts.length)
+    return "Hay conflictos con develop en " + conflicts.map((i) => "#" + i.pr).join(", ") + ".";
+  if (batch.reason?.code === "review_blocked" || !formatBatchReason(batch))
+    return (
+      "La revisión bloqueó la integración. Solo se registró el veredicto." +
+      (batch.inspected ? " Podés consultar el commit revisado." : "")
+    );
+  return formatBatchReason(batch);
 }
 function verdictLabel(batch, item) {
   if (!batch && item && outsideWorker(item.repo)) {
@@ -519,9 +563,11 @@ function verdictLabel(batch, item) {
   const key = verdictKey(batch, item);
   const [label, color, symbol] = Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown;
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = item?.primary
-    ? cliDescription(item.primary)
-    : "Revisión de código. El CI se valida por separado.";
+  result.title =
+    verdictReason(batch, key) ||
+    (item?.primary
+      ? cliDescription(item.primary)
+      : "Revisión de código. El CI se valida por separado.");
   return result;
 }
 const codexStates = {
@@ -612,6 +658,7 @@ let page = 0;
 let listPages = 1;
 let category = "";
 let loose = false;
+let mapHistory = false;
 let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
@@ -774,6 +821,7 @@ function nodeStatus(status) {
 }
 function progress(batch) {
   const { state, pr } = batch;
+  if (batch.loop && state === "awaiting") return { ci: "waiting", merge: "waiting" };
   const validated = ["merging", "closing", "done"].includes(state);
   const merged = ["closing", "done"].includes(state);
   const ci = !pr
@@ -844,7 +892,9 @@ function pipeline(batch) {
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
   if (pr)
     integration.title =
-      (batch.originalBranch ? "Abrir PR original #" : "Abrir PR de integración #") + pr;
+      (batch.originalBranch || batch.loop?.kind === "individual"
+        ? "Abrir PR original #"
+        : "Abrir PR de integración #") + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
   const destination = div("node branch " + merge, icon("branch"), "develop");
   return div(
@@ -859,9 +909,24 @@ function pipeline(batch) {
     destination,
   );
 }
+function projectWorkRow(work) {
+  const detail = work.pr
+    ? link(work.repo, work.pr, "PR #" + work.pr, icon("external"))
+    : el("a", "", "Ver tareas de Loop");
+  if (!work.pr) detail.href = "?repo=" + encodeURIComponent(work.repo) + "#loops";
+  return div(
+    "batch-row project-work",
+    project(
+      work.repo,
+      span("batch-id", work.stage + (work.reviewPR ? " · Codex revisa #" + work.reviewPR : "")),
+    ),
+    div("work-link", detail),
+    badge(work.stale ? ["Última lectura", "orange"] : ["En curso", "blue"]),
+  );
+}
 function batchRow(b) {
   const state = batchStage(b);
-  const number = "Lote " + b.id.slice(0, 7);
+  const number = "Lote " + b.id.slice(0, 7) + (b.loop ? " · Loop" : "");
   const totalItems = b.totalItems ?? b.items.length;
   const suffix =
     totalItems !== b.items.length
@@ -885,10 +950,25 @@ function batchRow(b) {
   more.setAttribute("aria-haspopup", "dialog");
   more.dataset.focusKey = "batch:" + b.id;
   const outcome = div("outcome", badge(state));
+  const key = verdictKey(b);
+  const diagnosis =
+    !b.scopeRepair &&
+    (key === "blocked" || key === "failed") &&
+    !["done", "discarded", "superseded"].includes(b.state)
+      ? verdictReason(b, key)
+      : "";
   const holdSummary =
-    b.state === "hold" || (b.scopeRepair && b.state === "waiting") ? formatBatchReason(b) : "";
+    diagnosis ||
+    (b.loop && ["waiting", "hold"].includes(b.state)
+      ? b.loop.detail
+      : b.state === "hold" || (b.scopeRepair && b.state === "waiting")
+        ? formatBatchReason(b)
+        : "");
   if (holdSummary) {
-    const holdReason = span("hold-reason truncate", holdSummary);
+    const holdReason = span(
+      "hold-reason truncate",
+      (key === "failed" && b.reason?.params?.detail) || holdSummary,
+    );
     holdReason.title = holdSummary;
     outcome.append(holdReason);
   }
@@ -1122,7 +1202,7 @@ function prRow(r) {
         "",
         r.integration
           ? "Integración del worker"
-          : b.originalBranch
+          : b.originalBranch || b.loop?.kind === "individual"
             ? "Individual · PR original"
             : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : ""),
       ),
@@ -1196,6 +1276,19 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       div("empty-actions flex", ...actions),
     );
   } else if (groups) {
+    if (currentMap()) {
+      box.append(
+        el("h3", "", "No hay lotes en curso."),
+        button(
+          "text-link",
+          "Ver historial",
+          () => $("groups").click(),
+          "Ver historial",
+          icon("arrow"),
+        ),
+      );
+      return box;
+    }
     const viewUnassigned = unassigned
       ? button(
           "text-link",
@@ -1216,7 +1309,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
         el(
           "p",
           "",
-          "Los PRs vinculados a una tarea de Stitch se revisan e integran por separado en develop.",
+          "Cuando Loop tome un PR vinculado a Stitch, lo vas a ver en el mapa, solo o junto a otros PRs.",
         ),
         viewUnassigned || viewPRs(),
       );
@@ -1361,6 +1454,7 @@ function buildViewUrl(activeFilters) {
     const groups = overview() && !loose;
     const integrated = hash === integratedHash;
     if (overview() && loose) next.set("loose", "1");
+    if (groups && mapHistory) next.set("map", "all");
     if (!overview()) set("category", category);
     if (!integrated && (!overview() || loose)) set("processing", processingFilter);
     set("q", activeFilters ? activeFilters.q : $("search").value.trim());
@@ -1409,6 +1503,7 @@ function hydrateFromUrl(urlParams) {
   setSelectValue("order", urlParams.get("order"));
   const pageParam = Number.parseInt(urlParams.get("page") || "", 10);
   if (Number.isFinite(pageParam) && pageParam > 0) page = pageParam;
+  mapHistory = groups && (urlParams.get("map") === "all" || page > 0);
   if (!overview()) {
     const cat = urlParams.get("category");
     if (cat && categories.some(([k]) => k === cat) && !(integrated && cat === "open"))
@@ -1671,6 +1766,10 @@ function boardWork(repo, turn, batch, warning) {
     active: ["Lote activo", "blue"],
     pc: ["CI en la PC", "blue"],
   };
+  if (status === "active" && turn.reason)
+    return boardStep(repo, "work", ["En curso", "blue"], "pulse", turn.reason, () =>
+      openQueue(repo, "active"),
+    );
   if (turn && status !== "idle") {
     const detail = turn.reason || (status === "pending" ? "Ver PRs elegibles" : "Ver cola");
     return boardStep(repo, "work", waits[status] || ["Sin datos", "muted"], "clock", detail, () =>
@@ -1861,7 +1960,12 @@ function renderProjectBoard(repos) {
     ...(loopCapacity ? [meter("Tareas", loopCapacity.active, loopCapacity.limit, "purple")] : []),
     ...(quota
       ? [
-          meter("Lotes", quota.activeRepos.length, quota.parallelBatches, "blue"),
+          meter(
+            "Turnos",
+            quota.usedTurns ?? quota.activeRepos.length,
+            quota.parallelBatches,
+            "blue",
+          ),
           quota.limit === 0 || quota.remaining === null
             ? span(
                 "limit flex",
@@ -1939,6 +2043,13 @@ function renderSummary() {
     $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
   }
 }
+// Searching or filtering always reaches the full history. Older workers
+// provide just the paginated list, which cannot identify current projects.
+function currentMap() {
+  return Boolean(
+    data.projectMap && !mapHistory && !page && !mapFilters.some((el) => el.value.trim()),
+  );
+}
 function canUseSnapshotList(groups) {
   return (
     !$("repo").value &&
@@ -1958,6 +2069,7 @@ function canUseSnapshotList(groups) {
   );
 }
 function snapshotListPage(groups) {
+  if (groups && currentMap()) return data.projectMap;
   const pageSize = groups ? 6 : 10;
   const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
   const total = groups
@@ -1990,10 +2102,11 @@ function buildListUrl(groups) {
   params.set("page", String(page));
   if (groups) {
     params.set("latest", "1");
+    if (currentMap()) params.set("map", "current");
+    else params.set("pageSize", "6");
     set("stage", $("stage").value);
     set("model", $("model").value);
     set("verdict", $("verdict").value);
-    params.set("pageSize", "6");
     return "/dashboard/batches?" + params;
   }
   set("category", category);
@@ -2108,8 +2221,17 @@ function renderListPage(groups, result, filtered, unassigned) {
       span("", "Veredicto"),
     );
   else labelsRow[2].className = "processing-heading";
-  const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
+  const head =
+    groups && result.work?.length && !result.items.length
+      ? div(
+          "batch-row project-work columns",
+          span("", "Proyecto y actividad"),
+          span("", "Tarea o PR"),
+          span("", "Estado"),
+        )
+      : div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const rows = result.items.map(groups ? batchRow : prRow);
+  if (groups && result.work) rows.push(...result.work.map(projectWorkRow));
   const otherCount =
     overview() || processingFilter
       ? 0
@@ -2121,16 +2243,24 @@ function renderListPage(groups, result, filtered, unassigned) {
       ? [head, ...rows]
       : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo)]),
   );
-  $("count").textContent = total
-    ? start +
-      1 +
-      "–" +
-      Math.min(start + size, total) +
-      " de " +
-      total +
+  const current = groups && currentMap();
+  listPaging.hidden = current;
+  $("count").textContent = current
+    ? total +
       " " +
-      (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
-    : "0 resultados";
+      (result.work
+        ? plural(total, "proyecto en curso", "proyectos en curso")
+        : plural(total, "proyecto con lote vigente", "proyectos con lote vigente"))
+    : total
+      ? start +
+        1 +
+        "–" +
+        Math.min(start + size, total) +
+        " de " +
+        total +
+        " " +
+        (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
+      : "0 resultados";
   $("page").textContent = page + 1 + " / " + pages;
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
@@ -2178,7 +2308,11 @@ function syncListToolbar(groups, integrated, unassigned) {
   if (overview()) renderSummary();
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
-  $("groups").setAttribute("aria-pressed", String(groups));
+  const current = groups && currentMap();
+  listSort.hidden = current;
+  currentMapButton.hidden = !data.projectMap;
+  currentMapButton.setAttribute("aria-pressed", String(current));
+  $("groups").setAttribute("aria-pressed", String(groups && !current));
   $("loose").setAttribute("aria-pressed", String(loose));
   $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
   $("batch-filter").hidden = !groups;
@@ -2258,6 +2392,7 @@ function syncListToolbar(groups, integrated, unassigned) {
       page,
       pages: listPages,
       loose,
+      mapHistory,
       category,
       processingFilter,
       repo,
@@ -2278,6 +2413,7 @@ async function fetchDashboard(url, init) {
 function applyListState(state) {
   page = state.page;
   loose = state.loose;
+  mapHistory = state.mapHistory;
   category = state.category;
   processingFilter = state.processingFilter;
   $("repo").value = state.repo;
@@ -2711,6 +2847,35 @@ function renderBatchDetail(detail, options = {}) {
     el("p", "", batchStage(b)[2] || ""),
   ];
   const originals = div("originals", el("h3", "", "PRs de origen"));
+  if (b.loop) {
+    const links = div("detail-links flex");
+    if (b.loop.merge)
+      links.append(
+        externalLink(
+          githubBase(b.repo) + "/commit/" + b.loop.merge,
+          "Commit en develop · " + b.loop.merge.slice(0, 7),
+          icon("external"),
+        ),
+      );
+    const ci =
+      safeGitHubUrl(b.repo, b.ciUrl) ||
+      (b.pr ? githubBase(b.repo) + "/pull/" + b.pr + "/checks" : "");
+    if (ci) links.append(externalLink(ci, "Ver checks", icon("external")));
+    for (const item of b.items) originals.append(source(b, item));
+    showDetail(
+      "Lote " + b.id.slice(0, 7) + " · Loop",
+      ...content,
+      links,
+      fields(
+        ["Proyecto", b.repo],
+        ["Estado", badge(batchStage(b))],
+        [b.loop.merge ? "Integrado" : "Actividad", date(b.started)],
+        ["Destino", "develop"],
+      ),
+      originals,
+    );
+    return;
+  }
   const repairBranch = b.scopeRepair ? b.scopeRepair.branch || b.originalBranch || "" : "";
   const branchName = b.scopeRepair ? repairBranch : b.originalBranch || "claude/stitch-" + b.id;
   const targets = batchSources([b]).filter(canUnblock);
@@ -2725,7 +2890,7 @@ function renderBatchDetail(detail, options = {}) {
         targets.length,
       ),
     );
-  const cause = formatBatchReason(b);
+  const cause = (!b.scopeRepair && verdictReason(b, verdictKey(b))) || formatBatchReason(b);
   if (cause && !(b.scopeRepair && b.state === "superseded" && b.scopeRepair.published)) {
     content.push(
       (b.state === "hold" && !b.recovery) || (b.scopeRepair && b.state === "waiting")
@@ -5083,7 +5248,7 @@ function reviewControls(...intro) {
       "parallelBatches",
       "Lotes simultáneos",
       "",
-      activeRepos.length + " en curso · 1 por repo",
+      (data.quota.usedTurns ?? activeRepos.length) + " en curso · 1 integración por proyecto",
     ),
     setting("batchSize", "Máximo de PRs por lote", "", "Solo PRs compatibles"),
   );
@@ -5209,7 +5374,7 @@ function reviewControls(...intro) {
           : "";
     capacityNote.textContent =
       (note ? note + " " : "") +
-      "El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa.";
+      "Cada proyecto puede usar un turno adicional para revisar otro PR independiente con Codex mientras Stitch trabaja. Las integraciones siguen de a una por proyecto. Si bajás los límites, el trabajo en curso continúa.";
     idleSeconds.setCustomValidity(
       idleSeconds.valueAsNumber < busySeconds.valueAsNumber
         ? "La espera en reposo debe ser igual o mayor que la espera con trabajo."
@@ -5385,7 +5550,7 @@ function dependabotSection(expand = false) {
     el(
       "p",
       "dependabot-note muted",
-      "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
+      "El mantenimiento incluye los proyectos verificados y activos del registro.",
     ),
     ...(deferredRepos.length
       ? [
@@ -7007,10 +7172,11 @@ if (helpTabList) {
   };
 }
 $("notice").querySelector(".dismiss").onclick = clearNotice;
-function mode(unassigned) {
+function mode(unassigned, showHistory = false) {
   clearSearchTimer();
-  if (loose === unassigned) return;
+  if (loose === unassigned && mapHistory === showHistory) return;
   loose = unassigned;
+  mapHistory = showHistory;
   page = 0;
   category = "";
   processingFilter = "";
@@ -7032,9 +7198,16 @@ $("unmerged").onclick = () => {
 $("integrated").onclick = $("integrated-pr").onclick = () => {
   location.hash = integratedHash;
 };
+function scrollToWorkspace(force = false) {
+  const workspace = $("workspace");
+  const height = $("live-work").getBoundingClientRect().height;
+  if (!force && workspace.getBoundingClientRect().top >= height) return;
+  if (height) workspace.style.scrollMarginTop = "calc(var(--gap) + " + height + "px)";
+  workspace.scrollIntoView({ block: "start" });
+}
 function jumpToMap() {
   $("heading").focus({ preventScroll: true });
-  $("workspace").scrollIntoView({ block: "start" });
+  scrollToWorkspace(true);
 }
 $("jump-map").onclick = jumpToMap;
 function toggleStage(stage) {
@@ -7048,7 +7221,15 @@ function toggleStage(stage) {
 }
 $("on-hold").onclick = () => toggleStage("hold");
 $("integrated-batches").onclick = () => toggleStage("done");
-$("groups").onclick = () => mode(false);
+currentMapButton.onclick = () => {
+  resetFilters();
+  $("search").value = "";
+  $("order").value = "";
+  loose = false;
+  mapHistory = false;
+  displayList();
+};
+$("groups").onclick = () => mode(false, true);
 $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
   resetFilters();
@@ -7099,8 +7280,7 @@ function paginate(step) {
   if (target === page) return;
   page = target;
   void displayList();
-  if ($("workspace").getBoundingClientRect().top < 0)
-    $("workspace").scrollIntoView({ block: "start" });
+  scrollToWorkspace();
 }
 $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
@@ -7127,6 +7307,8 @@ window.onhashchange = ({ oldURL } = {}) => {
   processingFilter = requestedProcessing;
   requestedProcessing = "";
   loose = false;
+  mapHistory = false;
+  if (overview() && data.projectMap) $("order").value = "";
   display();
   if (overview() && oldURL && new URL(oldURL).hash === "#loops") void refresh();
   window.scrollTo(0, 0);
