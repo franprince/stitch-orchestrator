@@ -1,14 +1,70 @@
-# Bounded-concurrency batch planner
+# Batch planner for all projects
 
 Status — Done
 
-Batch planning previously inspected priority candidates sequentially in `Worker.nextPlan`, used a fixed chunk barrier in `Worker.fillPlan`, and re-fetched `GET pulls/{num}` across priority checks, batch filling, and repair planning. This feature introduces bounded sliding-window concurrency, ordered consumption, early-exit cancellation, and per-pass pull reuse without changing queue storage, priority rules, global dispatch locks, or uncertain-state lockout semantics.
+## One planner for all projects
+
+**Always work on the maximum possible number of distinct projects at once.** The default target is four. A project with a runnable review, correction or task can take a turn before it has an approved integration PR. Each project has at most one writer. One independent read-only PR review can use spare capacity beside a confirmed Stitch task.
+
+The worker and PC use persisted imports and a shared admission transaction. Review, grouping and protected integration remain separate capabilities. A completion on the PC wakes the worker. During a temporary claim the project holds capacity until it yields or records a durable result. A restart reconciles outstanding claims against receipts before admitting a peer.
+
+### Membership and equal treatment
+
+Every project must be imported through the [same registry](../2026-12-22-loops-to-great/spec.md#one-import-registry) and scheduled through the same planner. The initial migration must produce one verified import each for `nihongo-renshuu`, `spoty-stats`, `asaichi-coffee`, `brave-video-downloader`, `stitch-orchestrator` and `bookmark-save`. This list is a migration fixture. A seventh import participates automatically without code changes, a second enrollment, a server list edit or a deployment.
+
+Read the complete set of current imports before evaluating readiness. Dashboard filters, pagination and search never change scheduling. Use the same candidate discovery, validation, fair ordering, project limits, turn claims, retries, handoffs and reporting for every project. Given identical configuration, work, history and evidence, changing the repository name, alias or former source of registration must leave the decision unchanged apart from identity. No repository has its own scheduler or a second way to acquire capacity.
+
+Project settings and verified capabilities determine the reviewer, compatible grouping, CI jobs, runner and release policy. The same options and checks apply to any import with matching capabilities. Preserve existing protections, including PR-only integration into `develop` with both required checks for the orchestrator, and verified group membership and PC routing where configured. Import grants no additional permission to merge, publish or deploy.
+
+Include task selection and execution, scope checks, PR review, second opinions, repairs, individual and grouped integration, CI and already authorized maintenance and release work in project ownership. Ordinary polling, inventory reads and history display do not occupy turns. A project can have actionable work before its first PR.
 
 ## Acceptance
 
-1. **Shared candidate validation**: Queue ingestion (`collect()` in `src/queue.ts`) and candidate inspection (`eligible()` and `inspectSource()` in `src/candidate.ts`) share `validPullIdentity` and `isCandidatePull`, enforcing same-repository, configured base branch, `stitch/` head branch, safe integer PR number, and 40-hex commit SHA.
+### Candidate checks within each project
+
+1. **Shared candidate validation.** For Stitch source PRs, queue ingestion (`collect()` in `src/queue.ts`) and candidate inspection (`eligible()` and `inspectSource()` in `src/candidate.ts`) share `validPullIdentity` and `isCandidatePull`, enforcing same-repository, configured base branch, `stitch/` head branch, safe integer PR number, and 40-hex commit SHA.
 2. **Bounded concurrency and deterministic ordering**: `Worker.nextPlan` and `Worker.fillPlan` inspect candidates through `runOrderedWithConcurrency` (`src/concurrency.ts`) and `createLimiter(inspectConcurrency)` (`inspectConcurrency = 5`) with no fixed chunk barriers and bounded lookahead (`maxAhead`). Results are consumed strictly in deterministic input order (priority, creation time, repository, PR number) regardless of network response order, and read-only inspection is separated from commit-time side effects (`note`, `rejectRequest`, `recordRecovery`, `admitted`, `repairPlan`) so lower-priority completions never mutate state when an earlier candidate wins.
 3. **Early-exit cancellation**: When a higher-priority single-candidate winner is confirmed, batch capacity (`batchSize`) is reached, a repair or source-failure plan is selected, or the repository pauses, the runner stops claiming new candidates and aborts its `AbortSignal` so in-flight `inspectSource` calls stop issuing follow-up API requests.
 4. **In-run pull reuse and conflict freshness**: A per-run `PullCache` keyed by `(repo, pr, sha)` is shared across `nextPlan`, `inspectIndividualCandidate`, `fillPlan`, and `repairPlan`, limiting `GET pulls/{num}` to at most one fetch per unique `(repo, pr, sha)` when `mergeable` is already resolved. When `mergeable === null`, the planner performs at most one targeted re-read of `pulls/{num}` (updating `item.conflict` and the cache) so freshly computed conflicts are not grouped. `priorReady` is memoized per `parent.id`, `branches/develop` is overlapped with `openPRs`, and independent `sourceCI` and `changesRequested` checks run concurrently.
 5. **Deterministic failure handling and skip re-evaluation**: Inspection errors propagate in deterministic input index order. Before propagating a speculative error or invoking `consume`, `drainLoop` re-evaluates `shouldSkip` so an inspection failure on a candidate that became skipped (such as an isolated request after a groupable `first` candidate is selected) does not abort an otherwise valid batch, while non-skipped failures still propagate. Drain synchronization re-checks `settled[commit]` before exiting or waiting to prevent microtask deadlocks when index `0` settles after later indices.
-6. **Constraints and verification**: No SQLite schema migrations, no new runtime dependencies, and no changes to deployment boundaries or operator controls. Verified locally with unit and concurrency regression tests plus CI parity checks (`check`, `typecheck`, `test`, `test:pc-ci`), keeping local verification distinct from manual worker rollout.
+6. Preserve the existing candidate inspection guarantees and deployment boundaries through the registry migration. Verify candidate validation and bounded concurrency independently of the new cross-project scenarios. Keep local checks distinct from production rollout.
+7. Preserve project ownership through restarts, CI, operator holds, pauses and unconfirmed dispatches. Preserve every held PR claim, including across head changes. A safety hold can prevent another write without implying that work is running.
+8. Let independent work proceed when an interrupted Astra resolution is parked by the machine or a split timeout has already retried its approved siblings. Allow one verified branch repair request for the rejected source without approving the old head or retrying the session.
+9. Recheck Loop admission for a new revision queued after a manual parent. If an isolated interrupted Astra replacement or an approved original awaiting a base refresh only lacks admission, consider unrelated candidates during that turn. Preserve manual priority, exact head and base checks, integration guards, scope, CI and slot limits.
+10. When a queued replacement yields for Loop, check older admitted single-source original-PR recoveries before ordinary work. Keep each eligible replacement isolated and verify the exact branch, head, base and parent again. Unconfirmed dispatches and pending CI remain guarded.
+
+### Global project scheduling
+
+11. Use one admission decision for all project paths. Before starting work, reconcile confirmed activity and outstanding claims. Fill the remaining `parallelBatches` capacity with as many distinct runnable projects as the combined limits allow. Four runnable projects with capacity must progress concurrently, even if all four begin with reviews or Loop tasks. Independent timers and PC workers must respect the same decision. Given six runnable projects and four turns, the total across all workflows must stay at four.
+12. Determine the next permitted action per project. Missing integration approval can make a review runnable. A confirmed defect can make an authorized repair runnable. A pending PR, old approval, blocked task or manual decision alone cannot justify a start. When a wait binds only one PR, consider independent work in that project. When it binds the project, immediately try another project.
+13. Respect existing manual priority, fair rotation, pauses, provider budgets, task limits, CI capacity and repository-specific restrictions. Rotate among equally ready projects across restarts. Neither the largest PR queue nor a preferred execution path may monopolize admission. A limit that applies only to one action cannot stop unrelated work. Keep existing accounting for provider calls, task capacity, rolling session quotas and uncertain sends. A project turn alone does not debit a model request or an integration session.
+14. Claim the project and global capacity together before dispatch. Revalidate both at execution, including PC pickup. A handoff between task, review, integration and CI retains at most one turn. Keep changes exclusive and count an independent PC review as a separate turn. Reconcile overlapping polls, already running tasks, restarts and uncertain sends before allowing conflicting work. Reserve capacity for unresolved dispatches separately from confirmed running work. If the limit falls below current use, let existing work drain and prevent new starts until capacity returns.
+15. Refill immediately when a project finishes, yields or cannot start. Reconsider the complete registry on new work, review results, CI completion, resume and changes in available capacity. Never wait for a slower peer or an idle polling interval when another project can progress. A queued offer or passive wait releases execution capacity while retaining any required PR or repository lock.
+16. Publish the planner's decisions to the dashboard. For each project report current work, stage, supporting task or PR when present, and the reason for any wait. Distinguish a known blocker, a future retry, a manual decision and missing evidence. If capacity remains idle, account for every skipped project. Include the next retry time or the event that can unblock the work. Mark missing evidence explicitly and retry discovery.
+
+## Acceptance scenarios
+
+- **Equal treatment.** Test a restart both with and without the old server lists after migration. All six imports must retain their settings, history and turn ownership. Run the same task, PR, grouping, CI and recovery cases under each of the six identities and a new import. Swap their policies and confirm decisions follow the policy and verified evidence. Changing only the name must never unlock permissions.
+- **Six projects, 39 eligible PRs.** Use 2 Nihongo, 1 Spoty, 4 Asaichi, 0 Brave, 17 Stitch Orchestrator and 15 Bookmark Save. With two confirmed tasks and one active PR all in Bookmark Save, count one occupied project. If Stitch can start a review and two other projects can act, start those three now. Assert four distinct executing projects from actual dispatch records. Check all 39 candidates, including the 32 in Stitch Orchestrator and Bookmark Save, for a permitted next action.
+- **Two ready projects.** With Nihongo, Spoty, Asaichi and Brave blocked, run an authorized Stitch review and a Bookmark Save integration concurrently. Expect two projects and two free turns. If two newly imported projects can also run, fill all four. Exercise an import removed between selection and pickup.
+- **Capacity and fairness.** With six ready projects and four turns, start four. On completion give a waiting project its fair turn while a slow peer remains active. Repeat with a limit of two and a backlog concentrated in one repository. Put twelve blocked PC offers for one project ahead of a ready offer from another project. The ready project must still advance.
+- **No false activity.** With eight candidates, six waiting for Loop and two without a recorded reason, check actual readiness. If no action can run, show zero active projects, a reason for each wait or an explicit unknown, and an empty current map. If a review can run, start it and count it once confirmed.
+- **Recovery and handoff.** Race two timers and a PC claim for the last turn. Confirm one start. Restart during a handoff, invalidate a head or base, pause a project and lower the global limit. Verify no duplicate work, inherited approval, extra charge or misleading active row.
+
+Verify actual dispatch, persisted ownership and [dashboard counts](../2026-12-24-dashboard-overview/spec.md#current-projects-on-the-batch-map) against the same scenarios. Fail the test if the dashboard shows a working project without matching execution evidence or if the planner leaves a turn free while a distinct project can start.
+
+## Independent task selection
+
+A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
+
+## Independent PR review and evidence renewal
+
+Keep one writer per project. Allow one additional read-only Codex PR review beside a confirmed Stitch task when there is a free turn. Use the same policy in every verified import. Require independent task ownership and a fresh board, enforce the global limit and prioritize distinct projects. Never grant a concurrent selection, change, release, CI start or merge.
+
+## Shared project and review workflow
+
+Every verified binding uses the same turn allocation, compatibility checks and collection window. A queued review alone stays out of the batch map. Existing publication permissions, branch protections and required CI still apply.
+
+## Independent integration checks
+
+Two unrelated imports with identical CI settings require the same jobs. A skipped required job never grants merge authority. An import alone grants no release rights.

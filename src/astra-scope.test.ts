@@ -208,7 +208,7 @@ test("a later Loop sync can resolve a saved scope doubt for the same evidence", 
   expect(s.calls[1].input).toBe(s.calls[0].input);
 });
 
-test("an integration waiting on PC drains deferred scope calls without starting another batch", async () => {
+test("an integration waiting on PC defers unrelated scope calls without starting another batch", async () => {
   const s = fixture();
   const w = s.worker;
   w.q.replace(repo, [s.pull]);
@@ -240,8 +240,8 @@ test("an integration waiting on PC drains deferred scope calls without starting 
   await w.tick([repo]);
   await Bun.sleep(0);
   await s.build().tick([repo]);
-  expect(w.eligibility().get(repo + ":378:" + head)?.status).toBe("eligible");
-  expect(s.calls).toHaveLength(1);
+  expect(w.eligibility().get(repo + ":378:" + head)?.status).not.toBe("eligible");
+  expect(s.calls).toHaveLength(0);
   expect(w.all().map((b) => b.id)).toEqual(["waiting"]);
 });
 
@@ -351,8 +351,8 @@ test("post-send Astra errors record a dedicated error state, stay single-shot, a
   expect(await s.build().plan(repo)).toBeUndefined();
   expect(s.calls).toHaveLength(1);
   // Manual retry clears only the failed state and allows one fresh evaluation.
-  expect(s.worker.retryAstraScope(repo, 378, head)).toBe(true);
-  expect(s.worker.retryAstraScope(repo, 378, head)).toBe(false);
+  expect(s.worker.retryScope(repo, 378, head)).toBe(true);
+  expect(s.worker.retryScope(repo, 378, head)).toBe(false);
   expect(s.worker.eligibility().get(repo + ":378:" + head)).toMatchObject({
     status: "waiting",
     reason: "astra-pending",
@@ -386,7 +386,7 @@ test("timed-out in-flight sent rows surface as error and can be retried, while c
     base,
   });
   // Manual retry clears the timed-out 'sent' row on the restarted worker.
-  expect(restarted.retryAstraScope(repo, 378, head)).toBe(true);
+  expect(restarted.retryScope(repo, 378, head)).toBe(true);
   delayed.resolve();
   s.hold(Promise.resolve());
   s.setResponse(
@@ -405,7 +405,7 @@ test("timed-out in-flight sent rows surface as error and can be retried, while c
     astraReason: "Modifica reglas de autorización de cobros.",
   });
   // Confirmed manual verdicts must never be overridden by manual retry for an unchanged commit.
-  expect(restarted.retryAstraScope(repo, 378, head)).toBe(false);
+  expect(restarted.retryScope(repo, 378, head)).toBe(false);
   expect(await restarted.plan(repo)).toBeUndefined();
   expect(s.calls).toHaveLength(2);
 });

@@ -5,7 +5,7 @@ import { type LoopPullAPI, loopPullAPI } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
-import { nativeRequest } from "./native-ci";
+import { nativeRequest, pushOnly } from "./native-ci";
 
 const token = process.env.GITHUB_TOKEN;
 afterEach(() => {
@@ -686,6 +686,18 @@ test("CI gate control modules stay free of memoization and speculative concurren
     "dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous)",
   );
 
+  const trustedCISection = gateSources["managed-ci.ts"].match(
+    /export async function trustedCI[\s\S]*?\n\}/,
+  )?.[0];
+  expect(trustedCISection).toBeDefined();
+  expect(trustedCISection).not.toMatch(/\bPromise\.all\b/);
+
+  const definitionSection = gateSources["native-ci.ts"].match(
+    /async function definition[\s\S]*?\n\}/,
+  )?.[0];
+  expect(definitionSection).toBeDefined();
+  expect(definitionSection).not.toMatch(/\bPromise\.all\b/);
+
   // 2. trustedCI must not speculatively read head when base fails trust validation.
   const trustedCalls: string[] = [];
   const untrustedBaseApi: LoopPullAPI = async (path: string) => {
@@ -799,18 +811,38 @@ test("CI gate control modules stay free of memoization and speculative concurren
     await dependencyCI(missingWorkflowShortCircuitApi, { repo, pr, head: sha, base, branch }),
   ).toEqual({ state: "blocked" });
   expect(missingReads).toEqual([`contents/.github/workflows/missing-a.yml?ref=${base}`]);
+
+  // 5. pushOnly / definition must not speculatively read head when base fails validation.
+  const pushOnlyCalls: string[] = [];
+  const invalidBaseWorkflowApi: LoopPullAPI = async (path: string) => {
+    pushOnlyCalls.push(path);
+    if (path === `contents/.github/workflows/ci.yml?ref=${base}`) {
+      return {
+        type: "dir",
+      };
+    }
+    throw Error(`Unexpected speculative read: ${path}`);
+  };
+  expect(
+    await pushOnly(
+      invalidBaseWorkflowApi,
+      { repo, pr, head: sha, base, branch },
+      ".github/workflows/ci.yml",
+      "Publish",
+    ),
+  ).toBe(false);
+  expect(pushOnlyCalls).toEqual([`contents/.github/workflows/ci.yml?ref=${base}`]);
 });
 
-test("Bookmark Save direct jobs need the approved pair, job identity and real checks", async () => {
-  const repo = "bookmark-save";
+test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", async (repo) => {
   const subject = { repo, head: sha, base, branch, pr: 17 };
-  const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  const yaml = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
   const run = {
     id: 87,
     head_sha: sha,
     head_branch: branch,
     event: "pull_request",
-    head_repository: { full_name: "franprince/bookmark-save", private: true },
+    head_repository: { full_name: "franprince/" + repo, private: true },
     actor: { login: "google-labs-stitch[bot]", id: 315546542 },
     run_attempt: 1,
     path: managedWorkflow,
@@ -828,7 +860,12 @@ test("Bookmark Save direct jobs need the approved pair, job identity and real ch
     runner_id: null as number | null,
     status: "queued",
     conclusion: "",
-    steps: [] as { name: string; conclusion: string; started_at?: string; completed_at?: string }[],
+    steps: [] as {
+      name: string;
+      conclusion: string;
+      started_at?: string;
+      completed_at?: string;
+    }[],
   };
   const api: LoopPullAPI = async (path) => {
     if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
@@ -847,12 +884,31 @@ test("Bookmark Save direct jobs need the approved pair, job identity and real ch
   };
   expect(await canUpgradeCI(api, subject, sha, base)).toBeTrue();
   expect(await canUpgradeCI(api, subject, sha, sha)).toBeFalse();
-  expect(await canUpgradeCI(api, { ...subject, repo: "other" }, sha, base)).toBeFalse();
+  expect(
+    await canUpgradeCI(
+      async (path) =>
+        path.endsWith("?ref=" + sha) ? { ...(await api(path)), content: "YmFk" } : api(path),
+      subject,
+      sha,
+      base,
+    ),
+  ).toBeFalse();
   const db = new Database(":memory:");
   const saved = () => loopFallback(db, repo, 17, branch, sha, base);
   const inspect = () => loopCI(api, repo, 17, sha, base, branch, saved());
   const pc = { run: 87, attempt: 1, checkIds: [97], direct: true as const };
   expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc });
+  run.status = "pending";
+  expect(await dependencyCI(api, subject)).toMatchObject({ state: "waiting", pc });
+  let waits = 0;
+  const pending = () =>
+    loopCI(api, repo, 17, sha, base, branch, { ...saved(), onPCWait: () => waits++ });
+  expect(await pending()).toBe("blocked");
+  expect(waits).toBe(1);
+  job.status = "in_progress";
+  expect(await pending()).toBe("blocked");
+  expect(waits).toBe(1);
+  job.status = run.status = "queued";
   expect(await dependencyCI(api, { ...subject, pr: 18 })).toEqual({ state: "blocked" });
   expect(await dependencyCI(api, { ...subject, base: sha })).toEqual({ state: "blocked" });
   run.actor.id = 1;
@@ -873,7 +929,9 @@ test("Bookmark Save direct jobs need the approved pair, job identity and real ch
   expect(await dependencyCI(api, subject, pc)).toEqual({ state: "blocked" });
   job.steps = [{ name: "Run project checks", conclusion: "success" }];
   expect(await dependencyCI(api, subject)).toEqual({ state: "blocked" });
-  expect(await dependencyCI(api, subject, { ...pc, checkIds: [99] })).toEqual({ state: "blocked" });
+  expect(await dependencyCI(api, subject, { ...pc, checkIds: [99] })).toEqual({
+    state: "blocked",
+  });
   expect(await dependencyCI(api, subject, pc)).toEqual({
     state: "passed",
     replacement: { run: 87, job: 97 },
@@ -883,7 +941,6 @@ test("Bookmark Save direct jobs need the approved pair, job identity and real ch
   expect(request).toMatchObject({ original: pc, run: 87, job: 97 });
   expect(confirmChecks(db, request.id)).toBeTrue();
   expect(await inspect()).toBe("passed");
-  db.close();
   run.conclusion = job.conclusion = "failure";
   job.steps = [
     {
@@ -894,4 +951,8 @@ test("Bookmark Save direct jobs need the approved pair, job identity and real ch
     },
   ];
   expect((await dependencyCI(api, subject, pc)).state).toBe("failed");
+  job.steps[0].name = "Install media test dependencies";
+  saved().save(pc);
+  expect(await inspect()).toBe("installation");
+  db.close();
 });

@@ -97,3 +97,7 @@ journalctl --user -u stitch-ui.service -n 30
 ```
 
 Para pausar, ejecutá `systemctl --user disable --now stitch-ui.timer` y esperá a que termine el servicio antes de intervenir. El archivo `state/attempt.json` registra el último intento sin credenciales. Una interrupción se concilia por el título `Stitch UI <token>` o `Stitch UI <token> rollback`. El servicio espera hasta diez minutos por consulta de historial y hace hasta veinte comprobaciones de salud. Una reversión verificada deja un error en el diario y evita reintentar ese SHA. Si queda una operación sin confirmar, revisá el historial en Dokploy, los dos digest y la salud de ambos servicios. Solo después de resolverla manualmente, archivá el archivo de intento con el temporizador detenido y verificá que la punta sea segura antes de reactivarlo.
+
+### Archivos de revisión del panel
+
+La imagen de UI incluye los recursos de `src/review/ui/`. Los cambios que afecten al contrato del panel y al worker requieren desplegar las dos imágenes verificadas del mismo commit. El temporizador reconoce esa carpeta como entrada de la imagen y reserva los cambios de lógica para despliegue manual.

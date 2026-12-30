@@ -321,8 +321,6 @@ class Managed(unittest.TestCase):
 
     def test_real_refusal_only_and_no_sliding_expiry(self):
         import billing
-        self.repo = self.info["full_name"] = billing.REPO
-        agent.MANAGED.add(self.repo)
         self.pr["head"]["ref"] = self.run["head_branch"] = "stitch/feature"
         self.run.update(conclusion="failure", created_at="2026-12-28T16:00:00Z")
         self.job.update(conclusion="failure", runner_id=0, runner_name="", steps=[])
@@ -339,9 +337,6 @@ class Managed(unittest.TestCase):
                 self.assertFalse(billing.refusal(self.repo, self.run, self.get, now + 1))
 
     def test_direct_job_is_scoped_and_confirmation_requires_real_success(self):
-        import billing
-        self.repo = self.info["full_name"] = billing.REPO
-        agent.MANAGED.add(self.repo)
         branch = self.pr["head"]["ref"] = self.run["head_branch"] = "stitch/feature"
         self.run.update(status="queued", conclusion=None)
         self.job.update(status="queued", conclusion=None, runner_id=None, labels=["stitch-direct-76"], steps=[])
@@ -349,6 +344,10 @@ class Managed(unittest.TestCase):
         target = dict(repo=self.repo, branch=branch, pr=13, base=self.base, head=self.head)
         q = dict(target, **pc, workflow=enroll.WORKFLOW, jobs=enroll.VERIFY, loop=True)
         self.assertEqual(agent.decide(q, self.get), "stitch-direct-76")
+        self.run["status"] = "pending"
+        self.assertEqual(agent.decide(q, self.get), "stitch-direct-76")
+        with patch.dict(self.job, status="pending"):
+            self.assertIsNone(agent.decide(q, self.get))
         for obj, key, value in [
             (self.job, "id", 89), (self.job, "status", "in_progress"),
             (self.job, "labels", ["stitch-direct-77"]), (self.job, "runner_id", 5),
@@ -373,10 +372,73 @@ class Managed(unittest.TestCase):
             with self.subTest(key=key), patch.dict(obj, {key: value}):
                 self.assertIsNone(agent.loop_check(request, self.get))
 
+    def test_routing_is_independent_and_cleanup_cannot_enable_a_removed_import(self):
+        import billing
+        peer = "franprince/another-project"
+        removed = "franprince/removed"
+        foreign = "another-owner/foreign"
+        directory = dict(projects=[peer, self.repo, foreign],
+                         billingRouting=[peer, self.repo, removed, foreign],
+                         billingManaged=[peer, self.repo, removed, foreign],
+                         pcOnly=[self.repo, removed])
+        self.assertEqual(billing.routes(directory), {
+            self.repo: (True, True), peer: (True, False), removed: (False, False),
+        })
+
+    def test_always_pc_is_scoped_durable_and_reversible(self):
+        import billing
+        directory = dict(projects=[self.repo], billingRouting=[self.repo], pcOnly=[self.repo])
+        self.assertEqual(billing.routes(directory)[self.repo], (True, True))
+        self.assertEqual(billing.routes(dict(pcOnly=[self.repo])), {})
+        self.assertEqual(billing.routes(dict(directory, pcOnly=[]))[self.repo], (True, False))
+        variables = []
+        writes = []
+
+        def api(repo, path, data=None, method="GET"):
+            self.assertEqual(repo, self.repo)
+            if path.startswith("/actions/variables?"):
+                return dict(total_count=len(variables), variables=variables)
+            if method == "GET":
+                return self.get(path)
+            self.assertEqual(path, "/actions/variables" + ("/" + billing.NAME if variables else ""))
+            writes.append(method)
+            variables[:] = [] if method == "DELETE" else [data]
+
+        self.info["private"] = False
+        self.assertIsNone(billing.reconcile(self.repo, True, api, 1, True))
+        self.info["private"] = True
+        self.assertIsNone(billing.reconcile(self.repo, True, api, 2, True, lambda: (True, False)))
+        with patch.object(billing, "TEMPLATE", b"other"):
+            self.assertIsNone(billing.reconcile(self.repo, True, api, 3, True))
+        self.assertFalse(writes)
+        self.assertEqual(billing.reconcile(self.repo, True, api, 4, True), "pc")
+        self.assertEqual(variables, [dict(name=billing.NAME, value="pc:manual")])
+        self.assertIn(b"startsWith(vars.STITCH_PC_BILLING, 'pc:')", billing.TEMPLATE)
+        self.assertIsNone(billing.reconcile(self.repo, True, api, 8000, True))
+        self.assertEqual(billing.reconcile(self.repo, True, api, 8001), "github")
+        variables.append(dict(name=billing.NAME, value="pc:12:8600"))
+        self.assertEqual(billing.reconcile(self.repo, True, api, 8002, True), "pc")
+        self.assertEqual(billing.reconcile(self.repo, False, api, 8003), "github")
+        self.assertEqual(writes, ["POST", "DELETE", "PATCH", "DELETE"])
+        variables.append(dict(name=billing.NAME, value="unexpected"))
+        with self.assertRaises(ValueError):
+            billing.reconcile(self.repo, True, api, 8004, True)
+        self.assertEqual(variables[0]["value"], "unexpected")
+
+    def test_cleanup_cannot_follow_a_repository_transfer(self):
+        import billing
+
+        def api(repo, path, data=None, method="GET"):
+            self.assertEqual(method, "GET")
+            if path.startswith("/actions/variables?"):
+                return dict(total_count=1, variables=[dict(name=billing.NAME, value=billing.MANUAL)])
+            return self.get(path)
+
+        self.info["full_name"] = "different-owner/new-project"
+        self.assertIsNone(billing.reconcile(self.repo, False, api, 1))
+
     def test_billing_route_expires_and_probes_hosted_without_replaying_old_refusal(self):
         import billing
-        self.repo = self.info["full_name"] = billing.REPO
-        agent.MANAGED.add(self.repo)
         self.pr["head"]["ref"] = self.run["head_branch"] = "stitch/feature"
         self.run.update(conclusion="failure", created_at="2026-12-28T16:00:00Z")
         self.job.update(conclusion="failure", runner_id=0, runner_name="", steps=[])
@@ -399,14 +461,14 @@ class Managed(unittest.TestCase):
             else:
                 return self.get(path)
 
-        self.assertIsNone(billing.reconcile(False, api, now))
-        self.assertEqual(billing.reconcile(True, api, now+1), "pc")
-        self.assertIsNone(billing.reconcile(True, api, now+3599))
-        self.assertEqual(billing.reconcile(True, api, now+3600), "github")
-        self.assertIsNone(billing.reconcile(True, api, now+3601))
+        self.assertIsNone(billing.reconcile(self.repo, False, api, now))
+        self.assertEqual(billing.reconcile(self.repo, True, api, now+1), "pc")
+        self.assertIsNone(billing.reconcile(self.repo, True, api, now+3599))
+        self.assertEqual(billing.reconcile(self.repo, True, api, now+3600), "github")
+        self.assertIsNone(billing.reconcile(self.repo, True, api, now+3601))
         self.run.update(created_at="2026-12-28T17:00:01Z", conclusion="success")
-        self.assertIsNone(billing.reconcile(True, api, now+3602))
+        self.assertIsNone(billing.reconcile(self.repo, True, api, now+3602))
         self.assertEqual(variables, [])
         self.run.update(conclusion="failure")
-        self.assertEqual(billing.reconcile(True, api, now+3603), "pc")
-        self.assertEqual(billing.reconcile(False, api, now+3604), "github")
+        self.assertEqual(billing.reconcile(self.repo, True, api, now+3603), "pc")
+        self.assertEqual(billing.reconcile(self.repo, False, api, now+3604), "github")

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { type Conflict, ConflictModels, families, latestModel } from "./conflict-model";
+import { type Conflict, ConflictModels, families, latestModel } from "./review/conflict-model";
 
 const env = {
   OPENAI_API_KEY: "openai-key",

@@ -2,6 +2,7 @@ import { attemptJobsPath } from "./ci-config";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
+import { projectProfile } from "./project-profiles";
 import { fullName } from "./queue";
 import { digest, validSha } from "./release-recovery";
 
@@ -140,7 +141,7 @@ function retryRef(repo: string, prefix: string, source: Evidence[]) {
     )
       return;
   }
-  if (repo === "asaichi-coffee") {
+  if (projectProfile(repo).releaseRunner) {
     if (
       source.length !== 2 ||
       source[0].run.path !== ".github/workflows/checks.yml" ||
@@ -220,9 +221,9 @@ export async function readPostMerge(
     throw error;
   }
   const { commit } = tip;
-  // Nihongo's semantic-release fast-forwards main with a single generated child.
+  // A semantic release fast-forwards main with a single generated child.
   const semantic =
-    repo === "nihongo-renshuu" &&
+    projectProfile(repo).release?.kind === "semantic" &&
     branch === "main" &&
     commit.parents?.length === 1 &&
     commit.commit?.message?.startsWith("chore(release):");
@@ -230,7 +231,7 @@ export async function readPostMerge(
   requireEvidence(validSha(sha));
   const prefix = "stitch-pc/post-" + branch + "-" + sha;
   let source = await workflows(api, repo, sha, branch, false, jobConcurrency);
-  if (!source.length && repo !== "asaichi-coffee")
+  if (!source.length && !projectProfile(repo).releaseRunner)
     source = await workflows(api, repo, sha, prefix, true, jobConcurrency);
   const ref = retryRef(repo, prefix, source);
   const retry = ref ? await workflows(api, repo, sha, ref, true, jobConcurrency) : [];

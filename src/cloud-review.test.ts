@@ -3,14 +3,14 @@ import { previewCloud } from "../tools/review-cloud";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { type API, GitHubError } from "./github";
-import { githubFeedback } from "./github-review";
 import { batchSummaries, classify, summarize } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import { defaults } from "./review-model";
-import { remoteReviewTimeout } from "./review-report";
-import { reviewTarget } from "./review-requests";
+import { githubFeedback } from "./review/github-review";
+import { defaults } from "./review/review-model";
+import { remoteReviewTimeout } from "./review/review-report";
+import { reviewTarget } from "./review/review-requests";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);
@@ -1442,7 +1442,7 @@ test("a failed refresh after a 429 can recover only when there was no uncertain 
   }
 });
 
-test("a queued recovery without fresh Loop admission cannot stall another source", async () => {
+test("a queued recovery keeps its project until Loop admission", async () => {
   const s = sandbox([css, code]);
   const id = "9".repeat(32);
   s.worker.save(
@@ -1463,8 +1463,8 @@ test("a queued recovery without fresh Loop admission cannot stall another source
   s.worker.loopAdmission = (_repo, num) => num === code.pr;
   s.submit("APPROVED", code);
   await s.worker.tick([repo]);
-  expect(s.current().items.map((i) => i.pr)).toEqual([code.pr]);
-  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+  expect(s.current().id).toBe(id);
+  expect(s.calls).toEqual([]);
   expect(s.worker.findById(id)?.recovery?.[0].status).toBe("queued");
 });
 
