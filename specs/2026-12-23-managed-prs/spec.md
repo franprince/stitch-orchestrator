@@ -53,3 +53,9 @@ A manual reassessment keeps the original head, base and project scope. A timeout
 Resolve reviewer, task selection and second opinion from project settings inside [review](../../src/review/). The worker and dashboard request a role and consume its outcome. Keep provider credentials, API calls, identifiers, polling, wire formats, legacy field names and provider-specific presentation inside this module.
 
 A manual reassessment may override one attempt without altering saved settings. Pending or uncertain work retains the original adapter and evidence. A confirmed refusal may permit a bounded retry only after fresh checks. A changed head, base, task or scope invalidates the earlier authorization. A reviewer cannot grant CI or merge permission.
+
+## Bounded routine dispatch retries and permanent rejection holds
+
+Permanent routine dispatch rejections (HTTP 400, 401, 403 and 404) confirm that no session was created, transition the batch immediately to `hold` (`routine_dispatch_rejected`), free the repository slot, and stop automatic resends. Rate-limited rejections (HTTP 429) back off exponentially (`2m → 4m → 8m → 16m → 30m`, respecting any longer provider `retryAt`), skip input prefetching and dispatch until `retryAt`, avoid locking worker polling at `busySeconds`, and transition to `hold` (`routine_retry_exhausted`) after five retries.
+
+Once credentials, routine configuration, or quota recover, operators can explicitly retry affected unchanged PRs via **Nueva revisión** (`reviewTarget()` and the dashboard review action) when no session, integration PR, commit, or verdict was created, while automatic recovery continues to withhold resends.
