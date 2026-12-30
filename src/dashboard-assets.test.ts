@@ -1034,7 +1034,9 @@ test("one live row per project retains concurrent work, scoped waits and events 
   expect(row("two")).toContain("Revisión de Codex");
   expect(row("two")).toContain("PR #88");
   expect(get("live-brief").textContent).toContain("2 operaciones en curso");
-  expect(get("live-brief").textContent).toContain("2/4 turnos");
+  expect(get("live-brief").textContent).toContain("1/4 turnos");
+  expect(get("live-summary").textContent).toContain("2 en curso");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
 });
 
 test("live activity uses keyed in-place updates, announces only state transitions, and shows a paused banner in scrolled logs", async () => {
