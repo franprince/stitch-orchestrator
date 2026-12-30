@@ -337,10 +337,13 @@ export class PostMergeChecks {
       }
       return;
     }
+    const attempted = new Set<string>();
+    let rateLimited = false;
     await mapWithConcurrency(
       repos,
       this.repoConcurrency,
       async (repo) => {
+        attempted.add(repo);
         const branch: Branch = publish.includes(repo) ? "main" : "develop";
         try {
           const entry = await readPostMerge(
@@ -355,11 +358,17 @@ export class PostMergeChecks {
           this.recordFailure(repo, branch, classifyError(error, this.retryAt));
         }
       },
-      () => Boolean(this.retryAt()),
+      () => {
+        if (this.retryAt()) {
+          rateLimited = true;
+          return true;
+        }
+        return false;
+      },
     );
-    if (this.retryAt()) {
+    if (rateLimited || this.retryAt()) {
       for (const repo of repos) {
-        if (!this.latest.has(repo)) {
+        if (!attempted.has(repo)) {
           const branch: Branch = publish.includes(repo) ? "main" : "develop";
           this.recordFailure(repo, branch, "rate_limited");
         }

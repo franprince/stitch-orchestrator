@@ -625,15 +625,19 @@ test("rate-limit retryAt mid-refresh stops new repos and jobs without writing sp
   // workflows must not dispatch jobs beyond the initial 4 concurrent workers for repo-1.
   expect(inspectedRepo1Phase2.length).toBeLessThanOrEqual(4);
 
-  // Failed in-flight repo-1 is marked stale and retains complete prior evidence (no sparse holes).
+  // Failed in-flight repo-1 is marked stale with rate_limited and retains complete prior evidence (no sparse holes).
   const after = checks.snapshot(repos);
   expect(after["repo-1"]?.stale).toBeTrue();
+  expect(after["repo-1"]?.error?.code).toBe("rate_limited");
   expect(after["repo-1"]?.runs).toHaveLength(8);
   expect(after["repo-1"]?.runs.every((r) => r && r.jobs.length === 1)).toBeTrue();
 
-  // Untouched repos keep their prior cache without being marked stale.
+  // Skipped repos keep their prior readings while being marked stale with rate_limited.
   for (const untouched of ["repo-4", "repo-5", "repo-6"]) {
-    expect(after[untouched]?.stale).toBeUndefined();
+    expect(after[untouched]?.stale).toBeTrue();
+    expect(after[untouched]?.error?.code).toBe("rate_limited");
+    expect(after[untouched]?.error?.at).toBeGreaterThanOrEqual(initial[untouched].at);
+    expect(after[untouched]?.sha).toBe(sha);
     expect(after[untouched]?.runs).toHaveLength(8);
   }
 
@@ -653,6 +657,87 @@ test("rate-limit retryAt mid-refresh stops new repos and jobs without writing sp
     status: 429,
   });
   expect(directInspected).toBe(0);
+});
+
+test("refresh mid-run rate limit marks all skipped repos stale with rate_limited while preserving prior readings", async () => {
+  let retryUntil = 0;
+  let phase = 1;
+  const phase2Polled: string[] = [];
+
+  const checks = new PostMergeChecks(
+    (repo) => async (path) => {
+      if (phase === 2) phase2Polled.push(repo);
+      if (phase === 2 && repo === "repo-trigger") {
+        retryUntil = Date.now() + 900_000;
+        throw new GitHubError(429, "GET", path);
+      }
+      if (path === "branches/main" || path === "branches/develop") return { commit: { sha } };
+      if (path === native) {
+        const branch = repo === "repo-prior-fail" || repo === "repo-no-prior" ? "main" : "develop";
+        const conclusion = repo === "repo-prior-fail" ? "failure" : "success";
+        return runs({ ...run(repo, 70, branch), conclusion });
+      }
+      const branch = repo === "repo-prior-fail" || repo === "repo-no-prior" ? "main" : "develop";
+      const conclusion = repo === "repo-prior-fail" ? "failure" : "success";
+      return jobs({ ...job(run(repo, 70, branch)), conclusion });
+    },
+    1,
+    1,
+    () => retryUntil,
+  );
+
+  // Phase 1: seed prior readings for all repos except repo-no-prior.
+  const seeded = ["repo-ok", "repo-trigger", "repo-prior-fail", "repo-prior-pass"];
+  await checks.refresh(seeded, ["repo-prior-fail"]);
+  const before = checks.snapshot(seeded);
+  expect(before["repo-prior-fail"].runs[0].state).toBe("failure");
+  expect(before["repo-prior-pass"].runs[0].state).toBe("success");
+  expect(before["repo-prior-fail"].stale).toBeUndefined();
+  expect(before["repo-prior-pass"].stale).toBeUndefined();
+
+  // Phase 2: rate limit triggers mid-refresh on repo-trigger; remaining repos are skipped.
+  phase = 2;
+  const allRepos = [...seeded, "repo-no-prior"];
+  await checks.refresh(allRepos, ["repo-prior-fail", "repo-no-prior"]);
+  const after = checks.snapshot(allRepos);
+
+  expect(phase2Polled.includes("repo-prior-fail")).toBeFalse();
+  expect(phase2Polled.includes("repo-prior-pass")).toBeFalse();
+  expect(phase2Polled.includes("repo-no-prior")).toBeFalse();
+
+  // Repo that succeeded before the rate limit stays fresh without error.
+  expect(after["repo-ok"].stale).toBeUndefined();
+  expect(after["repo-ok"].error).toBeUndefined();
+
+  // In-flight repo that hit 429 is stale with rate_limited and preserves its prior reading.
+  expect(after["repo-trigger"].stale).toBeTrue();
+  expect(after["repo-trigger"].error?.code).toBe("rate_limited");
+  expect(after["repo-trigger"].sha).toBe(sha);
+  expect(after["repo-trigger"].runs).toEqual(before["repo-trigger"].runs);
+
+  // Skipped repos with prior readings are marked stale with rate_limited and keep their readings.
+  for (const skipped of ["repo-prior-fail", "repo-prior-pass"]) {
+    expect(after[skipped].stale).toBeTrue();
+    expect(after[skipped].error?.code).toBe("rate_limited");
+    expect(after[skipped].error?.at).toBeGreaterThanOrEqual(before[skipped].at);
+    expect(after[skipped].sha).toBe(before[skipped].sha);
+    expect(after[skipped].at).toBe(before[skipped].at);
+    expect(after[skipped].branch).toBe(before[skipped].branch);
+    expect(after[skipped].runs).toEqual(before[skipped].runs);
+  }
+  expect(after["repo-prior-fail"].runs[0].state).toBe("failure");
+
+  // Skipped repo without prior reading gets an error-only rate_limited entry.
+  expect(after["repo-no-prior"]).toMatchObject({
+    branch: "main",
+    sha: null,
+    at: 0,
+    stale: true,
+    runs: [],
+    original: [],
+    error: { code: "rate_limited" },
+  });
+  expect(after["repo-no-prior"].error?.at).toBeGreaterThan(0);
 });
 
 test("post-merge tests stay isolated from environment credentials", async () => {
