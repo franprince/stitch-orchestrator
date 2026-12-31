@@ -13,6 +13,8 @@ La instalación predeterminada sigue con un solo worker y despliegue manual. La 
 
 Ambos procesos usan la imagen del worker con digest fijo, una réplica por servicio, puerto interno 3180 y **Auto deploy** apagado. El rol predeterminado es `combined`. Un rol desconocido, un volumen asignado al otro rol o un proyecto ajeno presente al arrancar hacen fallar el arranque. El catálogo y la importación vuelven a aplicar la separación. Cada instalación tiene sesiones, cupos, pausas, historial y configuración propios. Ajustá la suma de los cupos al presupuesto compartido de los proveedores.
 
+Ambos workers aplican el mismo [orden de selección de Loop](../README.md#prs-de-loop), los mismos desempates y la misma rotación de esperas. Cada proyecto mantiene un turno. Los permisos de publicación determinan si se puede formar un lote. El orquestador integra cada PR por separado y exige los dos jobs de CI.
+
 El maintainer usa su panel incluido en otro origen HTTPS y queda fuera de las escrituras del temporizador. Se actualiza manualmente al quedar libre. Conserva las condiciones de [PRs de Loop](../README.md#prs-de-loop), las revisiones manuales para otros PRs y los checks de la base y punta vigentes. El flujo no otorga permisos nuevos de merge.
 
 ## Primera instalación

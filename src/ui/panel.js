@@ -7127,8 +7127,8 @@ const taskRules = [
     /^Aprobado para integrar en lote/,
     "wait",
     2,
-    "Aprobado, espera turno",
-    "El worker lo elige y corre el CI.",
+    "Aprobado, espera CI",
+    "El worker verifica el lote antes de correr el CI.",
     "cycle",
   ],
   [
