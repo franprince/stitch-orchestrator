@@ -135,3 +135,7 @@ Bind the same priority test to the projects, maintainer and combined roles. Exer
 ## Priority evidence after #436
 
 Store the Claude base at dispatch and repair old receipts on exact replay with the same compare-and-set used for votes (20). After a rollup-only denial use scoped, time-limited Actions reads on the full and incremental inventory paths (24). Validate the configured project jobs, managed workflow or both orchestrator workflows. Exercise stale and unavailable evidence, both worker roles and a compatible batch.
+
+## Review follow-up for #460
+
+Resolve required jobs from the verified project configuration before granting an Actions hint (24). Keep the three concurrent lookups and six-second budget. Rotate the first group by PR number per project after timeouts, independently of GitHub response order and the planner's selection order (20, 24). Use explicit environments in tests and a controlled deadline to exercise repeated timeouts. Share the Claude receipt identity check between timeout handling and exact replay (20).

@@ -287,6 +287,13 @@ export async function routineReview(
         ? "Revisión de Codex sin confirmar. No se repetirá."
         : "Esperando la revisión de Codex en la PC.",
     };
+  const matchesClaudeReview =
+    purpose === "review" &&
+    !task.provider &&
+    task.pr === item.pr &&
+    task.sha === item.head_sha &&
+    !!task.session &&
+    !!task.id;
   const reply = task.vote
     ? { body: JSON.stringify(task.vote) }
     : fired
@@ -295,14 +302,9 @@ export async function routineReview(
   if (
     !reply &&
     !collectOnly &&
-    purpose === "review" &&
+    matchesClaudeReview &&
     !fired &&
-    !task.provider &&
-    task.pr === item.pr &&
-    task.sha === item.head_sha &&
     !task.empty &&
-    task.session &&
-    task.id &&
     Date.now() - task.started >= 3600000 &&
     offer &&
     effects.timeoutReview(repo, subject, revision, offer, receipt.result)
@@ -327,14 +329,7 @@ export async function routineReview(
   const vote = routineVote(reply.body, item.paths, purpose === "review" && !!proof && !!context);
   // The receipt key includes the base, head and review evidence. Only an
   // exact replay can fill a legacy Claude receipt, never a lookup by PR.
-  const restoreBase =
-    purpose === "review" &&
-    !task.provider &&
-    task.base === undefined &&
-    task.pr === item.pr &&
-    task.sha === item.head_sha &&
-    !!task.session &&
-    !!task.id;
+  const restoreBase = matchesClaudeReview && task.base === undefined;
   if (
     (!task.vote || restoreBase) &&
     !confirmRoutine(effects, receiptKey, receipt.result, restoreBase ? { vote, base } : { vote })

@@ -7,7 +7,7 @@ import type { Dependency } from "./dependency-review";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
 import { type MergedPull, MergeHistory, mergeFields, nextCursor } from "./merge-history";
 import { waitingOnPC } from "./pc-ci";
-import { actionsHints } from "./priority-ci";
+import { ActionsPriority } from "./priority-ci";
 import { projectMap } from "./project-registry";
 import { type Repo, slug } from "./queue";
 import { apiQuotas } from "./review/api-quotas";
@@ -478,7 +478,13 @@ export class Metrics {
   private developRetry = new Map<Repo, number>();
   activity?: import("./activity").Activity;
   readonly merges: MergeHistory;
-  constructor(public db: Database) {
+  private readonly priority = new ActionsPriority();
+  readonly #env: Record<string, string | undefined>;
+  constructor(
+    public db: Database,
+    env: Record<string, string | undefined> = process.env,
+  ) {
+    this.#env = env;
     this.merges = new MergeHistory(db);
     db.run(`
       CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
@@ -723,7 +729,7 @@ export class Metrics {
     const res: Response = await request("https://api.github.com/graphql", {
       method: "POST",
       headers: {
-        Authorization: "Bearer " + process.env.GITHUB_TOKEN,
+        Authorization: "Bearer " + this.#env.GITHUB_TOKEN,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -1164,13 +1170,14 @@ export class Metrics {
         };
         for (const p of pending.values()) add(actionTarget(p));
         for (const [pr, patch] of conflictPatches) if (!pending.has(pr)) add(patch.target);
-        hints = await actionsHints(
+        hints = await this.priority.hints({
           repo,
           targets,
-          !!projectMap(this.db)?.get(repo)?.workflow_sha,
+          managed: !!projectMap(this.db)?.get(repo)?.workflow_sha,
           request,
-          () => this.stopping || stopped(repo),
-        );
+          stopped: () => this.stopping || stopped(repo),
+          env: this.#env,
+        });
         if (pauseIfStopped()) return;
       }
       let written = 0;

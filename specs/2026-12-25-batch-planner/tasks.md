@@ -233,3 +233,12 @@ The reverse receipt order regression failed on `b0648067`. Strict Biome, TypeScr
 - [x] Update operator and dashboard guidance and run local quality gates (20, 24).
 
 Local verification passed with strict Biome, TypeScript, 1,840 Bun tests and 177 PC CI tests. After deployment, check the next Claude receipt and compare the Actions hint to the required jobs in a project without rollup access.
+
+## Review follow-up for #460
+
+- [x] Reject unknown job requirements, including successful lint alongside skipped or absent tests (24).
+- [x] Rotate Actions lookups after the project deadline and test project isolation and reordered inputs (20, 24).
+- [x] Inject test configuration and check the suite under conflicting shell overrides (24).
+- [x] Share Claude receipt matching and retain the separate timeout and replay guards (20).
+
+Local checks passed with strict Biome, TypeScript, 1,842 Bun tests and 177 offline PC CI tests. All 37 metrics and Actions tests also passed with conflicting workflow overrides for Asaichi and Bookmark.

@@ -201,9 +201,14 @@ function observeQuota(res: Response) {
 
 // The optional inventory fallback only needs conditional GETs, even for
 // imports that have no branch writer. Share the normal REST quota guard.
-export function priorityActions(repo: string, request: typeof fetch, signal: AbortSignal) {
+export function priorityActions(
+  repo: string,
+  request: typeof fetch,
+  signal: AbortSignal,
+  env: Record<string, string | undefined>,
+) {
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
-  const api = repository(repo, request, true, signal);
+  const api = repository(repo, request, true, signal, env);
   return {
     runs: (head: string) => {
       if (!/^[a-f0-9]{40}$/.test(head)) throw Error("Invalid head");
@@ -221,16 +226,17 @@ function repository(
   request?: typeof fetch,
   cacheReads = false,
   signal?: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
 ): API {
   return async (path, method = "GET", body) => {
-    const token = process.env.GITHUB_TOKEN;
+    const token = env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
     if (restToken !== token) {
       restToken = token;
       retryAt = 0;
       validators.clear();
     }
-    if (githubRetryAt()) throw new GitHubError(429, method, path);
+    if (retryAt > Date.now()) throw new GitHubError(429, method, path);
     const log = method === "GET" && /^actions\/jobs\/[1-9]\d*\/logs$/.test(path);
     const key = repoPath(repo, path);
     const revalidate =

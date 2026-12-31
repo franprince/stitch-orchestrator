@@ -2577,7 +2577,7 @@ test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILUR
 
 test("Actions refreshes a denied rollup during cooldown without trusting skipped jobs or stale results", async () => {
   const db = new Database(":memory:");
-  const metrics = new Metrics(db);
+  const metrics = new Metrics(db, { GITHUB_TOKEN: "test-actions-priority" });
   const project = "asaichi-coffee";
   const sha = "a".repeat(40),
     base = "b".repeat(40);
@@ -2647,16 +2647,9 @@ test("Actions refreshes a denied rollup during cooldown without trusting skipped
       })),
     });
   }) as typeof fetch;
-  const original = process.env.GITHUB_TOKEN;
-  try {
-    process.env.GITHUB_TOKEN = "test-actions-priority";
-    for (outcome of ["success", "skipped", "success", "denied"]) {
-      await metrics.sync(project, request);
-      expect(metrics.rows()[0].ciHead).toBe(outcome === "success" ? sha : undefined);
-    }
-    expect([denied, scans, jobs]).toEqual([1, 3, 4]);
-  } finally {
-    if (original === undefined) delete process.env.GITHUB_TOKEN;
-    else process.env.GITHUB_TOKEN = original;
+  for (outcome of ["success", "skipped", "success", "denied"]) {
+    await metrics.sync(project, request);
+    expect(metrics.rows()[0].ciHead).toBe(outcome === "success" ? sha : undefined);
   }
+  expect([denied, scans, jobs]).toEqual([1, 3, 4]);
 });
