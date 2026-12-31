@@ -8376,3 +8376,110 @@ test("PR435 one direct review slot allows the oldest compatible PR to advance", 
     Date.now = realNow;
   }
 });
+
+test("next turn prefers both checks, then green CI, then approval before ordinary rotation", async () => {
+  for (const project of [ownRepo, "spoty-stats", "new-import"]) {
+    const { rows, insert, tick } = bookmarkCodexRotation(project);
+    for (const row of rows) {
+      row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+      row.developOid = base;
+      if ([13, 15, 16].includes(row.num)) row.ciHead = row.sha;
+    }
+    insert(17, "approve");
+    insert(16, "approve");
+    expect(await tick()).toEqual([16, 13, 15, 17]);
+    expect(await tick()).toEqual([8, 9, 10, 11]);
+    rows.find((r) => r.num === 17)!.ciHead = head;
+    expect((await tick())[0]).toBe(17);
+    expect((await tick())[0]).not.toBe(17);
+  }
+});
+
+test("only current evidence raises a PR above other approvals", async () => {
+  const { rows, insert, tick } = bookmarkCodexRotation();
+  for (const row of rows) {
+    row.createdAt = "2026-12-15T00:00:00Z";
+    row.developOid = base;
+    if (row.num === 8) row.ciHead = "b".repeat(40);
+    if (row.num === 9) {
+      row.ciHead = head;
+      row.baseSha = "c".repeat(40);
+    }
+    if (row.num === 11) row.codexReview = "COMMENTED";
+    if (row.num === 15) row.codexReview = "CLEAN";
+  }
+  insert(10, "approve", head, { base: "d".repeat(40) });
+  insert(12, "approve", "e".repeat(40));
+  insert(13, "approve", head, { failed: true });
+  insert(17, "approve");
+  expect(await tick()).toEqual([15, 17, 8, 9]);
+});
+
+test("a ready selection uses compatible peers at the same stage without collecting new work", async () => {
+  for (const expected of [[16], [16, 17]]) {
+    const { s, project, rows, tick, review, insert } = bookmarkCodexRotation(
+      "bookmark-save",
+      4,
+      (n) => "src/" + n + ".ts",
+    );
+    for (const row of rows) {
+      row.createdAt = "2026-12-15T00:00:00Z";
+      row.sha = row.num.toString(16).padStart(40, "0");
+      if (expected.includes(row.num)) insert(row.num, "approve", row.sha);
+    }
+    const visited: number[] = [];
+    review.inspect = async (_r, _b, t) => {
+      visited.push(t.pr!);
+      return { action: "hold", note: "checking", retainTurn: true };
+    };
+    await tick(expected.length);
+    expect(visited).toEqual(expected);
+    expect(batchState(s.db, project, "w")?.turn?.map((m) => m.pr)).toEqual(expected);
+    rows.find((r) => r.num === 8)!.ciHead = rows.find((r) => r.num === 8)!.sha;
+    visited.length = 0;
+    await tick(expected.length);
+    expect(visited).toEqual(expected);
+  }
+});
+
+test("fresh confirmations match both revisions and a green PR can end an uncommitted collection", async () => {
+  const { s, project, rows, tick, review } = bookmarkCodexRotation(
+    "bookmark-save",
+    4,
+    (n) => "src/" + n + ".ts",
+  );
+  for (const row of rows) {
+    row.createdAt = "2026-12-15T00:00:00Z";
+    row.developOid = base;
+    row.sha = row.num.toString(16).padStart(40, "0");
+  }
+  const row = (n: number) => rows.find((r) => r.num === n)!;
+  const first = s.board.tasks.find((t) => t.pr === 8)!;
+  const tasks = s.board.tasks;
+  s.board.tasks = [first];
+  expect(await tick(1)).toEqual([]);
+  expect(batchState(s.db, project, "w")?.waiting?.member.pr).toBe(8);
+  s.board.tasks = tasks;
+  const target = {
+    repo: project,
+    pr: 9,
+    head: row(9).sha,
+    base: "d".repeat(40),
+    branch: "stitch/task-9",
+  };
+  requestChecks(s.db, target, {
+    run: 42,
+    job: 122,
+    original: { run: 41, attempt: 1, checkIds: [121] },
+  });
+  expect(confirmChecks(s.db, pendingChecks(s.db, [project])[0].id)).toBeTrue();
+  row(16).ciHead = row(16).sha;
+  const visited: number[] = [];
+  review.inspect = async (_r, _b, t) => {
+    visited.push(t.pr!);
+    return { action: "hold", note: "reviewing", retainTurn: true };
+  };
+  await tick(1);
+  expect(visited).toEqual([16]);
+  expect(batchState(s.db, project, "w")?.turn?.map((m) => m.pr)).toEqual([16]);
+});

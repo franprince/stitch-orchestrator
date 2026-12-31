@@ -429,7 +429,8 @@ test("Tareas says what each PR is doing, what holds it and when it resumes", asy
   expect(view.lane("work")).toContain("#7");
   expect(view.lane("work")).not.toContain("Vinculada");
   expect(view.lane("you")).toContain("Cambia pagos Cuando decidas");
-  expect(view.lane("wait")).toContain("Aprobado, espera turno ~30 s próximo intento");
+  expect(view.lane("wait")).toContain("Aprobado, espera CI ~30 s próximo intento");
+  expect(view.lane("wait")).toContain("El worker verifica el lote antes de correr el CI.");
   expect(view.lane("change")).toContain("Espera un commit de Stitch Sin hora");
   // Reasons the view does not know are shown as written.
   expect(view.lane("change")).toContain("Motivo nuevo <b>del worker</b>.");
@@ -438,7 +439,7 @@ test("Tareas says what each PR is doing, what holds it and when it resumes", asy
   expect(waiting).toHaveLength(1);
   expect(waiting[0]).toContain("#2");
   expect(waiting[0]).toContain("#3");
-  expect(view.steps()).toContain("CI · Aprobado, espera turno");
+  expect(view.steps()).toContain("CI · Aprobado, espera CI");
   expect(view.steps()).toContain("Código · Stitch escribe código");
   expect(view.text()).toContain("Sin tareas: idle.");
 });

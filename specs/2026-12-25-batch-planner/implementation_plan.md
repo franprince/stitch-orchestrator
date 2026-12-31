@@ -121,3 +121,7 @@ Read the local receipt once after GitHub feedback arrives. Separate the veto on 
 Check direct commands on the first read and the final review preflight, independently of eligibility for approval reuse. Expired commands still prevent reuse but no longer change the evidence for a fresh second opinion.
 
 Use the current head’s summary to date the response when earlier summaries remain. Keep the existing refusal of ambiguous current-head summaries.
+
+## Prefer finished checks and approvals
+
+Use the existing GitHub rollup, review receipts and Loop admission for the current revision to order the next selection in LoopCycle. Check known base mismatches and retain one-shot revalidation and rotation. Choose peers before dispatch from the same stage without the collection delay for ready PRs. Keep the writer's independent verification, project rotation, current turn and deadlines. Update operator guidance and the approved PR row in Tareas.

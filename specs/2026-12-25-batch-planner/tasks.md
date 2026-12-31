@@ -200,3 +200,11 @@ The duplicate POST regression failed on `966194c7` and passed after the fix. Str
 - [x] Verify that an answered review request no longer waits when both an older and a current summary exist.
 
 The multiple-summary regression failed on `8626df67` and passed after the fix. Strict Biome, TypeScript, 1,813 Bun tests and 177 PC CI tests passed locally.
+
+## Prefer finished checks and approvals
+
+- [x] Verify next-turn ranking, ties, changed commits and bases, passive rotation, and existing selections.
+- [x] Verify compatible batch membership and immediate selection of one ready PR.
+- [x] Align the operator guide and panel with the selection rule and run the repository checks.
+
+The first three scheduling regressions failed on `e19e4a52`. All four new regressions and the dashboard wording test passed after implementation. Local verification passed with Bun 1.4.5, Git 2.98.0, strict Biome, TypeScript, 1,817 Bun tests and 177 PC CI tests. External services were simulated. No production rollout.

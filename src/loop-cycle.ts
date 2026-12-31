@@ -102,9 +102,11 @@ const credits = "Cupo de modelos agotado.";
 const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
 const GOAL_CONCURRENCY = 4;
 const admissionLifetime = 15 * 60_000;
-type ApprovalVisit = {
-  receipt: string;
+const progressRank = 1.9;
+type ProgressVisit = {
+  receipt?: string;
   green: boolean;
+  approved: boolean;
   retryAt?: number;
   tip?: string;
   reviewOnly: boolean;
@@ -138,7 +140,7 @@ export class LoopCycle {
   private api;
   private config;
   private recent = new Map<string, number>();
-  private inspectedApproval = new Map<string, ApprovalVisit>();
+  private inspectedProgress = new Map<string, ProgressVisit>();
   private pending = new Map<string, Map<string, string>>();
   private requested = new Map<string, string>();
   // Only the protected writer can use this request, for this exact head.
@@ -361,7 +363,7 @@ export class LoopCycle {
     for (const key of this.recent.keys())
       if (key.startsWith(repo + "/") && !revisions.has(key)) {
         this.recent.delete(key);
-        this.inspectedApproval.delete(key);
+        this.inspectedProgress.delete(key);
       }
     const seen = (t: LoopTask) => {
       const job = t.pr ? prior.get(t.pr) : undefined;
@@ -372,6 +374,11 @@ export class LoopCycle {
     // Give a verified PC response a chance before it expires. inspect()
     // still checks the live base, approval and jobs before any merge.
     const ready = freshChecks(this.db, repo);
+    const confirmed = (row: Row) => {
+      const check = ready.get(row.num);
+      const base = row.developOid ?? row.baseSha;
+      return check?.head === row.sha && (!base || check.base === base);
+    };
     const group = project
       ? new ProjectBatch(
           this.db,
@@ -513,7 +520,13 @@ export class LoopCycle {
     // Keep space for collecting pending reviews and rotating the backlog.
     // A receipt ranks a task, never authorizes it. inspect rechecks the
     // current patch, task, feedback and base before offering it to a group.
-    const approvals = new Map<string, ApprovalVisit>();
+    const progress = new Map<string, ProgressVisit>();
+    // Compare progress only after active work, manual requests and expiring
+    // confirmations. A source check never replaces the batch's own CI.
+    const stage = (t: LoopTask) => {
+      const visit = progress.get(t.id);
+      return (visit?.green ? 2 : 0) + (visit?.approved ? 1 : 0);
+    };
     const readyMembers = new Set<string>();
     let returned: string | undefined;
     if (group) {
@@ -532,19 +545,32 @@ export class LoopCycle {
           t.remoteArchived
         )
           continue;
-        if (row.createdAt) {
+        const tip = row.developOid;
+        const currentBase = !tip || !row.baseSha || row.baseSha === tip;
+        const green = confirmed(row) || (currentBase && row.ciHead === row.sha);
+        const feedback = reviewStatus(row);
+        const botApproval = currentBase && feedback.approved;
+        if (row.createdAt || tip || green || botApproval) {
           if (group.integrating || t.state !== "COMPLETED" || row.base !== "develop") continue;
-          const tip = row.developOid;
-          const approved = job?.sha === row.sha && job.approved;
+          const vote = job?.sha === row.sha && job.approved ? job : undefined;
+          const knownBase = tip ?? row.baseSha;
+          const reviewedBase = vote?.base ?? this.admittedBase(board, repo, n, row.sha);
+          const approved =
+            botApproval || !!(reviewedBase && (!knownBase || reviewedBase === knownBase));
+          // A tip change can wake a previously inspected approval once for
+          // revalidation. An already stale receipt cannot win a new turn.
+          const recheck = vote && tip && this.inspectedProgress.has(visitKey(t));
           const offer = !job ? this.effects.resumableReview(repo, n, row.sha) : undefined;
           // The PC rejects a superseded base or an expired lease. Give each
           // reason one visit per tip. A renewal alone must not restore priority.
           const superseded = offer?.queued && tip && offer.base !== tip;
           const expired = offer?.queued && offer.created <= pcOfferCutoff(now);
-          if (approved || superseded || expired)
-            approvals.set(t.id, {
-              receipt: approved ? job.receipt : superseded ? "superseded" : "expired",
-              green: row.ciHead === row.sha,
+          if ((green || approved || recheck || superseded || expired) && !feedback.blocked)
+            progress.set(t.id, {
+              receipt:
+                vote?.receipt ?? (superseded ? "superseded" : expired ? "expired" : undefined),
+              green,
+              approved,
               retryAt: retries.get(n),
               tip,
               reviewOnly: peers.has(t.id),
@@ -578,7 +604,7 @@ export class LoopCycle {
           reserved.has(row.num) ||
           pending.has(t.id) ||
           group.priority(row.num, row.sha) ||
-          ready.get(row.num) === row.sha
+          confirmed(row)
         )
           continue;
         const plan = projectRecovery(this.db, this.effects, board, t, row, Date.now(), repo);
@@ -593,10 +619,10 @@ export class LoopCycle {
       if (!peers.size && t.pr && sha) {
         if (group?.yielded(t.pr)) return -1;
         if (row && isRequested(row)) return 4;
-        if (ready.get(t.pr) === sha) return 3;
+        if (row && confirmed(row)) return 3;
         if (group?.solo(t.pr, sha)) return 2.5;
         if (group?.replacingIndividual(t.pr, sha) && !this.recent.has(visitKey(t))) return 2.4;
-        if (group?.priority(t.pr, sha) || group?.inTurn(t.pr)) return 2;
+        if (group?.inTurn(t.pr)) return 2;
         // The completion request is already acknowledged. Revisit the
         // changed task once before the PC check expires.
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
@@ -604,18 +630,22 @@ export class LoopCycle {
       // A receipt is dated when offered, often before the last visit.
       // A new approval, green CI or elapsed wait earns one inspection,
       // never admission. A passive result goes back into rotation.
-      const approval = approvals.get(t.id);
-      if (approval) {
-        const last = this.inspectedApproval.get(visitKey(t));
+      const next = progress.get(t.id);
+      if (next) {
+        const last = this.inspectedProgress.get(visitKey(t));
         if (
-          last?.receipt !== approval.receipt ||
-          (approval.tip && approval.tip !== last.tip) ||
-          (last.reviewOnly && !approval.reviewOnly) ||
-          (approval.green && !last.green) ||
-          (approval.retryAt && approval.retryAt !== last.retryAt)
+          !last ||
+          last.receipt !== next.receipt ||
+          (next.tip && next.tip !== last.tip) ||
+          (last.reviewOnly && !next.reviewOnly) ||
+          (next.green && !last.green) ||
+          (next.approved && !last.approved) ||
+          (next.retryAt && next.retryAt !== last.retryAt)
         )
-          return 1.9;
+          return progressRank;
       }
+      // A collection window precedes selection and may yield to finished work.
+      if (!peers.size && t.pr && sha && group?.priority(t.pr, sha)) return 1.8;
       if (recovery?.t === t) return 1.75;
       // Inspect each revision oldest first. Rotate actual visits behind
       // untouched sources even when a full pass takes several minutes.
@@ -643,7 +673,10 @@ export class LoopCycle {
     };
     const ranks = new Map(relevant.map((t) => [t, priority(t)]));
     relevant.sort(
-      (a, b) => ranks.get(b)! - ranks.get(a)! || (ranks.get(a) ? byAge(a, b) : rotation(a, b)),
+      (a, b) =>
+        ranks.get(b)! - ranks.get(a)! ||
+        (ranks.get(a) === progressRank ? stage(b) - stage(a) : 0) ||
+        (ranks.get(a) ? byAge(a, b) : rotation(a, b)),
     );
     let checked = 0;
     let reviewed = 0;
@@ -1160,6 +1193,7 @@ export class LoopCycle {
               if (
                 !r ||
                 r.sha === first.sha ||
+                stage(peer) !== stage(t) ||
                 !groupable(peer, r) ||
                 "wait" in checkEligibility(peer)
               )
@@ -1170,9 +1204,9 @@ export class LoopCycle {
           }
           const collect =
             batch &&
+            !stage(t) &&
             !prior.has(row.num) &&
             !isRequested(row) &&
-            !ready.has(row.num) &&
             !this.effects.resumableReview(repo, row.num, row.sha);
           const picked = await group.select(
             candidates,
@@ -1202,12 +1236,12 @@ export class LoopCycle {
         const previous = this.holds.get(repo + "/" + t.id);
         if (previous && !reviewOnly) delete previous.repair;
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
-        const approval = approvals.get(t.id);
+        const visitProgress = progress.get(t.id);
         const returning =
           row &&
           group &&
           !reviewOnly &&
-          (approval ||
+          (visitProgress ||
             group.priority(row.num, row.sha) ||
             group.replacingIndividual(row.num, row.sha));
         const before = returning ? this.effects.resumableReview(repo, row.num, row.sha) : undefined;
@@ -1255,7 +1289,8 @@ export class LoopCycle {
           waiting(t, group!.waitingReason());
           continue;
         }
-        if (approval) this.inspectedApproval.set(visit, approval);
+        if (visitProgress) this.inspectedProgress.set(visit, visitProgress);
+        else this.inspectedProgress.delete(visit);
         // Waiting for quota keeps a turn already taken. Only a recorded
         // offer can take a new one.
         const offered =
