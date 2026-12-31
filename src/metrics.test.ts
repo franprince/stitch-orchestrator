@@ -2574,3 +2574,89 @@ test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILUR
   expect(openConflictHints).toEqual([true, false]);
   expect(metrics.pullRows(repo, 21)[0].ciHead).toBeUndefined();
 });
+
+test("Actions refreshes a denied rollup during cooldown without trusting skipped jobs or stale results", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const project = "asaichi-coffee";
+  const sha = "a".repeat(40),
+    base = "b".repeat(40);
+  const pr = makePR(547, { headRefOid: sha, baseRefOid: base });
+  let denied = 0,
+    scans = 0,
+    jobs = 0;
+  let outcome = "success";
+  const request = (async (url: string, init: RequestInit) => {
+    if (url.endsWith("/graphql")) {
+      const { query } = JSON.parse(String(init.body));
+      if (query.includes("statusCheckRollup")) {
+        denied++;
+        return Response.json({
+          errors: [
+            {
+              type: "FORBIDDEN",
+              path: [
+                "repository",
+                "pullRequests",
+                "nodes",
+                0,
+                "commits",
+                "nodes",
+                0,
+                "commit",
+                "statusCheckRollup",
+              ],
+            },
+          ],
+        });
+      }
+      if (query.includes("OpenPRConflicts")) scans++;
+      return pageResponse([pr]);
+    }
+    if (url.endsWith("/actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100")) {
+      return Response.json({
+        total_count: 1,
+        workflow_runs: [
+          {
+            id: 42,
+            run_attempt: 1,
+            path: ".github/workflows/checks.yml",
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+            head_sha: sha,
+            head_branch: pr.headRefName,
+            head_repository: { full_name: "franprince/" + project },
+            pull_requests: [{ number: 547, head: { sha }, base: { ref: "develop", sha: base } }],
+          },
+        ],
+      });
+    }
+    if (!url.endsWith("/actions/runs/42/jobs?per_page=100")) throw Error("unexpected request");
+    jobs++;
+    if (outcome === "denied") return new Response("", { status: 403 });
+    return Response.json({
+      total_count: 4,
+      jobs: ["Verify", "Integration tests", "Security audit", "Container image"].map((name, i) => ({
+        run_id: 42,
+        run_attempt: 1,
+        head_sha: sha,
+        name,
+        status: "completed",
+        conclusion: i === 1 ? outcome : "success",
+      })),
+    });
+  }) as typeof fetch;
+  const original = process.env.GITHUB_TOKEN;
+  try {
+    process.env.GITHUB_TOKEN = "test-actions-priority";
+    for (outcome of ["success", "skipped", "success", "denied"]) {
+      await metrics.sync(project, request);
+      expect(metrics.rows()[0].ciHead).toBe(outcome === "success" ? sha : undefined);
+    }
+    expect([denied, scans, jobs]).toEqual([1, 3, 4]);
+  } finally {
+    if (original === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = original;
+  }
+});

@@ -3,9 +3,12 @@ import { filePageSize, maxSourceFiles } from "./batch-limits";
 import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
+import type { Dependency } from "./dependency-review";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
 import { type MergedPull, MergeHistory, mergeFields, nextCursor } from "./merge-history";
 import { waitingOnPC } from "./pc-ci";
+import { actionsHints } from "./priority-ci";
+import { projectMap } from "./project-registry";
 import { type Repo, slug } from "./queue";
 import { apiQuotas } from "./review/api-quotas";
 import { assessmentField, feedbackField } from "./review/contract";
@@ -771,7 +774,13 @@ export class Metrics {
     const pending = new Map<number, any>();
     const conflictPatches = new Map<
       number,
-      { conflict: boolean; ciHead: string | undefined; sha: string; baseSha?: string }
+      {
+        conflict: boolean;
+        ciHead: string | undefined;
+        sha: string;
+        baseSha?: string;
+        target?: Dependency;
+      }
     >();
     const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
     const merged: MergedPull[] = [];
@@ -789,6 +798,16 @@ export class Metrics {
     let includeRollup = (this.rollupRetry.get(repo) ?? 0) <= Date.now();
     let includeDevelop = (this.developRetry.get(repo) ?? 0) <= Date.now();
     let developOid: string | undefined;
+    // Both full and lightweight reads must identify the same PR target.
+    const actionTarget = (p: any): Dependency | undefined =>
+      p.state === "OPEN" &&
+      p.baseRefName === "develop" &&
+      !p.isDraft &&
+      p.baseRefOid &&
+      p.headRefName &&
+      !p.commits?.nodes
+        ? { repo, pr: p.number, head: p.headRefOid, base: p.baseRefOid, branch: p.headRefName }
+        : undefined;
     const withRollupFallback = async <T>(run: (withRollup: boolean) => Promise<T>): Promise<T> => {
       const triedRollup = includeRollup;
       try {
@@ -964,6 +983,7 @@ export class Metrics {
               conflictPatches.set(p.number, {
                 conflict: p.mergeable === "CONFLICTING",
                 ciHead: ciHead(p),
+                target: !includeRollup && !previous.draft ? actionTarget(p) : undefined,
                 sha: p.headRefOid,
                 baseSha: p.baseRefOid,
               });
@@ -1136,6 +1156,23 @@ export class Metrics {
       );
       if (hasMoreFilesError) throw moreFilesError;
       if (pauseIfStopped()) return;
+      let hints: Map<number, string> | undefined;
+      if (!includeRollup) {
+        const targets: Dependency[] = [];
+        const add = (target?: Dependency) => {
+          if (target && (!developOid || target.base === developOid)) targets.push(target);
+        };
+        for (const p of pending.values()) add(actionTarget(p));
+        for (const [pr, patch] of conflictPatches) if (!pending.has(pr)) add(patch.target);
+        hints = await actionsHints(
+          repo,
+          targets,
+          !!projectMap(this.db)?.get(repo)?.workflow_sha,
+          request,
+          () => this.stopping || stopped(repo),
+        );
+        if (pauseIfStopped()) return;
+      }
       let written = 0;
       this.db.transaction(() => {
         this.merges.save(repo, merged);
@@ -1159,6 +1196,7 @@ export class Metrics {
           )
             continue;
           const baseRow = summarize(p, repo, previous);
+          baseRow.ciHead ??= hints?.get(p.number);
           const row =
             reusedFiles.has(p.number) &&
             previous &&
@@ -1202,7 +1240,7 @@ export class Metrics {
             base: previous.base,
             baseSha: previous.baseSha,
             createdAt: previous.createdAt,
-            ciHead: patch.ciHead,
+            ciHead: patch.ciHead ?? hints?.get(num),
             updated: previous.updated,
             state: previous.state,
             draft: previous.draft,

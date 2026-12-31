@@ -1,4 +1,4 @@
-import { prRunsPath } from "./ci-config";
+import { prRunsPath, runJobsPath } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import { jobLog } from "./dependency-log";
 import { reviewable } from "./eligibility";
@@ -199,7 +199,29 @@ function observeQuota(res: Response) {
   }
 }
 
-function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API {
+// The optional inventory fallback only needs conditional GETs, even for
+// imports that have no branch writer. Share the normal REST quota guard.
+export function priorityActions(repo: string, request: typeof fetch, signal: AbortSignal) {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, request, true, signal);
+  return {
+    runs: (head: string) => {
+      if (!/^[a-f0-9]{40}$/.test(head)) throw Error("Invalid head");
+      return api(prRunsPath(head));
+    },
+    jobs: (id: number) => {
+      if (!Number.isSafeInteger(id) || id < 1) throw Error("Invalid run");
+      return api(runJobsPath(id));
+    },
+  };
+}
+
+function repository(
+  repo: Repo,
+  request?: typeof fetch,
+  cacheReads = false,
+  signal?: AbortSignal,
+): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
@@ -224,7 +246,7 @@ function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API
       },
       redirect: log ? "manual" : "error",
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(30000),
+      signal: signal ?? AbortSignal.timeout(30000),
     });
     apiQuotas.observe("GitHub REST", res);
     if (restToken === token) observeQuota(res);

@@ -225,3 +225,11 @@ The missing-result regression failed on `7a142076`. Local verification passed wi
 - [x] Order undated approvals by PR number before applying the pre-sync limit. Check the grouping exception in the rendered dashboard help.
 
 The reverse receipt order regression failed on `b0648067`. Strict Biome, TypeScript, 1,826 Bun tests and 177 PC CI tests passed locally.
+
+## Priority evidence after #436
+
+- [x] Preserve Claude review bases through dispatch, confirmation and exact replay. Verify priority for both workers and batches (20).
+- [x] Recover CI hints from Actions on rollup denial and cooldown. Test inventory refresh, exact revisions, required jobs and failure isolation (24).
+- [x] Update operator and dashboard guidance and run local quality gates (20, 24).
+
+Local verification passed with strict Biome, TypeScript, 1,840 Bun tests and 177 PC CI tests. After deployment, check the next Claude receipt and compare the Actions hint to the required jobs in a project without rollup access.
