@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { inspectSource } from "./candidate";
 import { sensitivePatch } from "./eligibility";
+import { checkRun, rollup } from "./fixtures/ci-rollup";
 import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError, selectionAPI } from "./github";
 import {
@@ -8482,37 +8483,46 @@ test("skipped checks cannot displace approved work on either worker", async () =
     ["projects", "spoty-stats"],
     ["maintainer", ownRepo],
   ] as const) {
-    const { s, row, insert, retain, tick, visited } = selectionRotation(project);
-    bindRole(s.db, role, [project]);
-    insert(8, "approve", row(8).sha);
-    // A previously stored aggregate-only success must not outrank the approval.
-    Object.assign(row(15), { ciHead: row(15).sha });
-    const skipped = row(16);
-    const nodes = [
-      { __typename: "CheckRun", name: "Verify", status: "COMPLETED", conclusion: "SKIPPED" },
-    ];
-    const statusCheckRollup = { state: "SUCCESS", contexts: { totalCount: 1, nodes } };
-    skipped.ciPassedHead = summarize(
-      {
-        number: 16,
-        headRefOid: skipped.sha,
-        baseRefOid: base,
-        baseRefName: "develop",
-        headRefName: "stitch/task-16",
-        state: "OPEN",
-        title: "Change",
-        additions: 1,
-        deletions: 0,
-        files: { totalCount: 1, nodes: [{ path: "src/16.ts", changeType: "MODIFIED" }] },
-        labels: { nodes: [] },
-        reviews: { totalCount: 0, nodes: [] },
-        commits: { totalCount: 1, nodes: [{ commit: { oid: skipped.sha, statusCheckRollup } }] },
-      },
-      project,
-    ).ciPassedHead;
-    retain();
-    await tick(1);
-    expect(visited).toEqual([8]);
+    for (const conclusion of ["SKIPPED", "SUCCESS"]) {
+      const { s, row, insert, retain, tick, visited } = selectionRotation(project);
+      bindRole(s.db, role, [project]);
+      insert(8, "approve", row(8).sha);
+      // A previously stored aggregate-only success must not outrank the approval.
+      Object.assign(row(15), { ciHead: row(15).sha });
+      const candidate = row(16);
+      const nodes =
+        role === "projects"
+          ? [checkRun("verify", conclusion, "deployment-persistence.yml")]
+          : [
+              checkRun("Verify", conclusion),
+              checkRun("Build and smoke test container", "SUCCESS", "container-release.yml"),
+            ];
+      const statusCheckRollup = rollup("SUCCESS", nodes);
+      candidate.ciPassedHead = summarize(
+        {
+          number: 16,
+          headRefOid: candidate.sha,
+          baseRefOid: base,
+          baseRefName: "develop",
+          headRefName: "stitch/task-16",
+          state: "OPEN",
+          title: "Change",
+          additions: 1,
+          deletions: 0,
+          files: { totalCount: 1, nodes: [{ path: "src/16.ts", changeType: "MODIFIED" }] },
+          labels: { nodes: [] },
+          reviews: { totalCount: 0, nodes: [] },
+          commits: {
+            totalCount: 1,
+            nodes: [{ commit: { oid: candidate.sha, statusCheckRollup } }],
+          },
+        },
+        project,
+      ).ciPassedHead;
+      retain();
+      await tick(1);
+      expect(visited).toEqual([conclusion === "SUCCESS" ? 16 : 8]);
+    }
   }
 });
 

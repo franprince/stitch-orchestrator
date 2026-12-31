@@ -143,3 +143,5 @@ Resolve required jobs from the verified project configuration before granting an
 ## Skipped checks and selection priority
 
 Read check names, execution results and commit statuses with the existing inventory queries. Share the required job list with Actions. Reject incomplete results, isolate optional field denials and refresh priority even when only job conclusions change. Store verified hints separately from legacy aggregate-only evidence. Exercise the same selection with both roles, including approvals and compatible peers (20, 24).
+
+Preserve workflow paths and job names through both priority checks. Share the job outcome rules while validating each API's evidence separately. Exercise explicit denial of the rollup state and workflow metadata. Test each role with the exact required jobs and vary just one conclusion (20, 24).

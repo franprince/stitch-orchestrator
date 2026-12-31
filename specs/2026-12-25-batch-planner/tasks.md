@@ -249,3 +249,7 @@ Local checks passed with strict Biome, TypeScript, 1,843 Bun tests and 177 offli
 - [x] Verify selection against approved work and run the repository checks.
 
 Strict Biome and TypeScript checks, 1,846 Bun tests and 177 offline PC CI tests passed. A local replay of GitHub responses rejected CI priority for spoty-stats #615 and nihongo-renshuu #416 and retained it for stitch-orchestrator #252 and #445. Production verification remains pending deployment.
+
+- [x] Verify workflow identity, matching optional skips across APIs, denied state fallback and positive and negative selection controls for both roles (20, 24).
+
+The follow-up passed strict Biome, TypeScript, 1,848 Bun tests and 177 offline PC CI tests. Replayed the four GitHub responses with pull request events and workflow paths. Both workers still require a production deployment.

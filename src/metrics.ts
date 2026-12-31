@@ -7,7 +7,7 @@ import type { Dependency } from "./dependency-review";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
 import { type MergedPull, MergeHistory, mergeFields, nextCursor } from "./merge-history";
 import { waitingOnPC } from "./pc-ci";
-import { ActionsPriority, rollupJobs, successfulRollup } from "./priority-ci";
+import { ActionsPriority, type RollupPolicy, rollupJobs, successfulRollup } from "./priority-ci";
 import { projectMap } from "./project-registry";
 import { type Repo, slug } from "./queue";
 import { apiQuotas } from "./review/api-quotas";
@@ -68,7 +68,7 @@ function mergeMetadata(p: MergedPull): MergedPull {
 }
 
 const rollup = `nodes{commit{oid statusCheckRollup{state contexts(first:100){
- totalCount nodes{__typename ... on CheckRun{name status conclusion} ... on StatusContext{state}}
+ totalCount nodes{__typename ... on CheckRun{name status conclusion checkSuite{workflowRun{event file{path}}}} ... on StatusContext{state}}
 }}}}`;
 const developRef = 'develop:ref(qualifiedName:"refs/heads/develop"){target{oid}}';
 class HintDenied extends Error {
@@ -89,30 +89,38 @@ function developDenied(error: { type?: string; path?: unknown[] }) {
     path.every((part, i) => part === ["repository", "develop", "target", "oid"][i])
   );
 }
+// Accept only paths selected by the optional fragment. Other GraphQL
+// errors must still fail the inventory read, including mixed error lists.
+function rollupField(suffix: unknown[]) {
+  if (!suffix.length) return true;
+  if (suffix[0] === "state") return suffix.length === 1;
+  if (suffix[0] !== "contexts") return false;
+  if (suffix.length === 1 || (suffix.length === 2 && suffix[1] === "totalCount")) return true;
+  if (suffix[1] !== "nodes") return false;
+  if (suffix.length === 2) return true;
+  const index = suffix[2];
+  if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) return false;
+  const fields = suffix.slice(3);
+  if (!fields.length) return true;
+  if (
+    fields.length === 1 &&
+    ["__typename", "name", "status", "conclusion", "state"].some((f) => f === fields[0])
+  )
+    return true;
+  return (
+    fields.every((field, i) => field === ["checkSuite", "workflowRun", "file", "path"][i]) ||
+    (fields.length === 3 &&
+      fields[0] === "checkSuite" &&
+      fields[1] === "workflowRun" &&
+      fields[2] === "event")
+  );
+}
 function rollupDenied(error: { type?: string; path?: unknown[] }) {
   const full = error?.path;
   if (error?.type !== "FORBIDDEN" || !Array.isArray(full)) return false;
   const end = full.indexOf("statusCheckRollup") + 1;
-  if (!end) return false;
+  if (!end || !rollupField(full.slice(end))) return false;
   const path = full.slice(0, end);
-  const suffix = full.slice(end);
-  if (suffix.length) {
-    if (suffix[0] !== "contexts" || suffix.length > 4) return false;
-    if (suffix.length === 2 && suffix[1] !== "nodes" && suffix[1] !== "totalCount") return false;
-    if (
-      suffix.length >= 3 &&
-      (suffix[1] !== "nodes" ||
-        typeof suffix[2] !== "number" ||
-        !Number.isSafeInteger(suffix[2]) ||
-        suffix[2] < 0)
-    )
-      return false;
-    if (
-      suffix.length === 4 &&
-      !["__typename", "name", "status", "conclusion", "state"].includes(String(suffix[3]))
-    )
-      return false;
-  }
   if (
     path.length === 9 &&
     typeof path[3] === "number" &&
@@ -250,14 +258,14 @@ function reconcilePreliminaryConflict(
   };
 }
 
-function ciPassedHead(p: any, required: string[] | null): string | undefined {
+function ciPassedHead(p: any, policy: RollupPolicy): string | undefined {
   const commit = p.commits?.nodes?.[0]?.commit;
-  return commit?.oid === p.headRefOid && successfulRollup(commit?.statusCheckRollup, required)
+  return commit?.oid === p.headRefOid && successfulRollup(commit?.statusCheckRollup, policy)
     ? p.headRefOid
     : undefined;
 }
 
-export function summarize(p: any, repo: Repo, prev?: Row, required = rollupJobs(repo)): Row {
+export function summarize(p: any, repo: Repo, prev?: Row, policy = rollupJobs(repo)): Row {
   const feedback = feedbackSummary(p);
   const rejected = p.reviewDecision === "CHANGES_REQUESTED" || p.labels.nodes.some(rejectionLabel);
   return {
@@ -268,7 +276,7 @@ export function summarize(p: any, repo: Repo, prev?: Row, required = rollupJobs(
     base: p.baseRefName,
     baseSha: p.baseRefOid,
     createdAt: p.createdAt ?? prev?.createdAt,
-    ciPassedHead: ciPassedHead(p, required),
+    ciPassedHead: ciPassedHead(p, policy),
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
@@ -839,7 +847,7 @@ export class Metrics {
     const graphql = (document: string, variables: object) =>
       this.graphql(repo, request, document, variables);
     const managed = !!projectMap(this.db)?.get(repo)?.workflow_sha;
-    const required = rollupJobs(repo, managed, this.#env);
+    const policy = rollupJobs(repo, managed, this.#env);
     let includeRollup = (this.rollupRetry.get(repo) ?? 0) <= Date.now();
     let includeDevelop = (this.developRetry.get(repo) ?? 0) <= Date.now();
     let developOid: string | undefined;
@@ -977,8 +985,7 @@ export class Metrics {
                     queued.updatedAt === p.updatedAt
                   ) {
                     const mergeableChanged = queued.mergeable !== p.mergeable;
-                    const rollupChanged =
-                      ciPassedHead(queued, required) !== ciPassedHead(p, required);
+                    const rollupChanged = ciPassedHead(queued, policy) !== ciPassedHead(p, policy);
                     if (mergeableChanged || rollupChanged) {
                       pending.set(p.number, {
                         ...queued,
@@ -1012,7 +1019,7 @@ export class Metrics {
                 ) {
                   conflictPatches.set(p.number, {
                     conflict: p.mergeable === "CONFLICTING",
-                    ciPassedHead: ciPassedHead(p, required),
+                    ciPassedHead: ciPassedHead(p, policy),
                     target: !includeRollup && !previous.draft ? actionTarget(p) : undefined,
                     sha: p.headRefOid,
                     baseSha: p.baseRefOid,
@@ -1217,7 +1224,7 @@ export class Metrics {
             Date.parse(p.updatedAt) <= Date.parse(previous.updated)
           )
             continue;
-          const baseRow = summarize(p, repo, previous, required);
+          const baseRow = summarize(p, repo, previous, policy);
           baseRow.ciPassedHead ??= hints?.get(p.number);
           const row =
             reusedFiles.has(p.number) &&

@@ -32,16 +32,41 @@ function requiredJobs(repo: string, managed: boolean, env: Env) {
   return required;
 }
 
-// The rollup identifies checks by name. Workflow and run identity are
-// verified independently before merge.
-export function rollupJobs(repo: string, managed = false, env: Env = {}) {
+type Requirements = ReadonlyMap<string, readonly string[]>;
+export type RollupPolicy =
+  | { kind: "unavailable" }
+  | { kind: "unconfigured" }
+  | { kind: "configured"; required: Requirements };
+
+export function rollupJobs(repo: string, managed = false, env: Env = {}): RollupPolicy {
   try {
     const required = requiredJobs(repo, managed, env);
-    return required && Array.from(required.values()).flat();
+    if (!required) return { kind: "unavailable" };
+    return required.size ? { kind: "configured", required } : { kind: "unconfigured" };
   } catch {
     // Invalid CI settings must not prevent inventory synchronization.
-    return null;
+    return { kind: "unavailable" };
   }
+}
+
+type Job = { path: string | undefined; name: string; conclusion: string | null };
+
+// GraphQL and Actions supply different metadata, but the same workflow/job
+// pair must succeed in both. A same-named check elsewhere cannot fill a gap.
+function passingJobs(jobs: Job[], required: Requirements) {
+  const passed = new Map<string | undefined, Set<string>>();
+  for (const { path, name, conclusion } of jobs) {
+    if (typeof name !== "string" || !name) return false;
+    if (conclusion === "skipped" && !(path && required.get(path)?.includes(name))) continue;
+    if (conclusion !== "success" || name === "Await integration") return false;
+    const names = passed.get(path) ?? new Set<string>();
+    names.add(name);
+    passed.set(path, names);
+  }
+  for (const [path, names] of required) {
+    if (!names.every((name) => passed.get(path)?.has(name))) return false;
+  }
+  return passed.size > 0;
 }
 
 type Rollup = {
@@ -49,33 +74,47 @@ type Rollup = {
   contexts?: {
     totalCount: number;
     nodes: (
-      | { __typename: "CheckRun"; name: string; status: string; conclusion: string | null }
+      | {
+          __typename: "CheckRun";
+          name: string;
+          status: string;
+          conclusion: string | null;
+          checkSuite?: {
+            workflowRun?: { event: string; file?: { path: string } | null } | null;
+          } | null;
+        }
       | { __typename: "StatusContext"; state: string }
     )[];
   };
 };
 
-export function successfulRollup(rollup: Rollup | null | undefined, required: string[] | null) {
-  if (!required || rollup?.state !== "SUCCESS") return false;
+export function successfulRollup(rollup: Rollup | null | undefined, policy: RollupPolicy) {
+  if (policy.kind === "unavailable" || rollup?.state !== "SUCCESS") return false;
   const contexts = rollup.contexts;
   const nodes = contexts?.nodes;
   if (!Array.isArray(nodes) || !nodes.length || nodes.length !== contexts?.totalCount) return false;
-  const passed = new Set<string>();
-  let hasChecks = false;
+  const jobs: Job[] = [];
   for (const node of nodes) {
     if (node?.__typename === "StatusContext") {
       if (node.state !== "SUCCESS") return false;
       continue;
     }
-    if (node?.__typename !== "CheckRun" || node.status !== "COMPLETED" || !node.name) return false;
-    hasChecks = true;
-    if (node.conclusion === "SKIPPED" && !required.includes(node.name)) continue;
-    if (node.conclusion !== "SUCCESS" || node.name === "Await integration") return false;
-    passed.add(node.name);
+    if (
+      node?.__typename !== "CheckRun" ||
+      node.status !== "COMPLETED" ||
+      typeof node.conclusion !== "string"
+    )
+      return false;
+    const run = node.checkSuite?.workflowRun;
+    jobs.push({
+      path: run?.event === "pull_request" ? run.file?.path : undefined,
+      name: node.name,
+      conclusion: node.conclusion.toLowerCase(),
+    });
   }
-  // A legacy status alone can signal CI on a status-only project. It
-  // cannot turn an entirely skipped set of checks into a successful run.
-  return (!hasChecks || passed.size > 0) && required.every((name) => passed.has(name));
+  // A legacy status alone can signal CI only on a status-only project.
+  if (!jobs.length) return policy.kind === "unconfigured";
+  return passingJobs(jobs, policy.kind === "configured" ? policy.required : new Map());
 }
 
 // This is a ranking hint only. In particular, it cannot authorize a merge,
@@ -109,11 +148,13 @@ export async function successfulActions(
     latest.set(run.path, Math.max(run.id, latest.get(run.path) ?? 0));
   }
   for (const path of required.keys()) if (!latest.has(path)) return false;
+  const results: Job[] = [];
   for (const run of runs) {
     if (latest.get(run.path) !== run.id) continue;
     if (
       run.status !== "completed" ||
-      run.conclusion !== "success" ||
+      (run.conclusion !== "success" &&
+        !(run.conclusion === "skipped" && !required.has(run.path))) ||
       !Number.isSafeInteger(run.run_attempt) ||
       run.run_attempt < 1 ||
       !matchesRunPR(run, pr, base, head)
@@ -122,25 +163,19 @@ export async function successfulActions(
     const response = await actions.jobs(run.id);
     const jobs = response?.jobs;
     if (!Array.isArray(jobs) || !jobs.length || jobs.length !== response.total_count) return false;
-    const expected = required.get(run.path);
-    const passed = new Set<string>();
     for (const job of jobs) {
       if (
         job?.run_id !== run.id ||
         job.run_attempt !== run.run_attempt ||
         job.head_sha !== head ||
         job.status !== "completed" ||
-        typeof job.name !== "string" ||
-        !job.name
+        (run.conclusion === "skipped" && job.conclusion !== "skipped")
       )
         return false;
-      if (job.conclusion === "skipped" && expected && !expected.includes(job.name)) continue;
-      if (job.conclusion !== "success" || job.name === "Await integration") return false;
-      passed.add(job.name);
+      results.push({ path: run.path, name: job.name, conclusion: job.conclusion });
     }
-    if (!passed.size || expected?.some((name) => !passed.has(name))) return false;
   }
-  return true;
+  return passingJobs(results, required);
 }
 
 const concurrency = 3;

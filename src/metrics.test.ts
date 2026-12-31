@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { checkRun, rollup } from "./fixtures/ci-rollup";
 import { registeredProject } from "./fixtures/project";
 import { Metrics, summarize } from "./metrics";
 import type { Repo } from "./queue";
@@ -2309,16 +2310,6 @@ test("lightweight open-PR scan retries older PRs with incomplete file pagination
   expect(moreFilesCallsPoll3).toBe(0);
 });
 
-const checkRun = (name = "Verify", conclusion = "SUCCESS") => ({
-  __typename: "CheckRun",
-  name,
-  status: "COMPLETED",
-  conclusion,
-});
-function rollup(state = "SUCCESS", nodes: unknown[] = [checkRun()]) {
-  return { state, contexts: { totalCount: nodes.length, nodes } };
-}
-
 test("a successful rollup needs actual CI, including every configured job", () => {
   const pr = makePR(615);
   const hint = (project: string, statusCheckRollup: unknown) =>
@@ -2329,7 +2320,8 @@ test("a successful rollup needs actual CI, including every configured job", () =
       },
       project,
     ).ciPassedHead;
-  const skip = checkRun("verify", "SKIPPED");
+  const verify = (result = "SUCCESS") => checkRun("verify", result, "deployment-persistence.yml");
+  const skip = verify("SKIPPED");
   const optional = checkRun("Production health", "SKIPPED");
   const status = { __typename: "StatusContext", state: "SUCCESS" };
   for (const invalid of [
@@ -2338,22 +2330,38 @@ test("a successful rollup needs actual CI, including every configured job", () =
     rollup("SUCCESS", [skip, optional]),
     rollup("SUCCESS", [skip, checkRun("Preview"), status]),
     rollup("SUCCESS", [checkRun("Preview")]),
-    rollup("SUCCESS", [{ ...checkRun("verify"), status: "IN_PROGRESS" }]),
-    rollup("SUCCESS", [checkRun("verify", "NEUTRAL")]),
-    { state: "SUCCESS", contexts: { totalCount: 2, nodes: [checkRun("verify")] } },
+    rollup("SUCCESS", [checkRun("verify")]),
+    rollup("SUCCESS", [{ ...verify(), checkSuite: null }]),
+    rollup("SUCCESS", [
+      {
+        ...verify(),
+        checkSuite: { workflowRun: { ...verify().checkSuite.workflowRun, event: "push" } },
+      },
+    ]),
+    rollup("SUCCESS", [{ ...verify(), status: "IN_PROGRESS" }]),
+    rollup("SUCCESS", [verify("NEUTRAL")]),
+    { state: "SUCCESS", contexts: { totalCount: 2, nodes: [verify()] } },
   ])
     expect(hint("spoty-stats", invalid)).toBeUndefined();
-  expect(hint("spoty-stats", rollup("SUCCESS", [checkRun("verify"), optional]))).toBe(
-    pr.headRefOid,
-  );
+  expect(hint("spoty-stats", rollup("SUCCESS", [verify(), optional]))).toBe(pr.headRefOid);
   const build = "Build and smoke test container";
   const control = "stitch-orchestrator";
   expect(
-    hint(control, rollup("SUCCESS", [checkRun(), checkRun(build, "SKIPPED")])),
+    hint(
+      control,
+      rollup("SUCCESS", [checkRun(), checkRun(build, "SKIPPED", "container-release.yml")]),
+    ),
   ).toBeUndefined();
-  expect(hint(control, rollup("SUCCESS", [checkRun(), checkRun(build), optional]))).toBe(
-    pr.headRefOid,
-  );
+  expect(
+    hint(
+      control,
+      rollup("SUCCESS", [
+        checkRun(),
+        checkRun(build, "SUCCESS", "container-release.yml"),
+        optional,
+      ]),
+    ),
+  ).toBe(pr.headRefOid);
   expect(hint("new-import", rollup("SUCCESS", [status]))).toBe(pr.headRefOid);
   expect(hint("new-import", rollup("SUCCESS", [status, skip]))).toBeUndefined();
   expect(hint("new-import", rollup("SUCCESS", [checkRun("Await integration")]))).toBeUndefined();
@@ -2362,21 +2370,24 @@ test("a successful rollup needs actual CI, including every configured job", () =
 test("full inventory honors managed and explicitly configured jobs together", async () => {
   const db = new Database(":memory:");
   registeredProject(db, "sample-app");
-  const metrics = new Metrics(db, { SAMPLE_APP_CI_JOBS: "Tests" });
-  const checks = [checkRun("Tests"), checkRun("Stitch verify")];
-  const pulls = [checks.slice(0, 1), checks.slice(1), checks].map((jobs, i) => {
-    const p = makePR(20 + i);
-    return {
-      ...p,
-      commits: {
-        totalCount: 1,
-        nodes: [{ commit: { oid: p.headRefOid, statusCheckRollup: rollup("SUCCESS", jobs) } }],
-      },
-    };
-  });
+  const metrics = new Metrics(db, { SAMPLE_APP_CI_JOBS: "Stitch verify" });
+  const checks = [checkRun("Stitch verify"), checkRun("Stitch verify", "SUCCESS", "stitch-ci.yml")];
+  const pulls = [checks.slice(0, 1), checks.slice(1), checks, [checks[0], checks[0]]].map(
+    (jobs, i) => {
+      const p = makePR(20 + i);
+      return {
+        ...p,
+        commits: {
+          totalCount: 1,
+          nodes: [{ commit: { oid: p.headRefOid, statusCheckRollup: rollup("SUCCESS", jobs) } }],
+        },
+      };
+    },
+  );
   await metrics.sync("sample-app", (async (_url: unknown, init: RequestInit) => {
     const { query } = JSON.parse(String(init.body));
     expect(query).toContain("contexts(first:100)");
+    expect(query).toContain("workflowRun{event file{path}}");
     return pageResponse(pulls);
   }) as typeof fetch);
   expect(
@@ -2450,8 +2461,31 @@ test("a denied optional CI rollup retries the same page without partial data, on
     [repo, 100, null, false],
     ["spoty-stats", 50, null, true],
   ]);
+  for (const suffix of [
+    ["state"],
+    ["contexts", "nodes", 0, "checkSuite", "workflowRun", "file", "path"],
+  ]) {
+    const fallback = new Metrics(new Database(":memory:"));
+    const queries: boolean[] = [];
+    await fallback.sync(repo, (async (_url: unknown, init: RequestInit) => {
+      const hint = JSON.parse(String(init.body)).query.includes("statusCheckRollup");
+      queries.push(hint);
+      if (hint)
+        return Response.json({ errors: [{ ...denied, path: [...denied.path, ...suffix] }] });
+      return pageResponse([makePR(8)]);
+    }) as typeof fetch);
+    expect(queries).toEqual([true, false]);
+    expect(fallback.rows().map((r) => r.num)).toEqual([8]);
+  }
   for (const errors of [
     [denied, { type: "FORBIDDEN", path: ["repository"] }],
+    [{ ...denied, path: [...denied.path, "state", "unrelated"] }],
+    [
+      {
+        ...denied,
+        path: [...denied.path, "contexts", "nodes", 0, "checkSuite", "workflowRun", "secret"],
+      },
+    ],
     [{ ...denied, type: "NOT_FOUND" }],
     [{ type: "FORBIDDEN", path: ["repository", "statusCheckRollup"] }],
     [denied],
@@ -2467,6 +2501,48 @@ test("a denied optional CI rollup retries the same page without partial data, on
     expect(tries).toBe(errors.length === 1 && errors[0] === denied ? 2 : 1);
     expect(other.rows()).toEqual([]);
   }
+});
+
+test("a denied rollup state on an individual refresh retries without trusting partial data", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db, {});
+  const initial = makePR(8, {
+    updatedAt: new Date(baseTime - 600_000).toISOString(),
+    baseRefOid: "base-8",
+  });
+  await metrics.sync(repo, (async () => pageResponse([initial])) as unknown as typeof fetch);
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
+  const changed = { ...initial, headRefOid: "new-head" };
+  const attempts: boolean[] = [];
+  await metrics.sync(repo, (async (_url: unknown, init: RequestInit) => {
+    const { query } = JSON.parse(String(init.body));
+    if (query.includes("query OpenPRConflicts")) return pageResponse([changed]);
+    if (!query.includes("query PR(")) return pageResponse([initial]);
+    const hint = query.includes("statusCheckRollup");
+    attempts.push(hint);
+    return Response.json({
+      data: { repository: { pullRequest: hint ? initial : changed } },
+      errors: hint
+        ? [
+            {
+              type: "FORBIDDEN",
+              path: [
+                "repository",
+                "pullRequest",
+                "commits",
+                "nodes",
+                0,
+                "commit",
+                "statusCheckRollup",
+                "state",
+              ],
+            },
+          ]
+        : [],
+    });
+  }) as typeof fetch);
+  expect(attempts).toEqual([true, false]);
+  expect(metrics.pullRows(repo, 8)[0].sha).toBe("new-head");
 });
 
 test("inventory notices a new develop tip even when an open PR and its recorded base are unchanged", async () => {
