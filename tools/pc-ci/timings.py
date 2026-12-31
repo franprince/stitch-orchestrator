@@ -7,6 +7,48 @@ import subprocess
 import time
 
 
+def parse_timing(msg):
+    if not isinstance(msg, str) or not msg.startswith("Stitch timing "):
+        return None
+    try:
+        event = json.loads(msg[14:])
+        if not isinstance(event, dict):
+            return None
+        if not isinstance(event["runner"], str) or not isinstance(event["phase"], str):
+            return None
+        return event
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def run_jobs_path(row):
+    target, repo = row.get("target"), row.get("repo")
+    if not isinstance(target, str) or not isinstance(repo, str):
+        return None
+    run = re.fullmatch(r"stitch-(?:pc|direct)-(\d+)", target)
+    if not run or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        return None
+    return f"repos/{repo}/actions/runs/{run[1]}/jobs?filter=all&per_page=100"
+
+
+def fetch_run_jobs(path, *, timeout=30, stderr=None):
+    try:
+        pages = subprocess.check_output(
+            ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp", path],
+            timeout=timeout, stderr=stderr)
+        data = json.loads(pages)
+        if not isinstance(data, list):
+            return []
+        jobs = []
+        for page in data:
+            if not isinstance(page, dict) or not isinstance(page["jobs"], list):
+                return []
+            jobs.extend(page["jobs"])
+        return jobs
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        return []
+
+
 def windows(events, start, end):
     totals = {"throttled": 0, "paused": 0}
     state = "running"  # VM admission requires the supervisor's open gate.
@@ -34,12 +76,9 @@ def reports(lines, current_unit=None):
         if change:
             transitions.setdefault(unit, []).append(
                 (int(entry["__MONOTONIC_TIMESTAMP"]) / 1e6, change[1]))
-        if msg.startswith("Stitch timing "):
-            try:
-                event = json.loads(msg[14:])
-                jobs.setdefault((unit, event["runner"]), {})[event["phase"]] = event
-            except (ValueError, KeyError, TypeError):
-                continue
+        event = parse_timing(msg)
+        if event is not None:
+            jobs.setdefault((unit, event["runner"]), {})[event["phase"]] = event
     for (unit, name), phases in jobs.items():
         if "jit" not in phases:
             continue
@@ -118,18 +157,10 @@ def main():
                                     "-o", "json", "--since", args.since])
     cache = {}
     for row in reports(data.splitlines()):
-        run = re.fullmatch(r"stitch-(?:pc|direct)-(\d+)", row["target"])
-        if args.actions and run and re.fullmatch(r"[\w.-]+/[\w.-]+", row["repo"]):
-            path = f'repos/{row["repo"]}/actions/runs/{run[1]}/jobs?filter=all&per_page=100'
+        path = run_jobs_path(row) if args.actions else None
+        if path:
             if path not in cache:
-                cache[path] = []
-                try:
-                    pages = subprocess.check_output(
-                        ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp", path],
-                        timeout=30)
-                    cache[path] = [j for page in json.loads(pages) for j in page["jobs"]]
-                except (OSError, subprocess.SubprocessError, ValueError, KeyError):
-                    pass
+                cache[path] = fetch_run_jobs(path)
             enrich(row, cache[path])
             if "job_id" not in row:
                 row["actions"] = "unavailable"

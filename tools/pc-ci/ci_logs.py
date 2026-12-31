@@ -6,7 +6,7 @@ import re
 import subprocess
 import time
 
-from timings import enrich, reports
+from timings import enrich, fetch_run_jobs, parse_timing, reports, run_jobs_path
 
 HOME = Path(__file__).resolve().parent
 EVENT = re.compile(
@@ -25,15 +25,12 @@ def collect(lines, unit):
     for line in lines:
         entry = json.loads(line)
         msg = entry.get("MESSAGE")
-        if isinstance(msg, str) and msg.startswith("Stitch timing "):
-            try:
-                record = json.loads(msg[14:])
-                name, phase = record["runner"], record["phase"]
-                if (re.fullmatch(r"stitch-[0-9a-f]{16}", name)
-                        and phase in ("jit", "prepare", "vm", "exit", "cleanup", "end")):
-                    events.append([int(entry["__REALTIME_TIMESTAMP"]) // 1000, f"{name} · {phase}"])
-            except (ValueError, KeyError, TypeError):
-                continue
+        record = parse_timing(msg)
+        if record is not None:
+            name, phase = record["runner"], record["phase"]
+            if (re.fullmatch(r"stitch-[0-9a-f]{16}", name)
+                    and phase in ("jit", "prepare", "vm", "exit", "cleanup", "end")):
+                events.append([int(entry["__REALTIME_TIMESTAMP"]) // 1000, f"{name} · {phase}"])
         elif isinstance(msg, str) and EVENT.fullmatch(msg):
             events.append([int(entry["__REALTIME_TIMESTAMP"]) // 1000, msg])
     rows = list(reports(lines, unit))[-30:]
@@ -44,19 +41,15 @@ def actions(data, cache):
     remaining = 3
     for row in data["jobs"]:
         key = row["runner"]
-        run = re.fullmatch(r"stitch-(?:pc|direct)-(\d+)", row["target"])
-        if not run or not row.get("runner_id") or not re.fullmatch(r"[\w.-]+/[\w.-]+", row["repo"]):
+        path = run_jobs_path(row)
+        if not path or not row.get("runner_id"):
             continue
         previous = cache.get(key, {})
         if remaining and not previous.get("conclusion"):
             remaining -= 1
-            path = f'repos/{row["repo"]}/actions/runs/{run[1]}/jobs?filter=all&per_page=100'
+            enriched = row.copy()
             try:
-                pages = subprocess.check_output(
-                    ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp", path],
-                    timeout=10, stderr=subprocess.DEVNULL)
-                enriched = row.copy()
-                enrich(enriched, [j for page in json.loads(pages) for j in page["jobs"]])
+                enrich(enriched, fetch_run_jobs(path, timeout=10, stderr=subprocess.DEVNULL))
                 if "job_id" in enriched:
                     previous = {k:v for k,v in enriched.items() if k not in row}
                     previous["steps"] = previous["steps"][:80]
@@ -64,7 +57,7 @@ def actions(data, cache):
                         step["name"] = step["name"][:160]
                     previous["job"] = previous["job"][:160]
                     cache[key] = previous
-            except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError):
                 pass
         row.update(previous)
     for row in data["jobs"]:
