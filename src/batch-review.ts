@@ -122,7 +122,7 @@ type BatchReviewOptions = {
   timeoutMs?: number;
   syncConcurrency?: number;
   env?: Record<string, string | undefined>;
-  client?: (repo: Repo) => API;
+  client?: never;
   now?: () => number;
   request?: never;
   credentials?: never;
@@ -156,6 +156,9 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   if (rawOptions.request !== undefined) {
     throw Error("Routine transport cannot be substituted");
   }
+  if (rawOptions.client !== undefined) {
+    throw Error("GitHub client cannot be substituted");
+  }
   const { q, repos } = options;
   const env = options.env ?? process.env;
   const maxConcurrent = Math.max(
@@ -172,9 +175,8 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
     1,
     Math.floor(options.syncConcurrency ?? Math.max(1, repos.length)),
   );
-  const getClient =
-    options.client ??
-    ((r: Repo) => (process.env.GITHUB_TOKEN ? github(r, timeoutMs) : githubCli(r, timeoutMs)));
+  const getClient = (r: Repo) =>
+    process.env.GITHUB_TOKEN ? github(r, timeoutMs) : githubCli(r, timeoutMs);
   const getNow = options.now ?? Date.now;
   ensureDispatchHistoryTable(q.db);
 
