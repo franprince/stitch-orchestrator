@@ -6239,7 +6239,7 @@ test("a completed task still occupies batch space while its PR is open", async (
   expect(s.events).toContain("start");
 });
 
-test("Bookmark Save rotates pending and approved visits behind selected members when the queue is saturated", async () => {
+test("Bookmark Save finishes its selected PR, then collects no more sources than fit in one batch", async () => {
   const s = parallelFixture(7);
   const project = "bookmark-save",
     effects = new LoopEffects(s.db);
@@ -6274,6 +6274,7 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
     writer: undefined,
+    batchSize: () => 3,
     env: {
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
@@ -6292,7 +6293,7 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
     return { action: "hold", note: "waiting", pending: true };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
-  const next = async () => {
+  const next = async (expected: number) => {
     seen.length = 0;
     let claims = 0;
     await cycle.advance({
@@ -6304,11 +6305,16 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
       claimReview: () => ++claims <= 4,
       current: () => true,
     });
-    expect(claims).toBe(4);
+    expect(claims).toBe(expected);
     return [...seen];
   };
-  expect(await next()).toEqual([8, 9, 10, 11]);
-  expect(await next()).toEqual([8, 9, 12, 13]);
+  expect(await next(1)).toEqual([8]);
+  expect(await next(1)).toEqual([8]);
+  rows.find((r) => r.num === 8)!.state = "CLOSED";
+  s.board.tasks = s.board.tasks.filter((t) => t.pr !== 8);
+  // A failed read of 11 starts nothing, so 12 can complete the batch.
+  expect(await next(4)).toEqual([9, 10, 11, 12]);
+  expect((await next(3)).toSorted((a, b) => a - b)).toEqual([9, 10, 12]);
   expect(s.fired).toEqual([]);
   expect(s.messages).toEqual([]);
 });
@@ -6474,7 +6480,7 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
   }
 });
 
-function bookmarkCodexRotation(project = "bookmark-save") {
+function bookmarkCodexRotation(project = "bookmark-save", batchSize = 4) {
   const s = parallelFixture(10);
   registeredProject(s.db, project, s.board.workspace);
   const effects = new LoopEffects(s.db);
@@ -6504,7 +6510,7 @@ function bookmarkCodexRotation(project = "bookmark-save") {
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
     writer: undefined,
-    batchSize: () => 4,
+    batchSize: () => batchSize,
     env: {
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
@@ -6735,12 +6741,23 @@ test("a compatible group reaches selection before an unrelated repair can take t
       };
       return { action: "hold", note: t.title };
     };
-    await tick(mode === "ready" ? 4 : 3);
+    await tick(mode === "ready" ? 4 : mode === "reserved" ? 1 : 3);
     expect(selected, mode).toEqual(
-      mode === "ready" ? [8, 9, 11, 12] : mode === "changed" ? [8, 9] : [],
+      mode === "ready"
+        ? [8, 9, 11, 12]
+        : mode === "changed"
+          ? [8, 9]
+          : mode === "reserved"
+            ? [9]
+            : [],
     );
     expect(s.messages, mode).toHaveLength(selected.length ? 0 : 1);
     if (mode === "ready") {
+      // The repair waits until the selected batch leaves the queue.
+      await tick(4);
+      expect(s.messages).toHaveLength(0);
+      for (const row of rows) if (selected.includes(row.num)) row.state = "CLOSED";
+      s.board.tasks = s.board.tasks.filter((t) => !selected.includes(t.pr!));
       await tick(1);
       expect(s.messages).toHaveLength(1);
     }
@@ -7123,7 +7140,7 @@ test("oldest open PRs get the first pass, then untouched sources advance through
   }
 });
 
-test("a passive individual yields to the next approved PR in the same turn", async () => {
+test("a passive individual yields to the next approved PR, while a quota wait keeps its turn", async () => {
   for (const queued of [true, false]) {
     const { s, project, review, effects, tick } = bookmarkCodexRotation();
     const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
@@ -7135,11 +7152,11 @@ test("a passive individual yields to the next approved PR in the same turn", asy
       if (t.pr === 9) group!.individual(9, head);
       return { action: "hold", note: "Esperando evidencia.", queued: t.pr === 8 && queued };
     };
-    await tick(2);
-    expect(visited).toEqual([8, 9]);
+    await tick(queued ? 1 : 2);
+    expect(visited).toEqual(queued ? [8] : [8, 9]);
     const next = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
-    expect(next.solo(8, head)).toBeFalse();
-    expect(next.solo(9, head)).toBeTrue();
+    expect(next.solo(8, head)).toBe(queued);
+    expect(next.solo(9, head)).toBe(!queued);
   }
 });
 test("the open PR limit defers automatic task creation and resumes after the backlog drains", async () => {
@@ -7343,7 +7360,7 @@ test("a verified solo handoff reaches the writer before unrelated inspections", 
   expect(s.db.query("SELECT key FROM loop_approvals").values()).toEqual([[project + "/9/" + head]]);
 });
 
-test("an accepted write waits for its poll without inspecting the same revision or dropping the selection", async () => {
+test("an accepted write waits for its poll without reviewing another PR or dropping the selection", async () => {
   const { s, effects, project, rows, tick, insert } = bookmarkCodexRotation();
   for (const row of rows) row.createdAt = "2026-12-12T00:00:00Z";
   const boot = () => new ProjectBatch(s.db, effects, project, "w", 1, () => true);
@@ -7358,7 +7375,7 @@ test("an accepted write waits for its poll without inspecting the same revision 
     retainTurn: true,
   };
   savePRBlock(s.db, project, 8, head, block, Date.now());
-  expect(await tick()).toEqual([9, 10, 11, 12]);
+  expect(await tick(0)).toEqual([]);
   expect(boot().solo(8, head)).toBeTrue();
   savePRBlock(s.db, project, 8, head, { ...block, retryAt: Date.now() - 1 }, Date.now());
   expect((await tick())[0]).toBe(8);
@@ -7576,12 +7593,14 @@ test("a new finishing review delays a repair for one pass only and leaves approv
       }
       return { action: "hold", queued: t.pr === 8, note: "waiting" };
     };
-    const fresh = mode === "renew" || mode === "updated";
-    await tick(fresh ? 2 : 3);
-    expect(visited, mode).toEqual(fresh ? [8, 9] : [8, 9, 10]);
-    expect(s.messages, mode).toHaveLength(fresh ? 0 : 1);
+    // An individual already selected finishes before any sibling or repair.
+    const selected = mode === "updated" || mode === "existing";
+    const fresh = mode === "renew";
+    await tick(selected ? 1 : fresh ? 2 : 3);
+    expect(visited, mode).toEqual(selected ? [8] : fresh ? [8, 9] : [8, 9, 10]);
+    expect(s.messages, mode).toHaveLength(mode === "passive" ? 1 : 0);
     if (fresh) {
-      await tick(1);
+      await tick(2);
       expect(s.messages, mode).toHaveLength(1);
     }
   }
@@ -7692,5 +7711,93 @@ test("only a completed review without a verdict yields its individual turn witho
     expect(s.pr.merged).toBeFalse();
     expect(s.events).toEqual([]);
     expect(await s.take()).toBeNull();
+  }
+});
+
+test("a project finishes one PR before reviewing the next, across restarts and new commits", async () => {
+  for (const project of [ownRepo, "bookmark-save", "new-import"]) {
+    const s = bookmarkCodexRotation(project, 1);
+    for (const row of s.rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+    const visited: number[] = [];
+    let state: object = { pending: true };
+    s.review.inspect = async (_repo, _board, t) => {
+      visited.push(t.pr!);
+      return { action: "hold", note: "Reviewing", ...(t.pr === 9 ? {} : state) };
+    };
+    const pass = async (expected: number[]) => {
+      visited.length = 0;
+      await s.tick(expected.length);
+      expect(visited, project).toEqual(expected);
+    };
+    await pass([8]);
+    // A sync changes the head. The PR keeps its turn.
+    s.rows.find((r) => r.num === 8)!.sha = "9".repeat(40);
+    state = { retainTurn: true };
+    await pass([8]);
+    expect(s.s.board.tasks.find((t) => t.pr === 10)?.progress).toContain("#8");
+    // Merged. The next one has nothing to do, so the one after it takes the turn.
+    s.rows.find((r) => r.num === 8)!.state = "MERGED";
+    s.s.board.tasks = s.s.board.tasks.filter((t) => t.pr !== 8);
+    await pass([9, 10]);
+    await pass([10]);
+    // A manual hold or 45 minutes without progress releases the project.
+    savePRBlock(s.s.db, project, 10, head, { reason: "Manual", manual: true }, Date.now());
+    await pass([11]);
+    s.s.db.run("UPDATE project_batch_state SET data=json_set(data,'$.turn[0].since',?)", [
+      Date.now() - 46 * 60000,
+    ]);
+    await pass([12]);
+  }
+});
+
+test("an outdated protected PR asks for a sync before spending a review", async () => {
+  for (const mode of ["stale", "current", "finding", "other project"]) {
+    const s = reviewFixture();
+    const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+    const row = JSON.parse(
+      s.db.query<{ data: string }, []>("SELECT data FROM metrics WHERE num=8").get()!.data,
+    );
+    if (mode === "finding") row.codexReview = "FINDINGS";
+    const client = s.cycle.client!;
+    const old = "c".repeat(40);
+    s.cycle.client = (r, n, h) => async (path, method, data) => {
+      if (path === "compare/" + old + "..." + base + "?per_page=1")
+        return {
+          base_commit: { sha: old },
+          merge_base_commit: { sha: old },
+          status: "ahead",
+          behind_by: 0,
+          ahead_by: 1,
+          files: [],
+        };
+      const value = await client(r, n, h)(path, method, data);
+      return path === "pulls/8" && mode !== "current"
+        ? { ...value, base: { ...value.base, sha: old } }
+        : value;
+    };
+    const result = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      false,
+      () => true,
+      async () => true,
+      {
+        claimRefresh: () => true,
+        access: {
+          protectedPR: mode !== "other project",
+          externalWriter: false,
+          handoff: true,
+          combine: false,
+          synchronize: false,
+        },
+      },
+    );
+    expect(result.synchronize, mode).toBe(mode === "stale" ? true : undefined);
+    if (mode === "stale") {
+      expect(result).toMatchObject({ action: "hold", retainTurn: true });
+      expect(s.body()).toBeUndefined();
+    } else expect(s.body(), mode).toBeDefined();
   }
 });

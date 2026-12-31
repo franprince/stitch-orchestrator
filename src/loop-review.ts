@@ -35,6 +35,7 @@ type ReviewResult = {
   queued?: boolean;
   progress?: boolean;
   retainTurn?: boolean;
+  synchronize?: boolean;
   revision?: string;
   base?: string;
   regression?: Regression;
@@ -474,6 +475,24 @@ export class LoopReview {
       finding ||
       reviewStatus(row).blocked ||
       feedback.requested;
+    // A review of an outdated branch would have to run again after its sync.
+    // Ask the protected writer to update an unblocked PR first. This grants
+    // neither approval nor any other write.
+    if (
+      protectedPR &&
+      target !== base &&
+      routine &&
+      !blocked &&
+      !inactive &&
+      !reviewOnly &&
+      !admissionOnly &&
+      !repairOnly &&
+      row.scope?.status === "ok"
+    )
+      return {
+        ...retain("Se actualizará la rama con develop antes de revisarla."),
+        synchronize: true,
+      };
     const assessment = {
       task,
       regression,

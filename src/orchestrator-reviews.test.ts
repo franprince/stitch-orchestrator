@@ -1197,3 +1197,200 @@ test("a live bot review retains the turn even before GraphQL reports it", async 
     expect(state.writes).toEqual([]);
   }
 });
+
+const reviewed = "d".repeat(40);
+const origin = "e".repeat(40);
+const blob = (digit: string) => digit.repeat(40);
+function summaryFor(commit: string, findings = false, status = "completed") {
+  return {
+    id: 10,
+    user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+    body:
+      "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+      JSON.stringify({
+        code_review: {
+          status,
+          commit_sha: commit,
+          has_any_findings: findings,
+          has_unresolved_findings: findings,
+        },
+      }) +
+      " -->",
+  };
+}
+
+// The approved revision changed loops.js. Develop then changed another file
+// and GitHub merged it into the PR without another edit.
+function synchronized() {
+  const ctx = automatic();
+  const { manual, state, hooks } = ctx;
+  state.reviews = [];
+  state.comments = [summaryFor(reviewed)];
+  const file = (path: string, digit: string, mode = "100644") => ({
+    path,
+    mode,
+    type: "blob",
+    sha: blob(digit),
+  });
+  const loops = "src/ui/loops.js";
+  const trees: Record<string, { truncated: boolean; tree: ReturnType<typeof file>[] }> = {
+    [origin]: { truncated: false, tree: [file(loops, "1"), file("src/a.ts", "2")] },
+    [reviewed]: { truncated: false, tree: [file(loops, "3"), file("src/a.ts", "2")] },
+    [hooks.base]: { truncated: false, tree: [file(loops, "1"), file("src/a.ts", "4")] },
+    [sha]: { truncated: false, tree: [file(loops, "3"), file("src/a.ts", "4")] },
+  };
+  const proof = { headBase: hooks.base, trees, file, loops, reads: 0, error: 0 };
+  const inner = manual.client(num);
+  manual.client = () => async (path, method, body) => {
+    if (
+      path === "compare/" + hooks.base + "..." + sha + "?per_page=1" &&
+      proof.headBase !== hooks.base
+    )
+      return { base_commit: { sha: hooks.base }, merge_base_commit: { sha: proof.headBase } };
+    if (path === "compare/" + hooks.base + "..." + reviewed + "?per_page=1")
+      return { base_commit: { sha: hooks.base }, merge_base_commit: { sha: origin } };
+    const match = /^git\/trees\/([a-f0-9]{40})\?recursive=1$/.exec(path);
+    if (match) {
+      proof.reads++;
+      if (proof.error) throw new GitHubError(proof.error, "GET", path);
+      return trees[match[1]];
+    }
+    return inner(path, method, body);
+  };
+  const ready: Row = { ...linked, codexReview: undefined };
+  return { ...ctx, proof, ready };
+}
+const request = [["POST", "issues/32/comments", { body: "@codex review" }]];
+
+test("a clean review survives a develop sync that leaves the PR's change identical", async () => {
+  const { manual, state, proof, ready } = synchronized();
+  expect(await manual.advance(ready, authorized, allowScope)).toBe("merged");
+  expect(state.writes).toEqual([[num, sha]]);
+  // The comparison is immutable, so the check after CI reuses it.
+  expect(proof.reads).toBe(4);
+});
+
+test("a carried review still needs both CI jobs on the new head", async () => {
+  const { manual, state, runs, jobs, ready } = synchronized();
+  runs[0].status = "in_progress";
+  expect(await manual.advance(ready, authorized, allowScope)).toBe("checking");
+  runs[0].status = "completed";
+  jobs[1].conclusion = "failure";
+  expect(await manual.advance(ready, authorized, allowScope)).toBe("ci_failed");
+  expect(state.writes).toEqual([]);
+});
+
+test("any doubt about the synchronized change asks for a new review", async () => {
+  const cases: Record<string, (ctx: ReturnType<typeof synchronized>) => void> = {
+    "the PR changed": ({ proof }) => {
+      proof.trees[sha].tree[0] = proof.file(proof.loops, "5");
+    },
+    "an extra file changed": ({ proof }) => {
+      proof.trees[sha].tree.push(proof.file("src/extra.ts", "6"));
+    },
+    "the mode changed": ({ proof }) => {
+      proof.trees[sha].tree[0] = proof.file(proof.loops, "3", "100755");
+    },
+    "a merge discarded develop": ({ proof }) => {
+      proof.trees[sha].tree[1] = proof.file("src/a.ts", "2");
+    },
+    "develop touched the same file": ({ proof, hooks }) => {
+      proof.trees[hooks.base].tree[0] = proof.file(proof.loops, "7");
+      proof.trees[sha].tree[0] = proof.file(proof.loops, "8");
+    },
+    "the head lacks the live base": ({ proof }) => {
+      proof.headBase = origin;
+    },
+    "a truncated tree": ({ proof }) => {
+      proof.trees[origin].truncated = true;
+    },
+    "a refused tree": ({ proof }) => {
+      proof.error = 404;
+    },
+    "earlier findings": ({ state }) => {
+      state.comments = [summaryFor(reviewed, true)];
+    },
+    "an unfinished earlier review": ({ state }) => {
+      state.comments = [summaryFor(reviewed, false, "running")];
+    },
+    "an untrusted summary": ({ state }) => {
+      state.comments = [{ ...summaryFor(reviewed), user: { login: "someone", type: "User" } }];
+    },
+    "an earlier inconclusive review": ({ state }) => {
+      state.reviews = [
+        {
+          id: 8,
+          user: summaryFor(reviewed).user,
+          state: "COMMENTED",
+          commit_id: reviewed,
+          body: "Look again",
+        },
+      ];
+    },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const ctx = synchronized();
+    change(ctx);
+    const result = await ctx.manual.advance(ctx.ready, authorized, allowScope);
+    expect({ name, result, writes: ctx.state.writes }).toEqual({
+      name,
+      result: "sent",
+      writes: request,
+    });
+  }
+});
+
+test("feedback on the synchronized head always overrides the earlier review", async () => {
+  // A review already requested for this head must finish.
+  const asked = synchronized();
+  expect((await asked.manual.send(num, sha, authorized)).result).toBe("sent");
+  expect(await asked.manual.advance(asked.ready, authorized, allowScope)).toBe("waiting");
+  expect(asked.state.writes).toEqual(request);
+
+  // Objections arriving during CI stop the merge.
+  for (const variant of ["findings", "running", "changes", "develop"] as const) {
+    const { manual, state, hooks, ready } = synchronized();
+    hooks.afterCI = () => {
+      if (variant === "findings") state.comments = [summaryFor(sha, true)];
+      if (variant === "running") state.comments = [summaryFor(sha, false, "running")];
+      if (variant === "changes")
+        state.reviews = [{ id: 9, state: "CHANGES_REQUESTED", user: { login: "owner" } }];
+      if (variant === "develop") hooks.base = other;
+    };
+    const result = await manual.advance(ready, authorized, allowScope);
+    expect({ variant, result, writes: state.writes }).toEqual({
+      variant,
+      result: "stale",
+      writes: [],
+    });
+  }
+});
+
+test("a temporary failure neither requests a review nor records a comparison", async () => {
+  const { manual, state, proof, ready } = synchronized();
+  proof.error = 502;
+  await expect(manual.advance(ready, authorized, allowScope)).rejects.toThrow("HTTP 502");
+  expect(state.writes).toEqual([]);
+  proof.error = 0;
+  expect(await manual.advance(ready, authorized, allowScope)).toBe("merged");
+});
+
+test("the review client reads only complete trees of exact commits", async () => {
+  const api = orchestratorReviewAPI(num);
+  for (const path of ["git/trees/develop?recursive=1", "git/trees/" + sha, "git/commits/" + sha])
+    await expect(api(path)).rejects.toThrow("Invalid orchestrator review operation");
+});
+
+test("a sync before the review never requests a review or merges", async () => {
+  for (const stale of [true, false]) {
+    const { manual, state, hooks } = automatic();
+    if (stale) state.pull.base = { ref: "develop", sha: other };
+    const updates: unknown[] = [];
+    manual.refreshPull = async (n, head) => updates.push([n, head]);
+    for (const codexReview of ["CLEAN", undefined] as const)
+      await manual.advance({ ...linked, codexReview }, authorized);
+    expect(updates).toEqual(stale ? [[num, sha]] : []);
+    expect(state.writes).toEqual([]);
+    expect(hooks.base).not.toBe(other);
+  }
+});

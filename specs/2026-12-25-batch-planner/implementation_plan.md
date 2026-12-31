@@ -97,3 +97,11 @@ Fran authorized a 15-second retry for an unavailable queue (33). Separate the PC
 ## Completed reviews without a verdict
 
 For criterion 34, distinguish the terminal response inside the existing bot and commit checks. Leave the public state unknown and preserve the evidence digest. Use the passive hold path to release the selection while keeping all merge gates. Test the persisted selection after a tick with completed, running, malformed, incomplete and cached running reviews.
+
+## Clean reviews after a develop sync
+
+Fran authorized keeping the Codex approval when the PR's own change is identical and `develop` did not touch the same files (35). Take the reviewed commit from the trusted bot's clean summary, compare immutable trees in `carried-approval.ts` and store the result by head, base and reviewed commit. Use the same evidence before requesting a review and in the final merge check. Leave scope, Loop admission, CI and the manual path unchanged.
+
+## One PR or batch at a time
+
+Fran asked for each project to pick one PR or batch, review it, run CI, merge it and only then pick another. Store the turn with the batch selection by PR number and commit (36). Filter the Loop pass before inspection and explain the wait in the panel. Let `LoopReview` request a sync for an outdated protected PR and let the existing protected writer perform it with its own receipt (37). Keep criterion 35 for changes that reach `develop` during a turn, such as a manual merge.

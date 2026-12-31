@@ -477,6 +477,18 @@ export class Loops {
     );
   }
 
+  // An outdated branch can be updated before its review. This is not an
+  // admission, so it must never be used to review or merge.
+  synchronizing(repo: string, num: number, sha: string, now = Date.now()) {
+    const project = this.loopPRs(repo, now);
+    return (
+      !!project &&
+      !project.wait &&
+      project.linked.has(num) &&
+      !!this.cycle?.synchronizing(repo, num, sha)
+    );
+  }
+
   private modes() {
     return Object.fromEntries(
       this.repos

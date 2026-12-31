@@ -115,6 +115,7 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
       method === "GET" &&
       (sharedRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
+        /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path) ||
         /^contents\/\.github\/workflows\/(?:ci|container-release)\.yml\?ref=[a-f0-9]{40}$/.test(
           path,
         ) ||

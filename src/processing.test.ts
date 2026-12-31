@@ -2329,7 +2329,7 @@ test("a temporary wait on a new head preserves the previous manual decision acro
   expect([...prBlocks(db, ownRepo).keys()]).toEqual(["32:" + sha(2)]);
 });
 
-test("a synchronization cooldown yields until its real deadline while an accepted update keeps ownership", async () => {
+test("a synchronization cooldown and an accepted update both keep the project's turn", async () => {
   for (const result of ["refreshing", "updated"] as const) {
     const { panel, worker } = await linkedPRs([319]);
     const db = worker.q.db;
@@ -2356,7 +2356,7 @@ test("a synchronization cooldown yields until its real deadline while an accepte
     await panel.advanceLoopPRs(now);
     const state = batchState(db, ownRepo, "w");
     expect(state?.waiting).toEqual(waiting);
-    expect(state?.separate).toEqual(result === "updated" ? [selected] : []);
+    expect(state?.separate).toEqual([selected]);
     const block = prBlocks(db, ownRepo).get("319:" + sha(319));
     expect(block?.retryAt).toBe(now + (result === "updated" ? 30000 : 240000));
     expect(seen).toEqual([319]);
@@ -2432,4 +2432,26 @@ test("live REST feedback owns the exact review and global turn despite stale cle
   );
   expect(panel.reviewOwner()).toBeUndefined();
   expect(projectUsage(db).active).toBeEmpty();
+});
+
+test("a requested sync reaches the protected writer without a scope check or an admission", async () => {
+  const { panel, worker } = await linkedPRs([24, 25]);
+  registeredProject(worker.q.db, ownRepo);
+  const loops = panel.loops!;
+  loops.automaticPRs = () => new Set();
+  let requested = true;
+  loops.synchronizing = (_repo, num, head) => requested && num === 25 && head === sha(25);
+  const calls: unknown[] = [];
+  panel.protectedReviews.advance = async (row, current, scope) => {
+    calls.push([row.num, current(sha(1)), scope]);
+    requested = false;
+    calls.push(current());
+    return "updated";
+  };
+  const now = Date.now();
+  await panel.advanceLoopPRs(now);
+  expect(calls).toEqual([[25, true, undefined], false]);
+  expect(prBlocks(worker.q.db, ownRepo).get("25:" + sha(25))?.retainTurn).toBeTrue();
+  await panel.advanceLoopPRs(now + 60000);
+  expect(calls).toHaveLength(2);
 });

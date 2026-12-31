@@ -140,6 +140,12 @@ export class LoopCycle {
   private inspectedApproval = new Map<string, ApprovalVisit>();
   private pending = new Map<string, Map<string, string>>();
   private requested = new Map<string, string>();
+  // Only the protected writer can use this request, for this exact head.
+  private syncs = new Map<string, { sha: string; at: number }>();
+  synchronizing(repo: string, num: number, sha: string) {
+    const request = this.syncs.get(repo + "/" + num);
+    return request?.sha === sha && Date.now() - request.at < admissionLifetime;
+  }
   recheck(repo: string, num: number, sha: string) {
     this.requested.set(repo + "/" + num, sha);
   }
@@ -392,12 +398,16 @@ export class LoopCycle {
     else if (owner !== undefined) return;
     const now = Date.now();
     const deferred = new Set<number>();
+    const manual = new Set<number>();
     const retries = new Map<number, number>();
     const polling = new Set<number>();
+    const isRequested = (row: { num: number; sha: string }) =>
+      this.requested.get(repo + "/" + row.num) === row.sha;
     if (!group?.integrating) {
       const blocks = prBlocks(this.db, repo);
       for (const row of rows.values()) {
         const block = blocks.get(row.num + ":" + row.sha);
+        if (block?.manual) manual.add(row.num);
         if (defersPR(block, now)) deferred.add(row.num);
         else if (block?.retryAt && !block.retainTurn) retries.set(row.num, block.retryAt);
         else if (block?.retainTurn && block.retryAt && block.retryAt > now) polling.add(row.num);
@@ -408,6 +418,36 @@ export class LoopCycle {
         (t) => !t.pr || t === working || (!deferred.has(t.pr) && !polling.has(t.pr)),
       );
     }
+    // Finish one PR or batch before reviewing another. Every merge moves develop
+    // and would invalidate reviews made ahead of their turn.
+    group?.refreshTurn(
+      new Map(
+        [...rows.values()]
+          .filter(
+            (r) =>
+              r.state === "OPEN" &&
+              r.base === "develop" &&
+              !r.draft &&
+              !r.conflict &&
+              !r.rejected &&
+              !manual.has(r.num) &&
+              !deferred.has(r.num) &&
+              !reserved.has(r.num) &&
+              tasks.some((t) => t.pr === r.num && terminal.has(t.state)),
+          )
+          .map((r) => [r.num, r.sha]),
+      ),
+    );
+    const mustWait = (t: LoopTask) => {
+      const row = t.pr ? rows.get(t.pr) : undefined;
+      return (
+        !!group &&
+        t !== working &&
+        row?.state === "OPEN" &&
+        !isRequested(row) &&
+        group.mustWait(row.num)
+      );
+    };
     // Snapshots from before the first GitHub sync lack creation times.
     // Preserve their existing synchronization and review priorities until
     // fresh timestamps arrive. A new commit still needs an independent review.
@@ -517,11 +557,11 @@ export class LoopCycle {
       const row = t.pr ? rows.get(t.pr) : undefined;
       const sha = row?.sha;
       if (!peers.size && t.pr && sha) {
-        if (this.requested.get(repo + "/" + t.pr) === sha) return 4;
+        if (row && isRequested(row)) return 4;
         if (ready.get(t.pr) === sha) return 3;
         if (group?.solo(t.pr, sha)) return 2.5;
         if (group?.replacingIndividual(t.pr, sha) && !this.recent.has(visitKey(t))) return 2.4;
-        if (group?.priority(t.pr, sha)) return 2;
+        if (group?.priority(t.pr, sha) || group?.inTurn(t.pr)) return 2;
         // The completion request is already acknowledged. Revisit the
         // changed task once before the PC check expires.
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
@@ -812,7 +852,7 @@ export class LoopCycle {
         if ("wait" in eligibility) continue;
         const { row } = eligibility;
         if (!project && simChecked++ >= checkLimit) break;
-        if (row?.state !== "OPEN" || row.integrated || !pending.has(t.id)) continue;
+        if (row?.state !== "OPEN" || row.integrated || !pending.has(t.id) || mustWait(t)) continue;
         if (!terminal.has(t.state) && !isLive(t) && t.insights.length) continue;
         const job = prior.get(row.num);
         if (!job?.id) continue;
@@ -874,6 +914,15 @@ export class LoopCycle {
         continue;
       }
       const { row, stalled } = eligibility;
+      if (group && mustWait(t)) {
+        waiting(
+          t,
+          "En cola. El proyecto termina primero " +
+            group.turnPRs.map((pr) => "#" + pr).join(", ") +
+            ".",
+        );
+        continue;
+      }
       const reviewOnly = peers.has(t.id);
       if (
         reviewOnly &&
@@ -1114,6 +1163,26 @@ export class LoopCycle {
         }
 
         if (approval) this.inspectedApproval.set(visit, approval);
+        // Waiting for quota keeps a turn already taken. Only a recorded
+        // offer can take a new one.
+        const offered =
+          !!result.queued &&
+          !!row &&
+          (!!group?.inTurn(row.num) ||
+            !!this.effects.resumableReview(repo, row.num, row.sha)?.queued);
+        const engaged =
+          offered ||
+          !!result.pending ||
+          !!result.progress ||
+          !!result.retainTurn ||
+          result.action === "handoff" ||
+          !!(row && group?.reviewed({ pr: row.num, sha: row.sha }));
+        if (row?.state === "OPEN" && engaged) group?.engage(row.num, row.sha);
+        if (row) {
+          if (result.synchronize)
+            this.syncs.set(repo + "/" + row.num, { sha: row.sha, at: Date.now() });
+          else this.syncs.delete(repo + "/" + row.num);
+        }
         if (reviewOnly) {
           if (result.queued || result.pending) break;
           continue;
@@ -1133,12 +1202,11 @@ export class LoopCycle {
           row &&
           group?.priority(row.num, row.sha) &&
           result.action === "hold" &&
-          !result.pending &&
-          !result.progress &&
-          !result.retainTurn &&
+          !engaged &&
           !this.owner(repo)
         )
           group.releasePassive(row.num, row.sha);
+        if (row && !engaged) group?.leaveTurn(row.num);
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
         pending.delete(t.id);
@@ -1274,6 +1342,7 @@ export class LoopCycle {
         }
         if (error instanceof EmptyReviewMessage && row) {
           if (!this.owner(repo)) group?.releasePassive(row.num, row.sha);
+          group?.leaveTurn(row.num);
           holdReview(
             t,
             row,

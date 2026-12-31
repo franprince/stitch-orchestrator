@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { inspectSource, writablePR } from "../candidate";
 import {
   type API,
@@ -18,6 +19,7 @@ import { fromGitHub, oid } from "../review-patch";
 import type { Worker } from "../worker";
 import { escalationModel, loopModelAvailable, loopOpinion } from "./api";
 import { reviewSchema } from "./astra-review";
+import { sameChange } from "./carried-approval";
 import { usesReviewRoutine } from "./claude";
 import { githubFeedback, postCodexReview } from "./github-review";
 import { loopBudget } from "./loop-budget";
@@ -145,6 +147,10 @@ export class OrchestratorReviews {
     );
     CREATE TABLE IF NOT EXISTS orchestrator_refreshes(
       num INTEGER, sha TEXT, base TEXT, requested INTEGER, PRIMARY KEY(num,sha)
+    );
+    CREATE TABLE IF NOT EXISTS orchestrator_carried(
+      num INTEGER, sha TEXT, base TEXT, reviewed TEXT, same INTEGER NOT NULL,
+      PRIMARY KEY(num,sha,base,reviewed)
     )`);
   }
 
@@ -160,6 +166,60 @@ export class OrchestratorReviews {
       ]);
     else this.db.run("DELETE FROM orchestrator_running WHERE num=? AND sha=?", [num, sha]);
     return feedback;
+  }
+
+  // Commits and trees never change, so store either outcome of the comparison.
+  // An API error proves nothing and must not suppress a later comparison.
+  private async unchanged(api: API, num: number, sha: string, base: string, reviewed: string) {
+    const saved = this.db
+      .query<{ same: number }, [number, string, string, string]>(
+        "SELECT same FROM orchestrator_carried WHERE num=? AND sha=? AND base=? AND reviewed=?",
+      )
+      .get(num, sha, base, reviewed);
+    if (saved) return saved.same === 1;
+    const same = await sameChange(api, reviewed, sha, base);
+    this.db.run("INSERT OR REPLACE INTO orchestrator_carried VALUES(?,?,?,?,?)", [
+      num,
+      sha,
+      base,
+      reviewed,
+      same ? 1 : 0,
+    ]);
+    return same;
+  }
+
+  // A synchronization with develop changes the head, not necessarily the PR.
+  // Reuse a clean review only for an identical change on the live base. Any
+  // feedback or request for the current head takes precedence.
+  private async evidence(api: API, num: number, sha: string, base: string) {
+    const live = await this.feedback(api, num, sha);
+    const reviewed = live.earlier;
+    if (
+      !reviewed ||
+      live.verdict !== undefined ||
+      live.requested ||
+      this.db.query("SELECT 1 FROM orchestrator_reviews WHERE num=? AND sha=?").get(num, sha)
+    )
+      return { ...live, carried: false };
+    try {
+      if (!(await this.unchanged(api, num, sha, base, reviewed)))
+        return { ...live, carried: false };
+    } catch (e) {
+      // A definitive refusal falls back to a new review. Retry other failures.
+      if (isGitHubRefusal(e) && !githubRetryAt()) return { ...live, carried: false };
+      throw e;
+    }
+    const source = await githubFeedback(api, { pr: num, head_sha: reviewed });
+    if (source.requested || source.verdict !== "ok" || source.summary?.state !== "CLEAN")
+      return { ...live, carried: false };
+    return {
+      ...live,
+      carried: true,
+      verdict: "ok" as const,
+      digest: createHash("sha256")
+        .update(JSON.stringify([live.digest, reviewed, source.digest]))
+        .digest("hex"),
+    };
   }
 
   private paused() {
@@ -244,7 +304,9 @@ export class OrchestratorReviews {
   ) {
     if (githubRetryAt()) return "rate_limited";
     try {
-      const feedback = await this.feedback(api, num, sha);
+      const feedback = automatic
+        ? await this.evidence(api, num, sha, automatic.base)
+        : await this.feedback(api, num, sha);
       const expected = action === "merge" ? "ok" : undefined;
       if (feedback.requested || (automatic && automatic.digest !== feedback.digest)) return "stale";
       if (feedback.verdict !== expected) {
@@ -402,7 +464,8 @@ export class OrchestratorReviews {
     }
   }
 
-  async advance(row: Row, authorized: (base?: string) => boolean, scope: Worker["loopScope"]) {
+  // Without a scope check, only bring the branch up to date with develop.
+  async advance(row: Row, authorized: (base?: string) => boolean, scope?: Worker["loopScope"]) {
     const { num, sha } = row;
     let checkedBase: string | undefined;
     const current = () => !this.paused() && authorized(checkedBase);
@@ -431,11 +494,13 @@ export class OrchestratorReviews {
       return "stale";
     if (source.item.paths.includes("biome.json") && !(await onlyBrowserGlobals(api, base, sha)))
       return "protected";
+    if (!scope) return pr.base.sha === base ? "skipped" : this.refresh(api, row, base, current);
     const allowed = scope(api, ownRepo, source.item, base, current);
     if (allowed !== "allow") return allowed === "manual" ? "sensitive" : allowed;
     if (pr.base.sha !== base) return this.refresh(api, row, base, current);
-    if (action?.status === "ready") return (await this.send(num, sha, current)).result;
-    const feedback = await this.feedback(api, num, sha);
+    const feedback = await this.evidence(api, num, sha, base);
+    if (action?.status === "ready" && !feedback.carried)
+      return (await this.send(num, sha, current)).result;
     const wait = feedbackWait(feedback);
     if (wait) return wait;
     const existing = this.opinion(num, sha, base);

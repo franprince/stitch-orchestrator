@@ -15,6 +15,7 @@ import { oid } from "./review-patch";
 
 const collectMs = 5 * 60000;
 const individualMs = 45 * 60000;
+type Turn = { pr: number; sha: string; since: number };
 export type Approved = {
   createdAt?: string;
   item: Item;
@@ -38,6 +39,9 @@ export type BatchState = {
   waiting?: { member: Member; since: number; base: string };
   separate?: Individual[];
   since?: number;
+  // PRs whose review has started. Finish these before picking another.
+  turn?: Turn[];
+  locked?: boolean;
 };
 const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
 const member = ({ item }: Approved) => ({ pr: item.pr, sha: item.head_sha });
@@ -192,6 +196,7 @@ export class ProjectBatch {
   private state: BatchState;
   private offers: Approved[] = [];
   private individualChecks: Member[] = [];
+  private available?: Map<number, string>;
   private now: number;
   constructor(
     private db: Database,
@@ -242,6 +247,74 @@ export class ProjectBatch {
       this.state.separate[0].sha === sha &&
       !this.state.separate[0].reviewUntil
     );
+  }
+  // A selected PR closes the turn. Until then a batch can still collect
+  // sources up to its size. Track numbers, so a develop sync keeps its place.
+  private get turn() {
+    const selected = this.state.active?.members ?? this.selected;
+    return selected?.length ? selected : (this.state.turn ?? []);
+  }
+  // A held, closed or expired selection must not keep the others waiting.
+  private get selected() {
+    const first = this.state.separate?.[0];
+    if (!first || (this.available && !this.available.has(first.pr))) return undefined;
+    const expired = first.reviewUntil
+      ? this.now >= first.reviewUntil
+      : this.now - (this.state.since ?? 0) > individualMs;
+    return expired ? undefined : [first];
+  }
+  get turnPRs() {
+    return this.turn.map((m) => m.pr);
+  }
+  inTurn(pr: number) {
+    return this.turnPRs.includes(pr);
+  }
+  mustWait(pr: number) {
+    if (this.inTurn(pr)) return false;
+    return (
+      this.integrating ||
+      !!this.selected ||
+      !!(this.state.turn?.length && (this.state.locked || this.state.turn.length >= this.size))
+    );
+  }
+  // Drop PRs that closed, need a person or another commit, or ran out of time.
+  refreshTurn(heads: Map<number, string>) {
+    this.available = heads;
+    const { turn } = this.state;
+    if (!turn?.length || !this.current()) return;
+    this.setTurn(
+      turn.flatMap((m) => {
+        const sha = heads.get(m.pr);
+        if (!sha) return [];
+        if (sha !== m.sha) return [{ pr: m.pr, sha, since: this.now }];
+        return this.now - m.since < individualMs ? [m] : [];
+      }),
+    );
+  }
+  engage(pr: number, sha: string) {
+    if (!this.current() || this.integrating || this.mustWait(pr)) return;
+    const turn = this.state.turn ?? [];
+    if (!turn.some((m) => m.pr === pr)) this.setTurn([...turn, { pr, sha, since: this.now }]);
+  }
+  leaveTurn(pr: number) {
+    if (this.current() && this.state.turn?.some((m) => m.pr === pr))
+      this.setTurn(this.state.turn.filter((m) => m.pr !== pr));
+  }
+  private setTurn(turn: Turn[]) {
+    if (turn.length) this.state.turn = turn;
+    else {
+      delete this.state.turn;
+      delete this.state.locked;
+    }
+    this.save();
+  }
+  // Keep the time already spent by each selected source.
+  private lockTurn(selected: Member[]) {
+    this.state.turn = selected.map(
+      ({ pr, sha }) =>
+        this.state.turn?.find((m) => m.pr === pr && m.sha === sha) ?? { pr, sha, since: this.now },
+    );
+    this.state.locked = true;
   }
   individual(pr: number, sha: string) {
     this.individualChecks.push({ pr, sha });
@@ -309,7 +382,7 @@ export class ProjectBatch {
     if (chosen.length) return this.collected(chosen[0]);
     return !this.state.waiting && this.individualChecks.length > 0;
   }
-  private reviewed(selected: Individual) {
+  reviewed(selected: Member) {
     return (
       this.offers.some((o) => matches(selected, o.item)) ||
       this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
@@ -424,6 +497,7 @@ export class ProjectBatch {
         if (!state.waiting && individual) {
           state.separate = [individual];
           state.since = this.now;
+          this.lockTurn([individual]);
         }
         this.save();
         return;
@@ -442,6 +516,7 @@ export class ProjectBatch {
           state.separate = [member(first)];
           state.since = this.now;
         }
+        this.lockTurn(chosen.map(member));
         delete state.waiting;
         this.db
           .transaction(() => {
@@ -457,6 +532,7 @@ export class ProjectBatch {
         if (this.collected(first)) {
           state.separate = [member(first)];
           state.since = this.now;
+          this.lockTurn([member(first)]);
           delete state.waiting;
         }
         this.save();
@@ -467,6 +543,7 @@ export class ProjectBatch {
       if (
         !this.effects.commit(this.repo, () => {
           state.active = { members, id, base: first.base, created: this.now };
+          this.lockTurn(members);
           delete state.waiting;
           this.save();
           return true;

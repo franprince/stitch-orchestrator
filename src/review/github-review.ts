@@ -54,6 +54,16 @@ function summaryDetails(
   }
 }
 
+// A clean summary names the full commit it covers. This is only a candidate
+// for reuse. The caller must read that revision's feedback and compare both diffs.
+function reviewedCommit(body: unknown, head: string) {
+  const sha =
+    typeof body === "string"
+      ? /^<!-- codex-review-state:v1 \{.*?"commit_sha":\s*"([a-f0-9]{40})"/m.exec(body)?.[1]
+      : undefined;
+  return sha && sha !== head && codexSummary(body, sha) === "CLEAN" ? sha : undefined;
+}
+
 function codexSummary(body: unknown, head: string) {
   return summaryDetails(body, head)?.state;
 }
@@ -91,8 +101,9 @@ export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha
     discussion(api, item.pr),
     api(path + "/reviews?per_page=100"),
   ]);
-  const summaries = issueComments
-    .filter((c) => codexBot(c.user.login, c.user.type))
+  const botComments = issueComments.filter((c) => codexBot(c.user.login, c.user.type));
+  const earlier = botComments.map((c) => reviewedCommit(c.body, item.head_sha)).filter(Boolean);
+  const summaries = botComments
     .map((c) => ({
       id: c.id as number,
       ...summaryDetails(c.body, item.head_sha),
@@ -100,6 +111,7 @@ export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha
     .filter((c) => c.state);
   if (summaries.length > 1) throw Error("Resúmenes de Codex ambiguos");
   const summary = summaries[0];
+  const prior = earlier.length === 1 && !summary ? earlier[0] : undefined;
   const all = page(rawReviews);
   const requested = all.some((r) => r.state === "CHANGES_REQUESTED");
   const reviews = all.filter(
@@ -142,6 +154,7 @@ export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha
   return {
     requested,
     summary,
+    ...(prior ? { earlier: prior } : {}),
     digest,
     ids,
     comments: notes.map((n) => n.id as number),

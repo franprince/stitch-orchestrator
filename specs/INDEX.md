@@ -15,7 +15,7 @@
 | 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Show PR turns separately from Loop tasks alongside project cards and GitHub merges.        |
 | 2026-12-24 | [Independent dashboard](2026-12-24-independent-dashboard/spec.md)   | Done   | Automate verified dashboard-only releases with rollback and keep the worker manual.        |
 | 2026-12-24 | [Bounded repo sync](2026-12-24-bounded-concurrent-sync/spec.md)     | Done   | Bound CLI repository sync concurrency with failure isolation and in-memory write ordering. |
-| 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Resume approvals by age and release completed reviews without a verdict.                   |
+| 2026-12-25 | [Batch planner](2026-12-25-batch-planner/spec.md)                   | Done   | Finish one PR or batch per project before reviewing the next.                              |
 | 2026-12-30 | [Deferred worker](2026-12-30-deferred-worker/spec.md)               | Done   | Isolate orchestrator PRs and replace an idle worker after verification.                    |
 
 ## Outstanding rollout checks

@@ -802,14 +802,18 @@ export class Dashboard {
     )
       return;
     const linked = this.loops.automaticPRs(ownRepo);
-    if (!linked.size) return;
+    // Loop asks for a sync before it reviews an outdated branch.
+    const synchronizing = (row: Row) =>
+      !this.loops?.automaticPRs(ownRepo).has(row.num) &&
+      !!this.loops?.synchronizing(ownRepo, row.num, row.sha);
+    if (!linked.size && !this.metrics.rowsForRepos([ownRepo]).some(synchronizing)) return;
     const done = this.worker.turns.claim(ownRepo, "review");
     if (!done) return;
     this.advancing = true;
     try {
       const rows = this.metrics
         .rowsForRepos([ownRepo])
-        .filter((r) => linked.has(r.num) && loopCandidate(r));
+        .filter((r) => (linked.has(r.num) || synchronizing(r)) && loopCandidate(r));
       // The worker may wake repeatedly in one second. Rotate through live
       // revisions instead of inspecting every diff on every wake.
       const keyFor = (row: Row) => row.num + ":" + row.sha;
@@ -831,9 +835,13 @@ export class Dashboard {
       for (const row of candidates.slice(0, 1)) {
         if (githubRetryAt()) break;
         const key = keyFor(row);
+        const syncOnly = synchronizing(row);
         const current = (base?: string) => {
-          if (!this.configured || !this.loops?.automaticPRs(ownRepo).has(row.num)) return false;
-          if (base && !this.loops.allowsReview(ownRepo, row.num, row.sha, base)) return false;
+          if (!this.configured) return false;
+          if (syncOnly ? !synchronizing(row) : !this.loops?.automaticPRs(ownRepo).has(row.num))
+            return false;
+          if (!syncOnly && base && !this.loops?.allowsReview(ownRepo, row.num, row.sha, base))
+            return false;
           const latest = this.metrics.pullRows(ownRepo, row.num)[0];
           return (
             latest?.sha === row.sha &&
@@ -851,7 +859,11 @@ export class Dashboard {
           const result = await this.worker.activity.run(
             ownRepo + " #" + row.num + " · Revisar PR de Loop",
             () =>
-              this.protectedReviews.advance(row, current, this.worker.loopScope.bind(this.worker)),
+              this.protectedReviews.advance(
+                row,
+                current,
+                syncOnly ? undefined : this.worker.loopScope.bind(this.worker),
+              ),
           );
           console.log("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), result);
           if (result === "merged") {
@@ -869,6 +881,8 @@ export class Dashboard {
               reason: "Esperando el próximo turno para actualizar la rama con develop.",
               manual: false,
               retryAt: this.protectedReviews.nextRefreshAt() || now + 30_000,
+              // No other PR can use this slot sooner.
+              retainTurn: true,
             });
           if (result === "updated")
             blocks.set(key, {

@@ -105,7 +105,7 @@ Three projects held four unchanged sources after their selections failed to publ
 | Review requires manual intervention | The reviewed head of that PR. Discard its admission.       | A new head may enter fresh review. The same head needs an explicit resolution. |
 | Temporary wait                      | The current attempt, pending evidence or a retry deadline. | Recheck the same head when evidence arrives or the deadline expires.           |
 
-If both an operator hold and a review decision apply, a new commit leaves the operator hold in force. No approval or CI result transfers to the new commit.
+If both an operator hold and a review decision apply, a new commit leaves the operator hold in force. No approval or CI result transfers to the new commit, except the GitHub review in [criterion 35](#clean-reviews-after-a-develop-sync).
 
 ### Automatic task starts
 
@@ -118,7 +118,7 @@ With a batch size of four and the default threshold, nine open sources allow an 
 ## Finishing approved PRs
 
 20. In every imported project, give the oldest approved current head the next available inspection before routine rotation. A new approval, a successful GitHub check rollup for that head or an expired synchronization wait can each prompt one revisit. Preserve explicit requests, expiring evidence, active work, collection deadlines and fair project rotation. A scheduling hint never grants admission or proves CI.
-21. A passive wait for permission to synchronize yields the individual turn until the next eligible time. Keep accepted updates, ambiguous writes, active CI and live review reservations safe. Recheck the exact task, head, base, feedback and required jobs before integration. Never transfer approval to a different revision.
+21. A passive wait for permission to synchronize yields the individual turn until the next eligible time. Keep accepted updates, ambiguous writes, active CI and live review reservations safe. Recheck the exact task, head, base, feedback and required jobs before integration. Never transfer approval to a different revision, except as allowed by [criterion 35](#clean-reviews-after-a-develop-sync).
 22. Finish a verified individual handoff before starting unrelated reviews. Avoid redundant inspection when a single selection is ready. Keep compatible groups and independent approvals available when grouping is allowed.
 
 23. An in-place review summary on an older issue comment must wake a waiting PR, including when at least ten newer comments follow it. Match the bot and current head in all projects. Keep the independent final REST check. Incomplete, ambiguous or inconsistent evidence must never authorize a merge.
@@ -153,3 +153,12 @@ With a batch size of four and the default threshold, nine open sources allow an 
 ## Completed reviews without a verdict
 
 34. Across all projects, release the individual turn when the trusted GitHub bot reports a completed v1 review for the exact head with both finding flags explicitly null. Keep the PR blocked for merge. An active review, even in the cached snapshot, still owns its turn. Preserve handling of malformed, ambiguous and incomplete evidence.
+
+## Clean reviews after a develop sync
+
+35. For automatic merges in the orchestrator, keep a clean Codex GitHub review when a synchronization with `develop` leaves the PR's change identical. Prove it from complete Git trees: every changed path must have the same mode and blob on both sides, from the reviewed merge base to the reviewed head and from the live `develop` tip to the new head. The new head must contain that tip. This also requires that `develop` changed none of those files. Read the earlier review again before merging. Any request, activity or feedback for the new head takes precedence. If the proof is incomplete or refused, request a review of the new commit. Retry temporary API failures. Scope, the Loop review, both CI jobs and the final head and base checks still apply to the new commit. Manual merges and other projects still require a review of the exact commit.
+
+## One PR or batch at a time
+
+36. In each imported project, finish one PR or batch before reviewing another. The first PR with a review in progress, a recorded offer or an approval takes the turn. With grouping enabled, others can join only until the batch size is reached or a selection is made. Keep the turn through a `develop` sync, a new commit, CI and restarts. Give it up when the PR merges or closes, conflicts, returns to draft, needs a person, a correction or an unrelated wait, or after 45 minutes on one commit. Explicit rechecks still run. Different projects continue in parallel and Stitch can still work on tasks. This narrows criteria 13, 18, 21, 22 and 30 within one project.
+37. In the orchestrator, update an outdated branch before its Loop review, so one review covers the commit that will merge. The request names the exact head, expires after 15 minutes and never authorizes a review, an approval or a merge. The five-minute limit between updates keeps the turn. Blocked PRs skip this step so their findings are handled first.

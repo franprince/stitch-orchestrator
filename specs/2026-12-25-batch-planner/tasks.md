@@ -152,3 +152,11 @@ Verified locally on 3499e58a with Bun 1.4.5. Both regression cases returned 300 
 - [x] Verify the full local suite separately from the rollout.
 
 Verified locally on 2fa32971 with Bun 1.4.5. The completed case retained the selection before the fix. All five cases passed after the fix. Biome checks, TypeScript, 1,609 Bun tests and 112 PC tests passed. Production verification is separate.
+
+## One PR or batch at a time
+
+- [x] Keep a clean GitHub review only for an identical change after a sync. Cover changed files, modes, shared files, incomplete trees, new feedback and CI (35).
+- [x] Hold one turn per project across syncs, commits and restarts. Cover release on merge, manual holds, passive waits and expiry for the orchestrator, a batch project and a new import (36).
+- [x] Update an outdated orchestrator branch before its review without granting admission (37).
+
+Verified locally on 6c58f5a8 with Bun 1.4.5. Strict Biome, TypeScript, 1,761 Bun tests and 177 PC tests passed. Two tests in `tools/review-local.test.ts` need Git 2.45 and failed on the local 2.43, as they did before this change. GitHub and reviewer responses were simulated. Production rollout is separate.
